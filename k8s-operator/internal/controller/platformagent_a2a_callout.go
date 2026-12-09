@@ -352,8 +352,11 @@ func a2aStripCABundleVolume(volumes []corev1.Volume) []corev1.Volume {
 // spec.deployment.storages entry renders. Both reach the platform-agent
 // container, which already mounts the bundle there, and two mounts at one path
 // in one container is a Deployment the API server refuses (#3698).
+//
+// At, under or above the path: agentv1alpha1.A2ANATSCAMountPathOverlaps says
+// why a nested or parent mount is as bad as a duplicate one.
 func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount {
-	return stripMatching(mounts, func(m corev1.VolumeMount) bool { return agentv1alpha1.IsA2ANATSCAMountPath(m.MountPath) })
+	return stripMatching(mounts, func(m corev1.VolumeMount) bool { return agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) })
 }
 
 // a2aBusCredentialVolumeNames is the set of user-authored volumes, on both of

@@ -568,6 +568,14 @@ func TestPlatformAgentValidation(t *testing.T) {
 				ExtraVolumes:      []corev1.Volume{{Name: "my-certs"}},
 				ExtraVolumeMounts: []corev1.VolumeMount{{Name: "my-certs", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/"}},
 			}, "spec.deployment.extraVolumeMounts[0].mountPath"},
+			{"extra volume mount under the path (a file over the bundle)", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes:      []corev1.Volume{{Name: "my-certs"}},
+				ExtraVolumeMounts: []corev1.VolumeMount{{Name: "my-certs", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/ca.crt", SubPath: "ca.crt"}},
+			}, "spec.deployment.extraVolumeMounts[0].mountPath"},
+			{"extra volume mount above the path (hides the bundle)", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes:      []corev1.Volume{{Name: "my-etc"}},
+				ExtraVolumeMounts: []corev1.VolumeMount{{Name: "my-etc", MountPath: "/etc"}},
+			}, "spec.deployment.extraVolumeMounts[0].mountPath"},
 			{"storage mounted at the path", &agentv1alpha1.DeploymentSpec{
 				Storages: []agentv1alpha1.StorageSpec{{Name: "ca-store", MountPath: agentv1alpha1.A2ANATSCAMountPath}},
 			}, "spec.deployment.storages[0].mountPath"},
@@ -583,6 +591,26 @@ func TestPlatformAgentValidation(t *testing.T) {
 				assertFieldError(t, err, tc.path)
 			})
 		}
+
+		// Paths that share the bundle's prefix only as a string are not
+		// under it.
+		t.Run("a mount beside the bundle's path is admitted", func(t *testing.T) {
+			agent := &agentv1alpha1.PlatformAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "default"},
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					AgentSpec: agentv1alpha1.AgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{
+						ExtraVolumes: []corev1.Volume{{Name: "my-certs"}},
+						ExtraVolumeMounts: []corev1.VolumeMount{
+							{Name: "my-certs", MountPath: agentv1alpha1.A2ANATSCAMountPath + "-other"},
+							{Name: "my-certs", MountPath: "/etc/ssl/my-certs"},
+						},
+					}},
+				},
+			}
+			if _, err := val.ValidateCreate(ctx, agent); err != nil {
+				t.Errorf("a mount beside the bundle's path was refused: %v", err)
+			}
+		})
 
 		t.Run("a sidecar mounting the bundle by name is admitted", func(t *testing.T) {
 			agent := &agentv1alpha1.PlatformAgent{

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -25,6 +26,7 @@ func TestTheBusCABundleVolumeAndPathCannotBeShadowed(t *testing.T) {
 		userCerts   = "my-certs"
 		bridgeName  = "my-bridge"
 		otherCAPath = "/opt/bus-ca"
+		keptPath    = "/etc/ssl/my-certs"
 	)
 	agent := a2aTestAgent()
 	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{
@@ -39,6 +41,12 @@ func TestTheBusCABundleVolumeAndPathCannotBeShadowed(t *testing.T) {
 		},
 		ExtraVolumeMounts: []corev1.VolumeMount{
 			{Name: userCerts, MountPath: a2aNATSCABundleMountDir},
+			// Under the path: a file over the bundle's certificate.
+			{Name: userCerts, MountPath: a2aNATSCABundleMountDir + "/" + a2aNATSCACertKey, SubPath: a2aNATSCACertKey},
+			// Above it: a parent that hides it.
+			{Name: userCerts, MountPath: "/etc"},
+			// Beside it, and kept.
+			{Name: userCerts, MountPath: keptPath},
 		},
 		// A storage renders its own mount into the same container.
 		Storages: []agentv1alpha1.StorageSpec{{Name: "ca-store", MountPath: a2aNATSCABundleMountDir + "/"}},
@@ -67,12 +75,12 @@ func TestTheBusCABundleVolumeAndPathCannotBeShadowed(t *testing.T) {
 	for _, c := range append(append([]corev1.Container{}, pod.Spec.Containers...), pod.Spec.InitContainers...) {
 		var at []corev1.VolumeMount
 		for _, m := range c.VolumeMounts {
-			if agentv1alpha1.IsA2ANATSCAMountPath(m.MountPath) {
+			if agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
 				at = append(at, m)
 			}
 		}
 		if len(at) > 1 {
-			t.Errorf("container %s mounts %d volumes at %s, want at most 1: a duplicate mountPath is refused by the API server: %+v",
+			t.Errorf("container %s mounts %d volumes at, under or above %s, want at most 1 (the operator's): a duplicate is refused by the API server, and a nested or parent mount replaces or hides the bundle: %+v",
 				c.Name, len(at), a2aNATSCABundleMountDir, at)
 		}
 		if len(at) == 1 && at[0].Name != a2aNATSCABundleVolumeName {
@@ -102,5 +110,36 @@ func TestTheBusCABundleVolumeAndPathCannotBeShadowed(t *testing.T) {
 	}
 	if !kept {
 		t.Errorf("the sidecar's by-name mount of the bundle was dropped; the bundle is public and that mount is legitimate: %+v", bridge.VolumeMounts)
+	}
+
+	var keptMount bool
+	for _, m := range agentContainer.VolumeMounts {
+		if m.Name == userCerts && m.MountPath == keptPath {
+			keptMount = true
+		}
+	}
+	if !keptMount {
+		t.Errorf("the extraVolumeMounts entry beside the bundle's path, at %s, was dropped: %+v", keptPath, agentContainer.VolumeMounts)
+	}
+
+	// And the CR says what was left out, on VolumesDropped, entry by entry.
+	if got := volumesDroppedReason(agent); got != caBundleDroppedReason {
+		t.Errorf("VolumesDropped reason = %q, want %q", got, caBundleDroppedReason)
+	}
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete)
+	for _, want := range []string{
+		`spec.deployment.extraVolumes[1] "a2a-nats-ca"`,
+		`spec.deployment.sidecarVolumes[0] "a2a-nats-ca"`,
+		`spec.deployment.extraVolumeMounts[0] "my-certs" (mountPath /etc/a2a-nats-ca)`,
+		`spec.deployment.extraVolumeMounts[1] "my-certs" (mountPath /etc/a2a-nats-ca/ca.crt)`,
+		`spec.deployment.extraVolumeMounts[2] "my-certs" (mountPath /etc)`,
+		`spec.deployment.storages[0] "ca-store" (mountPath /etc/a2a-nats-ca/)`,
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("VolumesDropped message does not name %s: %q", want, msg)
+		}
+	}
+	if strings.Contains(msg, keptPath) || strings.Contains(msg, otherCAPath) {
+		t.Errorf("VolumesDropped message names an entry the render kept: %q", msg)
 	}
 }

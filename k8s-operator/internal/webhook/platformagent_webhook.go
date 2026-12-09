@@ -300,7 +300,7 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 		allErrs = append(allErrs, validateReservedMountPaths(platformAgent.Spec.Deployment.ExtraVolumeMounts, depPath.Child("extraVolumeMounts"))...)
 		// storages[].mountPath renders a mount into the same container.
 		for i, st := range platformAgent.Spec.Deployment.Storages {
-			if agentv1alpha1.IsA2ANATSCAMountPath(st.MountPath) {
+			if agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
 				allErrs = append(allErrs, field.Forbidden(
 					depPath.Child("storages").Index(i).Child("mountPath"),
 					fmt.Sprintf(reservedCAMountPathFmt, st.MountPath),
@@ -609,11 +609,12 @@ func validateReservedVolumeName(name string, path *field.Path) field.ErrorList {
 
 // reservedCAMountPathFmt is the refusal for a user mount at the bus CA
 // bundle's path, on extraVolumeMounts or storages.
-const reservedCAMountPathFmt = "mount path %q is where the operator mounts the A2A bus CA bundle in the platform-agent container"
+const reservedCAMountPathFmt = "mount path %q is at, under or above " + agentv1alpha1.A2ANATSCAMountPath +
+	", where the operator mounts the A2A bus CA bundle in the platform-agent container; a mount there collides with the bundle, replaces part of it, or hides it"
 
 // validateReservedMountPaths refuses a spec.deployment.extraVolumeMounts entry
-// at the bus CA bundle's mount path (storages[].mountPath is checked beside
-// its caller). The render appends that list to the platform-agent container,
+// at, under or above the bus CA bundle's mount path (storages[].mountPath is
+// checked beside its caller). The render appends that list to the platform-agent container,
 // which already mounts the bundle there, and two mounts at one path in one
 // container is a Deployment the API server refuses (#3698). Sidecars and init
 // containers are not checked: the operator adds the bundle to a sidecar only
@@ -621,7 +622,7 @@ const reservedCAMountPathFmt = "mount path %q is where the operator mounts the A
 func validateReservedMountPaths(mounts []corev1.VolumeMount, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	for i, m := range mounts {
-		if agentv1alpha1.IsA2ANATSCAMountPath(m.MountPath) {
+		if agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
 			errs = append(errs, field.Forbidden(
 				path.Index(i).Child("mountPath"),
 				fmt.Sprintf(reservedCAMountPathFmt, m.MountPath),
