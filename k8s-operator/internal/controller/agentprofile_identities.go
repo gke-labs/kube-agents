@@ -269,6 +269,14 @@ func resolveOneAgentProfile(p *agentv1alpha1.AgentProfile, agent *agentv1alpha1.
 		// available (renderableHarness), every profile is refused here and
 		// dispatch has nothing to send it.
 		return agentProfileResolution{refused: agentProfileHarnessRefusal(p.Spec.Harness.Type), reason: reasonAgentProfileHarnessNotSupported}
+	case p.Spec.TargetShape != "" && unattendedTierOf(p) != "":
+		// The CRD refuses the tier name unattended for a profile with
+		// spec.targetShape. It reads the name only, so a Tier of the
+		// unattended mode under another name is refused here, and so is the
+		// built-in name that an older or edited CRD admitted
+		// (docs/designs/profile-namespace-bound.md, "The profile and the
+		// binding").
+		return agentProfileResolution{refused: fmt.Errorf("spec.targetShape is set, and allowedTiers lists %q, a tier of the unattended mode: a profile with spec.targetShape takes no unattended-mode tier", unattendedTierOf(p)), reason: reasonAgentProfileInvalid}
 	case malformedTopicGrant(p) != "":
 		return agentProfileResolution{refused: fmt.Errorf("topic grant %q is not shared.{topic} or agent.{agent}.{topic}", malformedTopicGrant(p)), reason: reasonAgentProfileInvalid}
 	case foreignPublishTopic(p) != "":
