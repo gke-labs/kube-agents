@@ -4530,6 +4530,7 @@ class ToleratedProbesClearErrTrapTest(unittest.TestCase):
         (_INSTALLER_COMMON, 'out="$({ trap - ERR; kubectl get ', 1),
         (_GKE_DNS_ENDPOINT, 'described=$(trap - ERR; gcloud container clusters describe ', 1),
         (_INSTALLER_COMMON, 'PLATFORM_AGENT_CR_JSON="$(trap - ERR; kubectl --context ', 1),
+        (_INSTALLER_COMMON, 'agent_modes="$(trap - ERR; kubectl --context ', 1),
         (_INSTALLER_COMMON, 'PLATFORM_AGENT_RECORD_JSON="$(trap - ERR; helm get values ', 1),
         (_INSTALLER_COMMON, 'served_rev="$(trap - ERR; printf ', 1),
         (_INSTALLER_COMMON, 'PLATFORM_AGENT_SERVED_JSON="$(trap - ERR; helm get values ', 1),
@@ -5098,6 +5099,128 @@ class PreApplyScopeCheckTest(unittest.TestCase):
                 proc = self._run(cr, record, mode="warn")
                 self._assert_rc(proc, 0)
                 self.assertIn("WARN: The scope check did not run:", proc.stdout)
+
+
+def _kubectl_verb(call):
+    for verb in ("get", "patch", "apply"):
+        if f" {verb} " in f" {call} ":
+            return verb
+    return call
+
+
+class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
+    """apply_crd_upgrades stores spec.mode "today" on each PlatformAgent that has
+    none, then applies the chart's CRDs. The CRD from 0.32.0 on defaults an absent
+    spec.mode to "next", and an operator before 0.32.0, which reads an absent field
+    as "today", would deploy the A2A stack at its own tag for it before the run
+    replaces it, and keep it when a later step fails (#8638). A stored mode is left
+    alone, a cluster that serves no PlatformAgent type is a first install, and a
+    read or a patch that fails applies no CRD.
+    """
+
+    _CONTEXT = "gke_test-project_us-central1_test-cluster"
+    _NOT_SERVED = "not-served"
+    _UNREACHABLE = "unreachable"
+
+    def _run(self, listing, patch_rc=0, errexit=False):
+        """listing: what kubectl prints for the list's jsonpath, one
+        "<namespace> <name> <mode>" line per PlatformAgent, or _NOT_SERVED or
+        _UNREACHABLE. Returns the process and kubectl's calls in order."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = pathlib.Path(tmp) / "bin"
+            bin_dir.mkdir()
+            calls = pathlib.Path(tmp) / "kubectl-calls"
+            list_case = {
+                self._NOT_SERVED: 'echo "error: the server doesn\x27t have a resource type \\"platformagents\\"" >&2; exit 1',
+                self._UNREACHABLE: 'echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1',
+            }.get(listing, f"printf '%s' {shlex.quote(listing)}; exit 0")
+            kubectl = bin_dir / "kubectl"
+            kubectl.write_text(
+                "#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(calls))}\n"
+                'case "$*" in\n'
+                f'  *" get platformagents.kubeagents.x-k8s.io "*) {list_case} ;;\n'
+                f'  *" patch platformagents.kubeagents.x-k8s.io "*) exit {patch_rc} ;;\n'
+                '  *" apply --server-side "*) exit 0 ;;\n'
+                "esac\nexit 1\n"
+            )
+            kubectl.chmod(kubectl.stat().st_mode | stat.S_IEXEC)
+            body = (
+                ("set -e\n" if errexit else "")
+                + 'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
+                'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
+                f'source "{_INSTALLER_COMMON}"\n'
+                f'apply_crd_upgrades "{_REPO_ROOT}"\n'
+                'echo "rc=$?"\n'
+            )
+            env = {"PROJECT_ID": "test-project", "REGION": "us-central1", "CLUSTER_NAME": "test-cluster"}
+            proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True,
+                                  env=get_isolated_test_env(overrides=env, bin_dir=str(bin_dir)),
+                                  cwd=str(_REPO_ROOT))
+            return proc, (calls.read_text().splitlines() if calls.exists() else [])
+
+    def _patch_call(self, namespace, name):
+        return (f"--context {self._CONTEXT} patch platformagents.kubeagents.x-k8s.io {name} -n {namespace} "
+                '--type=merge -p {"spec":{"mode":"today"}}')
+
+    def test_an_unset_mode_is_stored_before_the_crds_are_applied(self):
+        proc, calls = self._run("kubeagents-system platform-agent \n")
+        self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
+        self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "patch", "apply"], calls)
+        self.assertIn(f"--context {self._CONTEXT} ", calls[0])
+        self.assertIn(" --all-namespaces ", calls[0])
+        self.assertEqual(calls[1], self._patch_call("kubeagents-system", "platform-agent"))
+        self.assertTrue(calls[2].startswith(f"--context {self._CONTEXT} apply --server-side --force-conflicts "), calls[2])
+        self.assertIn("INFO: Set spec.mode to today on PlatformAgent kubeagents-system/platform-agent", proc.stdout)
+
+    def test_a_stored_mode_is_left_alone(self):
+        for mode in ("today", "next"):
+            with self.subTest(mode=mode):
+                proc, calls = self._run(f"kubeagents-system platform-agent {mode}\n")
+                self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
+                self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "apply"], calls)
+
+    def test_no_type_served_or_no_agent_applies_the_crds_alone(self):
+        for label, listing in (("no PlatformAgent type served", self._NOT_SERVED), ("no PlatformAgent", "")):
+            with self.subTest(case=label):
+                proc, calls = self._run(listing)
+                self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
+                self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "apply"], calls)
+                self.assertNotIn("ERROR", proc.stdout)
+
+    def test_each_unset_agent_is_patched_in_its_own_namespace(self):
+        proc, calls = self._run("team-a agent-a \nteam-b agent-b next\nteam-c agent-c \n")
+        self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
+        self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "patch", "patch", "apply"], calls)
+        self.assertEqual(calls[1:3], [self._patch_call("team-a", "agent-a"), self._patch_call("team-c", "agent-c")])
+
+    def test_a_failed_patch_applies_no_crd(self):
+        proc, calls = self._run("kubeagents-system platform-agent \n", patch_rc=1)
+        self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
+        self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "patch"], calls)
+        self.assertIn("ERROR: Could not set spec.mode to today on PlatformAgent kubeagents-system/platform-agent, "
+                      "so no CRD was applied", proc.stdout)
+        self.assertIn(f"INFO: Set it, then re-run the same command: kubectl --context {self._CONTEXT} patch "
+                      "platformagents.kubeagents.x-k8s.io platform-agent -n kubeagents-system --type=merge "
+                      """-p '{"spec":{"mode":"today"}}'""", proc.stdout)
+
+    def test_a_failed_read_applies_no_crd(self):
+        proc, calls = self._run(self._UNREACHABLE)
+        self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
+        self.assertEqual([_kubectl_verb(c) for c in calls], ["get"], calls)
+        self.assertIn("ERROR: Could not read spec.mode from the cluster's PlatformAgents, so no CRD was applied: "
+                      "Unable to connect to the server: dial tcp: i/o timeout", proc.stdout)
+
+    def test_a_refusal_stops_a_caller_under_errexit(self):
+        # The front doors call apply_crd_upgrades bare under `set -e`, so its
+        # return stops them before the step after it.
+        for label, listing, patch_rc in (("patch", "kubeagents-system platform-agent \n", 1),
+                                         ("read", self._UNREACHABLE, 0)):
+            with self.subTest(failed=label):
+                proc, calls = self._run(listing, patch_rc=patch_rc, errexit=True)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn("rc=", proc.stdout)
+                self.assertNotIn("apply", [_kubectl_verb(c) for c in calls])
 
 
 # Every variable the preflight's token minting, or the gcloud that does it,

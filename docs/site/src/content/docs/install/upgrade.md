@@ -682,6 +682,12 @@ webhook rewrites `today` to `next` on the next write. The operator patches a sto
 is no switch back: the way back is the previous release
 ([Rolling back a release](/kube-agents/deploy/rollback/)).
 
+The operator of an install from before 0.32.0 reads an absent `spec.mode` as `today`. Before the
+upgrade applies the new CRDs, it sets `spec.mode` to `today` where the field is absent, so the CRD
+default does not reach that operator. An upgrade that stops after the CRDs leaves the install on the
+stack it ran. Before you apply the CRDs by hand, set the field the same way:
+`kubectl patch platformagent <name> -n <namespace> --type=merge -p '{"spec":{"mode":"today"}}'`.
+
 [`docs/designs/spec-mode-switch.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/spec-mode-switch.md)
 is the design of record for the stack. This section covers what the move does to an install that
 ran without the stack: the bus first, then Google Chat, then Slack. An install already on `next`
