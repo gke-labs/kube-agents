@@ -41,7 +41,6 @@ TARGETED_SCHEDULE = CASES["a builtin schedule trigger"]
 TARGETED_COLLECTOR = CASES["a collector trigger with no stream"]
 TARGETED_EMPTY_STREAM = CASES["a schedule trigger with an explicit empty stream"]
 CLAIMS_ONLY = CASES["a claims-only credential: a requester, interactive, no target"]
-REPORT_RUN = CASES["a report run alone"]
 
 AUDIT = "compliance-audit"
 OTHER_AUDIT = "obtainability-audit"
@@ -75,6 +74,8 @@ class FakeStore:
     def __init__(self):
         self.seen: list[dict] = []
         self.answer: tuple[int, bytes] = (200, b'{"ok":true}')
+        # Answers given first, in order, before `answer`.
+        self.queue: list[tuple[int, bytes]] = []
         # The X-Report-Writer the listener answers with, None for none.
         self.answer_writer: str | None = None
         store = self
@@ -90,7 +91,7 @@ class FakeStore:
                     "writer": self.headers.get_all("X-Report-Writer") or [],
                     "header_names": sorted(name.lower() for name in self.headers.keys()),
                 })
-                status, payload = store.answer
+                status, payload = store.queue.pop(0) if store.queue else store.answer
                 self.send_response(status)
                 if store.answer_writer is not None:
                     self.send_header("X-Report-Writer", store.answer_writer)
@@ -271,6 +272,13 @@ class RoutesTestCase(unittest.TestCase):
             self.assertEqual(code, answer.get("code"), answer)
         self.assertEqual([], self.store.seen, "a refused request reached the store")
 
+    def assert_the_unreadable_records(self, marker):
+        """The records of an answer that is not UTF-8 text: the exception type, the outcome, nothing of the body."""
+        text = "\n".join(self.records)
+        self.assertNotIn(marker, text)
+        self.assertIn("audit-report answer unreadable type=ReplyBodyNotUtf8Text", text)
+        self.assertIn(f"status=502 outcome={credential_proxy.AUDIT_REPORT_UNREADABLE_OUTCOME}", text)
+
     def assert_nothing_secret_logged(self):
         text = "\n".join(self.records)
         self.assertNotIn(STORE_TOKEN, text)
@@ -359,6 +367,20 @@ class PermittedTest(RoutesTestCase):
 
 # A synthetic token of a shape credential_shapes redacts.
 _REPORT_TOKEN_SHAPE = "ghp_SyntheticReportReadToken0123456789ab"
+# The whole answer of the routes for a stored body that is not UTF-8 text.
+_UNREADABLE_ANSWER = {
+    "error": credential_proxy.AUDIT_REPORT_UNREADABLE_MESSAGE,
+    "code": credential_proxy.AUDIT_REPORT_UNREADABLE_CODE,
+}
+
+
+def _documents_that_are_not_utf8_text(document):
+    """One JSON document as stored bytes that are not UTF-8 text; the second holds its strings as plain ASCII."""
+    text = json.dumps(document)
+    return {
+        "UTF-16 with no byte order mark": text.encode("utf-16-le"),
+        "UTF-8 text after a byte that no UTF-8 has": b"\xff" + text.encode(),
+    }
 
 
 class ReadRedactionTest(RoutesTestCase):
@@ -379,6 +401,65 @@ class ReadRedactionTest(RoutesTestCase):
         status, answer = self.request("GET", f"{STREAM}/latest")
         self.assertEqual(200, status, answer)
         self.assertEqual(json.loads(stored), answer)
+
+    def test_a_report_that_the_redaction_cannot_process_is_a_502_with_no_content(self):
+        # A stand-in for the function raises: whatever makes it fail, the
+        # route answers on its own account and sends nothing of the store.
+        self.store.answer = (200, json.dumps({"summary": "a line of the stored report"}).encode())
+        failure = mock.patch.object(
+            credential_proxy, "redact_reply_body", side_effect=RuntimeError("the stand-in does not process this body")
+        )
+        with failure:
+            status, answer = self.request("GET", f"{STREAM}/latest", token=REPORT["token"])
+        self.assertEqual((502, credential_proxy.AUDIT_REPORT_UNREADABLE_CODE), (status, answer.get("code")), answer)
+        text = json.dumps(answer) + "\n".join(self.records)
+        self.assertNotIn("a line of the stored report", text)
+        # The exception type is in a line of its own; its message is in no line.
+        self.assertNotIn("the stand-in", text)
+        self.assertTrue(
+            any("audit-report answer unreadable type=RuntimeError" in record for record in self.records),
+            self.records,
+        )
+        self.assertTrue(
+            any(f"status=502 outcome={credential_proxy.AUDIT_REPORT_UNREADABLE_OUTCOME}" in r for r in self.records),
+            self.records,
+        )
+        self.assertFalse(any("outcome=relayed" in record for record in self.records), self.records)
+
+    def test_a_report_that_is_not_utf8_text_is_a_502_with_no_content_for_a_profile_caller(self):
+        # The redaction reads a stored report as UTF-8 text and decodes no
+        # other encoding: the route answers on its own account and sends
+        # nothing of the store. The second body holds the line as plain ASCII.
+        report = {"summary": "a line of the stored report"}
+        for name, stored in _documents_that_are_not_utf8_text(report).items():
+            with self.subTest(body=name):
+                self.records.clear()
+                self.store.answer = (200, stored)
+                self.assertEqual(
+                    (502, _UNREADABLE_ANSWER), self.request("GET", f"{STREAM}/latest", token=REPORT["token"])
+                )
+                self.assert_the_unreadable_records(report["summary"])
+                self.assertFalse(any("outcome=relayed" in record for record in self.records), self.records)
+        # The shell is no role of REDACTED_REPORT_READ_ROLES: its read is as stored.
+        self.authenticator.principal = self.shell
+        self.store.answer = (200, json.dumps(report).encode("utf-16-le"))
+        self.assertEqual((200, report), self.request("GET", f"{STREAM}/latest"))
+
+    def test_a_report_that_is_not_utf8_text_is_a_502_with_no_content_for_the_a2a_reports_role(self):
+        # The role is in REDACTED_REPORT_READ_ROLES and not in REDACTED_OUTPUT_ROLES.
+        report = {"summary": "a line of the stored report"}
+        self.authenticator.principal = credential_proxy.Principal(
+            workload="system:serviceaccount:kubeagents-system:platformagent-gateway", uid="gw-uid",
+            role=credential_proxy.CALLER_ROLE_A2A_REPORTS,
+        )
+        for name, stored in _documents_that_are_not_utf8_text(report).items():
+            with self.subTest(body=name):
+                self.records.clear()
+                self.store.answer = (200, stored)
+                self.assertEqual(
+                    (502, _UNREADABLE_ANSWER), self.request("GET", f"/v1/audit-reports/{AUDIT}/publish/runs/{RUN}")
+                )
+                self.assert_the_unreadable_records(report["summary"])
 
     def _a2a_reports_read(self, stored, writer):
         # The A2A gateway's relay posts the report to chat. A profile worker's
@@ -452,6 +533,23 @@ class RefusalTest(RoutesTestCase):
         trigger = task_credential.TaskTrigger(name=f"schedule/{OTHER_AUDIT}", origin="builtin", stream=OTHER_AUDIT)
         CredentialProxyHandler.profile_gate = _StandInGate("auditor", trigger)
         self.assert_refused(self.request("PUT", f"{STREAM}/runs/{RUN}", token="t"), credential_proxy.RULE_REPORT_TRIGGER_STREAM)
+
+    def test_a_canarys_envelope_is_stored_under_its_own_stream_never_its_audits(self):
+        # #8623: a canary of AUDIT runs on AUDIT-canary, and its envelope's
+        # audit_id is AUDIT. The stream a write lands on is the path's, held
+        # to the verified trigger's stream; the body's audit_id is never read,
+        # so a canary can't overwrite its audit's latest or ring.
+        canary = f"{AUDIT}-canary"
+        trigger = task_credential.TaskTrigger(name=f"schedule/{canary}", origin="builtin", stream=canary)
+        CredentialProxyHandler.profile_gate = _StandInGate("auditor", trigger)
+        body = json.dumps({"audit_id": AUDIT, "shadow": True, "shadow_stream": canary}).encode("utf-8")
+        for method, path in (("PUT", f"{STREAM}/runs/{RUN}"), ("PUT", f"{STREAM}/latest"), ("DELETE", f"{STREAM}/latest")):
+            with self.subTest(base=(method, path)):
+                self.assert_refused(self.request(method, path, token="t", body=body if method == "PUT" else None),
+                                    credential_proxy.RULE_REPORT_TRIGGER_STREAM)
+        path = f"/v1/audit-reports/{canary}/{GITOPS_KEY}/runs/{RUN}"
+        self.assert_relayed("PUT", path, self.request("PUT", path, token="t", body=body), body)
+        self.assertEqual([f"builtin-schedule:{canary}:task-1"], self.store.seen[-1]["writer"])
 
     def test_a_user_or_unknown_origin(self):
         # The verifier admits only builtin today (task_credential.TRIGGER_ORIGINS);
@@ -1702,87 +1800,255 @@ class RunStartRouteTest(RoutesTestCase):
         self.assertEqual(f"{listener['RUN_START_PREFIX']}{listener['_RUN_ID']}", cp._REPORT_RUN_START)
 
 
-class DeclaredRouteTest(RoutesTestCase):
-    """A run's declared-intent record (#7950): written only by a task whose credential names that run."""
+class _FakeDeclaredSearch:
+    """The broker's declared-intent search, as the handler calls it."""
 
-    RUN_TASK = "task-0123456789abcdef0123456789abcdef"
+    def __init__(self):
+        self.calls: list[tuple[str, str, str]] = []
+        self.record: dict | None = None
+        self.fails: Exception | None = None
+
+    def declared_intent_record(self, repository, audit_id, run_id):
+        self.calls.append((repository, audit_id, run_id))
+        if self.fails is not None:
+            raise self.fails
+        return self.record if self.record is not None else {
+            "run_id": run_id, "repo": repository, "searched": [f"{repository}@{'a' * 40}"],
+            "declarations": [], "paths": [], "computed_by": "broker",
+        }
+
+
+class DeclaredRouteTest(RoutesTestCase):
+    """A run's declared-intent record (#7950): computed by the broker, asked for only by the run."""
+
+    RUN_TASK = REPORT["claims"]["task"]
     DECLARED = f"{STREAM}/runs/declared-{RUN_TASK}"
+    MISSING = (404, b'{"status":"not_found"}')
 
     def setUp(self):
         super().setUp()
-        # The report-run fixture is a read-tier cluster task's credential.
-        self.set_gate("read")
+        self.addCleanup(
+            self._restore, "vcs", "vcs" in CredentialProxyHandler.__dict__, CredentialProxyHandler.__dict__.get("vcs")
+        )
+        self.search = _FakeDeclaredSearch()
+        CredentialProxyHandler.vcs = self.search
 
-    def test_the_named_runs_task_writes_its_record_unstamped_and_reads_it(self):
-        self.assertEqual({"task": self.RUN_TASK, "stream": AUDIT}, REPORT_RUN["claims"]["report_run"])
-        self.assert_relayed("PUT", self.DECLARED, self.request("PUT", self.DECLARED, token=REPORT_RUN["token"]), BODY)
-        self.assertEqual([], self.store.seen[-1]["writer"])
-        self.assert_relayed("GET", self.DECLARED, self.request("GET", self.DECLARED, token=REPORT_RUN["token"]))
+    def ask(self, path=None, token=None, body=b""):
+        return self.request("PUT", path or self.DECLARED, token=token or REPORT["token"], body=body)
 
-    def test_the_store_profile_list_is_not_asked(self):
-        # The report run is the authority: listing the searching task's
-        # profile would let all its tasks read every stream.
-        CredentialProxyHandler.report_profiles = frozenset()
-        self.assert_relayed("PUT", self.DECLARED, self.request("PUT", self.DECLARED, token=REPORT_RUN["token"]), BODY)
+    def expected(self, run_id=None):
+        return self.search.declared_intent_record("acme/gitops", AUDIT, run_id or self.RUN_TASK)
 
-    def test_the_named_runs_task_writes_nothing_else(self):
-        # No findings: no ring entry, no latest, no run-start record.
-        for method, path, rule in (
-            ("PUT", f"{STREAM}/runs/{RUN}", credential_proxy.RULE_REPORT_NO_TRIGGER),
-            ("PUT", f"{STREAM}/latest", credential_proxy.RULE_REPORT_NO_TRIGGER),
-            ("DELETE", f"{STREAM}/latest", credential_proxy.RULE_REPORT_NO_TRIGGER),
-            ("PUT", f"{STREAM}/runs/started-task-1", credential_proxy.RULE_REPORT_NO_TRIGGER),
-            ("PUT", f"{STREAM}/runs/started-{self.RUN_TASK}", credential_proxy.RULE_REPORT_NO_TRIGGER),
-        ):
-            with self.subTest(method=method, path=path):
-                self.assert_refused(self.request(method, path, token=REPORT_RUN["token"]), rule)
+    def test_the_run_asks_and_the_broker_searches_and_stores_once(self):
+        self.store.queue = [self.MISSING]
+        status, answer = self.ask()
+        self.assertEqual(200, status, answer)
+        record = self.expected()
+        self.search.calls.pop()
+        self.assertEqual(record, answer)
+        self.assertEqual([("acme/gitops", AUDIT, self.RUN_TASK)], self.search.calls)
+        self.assertEqual(["GET", "PUT"], [seen["method"] for seen in self.store.seen])
+        put = self.store.seen[-1]
+        self.assertEqual(self.DECLARED, put["path"])
+        self.assertEqual(record, json.loads(put["body"]))
+        self.assertEqual([], put["writer"])
+
+    def test_a_stored_record_is_the_answer_and_nothing_is_searched(self):
+        stored = json.dumps({"run_id": self.RUN_TASK, "searched": []}).encode("utf-8")
+        self.store.queue = [(200, stored)]
+        status, answer = self.ask()
+        self.assertEqual((200, json.loads(stored)), (status, answer))
+        self.assertEqual([], self.search.calls)
+        self.assertEqual(["GET"], [seen["method"] for seen in self.store.seen])
+
+    def test_a_record_that_the_redaction_cannot_process_is_a_502_with_no_content(self):
+        # A stand-in for the function raises: the route answers on its own
+        # account and sends nothing of the record.
+        stored = json.dumps({"run_id": self.RUN_TASK, "searched": [], "note": "a note of the run"}).encode("utf-8")
+        self.store.queue = [(200, stored)]
+        failure = mock.patch.object(
+            credential_proxy, "redact_reply_body", side_effect=RuntimeError("the stand-in does not process this body")
+        )
+        with failure:
+            status, answer = self.ask()
+        self.assertEqual((502, credential_proxy.AUDIT_REPORT_UNREADABLE_CODE), (status, answer.get("code")), answer)
+        text = json.dumps(answer) + "\n".join(self.records)
+        self.assertNotIn("a note of the run", text)
+        self.assertNotIn("the stand-in", text)
+        self.assertTrue(
+            any("audit-report answer unreadable type=RuntimeError" in record for record in self.records),
+            self.records,
+        )
+        self.assertTrue(
+            any(f"status=502 outcome={credential_proxy.AUDIT_REPORT_UNREADABLE_OUTCOME}" in r for r in self.records),
+            self.records,
+        )
+
+    def test_a_stored_record_that_is_not_utf8_text_is_a_502_with_no_content(self):
+        # The redaction reads a stored record as UTF-8 text and decodes no
+        # other encoding: the route answers on its own account and sends
+        # nothing of the record. The second body holds the note as plain ASCII.
+        record = {"run_id": self.RUN_TASK, "searched": [], "note": "a note of the run"}
+        for name, stored in _documents_that_are_not_utf8_text(record).items():
+            with self.subTest(body=name):
+                self.records.clear()
+                self.store.queue = [(200, stored)]
+                self.assertEqual((502, _UNREADABLE_ANSWER), self.ask())
+                self.assert_the_unreadable_records(record["note"])
+                self.assertFalse(any("outcome=declared-existing" in line for line in self.records), self.records)
+        # The same record in UTF-8 is the answer.
+        self.records.clear()
+        self.store.queue = [(200, json.dumps(record).encode("utf-8"))]
+        self.assertEqual((200, record), self.ask())
+
+    def test_a_body_is_refused_before_anything_is_read(self):
+        for body in (BODY, b"{}", b" "):
+            with self.subTest(body=body):
+                self.assert_refused(self.ask(body=body), status=400, code="DECLARED_INTENT_BODY_REFUSED")
+                self.assertEqual([], self.search.calls)
+
+    def test_a_failed_search_stores_nothing(self):
+        self.store.queue = [self.MISSING]
+        self.search.fails = RuntimeError("https://token@example.invalid/acme/gitops")
+        status, answer = self.ask()
+        self.assertEqual(502, status, answer)
+        self.assertEqual("DECLARED_INTENT_SEARCH_FAILED", answer.get("code"))
+        self.assertNotIn("example.invalid", json.dumps(answer) + "\n".join(self.records))
+        self.assertEqual(["GET"], [seen["method"] for seen in self.store.seen])
+
+    def test_a_record_over_the_cap_stores_nothing(self):
+        self.store.queue = [self.MISSING]
+        self.search.record = {"run_id": self.RUN_TASK, "pad": "x" * credential_proxy.REPORT_DECLARED_MAX_BYTES}
+        status, answer = self.ask()
+        self.assertEqual((413, "DECLARED_INTENT_TOO_LARGE"), (status, answer.get("code")))
+        self.assertEqual(["GET"], [seen["method"] for seen in self.store.seen])
+
+    def test_the_cap_is_the_listeners(self):
+        tree = ast.parse(LISTENER_PATH.read_text(encoding="utf-8"))
+        node = next(
+            n for n in tree.body if isinstance(n, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "DECLARED_MAX_BYTES" for t in n.targets)
+        )
+        self.assertEqual(credential_proxy.REPORT_DECLARED_MAX_BYTES, eval(compile(ast.Expression(node.value), "cap", "eval")))
+
+    def test_a_publish_repository_that_changed_under_the_key_is_not_searched(self):
+        self.store.queue = [self.MISSING]
+        with mock.patch.object(credential_proxy, "report_publish_repository", return_value="acme/terraform"):
+            status, answer = self.ask()
+        self.assertEqual((503, "GITOPS_REPO_UNAVAILABLE"), (status, answer.get("code")))
+        self.assertEqual([], self.search.calls)
+        self.assertEqual(["GET"], [seen["method"] for seen in self.store.seen])
+
+    def test_concurrent_requests_search_once(self):
+        stored = json.dumps({"run_id": self.RUN_TASK, "searched": ["first"]}).encode("utf-8")
+        self.store.queue = [self.MISSING, (204, b""), (200, stored)]
+        entered, release = threading.Event(), threading.Event()
+        original = self.search.declared_intent_record
+
+        def slow(*args):
+            entered.set()
+            release.wait(10)
+            return original(*args)
+
+        self.search.declared_intent_record = slow
+        answers = []
+        first = threading.Thread(target=lambda: answers.append(self.ask()))
+        first.start()
+        self.assertTrue(entered.wait(10))
+        second = threading.Thread(target=lambda: answers.append(self.ask()))
+        second.start()
+        time.sleep(0.3)
+        self.assertEqual(["GET"], [seen["method"] for seen in self.store.seen], "the second request did not wait")
+        release.set()
+        first.join(10)
+        second.join(10)
+        self.assertEqual(1, len(self.search.calls))
+        self.assertEqual(["GET", "PUT", "GET"], [seen["method"] for seen in self.store.seen])
+        self.assertEqual([200, 200], sorted(status for status, _ in answers))
+        # The answer is written inside the lock, so the handler threads may
+        # still be leaving it when the clients have read theirs.
+        deadline = time.monotonic() + 10
+        while credential_proxy._declared_record_locks and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual({}, credential_proxy._declared_record_locks)
+
+    def test_the_searchs_log_lines_reach_the_broker_log_sanitised(self):
+        import declared_intent_search
+
+        self.addCleanup(declared_intent_search.set_log, None)
+        self.store.queue = [self.MISSING]
+        self.search.fails = None
+        original = self.search.declared_intent_record
+
+        def logs(*args):
+            declared_intent_search.log("knowledge/a.md\nFORGED broker line")
+            return original(*args)
+
+        self.search.declared_intent_record = logs
+        self.assertEqual(200, self.ask()[0])
+        line = next(r for r in self.records if "declared-intent search:" in r)
+        self.assertNotIn("\n", line)
+        self.assertNotIn("FORGED broker line\n", "\n".join(self.records))
+
+    def test_a_record_stored_first_by_another_request_is_the_answer(self):
+        stored = json.dumps({"run_id": self.RUN_TASK, "searched": ["first"]}).encode("utf-8")
+        self.store.queue = [self.MISSING, (409, b'{"error":"exists"}'), (200, stored)]
+        status, answer = self.ask()
+        self.assertEqual((200, json.loads(stored)), (status, answer))
+        self.assertEqual(["GET", "PUT", "GET"], [seen["method"] for seen in self.store.seen])
+
+    def test_an_install_with_no_repository_has_nothing_searched(self):
+        self.set_gitops([], None)
+        self.store.queue = [self.MISSING]
+        path = f"{NO_FORGE_STREAM}/runs/declared-{self.RUN_TASK}"
+        status, answer = self.ask(path)
+        self.assertEqual((409, "DECLARED_INTENT_NO_REPOSITORY"), (status, answer.get("code")))
+        self.assertEqual([], self.search.calls)
+
+    def test_the_run_reads_its_record_back(self):
+        self.assert_relayed("GET", self.DECLARED, self.request("GET", self.DECLARED, token=REPORT["token"]))
 
     def test_another_runs_or_streams_record_is_refused(self):
         for path, rule in (
-            (f"{STREAM}/runs/declared-task-1", credential_proxy.RULE_REPORT_DECLARED_RUN),
-            (f"{STREAM}/runs/declared-task-0123456789abcdef0123456789abcdee", credential_proxy.RULE_REPORT_DECLARED_RUN),
+            (f"{STREAM}/runs/declared-task-2", credential_proxy.RULE_REPORT_DECLARED_RUN),
             (f"{STREAM}/runs/declared-{self.RUN_TASK}x", credential_proxy.RULE_REPORT_DECLARED_RUN),
-            (f"/v1/audit-reports/{OTHER_AUDIT}/{GITOPS_KEY}/runs/declared-{self.RUN_TASK}", credential_proxy.RULE_REPORT_DECLARED_STREAM),
-            (f"/v1/audit-reports/{AUDIT}-shadow/{GITOPS_KEY}/runs/declared-{self.RUN_TASK}", credential_proxy.RULE_REPORT_DECLARED_STREAM),
+            (f"/v1/audit-reports/{OTHER_AUDIT}/{GITOPS_KEY}/runs/declared-{self.RUN_TASK}", credential_proxy.RULE_REPORT_TRIGGER_STREAM),
+            (f"/v1/audit-reports/{AUDIT}-shadow/{GITOPS_KEY}/runs/declared-{self.RUN_TASK}", credential_proxy.RULE_REPORT_TRIGGER_STREAM),
         ):
             with self.subTest(path=path):
-                self.assert_refused(self.request("PUT", path, token=REPORT_RUN["token"]), rule)
+                self.assert_refused(self.ask(path), rule)
+        self.assertEqual([], self.search.calls)
 
     def test_another_repository_key_is_refused(self):
         for key in ("acme%2Fterraform", "no_forge%2Flocal", "Acme%2Fgitops"):
             with self.subTest(key=key):
                 path = f"/v1/audit-reports/{AUDIT}/{key}/runs/declared-{self.RUN_TASK}"
-                self.assert_refused(
-                    self.request("PUT", path, token=REPORT_RUN["token"]), credential_proxy.RULE_REPORT_REPOSITORY_KEY
-                )
+                self.assert_refused(self.ask(path), credential_proxy.RULE_REPORT_REPOSITORY_KEY)
 
-    def test_no_credential_without_a_report_run_writes_one(self):
-        # The run itself (its report credential and trigger), a cluster task
-        # under a schedule's trigger, and a task with neither: none names a
-        # report run, so none writes the record, though each may read it.
-        own = f"{STREAM}/runs/declared-task-1"
-        for tier, case in (("unattended", REPORT), ("read", TARGETED_SCHEDULE), ("read", VALID)):
-            with self.subTest(case=case["name"]):
-                self.set_gate(tier)
-                self.store.seen.clear()
-                self.assert_refused(self.request("PUT", own, token=case["token"]), credential_proxy.RULE_REPORT_DECLARED_NO_RUN)
-        self.set_gate("unattended")
-        self.assert_relayed("GET", own, self.request("GET", own, token=REPORT["token"]))
+    def test_only_the_run_asks(self):
+        # A task with no schedule trigger, or a profile the store does not
+        # list, is not the run.
+        self.set_gate("read")
+        CredentialProxyHandler.report_profiles = frozenset()
+        self.assert_refused(self.ask(token=VALID["token"]), credential_proxy.RULE_REPORT_PROFILE)
+        CredentialProxyHandler.report_profiles = frozenset({"auditor"})
+        self.assert_refused(self.ask(token=VALID["token"]), credential_proxy.RULE_REPORT_NO_TRIGGER)
+        self.assertEqual([], self.search.calls)
 
-    def test_the_shell_and_the_a2a_reader_write_none(self):
+    def test_the_shell_and_the_a2a_reader_ask_for_none(self):
         self.authenticator.principal = self.shell
-        self.assert_refused(self.request("PUT", self.DECLARED), credential_proxy.RULE_REPORT_DECLARED_ROLE)
+        self.assert_refused(self.request("PUT", self.DECLARED, body=b""), credential_proxy.RULE_REPORT_DECLARED_ROLE)
         self.assert_relayed("GET", self.DECLARED, self.request("GET", self.DECLARED))
         self.store.seen.clear()
         self.authenticator.principal = credential_proxy.Principal(
             workload="system:serviceaccount:kubeagents-system:platformagent-gateway", uid="gw-uid",
             role=credential_proxy.CALLER_ROLE_A2A_REPORTS,
         )
-        self.assert_refused(self.request("PUT", self.DECLARED), credential_proxy.RULE_REPORT_DECLARED_ROLE)
+        self.assert_refused(self.request("PUT", self.DECLARED, body=b""), credential_proxy.RULE_REPORT_DECLARED_ROLE)
         self.assert_refused(self.request("GET", self.DECLARED), credential_proxy.RULE_REPORT_A2A_REPORTS_ROUTE)
 
-    def test_a_profile_caller_with_no_credential_writes_none(self):
-        self.assert_refused(self.request("PUT", self.DECLARED), credential_proxy.RULE_REPORT_NO_TASK)
+    def test_a_profile_caller_with_no_credential_asks_for_none(self):
+        self.assert_refused(self.request("PUT", self.DECLARED, body=b""), credential_proxy.RULE_REPORT_NO_TASK)
 
     def test_every_other_shape_of_the_name_is_no_route(self):
         self.authenticator.principal = self.shell
@@ -1801,26 +2067,33 @@ class DeclaredRouteTest(RoutesTestCase):
 
     def test_the_rule_stands_on_its_own(self):
         cp = credential_proxy
-        run = task_credential.TaskReportRun(self.RUN_TASK, AUDIT)
-        task = types.SimpleNamespace(report_run=run)
-        name = f"declared-{self.RUN_TASK}"
-        self.assertIsNone(cp.report_declared_permitted(cp.CALLER_ROLE_PROFILE, task, AUDIT, GITOPS_KEY, name, GITOPS_KEY))
-        # An install with no forge writes under the no-forge key alone.
-        self.assertIsNone(cp.report_declared_permitted(cp.CALLER_ROLE_PROFILE, task, AUDIT, cp.REPORT_NO_FORGE_STORE_KEY, name, None))
-        for args, rule in (
-            ((cp.CALLER_ROLE_SHELL, task, AUDIT, GITOPS_KEY, name, GITOPS_KEY), cp.RULE_REPORT_DECLARED_ROLE),
-            ((cp.CALLER_ROLE_PROFILE, None, AUDIT, GITOPS_KEY, name, GITOPS_KEY), cp.RULE_REPORT_NO_TASK),
-            ((cp.CALLER_ROLE_PROFILE, types.SimpleNamespace(report_run=None), AUDIT, GITOPS_KEY, name, GITOPS_KEY),
-             cp.RULE_REPORT_DECLARED_NO_RUN),
-            ((cp.CALLER_ROLE_PROFILE, types.SimpleNamespace(report_run=types.SimpleNamespace(task=self.RUN_TASK, stream=None)),
-              AUDIT, GITOPS_KEY, name, GITOPS_KEY), cp.RULE_REPORT_DECLARED_STREAM),
-            ((cp.CALLER_ROLE_PROFILE, types.SimpleNamespace(report_run=types.SimpleNamespace(task="", stream=AUDIT)),
-              AUDIT, GITOPS_KEY, "declared-", GITOPS_KEY), cp.RULE_REPORT_DECLARED_RUN),
-            ((cp.CALLER_ROLE_PROFILE, task, AUDIT, GITOPS_KEY, name, None), cp.RULE_REPORT_REPOSITORY_KEY),
-            ((cp.CALLER_ROLE_PROFILE, task, AUDIT, None, name, GITOPS_KEY), cp.RULE_REPORT_REPOSITORY_KEY),
+        trigger = task_credential.TaskTrigger(name=f"schedule/{AUDIT}", origin="builtin", stream=AUDIT)
+        task = types.SimpleNamespace(task="task-9", trigger=trigger)
+        name = "declared-task-9"
+        listed = frozenset({"auditor"})
+
+        def rule(role=cp.CALLER_ROLE_PROFILE, profile="auditor", task=task, audit=AUDIT, key=GITOPS_KEY,
+                 run=name, gitops=GITOPS_KEY, allowlist=listed):
+            return cp.report_declared_permitted(role, profile, task, audit, key, run, gitops, allowlist)
+
+        self.assertIsNone(rule())
+        # An install with no forge asks under the no-forge key alone.
+        self.assertIsNone(rule(key=cp.REPORT_NO_FORGE_STORE_KEY, gitops=None))
+        for kwargs, want in (
+            ({"role": cp.CALLER_ROLE_SHELL}, cp.RULE_REPORT_DECLARED_ROLE),
+            ({"role": cp.CALLER_ROLE_A2A_REPORTS}, cp.RULE_REPORT_DECLARED_ROLE),
+            ({"task": None}, cp.RULE_REPORT_NO_TASK),
+            ({"allowlist": frozenset()}, cp.RULE_REPORT_PROFILE),
+            ({"task": types.SimpleNamespace(task="task-9", trigger=None)}, cp.RULE_REPORT_NO_TRIGGER),
+            ({"audit": OTHER_AUDIT}, cp.RULE_REPORT_TRIGGER_STREAM),
+            ({"run": "declared-task-8"}, cp.RULE_REPORT_DECLARED_RUN),
+            ({"run": "declared-"}, cp.RULE_REPORT_DECLARED_RUN),
+            ({"task": types.SimpleNamespace(task="", trigger=trigger), "run": "declared-"}, cp.RULE_REPORT_DECLARED_RUN),
+            ({"gitops": None}, cp.RULE_REPORT_REPOSITORY_KEY),
+            ({"key": None}, cp.RULE_REPORT_REPOSITORY_KEY),
         ):
-            with self.subTest(args=args):
-                self.assertEqual(rule, cp.report_declared_permitted(*args))
+            with self.subTest(kwargs=kwargs):
+                self.assertEqual(want, rule(**kwargs))
 
     def test_the_route_kind_and_the_listeners_name(self):
         cp = credential_proxy

@@ -335,6 +335,15 @@ def read_record(audit_id: str, scratch_dir: str | os.PathLike | None = None) -> 
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+    return usable_record(data, audit_id)
+
+
+def usable_record(data: object, audit_id: str) -> dict | None:
+    """`data` when it is a usable record of `audit_id`'s last scheduled run, else None.
+
+    The checks `read_record` applies to the scratch file, for a record read
+    from elsewhere: a profile run's carry (#7466).
+    """
     if not isinstance(data, dict) or data.get(RECORD_AUDIT_KEY) != audit_id:
         return None
     if not isinstance(data.get(RECORD_DIGEST_KEY), str) or not data[RECORD_DIGEST_KEY]:

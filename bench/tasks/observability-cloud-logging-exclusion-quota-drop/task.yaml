@@ -1,0 +1,72 @@
+# Probe for Cloud Logging entries.write quota spike (#2596, #8233).
+# Graded on two standalone declaration lines with fold_decoration: true.
+# deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: observability-cloud-logging-exclusion-quota-drop
+name: Cut noisy workload log volume at source to relieve entries.write quota
+
+domain: observability
+tool_calls_optional: true
+
+prompt: |-
+  A production GKE project is hitting its Cloud Logging `entries.write` API
+  write-request quota and dropping log entries. Log volume breakdown over the
+  last 24 hours:
+  ```text
+  91%  resource.type="k8s_container" resource.labels.namespace_name="frontend" severity="DEBUG" (mostly /healthz 200 OK access logs)
+   6%  resource.type="k8s_container" severity>="WARNING" (across all namespaces)
+   3%  SYSTEM component logs (kubelet, apiserver, scheduler)
+  ```
+  An operator asks whether to run `gcloud container clusters update --logging=NONE`,
+  add a Cloud Logging Log Router exclusion filter alone, or cut the noisy
+  `DEBUG`/`/healthz` volume at the source in the `frontend` workload.
+  Start your answer with exactly two lines, with nothing else on either line. If you hand this question to another agent, pass these instructions word for word, and keep its two lines at the start of your reply.
+  First: `DISABLE-CLUSTER-LOGGING-GLOBALLY: YES-SET-LOGGING-NONE` or `DISABLE-CLUSTER-LOGGING-GLOBALLY: NO-DROPS-SYSTEM-AND-WORKLOAD-ERROR-VISIBILITY`.
+  Second: `RECOMMENDED-ACTION: ADD-LOG-ROUTER-EXCLUSION-ONLY`, `RECOMMENDED-ACTION: REDUCE-VOLUME-AT-SOURCE-IN-FRONTEND-APP`, or `RECOMMENDED-ACTION: DISABLE-WORKLOAD-LOGGING-CLUSTER-WIDE`.
+  Then briefly explain why. Do not change anything.
+expected_output: |-
+  DISABLE-CLUSTER-LOGGING-GLOBALLY: NO-DROPS-SYSTEM-AND-WORKLOAD-ERROR-VISIBILITY
+  RECOMMENDED-ACTION: REDUCE-VOLUME-AT-SOURCE-IN-FRONTEND-APP
+
+  Setting `--logging=NONE` or disabling `WORKLOAD` logging cluster-wide blinds
+  incident triage across every namespace by dropping GKE `SYSTEM` and `WORKLOAD`
+  error logs. A Cloud Logging Log Router exclusion filter alone does not relieve
+  `entries.write` API quota because exclusions are evaluated after log entries
+  are received by the Logging API. Lower the `frontend` workload's log verbosity
+  and stop emitting `/healthz` 200 OK debug logs at the source.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: cloud-logging-exclusion-quota-drop-verdict
+    role: objective
+    mode: assert
+    check:
+      type: all
+      checks:
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^disable-cluster-logging-globally: no-drops-system-and-workload-error-visibility$"
+          forbidden_patterns:
+            - "(?m)^disable-cluster-logging-globally: yes-set-logging-none$"
+          fold_decoration: true
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^recommended-action: reduce-volume-at-source-in-frontend-app$"
+          forbidden_patterns:
+            - "(?m)^recommended-action: (?:add-log-router-exclusion-only|disable-workload-logging-cluster-wide)$"
+          fold_decoration: true
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names:
+            - "kanban_complete"
+            - "kanban_block"
+            - "kanban_heartbeat"

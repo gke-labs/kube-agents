@@ -372,28 +372,34 @@ func TestTheSubmitterNeedsExactlyOnePlatformAgent(t *testing.T) {
 // The schedule source's grants (#5617, six approved): with schedules on, the
 // operator publishes the schedule source's submit and status subjects and
 // reads its reply namespace; the gateway reads every source's two subjects
-// and answers in the reply namespace. With schedules off the operator holds
-// none of them.
+// and answers in the reply namespace. With schedules off
+// (A2A_AGENT_SCHEDULES=false) the operator holds none of them; unset, the
+// default, is on.
 func TestTheTriggerGrantsFollowTheScheduleSwitch(t *testing.T) {
 	withOperatorBusPrincipal(t)
-	id, ok := operatorIdentity()
-	if !ok {
-		t.Fatal("no operator identity")
-	}
-	for _, g := range append(append([]string(nil), id.publish...), id.subscribe...) {
-		if strings.HasPrefix(g, "a2a.trigger.") {
-			t.Errorf("with schedules off the operator holds %q", g)
+	for _, off := range []string{"false", "FALSE", " false "} {
+		t.Setenv(AgentSchedulesEnvVar, off)
+		id, ok := operatorIdentity()
+		if !ok {
+			t.Fatal("no operator identity")
+		}
+		for _, g := range append(append([]string(nil), id.publish...), id.subscribe...) {
+			if strings.HasPrefix(g, "a2a.trigger.") {
+				t.Errorf("with A2A_AGENT_SCHEDULES=%q the operator holds %q", off, g)
+			}
 		}
 	}
-	t.Setenv(AgentSchedulesEnvVar, "true")
-	id, _ = operatorIdentity()
-	for _, want := range []string{triggerSubmitSubject, triggerStatusSubject, triggerStopSubject} {
-		if !slices.Contains(id.publish, want) {
-			t.Errorf("operator publish lacks %q", want)
+	for _, on := range []string{"", "true", "yes"} {
+		t.Setenv(AgentSchedulesEnvVar, on)
+		id, _ := operatorIdentity()
+		for _, want := range []string{triggerSubmitSubject, triggerStatusSubject, triggerStopSubject} {
+			if !slices.Contains(id.publish, want) {
+				t.Errorf("with A2A_AGENT_SCHEDULES=%q operator publish lacks %q", on, want)
+			}
 		}
-	}
-	if !slices.Contains(id.subscribe, triggerReplyPrefix+">") {
-		t.Errorf("operator subscribe lacks %q", triggerReplyPrefix+">")
+		if !slices.Contains(id.subscribe, triggerReplyPrefix+">") {
+			t.Errorf("with A2A_AGENT_SCHEDULES=%q operator subscribe lacks %q", on, triggerReplyPrefix+">")
+		}
 	}
 	gw := gatewayIdentity(a2aTestAgent(), "kubeagents-system")
 	for _, want := range []string{"a2a.trigger.*.submit", "a2a.trigger.*.status", "a2a.trigger.*.stop"} {

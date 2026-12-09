@@ -183,8 +183,9 @@ func TestALiteralCAVariableDoesNotReplaceTheBundle(t *testing.T) {
 }
 
 // The exec tier runs the brokered commands and keeps the proxy variables, so
-// it keeps the bundle too: the one Secret volume it does not drop, the file's
-// volume, the init container and the five variables.
+// it keeps the bundle too: a Secret volume it does not drop (the other is the
+// profile identity map's, which holds no credential), the file's volume, the
+// init container and the five variables.
 func TestTheExecTierKeepsTheBundleAndNoOtherSecretVolume(t *testing.T) {
 	agent := withOutboundCA(execTierTestAgent(ptr.To(int32(2))))
 	broker := buildCredentialProxyDeployment(agent, brokerTestPolicyHash)
@@ -192,7 +193,7 @@ func TestTheExecTierKeepsTheBundleAndNoOtherSecretVolume(t *testing.T) {
 
 	assertOutboundCASecretVolume(t, "exec tier", spec.Volumes)
 	for _, v := range spec.Volumes {
-		if volumeHoldsSecret(v) && v.Name != "outbound-ca" {
+		if volumeHoldsSecret(v) && v.Name != "outbound-ca" && v.Name != profileIdentitiesVolumeName {
 			t.Errorf("the exec tier keeps the Secret volume %s", v.Name)
 		}
 	}
@@ -216,10 +217,10 @@ func TestTheExecTierKeepsTheBundleAndNoOtherSecretVolume(t *testing.T) {
 		}
 	}
 
-	// Without a bundle the tier drops every Secret volume, as before.
+	// Without a bundle the tier drops every other Secret volume, as before.
 	plain := execTierTestAgent(ptr.To(int32(2)))
 	for _, v := range buildCredentialProxyExecTierDeployment(plain, buildCredentialProxyDeployment(plain, brokerTestPolicyHash)).Spec.Template.Spec.Volumes {
-		if volumeHoldsSecret(v) {
+		if volumeHoldsSecret(v) && v.Name != profileIdentitiesVolumeName {
 			t.Errorf("with no bundle the exec tier keeps the Secret volume %s", v.Name)
 		}
 	}
