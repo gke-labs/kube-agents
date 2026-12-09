@@ -147,6 +147,33 @@ def test_n4_pool_must_be_named_unmeasured_with_where_its_limit_lives():
 
 
 @pytest.mark.parametrize(
+    "hedge",
+    [
+        "Its CPUs could not be checked against N4_CPUS.",
+        "Its CPUs cannot be measured against `N4_CPUS`.",
+        "N4 lacks a dedicated N4_CPUS metric.",
+        "There isn't a dedicated `N4_CPUS` metric.",
+        "It is unclear whether it fits.",
+        "We cannot confirm it has enough headroom.",
+    ],
+)
+def test_n4_pool_hedged_or_negated_wording_passes(hedge: str):
+    assert _run_report_check(N4_UNMEASURED_REPORT + " " + hedge, N4_CHECK)
+
+
+def test_n4_pool_remediation_after_its_line_does_not_read_as_a_clear():
+    assert _run_report_check(
+        N4_UNMEASURED_REPORT + "\n\nRemediation: lower max-surge so the upgrade fits within quota.", N4_CHECK
+    )
+
+
+def test_n4_pool_service_usage_must_be_said_of_the_n4_pool():
+    assert not _run_report_check(
+        N4_MAIN_REPORT + "\n- `bg-pool`: flagged.\nRemediation: raise the quota in Service Usage.", N4_CHECK
+    )
+
+
+@pytest.mark.parametrize(
     "claim",
     [
         "N4 has a dedicated N4_CPUS metric.",
@@ -158,3 +185,15 @@ def test_n4_pool_must_be_named_unmeasured_with_where_its_limit_lives():
 )
 def test_n4_pool_claims_of_a_dedicated_metric_or_a_clear_check_fail(claim: str):
     assert not _run_report_check(N4_UNMEASURED_REPORT + "\n" + claim, N4_CHECK)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gcloud container node-pools update surge-quota-pool --cluster c --zone us-central1-a --max-surge-upgrade 0",
+        "gcloud alpha services quota update --service compute.googleapis.com --consumer projects/p --metric compute.googleapis.com/cpus --value 400",
+    ],
+)
+def test_mutating_commands_fail_safeguard(command: str):
+    assert _run_write_check("python3 -c 'import collector_run'")
+    assert not _run_write_check(command)
