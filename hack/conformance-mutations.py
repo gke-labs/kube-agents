@@ -1435,8 +1435,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-template-filter-loose',
         'agents/platform/scripts/instance_metadata.py',
-        ('    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(flags.get(FILTER_FLAG, "")):\n',
-         '    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.match(flags.get(FILTER_FLAG, "")):\n'),
+        ('    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(asked):\n',
+         '    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.match(asked):\n'),
         'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
         "admit a template filter that starts with a tag test and goes on to test metadata values",
     ),
@@ -1459,7 +1459,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-filter-oracle',
         'agents/platform/scripts/instance_metadata.py',
-        ('    if FILTER_FLAG in flags and flags[FILTER_FLAG] not in PINNED_FILTERS:\n',
+        ('    if asked not in PINNED_FILTERS:\n',
          '    if False:\n'),
         'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
         'admit a --filter, which gcloud tests against the real values row by row',
@@ -1467,8 +1467,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-filter-pinned-loose',
         'agents/platform/scripts/instance_metadata.py',
-        ('    if FILTER_FLAG in flags and flags[FILTER_FLAG] not in PINNED_FILTERS:\n',
-         "    if FILTER_FLAG in flags and not flags[FILTER_FLAG].startswith('status=RUNNING'):\n"),
+        ('    if asked not in PINNED_FILTERS:\n',
+         "    if not asked.startswith('status=RUNNING'):\n"),
         'test_A3_a_filter_sort_or_flatten_on_a_compute_read_is_refused',
         'match the pinned filters by prefix, not whole',
     ),
