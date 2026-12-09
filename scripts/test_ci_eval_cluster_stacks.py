@@ -26,10 +26,6 @@ TASKS_DIR = BENCH_DIR / "tasks"
 OWN_CLUSTER_CASES = {"tpu-nap-limit-unset", "nap-multifamily-node-affinity"}
 # The case whose stack creates a cluster only when no seeded cluster is reused.
 REUSING_CASE = "gpu-stress-test-diagnosis"
-STACK_LINE = re.compile(r"^\s*stack:\s*[\"']?([^\"'\s]+)", re.M)
-# An independent statement of what creates a cluster, for the shell to agree with.
-CLUSTER_RESOURCE = re.compile(r'^resource\s+"google_container_cluster"', re.M)
-CLUSTER_MODULE = re.compile(r'^\s*source\s*=\s*"(\.\./)+modules/cluster"', re.M)
 # The case stacks that reach Google Cloud and create no cluster. A stack that
 # reaches it is either on this list or matches the cluster rule, so a form of
 # cluster creation the rule does not read fails here until it is classified.
@@ -70,12 +66,13 @@ def block(start: str, end: str) -> str:
 
 def registered_stacks() -> dict[str, str]:
     """Every registered case with a stack: case id -> stack."""
-    out = {}
-    for case in eval_rosters.presubmit_cases() + eval_rosters.nightly_cases():
-        match = STACK_LINE.search((TASKS_DIR / case / "task.yaml").read_text(encoding="utf-8"))
-        if match:
-            out[case] = match.group(1)
-    return out
+    cases = eval_rosters.presubmit_cases() + eval_rosters.nightly_cases()
+    return {c: eval_rosters.task_stack(c) for c in cases if eval_rosters.task_stack(c)}
+
+
+def creates_cluster(stack: str, reuse: bool) -> bool:
+    """The Python reading (scripts/eval_rosters.py) the shell must agree with."""
+    return eval_rosters.stack_creates_cluster(stack, reuse=reuse)
 
 
 def stack_text(stack_dir: pathlib.Path, seen: set | None = None) -> str:
@@ -94,11 +91,6 @@ def stack_text(stack_dir: pathlib.Path, seen: set | None = None) -> str:
 
 def reaches_google(stack_dir: pathlib.Path) -> bool:
     return bool(REACHES_GOOGLE.search(stack_text(stack_dir)))
-
-
-def creates_cluster(stack: str, reuse: bool) -> bool:
-    text = "".join(p.read_text(encoding="utf-8") for p in sorted((TF_ROOT / stack).glob("*.tf")))
-    return bool(CLUSTER_RESOURCE.search(text)) or (not reuse and bool(CLUSTER_MODULE.search(text)))
 
 
 def shell_cluster_names(cases: list[str], reuse: str) -> list[str]:
@@ -254,6 +246,30 @@ class ExitTrapTest(unittest.TestCase):
 
     def test_before_the_cluster_phase_the_trap_takes_only_the_usual_log(self):
         self.assertEqual(self.trap_calls(""), ["GATEWAY"])
+
+    def phase_then_exit(self, launch: str) -> list[str]:
+        """The real phase-3 block, then the real EXIT trap, with `launch` as launch_units."""
+        body = "\n".join(
+            ["%s() { :; }" % name for name in TRAP_CALLEES]
+            + [
+                'collect_gateway_log() { echo GATEWAY; }',
+                'collect_cluster_phase_gateway_log() { echo PHASE3; }',
+                f"launch_units() {{ {launch}; }}",
+                "CLUSTER_TOTAL=3 CLUSTER_STACK_NAMES=c",
+                lifted("profile_and_dump_on_exit"),
+                "trap profile_and_dump_on_exit EXIT",
+                block("# Phase 3, last", "\nstop_chain_audits_watch\n"),
+            ]
+        )
+        proc = subprocess.run(["bash", "-c", body], capture_output=True, text=True, check=False)
+        return [w for w in proc.stdout.split() if w in ("PHASE3", "GATEWAY")]
+
+    def test_a_normal_exit_after_the_phase_does_not_collect_it_again(self):
+        self.assertEqual(self.phase_then_exit(":"), ["PHASE3", "GATEWAY"])
+
+    def test_a_kill_mid_phase_still_collects_it(self):
+        # The kill lands before the in-phase collection, so PHASE3 is the trap's.
+        self.assertEqual(self.phase_then_exit("exit 143"), ["PHASE3", "GATEWAY"])
 
     def test_the_flag_is_set_before_the_phase_launches(self):
         text = SCRIPT.read_text(encoding="utf-8")

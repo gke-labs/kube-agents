@@ -6978,11 +6978,13 @@ done
 # Phase 3, last: the cases whose stack creates a GKE cluster (unit_phase).
 if [ "${CLUSTER_TOTAL}" -gt 0 ]; then
   echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${CLUSTER_TOTAL} unit(s) of the cases whose stack creates a GKE cluster (${CLUSTER_STACK_NAMES})"
-  # Read by the EXIT trap, so a run killed mid-phase still keeps the log.
+  # Read by the EXIT trap, so a run killed mid-phase still keeps the log;
+  # cleared once the phase's own copy is taken, so a normal exit keeps it.
   CLUSTER_PHASE_STARTED=1
   launch_units "${UNIT_QUEUE_CLUSTER}" "${EVAL_TASK_PARALLELISM}" "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
   wait
   collect_cluster_phase_gateway_log
+  CLUSTER_PHASE_STARTED=""
 fi
 stop_chain_audits_watch
 
