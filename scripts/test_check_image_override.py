@@ -20,13 +20,14 @@ AR = "us-east4-docker.pkg.dev/proj/kube-agents"
 class FakeRunner:
     """Answers `gcloud artifacts docker images describe` from a set of existing refs, and `helm history`."""
 
-    def __init__(self, existing=(), revisions=None, helm_rc=0, deployed=None, operator_env=None, gcloud_error=None):
+    def __init__(self, existing=(), revisions=None, helm_rc=0, deployed=None, operator_env=None, gcloud_error=None, deployments=None):
         self.existing = set(existing)
         self.revisions = revisions
         self.helm_rc = helm_rc
         self.deployed = deployed
         self.operator_env = operator_env or {}
         self.gcloud_error = gcloud_error
+        self.deployments = deployments
         self.calls = []
 
     def __call__(self, cmd):
@@ -42,8 +43,11 @@ class FakeRunner:
             rows = [{"revision": r, "status": "deployed" if r == self.deployed else "superseded"} for r in (self.revisions or [])]
             return subprocess.CompletedProcess(cmd, self.helm_rc, json.dumps(rows), "")
         if cmd[:3] == ["kubectl", "get", "deployment"]:
-            env = [{"name": k, "value": v} for k, v in self.operator_env.items()]
-            body = {"items": [{"spec": {"template": {"spec": {"containers": [{"name": "manager", "env": env}]}}}}]}
+            if self.deployments is not None:
+                body = {"items": self.deployments}
+            else:
+                env = [{"name": k, "value": v} for k, v in self.operator_env.items()]
+                body = {"items": [{"spec": {"template": {"spec": {"containers": [{"name": "manager", "env": env}]}}}}]}
             return subprocess.CompletedProcess(cmd, 0, json.dumps(body), "")
         raise AssertionError(f"unexpected command {cmd}")
 
@@ -127,6 +131,44 @@ class MainTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertIn(f"{AR}/credential-proxy:base (pinned): exists", out)
         self.assertIn(f"{AR}/hermes-bridge:base (pinned): exists", out)
+
+
+class OperatorPinsTest(unittest.TestCase):
+    """The pins come from the operator's manager container, last entry winning, empty clearing (#8794 review)."""
+
+    @staticmethod
+    def _deployment(*containers):
+        return {"spec": {"template": {"spec": {"containers": list(containers)}}}}
+
+    def test_selects_the_operator_by_label(self):
+        runner = FakeRunner(deployments=[])
+        check.operator_pins("ns", "ctx", runner)
+        self.assertIn("-l", runner.calls[0])
+        self.assertIn(check.OPERATOR_DEPLOYMENT_SELECTOR, runner.calls[0])
+
+    def test_reads_only_the_manager_container(self):
+        sidecar = {"name": "kube-rbac-proxy", "env": [{"name": "CREDENTIAL_PROXY_IMAGE", "value": f"{AR}/credential-proxy:stray"}]}
+        manager = {"name": "manager", "env": []}
+        pins = check.operator_pins("ns", "ctx", FakeRunner(deployments=[self._deployment(sidecar, manager)]))
+        self.assertEqual(pins, {})
+
+    def test_an_empty_later_entry_clears_the_pin(self):
+        manager = {"name": "manager", "env": [
+            {"name": "CREDENTIAL_PROXY_IMAGE", "value": f"{AR}/credential-proxy:chart"},
+            {"name": "CREDENTIAL_PROXY_IMAGE", "value": ""},
+            {"name": "A2A_BRIDGE_IMAGE", "value": f"{AR}/hermes-bridge:chart"},
+            {"name": "A2A_BRIDGE_IMAGE", "valueFrom": {"configMapKeyRef": {"name": "x", "key": "y"}}},
+        ]}
+        pins = check.operator_pins("ns", "ctx", FakeRunner(deployments=[self._deployment(manager)]))
+        self.assertEqual(pins, {})
+
+    def test_the_last_non_empty_entry_wins(self):
+        manager = {"name": "manager", "env": [
+            {"name": "A2A_BRIDGE_IMAGE", "value": f"{AR}/hermes-bridge:chart"},
+            {"name": "A2A_BRIDGE_IMAGE", "value": f"{AR}/hermes-bridge:extra"},
+        ]}
+        pins = check.operator_pins("ns", "ctx", FakeRunner(deployments=[self._deployment(manager)]))
+        self.assertEqual(pins, {"A2A_BRIDGE_IMAGE": f"{AR}/hermes-bridge:extra"})
 
 
 class HistoryTest(unittest.TestCase):

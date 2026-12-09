@@ -38,6 +38,10 @@ BRIDGE_IMAGE_NAME = "hermes-bridge"
 # The operator env vars that replace each derivation (credentialProxyImageEnvVar, a2aBridgeImageEnvVar).
 PROXY_ENV = "CREDENTIAL_PROXY_IMAGE"
 BRIDGE_ENV = "A2A_BRIDGE_IMAGE"
+# The operator Deployment's label and container, the same in the chart and the kustomize base
+# (scripts/confirm_agent_image.sh reads the pins the same way).
+OPERATOR_DEPLOYMENT_SELECTOR = "app.kubernetes.io/name=kube-agents-operator"
+OPERATOR_MANAGER_CONTAINER = "manager"
 # Helm's default --history-max for `helm upgrade` and `helm rollback`.
 HELM_DEFAULT_HISTORY_MAX = 10
 # The only registry this script can ask about without credentials of its own.
@@ -181,10 +185,13 @@ def helm_revisions(
 
 
 def operator_pins(namespace: str, context: str | None, run: Runner) -> dict[str, str]:
-    """CREDENTIAL_PROXY_IMAGE / A2A_BRIDGE_IMAGE already set on the operator: those win over derivation."""
-    # Every Deployment in the namespace: the chart and the kustomize install label the operator
-    # differently, and only the operator carries these two names.
-    cmd = ["kubectl", "get", "deployment", "-n", namespace, "-o", "json"]
+    """CREDENTIAL_PROXY_IMAGE / A2A_BRIDGE_IMAGE already set on the operator: those win over derivation.
+
+    Read from the operator Deployment's manager container only. Of a name set twice, the last entry
+    wins, as Kubernetes resolves it, and an empty value (or a valueFrom) is no pin: the chart appends
+    operator.extraEnv after its own entries, and the operator derives the image when the value is empty.
+    """
+    cmd = ["kubectl", "get", "deployment", "-n", namespace, "-l", OPERATOR_DEPLOYMENT_SELECTOR, "-o", "json"]
     if context:
         cmd += ["--context", context]
     proc = run(cmd)
@@ -194,13 +201,15 @@ def operator_pins(namespace: str, context: str | None, run: Runner) -> dict[str,
         items = json.loads(proc.stdout or "{}").get("items") or []
     except ValueError:
         return {}
-    pins: dict[str, str] = {}
+    last: dict[str, str] = {}
     for item in items:
         for c in item.get("spec", {}).get("template", {}).get("spec", {}).get("containers", []) or []:
+            if c.get("name") != OPERATOR_MANAGER_CONTAINER:
+                continue
             for e in c.get("env") or []:
-                if e.get("name") in (PROXY_ENV, BRIDGE_ENV) and e.get("value"):
-                    pins[e["name"]] = e["value"]
-    return pins
+                if e.get("name") in (PROXY_ENV, BRIDGE_ENV):
+                    last[e["name"]] = e.get("value") or ""
+    return {name: value for name, value in last.items() if value}
 
 
 def _run(cmd: Sequence[str]) -> subprocess.CompletedProcess:
