@@ -292,8 +292,8 @@ Admitted on the record since the split:
   keep that chain on and grade it on every pull request rather than leave it ungraded. The case
   reads the install's own chain since #5816 and arms nothing on a fresh lease; its objectives are
   the exact `oobe_audits_started` and `oobe_audits_ended` checks. Its red on `main` is #2497's,
-  on a dev install at fac89ec3: `first-run-audits-started` failed with "nothing started the
-  first-run audits" on an image that shipped no `oobe` job. The record is the base nightly
+  on a dev install at fac89ec3: `first-run-audits-started` failed on an image that shipped no
+  `oobe` job. The record is the base nightly
   (`ci-kube-agents-eval-nightly`): clean on every night that graded it from 2026-11-21 to
   12-08, with no miss in its last 20 repetitions; the record is on the domain scorecard. It is the
   first deferred seat (`deferred_case_rep_seconds` in `hack/ci-eval-pr.sh`): its first repetition
