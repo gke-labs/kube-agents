@@ -114,7 +114,7 @@ const (
 // The project review's canary (#8281): the project-planner profile's weekly review of the
 // install's own work, as a shadow run. It renders only where the project-planner AgentProfile is
 // installed (installedProfileRows; the chart renders it only under profiles.projectPlanner, off
-// by default) and only while the schedule reconciler is on (A2A_AGENT_SCHEDULES, off by default).
+// by default) and only while the schedule reconciler is on (A2A_AGENT_SCHEDULES, on by default).
 // As a canary it delivers locally and carries dry_run=true, and its task credential is the
 // report-only one: the broker reaches the managed repositories for it only through its schedule
 // table's read entry, and never for a write. The persona's project-review skill carries the

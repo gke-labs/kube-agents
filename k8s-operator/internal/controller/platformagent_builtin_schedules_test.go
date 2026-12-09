@@ -887,10 +887,10 @@ func TestTheProjectReviewCanaryRendersOnlyWhereThePlannerIsInstalled(t *testing.
 	}
 }
 
-// With the schedule reconciler off (A2A_AGENT_SCHEDULES unset, the default), the shipped table
-// renders nothing, the project review's canary included.
+// With the schedule reconciler off (A2A_AGENT_SCHEDULES=false; it's on by default), the shipped
+// table renders nothing, the project review's canary included.
 func TestTheShippedTableRendersNothingWithSchedulesOff(t *testing.T) {
-	t.Setenv(AgentSchedulesEnvVar, "")
+	t.Setenv(AgentSchedulesEnvVar, "false")
 	r := &PlatformAgentReconciler{}
 	if rows := r.builtinScheduleRows(builtinTestAgent()); len(rows) != 0 {
 		t.Errorf("with schedules off, rows %v", builtinScheduleNames(rows))
