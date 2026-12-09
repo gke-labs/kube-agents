@@ -535,8 +535,8 @@ Open before this is built:
 
 ### What the scheduled sync would add
 
-| Gap left by this design                      | What the scheduled sync adds                                                                                      | Still open                                             |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| F7: nothing runs a sync on its own           | A weekly job syncs every mirrored skill whose upstream folder changed and opens one PR per skill                  | The eval evidence each of those PRs needs              |
-| F7: nobody is notified                       | A conflict files a `skill-sync-conflict` issue for `kube-agents-robot` to claim; stale skills surface as open PRs | How the robot is pointed at those issues               |
-| New upstream skills wait until someone looks | An add-skill PR for each new upstream `gke-*` skill                                                               | Review load in weeks when upstream changes many skills |
+| Gap left by this design                      | What the scheduled sync adds                                                                                                 | Still open                                             |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| F7: nothing runs a sync on its own           | A weekly job syncs every mirrored skill whose upstream folder changed and opens one PR per skill                             | The eval evidence each of those PRs needs              |
+| F7: nobody is notified                       | A conflict files a `skill-sync-conflict` issue for `kube-agents-robot` to pick up or claim; stale skills surface as open PRs | How the robot is pointed at those issues               |
+| New upstream skills wait until someone looks | An add-skill PR for each new upstream `gke-*` skill                                                                          | Review load in weeks when upstream changes many skills |

@@ -177,7 +177,7 @@ class OpenPythonTestDurationsIssueTest(unittest.TestCase):
         clean = {
             k: v
             for k, v in os.environ.items()
-            if not k.startswith(("GITHUB_", "GIT_COMMITTER_")) and k not in ISOLATED_ENV_VARS
+            if not k.startswith("GITHUB_") and k not in ISOLATED_ENV_VARS
         }
         clean.update(
             PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
