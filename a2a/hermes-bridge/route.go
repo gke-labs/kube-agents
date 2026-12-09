@@ -118,7 +118,7 @@ const a2aDoorRoutePrefix = "a2a:"
 // route was not recorded it cannot (routeLostNote says so); the eval inject
 // lane gets none from the bridge.
 func waitsForCardsInTurn(env *lib.Envelope) bool {
-	return isConsoleOrigin(env) || hasConversationPrefix(env, a2aDoorRoutePrefix)
+	return isConsoleOrigin(env) || hasConversationPrefix(env, a2aDoorRoutePrefix) || hasConversationPrefix(env, injectRoutePrefix)
 }
 
 // hasConversationPrefix reports whether env's authority names a
