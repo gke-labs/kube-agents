@@ -18,9 +18,8 @@ import (
 // actually sends.
 //
 // A recording is one JSON file. testdata/sessions holds recordings from the
-// real service, and holds none yet. testdata/sessions-synthetic holds
-// sessions written by hand, which exercise this harness and prove nothing
-// about Microsoft's protocol.
+// real service. testdata/sessions-synthetic holds sessions written by hand,
+// which exercise this harness and prove nothing about Microsoft's protocol.
 //
 //	{
 //	  "source": "microsoft-sdk",        // or "synthetic"
@@ -218,12 +217,12 @@ func sessionFiles(t *testing.T, dir string) []string {
 }
 
 // TestRecordedSessionsReplay replays every session recorded from Microsoft's
-// service. None is committed yet: until one is, this test skips, and the
-// client stands on the fake alone.
+// service. With none in the directory it skips, and the client stands on
+// the fake alone.
 func TestRecordedSessionsReplay(t *testing.T) {
 	files := sessionFiles(t, recordedSessionsDir)
 	if len(files) == 0 {
-		t.Skip("no session recorded from Microsoft's service is in " + recordedSessionsDir + " yet; the SignalR client is tested against this repository's own fake only")
+		t.Skip("no session recorded from Microsoft's service is in " + recordedSessionsDir + "; the SignalR client is tested against this repository's own fake only")
 	}
 	for _, path := range files {
 		t.Run(filepath.Base(path), func(t *testing.T) {

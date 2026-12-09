@@ -13899,6 +13899,17 @@ class TeamsSocketConnectTest(unittest.TestCase):
                 )
                 self.assertEqual((HTTPStatus.OK, url), (status, payload["url"]))
 
+    def test_the_broker_and_the_receiver_agree_on_the_geos_and_the_socket_host(self):
+        signalr_go = (_REPO_ROOT / "a2a" / "teamsinbound" / "signalr.go").read_text(encoding="utf-8")
+        socket_go = (_REPO_ROOT / "a2a" / "teamsinbound" / "socket.go").read_text(encoding="utf-8")
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostSuffix\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_SIGNALR_HOST)}"',
+        )
+        geos = re.search(r"\bsocketGeos\s*=\s*\[\]string\{([^}]*)\}", socket_go)
+        self.assertIsNotNone(geos, "socket.go no longer declares socketGeos as a string slice literal")
+        self.assertEqual(credential_proxy.TEAMS_SOCKET_GEOS, tuple(re.findall(r'"([^"]*)"', geos.group(1))))
+
     def test_teams_socket_refusal_carries_microsofts_message(self):
         said = "Socket mode is not enabled for this bot."
         for upstream_status in (401, 403):

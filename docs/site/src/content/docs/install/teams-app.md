@@ -1,9 +1,9 @@
 ---
 title: Microsoft Teams app setup
-description: Register the bot with Microsoft, store its credentials, turn Teams on for a kube-agents install, and give Teams an address to deliver messages to.
+description: Register the bot with Microsoft, store its credentials, turn Teams on for a kube-agents install, and give Teams a way to deliver messages.
 ---
 
-kube-agents talks to Microsoft Teams as a bot you register in your own Microsoft Entra tenant. The install holds the bot's credentials in its credential broker and posts replies through Microsoft's Bot Framework. Teams delivers each message to an HTTPS address you publish, so unlike Slack and Google Chat, Teams needs one inbound route to the install.
+kube-agents talks to Microsoft Teams as a bot you register in your own Microsoft Entra tenant. The install holds the bot's credentials in its credential broker and posts replies through Microsoft's Bot Framework. Teams delivers each message to an HTTPS address you publish, so unlike Slack and Google Chat, Teams needs one inbound route to the install. A preview, [without a public address](#without-a-public-address-preview), needs none.
 
 This page is the short path. The [Microsoft Teams guide](https://github.com/gke-labs/kube-agents/blob/main/docs/chatops/microsoft-teams.md) in the repository has every option, the PlatformAgent resource form of each setting, and the list of what ships.
 
@@ -244,11 +244,11 @@ A guest account of your own tenant is still served. To admit one outside person,
 
 ## Verify
 
-Send the bot a short message. A reply means the whole path works: Teams reached your address, the receiver accepted the message, and the agent answered.
+Send the bot a short message. A reply means the whole path works: Teams reached the receiver, the receiver accepted the message, and the agent answered.
 
 If nothing comes back:
 
-- An accepted message leaves no line in the receiver's log, so a quiet log does not tell you whether Teams reached the address. The receiver counts every request that reaches it in `kubeagents_teams_inbound_requests_total`, by `outcome`, with `accepted` for the ones it took; the install's metrics collection scrapes it with the other pods. If no outcome has moved, Teams did not reach the address: check the messaging endpoint, the certificate and the route.
+- An accepted message leaves no line in the receiver's log, so a quiet log does not tell you whether Teams reached the receiver. The receiver counts every request that reaches it in `kubeagents_teams_inbound_requests_total`, by `outcome`, with `accepted` for the ones it took; the install's metrics collection scrapes it with the other pods. If no outcome has moved, Teams did not reach the receiver: check the messaging endpoint, the certificate and the route, or in socket mode the [connection state](#without-a-public-address-preview).
 - The receiver logs each kind of refusal with its reason, such as a request from another tenant or one not signed for your bot.
 - A person outside the allowlist does get a reply, a short refusal. On the chat gateway the refusal comes the first time they write and names their id, which is the value to add to `allowedUsers`. On the Planning Agent's adapter the id is in the agent's log instead, on the line that says it rejected an unauthorized user.
 - In a channel, check that the bot's name was a mention and not plain text.
