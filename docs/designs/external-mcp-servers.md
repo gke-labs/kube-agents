@@ -689,7 +689,7 @@ operator sets `HTTPS_PROXY` and `NO_PROXY` on the broker from `spec.proxy`, and 
 variable; the TLS context of the relay is `ssl.create_default_context()`; `credential_shapes.py`
 holds no shape of bare hex characters; #7683 and #7728 added no installer key and no Terraform
 variable; the exec tier keeps one Secret volume, the CA bundle of the proxy, and drops each other
-Secret volume.
+Secret volume (since #8155 it also keeps the profile identity map's, which holds no credential).
 
 Not checked:
 

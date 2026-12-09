@@ -33,7 +33,8 @@ import (
 // broker's profile role renders from (credentialProxyProfileConfig), read once
 // a pass, so the two name the same workers and trust the same key:
 //
-//   - the gate's four variables, which are the broker's (credentialProxyProfileEnv);
+//   - the gate's five variables, which are the broker's (credentialProxyProfileEnv),
+//     and the identity map's Secret they name (profile_identities_secret.go);
 //   - an ingress peer for the profile namespace on kube-proxy's fence;
 //   - `get` on pods in the profile namespace, for the pod check every
 //     TokenReview caller is held to;
@@ -120,9 +121,15 @@ const (
 // log read rule also reads, is not one of them: every render sets it itself
 // (kubeProxyPlatformNamespaceEnv), so a pass that carries these over from the
 // live Deployment carries no second copy of it.
+//
+// The environment's map is kept on the list, though no longer rendered, so a
+// pass whose profile read fails after an upgrade carries a Deployment that
+// still has it.
 var kubeProxyGateEnvVars = []string{
 	credentialProxyProfileAudienceEnvVar,
 	credentialProxyProfileIdentitiesEnvVar,
+	credentialProxyProfileIdentitiesFileEnvVar,
+	credentialProxyProfileIdentitiesSHA256EnvVar,
 	credentialProxyTaskSigningKeysEnvVar,
 	credentialProxyTaskCredentialMaxLifetimeEnvVar,
 }
@@ -443,11 +450,11 @@ func (r *PlatformAgentReconciler) profileFenceKubeProxyEgress(ctx context.Contex
 }
 
 // kubeProxyProfileEnv is the task credential gate's environment on kube-proxy:
-// the broker's profile-role variables, unchanged. The binary reads those four
-// for the gate, and takes the profile audience's callers from the identity
-// map's keys, so the workers go on no caller list here. The gate's log read
-// rule also reads the platform namespace, which every kube-proxy render
-// carries (kubeProxyPlatformNamespaceEnv).
+// the broker's profile-role variables, unchanged. The binary reads those five
+// and the identity map's file they name, and no other, for the gate, and takes
+// the profile audience's callers from the map's keys, so the workers go on no
+// caller list here. The gate's log read rule also reads the platform namespace,
+// which every kube-proxy render carries (kubeProxyPlatformNamespaceEnv).
 func kubeProxyProfileEnv(gate credentialProxyProfileConfig) []corev1.EnvVar {
 	return credentialProxyProfileEnv(gate)
 }

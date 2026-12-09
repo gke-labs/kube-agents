@@ -125,7 +125,7 @@ k8s-operator/cmd/kwok-seed/kwok-seed
 !.claude/skills
 !.claude/rules
 
-# The scale lane's local baseline records (tests/scale/kwok/baseline.sh); CI uploads them as artifacts.
+# The scale lane's local records (tests/scale/kwok/baseline.sh and saturation.sh); CI uploads them as artifacts.
 tests/scale/kwok/results/
 
 # The replay proxy's base-commit build context (hack/ci-env.sh stage_replay_proxy_base).

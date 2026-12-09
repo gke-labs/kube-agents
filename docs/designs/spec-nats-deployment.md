@@ -1454,7 +1454,8 @@ Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP:
 health and stats, not payloads or tokens. The operator reads it by pod IP where it needs one
 particular server: `/varz` for a server's `start`, `config_load_time` and running `version`;
 `/jsz` for the meta group; and `/jsz?streams=true` for the streams each server hosts when the
-meta-group repair judges quorum. The stream and config listing,
+meta-group repair judges quorum. The version walk's gate reads both of those `/jsz` forms before
+it lets the walk advance: the meta group, and every stream's replicas current. The stream and config listing,
 `/jsz?streams=true&config=true`, which the bus migration, a reshape and the session cap read,
 goes by the NATS Service name: every server holds a copy of each stream and its config.
 
@@ -1580,7 +1581,8 @@ The browser leg is as private as the port-forward: the tunnel runs over the clie
 connection to the API server, and the console pod accepts nothing else. A TLS front for a
 path that leaves the port-forward model (an Ingress or Gateway in front of the console) is
 not rendered; it would terminate on its own certificate for an external name, not the bus
-CA.
+CA. [`console-gateway-access.md`](console-gateway-access.md) proposes how an install's own
+gateway may reach the consoles.
 
 **Rotation.** The reconcile reissues either certificate once fewer than 30 days remain,
 and replaces whichever Secret it cannot use (unparseable, a key that is not the

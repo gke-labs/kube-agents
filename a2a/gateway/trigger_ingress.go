@@ -565,7 +565,11 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		// children are held to when it fans out (#6744).
 		Scope: string(route.Scope),
 	}
-	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, route, false, g.profileTargetsParts(rec, entry, taskID)...)
+	// The schedule's cap on the run's model turns rides the task, for the
+	// worker to apply below its own (#8121).
+	taskRoute := *route
+	taskRoute.MaxTurns = s.MaxTurns
+	payload, err := submissionPayload(triggerTaskText(s), taskID, rec.ContextID, &taskRoute, false, g.profileTargetsParts(rec, entry, taskID)...)
 	if err != nil {
 		return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the task's message could not be built")
 	}

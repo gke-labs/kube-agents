@@ -2255,6 +2255,67 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertIn("return parent.Contains(child)", holds, "parentScopeHolds no longer holds a child to what its parent's scope contains")
         self.assertEqual(holds.count("return true"), 1, "parentScopeHolds holds a child in a case besides the install-scope parent")
 
+    def test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule(self) -> None:
+        """Another audit's stored envelope posts only as that audit's own canary's.
+
+        A builtin run posts the newest envelope on its own trigger stream
+        when the broker's writer stamp names this run's task
+        (`envelopeMismatch`). A canary of audit A runs on stream A-canary,
+        and its envelope's `audit_id` stays A (#8623). So an `audit_id`
+        other than the stream passes only for a shadow envelope whose
+        `shadow_stream` is the stream, whose stream is its audit's name with
+        the canary suffix, and whose stream the gateway's AgentSchedule
+        watch holds as a built-in row with `dry_run` "true"; a watch not
+        armed or not synced refuses. The store is read under the run's
+        stream alone, never the audit the body names: so a canary posts only
+        what its own stream holds. The gateway copies the operator's suffix
+        and parameter name, two modules, so this compares the literals. The
+        Go test TestAShadowCanarysStoredReportIsItsRunsOnlyFromItsOwnCanarySchedule
+        drives each refusal.
+        """
+        src = h.text("a2a_gateway_report_store")
+        read = _go_code(src, "storedReportFor")
+        self.assertIn(
+            "env, err := g.reportStore.latest(ctx, ref.TriggerStream)",
+            read,
+            "storedReportFor no longer reads the store under the run's own trigger stream",
+        )
+        self.assertEqual(read.count(".latest("), 1, "storedReportFor reads the store more than once, or not at all")
+        mismatch = _go_code(src, "envelopeMismatch")
+        self.assertRegex(
+            mismatch,
+            r"if env\.AuditID != ref\.TriggerStream \{\s*if !env\.Shadow \{\s*return \"another audit's envelope\"\s*\}\s*"
+            r"if why := g\.shadowCanaryMismatch\(env, ref\); why != \"\" \{\s*return [^\n]*why\s*\}\s*\}",
+            "envelopeMismatch passes an envelope of another audit without shadowCanaryMismatch",
+        )
+        self.assertIn(
+            "env.Writer != reportStoreWriterSchedule+ref.TriggerStream+\":\"+ref.ID",
+            mismatch,
+            "envelopeMismatch no longer ties the envelope to this run's task on this run's stream",
+        )
+        canary = _go_code(src, "shadowCanaryMismatch")
+        for check, what in (
+            ("if env.ShadowStream != ref.TriggerStream {", "the shadow_stream must be the run's stream"),
+            ('if env.AuditID == "" || ref.TriggerStream != env.AuditID+reportStoreCanarySuffix {',
+             "the run's stream must be the audit's canary"),
+            ("if g.schedules == nil || !g.schedules.synced() {", "no watch, or none synced, refuses"),
+            ("sched, ok := g.schedules.get(ref.TriggerStream)\n\tif !ok {", "the canary's AgentSchedule must exist"),
+            ("if !sched.Builtin {", "the canary's AgentSchedule must be a built-in"),
+            ('if sched.Parameters[reportStoreDryRunParameter] != "true" {', "the canary's AgentSchedule must be a dry run"),
+        ):
+            self.assertIn(check, canary, f"shadowCanaryMismatch dropped a check: {what}")
+        self.assertEqual(canary.count('return ""'), 1, "shadowCanaryMismatch passes a shadow envelope on another path")
+        operator = h.text("operator_builtin_schedules")
+        for gateway_const, operator_const in (
+            ("reportStoreCanarySuffix", "builtinCanarySuffix"),
+            ("reportStoreDryRunParameter", "builtinDryRunParameter"),
+        ):
+            ours = re.search(rf"\b{gateway_const}\s*=\s*(\"[^\"]*\")", src)
+            theirs = re.search(rf"\bconst {operator_const} = (\"[^\"]*\")", operator)
+            self.assertIsNotNone(ours, f"the gateway's {gateway_const} moved")
+            self.assertIsNotNone(theirs, f"the operator's {operator_const} moved")
+            self.assertEqual(ours.group(1), theirs.group(1), f"the gateway's {gateway_const} no longer matches the operator's {operator_const}")
+
     def test_C1_the_delegate_text_cap_is_spelled_once(self) -> None:
         """Both halves of the length check reference the one constant.
 

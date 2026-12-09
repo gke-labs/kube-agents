@@ -28,6 +28,8 @@
 # And templates/agentschedule-builtin-admission-policy.yaml: only the operator may
 # make or unmake a built-in AgentSchedule (its origin: builtin label and controller
 # reference) or change a built-in's spec (spec.suspend excepted).
+# And templates/operator-rbac-admission-policy.yaml: the operator's own RBAC writes
+# are held to the names and labels it renders, bindings to its own roles.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -2632,6 +2634,45 @@ profiles:
       limits:
         cpu: "1"
         memory: 2Gi
+  # The helpers profile (#5622): runs the install's deterministic helper
+  # scripts as script-run tasks, each one script from the profile's allowlist,
+  # with no model turn (`agents/helpers/persona` grants no tools). It ships
+  # with an empty allowlist, so it runs nothing yet. Off until the first
+  # helper schedule runs on it.
+  helpers:
+    enabled: false
+    description: >-
+      Deterministic helper-script runner: each task runs one script from the
+      profile's allowlist, with no model turn.
+    persona:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/persona-helpers
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+    harness:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+      model: model-default
+      maxTurns: 1
+    # Helper schedules run at unattended, as a Job per task. No read tier: a
+    # read tier on the card would make the profile a delegate target of chat
+    # sessions, and it has nothing to answer them with.
+    allowedTiers:
+      - unattended
+    # The task deadline is the longest helper script's: each script's own
+    # spec.scripts[].timeoutSeconds bounds its run below this, and may not
+    # exceed it (leeway-watch, the longest, needs 3000 s).
+    lifecycle:
+      activeDeadlineSeconds: 3000
+      ttlSecondsAfterFinished: 600
+    concurrency: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
   # Profiles of your own, one AgentProfile per entry. name is the profile's
   # name, its address on the bus. An entry sets what the cluster profile above
   # lets you set, plus parameters; only name, description and persona.image
@@ -2642,7 +2683,7 @@ profiles:
   # the design has the worker refuse a task when the profile's list and the
   # persona's differ, and nothing checks a custom profile's list for you.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
-  # tse, cluster, fleet-audit, platform or session. Off unless
+  # tse, cluster, fleet-audit, helpers, platform or session. Off unless
   # platformAgent.enabled, like the built-ins.
   #
   #   custom:

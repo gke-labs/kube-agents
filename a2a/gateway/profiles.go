@@ -180,15 +180,16 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 }
 
 // submissionPayload is the submission's message: the text, for a profile
-// route with parameters or a change requested the taskParameters part
-// beside it, and any extra parts after (a session turn's delegateTargets).
+// route with parameters, a change requested or a turn cap the
+// taskParameters part beside it, and any extra parts after (a session
+// turn's delegateTargets).
 // A task addressed to platform or a session carries no taskParameters part:
 // the dispatcher is its only reader, and the entry keeps changeRequested for
 // the profile children such a task delegates.
 func submissionPayload(text, taskID, contextID string, route *profileRoute, changeRequested bool, extra ...lib.Part) ([]byte, error) {
 	parts := []lib.Part{{Kind: "text", Text: text}}
-	if route != nil && (len(route.Params) > 0 || changeRequested) {
-		params, err := lib.TaskParametersPart(lib.TaskParameters{Parameters: route.Params, ChangeRequested: changeRequested})
+	if route != nil && (len(route.Params) > 0 || changeRequested || route.MaxTurns > 0) {
+		params, err := lib.TaskParametersPart(lib.TaskParameters{Parameters: route.Params, ChangeRequested: changeRequested, MaxTurns: route.MaxTurns})
 		if err != nil {
 			return nil, err
 		}
@@ -354,6 +355,11 @@ type profileRoute struct {
 	Kind    string
 	Params  map[string]string
 	Scope   capability.Scope
+	// MaxTurns is a trigger run's cap on its model turns (a schedule's
+	// spec.maxTurns), carried on the task's taskParameters part; zero is
+	// none. Only a trigger run sets it: a child task keeps its own
+	// profile's cap (#8121).
+	MaxTurns int32
 }
 
 // errRefused carries a notice for the room.

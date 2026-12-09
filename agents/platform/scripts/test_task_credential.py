@@ -89,6 +89,7 @@ class GoldenFixtureTest(unittest.TestCase):
                         task_credential.TaskReportRun(**want_report_run) if want_report_run else None,
                         claims.report_run,
                     )
+                    self.assertEqual(want.get("child_script", ""), claims.child_script)
                     self.assertTrue(claims.jti)
                 else:
                     with self.assertRaises(TaskCredentialError):
@@ -174,6 +175,7 @@ class GoldenFixtureTest(unittest.TestCase):
             *(name for name, _ in CLAIMS_ONLY_REFUSED),
             *REPO_READ_ACCEPTED,
             *(name for name, _ in REPO_READ_REFUSED),
+            *(name for name, _ in NAMESPACE_TARGET_REFUSED),
             "a null requester",
             "a null scheduled run",
         ):
@@ -367,6 +369,72 @@ REPORT_RUN_REFUSED = (
     ("a claims-only credential with a report run", "beside another run claim"),
 )
 
+# The child script (#8282): each malformed shape and combination, by the
+# fixture's name, with what the refusal names.
+CHILD_SCRIPT_REFUSED = (
+    ("an empty child script", "present but empty"),
+    ("a null child script", "present but empty"),
+    ("a child script with a trigger", "both a child script and a trigger|not 'read'"),
+    ("a child script with interactive", "interactive and names a child script"),
+    ("a child script with a report run", "both a child script and a report run"),
+    ("a child script that is a path", "child script is not a dot-free"),
+    ("a dotted child script", "child script is not a dot-free"),
+    ("an uppercase child script", "child script is not a dot-free"),
+    ("a child script that is a number", "not a string"),
+    ("a child script that is an object", "not a string"),
+    ("a case-variant child_script claim", "unknown key 'Child_Script'"),
+    ("a camelCase childScript claim", "unknown key 'childScript'"),
+    ("a duplicate child script", "appears twice"),
+    ("a child script at the unattended tier", "not 'read'"),
+    ("a child script on the nats audience", "may appear only on"),
+    ("no target and a child script", "names no target"),
+)
+
+
+class ChildScriptTest(unittest.TestCase):
+    """The child script (#8282): read when well formed, refused by name when not."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = json.loads(FIXTURES.read_text())
+        cls.cases = {c["name"]: c for c in cls.doc["cases"]}
+
+    def verify(self, name):
+        case = self.cases[name]
+        return task_credential.verify(
+            case["token"],
+            trusted=tuple(case.get("trusted") or self.doc["trusted"]),
+            now=case["now"],
+            max_lifetime=self.doc["max_lifetime_seconds"],
+            skew=self.doc["skew_seconds"],
+        )
+
+    def test_a_child_script_is_read_out(self):
+        for name in ("a child script alone", "a child script minted by taskcred.Mint", "a child script with a requester"):
+            with self.subTest(case=name):
+                claims = self.verify(name)
+                self.assertEqual("drift-record", claims.child_script)
+                self.assertFalse(claims.claims_only)
+                self.assertFalse(claims.report_only)
+        self.assertEqual("", self.verify("valid").child_script)
+
+    def test_each_malformed_child_script_is_refused_by_name(self):
+        for name, pattern in CHILD_SCRIPT_REFUSED:
+            with self.subTest(case=name), self.assertRaisesRegex(TaskCredentialError, pattern):
+                self.verify(name)
+
+    def test_a_verifier_without_the_child_script_refuses_it(self):
+        # Why the child script's readers ship a release before anything mints
+        # it (#8282): a broker older than the claim refuses the whole
+        # credential carrying it, rather than ignoring the claim.
+        original = task_credential.NATS_CLAIMS
+        task_credential.NATS_CLAIMS = original - {"child_script"}
+        try:
+            with self.assertRaisesRegex(TaskCredentialError, "unknown key 'child_script'"):
+                self.verify("a child script alone")
+        finally:
+            task_credential.NATS_CLAIMS = original
+
 
 # The project-target fixtures (#6667, docs/designs/profile-reads-with-no-cluster.md
 # row 2) by name: those both verifiers accept, and those both refuse with the
@@ -439,6 +507,44 @@ class ProjectTargetTest(unittest.TestCase):
                 with self.assertRaisesRegex(TaskCredentialError, "has no '(cluster|location)'"):
                     task_credential._exact_keys(
                         claim, task_credential.TARGET_CLAIMS, task_credential.TARGET_CLAIMS, "nats.target"
+                    )
+
+
+# The fixtures of a namespace target (#3009,
+# docs/designs/profile-namespace-bound.md) by name: both verifiers refuse each,
+# this one with the refusal named here.
+NAMESPACE_TARGET_REFUSED = (
+    ("a namespace target", "unknown key 'namespace'"),
+    ("a namespace target with no location and no cluster", "unknown key 'namespace'"),
+    ("a namespace target with an empty namespace", "unknown key 'namespace'"),
+    ("a namespace target with a null namespace", "unknown key 'namespace'"),
+    ("a namespace target with a case-variant namespace key", "unknown key 'Namespace'"),
+    ("a namespace target with a duplicate namespace key", "key 'namespace' appears twice"),
+    ("a namespace target, a builtin schedule trigger naming a script", "unknown key 'namespace'"),
+)
+
+
+class NamespaceTargetTest(unittest.TestCase):
+    """A namespace target (#3009): no target key this verifier knows.
+
+    This verifier's half of the state "The proxy or the broker is below A, and
+    a bound credential exists" of docs/designs/profile-namespace-bound.md.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = load_fixtures()
+        cls.cases = {c["name"]: c for c in cls.doc["cases"]}
+
+    def test_each_target_with_a_namespace_key_is_refused_by_name(self):
+        for name, message in NAMESPACE_TARGET_REFUSED:
+            with self.subTest(case=name):
+                case = self.cases[name]
+                self.assertFalse(case["go_ok"])
+                with self.assertRaisesRegex(TaskCredentialError, message):
+                    task_credential.verify(
+                        case["token"], tuple(self.doc["trusted"]), now=case["now"],
+                        max_lifetime=self.doc["max_lifetime_seconds"], skew=self.doc["skew_seconds"],
                     )
 
 

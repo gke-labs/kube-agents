@@ -103,6 +103,8 @@ type proxyFixtureClaims struct {
 	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
 	// ReportRun (#7950), omitted when the credential carries none.
 	ReportRun *ReportRun `json:"report_run,omitempty"`
+	// ChildScript (#8282), omitted when the credential carries none.
+	ChildScript string `json:"child_script,omitempty"`
 	// RepoRead (#8290), omitted when the credential does not claim it.
 	RepoRead bool `json:"repo_read,omitempty"`
 	// ReportOnly, ClaimsOnly and RepoReadOnly are Claims.ReportOnly,
@@ -510,6 +512,27 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a project target on the nats audience",
 		projectTarget(`{"project":"proj-a"}`, `"aud":"credential-proxy"`, `"aud":"nats"`)))
 
+	// A namespace target (#3009, docs/designs/profile-namespace-bound.md):
+	// the three keys of a cluster target with the key namespace beside them,
+	// and the near shapes. Neither verifier knows the key, and both refuse a
+	// key that comes twice, which is the reason for the duplicate, so both
+	// refuse every one of these. The last case differs from "a builtin
+	// schedule trigger naming a script", which both accept, by the key alone.
+	// A later change makes the four-key target valid; the names stay.
+	add(refused("a namespace target",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"}`)))
+	add(refused("a namespace target with no location and no cluster", projectTarget(`{"project":"proj-a","namespace":"team-a"}`)))
+	add(refused("a namespace target with an empty namespace",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":""}`)))
+	add(refused("a namespace target with a null namespace",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":null}`)))
+	add(refused("a namespace target with a case-variant namespace key",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","Namespace":"team-a"}`)))
+	add(refused("a namespace target with a duplicate namespace key",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-b","namespace":"team-a"}`)))
+	add(refused("a namespace target, a builtin schedule trigger naming a script",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"},"trigger":{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`)))
+
 	// The run claims (#4685, Track 7): optional, read by both verifiers, and
 	// refused when present and malformed.
 	withRun := func(claims string) string { return edited(trig, trig+claims) }
@@ -633,6 +656,52 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a report run on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+reportRunJSON)))
 	add(refused("no target and a report run", edited(trig, `,`+reportRunJSON)))
 
+	// The child script (#8282): optional, read by both verifiers, only at
+	// the read tier, never beside a trigger or interactive, and refused when
+	// present and malformed or empty. Nothing mints it yet.
+	childScriptJSON := `"child_script":"drift-record"`
+	childScriptClaims := *wantClaims
+	childScriptClaims.ChildScript = "drift-record"
+	add(proxyFixture{Name: "a child script alone", Token: withRun(`,` + childScriptJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &childScriptClaims})
+	mintedChildScript, err := Mint(kp, Claims{
+		Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy,
+		Expires: mintNow.Add(10 * time.Minute), Target: &fixtureTarget, ChildScript: "drift-record",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mintedChildScriptClaims := mintedClaims
+	mintedChildScriptClaims.ChildScript = "drift-record"
+	add(proxyFixture{Name: "a child script minted by taskcred.Mint", Token: mintedChildScript, Now: mintNow.Unix(), GoOK: true, ProxyOK: true, Claims: &mintedChildScriptClaims})
+	// Beside a requester (a person's chain, not their own turn): no rule
+	// pairs them, so both verifiers take it.
+	childScriptRequesterClaims := childScriptClaims
+	childScriptRequesterClaims.Requester = &Requester{Backend: "slack", Subject: "hmac:0123456789abcdef0123456789abcdef"}
+	add(proxyFixture{Name: "a child script with a requester", Token: withRun(`,` + childScriptJSON + `,` + requesterJSON),
+		Now: fixtureNow, GoOK: true, ProxyOK: true, Claims: &childScriptRequesterClaims})
+	for _, c := range []struct{ name, claims string }{
+		{"an empty child script", `,"child_script":""`},
+		{"a null child script", `,"child_script":null`},
+		{"a child script with a trigger", `,` + childScriptJSON + `,` + scheduleTriggerJSON},
+		{"a child script with interactive", `,` + childScriptJSON + `,` + requesterJSON + `,"interactive":true`},
+		{"a child script with a report run", `,` + childScriptJSON + `,` + reportRunJSON},
+		{"a child script that is a path", `,"child_script":"../drift-record"`},
+		{"a dotted child script", `,"child_script":"drift.record"`},
+		{"an uppercase child script", `,"child_script":"Drift-record"`},
+		{"a child script that is a number", `,"child_script":1`},
+		{"a child script that is an object", `,"child_script":{"name":"drift-record"}`},
+		{"a case-variant child_script claim", `,"Child_Script":"drift-record"`},
+		{"a camelCase childScript claim", `,"childScript":"drift-record"`},
+		{"a duplicate child script", `,` + childScriptJSON + `,"child_script":"retro-review"`},
+	} {
+		add(refused(c.name, withRun(c.claims)))
+	}
+	add(refused("a child script at the unattended tier", edited(`"tier":"read"`, `"tier":"unattended"`, trig, trig+`,`+childScriptJSON)))
+	add(refused("a child script on the nats audience", edited(`"aud":"credential-proxy"`, `"aud":"nats"`, trig, trig+`,`+childScriptJSON)))
+	add(refused("no target and a child script", edited(trig, `,`+childScriptJSON)))
+
 	// A claims-only credential (#5624): no target, a requester and
 	// interactive, nothing else, at any tier but the report tier. Both
 	// verifiers take it, neither reads it as a report credential, and
@@ -722,6 +791,9 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 		{"a repository-read credential with interactive", repoRead("read", `,`+requesterJSON+`,"interactive":true`)},
 		{"a repository-read credential with a scheduled run", repoRead("read", `,`+scheduledJSON)},
 		{"a repository-read credential with a report run", repoRead("read", `,`+reportRunJSON)},
+		// A script child is held to its cluster; a repository-read
+		// credential names none (#8282, #8290).
+		{"a repository-read credential with a child script", repoRead("read", `,`+childScriptJSON)},
 		{"a repository-read credential at the report tier", repoRead(ReportTier, "")},
 		{"a repository-read credential at the report tier with a trigger", repoRead(ReportTier, `,`+scheduleTriggerJSON)},
 		{"a repository-read credential with a target", withRun(`,"repo_read":true`)},
@@ -818,6 +890,7 @@ func TestCredentialProxyFixtures(t *testing.T) {
 				got.Interactive != w.Interactive ||
 				(got.ScheduledRun == nil) != (w.ScheduledRun == nil) || (got.ScheduledRun != nil && *got.ScheduledRun != *w.ScheduledRun) ||
 				(got.ReportRun == nil) != (w.ReportRun == nil) || (got.ReportRun != nil && *got.ReportRun != *w.ReportRun) ||
+				got.ChildScript != w.ChildScript ||
 				!slices.Equal(got.Permits, w.Permits) ||
 				got.RepoRead != w.RepoRead ||
 				got.ReportOnly() != w.ReportOnly || got.ClaimsOnly() != w.ClaimsOnly || got.RepoReadOnly() != w.RepoReadOnly {

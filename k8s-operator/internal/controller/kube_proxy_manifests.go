@@ -342,11 +342,13 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		{Name: kubeAPITokenVolumeName, MountPath: kubeAPIAccessMountPath, ReadOnly: true},
 		scopeConfigMount(brokerScopeDir),
 		holdMount(),
+		profileIdentitiesMount(),
 	}
 
 	volumes := []corev1.Volume{
 		scopeConfigVolume(agent),
 		holdVolume(agent),
+		profileIdentitiesVolume(agent, kubeProxySecretDefaultMode),
 		{
 			Name: kubeProxyTLSVolumeName,
 			VolumeSource: corev1.VolumeSource{

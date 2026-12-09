@@ -208,6 +208,358 @@ class RecordTests(unittest.TestCase):
         self.assertIn("256Mi", text)
 
 
+PROJECT_LESSON = """---
+type: lesson
+id: LES-2026-020
+title: Checkout crash loop fixed by raising memory
+status: proposed
+repo: acme/project
+role: project
+scope:
+  paths: [apps/checkout/**]
+{sources}---
+
+## Summary
+Checkout crash loop.
+"""
+
+SOURCES_FIXTURE = Path(__file__).resolve().parents[5] / "a2a" / "memory" / "testdata" / "record_sources.json"
+
+
+class ProjectRecordOutcomeTests(unittest.TestCase):
+    """The Python twin of the curator's outcome refusal: an outcome of any
+    kind naming a project record is refused, writes nothing, and a new draft
+    never takes a project record's id."""
+
+    KINDS = ("proposed", "approved", "modified-merged", "resolved-merged",
+             "pr-merged-persists", "refused", "retired")
+
+    def setUp(self):
+        self.r = Repo()
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", PROJECT_LESSON.format(
+            sources="sources:\n  - type: pr\n    ref: acme/gitops#297\n"))
+        self.r.commit("docs: a project record (#45)")
+
+    def tearDown(self):
+        self.r.close()
+
+    def _run_outcome(self, **extra):
+        outcome = {"pull_request": "https://github.com/acme/gitops/pull/46",
+                   "title": "Raise checkout memory limit", "merged_at": "2026-12-08T10:00:00Z",
+                   "files": ["clusters/prod-eu/payments/checkout.yaml"],
+                   "root_cause": "Checkout ran out of memory.", "fix": "Raised the limit.",
+                   "prevention": "Keep checkout memory at 512Mi or more."}
+        outcome.update(extra)
+        f = self.r.path.parent / "outcome.json"
+        f.write_text(json.dumps(outcome))
+        return self.r.run("from-outcome", str(f), "--write", "--no-llm")
+
+    def test_every_outcome_kind_naming_a_project_record_is_refused(self):
+        before = (self.r.path / "knowledge/lessons/LES-2026-020-checkout.md").read_text()
+        for kind in self.KINDS:
+            with self.subTest(kind=kind):
+                _, out = self._run_outcome(outcome=kind, id="LES-2026-020")
+                self.assertFalse(out["written"], out)
+                self.assertTrue(any("project record" in p for p in out["problems"]), out["problems"])
+        self.assertEqual((self.r.path / "knowledge/lessons/LES-2026-020-checkout.md").read_text(), before)
+        self.assertFalse([p for p in (self.r.path / "knowledge").rglob("LES-2026-020-*") if p.name != "LES-2026-020-checkout.md"])
+
+    def test_a_shared_record_id_is_not_refused(self):
+        _, out = self._run_outcome(outcome="resolved-merged", id="LES-2026-030")
+        self.assertFalse(any("project record" in p for p in out["problems"]), out["problems"])
+
+    EXTERNAL_DOC = """---
+id: LES-2026-021
+title: Checkout project note
+type: lesson
+status: active
+role: project
+sources:
+  - type: pr
+    ref: acme/gitops#297
+---
+
+# Checkout project note
+
+Raise checkout memory.
+"""
+
+    def test_an_external_project_doc_holds_its_id(self):
+        self.r.write("docs/adr/0021-project.md", self.EXTERNAL_DOC)
+        self.r.commit("docs: an external project doc (#47)")
+        docs = [r for r in dm.load_external_doc_records(self.r.path) if r.id == "LES-2026-021"]
+        self.assertEqual([d.role for d in docs], [dm.ROLE_PROJECT], "fixture: the doc should load as project")
+        _, out = self._run_outcome(outcome="refused", id="LES-2026-021")
+        self.assertFalse(out["written"], out)
+        self.assertTrue(any("project record" in p for p in out["problems"]), out["problems"])
+        _, out = self._run_outcome(outcome="resolved-merged")
+        self.assertNotIn(out["id"], ("LES-2026-020", "LES-2026-021"))
+
+    def test_a_new_draft_never_takes_a_project_record_id(self):
+        _, out = self._run_outcome(outcome="resolved-merged")
+        self.assertNotEqual(out["id"], "LES-2026-020")
+
+
+class RecordSourceTests(unittest.TestCase):
+    def setUp(self):
+        self.r = Repo()
+
+    def tearDown(self):
+        self.r.close()
+
+    def test_sources_agree_with_the_shared_fixture(self):
+        cases = json.loads(SOURCES_FIXTURE.read_text())["cases"]
+        self.assertGreaterEqual(len(cases), 10)
+        for c in cases:
+            with self.subTest(type=c["type"], ref=c["ref"]):
+                self.assertEqual(dm.source_refusal({"type": c["type"], "ref": c["ref"]}), c["want"])
+
+    def test_record_sources_agree_with_the_shared_fixture(self):
+        # Each sources list is read from frontmatter as written, validated and
+        # tagged, as a2a/memory's TestRecordSourcesAgreeWithTheSharedFixture does.
+        cases = json.loads(SOURCES_FIXTURE.read_text())["records"]
+        self.assertGreaterEqual(len(cases), 15)
+        for c in cases:
+            with self.subTest(c["name"]):
+                role = "project" if c["role"] == "project" else "managed"
+                fm = ("id: LES-2026-150\ntype: lesson\nstatus: proposed\ntitle: Checkout crash loop\n"
+                      f"date: \"2026-12-01\"\nrepo: acme/plans\nrole: {role}\nscope:\n  paths: [apps/checkout/**]\n")
+                if "sources" in c:
+                    fm += "sources: " + json.dumps(c["sources"]) + "\n"
+                rec = dm.parse_record("---\n" + fm + "---\n\n## Summary\nx\n", "knowledge/lessons/LES-2026-150.md")
+                got = [e[len("sources: "):] for e in dm.validate_record(rec) if e.startswith("sources: ")]
+                self.assertEqual(got[0] if got else "", c["want"])
+                tags = sorted(t[len("source:"):] for t in rec.tags() if t.startswith("source:"))
+                self.assertEqual(tags, c["tags"])
+                # Written back and read again, the sources are unchanged.
+                again = dm.parse_record(dm.render_record(rec.meta, rec.body), rec.path)
+                self.assertEqual(again.meta.get("sources"), rec.meta.get("sources"))
+
+    def test_a_project_record_needs_sources(self):
+        path = "knowledge/lessons/LES-2026-020-checkout.md"
+        self.r.write(path, PROJECT_LESSON.format(sources=""))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("sources: no-source", out["problems"][path])
+        self.r.write(path, PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+
+    def test_validate_project_holds_every_record_to_sources(self):
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.r.run("validate", "--project")
+        self.assertEqual(rc, 1, out)
+        for errs in out["problems"].values():
+            self.assertIn("sources: no-source", errs)
+
+    def test_a_shared_records_okf_sources_validate_and_project_mode_refuses_them(self):
+        # OKF v0.2 lets any entry list free-form sources; a shared record keeps
+        # them, and only validate --project holds it to a typed source.
+        path = "knowledge/lessons/LES-2026-001-checkout-oom.md"
+        text = (self.r.path / path).read_text()
+        self.r.write(path, text.replace(
+            "---\n", "---\nsources:\n  - https://example.com/postmortem\n  - {type: url, ref: https://example.com/x}\n", 1))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+        rc, out = self.r.run("validate", "--project")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("sources: unknown-source-type", out["problems"][path])
+
+    def test_project_tags_and_source_types_never_refs(self):
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md",
+                     PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        rec = [r for r in dm.load_records(self.r.path) if r.id == "LES-2026-020"][0]
+        tags = rec.tags()
+        self.assertIn("project:acme/project", tags)
+        self.assertIn("source:pr", tags)
+        self.assertNotIn(dm.SHARED_TAG, tags)
+        self.assertFalse(any("acme/gitops#297" in t for t in tags), tags)
+
+    def _index_calls(self, *index_args):
+        calls = []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def __getattr__(self, name):
+                def call(*args, **kwargs):
+                    calls.append((name, args, kwargs))
+                    return {}
+                return call
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            self.r.run("--hindsight-url", "http://127.0.0.1:9", "index", *index_args)
+        self.assertTrue(calls, "control: the shared records should be retained")
+        return repr(calls)
+
+    def test_index_never_retains_a_project_record(self):
+        lesson = PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n")
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", lesson)
+        calls = self._index_calls()
+        self.assertNotIn("LES-2026-020", calls)
+        self.assertIn("LES-2026-001", calls)
+        # --role context stamps every record context, but never a project one.
+        self.assertNotIn("LES-2026-020", self._index_calls("--role", "context"))
+
+    def test_index_deletes_an_earlier_shared_copy_of_a_project_record_whatever_its_status(self):
+        lesson = PROJECT_LESSON.format(sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n")
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", lesson)
+        repo_id = "acme/gitops"
+        stale = {"id": f"okf:{repo_id}:LES-2026-020", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        other = {"id": f"okf:{repo_id}:LES-2026-099", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        deleted = []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [stale, other]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, *_a, **_k):
+                return {}
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", repo_id, "index")
+        self.assertEqual(rc, 0, out)
+        # The project record's proposed copy goes; another proposed document
+        # with no git record is kept, as before.
+        self.assertEqual(deleted, [stale["id"]])
+
+    def test_index_deletes_the_shared_copy_of_an_invalid_project_record(self):
+        # No sources: invalid as a project record, so never retained, but its
+        # id still deletes an earlier shared copy (as SyncRecordsToHindsight).
+        self.r.write("knowledge/lessons/LES-2026-020-checkout.md", PROJECT_LESSON.format(sources=""))
+        repo_id = "acme/gitops"
+        stale = {"id": f"okf:{repo_id}:LES-2026-020", "tags": ["scope:shared", "status:proposed"],
+                 "document_metadata": {"status": "proposed"}}
+        deleted, retained = [], []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [stale]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, *a, **_k):
+                retained.append(repr(a))
+                return {}
+
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", repo_id, "index")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(deleted, [stale["id"]])
+        self.assertFalse([r for r in retained if "LES-2026-020" in r], retained)
+
+    def test_an_invalid_project_record_with_a_malformed_id_deletes_nothing(self):
+        self.r.write("knowledge/lessons/ADR-0001-checkout.md",
+                     PROJECT_LESSON.format(sources="").replace("id: LES-2026-020", "id: ADR-0001"))
+        repo_id = "acme/gitops"
+        stale = {"id": f"okf:{repo_id}:ADR-0001", "tags": ["scope:shared"], "document_metadata": {"status": "proposed"}}
+        deleted = []
+
+        class FakeHS:
+            def __init__(self, *_a, **_k):
+                pass
+
+            def ensure_bank(self):
+                pass
+
+            def documents(self):
+                return [stale]
+
+            def delete_document(self, doc_id):
+                deleted.append(doc_id)
+
+            def retain(self, *_a, **_k):
+                return {}
+
+        self.assertTrue([r for r in dm.load_records(self.r.path) if r.id == "ADR-0001"], "fixture: the record should load")
+        with mock.patch.object(dm, "Hindsight", FakeHS):
+            rc, out = self.r.run("--hindsight-url", "http://127.0.0.1:9", "--repo-id", repo_id, "index")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(deleted, [])
+
+    def test_a_role_padded_with_python_whitespace_is_project(self):
+        # Go's IsProject trims as str.strip() does (pyStrip); both read this
+        # role as project (TestARoleTrimmedAsPythonTrimsItIsProject).
+        for role in ("\x1cproject", "project\x1f", " Project\t"):
+            with self.subTest(role=repr(role)):
+                rec = dm.Record(path="knowledge/lessons/x.md", meta={"role": role}, body="")
+                self.assertEqual(rec.role, dm.ROLE_PROJECT)
+
+    def test_the_role_key_is_read_in_any_case(self):
+        # Go's decoder matches the key in any case and the spelling that sorts
+        # last wins (TestTheRoleKeyIsReadInAnyCase holds Go to the same table).
+        cases = {
+            "Role: project\n": "project",
+            "ROLE: project\n": "project",
+            "rOlE: project\n": "project",
+            "role: managed\nRole: project\n": "managed",
+            "Role: project\nrole: managed\n": "managed",
+            "ROLE: project\nRole: managed\n": "managed",
+            "Role: managed\nROLE: project\n": "managed",
+            "ROLE: managed\nrOlE: project\n": "project",
+        }
+        for fm, want in cases.items():
+            with self.subTest(fm=fm):
+                rec = dm.parse_record("---\nid: LES-2026-271\ntype: lesson\nstatus: proposed\ntitle: x\n"
+                                      + fm + "---\n\nx\n", "knowledge/lessons/LES-2026-271.md")
+                self.assertEqual(rec.role, want)
+
+    def test_index_never_retains_a_capitalised_role_project_record(self):
+        # In the indexed repository and in an extra one, where a missing role
+        # defaults to context: a Role key counts as naming one.
+        path = "knowledge/lessons/LES-2026-020-checkout.md"
+        self.r.write(path, PROJECT_LESSON.replace("role: project", "Role: project").format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        extra = self.r.path.parent / "extra-capital"
+        p = extra / "knowledge" / "lessons" / "LES-2026-021-checkout.md"
+        p.parent.mkdir(parents=True)
+        p.write_text(PROJECT_LESSON.replace("LES-2026-020", "LES-2026-021").replace("role: project", "Role: project").format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        calls = self._index_calls("--extra-repo", str(extra))
+        self.assertNotIn("LES-2026-020", calls)
+        self.assertNotIn("LES-2026-021", calls)
+        self.assertIn("LES-2026-001", calls)
+
+    def test_index_never_retains_a_project_record_from_an_extra_repo(self):
+        extra = self.r.path.parent / "extra-project"
+        p = extra / "knowledge" / "lessons" / "LES-2026-021-checkout.md"
+        p.parent.mkdir(parents=True)
+        p.write_text(PROJECT_LESSON.replace("LES-2026-020", "LES-2026-021").format(
+            sources="sources:\n  - {type: pr, ref: acme/gitops#297}\n"))
+        calls = self._index_calls("--extra-repo", str(extra))
+        self.assertNotIn("LES-2026-021", calls)
+
+    def test_empty_sources_on_a_shared_record_is_no_sources(self):
+        path = "knowledge/lessons/LES-2026-001-checkout-oom.md"
+        text = (self.r.path / path).read_text()
+        self.r.write(path, text.replace("---\n", "---\nsources: []\n", 1))
+        rc, out = self.r.run("validate")
+        self.assertEqual(rc, 0, out)
+
+
 class GuardTests(unittest.TestCase):
     def test_quantities(self):
         self.assertTrue(dm.compare("512Mi", ">=", "256Mi"))

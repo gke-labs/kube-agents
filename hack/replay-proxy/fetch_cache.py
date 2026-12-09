@@ -405,10 +405,13 @@ def object_path(dest: str, name: str) -> str:
 def graded(record: Dict[str, object]) -> bool:
     """Whether a record lists at least one graded run: only such a build can set the newest night.
 
-    A build's records list every run it has graded so far (publish_cache.py
-    rebuilds `runs` from the verdicts on each call), so its newest record
-    speaks for it. A record listing none is a build still before its first
-    verdict, or one that grades no case on the lane's matrix:
+    publish_cache.py rebuilds `runs` from the verdicts on each call, so a
+    record usually lists every run its build has graded so far; a pass that
+    can't read its verdicts lists none. By choice the newest record decides,
+    in night_commit() and fetch() alike, so such a build sits out the night.
+    A record listing none is a build still before its first
+    verdict, a pass that couldn't read its verdicts, or a build that grades no
+    case on the lane's matrix:
     ci-kube-agents-eval-nightly-slack records as the lane's mode and forge with
     no runs every morning, and would otherwise anchor any lane run after it on
     its commit. That holds only while the Slack lane writes no bench-gate
@@ -756,10 +759,15 @@ class Fetcher:
             started.setdefault(RECORD_KEY_RE.match(key).group(1), created)  # type: ignore[union-attr]
         commits: Dict[str, str] = {}
         keys = [key for created, key in listed if created >= now - self.max_age_seconds]
+        # Each build's newest in-window record, as night_commit() reads it: only it can set the night.
+        newest_key: Dict[str, str] = {}
+        for key in keys:  # oldest first, so the newest wins
+            newest_key[RECORD_KEY_RE.match(key).group(1)] = key  # type: ignore[union-attr]
         # Older builds, within the lifecycle, for their runs only: the newest
-        # record of each holds every run it graded (a later record never drops
-        # one), so one small object per build, about three a night.
-        recent_builds = {RECORD_KEY_RE.match(k).group(1) for k in keys}  # type: ignore[union-attr]
+        # record of each usually holds every run it graded (a pass that can't
+        # read its verdicts lists none), so one small object per build, about
+        # three a night.
+        recent_builds = set(newest_key)
         verdict_keys: Dict[str, str] = {}
         for created, key in listed:
             build = RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
@@ -811,7 +819,9 @@ class Fetcher:
                 for pair, count in counts.items():
                     counted.setdefault(build, {}).setdefault(pair, count)  # newest record first
                 # Objects and runs still come from an ungraded build; only the night skips it.
-                if graded(record):
+                # Its newest record decides, as in night_commit(): an older one listing runs does not,
+                # nor does one behind a newest record that is unreadable or names no job.
+                if key == newest_key[build] and graded(record):
                     try:
                         commits.setdefault(build, self._commit(record))
                     except Refused:

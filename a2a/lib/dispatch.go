@@ -537,6 +537,21 @@ type DispatchProfile struct {
 	QueueTimeoutSeconds   int                `json:"queueTimeoutSeconds"`
 	ActiveDeadlineSeconds int                `json:"activeDeadlineSeconds"`
 	Parameters            []ProfileParameter `json:"parameters,omitempty"`
+	// Pinned says the profile is pinned to one cluster (spec.clusterRef):
+	// the gateway sets its tasks' three target parameters from the pin
+	// whatever its card declares, so a pinned profile keeps its cluster
+	// target even when it declares project alone (#6667,
+	// docs/designs/profile-reads-with-no-cluster.md rows 3 and 4). Omitted
+	// when false, and ignored by a dispatcher from before it, which decodes
+	// the config without refusing unknown fields.
+	Pinned bool `json:"pinned,omitempty"`
+	// TargetShape is the target-shape mark of a bound profile:
+	// TargetShapeNamespace, or empty and absent on a profile with no mark.
+	// The dispatcher reads it into the line and does not act on it.
+	// ValidTargetShape says whether the mark is one this build knows; a line
+	// with another mark decodes, and Validate does not refuse it, so one such
+	// line does not hold the whole config.
+	TargetShape TargetShape `json:"targetShape,omitempty"`
 	// Scripts are the helper scripts the profile allowlists
 	// (spec.scripts, #5622). The dispatcher refuses a submission naming a
 	// script not listed here. A script-run task's path comes from here,

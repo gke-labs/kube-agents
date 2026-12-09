@@ -319,11 +319,15 @@ The rules that keep this safe:
   `--project=kube-agents-evals-31` is served with this run's project. A numbered name counts
   wherever no letter or digit comes before it (`xkube-agents-evals-31` stays literal). The bare name
   also starts names that are the same in every run and belong to no project
-  (`kube-agents-evals-token-minter`, `kube-agents-evals-large-gitops`), so it counts only on its own
+  (`kube-agents-evals-large-gitops`), so it counts only on its own
   or before `-infra`, `-seeded`, `-platform` or `-us`, the parts a pool project adds to its own
   names; anything else stays literal. A name inside a URL counts after a percent-escape too
   (`project_id%3D%22kube-agents-evals-22%22`). In a run in the bare project, an answer that names
-  one of those constant names still holds the project's name inside it and isn't saved.
+  one of those constant names still holds the project's name inside it and isn't saved. The
+  GitHub App the agent writes as is a per-run name of its own: pool projects can be spread over
+  copies of it (`kube-agents-evals-token-minter`, `kube-agents-evals-token-minter-2`), so the name
+  is bound with or without its number, and an answer that names the App when the request never
+  did isn't saved.
 - **Other per-run names are identifiers too:** a repository's commit, written as
   `owner/repo@<sha>`, in a forge URL (`/blob/<sha>/`) or as a whole lowercase 40-hex value under
   any JSON `sha` key (the runbook lookup's GitOps head, and the repository commits the fleet audit,
@@ -332,9 +336,11 @@ The rules that keep this safe:
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
   and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
   and status stay literal; and a Cloud Monitoring alert policy or condition id
-  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal, and so does a
-  full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
-  placeholders would lose that one abbreviates the other. A node pool's instance group and its nodes
+  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal. Any commit, in any of these
+  shapes, also stays literal when the request, anywhere (text the key drops and assistant words
+  included), holds a longer or shorter form of it (`repo@c4d5e6f` beside `/commit/c4d5e6f7a8b9`, a
+  spent revision's 12 hex beside the branch's 40): separate placeholders would lose that one
+  abbreviates the other. An answer that holds a commit kept literal this way, whole, shortened or lengthened, isn't saved. A node pool's instance group and its nodes
   share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
   the hash (zones come from node labels, which stay literal, and group-to-pool links from
   `instanceGroupUrls`). An answer that quotes a bound commit

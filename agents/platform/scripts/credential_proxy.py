@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import cluster_metadata_scope
+import instance_metadata
 import codecs
 import collections
 import contextlib
@@ -212,6 +213,56 @@ KUBECTL_HOST_HINT_UNNAMED = (
     "This kubectl named no cluster, so it read this install's host cluster"
     " (the credential proxy's default kubeconfig). To read another cluster,"
     " pass " + CONTEXT_FLAG + " <name>."
+)
+
+# `gcloud compute regions describe` lists `CPUS`, the older families'
+# `<FAMILY>_CPUS` and the GPU metrics, and no row at all for N4, C4 and the
+# newer families. A worker asked about an N4 pool read that output, found no
+# `N4_CPUS`, and answered from it without opening capacity-obtainability, which
+# names the read that has the limit (#7886). So a successful describe that
+# printed its quotas gets one line naming that read, filled with the region and
+# project the argv gives. Same terms as the host hint above: stderr only,
+# stdout and the exit code untouched, never on a failed, cut, timed-out or
+# abandoned run, and the same refusal-stop vocabulary kept out of the text
+# (test_credential_proxy_executor.GcloudRegionQuotaHintTest holds it to that, and to
+# the command passing command_policy). The read is the one
+# capacity-obtainability's "A. Quota Verification" and the stockout SOP's
+# Remediation Feasibility Gate give; keep the three in step. Profile callers
+# never get the line: task confinement admits no `alpha services quota` read.
+GCLOUD_REGION_QUOTA_HINT_WORDS = ("compute", "regions", "describe")
+# The field the describe's output must carry as a list, in `-o json` or the
+# default YAML. Collectors read an exit-0 describe without one as a failed read
+# and quote its stderr as the reason, so it gets no line.
+GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD = "quotas"
+# A describe whose output already lists one of these named a per-family row the
+# line would deny.
+GCLOUD_REGION_QUOTA_HINT_LISTED_METRICS = ("N4_CPUS", "C4_CPUS")
+# The key each `quotas` row names its metric under.
+GCLOUD_REGION_QUOTA_HINT_METRIC_FIELD = "metric"
+GCLOUD_REGION_QUOTA_HINT_PROJECT_FLAG = "--project"
+# Only a plain region or project id is copied into the command; anything else
+# keeps its placeholder rather than carrying caller text into the line.
+GCLOUD_REGION_QUOTA_HINT_REGION_RE = re.compile(r"[a-z]+(?:-[a-z]+)+[0-9]+\Z")
+GCLOUD_REGION_QUOTA_HINT_PROJECT_RE = re.compile(r"[a-z][-a-z0-9]{4,28}[a-z0-9]\Z")
+GCLOUD_REGION_QUOTA_HINT_REGION_PLACEHOLDER = "<region>"
+GCLOUD_REGION_QUOTA_HINT_PROJECT_PLACEHOLDER = "<project>"
+GCLOUD_FAMILY_QUOTA_PLACEHOLDER = "<FAMILY>"
+GCLOUD_FAMILY_QUOTA_READ = (
+    "gcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/{project}"
+    ' --flatten="consumerQuotaLimits[].quotaBuckets[]"'
+    ' --filter="metric=compute.googleapis.com/cpus_per_vm_family'
+    " AND consumerQuotaLimits.quotaBuckets.dimensions.region={region}"
+    " AND consumerQuotaLimits.quotaBuckets.dimensions.vm_family=" + GCLOUD_FAMILY_QUOTA_PLACEHOLDER + '"'
+    ' --format="value(consumerQuotaLimits.quotaBuckets.effectiveLimit)"'
+)
+GCLOUD_REGION_QUOTA_HINT = (
+    "gcloud compute regions describe lists no per-family CPU quota row for N4, C4 and the newer families"
+    " (no N4_CPUS or C4_CPUS), and a missing row is not a limit of 0. Their limit is in"
+    " Service Usage, as a limit only with no usage, so the headroom under it is not measured."
+    " The value is the limit in vCPUs: -1 is unlimited, and an empty value is unconfirmed"
+    " (it may be 0), not open."
+    " Read it as its own command, not piped or chained, with " + GCLOUD_FAMILY_QUOTA_PLACEHOLDER
+    + " in upper case (N4, C4): " + GCLOUD_FAMILY_QUOTA_READ
 )
 
 # Bounds on a one-shot kubectl read. kubectl's own client default is 300s, so a
@@ -8642,6 +8693,8 @@ def drain_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> None:
     unbounded stream from an unauthenticated caller to make an error message
     survive, which is the trade the size limit already refused.
     """
+    if getattr(handler, "connection", None) is None or getattr(handler, "_body_drained", False):
+        return
     if handler.headers.get("Transfer-Encoding"):
         return
     try:
@@ -8650,13 +8703,19 @@ def drain_request_body(handler: BaseHTTPRequestHandler, max_bytes: int) -> None:
         return
     if content_length <= 0 or content_length > max_bytes:
         return
+    consumed = getattr(handler.rfile, "consumed", None)
+    start = getattr(handler, "_body_start", None)
+    already_read = max(0, consumed - start) if consumed is not None and start is not None else 0
+    remaining = content_length - already_read
+    if remaining <= 0:
+        return
+    handler._body_drained = True
     previous_timeout = handler.connection.gettimeout()
     arm = getattr(handler, "_arm_request_read_deadline", None)
     if arm is not None:
         arm(AGENT_API_DRAIN_TIMEOUT_SECONDS)
     try:
         handler.connection.settimeout(AGENT_API_DRAIN_TIMEOUT_SECONDS)
-        remaining = content_length
         while remaining > 0:
             chunk = handler.rfile.read(min(remaining, AGENT_API_DRAIN_CHUNK_BYTES))
             if not chunk:
@@ -11507,6 +11566,68 @@ def _is_get_credentials(argv: list[str]) -> bool:
     if words and words[0] in command_policy._GCLOUD_RELEASE_TRACKS:
         words = words[1:]
     return words[:3] == ["container", "clusters", "get-credentials"]
+
+
+def _describe_printed_quotas(stdout: str) -> list | None:
+    """The `quotas` list a describe's stdout parses to, as JSON or YAML, or None.
+
+    stdout is already held to the executor's output cap, and an unparsable
+    document is simply no list.
+    """
+    try:
+        parsed = json.loads(stdout)
+    except ValueError:
+        try:
+            import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+
+            parsed = yaml.safe_load(stdout)
+        except Exception:  # yaml.YAMLError, or pyyaml absent
+            return None
+    if not isinstance(parsed, dict):
+        return None
+    quotas = parsed.get(GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD)
+    return quotas if isinstance(quotas, list) else None
+
+
+def _with_region_quota_hint(argv: list[str], result: ExecutionResult) -> ExecutionResult:
+    """`result`, plus the per-family quota read after a describe that printed its quotas.
+
+    See GCLOUD_REGION_QUOTA_HINT_WORDS. Only `gcloud compute regions describe`
+    (any release track) that exited 0, was not cut, timed out or abandoned,
+    printed a `quotas` list on stdout and listed no N4_CPUS or C4_CPUS row.
+    stdout and the exit code are returned as they came.
+    """
+    if not argv or argv[0] != GCLOUD_EXECUTABLE:
+        return result
+    if result.exit_code != 0 or result.truncated or result.timed_out or result.abandoned:
+        return result
+    if GCLOUD_REGION_QUOTA_HINT_QUOTAS_FIELD not in result.stdout:
+        return result
+    words, _ = command_policy._gcloud_words_and_flag(argv)
+    if not words:
+        return result
+    if words[0] in command_policy._GCLOUD_RELEASE_TRACKS:
+        words = words[1:]
+    surface_length = len(GCLOUD_REGION_QUOTA_HINT_WORDS)
+    if tuple(words[:surface_length]) != GCLOUD_REGION_QUOTA_HINT_WORDS:
+        return result
+    quotas = _describe_printed_quotas(result.stdout)
+    if quotas is None:
+        return result
+    # An exact metric match: COMMITTED_N4_CPUS is not an N4_CPUS row.
+    if any(isinstance(row, dict) and row.get(GCLOUD_REGION_QUOTA_HINT_METRIC_FIELD) in GCLOUD_REGION_QUOTA_HINT_LISTED_METRICS for row in quotas):
+        return result
+    region = words[surface_length] if len(words) > surface_length else ""
+    if not GCLOUD_REGION_QUOTA_HINT_REGION_RE.match(region):
+        region = GCLOUD_REGION_QUOTA_HINT_REGION_PLACEHOLDER
+    project = command_policy._gcloud_single_flag_value(argv, GCLOUD_REGION_QUOTA_HINT_PROJECT_FLAG) or ""
+    if not GCLOUD_REGION_QUOTA_HINT_PROJECT_RE.match(project):
+        project = GCLOUD_REGION_QUOTA_HINT_PROJECT_PLACEHOLDER
+    hint = GCLOUD_REGION_QUOTA_HINT.format(project=project, region=region)
+    stderr = result.stderr
+    if stderr and not stderr.endswith("\n"):
+        stderr += "\n"
+    return replace(result, stderr=f"{stderr}{KUBECTL_HOST_HINT_PREFIX}{hint}\n")
 
 
 def _kubectl_output_format(argv: list[str]) -> str:
@@ -15040,7 +15161,7 @@ class CommandExecutor:
             and not kubectl_context_flag(argv)
         ):
             return self._with_host_hint(argv, result)
-        return result
+        return _with_region_quota_hint(argv, result)
 
     def _execute_confined(
         self,
@@ -19564,9 +19685,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self._handle_audit_reports()
 
     def _refuse_audit_report(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
-        """Answer a store request that is not relayed, draining a PUT body first."""
-        if self.command == "PUT":
-            drain_request_body(self, AUDIT_REPORT_MAX_BYTES)
+        """Answer a store request that is not relayed; _end_headers drains any PUT body."""
         self._json(status, payload)
 
     def _log_audit_report(self, status: int, outcome: str) -> None:
@@ -20270,6 +20389,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             except scope_exclude.ExcludedCluster as exc:
                 self._refuse_excluded_cluster(exc, request_id, audit, count)
                 return
+        # Every caller's `logging read` leaves out Compute Engine audit
+        # entries other than the kept methods, whose requests carry no
+        # metadata (instance_metadata.without_compute_audit_entries).
+        try:
+            argv = instance_metadata.without_compute_audit_entries(argv)
+        except instance_metadata.MetadataRefusal as exc:
+            if principal.role == CALLER_ROLE_PROFILE:
+                # A profile task's log read the broker can't add a clause to
+                # keeps the profile log rule it always answered with
+                # (task_confinement.RULE_PROFILE_LOG_READ).
+                exc.rule = task_confinement.RULE_PROFILE_LOG_READ
+            self._refuse_instance_metadata(exc, request_id, audit, count)
+            return
+        # A compute read that returns metadata runs with the broker's JSON
+        # projection in place of any --format of the caller's, for every
+        # caller (instance_metadata.forced_json). It is applied here, before
+        # confinement, so a profile task's confined argv is the one that runs.
+        argv = instance_metadata.forced_json(argv)
         # A profile caller's argv is held to its task's target before any
         # policy reads it, so every check below judges the command that will
         # run: the injected --project, the target's context.
@@ -20502,6 +20639,21 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, count)
                     return
+            # A compute read that returns metadata runs with no filter, sort
+            # or flatten the broker didn't pin, for every caller
+            # (instance_metadata) ...
+            # A logging read whose flags the broker can't walk never got the
+            # compute audit clause, so it is refused here, after the gates
+            # had their own rule (instance_metadata.check_log_read).
+            try:
+                instance_metadata.check_argv(exec_argv)
+                instance_metadata.check_log_read(exec_argv)
+            except instance_metadata.MetadataRefusal as exc:
+                self._refuse_instance_metadata(exc, request_id, audit, count)
+                return
+            # It already carries the broker's --format, or a pinned GCE audit
+            # format (forced_json, above confinement), so redact_output always
+            # reads JSON.
 
             # A cluster-wide kubectl read's child cost from the cost table
             # (KubectlCostGate), in place of the flat reserve; None for every
@@ -20585,6 +20737,20 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         scope_file=os.getenv(scope_policy.SCOPE_FILE_ENV, ""),
                         window=self.scope_window,
                     )
+                # A compute read's metadata values go here, for every caller
+                # (instance_metadata); the log carries the count, never a value.
+                metadata_stdout, metadata_count = instance_metadata.redact_output(
+                    exec_argv, result.stdout, result.stdout_truncated or result.timed_out,
+                )
+                if metadata_count:
+                    result = replace(result, stdout=metadata_stdout, stdout_cut_at=None)
+                    LOGGER.info("command metadata values redacted request_id=%s values=%d", request_id, metadata_count)
+                # Its stderr too: gcloud prints an answer it could not decode
+                # whole there (instance_metadata.redact_stderr).
+                metadata_stderr, withheld_stderr = instance_metadata.redact_stderr(exec_argv, result.stderr)
+                if withheld_stderr:
+                    result = replace(result, stderr=metadata_stderr, stderr_cut_at=None)
+                    LOGGER.info("command metadata stderr withheld request_id=%s", request_id)
                 # A profile or session caller's output loses its credential
                 # shapes here (REDACTED_OUTPUT_ROLES); the log carries the
                 # count, never what was replaced.
@@ -21205,10 +21371,14 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # logging read` does (withhold_own_logs), whether or not the install
             # excludes a cluster; a filter the clause can't go on is refused.
             try:
-                parsed[api_policy.LOGGING_FILTER] = cluster_metadata_scope.filter_without_namespace_logs(
-                    parsed.get(api_policy.LOGGING_FILTER, ""),
-                    exclusions,
-                    withheld_log_namespaces(principal.workload, os.environ),
+                # ... and Compute Engine audit entries other than the kept
+                # methods (instance_metadata), as its `gcloud logging read` does.
+                parsed[api_policy.LOGGING_FILTER] = instance_metadata.with_compute_audit_clause(
+                    cluster_metadata_scope.filter_without_namespace_logs(
+                        parsed.get(api_policy.LOGGING_FILTER, ""),
+                        exclusions,
+                        withheld_log_namespaces(principal.workload, os.environ),
+                    )
                 )
             except cluster_metadata_scope.WithheldLogs as exc:
                 LOGGER.warning(
@@ -21230,17 +21400,42 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     exc, request_id, audit, lambda _status: None,
                 )
                 return None
-        elif rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE and exclusions is not None:
-            # The same clause `gcloud logging read` gets (cluster_metadata_scope):
-            # an excluded cluster's entries never come back.
+        elif rule_id == api_policy.LOGGING_ENTRIES_LIST_RULE:
+            # The same clauses `gcloud logging read` gets: an excluded
+            # cluster's entries never come back (cluster_metadata_scope), and
+            # neither do Compute Engine audit entries other than the kept
+            # methods (instance_metadata), for every caller.
+            caller_filter = parsed.get(api_policy.LOGGING_FILTER, "")
+            scoped_filter = caller_filter
+            if exclusions is not None:
+                try:
+                    scoped_filter = cluster_metadata_scope.filter_with_exclusion(caller_filter, exclusions)
+                except scope_exclude.ExcludedCluster as exc:
+                    self._refuse_excluded_cluster(
+                        exc, request_id, audit, lambda _status: None,
+                    )
+                    return None
             try:
-                caller_filter = parsed.get(api_policy.LOGGING_FILTER, "")
-                scoped_filter = cluster_metadata_scope.filter_with_exclusion(caller_filter, exclusions)
-                if scoped_filter != caller_filter:
-                    parsed[api_policy.LOGGING_FILTER] = scoped_filter
-            except scope_exclude.ExcludedCluster as exc:
-                self._refuse_excluded_cluster(
-                    exc, request_id, audit, lambda _status: None,
+                # A filter the exclusion clause went on ends in the broker's
+                # own clause, so the compute clause goes on last as for a
+                # profile caller; a caller's own filter is checked first.
+                parsed[api_policy.LOGGING_FILTER] = (
+                    instance_metadata.with_compute_audit_clause(scoped_filter) if scoped_filter != caller_filter
+                    else instance_metadata.filter_without_compute_audit_entries(caller_filter)
+                )
+            except instance_metadata.MetadataRefusal as exc:
+                LOGGER.warning(
+                    API_RELAY_BLOCKED_LOG, request_id, exc.rule,
+                    extra=audit(AUDIT_STATUS_BLOCKED, rule=exc.rule),
+                )
+                self._json(
+                    HTTPStatus.FORBIDDEN,
+                    {
+                        "status": API_RELAY_REFUSED_STATUS,
+                        "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                        "rule": exc.rule,
+                        "message": str(exc),
+                    },
                 )
                 return None
         return json.dumps(parsed, separators=(",", ":")).encode(), api_policy.body_resource(rule_id, parsed)
@@ -22979,21 +23174,38 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return True
         return consumed - start < self._body_length
 
+    def _unread_body_drain_limit(self, method: str | None = None) -> int:
+        if getattr(self, "principal", None) is None:
+            return self.max_request_bytes
+        path = urllib.parse.urlsplit(getattr(self, "path", "")).path
+        if (method or getattr(self, "command", None)) == "PUT" and is_audit_report_path(path):
+            return AUDIT_REPORT_MAX_BYTES
+        limit = self.max_request_bytes
+        if path.startswith(VCS_ROUTE_PREFIX):
+            return self._vcs_body_limit()
+        if path.startswith(SLACK_CHAT_ROUTE_PREFIX):
+            return max(limit, getattr(self, "slack_max_request_bytes", limit))
+        return limit
+
     def _end_headers(self) -> None:
         """end_headers, saying `Connection: close` first when the body is unread.
 
         Every response that goes through here is framed by a Content-Length,
         so the peer takes the connection as reusable unless told otherwise. A
         response written over a body no route read (a 401, 403 or 413 on a
-        POST, a GET carrying a body, a chunked body) closes with the answer,
-        so the unread bytes are never parsed as the next request; and the
-        close is announced in the response rather than found afterwards,
+        POST, a GET carrying a body, a chunked body) drains any framed body
+        within the route's size cap so closing the socket does not reset the
+        connection while body bytes are still arriving, and closes with the
+        answer, so the unread bytes are never parsed as the next request; and
+        the close is announced in the response rather than found afterwards,
         because Envoy returns a reusable connection to its pool the moment
         the response is complete and may dispatch another caller's request
         onto it before an unannounced close arrives. send_header sets
         close_connection on seeing the header.
         """
         if self._body_unread():
+            if self._body_length is not None:
+                drain_request_body(self, self._unread_body_drain_limit())
             self.send_header("Connection", "close")
         self.end_headers()
 
@@ -23026,7 +23238,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self.path = ""
         self.requestline = ""
         self.raw_requestline = b""
+        self.principal = None
         self._response_started = False
+        self._body_drained = False
         self._arm_request_read_deadline()
         try:
             super().handle_one_request()
@@ -23037,13 +23251,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         finally:
             self._disarm_request_read_deadline()
             self._leave_in_flight()
-        if not self.close_connection and self._body_unread():
-            # The last resort for a response written over a body no route
-            # read without going through _end_headers, which announces the
-            # close in the response: closing here is unannounced, and a peer
-            # may already have dispatched onto the connection, so every
-            # direct write goes through _end_headers and this should not fire.
-            self.close_connection = True
+        if self._response_started and self._body_unread():
+            # A response written over a body no route read without going
+            # through _end_headers (such as send_error(501) on an unhandled
+            # method or a non-audit-report PUT/DELETE): drain a framed body
+            # within the cap before closing so the peer does not receive a TCP
+            # reset while its body is still arriving. When no response was
+            # written (e.g. a request read timeout in
+            # BaseHTTPRequestHandler.handle_one_request), _response_started is
+            # False and we do not wait on a second drain.
+            if self._body_length is not None:
+                drain_request_body(self, self._unread_body_drain_limit())
+            if not self.close_connection:
+                self.close_connection = True
 
     def _leave_in_flight(self) -> None:
         if getattr(self, "_counted_in_flight", False):
@@ -23085,18 +23305,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 return False
         elif open_route or (method, parts.path) in DRAIN_OPEN_REPLY_ROUTES or not self.draining.is_set():
             return False
-        if method == "POST":
+        if method in ("POST", "PUT"):
             # Read first so 503 answers reach the peer instead of TCP resets,
-            # covering larger VCS bundle uploads and Slack event payloads too.
-            post_limit = self.max_request_bytes
-            if parts.path.startswith(VCS_ROUTE_PREFIX):
-                post_limit = self._vcs_body_limit()
-            elif parts.path.startswith(SLACK_CHAT_ROUTE_PREFIX):
-                post_limit = max(post_limit, getattr(self, "slack_max_request_bytes", post_limit))
-            drain_request_body(self, post_limit)
-        elif method == "PUT":
-            # An audit-report write (#5619), under its own cap.
-            drain_request_body(self, AUDIT_REPORT_MAX_BYTES)
+            # covering larger VCS bundle uploads, Slack event payloads, and
+            # audit-report writes (#5619) under their own caps.
+            drain_request_body(self, self._unread_body_drain_limit(method))
         self._busy(
             CommandSlotUnavailable(SHUTDOWN_DRAINING_ERROR, bound=ADMISSION_BOUND_DRAINING), before_admission=True
         )
@@ -23325,6 +23538,24 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 raise
             return True
         return False
+
+    def _refuse_instance_metadata(
+        self, exc: "instance_metadata.MetadataRefusal", request_id: str, audit: Callable, count: Callable,
+    ) -> None:
+        """Answer a compute read that returns metadata in a form whose values the
+        broker can't take out (instance_metadata.check_argv), or a logging read
+        whose filter can't take the compute audit clause
+        (without_compute_audit_entries). The message is the module's own text;
+        it never echoes the caller's format."""
+        LOGGER.warning(
+            "metadata refusal request_id=%s rule=%s", request_id, exc.rule,
+            extra=audit(AUDIT_STATUS_BLOCKED, rule=exc.rule),
+        )
+        count(TOOL_STATUS_BLOCKED)
+        self._json(
+            HTTPStatus.FORBIDDEN,
+            {"status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": exc.rule, "message": str(exc)},
+        )
 
     def _refuse_excluded_cluster(
         self, exc: "scope_exclude.ExcludedCluster", request_id: str, audit: Callable, count: Callable,

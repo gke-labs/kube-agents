@@ -294,6 +294,7 @@ check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile file
 check_literal_from debian a2a/Dockerfile.persona-cluster . /files/
 check_literal_from debian a2a/Dockerfile.persona-tse . /files/
 check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
+check_literal_from debian a2a/Dockerfile.persona-helpers . /files/
 
 # The calls above name their files, so a third plugin copied from the pair
 # (agentplugins/README.md, "Adding a plugin"), or a second persona image copied
@@ -739,6 +740,8 @@ check_toggle profiles.cluster --set profiles.cluster.enabled=true
 check_toggle profiles.tse --set profiles.tse.enabled=true
 # The fleet-audit AgentProfile (#5623) adds its persona image the same way.
 check_toggle profiles.fleetAudit --set profiles.fleetAudit.enabled=true
+# The helpers AgentProfile (#5622) adds its persona image the same way.
+check_toggle profiles.helpers --set profiles.helpers.enabled=true
 # The Hindsight memory store adds its API and Postgres images. hindsight.enabled
 # is a tri-state that follows the memory provider when null; true turns the
 # store on whatever the provider says.

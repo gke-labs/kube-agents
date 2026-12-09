@@ -1,7 +1,12 @@
 // Package bustest starts nats-servers for the bus tests, either embedded (the
-// nats-server module the operator links, the default) or as child processes
+// nats-server module this Go module links, the default) or as child processes
 // of a real binary, so the same tests can run against the version the
 // operator ships and each upgrade hop (#8350).
+//
+// The operator and a2a modules each keep a copy, at internal/bustest, since
+// neither imports the other. The copies hold the same files, which match line
+// for line apart from the package line; tests/test_bustest_copies_match.py
+// fails when one changes without the other (#8505).
 //
 // The binary is chosen by the environment:
 //
@@ -75,6 +80,12 @@ type Server interface {
 	JetStreamIsLeader() bool
 	// Shutdown stops the server and waits for it. It is safe to call twice.
 	Shutdown()
+	// Kill stops the server abruptly, as a crash or a lost node does, and
+	// waits for it: a child process gets SIGKILL with no graceful stop, so its
+	// peers learn of it only by missing it. An embedded server can't be
+	// killed apart from the test, so Kill shuts it down. Safe to call twice,
+	// and after Shutdown.
+	Kill()
 }
 
 // Binary returns the nats-server binary the tests run, or "" for embedded
@@ -174,10 +185,13 @@ type Options struct {
 	Name     string
 	StoreDir string
 	// ClusterName, ClusterPort and Routes form a cluster; a zero ClusterPort
-	// runs a standalone server. The client port is always picked free.
+	// runs a standalone server.
 	ClusterName string
 	ClusterPort int
 	Routes      []string
+	// Port is the client port; zero picks one at random. Restart sets it, so
+	// clients reconnect to the server they knew.
+	Port int
 	// Ready is how long the server gets to accept clients (10s if zero).
 	Ready time.Duration
 }
@@ -203,7 +217,7 @@ func Start(t testing.TB, o Options) Server {
 		}
 		return p
 	}
-	so := &server.Options{ServerName: o.Name, Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: o.StoreDir, NoSigs: true, NoLog: true}
+	so := &server.Options{ServerName: o.Name, Host: "127.0.0.1", Port: o.clientPort(), JetStream: true, StoreDir: o.StoreDir, NoSigs: true, NoLog: true}
 	if o.ClusterPort != 0 {
 		so.Cluster = server.ClusterOpts{Name: o.ClusterName, Host: "127.0.0.1", Port: o.ClusterPort}
 		so.Routes = server.RoutesFromStr(strings.Join(o.Routes, ","))
@@ -228,10 +242,45 @@ func Start(t testing.TB, o Options) Server {
 	return e
 }
 
+// clientPort is Port, or -1 (a random port) when it is zero.
+func (o Options) clientPort() int {
+	if o.Port == 0 {
+		return -1
+	}
+	return o.Port
+}
+
+// Restart stops s and starts it again from o on s's client port, so a client
+// that knew it reconnects to the same address. With the same StoreDir it
+// comes back with its JetStream state. A child process comes back as a new
+// process in a new process group; s's group is killed only if s was still
+// running after its grace, as Shutdown always does.
+func Restart(t testing.TB, o Options, s Server) Server {
+	t.Helper()
+	u, err := url.Parse(s.ClientURL())
+	if err != nil {
+		t.Fatalf("%s: client URL %q: %v", o.Name, s.ClientURL(), err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("%s: client URL %q has no port: %v", o.Name, s.ClientURL(), err)
+	}
+	s.Shutdown()
+	// Another listener can take the port while the server is down; say so
+	// here, rather than leave a failed bind to read as the server's fault.
+	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatalf("%s: client port %d was taken while the server was down, so it can't restart there: %v", o.Name, port, err)
+	}
+	_ = l.Close()
+	o.Port = port
+	return Start(t, o)
+}
+
 // config writes Options as a nats.conf for a child process.
 func (o Options) config(t testing.TB) (string, error) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "server_name: %q\nhost: \"127.0.0.1\"\nport: -1\n", o.Name)
+	fmt.Fprintf(&b, "server_name: %q\nhost: \"127.0.0.1\"\nport: %d\n", o.Name, o.clientPort())
 	fmt.Fprintf(&b, "jetstream {\n  store_dir: %q\n}\n", o.StoreDir)
 	if o.ClusterPort != 0 {
 		fmt.Fprintf(&b, "cluster {\n  name: %q\n  host: \"127.0.0.1\"\n  port: %d\n  routes: [\n", o.ClusterName, o.ClusterPort)
@@ -260,6 +309,9 @@ func (e Embedded) ClusterPort() int {
 
 // Routez is the embedded server's Routez with no options.
 func (e Embedded) Routez() (*server.Routez, error) { return e.Server.Routez(nil) }
+
+// Kill is Shutdown for an embedded server.
+func (e Embedded) Kill() { e.Shutdown() }
 
 // Shutdown stops the server and waits for it.
 func (e Embedded) Shutdown() {
@@ -297,8 +349,8 @@ var ErrExited = errors.New("nats-server exited before it was ready")
 // killed when t ends, whatever the outcome, so a failed test leaves no
 // server behind. A test binary that is itself killed (a -timeout panic, a
 // Ctrl-C) runs no cleanups, and its servers keep running in their own groups
-// until killed by hand; CI's runner is discarded after the job. The log is kept in a file whose tail an error
-// carries.
+// until killed by hand; CI's runner is discarded after the job. The log is
+// kept in a file whose tail an error carries.
 func StartProcess(t testing.TB, bin, conf string, ready time.Duration) (*Process, error) {
 	t.Helper()
 	logOnce.Do(func() {
@@ -323,7 +375,7 @@ func StartProcess(t testing.TB, bin, conf string, ready time.Duration) (*Process
 	// http_host is not a key 2.10 knows; "host:port" in http is.
 	extra := fmt.Sprintf("\nhttp: \"127.0.0.1:-1\"\nports_file_dir: %q\n", portsDir)
 	confPath := filepath.Join(dir, "nats.conf")
-	if err := os.WriteFile(confPath, append(original, extra...), 0o600); err != nil {
+	if err := os.WriteFile(confPath, append(original, extra...), 0o600); err != nil { // #nosec G703 -- test helper: a file in the test's own temp dir
 		return nil, err
 	}
 	p := &Process{logPath: filepath.Join(dir, "nats-server.log"), exited: make(chan struct{})}
@@ -492,6 +544,21 @@ func (p *Process) Shutdown() {
 			_ = signalGroup(pgid, syscall.SIGKILL)
 			<-p.exited
 		}
+	})
+}
+
+// Kill sends the process group SIGKILL, with no graceful stop, and waits for
+// the server to exit. As with Shutdown, a server that has already exited is
+// never signalled.
+func (p *Process) Kill() {
+	p.stopOnce.Do(func() {
+		select {
+		case <-p.exited:
+			return
+		default:
+		}
+		_ = signalGroup(-p.cmd.Process.Pid, syscall.SIGKILL)
+		<-p.exited
 	})
 }
 
