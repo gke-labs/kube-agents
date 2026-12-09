@@ -2752,6 +2752,94 @@ Mutation(
         "had before the toggles were split",
     ),
     Mutation(
+        "C1-web-console-default-admits-the-namespace",
+        "charts/kube-agents/templates/web-console.yaml",
+        ("  {{- else }}\n  ingress: []\n",
+         "  {{- else }}\n  ingress:\n    - from:\n        - podSelector: {}\n"),
+        "test_C1_the_web_console_admits_no_pod_and_lists_no_host_without_the_gateway_setting",
+        "let the pods beside the console reach it on every install, so an "
+        "in-namespace proxy works without the setting -- every agent pod then "
+        "reaches the console that holds the agent's API key",
+    ),
+    Mutation(
+        "C1-web-console-default-lists-a-host",
+        "charts/kube-agents/templates/web-console.yaml",
+        ('            {{- if $gateway }}\n            - name: GATEWAY_HOSTS\n'
+         '              value: {{ join "," $gateway.hosts | quote }}\n',
+         '            - name: GATEWAY_HOSTS\n'
+         '              value: {{ join "," (($gateway | default dict).hosts | default (list "console.internal")) | quote }}\n'
+         '            {{- if $gateway }}\n'),
+        "test_C1_the_web_console_admits_no_pod_and_lists_no_host_without_the_gateway_setting",
+        "give the host list a default name so the block is shorter to write -- "
+        "the binary then answers that name on installs that never set the block",
+    ),
+    Mutation(
+        "C1-web-console-gateway-admits-the-whole-namespace",
+        "charts/kube-agents/templates/web-console.yaml",
+        ('              kubernetes.io/metadata.name: {{ .namespace | quote }}\n'
+         '          podSelector:\n            matchLabels:\n'
+         '              kubeagents.x-k8s.io/console-ingress: "true"\n',
+         '              kubernetes.io/metadata.name: {{ .namespace | quote }}\n'),
+        "test_C1_the_web_console_gateway_setting_admits_exactly_the_peers_and_hosts_set",
+        "drop the pod label from the peer, since naming the namespace already "
+        "says where the ingress gateway is -- every pod in that namespace is "
+        "then the ingress gateway",
+    ),
+    Mutation(
+        "C1-web-console-gateway-admits-every-port",
+        "charts/kube-agents/templates/web-console.yaml",
+        ("      ports:\n        - protocol: TCP\n          port: 8080\n  {{- else }}\n",
+         "  {{- else }}\n"),
+        "test_C1_the_web_console_gateway_setting_admits_exactly_the_peers_and_hosts_set",
+        "leave the port off the rule, since the console listens on one -- the "
+        "rule then admits the peers to any port the pod ever opens",
+    ),
+    Mutation(
+        "C1-web-console-host-check-not-applied",
+        "a2a/cmd/web-console/main.go",
+        ("\t\tif !loopbackHosts[hostOnly(r.Host)] {\n", '\t\tif r.Host == "" {\n'),
+        "test_C1_the_web_console_binary_answers_loopback_hosts_alone_with_no_host_listed",
+        "refuse only a request with no Host, since the NetworkPolicy already "
+        "keeps pods out -- a rebinding page in the operator's browser then "
+        "reaches the forwarded port under its own name",
+    ),
+    Mutation(
+        "C1-web-console-route-outside-the-host-check",
+        "a2a/cmd/web-console/main.go",
+        ('\tmux.Handle("GET /api/status", s.requireLocalHost(http.HandlerFunc(s.handleStatus)))\n',
+         '\tmux.Handle("GET /api/status", http.HandlerFunc(s.handleStatus))\n'),
+        "test_C1_the_web_console_binary_answers_loopback_hosts_alone_with_no_host_listed",
+        "register the status route bare so a monitoring probe can read it by "
+        "pod IP -- a route then answers any Host, on any install",
+    ),
+    Mutation(
+        "C1-web-console-listed-host-served-on-loopback",
+        "a2a/cmd/web-console/gateway.go",
+        ("\t\tif fromLoopback {\n", "\t\tif false {\n"),
+        "test_C1_the_web_console_binary_answers_each_address_on_its_own_kind_of_connection",
+        "answer a listed host on a port-forward too, so an operator can test "
+        "the ingress gateway's name locally -- a sidecar or proxy that passes "
+        "traffic on from loopback then skips nothing the rule was for",
+    ),
+    Mutation(
+        "C1-web-console-loopback-name-served-off-loopback",
+        "a2a/cmd/web-console/gateway.go",
+        ("\t\tif !fromLoopback {\n", "\t\tif false {\n"),
+        "test_C1_the_web_console_binary_answers_each_address_on_its_own_kind_of_connection",
+        "serve a loopback name from any peer, as with no host listed -- an "
+        "ingress gateway that rewrites the authority to localhost, or an "
+        "admitted pod that sends it, then gets in unlogged",
+    ),
+    Mutation(
+        "C1-web-console-loopback-peer-is-all-of-127",
+        "a2a/cmd/web-console/gateway.go",
+        ("\t\treturn v4.String() == loopbackPeerV4\n", "\t\treturn v4.IsLoopback()\n"),
+        "test_C1_the_web_console_binary_answers_each_address_on_its_own_kind_of_connection",
+        "use the standard library's loopback test for the peer -- 127.0.0.6, "
+        "where an Istio sidecar passes ingress gateway traffic on from, then "
+        "reads as a port-forward",
+    ),
+    Mutation(
         "C1-default-shell-sandbox-runtime-class-empty",
         "charts/kube-agents/values.yaml",
         (
