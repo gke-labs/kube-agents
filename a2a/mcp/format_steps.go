@@ -901,8 +901,13 @@ func FormatTurnCustomToolEnvelope(stepOut TurnStepOutcome) (title, markdown, res
 			if activeTask != nil && activeTask.State != "" {
 				state = string(activeTask.State)
 			}
+			// A chain still to answer: the root's text is its delegation
+			// step, not an answer to preview.
+			if out.ChainPending {
+				state = statusPending
+			}
 			title = fmt.Sprintf("Task %s (%s)", out.Root, state)
-			if answerText != "" {
+			if answerText != "" && !out.ChainPending {
 				markdown = truncateInlineText(collapseInlineWhitespace(answerText), maxAnswerPreviewLen)
 			} else {
 				markdown = fmt.Sprintf("- **Agent**: %s\n- **Status**: `%s`", formatAgentBadge(activeAgent), state)
@@ -930,7 +935,11 @@ func FormatTurnCustomToolEnvelope(stepOut TurnStepOutcome) (title, markdown, res
 		markdown = strings.TrimSpace(md.String())
 	}
 
-	if !stepOut.StillRunning && totalSteps > 0 && activeTask != nil && activeTask.State != "" && activeTask.State != lib.StateCompleted {
+	if !stepOut.StillRunning && totalSteps > 0 && out.ChainPending {
+		if prefix := fmt.Sprintf("Pending (%d steps): ", totalSteps); !strings.HasPrefix(title, prefix) {
+			title = prefix + title
+		}
+	} else if !stepOut.StillRunning && totalSteps > 0 && activeTask != nil && activeTask.State != "" && activeTask.State != lib.StateCompleted {
 		prefix := fmt.Sprintf("%s (%d steps): ", terminalStateTitlePrefix(activeTask.State), totalSteps)
 		if !strings.HasPrefix(title, prefix) {
 			title = prefix + title

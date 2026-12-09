@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -297,29 +298,31 @@ func TestPollEventsCursors(t *testing.T) {
 	token, _ := convs.Resolve("ops", "")
 
 	publishNotify(nc, token, notifyFrame("n-1", "task-a", "first"))
-	// A chain's result is not kept: its tasks hold it.
+	// A chain's result is kept too, labelled as the chain result for its
+	// root (#8865).
 	publishNotify(nc, token, ConsoleOutFrame{MessageID: "r-task-a", Text: "the answer", Kind: "result", TaskID: "task-a", Addressee: "platform", State: "completed"})
 	publishNotify(nc, token, ConsoleOutFrame{MessageID: "n9", Text: "a notice about a turn"})
 	publishNotify(nc, token, notifyFrame("n-2", "task-a", "second"))
-	waitCursor(t, b.Events(), 2)
+	waitCursor(t, b.Events(), 3)
 
 	text = poll(t, s, map[string]any{"conversation": "ops"})
-	mustContain(t, text, "first", "second", "Cursor: 2")
-	mustNotContain(t, text, "a notice about a turn", "the answer", "had not heard")
-	text = poll(t, s, map[string]any{"conversation": "ops", "since": 1})
-	mustContain(t, text, "second", "Cursor 2.")
-	mustNotContain(t, text, "first")
+	mustContain(t, text, "first", "second", "Cursor: 3",
+		"Cursor 2. Chain result for root `task-a` (message `r-task-a`, task `platform/task-a`, `completed`)", "the answer")
+	mustNotContain(t, text, "a notice about a turn", "had not heard")
+	text = poll(t, s, map[string]any{"conversation": "ops", "since": 2})
+	mustContain(t, text, "second", "Cursor 3.")
+	mustNotContain(t, text, "first", "the answer")
 
 	// An edit comes back under a new cursor, newer than since.
 	edit := notifyFrame("n-1", "task-a", "first, edited")
 	edit.Edit = true
 	publishNotify(nc, token, edit)
-	waitCursor(t, b.Events(), 3)
-	text = poll(t, s, map[string]any{"conversation_token": token, "since": 2})
-	mustContain(t, text, "first, edited", "Cursor 3.", "updated", "Cursor: 3")
+	waitCursor(t, b.Events(), 4)
+	text = poll(t, s, map[string]any{"conversation_token": token, "since": 3})
+	mustContain(t, text, "first, edited", "Cursor 4.", "updated", "Cursor: 4")
 	mustNotContain(t, text, "second")
-	if got := len(b.Events().Since(context.Background(), token, 0, 0).Frames); got != 2 {
-		t.Errorf("the edit added a frame: %d frames, want 2", got)
+	if got := len(b.Events().Since(context.Background(), token, 0, 0).Frames); got != 3 {
+		t.Errorf("the edit added a frame: %d frames, want 3", got)
 	}
 	// From 0, frames come in cursor order: the edit, newest, last.
 	text = poll(t, s, map[string]any{"conversation": "ops"})
@@ -336,15 +339,15 @@ func TestPollEventsCursors(t *testing.T) {
 		publishNotify(nc, token, notifyFrame("n-3", "task-a", "third"))
 	}()
 	start := time.Now()
-	text = poll(t, s, map[string]any{"conversation": "ops", "since": 3, "wait_seconds": 20})
+	text = poll(t, s, map[string]any{"conversation": "ops", "since": 4, "wait_seconds": 20})
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("a waiting poll took %s to see a new frame", elapsed)
 	}
-	mustContain(t, text, "third", "Cursor: 4")
+	mustContain(t, text, "third", "Cursor: 5")
 
 	// A wait with nothing new ends with the wait.
 	start = time.Now()
-	text = poll(t, s, map[string]any{"conversation": "ops", "since": 4, "wait_seconds": 1})
+	text = poll(t, s, map[string]any{"conversation": "ops", "since": 5, "wait_seconds": 1})
 	if elapsed := time.Since(start); elapsed < 900*time.Millisecond {
 		t.Errorf("a waiting poll returned after %s with nothing new", elapsed)
 	}
@@ -1241,6 +1244,119 @@ func TestAStreamedTurnNamesTheGatewaysResultOnlyWhenHeard(t *testing.T) {
 	sb.Reset()
 	writeReports(&sb, out, "tok")
 	mustContain(t, sb.String(), stoppedAtOnceLine)
+}
+
+// A streamed turn that settled with its delegated chain still to answer
+// stops gathering at once, says the chain has not answered and names the
+// root whose result poll_events will return, handoff or not.
+func TestAPendingChainSaysWhereItsAnswerComes(t *testing.T) {
+	b := &NATSBus{events: NewEvents(&fakeSubscriber{})}
+	root := TaskRef{Addressee: fakeAddressee, TaskID: "task-root1"}
+	w := &turnWatch{token: "tok", results: map[string]bool{}}
+	plain := &lib.Task{ID: root.TaskID, State: lib.StateCompleted, Final: true}
+	handoff := &lib.Task{ID: root.TaskID, State: lib.StateCompleted, Final: true,
+		Artifacts: []lib.Artifact{{Name: lib.ArtifactHandoff, Parts: []lib.Part{{Kind: "text", Text: "cards"}}}}}
+	for _, task := range []*lib.Task{plain, handoff} {
+		out := TurnOutcome{Root: root, Task: task, ChainPending: true}
+		b.gatherStepReports(t.Context(), w, &out, nil)
+		if out.ReportsEnd != reportsChainUnanswered {
+			t.Fatalf("ReportsEnd %d, want reportsChainUnanswered", out.ReportsEnd)
+		}
+		var sb strings.Builder
+		writeReports(&sb, out, "tok")
+		mustContain(t, sb.String(), "\nThe delegated chain (root `task-root1`) has not answered yet: its answer will arrive on poll_events "+
+			"as the chain result for root `task-root1` (conversation_token `tok`, since 0); poll it there, where later card reports arrive too.\n")
+		mustNotContain(t, sb.String(), "no handoff or card subtask seen", "said no cards were left pending")
+	}
+
+	// The root's result kept between the settle and the read stays newer
+	// than the cursor the turn points poll_events at.
+	if _, err := b.events.Watch("tok", true); err != nil {
+		t.Fatal(err)
+	}
+	put(b.events, "tok", notifyFrame("n-other", "task-other", "another turn's report"))
+	put(b.events, "tok", resultFrame(root.TaskID, false))
+	out := TurnOutcome{Root: root, Task: plain, ChainPending: true}
+	b.gatherStepReports(t.Context(), w, &out, nil)
+	if out.ReportCursor != 1 {
+		t.Errorf("ReportCursor %d, want 1: the root's result is cursor 2", out.ReportCursor)
+	}
+}
+
+// Chain results are kept for poll_events within bounds of their own: a
+// result whose task id is not one is refused, its text is capped, past
+// maxResultsPerConversation the oldest result goes (never a report), and a
+// result older than resultRetention is no longer returned.
+func TestChainResultsAreKeptWithinTheirBounds(t *testing.T) {
+	e := NewEvents(&fakeSubscriber{})
+	clock := time.Unix(1_000_000, 0)
+	e.now = func() time.Time { return clock }
+	if _, err := e.Watch("tok", true); err != nil {
+		t.Fatal(err)
+	}
+	results := func(p EventPage) []string {
+		var ids []string
+		for _, f := range p.Frames {
+			if f.Kind == frameKindResult {
+				ids = append(ids, f.TaskID)
+			}
+		}
+		return ids
+	}
+
+	bad := resultFrame("task a*", false)
+	bad.MessageID = "x-1"
+	put(e, "tok", bad)
+	big := resultFrame("task-big", false)
+	big.Text = strings.Repeat("é", maxEventTextRunes+500)
+	put(e, "tok", big)
+	// A gateway that predates taskId names the root in the message id.
+	old := resultFrame("", false)
+	old.MessageID = "r-task-old-completed"
+	put(e, "tok", old)
+	p := e.Since(t.Context(), "tok", 0, 0)
+	if p.Rejected != 1 || !slices.Equal(results(p), []string{"task-big", "task-old"}) {
+		t.Fatalf("rejected %d, kept results %v; want 1 and [task-big task-old]", p.Rejected, results(p))
+	}
+	if n := utf8.RuneCountInString(p.Frames[0].Text); n > maxEventTextRunes+utf8.RuneCountInString(textShortened) {
+		t.Errorf("kept result text is %d runes, cap %d", n, maxEventTextRunes)
+	}
+
+	put(e, "tok", notifyFrame("n-1", "task-a", "a report"))
+	for i := range maxResultsPerConversation {
+		put(e, "tok", resultFrame(fmt.Sprintf("task-r%d", i), false))
+	}
+	p = e.Since(t.Context(), "tok", 0, 0)
+	got := results(p)
+	if len(got) != maxResultsPerConversation || slices.Contains(got, "task-big") || slices.Contains(got, "task-old") ||
+		got[len(got)-1] != fmt.Sprintf("task-r%d", maxResultsPerConversation-1) {
+		t.Errorf("kept results %v; want the newest %d", got, maxResultsPerConversation)
+	}
+	if p.ResultsDropped != 2 || p.Dropped != 0 {
+		t.Errorf("results dropped %d, frames dropped %d; want 2 and 0", p.ResultsDropped, p.Dropped)
+	}
+	if !slices.ContainsFunc(p.Frames, func(f EventFrame) bool { return f.MessageID == "n-1" }) {
+		t.Error("the result cap dropped a report")
+	}
+	var sb strings.Builder
+	writeEventPage(&sb, p, true, 0)
+	mustContain(t, sb.String(), "Chain result for root `task-r0` (message `r-task-r0`, task `task-r0`, `completed`)", "Report from a card (message `n-1`",
+		fmt.Sprintf("2 chain results of this conversation were dropped: this server keeps the newest %d per conversation", maxResultsPerConversation))
+
+	clock = clock.Add(resultRetention + time.Second)
+	p = e.Since(t.Context(), "tok", 0, 0)
+	if len(results(p)) != 0 || len(p.Frames) != 1 {
+		t.Errorf("after retention: %d results, %d frames; want 0 and the report", len(results(p)), len(p.Frames))
+	}
+	e.mu.Lock()
+	sum := 0
+	for _, f := range e.logs["tok"].frames {
+		sum += frameSize(f.ConsoleOutFrame)
+	}
+	if sum != e.logs["tok"].bytes || e.bytes != sum {
+		t.Errorf("byte counts log %d, total %d; frames hold %d", e.logs["tok"].bytes, e.bytes, sum)
+	}
+	e.mu.Unlock()
 }
 
 // The root's result with cardsPending gathers the card's report that comes

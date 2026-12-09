@@ -1913,6 +1913,13 @@ type TurnOutcome struct {
 	// had no watch to find its delegated tasks, so none was followed and
 	// the root's own artifact is not the turn's whole answer.
 	Unfollowed bool
+	// ChainPending: a streamed turn whose root delegated settled on
+	// delegationFollowGrace with no answer from its chain (chainAnswered)
+	// and no result frame for its root heard, as when the child waits
+	// queued at the dispatcher. The root's own result is only its
+	// delegation step; the chain's answer comes later, as the root's
+	// result frame, which poll_events returns.
+	ChainPending bool
 }
 
 // cardsSignal is what the gateway's result frame for a turn's root said
@@ -1946,6 +1953,10 @@ const (
 	// reportsNoCardSignal: a streamed turn ended with no handoff, card
 	// step or result frame heard, so gathering stopped at once.
 	reportsNoCardSignal
+	// reportsChainUnanswered: a streamed turn settled with its delegated
+	// chain still to answer (TurnOutcome.ChainPending), so gathering
+	// stopped at once; the answer and later reports are poll_events'.
+	reportsChainUnanswered
 )
 
 // reportQuiet is how long, once a turn's tasks have ended, gathering waits
@@ -2337,7 +2348,11 @@ func (b *NATSBus) pollTurnStepSnapshotLocked(ctx context.Context, convs *Convers
 		if st.awaitAnswerSince.IsZero() {
 			st.awaitAnswerSince = time.Now()
 		}
-		return out, time.Since(st.awaitAnswerSince) >= delegationFollowGrace, waitedAny, nil
+		// Past the grace the turn settles, but not as answered: the
+		// chain's answer can still come, as the root's result frame.
+		graceOver := time.Since(st.awaitAnswerSince) >= delegationFollowGrace
+		out.ChainPending = graceOver
+		return out, graceOver, waitedAny, nil
 	}
 	st.awaitAnswerSince = time.Time{}
 	if allFollowedFinal {
@@ -2473,7 +2488,9 @@ func (b *NATSBus) gatherStepReports(ctx context.Context, w *turnWatch, out *Turn
 			}
 		}
 	}
-	if !hasCards {
+	// A chain still to answer stops gathering at once too: the turn has
+	// waited out the grace, and its caller reads on with poll_events.
+	if !hasCards || out.ChainPending {
 		page, _ := b.events.snapshot(w.token)
 		out.Reports, out.ReportCursor = nil, page.Cursor
 		out.ReportsDropped = page.Dropped > 0 && page.DroppedNewest > w.since
@@ -2484,9 +2501,20 @@ func (b *NATSBus) gatherStepReports(ctx context.Context, w *turnWatch, out *Turn
 		}
 		// The step poll often sees the root end before the gateway's
 		// result frame arrives: name that frame only when it was heard.
-		if seen {
+		switch {
+		case out.ChainPending:
+			out.ReportsEnd = reportsChainUnanswered
+			// A root result kept after the settle looked for one, but
+			// before this read, must stay newer than the cursor the turn
+			// points poll_events at.
+			for _, f := range page.Frames {
+				if f.Kind == frameKindResult && f.TaskID == out.Root.TaskID && f.Cursor > w.since && f.Cursor <= out.ReportCursor {
+					out.ReportCursor = min(out.ReportCursor, f.Cursor-1)
+				}
+			}
+		case seen:
 			out.Cards, out.ReportsEnd = cardsNone, reportsNoCards
-		} else {
+		default:
 			out.ReportsEnd = reportsNoCardSignal
 		}
 		return

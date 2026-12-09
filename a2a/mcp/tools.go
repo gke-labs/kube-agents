@@ -38,6 +38,11 @@ const (
 	// maxPollSeconds bounds poll_events' wait for a new frame.
 	maxPollSeconds = 60
 
+	// statusPending is the status a streamed turn reports when it settled
+	// before its delegated chain answered (TurnOutcome.ChainPending): not
+	// a task state, since the root itself ended.
+	statusPending = "pending"
+
 	metaConversationIDKey    = "conversation_id"
 	metaConversationIDSuffix = "/conversation_id"
 )
@@ -132,7 +137,8 @@ func SendMessageTool(bus TurnBus, convs *Conversations) Tool {
 				"read_topics with action cards lists the agent cards on DIRECTORY, by profile. " +
 				"The gateway refuses an unknown profile, a tier the profile doesn't run at, or a target outside the install's scope, " +
 				"and its notice is the answer. An addressed turn still running when the wait ends returns its task as <profile>/<task-id>; " +
-				"read it with task_control under that reference, which always resolves; a bare id resolves only while this server still holds the task.",
+				"read it with task_control under that reference, which always resolves; a bare id resolves only while this server still holds the task. " +
+				"A pending status means the turn delegated and the delegated chain has not answered yet; poll_events returns its answer as the chain result for that root.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"text"},
@@ -142,7 +148,7 @@ func SendMessageTool(bus TurnBus, convs *Conversations) Tool {
 					"conversation_token": map[string]any{"type": "string", "description": "Continue a conversation by the token a previous answer reported, instead of by name."},
 					"wait_seconds":       map[string]any{"type": "integer", "description": fmt.Sprintf("How long to wait for the answer, %d at most. Default %d.", maxWaitSeconds, defaultWaitSeconds)},
 					"stream_steps":       map[string]any{"type": "boolean", "description": "When true, return a custom step envelope after the next step so the caller can stream progress step-by-step with task_control get."},
-					"reply_to":           map[string]any{"type": "string", "description": "When this message answers a card's report, the task the report said it was on (`on task <id>` in its heading); the agent then reads that report before answering (on the platform route, the install's default; a conversation on its own session pod does not read it yet). Omit for a message that answers no report."},
+					"reply_to":           map[string]any{"type": "string", "description": "When this message answers a card's report, the task the report said it was on (`on task <id>` in its heading); the agent then reads that report before answering. Omit for a message that answers no report."},
 					"addressee": map[string]any{"type": "string", "description": "The AgentProfile to send the turn to, by name (for example cluster), as a new task for it. " +
 						"Default: the conversation's agent. " +
 						"Refused on a stop word, a bare /feedback or /feedback summary, and on any /session text, a message after it included: an addressed turn is a new task for the profile, not a session."},
@@ -270,6 +276,10 @@ func writeReports(sb *strings.Builder, out TurnOutcome, token string) {
 	case reportsNoCards:
 		fmt.Fprintf(sb, "\nThe turn's tasks ended, and the gateway's result for task %s said no cards were left pending, "+
 			"so gathering stopped at once; %s.\n", inerttext.Cell(out.Root.TaskID), later)
+	case reportsChainUnanswered:
+		fmt.Fprintf(sb, "\nThe delegated chain (root %s) has not answered yet: its answer will arrive on poll_events as the chain result "+
+			"for root %s (conversation_token `%s`, since %d); poll it there, where later card reports arrive too.\n",
+			inerttext.Cell(out.Root.TaskID), inerttext.Cell(out.Root.TaskID), token, out.ReportCursor)
 	case reportsNoCardSignal:
 		fmt.Fprintf(sb, "\nThe turn's tasks ended with no handoff or card subtask seen on them, and no result from the gateway "+
 			"had been heard yet, so gathering stopped at once; %s.\n", later)
@@ -338,7 +348,8 @@ func PollEventsTool(events *Events, convs *Conversations) Tool {
 		Definition: ToolDefinition{
 			Name: ToolPollEvents,
 			Description: "Read the cards' reports a conversation was posted outside a turn's answer, as this server heard " +
-				"them, newer than a cursor. An update to a report comes back under a new cursor. A name must be one this " +
+				"them, newer than a cursor. It returns delegated chains' results too, each labelled as the chain result for its root task id. " +
+				"An update to a report comes back under a new cursor. A name must be one this " +
 				"server knows; a token is listened to from the first call that names it. Live only: posts made before this " +
 				"server first heard of the conversation, or before it restarted, are not kept.",
 			InputSchema: map[string]any{
@@ -406,7 +417,11 @@ func writeEventPage(sb *strings.Builder, page EventPage, heard bool, since uint6
 	}
 	for _, f := range page.Frames {
 		fmt.Fprintf(sb, "Cursor %d. ", f.Cursor)
-		writeEventHead(sb, "Report from a card", f)
+		if f.Kind == frameKindResult {
+			writeEventHead(sb, "Chain result for root "+inerttext.Cell(f.TaskID), f)
+		} else {
+			writeEventHead(sb, "Report from a card", f)
+		}
 		sb.WriteString(inertBlock(f.Text))
 		sb.WriteString("\n")
 	}
@@ -417,6 +432,10 @@ func writeEventPage(sb *strings.Builder, page EventPage, heard bool, since uint6
 		if page.DroppedNewest > since {
 			fmt.Fprintf(sb, "Some of the dropped events were newer than since %d: what is shown is not everything posted since then.\n", since)
 		}
+	}
+	if page.ResultsDropped > 0 {
+		fmt.Fprintf(sb, "%d chain results of this conversation were dropped: this server keeps the newest %d per conversation, "+
+			"each for %s.\n", page.ResultsDropped, maxResultsPerConversation, resultRetention)
 	}
 	if page.Rejected > 0 {
 		fmt.Fprintf(sb, "%d malformed frames were ignored.\n", page.Rejected)
@@ -626,6 +645,16 @@ func writeTask(sb *strings.Builder, ref TaskRef, t *lib.Task) {
 // writeOutcome renders a turn: its task, the tasks delegated from it, and the
 // answer from whichever of them holds it.
 func writeOutcome(sb *strings.Builder, out TurnOutcome) {
+	if out.ChainPending {
+		// The root's own text ("delegated to <profile>") is the step that
+		// handed the work on, not the answer: shown as such, on one line.
+		fmt.Fprintf(sb, "Task `%s`: **%s**; it delegated, and the delegated chain has not answered yet.\n", out.Root, statusPending)
+		if step := taskResultText(out.Task); step != "" {
+			fmt.Fprintf(sb, "\nThe root's delegation step, not the answer: %s\n", inerttext.Cell(step))
+		}
+		writeFollowed(sb, out.Followed)
+		return
+	}
 	if len(out.Followed) == 0 || out.AnswerFrom == nil || *out.AnswerFrom == out.Root {
 		writeTask(sb, out.Root, out.Task)
 		if out.Unfollowed {
