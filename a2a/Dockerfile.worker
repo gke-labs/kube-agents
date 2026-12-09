@@ -241,6 +241,14 @@ COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/audit_report.py \
      agents/platform/scripts/declared_intent_search.py \
      agents/platform/skills/fleet-audit/scripts/fleet_drift.py \
      /opt/kube-agents/scripts/fleet-audit/
+# The collector commands whose record a delegated child's worker returns as the
+# command printed it, not as its model retyped it (#5620,
+# a2a/worker-adapter/verbatimresult.go): read once at the worker's start, under
+# the script root and held to the script mode's file check, so neither a prompt
+# nor the agent can add one. tests/test_worker_fleet_audit_scripts.py holds each
+# entry to a collector this image ships, its flag and its record prefix.
+COPY --chmod=0644 agents/platform/skills/fleet-audit/scripts/verbatim-results.json \
+     /opt/kube-agents/scripts/fleet-audit/verbatim-results.json
 # The compliance audit's collector (collect.py and its closure, #5623): each
 # fan-out child runs it for its one cluster (--project with --cluster),
 # read-only, on its confined
@@ -343,13 +351,12 @@ ENV PATH="/opt/credential-proxy/bin:${PATH}"
 
 COPY --from=build /out/worker-adapter /usr/local/bin/worker-adapter
 COPY --from=build /out/core-agent-harness /usr/local/bin/core-agent-harness
-# Licenses for what the image ships: the Go binaries' (from the build stage),
-# then where kubectl's and the Debian packages' are. The image has no npm
-# package.
+# Licenses for what the image ships: the Go binaries' (from the build stage,
+# whose README also points at the page listing the OS packages), then where
+# kubectl's is. The image has no npm package.
 COPY --from=build /out/licenses/ /usr/share/licenses/kube-agents/
 RUN printf '%s\n' \
       "kubectl ${KUBECTL_VERSION} (/usr/local/libexec/kubectl): Kubernetes, Apache License 2.0, the text in LICENSE; source at https://github.com/kubernetes/kubernetes/tree/v${KUBECTL_VERSION}." \
-      "Debian packages: /usr/share/doc/<package>/copyright." \
       >> /usr/share/licenses/kube-agents/README
 
 # Non-root as the node user created at the top of this stage (UID 1000,

@@ -961,11 +961,13 @@ def _select_cpu_quota_metric(
 
     Only N1 (including `custom-*`, `f1-*`, `g1-*`) and E2 draw from the
     regional `CPUS` quota. Every other machine family draws from its own
-    dedicated `<FAMILY>_CPUS` metric (`N2_CPUS`, `C3_CPUS`, `C4D_CPUS`, etc.)
-    and never falls back to `CPUS`. For Spot/Preemptible pools on a dedicated
-    family, Compute Engine checks `PREEMPTIBLE_<FAMILY>_CPUS` when its limit is
+    dedicated `<FAMILY>_CPUS` metric (`N2_CPUS`, `C3_CPUS`, etc.) and never
+    falls back to `CPUS`. For Spot/Preemptible pools on a dedicated family,
+    Compute Engine checks `PREEMPTIBLE_<FAMILY>_CPUS` when its limit is
     positive, else `PREEMPTIBLE_CPUS` when its limit is positive, else the
-    dedicated `<FAMILY>_CPUS` metric.
+    dedicated `<FAMILY>_CPUS` metric. `regions describe` lists no such metric
+    for N4, C4, C4D and the other newer families (their limits are Service
+    Usage's `cpus_per_vm_family`), so for those this returns None.
     """
     if not family:
         return None

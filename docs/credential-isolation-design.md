@@ -984,6 +984,15 @@ Consequences:
   reported it missing from the fleet (#3375). stdout and the exit code are
   unchanged, any other result comes back as it was, and the line avoids the
   words the refusal stop reads, so it's never counted as a refusal.
+- A `gcloud compute regions describe` that exits 0 and prints a `quotas` list
+  with no `N4_CPUS` or `C4_CPUS` row gets one `[credential-proxy]` line on
+  stderr on the same terms. The output has no per-family CPU row for N4, C4 and
+  the newer families, so the line gives the `gcloud alpha services quota list`
+  read of `compute.googleapis.com/cpus_per_vm_family` that has their limit,
+  with the region and project from the argv when they are plain IDs and
+  placeholders otherwise. It says how to read the value (`-1` is unlimited, an
+  empty value is unconfirmed) and that the read carries no usage. A profile
+  caller's confined call never gets it: task confinement admits no such read.
 - Proxied `kubectl` reads get `--request-timeout=30s` and a 60-second deadline,
   so an unreachable control plane fails in seconds rather than holding a broker
   worker for `kubectl`'s 300-second client default. Commands that are meant to
@@ -1067,7 +1076,14 @@ Consequences:
   the flags and `bytesWritten` (the command's own stdout bytes the cap kept)
   are the same as for any caller; the log records how many shapes were
   replaced and nothing of what they were. The shell's output is returned as
-  captured: the Hermes runtime behind it redacts tool results on its side.
+  captured: the Hermes runtime behind it redacts tool results on its side,
+  with its own redactor. Before that redactor's masking, and after its
+  exact-match scrub of registered vault values and its own join of a token
+  split over lines, the shared module's wrapped-token pass runs
+  (`AuditRedactor._redact_wrapped_tokens`, applied by
+  `deploy/docker/patches/credential_redaction.py` whenever Hermes masks). So a
+  token wrapped once past a line break goes whole there too; one wrapped
+  across three or more lines can still keep its last line (#8321).
   The same redaction, on every string value and object key of the JSON
   answer, applies to these roles' MCP relay replies, their audit-report reads
   and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
