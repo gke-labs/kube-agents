@@ -62,6 +62,31 @@ func TestScrubRedactsACredentialWrappedAfterASchemeWord(t *testing.T) {
 			want: "`Authorization`: Token [redacted]\nnext line",
 		},
 		{
+			name: "a parenthetical before the key's colon",
+			in:   "Authorization (prod): Token synthetic-wrap-\n00-not-a-token\nnext line",
+			want: "Authorization (prod): Token [redacted]\nnext line",
+		},
+		{
+			name: "an arrow for a separator, a short value",
+			in:   "Authorization -> Bearer abc-\nd\nnext line",
+			want: "Authorization -> Bearer [redacted]\nnext line",
+		},
+		{
+			name: "a bold key with a parenthetical",
+			in:   "**Authorization (staging):** Token synthetic-wrap-\n00-not-a-token\nnext line",
+			want: "**Authorization (staging):** Token [redacted]\nnext line",
+		},
+		{
+			name: "a mark opening after the key's separator",
+			in:   "Authorization: *Bearer abc-\nd\nnext line",
+			want: "Authorization: [redacted]\nnext line",
+		},
+		{
+			name: "an unpaired backtick before the key's separator",
+			in:   "Authorization`: Bearer abc-\nd\nnext line",
+			want: "Authorization`: Bearer [redacted]\nnext line",
+		},
+		{
 			name: "the last line closed by a bracket",
 			in:   "(Bearer SYNTHETIC-SCHEME-WRAP-\n00-NOT-A-TOKEN)\nok",
 			want: "(Bearer [redacted])\nok",

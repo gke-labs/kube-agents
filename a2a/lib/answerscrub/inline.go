@@ -949,22 +949,25 @@ func afterAuthorizationKey(s string, at int) bool {
 	return authHeaderKVLeadPattern.MatchString(tail)
 }
 
-// authHeaderKVLeadMarkedPattern is authHeaderKVLeadPattern with markdown's
-// emphasis and code marks allowed around the key and its separator
-// (**Authorization:**, - **Authorization**:, `Authorization`:), as the
-// key/value rule allows them once it has normalised the markdown away.
-var authHeaderKVLeadMarkedPattern = regexp.MustCompile("(?i)authorization[*_`]*\\\\?[\"']?[ \t*_`]*[:=][ \t*_`]*\\\\?[\"']?[ \t*_`]*$")
+// authHeaderKVLeadNormalizedPattern is authHeaderKVLeadPattern for a tail
+// that normalizeMarkdown has read: a lone emphasis or code mark may still
+// stand before the separator, as round 2's raw check allowed, and a mark that
+// opens after the separator stays lone too, since its pair lies past the
+// tail ("Authorization: *Bearer ...").
+var authHeaderKVLeadNormalizedPattern = regexp.MustCompile("(?i)authorization[*_`]*\\\\?[\"']?[ \t*_`]*[:=][ \t*_`]*\\\\?[\"']?[ \t*_`]*$")
 
-// afterAuthorizationKeyMarked is afterAuthorizationKey with the markdown
-// marks the key/value rule reads through (authHeaderKVLeadMarkedPattern):
-// the wrapped rule stands in for that rule after such a key, so it must
-// see the key wherever that rule would.
+// afterAuthorizationKeyMarked is afterAuthorizationKey read through the
+// markdown the key/value rule reads through (normalizeMarkdown: paired
+// emphasis and code marks, a short parenthetical before the colon, an arrow
+// for a separator): the wrapped rule stands in for that rule after such a
+// key, so it reads the same text that rule reads.
 func afterAuthorizationKeyMarked(s string, at int) bool {
 	tail := s[max(0, at-authHeaderLeadWindow):at]
 	if i := strings.LastIndexByte(tail, '\n'); i >= 0 {
 		tail = tail[i+1:]
 	}
-	return authHeaderKVLeadMarkedPattern.MatchString(tail)
+	n, _ := normalizeMarkdown(tail)
+	return authHeaderKVLeadNormalizedPattern.MatchString(n)
 }
 
 // authSchemeCredentialLooksReal is authSchemeCredentialRedacted's judgement
