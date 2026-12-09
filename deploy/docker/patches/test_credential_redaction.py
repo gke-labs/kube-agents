@@ -708,6 +708,16 @@ class WrappedTokenPassTest(unittest.TestCase):
         cr.mask_glued_line(line, recording, lambda token: "<mask>")
         self.assertEqual([f"{TOKEN}.auth_header=v0 ", "token=v1"], seen)
 
+    def test_a_token_not_glued_to_a_sign_is_left_whole_for_upstreams_mask(self):
+        # On a line that already has a glued token, a second ya29. token with
+        # no = or : after it, whose body happens to end in a credential word,
+        # is not masked up to that word: it stays whole in its segment, so
+        # upstream's prefix pass masks it as it would anywhere else.
+        second = "ya29." + "B" * 30 + "secret"
+        line = "ya29." + "A" * 30 + f"token=x and {second} is here"
+        out = cr.mask_glued_line(line, lambda t: t, lambda token: "<mask>")
+        self.assertEqual(f"<mask>token=x and {second} is here", out)
+
     def test_a_plural_key_is_masked_up_to_as_well(self):
         out = cr.mask_glued_line(f"ya29.{'A' * 200}tokens=v1", lambda t: t, lambda token: "<mask>")
         self.assertEqual("<mask>tokens=v1", out)
