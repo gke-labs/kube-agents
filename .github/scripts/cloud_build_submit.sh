@@ -16,10 +16,12 @@
 # that needed it is visible in the run summary, not only in the log. A rate limit
 # failure waits RATE_LIMIT_BACKOFF_SECONDS before resubmitting.
 #
-# A retry widens a race that already exists: main's publish runs are not
-# serialised (a shared concurrency group would drop queued runs in a merge
-# burst; .agents/rules/github_actions.md), so a retried older commit can land
-# its `:latest` and `:buildcache` after a newer commit's. Images are also
+# A retry widens a race that already exists: the builds in main's publish runs
+# are not serialised, since a run takes about as long as the time between
+# merges, so a retried older commit can land the `:latest` and `:buildcache`
+# its Cloud Build config pushes after a newer commit's. The workflow's
+# `latest` job moves the other images' `:latest` to the head of main, one job
+# at a time (#8791). Images are also
 # tagged by commit SHA, and nothing pulls these by SHA but this workflow; the
 # smoke reads `:latest` and `:buildcache` only as a build cache.
 #

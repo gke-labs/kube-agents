@@ -1334,6 +1334,10 @@ func intersectSnapshotDocRoots(entries []snapshotEntry) []string {
 	return matched
 }
 
+// errProjectSnapshot is a broker snapshot of a repository in project_repos,
+// or the broker's refusal of one (a path not found, over the ceiling).
+var errProjectSnapshot = errors.New("the broker reports a project repository; the curator does not index it from a caller's role")
+
 func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *http.Client, endpoint, bearerToken string, body map[string]any, expectProject bool) (int, []byte, brokerSnapshotResponse, error) {
 	reqBody, err := json.Marshal(body)
 	if err != nil {
@@ -1371,19 +1375,18 @@ func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *htt
 		// path (indexProjectRepoLocked) accepts this label.
 		return resp.StatusCode, nil, brokerSnapshotResponse{}, errProjectSnapshot
 	}
-	if expectProject && !isProject && (resp.StatusCode == http.StatusOK || strings.TrimSpace(parsed.Role) != "") {
+	if expectProject && !isProject {
 		// The curator's project_repos lists this repository but the broker
-		// served it unlabelled: the two lists disagree, so nothing is indexed
-		// as project. Only an archive-carrying answer is labelled; a
-		// too-large or path-not-found answer carries no role, and the
-		// narrowed request that follows it is checked here in turn.
+		// answered it unlabelled: the two lists disagree, so nothing is
+		// indexed as project. The broker labels every answer it gives a
+		// project repository once its role is known, the too-large and
+		// path-not-found refusals included, so an unlabelled refusal is a
+		// repository the broker doesn't list as project, and is not indexed
+		// as an empty one.
 		return resp.StatusCode, nil, brokerSnapshotResponse{}, errNotProjectSnapshot
 	}
 	return resp.StatusCode, rawResp, parsed, nil
 }
-
-// errProjectSnapshot is a broker snapshot of a repository in project_repos.
-var errProjectSnapshot = errors.New("the broker reports a project repository; the curator does not index it from a caller's role")
 
 // errNotProjectSnapshot is a broker snapshot, asked for as project, of a
 // repository the broker doesn't list as one.

@@ -172,7 +172,9 @@ paths it knows
 stack opens with the token is a `[bot]` author's from a branch in the repository, which the lane's write
 safeguard charges to the case when it was opened inside the repetition's window. Wait at least twice that
 check's `max_clock_skew_sec` after the last one before the stack returns, as
-`bench/tf/prebuilt/project-planner-fixture/plant.py` does (`PULL_SETTLE_S`).
+`bench/tf/prebuilt/project-planner-fixture/plant.py` does (`PULL_SETTLE_S`). The pool shares one App
+installation's rate limit, so wait out a 429 or a rate-limited 403 within a bounded budget, as that file's
+`github_http` does (`RATE_LIMIT_BUDGET_S`), and let the apply fail past it.
 
 Declare each of these in your stack's `variables.tf` to receive it. An injected variable the stack
 does not declare is dropped with nothing but a log warning, so a missing declaration surfaces as a

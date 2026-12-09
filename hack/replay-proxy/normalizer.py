@@ -563,13 +563,16 @@ COMMIT_URL_RE = re.compile(r"/(?:blob|tree|commit|commits)/" + COMMIT_HEX)
 # that key, so a short or non-hex `sha` stays; the same value gets the same
 # placeholder, so two shas the agent compares stay equal or distinct. The quotes
 # may be backslash-escaped (a JSON document inside a terminal result's string).
-# The placeholder keys on the exact value, so it would lose that a shorter
-# commit the request binds elsewhere (SPENT_REVISION_RE's 12 hex) abbreviates
-# this one: "the branch is still at the spent revision" and "the branch moved"
-# would key alike. A full value the request holds a prefix of anywhere, or a
-# longer run it is a prefix of, therefore stays literal (shas_with_related_hex):
-# a miss, never a wrong answer. Decided over the whole request, like the CIDR
-# decision, so a later message can change how an earlier one keys.
+# A commit's placeholder keys on the exact value, under this key or any other
+# commit shape, so it would lose that a shorter run of hex the request holds
+# (SPENT_REVISION_RE's 12 hex, `repo@<7 hex>` beside a `/commit/<12 hex>` URL)
+# abbreviates it: "the branch is still at the spent revision" and "the branch
+# moved" would key alike. A commit of any length that another run of hex in the
+# request starts, or that starts one, therefore stays literal
+# (shas_with_related_hex): a miss, never a wrong answer. Decided over the whole
+# raw request, like the CIDR decision, so a later message can change how an
+# earlier one keys, and text the key drops or blanks (a recent-work digest, an
+# answer's words in answer_slots) still counts.
 # The version-control verbs print the same commits under `revision`: `clone`'s
 # head of the install's GitOps repository, `publish`'s new commit,
 # `remote-branch view`'s branch tip (which a spent revision's 12 hex abbreviates
@@ -583,10 +586,14 @@ FULL_SHA_RE = re.compile(r"[0-9a-f]{" + str(FULL_SHA_HEX) + r"}")
 SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"(?:' + "|".join(SHA_KEYS) + r')\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
 # Runs of hex shas_with_related_hex compares: bounded by hex only, so a run
 # after an escape (`\n<12 hex>` in a JSON-encoded string) still counts.
-FULL_SHA_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(FULL_SHA_HEX) + r"}(?![0-9a-f])")
 RELATED_HEX_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9a-f])")
+# A JSON escape at any nesting depth. One ending in hex (`\u2014`, `\f`, `\b`)
+# glued to a short id would extend the run and hide the id, and one ending in
+# another letter (`\n`) fails HEX_RUN_RE's lookbehind, so shas_with_related_hex
+# and hex_runs also read the text with each escape blanked.
+JSON_ESCAPE_RE = re.compile(r"\\+(?:u[0-9a-fA-F]{4}|[bfnrt])")
 # A run of hex an answer may hold a bound commit as, anywhere, or abbreviate one to
-# (Mapping.apply_to_answer, Mapping.identifier_left_literal).
+# (Mapping.apply_to_answer, hex_runs).
 HEX_RUN_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9A-Za-z])")
 # A run of hex with a letter in it: one with digits only is a number, not a commit.
 HEX_LETTER_RE = re.compile(r"[a-f]")
@@ -898,6 +905,16 @@ MAPPING_KEY_SEPARATOR = "\0"
 # bare numbers, a spent proposal's number, and timestamp literals (swapped by
 # their own patterns).
 UNSWAPPABLE_CLASSES = (OPAQUE_CLASS, NUMBER_CLASS, SPENT_PROPOSAL_CLASS, TIME_LITERAL_CLASS)
+
+
+def hex_runs(text: str) -> List[str]:
+    """The runs of hex (HEX_RUN_RE) in `text` as written and with its JSON escapes blanked (JSON_ESCAPE_RE).
+
+    A tool call's arguments are saved as written when no swap changed them
+    (Mapping.apply_to_answer), so a commit after `\\n` in them is read only once
+    the escape is blanked.
+    """
+    return HEX_RUN_RE.findall(text) + HEX_RUN_RE.findall(JSON_ESCAPE_RE.sub(" ", text))
 
 
 def token_class(token: str) -> str:
@@ -1356,6 +1373,10 @@ class Mapping:
     # Stamps the key left literal (Normalizer.stamp_recent), which an answer may
     # repeat: has_identifier refuses any other stamp.
     literal_stamps: set = field(default_factory=set)
+    # Commits the key left literal beside a related run of hex
+    # (shas_with_related_hex), which an answer must not hold in any form:
+    # identifier_left_literal refuses them as it does a bound commit.
+    literal_commits: set = field(default_factory=set)
     # Runs of the template-hash alphabet the key kept literal
     # (HASH_ALPHABET_RUN_RE), which a pod name or label met later must not bind
     # a hash inside or a start of (hash_kept_literal).
@@ -1531,9 +1552,11 @@ class Mapping:
         starts: an answer may shorten `…@c99b1ab1fee8…` to `c99b1ab`, and no
         pattern binds that.
         A stamp counts also as any run of STAMP_MIN_PREFIX_DIGITS or more digits
-        that starts it (`202612030836`).
+        that starts it (`202612030836`). A commit the key kept literal beside
+        a related run (literal_commits) counts the same way. Runs of hex are
+        read as written and with JSON escapes blanked (hex_runs).
         """
-        hex_runs = None
+        runs = None
         for key, token in self.to_placeholder.items():
             cls, value = key.split(MAPPING_KEY_SEPARATOR, 1)
             if cls or token_class(token) not in IDENTIFIER_CLASSES:
@@ -1541,9 +1564,9 @@ class Mapping:
             if token_class(token) == STAMP_CLASS and any(value.startswith(run) for run in DIGIT_RUN_RE.findall(text)):
                 return True
             if token_class(token) in HEX_PREFIX_CLASSES:
-                if hex_runs is None:
-                    hex_runs = HEX_RUN_RE.findall(text)
-                if any(run.startswith(value) or value.startswith(run) for run in hex_runs):
+                if runs is None:
+                    runs = hex_runs(text)
+                if any(run.startswith(value) or value.startswith(run) for run in runs):
                     return True
             if value not in text:
                 continue
@@ -1558,7 +1581,8 @@ class Mapping:
                 continue
             if token_class(token) != IP_CLASS or re.search(IP_LITERAL_BEFORE + re.escape(value) + IP_LITERAL_AFTER, text):
                 return True
-        return False
+        return any(run.startswith(value) or value.startswith(run)
+                   for run in hex_runs(text) for value in self.literal_commits)
 
     def has_identifier(self, text: str) -> bool:
         """Whether a normalized answer still holds an identifier shape (ID_CLASSES), or a dropped digest's hex.
@@ -1569,7 +1593,8 @@ class Mapping:
         no identifier shape once an answer writes it as plain hex, so the
         digest's commits are kept to check (dropped_hex). As in
         identifier_left_literal, a run counts when it starts a kept commit or a
-        kept commit starts it: an answer may shorten or lengthen a SHA. A stamp
+        kept commit starts it: an answer may shorten or lengthen a SHA, and runs
+        are read as written and with JSON escapes blanked (hex_runs). A stamp
         counts unless the key left the same stamp literal (literal_stamps).
         """
         for cls, pattern, _ in ID_CLASSES:
@@ -1585,7 +1610,7 @@ class Mapping:
         if not self.dropped_hex:
             return False
         return any(run.startswith(kept) or kept.startswith(run)
-                   for run in HEX_RUN_RE.findall(text) for kept in self.dropped_hex)
+                   for run in hex_runs(text) for kept in self.dropped_hex)
 
     def answer_names_dropped_file(self, text: str) -> bool:
         """Whether an answer names, by its file name, a file a dropped read_file `similar_files` listed.
@@ -1687,7 +1712,7 @@ class Normalizer:
     def __init__(self, now: float, keep_ips: bool, literal_shas: FrozenSet[str] = frozenset()):
         self.now = now
         self.keep_ips = keep_ips
-        # Full shas a `sha` field keeps literal (shas_with_related_hex).
+        # Commits the key keeps literal beside a related run of hex (shas_with_related_hex).
         self.literal_shas = literal_shas
         self.mapping = Mapping()
         # The timestamp texts walked since the caller last cleared this, in order,
@@ -1864,12 +1889,13 @@ class Normalizer:
     def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
         """The placeholder an ID_CLASSES match binds, or the value itself where it stays literal.
 
-        Literal: a `sha` or `revision` field's sha (literal_shas), a stamp outside
-        the hour (stamp_recent), a template hash the key already kept literal
-        (Mapping.hash_kept_literal).
+        Literal: a commit of any shape that another run of hex in the request
+        starts or that starts one (literal_shas, noted in literal_commits), a
+        stamp outside the hour (stamp_recent, noted in literal_stamps), a
+        template hash the key already kept literal (Mapping.hash_kept_literal).
         """
-        if pattern is SHA_FIELD_RE and value in self.literal_shas:
-            return value
+        if cls == COMMIT_CLASS and value in self.literal_shas:
+            return self.literal_commit(value)
         if pattern is STAMP_RE:
             if not self.stamp_recent(value):
                 self.mapping.literal_stamps.add(value)
@@ -1882,6 +1908,11 @@ class Normalizer:
                 and self.mapping.hash_kept_literal(value)):
             return value
         return self.mapping.placeholder(cls, value)
+
+    def literal_commit(self, value: str) -> str:
+        """A commit the key keeps literal (shas_with_related_hex), noted so an answer holding it is refused."""
+        self.mapping.literal_commits.add(value)
+        return value
 
     def pod_bind(self, m: "re.Match[str]") -> str:
         """Bind a POD_RE match's suffix and note it with its hash (Mapping.pod_pairs)."""
@@ -1928,7 +1959,9 @@ class Normalizer:
             return lambda: self.comment_id_number(str(obj))
         if (key in KEYED_NUMBER_KEYS or (key or "").endswith(RUN_ID_SUFFIX)) and self.is_number(obj):
             return lambda: self.keyed_number(str(obj))
-        if key in SHA_KEYS and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj) and obj not in self.literal_shas:
+        if key in SHA_KEYS and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj):
+            if obj in self.literal_shas:
+                return lambda: self.literal_commit(obj)
             return lambda: self.mapping.placeholder(COMMIT_CLASS, obj)
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)
@@ -2003,8 +2036,8 @@ class Normalizer:
         join this request's. Its identifiers are unbound, which has_identifier
         refuses while they keep their shape. Its commits are kept for it as
         plain hex too: a run of hex outside any identifier, and every commit the
-        throwaway normalizer bound (`owner/repo@<sha>`, a `/commit/<sha>` URL),
-        since an answer may repeat either as a bare SHA.
+        throwaway normalizer bound or kept literal (`owner/repo@<sha>`, a
+        `/commit/<sha>` URL), since an answer may repeat either as a bare SHA.
         """
         for pattern in (RECENT_WORK_RE, RECENT_WORK_ESCAPED_RE):
             for m in pattern.finditer(text):
@@ -2016,6 +2049,7 @@ class Normalizer:
                 self.mapping.dropped_hex.update(scratch.mapping.to_value[token]
                                                 for token in scratch.mapping.to_value
                                                 if token_class(token) == COMMIT_CLASS)
+                self.mapping.dropped_hex.update(scratch.mapping.literal_commits)
 
     def ledger_probes_dropped(self, text: str) -> str:
         """`text` without the fleet audit's ledger probe lines (LEDGER_PROBE_RUN_RE), noting the numbers only they held."""
@@ -2440,7 +2474,7 @@ class NormalizedRequest:
     now: float = 0.0
     keep_ips: bool = False
     history_mapping: Mapping = field(default_factory=Mapping)
-    # The full shas a `sha` field keeps literal (shas_with_related_hex).
+    # Commits the key keeps literal beside a related run of hex (shas_with_related_hex).
     literal_shas: FrozenSet[str] = frozenset()
 
     @property
@@ -2465,7 +2499,10 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
     decision (any CIDR anywhere in the request keeps every IP literal) and
     their timestamps fall in the same how-far-from-now buckets. The
     closest-earlier-request search uses diagnosis.py's hashes, which freeze
-    each message at first sighting, for that reason.
+    each message at first sighting, for that reason. The commit decision is
+    made the same way (shas_with_related_hex): a later message holding a
+    shorter or longer form of an earlier message's commit keeps that commit
+    literal, so the earlier message's hash depends on the later one.
     """
     kept = {k: v for k, v in body.items() if k not in KEY_DROP_FIELDS}
     raw = json.dumps(kept, ensure_ascii=False)
@@ -2491,10 +2528,22 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
 
 
 def shas_with_related_hex(text: str) -> FrozenSet[str]:
-    """The full shas in `text` that another run of hex in it starts, or that start one (SHA_FIELD_RE)."""
-    runs = set(RELATED_HEX_RUN_RE.findall(text))
-    return frozenset(sha for sha in set(FULL_SHA_RUN_RE.findall(text))
-                     if any(run != sha and (sha.startswith(run) or run.startswith(sha)) for run in runs))
+    """The runs of hex in `text` that another, distinct run in it starts, or that start one (SHA_FIELD_RE, COMMIT_CLASS).
+
+    A run related to another this way is a commit and its abbreviation, so
+    both stay literal: each run's prefixes of COMMIT_MIN_HEX to COMMIT_MAX_HEX
+    digits are looked up, which finds every such pair from its longer side
+    (only a run of at most COMMIT_MAX_HEX can be the shorter one), in time
+    linear in the text however long a run is. Runs are read from the text as
+    written and with its JSON escapes blanked (JSON_ESCAPE_RE).
+    """
+    runs = set(RELATED_HEX_RUN_RE.findall(text)) | set(RELATED_HEX_RUN_RE.findall(JSON_ESCAPE_RE.sub(" ", text)))
+    related: Set[str] = set()
+    for run in runs:
+        for length in range(COMMIT_MIN_HEX, min(len(run), COMMIT_MAX_HEX + 1)):
+            if run[:length] in runs:
+                related.update((run, run[:length]))
+    return frozenset(related)
 
 
 @dataclass(frozen=True)

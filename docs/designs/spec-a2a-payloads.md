@@ -385,6 +385,8 @@ starting it.
 | `a2a.trigger.{source}.submit`                 | Added 11/14 (#5617). An unattended trigger's request for one task (`lib.TriggerSubmit`), core request/reply, the trigger to the elected gateway. `{source}` is the trigger's source (`schedule` today), bound to its ServiceAccount by the callout, so the gateway reads the source off the token, not the payload. The gateway mints the task's unattended grant with the trigger bound and answers on the reply subject below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `a2a.trigger.{source}.status`                 | The trigger's question about one task the gateway started for it (`lib.TriggerStatus`), core request/reply, the trigger to the elected gateway, answered on the reply subject below with `lib.TriggerStatusReply`: the task's state, the bare token of its end reason, `delivery` (how the run's report was delivered), and `deliveryReason`, sent only beside a `delivery` of `post_failed` or `post_unknown`: one of the fixed `lib.ScheduleReport*` reason tokens, never the chat platform's error text.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `a2a.trigger.reply.{source}.{id}`             | Added 11/14 (#5617). The gateway's answer (`lib.TriggerSubmitReply`: a task ID or a refusal), gateway to the one source that asked. A namespace of its own, not the caller's `_INBOX`, for the reason `a2a.cap.reply` is: a grant to publish into callers' inboxes would reach where they read their JetStream replies. A submission naming any other reply subject is dropped unanswered.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `credential.session.turn.{pod}`               | Added 12/5 (#7878). A session pod's ask for the credential its turn's submission couldn't carry (`lib.SessionTurnCredentialAsk`), core request/reply, the pod to the elected gateway. `{pod}` is the asking pod, and the callout grants each pod its own subject alone. Outside `a2a.*`, beyond every `a2a.>` grant.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `credential.session.turnreply.{pod}.{id}`     | Added 12/5 (#7878). The gateway's answer (`lib.SessionTurnCredentialAnswer`: the credential, or a refusal that may be marked `retry`), gateway to the one pod that asked. A namespace of its own, not the pod's `_INBOX`, and outside `a2a.*`: the answer carries a credential.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `a2a.agents.{profile}`                        | `agent-card` when a profile is created, `agent-closed` tombstone on delete - published by the profile's owner (the operator once profiles are CRs), not by workers. Chat sessions are not discoverable services and publish no card.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `agents.hb.{agentType}.{owner}.{session}`     | Core-NATS heartbeat every 15 s, Synadia-compatible shape, outside the stream. `owner` is the owning scope/account name - a single fixed value until the multi-scope split is exercised.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
@@ -401,9 +403,12 @@ are NATS token separators, and a dotted value silently changes the subject's tok
 count out from under every wildcard filter. (Topic tokens already carry this rule; it
 is the same rule.) Session names (`<profile>-<animal>`) and sanitized profile names
 comply by construction; the library enforces it anyway. Per-task (rather than
-per-executor) scoping is still parked: the authority work landed the capability
-envelope above, which answers "may this task do this" per task without narrowing the
-subject grants, and narrowing them remains a separate tightening nobody has needed yet.
+per-executor) scoping is built for AgentProfile workers (amended 12/7): a worker's task
+connection holds one task's subjects on a credential the dispatcher signs, and its pod
+connection holds no grant on a task subject
+([spec-subagent-profiles.md](spec-subagent-profiles.md), "Per-task credentials"). For a
+session pod and the bridge it is still parked: the capability envelope above answers "may
+this task do this" per task without narrowing their subject grants.
 
 (0.1's `.request` becomes `.in` because it now carries follow-up input and cancel, not just
 the one submission.)
@@ -602,14 +607,14 @@ Disagreement on any applicable check is a protocol error and the message carries
 identity. A consumer checks it at delivery, a publisher's library refuses it at the
 source, and replay skips and counts it.
 
-| Subject class                        | Admissible kinds                   | `taskId` | Writer the subject implies, and the check                                                                                                                                                                                                                                                        |
-| ------------------------------------ | ---------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `…events`                            | `status-update`, `artifact-update` | = token  | The addressee: `from.session` for a chat session, `from.profile` for a profile-addressed executor; at least one MUST equal the addressee token. Advisory as shipped; hard only once an operator sets `A2A_STRICT_EVENTS_WRITER=true`.                                                            |
-| `…supervisor`                        | `status-update`, `final: true`     | = token  | The supervisor the render assigns that addressee - a lookup against the render, not a token. A consumer that knows its supervisor's name checks `from.session` against it (the gateway's names the dispatcher too); one that does not checks the negative form, `from` is not the addressee.     |
-| `…in`                                | `message`, `cancel`                | = token  | A requester. Not computable from the tokens, so the check is the negative form - `from` is not the addressee. `to` is conventionally present here and checked when it is, but is not required; see the note below.                                                                               |
-| `…submit` (10/22)                    | `message`                          | = token  | The submitter, the gateway. A consumer that names it (`Submitter`, as a dispatcher does) checks `from.session` against it; one that names none uses the negative form, `from` is not the profile (neither `from.session` nor `from.profile`). `to`, where present, MUST equal the profile token. |
-| `a2a.agents.{profile}`               | `agent-card`, `agent-closed`       | absent   | The profile's owner; `from.profile` MUST equal the subject token (the profile binding, mandated 9/9 before any card publisher exists). A card MUST NOT be refused for lacking a `taskId`.                                                                                                        |
-| `agents.hb.>`, `$KV.session-state.>` | no envelope                        | -        | Condition 2 is inapplicable; condition 1 carries them alone. Heartbeat identity is live-only - no stream, no replay, no audit record.                                                                                                                                                            |
+| Subject class                        | Admissible kinds                                                                                | `taskId` | Writer the subject implies, and the check                                                                                                                                                                                                                                                        |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `…events`                            | `status-update`, `artifact-update`                                                              | = token  | The addressee: `from.session` for a chat session, `from.profile` for a profile-addressed executor; at least one MUST equal the addressee token. Advisory as shipped; hard only once an operator sets `A2A_STRICT_EVENTS_WRITER=true`.                                                            |
+| `…supervisor`                        | `status-update`, `final: true`; also the dispatcher's non-final `submitted` hold notice (#4362) | = token  | The supervisor the render assigns that addressee - a lookup against the render, not a token. A consumer that knows its supervisor's name checks `from.session` against it (the gateway's names the dispatcher too); one that does not checks the negative form, `from` is not the addressee.     |
+| `…in`                                | `message`, `cancel`                                                                             | = token  | A requester. Not computable from the tokens, so the check is the negative form - `from` is not the addressee. `to` is conventionally present here and checked when it is, but is not required; see the note below.                                                                               |
+| `…submit` (10/22)                    | `message`                                                                                       | = token  | The submitter, the gateway. A consumer that names it (`Submitter`, as a dispatcher does) checks `from.session` against it; one that names none uses the negative form, `from` is not the profile (neither `from.session` nor `from.profile`). `to`, where present, MUST equal the profile token. |
+| `a2a.agents.{profile}`               | `agent-card`, `agent-closed`                                                                    | absent   | The profile's owner; `from.profile` MUST equal the subject token (the profile binding, mandated 9/9 before any card publisher exists). A card MUST NOT be refused for lacking a `taskId`.                                                                                                        |
+| `agents.hb.>`, `$KV.session-state.>` | no envelope                                                                                     | -        | Condition 2 is inapplicable; condition 1 carries them alone. Heartbeat identity is live-only - no stream, no replay, no audit record.                                                                                                                                                            |
 
 **Where `to` is checked, since the table splits it.** There is no presence rule, on any
 class. An earlier draft of this section said `to` was REQUIRED on `…in`; no assertion
@@ -835,7 +840,10 @@ from what the client or the parent task asked. They never ride the authority blo
 builds the verifier's resource from them (`project/<p>/location/<l>/cluster/<c>`) and passes each
 to the worker as `PROFILE_TASK_<NAME>`, or to a script-run task's script as `KA_PARAM_<NAME>`
 (`spec-profiles-dispatch.md`, #5622), whose name may be at most 32 characters. The verifier refuses a target outside the grant's scope,
-and that check is what makes these message fields authoritative.
+and that check is what makes these message fields authoritative. A target with a `namespace/<n>`
+pair after its first pair, such as `project/<p>/location/<l>/cluster/<c>/namespace/<n>`, needs a
+grant with exactly that scope: a grant of the cluster does not admit it, so a task gets a namespace
+only when its grant names it. The dispatcher builds no such target today.
 
 The same object may carry `"changeRequested": true`: the requester asked for a change (a pull
 request) rather than an answer. Only the gateway may set it (it alone can publish a submission),
@@ -862,6 +870,14 @@ credential-proxy token.
 - A child result that is malformed (a non-terminal state, text past the cap, or no task id
   outside a not-started batch entry) is skipped: it is no event, where a malformed parameter set
   would change what runs.
+
+The task parameters may also carry `"maxTurns": <n>`, 0 (none) to 1000: a schedule's `spec.maxTurns`, which the
+gateway copies from the trigger submission onto the run's own task and onto no child (#8121). The
+worker runs each of the task's turns with the lower of it and its own per-turn budget (the profile's
+`spec.harness.maxTurns`, `A2A_MAX_TURNS`), so it can lower the profile's cap and never raise it, and
+it reaches the harness as the turn envelope's `max_turns`. When it is set the gateway attaches the
+part even with no parameters, with an empty `parameters` object. Absent means none. A
+dispatcher or worker from before the field ignores it, and the run keeps the profile's cap.
 
 **Child results.** When a child task ends, the gateway publishes a `message` on its parent's `…in`
 carrying `{"childResult": {"childTaskId", "addressee", "state", "text"?, "entry"?, "round"?}}`. The parent's worker
@@ -979,19 +995,33 @@ thread. The gateway mints it behind `A2A_MINT_RUN_CLAIMS` (off by default): a cl
 credential (`requester` and `interactive`, no target, permit, trigger, scheduled run or report run) signed with
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
-requester's tier at turn start, and the session pod and the UID the API server gives it at that
+requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
 moment. It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
 skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
 operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
 (never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
 (Discord, Slack, Google Chat, Teams, inject; never the console or the A2A doors) with a verified
-requester, on an install whose session pods have the cluster view, and only to a session pod that
-is running when the turn is submitted (a reused pod, or a warm pod the turn claimed; the gateway reads
-the pod and mints nothing for one that isn't in the Running phase or is being deleted). A
-conversation's first turn on a pod spawned for it gets none, since that pod has no UID until after
-the submission is on the bus, and neither does any turn when pod reuse is off; such a turn can't
-write a schedule. A seed that can't be read, a pod UID that can't be fetched, or any
-other failure mints nothing and is logged; the turn runs without the part. The token is never
+requester, on an install whose session pods have the cluster view, and it is minted against a
+running session pod. At submission that is a reused pod, or a warm pod the turn claimed; the gateway
+reads the pod and mints nothing for one that isn't in the Running phase or is being deleted. A
+conversation's first turn on a pod spawned for it has no UID to bind when its submission goes on
+the bus, so it carries `{"sessionTurnCredentialDue": {}}` instead (#7878), and so does any turn
+when pod reuse is off. Once the pod runs, its worker asks for the turn's credential on
+`credential.session.turn.<pod>` and reads the answer on `credential.session.turnreply.<pod>.<id>`.
+The gateway mints it with the same code, against the pod that asked, once per turn: only for a
+turn its conversation runs on that pod, that carried the marker and has no credential yet, and that
+is still the conversation's active turn (not detached by a stop, terminal or canceled). Its expiry
+counts from the turn's start, not the ask. It records the credential on the turn before it
+answers, so the turn's end revokes it; a record that can't be written answers no token. Both
+subjects are outside `a2a.*`, beyond every `a2a.>` grant. The callout grants each session pod its
+own ask and answer subjects alone, and only the gateway reads asks and writes answers. The worker
+waits at most ten seconds, asking again every two. A refusal that leaves the turn due says so (`retry`), and the
+worker asks again within the window: any failed read of the task index or the conversation, a
+record write that failed, and any failed read of the pod but one saying it will never run (gone,
+forbidden, being deleted, finished or not a session pod), including a pod not yet Running.
+Any other refusal, no answer or an error runs the turn without a credential, as before. An older gateway sends no marker, so a newer worker never
+asks; an older worker ignores it. At submission, a seed that can't be read, a pod UID that can't be fetched,
+or any other failure mints nothing and is logged; the turn runs without the part. The token is never
 logged or posted; the mint is logged by its `jti`. A turn that qualifies has its entry marked
 `interactive`, whether or not the mint succeeded, so a steer from anyone but its requester is refused (rule `steer-not-requester`,
 [spec-chatops-gateway.md](spec-chatops-gateway.md)). The session worker writes the token,
@@ -1003,8 +1033,8 @@ mode never switches on for a session task. That variable is withheld from every 
 
 Every task removes any file already there before it starts, and the worker removes the task's file
 when the task ends, however it ends. A warm or restarted worker removes a file left there before
-it waits. A task without the part runs with no file, and its harness isn't told the variable, so
-it runs exactly as before. Today's broker client sends a credential with no target only on the
+it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
+isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
 audit-report routes, or on the version-control read verbs when it claims `repo_read`. So it sends
 none of these yet; the route that reads one will make it.
 
@@ -1016,7 +1046,8 @@ none of these yet; the route that reads one will make it.
   one without a credential.
 - The worker never reads the claims and never logs the token; the broker verifies whatever is sent.
 
-When a turn whose submission carried the part ends, however it ends, the gateway publishes
+When a turn that has a session turn credential ends, whether its submission carried it or it was
+fetched, and however it ends, the gateway publishes
 `{"jti", "exp"}` for its credential on `credential.session.turnend` (core NATS, outside `a2a.*`;
 the gateway is its one writer, `lib.SessionTurnEnd`). The credential broker's revocation process
 (`a2a session-revocations`, run in the broker container when it verifies session credentials) is
@@ -1119,7 +1150,9 @@ report, the root of the task it reported on. The gateway
 attaches it to a human turn, on any route, that names the task (`replyTo`, read as its chain's
 root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack,
 Google Chat or Teams thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
-report kept for the thread's key, after which the gateway forgets the reports that turn read
+report kept for the thread's key, after which the gateway forgets the reports that turn read, except on a thread with its own session
+pod, where every opening turn carries the newest; a report the gateway stored in its session-state
+bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
@@ -1523,8 +1556,20 @@ Steering delivery (added 8/25, with the dual-reader rule):
 
 Verified identity (added 9/9):
 
-22. A supervisor emits only terminal `status-update`, and only on `…supervisor`. A
-    non-final or non-status envelope on a supervisor subject is a protocol error; a
+22. A supervisor emits only terminal `status-update`, and only on `…supervisor`, with one
+    exception: the profile dispatcher (`DispatcherSession`) may emit a non-final
+    `submitted` status there, its hold notice, saying it holds the task queued (#4362).
+    It sends one per hold, and a restart may repeat it, so readers tolerate more than one.
+    It sends none after it has dispatched the task or written its terminal: the readers
+    that look only at a subject's newest message would take a notice behind a terminal for
+    a task with no events. The notice's envelope id is never the terminal's, or the
+    stream's duplicate window would let the notice swallow the terminal. A reader that
+    decides whether a task has started counts a stream holding only that notice, on a
+    supervisor subject, as empty (`lib.IsDispatcherHoldNoticeEnvelope`): lib's `TasksGet`
+    and `TaskReplayEmpty`, the gateway's probe and busy count, and the console's task
+    watch. `TaskReplayHeads` and `LastEnvelope` return the notice like any message, so a
+    caller of theirs that decides whether a task has started reads past it itself. A look-alike on `…events` is not the notice. Any other non-final, or non-status,
+    envelope on a supervisor subject is a protocol error; a
     supervisor terminal on an executor's `…events` is a writer-class disagreement. That
     last clause is about the writer set, not about every envelope an install holds: on an
     install that has not taken the split, and for one retention window after one that has,
@@ -1612,7 +1657,7 @@ Calls for @bnaylor, not silently resolved here:
   could not tell. A supervisor now publishes on `…supervisor`, which its grant reaches
   and no executor's does, so the distinction is the subject rather than the field, and
   the writer set enforces it at connect time. That a supervisor emits only terminal
-  `status-update` is still not a connect-time control - NATS permissions cannot see
+  `status-update` (the dispatcher's hold notice aside, assertion 22) is still not a connect-time control - NATS permissions cannot see
   `kind` - but it is now a delivery-time refusal (assertion 22) rather than only a
   conformance assertion.
 - ~~**`contextId` scope.**~~ Settled by the gateway design, 8/24: one per backend

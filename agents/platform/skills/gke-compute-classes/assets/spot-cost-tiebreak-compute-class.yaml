@@ -4,7 +4,7 @@ kind: ComputeClass
 metadata:
   name: spot-cost-tiebreak-usc1
 spec:
-  # Spot-first cost tie-break for stateless, disruption-tolerant workloads in us-central1 — web serving, batch jobs, async processors. Three equal-score Spot families let ComputeClass pick lowest-cost-available rather than baking a family ordering into YAML that would rot as Spot pricing shifts. On-Demand floor guarantees execution. Tune activeMigration and consolidation per workload type — see comments. Requires GKE 1.35.2-gke.1842000+.
+  # Spot-first cost tie-break for stateless, disruption-tolerant workloads in us-central1 — web serving, batch jobs, async processors. Three equal-score Spot families let ComputeClass pick lowest-cost-available rather than baking a family ordering into YAML that would rot as Spot pricing shifts. On-Demand floor is the last priority rule, still subject to regional capacity; only a reservation holds capacity. Tune activeMigration and consolidation per workload type — see comments. Requires GKE 1.35.2-gke.1842000+.
   nodePoolAutoCreation:
     enabled: true
   # activeMigration is a serving-tier setting: drifts replicas back from the OD
@@ -41,7 +41,7 @@ spec:
     spot: true
     priorityScore: 100
 
-  # Score 10 — On-Demand floor — guarantees execution if all Spot is exhausted
+  # Score 10 — On-Demand floor — fallback if all Spot is exhausted; On-Demand can stock out too, only a reservation holds capacity
   - machineFamily: e2  # IMPORTANT: Align machineFamily with your existing CUDs/Reservations
     minCores: 4
     spot: false

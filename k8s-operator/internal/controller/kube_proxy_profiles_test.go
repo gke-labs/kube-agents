@@ -46,7 +46,7 @@ const (
 
 // kubeProxyFixtureVariables are the variables a fixture case's environment
 // holds: kube-proxy's own audience and callers, the session pair, and the
-// gate's four.
+// gate's variables.
 var kubeProxyFixtureVariables = append([]string{
 	"CREDENTIAL_PROXY_AUDIENCE",
 	"CREDENTIAL_PROXY_ALLOWED_CALLERS",
@@ -174,7 +174,7 @@ func TestKubeProxyRendersNothingForProfilesWithoutAnIdentity(t *testing.T) {
 	}
 }
 
-// With a profile identity kube-proxy gets the gate's four variables with the
+// With a profile identity kube-proxy gets the gate's variables with the
 // broker's values, once each, and nothing else of its environment changes. The
 // workers go on neither of kube-proxy's own caller lists: the binary admits
 // them for the profile audience from the map's keys, and refuses to start on a
@@ -2109,4 +2109,20 @@ func (c credentialProxyProfileConfig) callers() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// A Deployment an older operator rendered carries the map in its environment.
+// A pass whose profile read fails keeps that variable, so kube-proxy keeps the
+// gate it runs with across the upgrade instead of losing its map.
+func TestAFailedReadCarriesAnOlderDeploymentsIdentityMap(t *testing.T) {
+	older := &appsv1.Deployment{Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+		Containers: []corev1.Container{{Name: kubeProxyContainerName, Env: []corev1.EnvVar{
+			{Name: credentialProxyProfileIdentitiesEnvVar, Value: `{"system:serviceaccount:ns:sa":{"profile":"p","tier":"read"}}`},
+			{Name: "UNRELATED", Value: "x"},
+		}}},
+	}}}}
+	got := kubeProxyLiveGateEnv(older)
+	if len(got) != 1 || got[0].Name != credentialProxyProfileIdentitiesEnvVar {
+		t.Errorf("carried %v, want only %s", got, credentialProxyProfileIdentitiesEnvVar)
+	}
 }
