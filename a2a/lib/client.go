@@ -638,8 +638,8 @@ func (c *Client) conn() (*nats.Conn, jetstream.JetStream) {
 // Publish validates env, enforces the server's max message size client-side
 // (assertion 8 — the alternative is a silent drop at the server), and
 // publishes to subject with the envelopeId as the JetStream dedup id.
-func (c *Client) Publish(ctx context.Context, subject string, env *Envelope) error {
-	_, err := c.PublishSeq(ctx, subject, env)
+func (c *Client) Publish(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) error {
+	_, err := c.PublishSeq(ctx, subject, env, opts...)
 	return err
 }
 
@@ -652,8 +652,8 @@ func (c *Client) Publish(ctx context.Context, subject string, env *Envelope) err
 // the dedup window) returns the ORIGINAL message's sequence with no second
 // copy stored, so a retried submission names the same message rather than a
 // sequence that does not exist.
-func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope) (uint64, error) {
-	seq, _, err := c.PublishAck(ctx, subject, env)
+func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) (uint64, error) {
+	seq, _, err := c.PublishAck(ctx, subject, env, opts...)
 	return seq, err
 }
 
@@ -664,7 +664,28 @@ func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope) 
 // write landing only when no other writer could have stored a message under
 // that id first: the dispatcher's six-token terminal draws its id at random
 // for that reason (#6883).
-func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope) (uint64, bool, error) {
+//
+// Without options PublishAck is one attempt, as before. With WithResend, a
+// publish whose ack is lost is sent again under the same envelopeId
+// (publishResending): once per renewed connection, or after a short pause
+// when the stream answers that the first copy is still being replicated. No
+// responders is returned at once unless the caller also passes
+// ResendOnNoResponders. The stream stores one copy and acks a resend as a
+// duplicate, so after a resend a duplicate can be this call's own earlier
+// attempt landing. WithResend has a precondition the caller checks (see its
+// doc): nobody who sees the subject before storage may publish into the
+// stream (#6883).
+//
+// A resending publish is bounded by the caller's deadline or
+// publishResendLimit (60s), whichever is sooner; without a caller deadline
+// each attempt gets jetstream's 5s default, as before. An attempt is only
+// made on a connected connection, so a publish that ends unsent has left
+// nothing in the reconnect buffer to arrive later.
+func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) (uint64, bool, error) {
+	var o publishOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	if err := env.ValidateEmit(); err != nil {
 		return 0, false, err
 	}
@@ -722,7 +743,10 @@ func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope) 
 	if err != nil {
 		return 0, false, fmt.Errorf("marshal envelope: %w", err)
 	}
-	nc, js := c.conn()
+	nc, _ := c.conn()
+	if nc == nil {
+		return 0, false, fmt.Errorf("publish %s: %w", subject, nats.ErrConnectionClosed)
+	}
 	// The server counts headers against max message size, so the gate must
 	// too, or an envelope inside the header-width window would pass here and
 	// fail inside nats.go with a non-A2A error.
@@ -733,9 +757,11 @@ func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope) 
 			Message: fmt.Sprintf("envelope is %d bytes on the wire; bus max message size is %d", wire, max),
 		}
 	}
-	ack, err := js.Publish(ctx, subject, data, jetstream.WithMsgID(env.EnvelopeID))
+	ack, err := c.publishResending(ctx, subject, o, func(ctx context.Context, js jetstream.JetStream) (*jetstream.PubAck, error) {
+		return js.Publish(ctx, subject, data, jetstream.WithMsgID(env.EnvelopeID))
+	})
 	if err != nil {
-		return 0, false, fmt.Errorf("publish %s: %w", subject, err)
+		return 0, false, err
 	}
 	return ack.Sequence, ack.Duplicate, nil
 }

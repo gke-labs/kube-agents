@@ -1766,7 +1766,7 @@ func (g *Gateway) publishSupervisorTerminal(ctx context.Context, addressee, task
 	if err != nil {
 		return err
 	}
-	return g.client.Publish(ctx, lib.TaskSupervisorSubject(addressee, taskID), env)
+	return g.client.Publish(ctx, lib.TaskSupervisorSubject(addressee, taskID), env, lib.WithResend())
 }
 
 // delegateToolFor is the session's delegate tool setting for the task a pod
