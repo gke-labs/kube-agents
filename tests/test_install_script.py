@@ -3167,6 +3167,93 @@ run_menu_system "."
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("RC=0", proc.stdout)
 
+    # A kubectl for settle_managed_otel_discovery: it logs every call, answers
+    # the collector Service lookup with SVC_RC, and reports the PlatformAgent's
+    # telemetry source as BEFORE until the operator is restarted and AFTER
+    # from then on.
+    _OTEL_SETTLE_STUB = (
+        'echo "$*" >> @COUNTER@\n'
+        'case "$*" in\n'
+        '  "get service"*) exit SVC_RC ;;\n'
+        '  "get platformagent"*)\n'
+        '    if grep -q "^rollout restart" @COUNTER@; then echo "AFTER"; else echo "BEFORE"; fi ;;\n'
+        'esac\n'
+        'exit 0'
+    )
+
+    def _run_otel_settle(self, before, after, svc_rc=0, prelude=""):
+        stub = (
+            self._OTEL_SETTLE_STUB.replace("SVC_RC", str(svc_rc))
+            .replace("BEFORE", before)
+            .replace("AFTER", after)
+        )
+        return self._run_with_kubectl_stub(
+            # main() has loaded installer_common.sh, which names the operator's
+            # Deployment, by the time it reaches this step.
+            "KUBE_AGENTS_OPERATOR_DEPLOYMENT=kube-agents-controller-manager\n"
+            f"{prelude}rc=0; settle_managed_otel_discovery ns my-ctx || rc=$?; "
+            'echo "RC=$rc"; echo "CALLS:"; cat @COUNTER@',
+            stub,
+        )
+
+    def test_otel_settle_restarts_the_operator_when_the_agent_recorded_no_collector(self):
+        """The race behind the dropped chat reply.
+
+        The scope is set after the apply, so the operator has already cached
+        "no collector" and would otherwise restart the agent minutes after the
+        install reports done. The restart happens here instead, and the wait
+        ends only once the PlatformAgent stops reporting None.
+        """
+        proc = self._run_otel_settle("None", "Discovered")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn(
+            "get service opentelemetry-collector -n gke-managed-otel --context my-ctx", proc.stdout
+        )
+        self.assertIn(
+            "rollout restart deployment/kube-agents-controller-manager -n ns --context my-ctx",
+            proc.stdout,
+        )
+        self.assertIn("wired to the managed OpenTelemetry collector", proc.stdout)
+
+    def test_otel_settle_leaves_the_operator_alone_when_there_is_nothing_to_pick_up(self):
+        """An explicit endpoint, discovery off, or a collector already found."""
+        for source in ("Discovered", "Spec", "Default", ""):
+            with self.subTest(source=source):
+                proc = self._run_otel_settle(source, source)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("RC=0", proc.stdout)
+                self.assertNotIn("rollout restart", proc.stdout)
+
+    def test_otel_settle_gives_up_on_a_collector_that_never_appears(self):
+        """Best-effort: the install still completes, and says what happens later."""
+        proc = self._run_otel_settle(
+            "None", "Discovered", svc_rc=1, prelude="MANAGED_OTEL_COLLECTOR_TIMEOUT_SECS=0\n"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn("did not appear within 0s", proc.stdout + proc.stderr)
+        self.assertNotIn("rollout restart", proc.stdout)
+
+    def test_otel_settle_gives_up_on_an_operator_that_never_records_the_collector(self):
+        proc = self._run_otel_settle(
+            "None", "None", prelude="OTEL_DISCOVERY_SETTLE_TIMEOUT_SECS=0\n"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn("did not record the collector within 0s", proc.stdout + proc.stderr)
+
+    def test_apply_managed_otel_scope_reports_whether_the_scope_was_set(self):
+        """main() settles discovery only after an update that took."""
+        for gcloud_rc in (0, 1):
+            with self.subTest(gcloud_rc=gcloud_rc):
+                proc = self._run_install_func(
+                    f"gcloud() {{ return {gcloud_rc}; }}\n"
+                    'rc=0; apply_managed_otel_scope proj cluster us-central1 || rc=$?; echo "RC=$rc"'
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn(f"RC={gcloud_rc}", proc.stdout)
+
     # main() is not callable from here -- reaching step 13 means provisioning a
     # cluster -- so its context gate is lifted out of the source and run in a
     # function of its own. The anchors are checked in _context_gate_body, so a
