@@ -283,7 +283,7 @@ const (
 	// scheduled reports have no store of their own.
 	noChatPlatformMessageFormat = "Neither Google Chat nor Slack is enabled, so the agent's proactive posts -- " +
 		"alerts, drift reports, scheduled reports -- have no chat to go to. Its audit findings %s; alerts are still triaged " +
-		"on the board, and other scheduled reports are not delivered. Ask the agent for the audits in the console's chat pane, " +
+		"on the board, and other scheduled reports are not delivered. Ask the agent for the audits in the web console, if it is enabled, " +
 		"or read the volume with kubectl exec. Enable spec.integration.slack or spec.integration.googleChat " +
 		"(SLACK_* or GOOGLE_CHAT_* in install.env) to deliver them in chat."
 	noChatPlatformWithRepo = "stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests)"
@@ -1312,7 +1312,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
 		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
-		exitWrite(a2aConsoleCondition, r.syncA2AConsole(ctx, instance))
+		exitWrite(a2aConsoleCondition, r.clearRetiredA2AConsoleCondition(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
 		// Last, so it outlives every status writer of its pass
 		// (TestDispatcherJobModeOutlivesTheStatusWritersOfItsPass).
@@ -4321,14 +4321,10 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	if err := r.reconcileLiteLLMNetworkPolicy(ctx, guardrailAgent, netpolProf); err != nil {
 		errs = append(errs, err)
 	}
-	// The A2A console requires NetworkPolicy enforcement. A refused pass never
-	// reaches reconcileA2A, so a console left running on an install recorded
-	// as enforcing none is removed here too, before the A2AConsole condition
-	// says it isn't run. Its bus login goes on the next full pass.
-	if a2aConsoleRefused(agent) {
-		if err := r.removeA2AConsole(ctx, agent); err != nil {
-			errs = append(errs, err)
-		}
+	// A refused pass never reaches reconcileA2A, so the retired A2A console
+	// an older release ran is removed here too (removeRetiredA2AConsole).
+	if err := r.removeRetiredA2AConsole(ctx, agent); err != nil {
+		errs = append(errs, err)
 	}
 	return goerrors.Join(errs...)
 }

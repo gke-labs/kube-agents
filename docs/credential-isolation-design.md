@@ -1232,7 +1232,7 @@ Consequences:
 make itself. The credential runtime holds the request to normal form, checks the
 host, method and path against the code allowlist in
 `agents/platform/scripts/api_policy.py` (Cloud Monitoring, Managed Prometheus,
-Cloud Trace, Cloud Billing Catalog public `services` and `skus` lists, and GKE cluster reads), forwards it on its own identity with
+Cloud Trace, Cloud Billing Catalog public `services` and `skus` lists, Cluster Director ML Diagnostics `machineLearningRuns`, `monitoredEvents`, `profilerTargets`, and `profilerSessions` list and get reads, and GKE cluster reads), forwards it on its own identity with
 only its own `Authorization` and `Accept` headers and the credential-substituting
 query keys removed, and returns the upstream status, `Content-Type` and body
 unchanged under a response cap and a deadline (a route with a projection, the GKE

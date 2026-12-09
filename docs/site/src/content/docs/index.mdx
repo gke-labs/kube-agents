@@ -35,7 +35,7 @@ It ships as a small set of components:
 - A **Kubernetes operator** (`k8s-operator`, Go / Kubebuilder) that reconciles a `PlatformAgent` custom resource.
 - An **agent Deployment** (running the [Hermes runtime](https://github.com/NousResearch/hermes-agent), `nousresearch/hermes-agent`) hosting co-located profiles: the Planning Agent (chat ingress, planning, and delegation), the Platform Agent (an opinionated persona, an MCP-based Kubernetes toolset, and a library of skills), and per-cluster Cluster Agents scaffolded on demand.
 - An **inference gateway** — [LiteLLM](https://litellm.ai) for hosted models (Gemini, Anthropic, OpenAI) or [vLLM](https://vllm.ai) for local models on GPU nodes.
-- The **A2A stack**, which every install puts in front of the agent: a NATS JetStream message bus, the A2A gateway that holds the chat backend, and the [A2A console](/kube-agents/reference/user-interfaces/#a2a-console), a browser page reached through `kubectl port-forward`.
+- The **A2A stack**, which every install puts in front of the agent: a NATS JetStream message bus and the A2A gateway that holds the chat backend.
 
 <Aside type="note">
   Today's shipping skills, install path, and MCP integrations target GKE. The
@@ -70,7 +70,6 @@ flowchart LR
     subgraph Users
         GC[Google Chat]
         SL[Slack]
-        BW[Browser]
     end
 
     subgraph Autonomy
@@ -82,7 +81,6 @@ flowchart LR
         subgraph A2A["A2A stack"]
             GW[A2A gateway]
             BUS[(NATS JetStream bus)]
-            CON[A2A console]
         end
         subgraph Pod["Agent pod (k8s-deployment)"]
             BR[hermes-bridge]
@@ -101,8 +99,6 @@ flowchart LR
 
     GC -->|Pub/Sub| GW
     SL -->|Socket Mode| GW
-    BW -->|kubectl port-forward| CON
-    CON --> BUS
     GW -->|task| BUS
     BUS --> BR
     BR -->|turn| CA

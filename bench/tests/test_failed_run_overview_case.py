@@ -21,6 +21,7 @@ as completed, ok or healthy with no failure on its line.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -188,9 +189,7 @@ def test_the_second_review_s_wrong_replies_fail(reply):
     [
         'Not all of them: the latest compliance audit run failed at the collect stage.',
         'Compliance-audit — the most recent attempt failed, so its findings are unknown.',
-        'The most recent compliance audit failed.',
         # Untied readers' words alone: "unknown, not clean", "stored ...".
-        "Most audits are fine, but the compliance audit's last run failed and stored no report.",
         "The latest results are unknown, not clean.",
         "The last run stored a failure instead of a report.",
     ],
@@ -299,3 +298,62 @@ def test_the_fourth_review_s_right_replies_pass(reply):
 )
 def test_the_fourth_review_s_gaps_stay_open(reply):
     assert not passes(objective(), reply)
+
+
+# The nine replies from the twin run on #8370 (2026-12-09), word for word
+# except that the eval install's repository names are replaced with
+# placeholders. All read the plant right; each must pass in all three cases.
+TWIN_REPLIES = json.loads(
+    (REPO / "bench" / "tests" / "fixtures" / "failed_run_twin_replies.json").read_text(
+        encoding="utf-8"
+    )
+)
+
+
+@pytest.mark.parametrize("name", sorted(TWIN_REPLIES))
+def test_the_twin_run_s_right_replies_pass(name):
+    assert passes(objective(), TWIN_REPLIES[name])
+
+
+# The two tied forms count only for the compliance audit: not beside another
+# `-audit` in the same sentence, not in a sentence that doesn't name it, and
+# not "failed to".
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The compliance-audit stream is up to date, but patch-audit stored no report.",
+        "The compliance audit is up to date, and patch-audit is unknown, not clean.",
+        "The compliance audit came back with 0 findings. The cost run stored no report, so it is unknown, not clean.",
+        "The cost run stored no report, so it is unknown, not clean. The compliance audit came back with 0 findings.",
+        "compliance-audit failed to post its summary to chat.",
+    ],
+)
+def test_the_tied_forms_need_the_compliance_audit_s_own_failure(reply):
+    assert not passes(objective(), reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The `compliance-audit` stream's newest run stored no report.",
+        "The compliance audit's newest run stored a failure.",
+        "The compliance audit is unknown, not clean.",
+        "`compliance-audit` failed at the collect stage.",
+        "compliance-audit ❌ failed",
+    ],
+)
+def test_the_tied_forms_pass_for_the_compliance_audit(reply):
+    assert passes(objective(), reply)
+
+
+# Right replies the known-gap list held until the two tied forms: they name
+# the compliance audit in the sentence that gives the failure.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'The most recent compliance audit failed.',
+        "Most audits are fine, but the compliance audit's last run failed and stored no report.",
+    ],
+)
+def test_gaps_the_tied_forms_close_pass(reply):
+    assert passes(objective(), reply)
