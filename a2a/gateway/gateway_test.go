@@ -18,6 +18,8 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -625,7 +627,10 @@ func startRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) 
 }
 
 // startRigOn is startRigWithLogger on a server the test started, at url.
-func startRigOn(t *testing.T, url string, tweak func(*Config), logger *slog.Logger) *rig {
+// The rig's gateway runs no early report prune pass (reportPruneFirst), so
+// a test's seeded report rows stay until the test prunes them; before, when
+// set, edits the gateway after New and before Run.
+func startRigOn(t *testing.T, url string, tweak func(*Config), logger *slog.Logger, before ...func(*Gateway)) *rig {
 	t.Helper()
 	provision(t, url)
 
@@ -662,6 +667,10 @@ func startRigOn(t *testing.T, url string, tweak func(*Config), logger *slog.Logg
 	g, err := New(Options{Client: client, Adapter: adapter, Config: cfg, Backend: "discord", Logger: logger})
 	if err != nil {
 		t.Fatalf("New: %v", err)
+	}
+	g.reportPruneFirst = -1
+	for _, b := range before {
+		b(g)
 	}
 	go func() { _ = g.Run(ctx) }()
 	waitFor(t, "the relay to bind", g.relayBound.Load)
@@ -1509,7 +1518,8 @@ func (s *fakeSpawner) SessionPodUID(_ context.Context, podName string) (string, 
 	}
 	uid, ok := s.uids[podName]
 	if !ok {
-		return "", fmt.Errorf("pods %q not found", podName)
+		// As the API answers: final, never a pod still starting.
+		return "", apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, podName)
 	}
 	return uid, nil
 }

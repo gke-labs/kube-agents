@@ -606,6 +606,7 @@ On Slack, start the message with the bot's mention, `@bot /feedback`, as for `/s
 - the reasoning effort configured on that model, from the same status (`unset` when the config states none, `unavailable` with the model);
 - the `status.usage` counters and readings;
 - one `proposals by origin:` line, the origins whose count is above zero, as the agent reports them (`none` when all are zero, `no reading` when the status has none);
+- an optional `stockoutProposals:` line when Stockout Investigator proposal counts are present on `status.usage`;
 - the credential broker's top five `tool/subcommand` pairs since its pod started, from `status.usage.topTools` (`unavailable` while the status holds no list);
 - the install's token and spend totals since install, from `status.usage`, which the operator keeps across LiteLLM restarts;
 - a roll-up of the tasks the gateway's own records still hold (ended, cancelled, active);
@@ -821,7 +822,7 @@ A change to a ceiling restarts the agent pod and the credential-proxy pod. A re-
 
 An `install.sh` run that applies an install ends with a summary. The summary names the PlatformAgent that it read and says whether the event watcher is on. With the watcher on, it says when alert-exclude rules hold events back: the rules of `spec.harness.eventWatcher.alertExclude`, or, with no such rule, a `WATCHER_ALERT_EXCLUDE` entry in `spec.deployment.env`. The Day-2 menu, `upgrade.sh`, and an install that you make by hand with Terraform or Helm do not print this summary.
 
-For the `Critical` and `Warning` buckets, the summary gives the ceiling that `install.env` sets, or the default for an empty key, and it names the keys. It leaves the `GitOpsDrift` ceiling and its key out when the PlatformAgent that it read does not run the drift detector; [`spec.harness.driftDetector`](/kube-agents/operator/platformagent-crd/#specharnessdriftdetector) says when the operator starts it. When the run cannot read the PlatformAgent, the summary says so, names no PlatformAgent, and gives all three ceilings. The summary does not read a ceiling that another route set.
+For the `Critical` and `Warning` buckets, the summary gives the ceiling that `install.env` sets, or the default for an empty key, and it names the keys. For the `GitOpsDrift` bucket it follows `spec.harness.driftDetector.enabled` of that PlatformAgent. With the field `true`, it gives the ceiling and its key and says that the drift detector is set to run; [`spec.harness.driftDetector`](/kube-agents/operator/platformagent-crd/#specharnessdriftdetector) says when the operator starts it. With another value, or with no value, it leaves the ceiling and its key out and names `ENABLE_DRIFT_DETECTOR`, the `install.env` key for the field. When the run cannot read the PlatformAgent, the summary says so, names no PlatformAgent, and gives all three ceilings. The summary does not read a ceiling that another route set.
 
 Suppression is silent in chat. No message says that a bucket is spent. To see the counts, read `/v1/alert-quota` from the agent pod:
 

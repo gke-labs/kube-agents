@@ -124,7 +124,6 @@ ADDED_AFTER_THE_SPLIT = [
     "gitops-drift-out-of-band-triage",  # the drift half of incident-triage, PR #1827
     "cluster-agent-delegation-profile-lookup",  # #1840's delegation route, PR #1917
     "upgrades-master-behind-offered-elsewhere",  # the patch collector's §3.1 route check, with patch_readiness.py
-    "obtainability-planted-orphan-service",  # the obtainability collector's §3.16 check, with collect.py
     "obtainability-declared-intent-no-finding",  # #1341 criterion 4, activated with its declared-no-pdb-workload fixture (#1409)
     "compliance-declared-intent-no-finding",  # the compliance stream's declared-intent step over the same fixture (#1408)
     "compliance-declared-token-shields-siblings",  # the compliance stream's other posture, over the declared-token-workload fixture (#1408)

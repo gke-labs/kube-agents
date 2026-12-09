@@ -456,6 +456,37 @@ func TestAReportWriteFromAStaleTermIsFenced(t *testing.T) {
 	if _, ok := readReportRow(t, kv, oldKey); !ok {
 		t.Fatal("a deposed prune deleted a row")
 	}
+
+	// The prune in the race: its counter read passes, then a newer term
+	// begins and rewrites the aged row before the delete lands. The delete
+	// is refused and the newer term's row stays.
+	if err := kv.Delete(ctx, oldKey); err != nil {
+		t.Fatal(err)
+	}
+	staleP, freshP := NewRegistry(r.client), NewRegistry(r.client)
+	if _, err := staleP.BeginTerm(ctx); err != nil {
+		t.Fatal(err)
+	}
+	raceKey := seedReportRow(t, kv, lib.ReportRecord{Text: "aged", Source: lib.ReportSourceRelay, PostedAt: at.Add(-30 * 24 * time.Hour), ChatID: "C7", ThreadID: "7.7"})
+	onceP := false
+	staleP.afterTermRead = func() {
+		if onceP {
+			return
+		}
+		onceP = true
+		if _, err := freshP.BeginTerm(ctx); err != nil {
+			t.Error(err)
+		}
+		if err := freshP.PutReport(ctx, &lib.ReportRecord{Text: "new leader's", Source: lib.ReportSourceRelay, PostedAt: at, ChatID: "C7", ThreadID: "7.7"}); err != nil {
+			t.Errorf("the new leader's write: %v", err)
+		}
+	}
+	if _, err := staleP.PruneReports(ctx, at); !errors.Is(err, ErrFenced) {
+		t.Fatalf("a prune over a newer term's rewrite = %v, want ErrFenced", err)
+	}
+	if rec, ok := readReportRow(t, kv, raceKey); !ok || rec.Text != "new leader's" {
+		t.Fatalf("row = %+v %v, want the new leader's rewrite kept", rec, ok)
+	}
 }
 
 // The prune deletes rows past the retention and rows that do not parse,

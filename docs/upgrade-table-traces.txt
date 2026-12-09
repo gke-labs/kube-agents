@@ -11,3 +11,16 @@
 # The check then requires the row's release to contain the named commit. A reviewer must check that
 # the commit is the one that shipped the row's change. Remove the entry when its row goes.
 cd29c96cbb50d2e94e780fb1e9ba607b50ddb444 the credential proxy probes readiness on port 8768
+e481b7431d065462c5c545c0cf704bc80146c083 the A2A bus steps its NATS server to 2.14.10
+26aab731163f3150a60a51abacb0d3080890d46b the A2A gateway reaches Hindsight on installs that run it
+d9c725e1034eaeac52c5a978934654591bc7d4e9 an AgentProfile may let its read tasks read repositories
+ba6d9f7a4f0b1f4dc24eebc132b8564df01c52ef the capability verifier and the task credential readers take a child-script claim
+a60bfa638f09edf72f7e395ea6ac7015aa3f6acb compute reads leave out Compute Engine metadata values
+034d642c0739514a163e83a3f6f9050c3b9f9af7 the credential broker computes a scheduled run's declared-intent record itself
+c279a6c40d59d2e28e0763acdaada7b4a4f376ae dispatch Job pods are held by a PodDisruptionBudget while they run
+eeb1b1517f22a6c36c435c3c0fc264c49dfd6798 dispatch Jobs are admitted again on GKE Autopilot
+5d6185adea1707c142d5ea29f25bb32fca8b91da the install notes warn when no cluster profile takes a scheduled fleet audit's children
+c60609b81da533873f985d3fb229b4c67759b804 a helpers AgentProfile ships, off by default
+d926e5c7cbace4252d9fac494cd0966dab89a8b0 the operator owns Secret `<agent>-profile-identities`
+3255be62b877909afeab3e841796f990dce426d8 the `platform-agent` image has no `npm` or `npx`
+d7e50e96f9c4a0f5e1af3539f2bed1614487db90 a project-scoped grant or profile no longer runs a cluster task

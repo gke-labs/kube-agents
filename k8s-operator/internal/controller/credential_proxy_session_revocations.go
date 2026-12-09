@@ -35,6 +35,16 @@ const (
 	// subscribes.
 	a2aSessionTurnEndSubject = "credential.session.turnend"
 
+	// lib.SessionTurnCredentialAskWildcard and
+	// lib.SessionTurnCredentialReplyWildcard (#7878): a session pod asks
+	// the gateway for the credential its turn's submission could not carry
+	// (credential.session.turn.<pod>, derived per pod by the callout), and
+	// the gateway answers on credential.session.turnreply.<pod>.<id>. The
+	// gateway is the asks' one reader and the answers' one writer. Outside
+	// a2a.*, beyond every a2a.> grant.
+	a2aSessionTurnCredentialAskWildcard   = "credential.session.turn.*"      // #nosec G101 -- a subject, not a credential
+	a2aSessionTurnCredentialReplyWildcard = "credential.session.turnreply.>" // #nosec G101 -- a subject, not a credential
+
 	// a2aSessionRevocationsUser is sessionrevoke.BusUser: the revocation
 	// process's principal and inbox prefix.
 	a2aSessionRevocationsUser = "session-revocations"

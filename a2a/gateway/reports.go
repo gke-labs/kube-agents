@@ -368,7 +368,9 @@ func (p *pushedReports) current(conversation string) (string, bool) {
 // that want accepts and, when honorConsumed is set, that was posted after
 // the newest report this process forgot for conversation. A row read within
 // reportHitTTL, or a miss within reportMissTTL, is answered from the cache.
-// A failed read is logged and read as none.
+// A failed read is logged and read as none, and not cached. A row posted
+// more than reportRetention ago is read as none, though no prune has
+// deleted it yet.
 func (p *pushedReports) stored(conversation, root string, want func(*lib.ReportRecord) bool, honorConsumed bool) (*lib.ReportRecord, bool) {
 	addrs := lib.ReportAddresses(conversation, "", root)
 	if len(addrs) == 0 {
@@ -400,7 +402,7 @@ func (p *pushedReports) stored(conversation, root string, want func(*lib.ReportR
 			}
 			p.noteHit(key, rec)
 		}
-		if !want(rec) || (consumed && !rec.PostedAt.After(through)) {
+		if !rec.PostedAt.After(p.clock().Add(-reportRetention)) || !want(rec) || (consumed && !rec.PostedAt.After(through)) {
 			continue
 		}
 		return rec, true
