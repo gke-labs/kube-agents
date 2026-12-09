@@ -684,7 +684,7 @@ func busRefused(err error) bool {
 // meanwhile: the agent's own API serves without the bus, and the
 // PlatformAgent's BusProvisioned condition says the bus is not there yet.
 func (b *Bridge) waitForBus(ctx context.Context) error {
-	wait := busWaitStart
+	wait := min(busWaitStart, b.cfg.BusWaitMax)
 	start := time.Now()
 	for attempt := 1; ; attempt++ {
 		err := b.connectBus(ctx)
@@ -2370,7 +2370,7 @@ func (b *Bridge) publishStatusParts(ctx context.Context, run *taskRun, state lib
 	if err != nil {
 		return err
 	}
-	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, origin.TaskID), env)
+	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, origin.TaskID), env, lib.WithResend())
 }
 
 // publishResult ships stdout as the result artifact, with chat, when set, on
@@ -2429,7 +2429,7 @@ func (b *Bridge) publishChunk(ctx context.Context, run *taskRun, artifactID, nam
 	if err != nil {
 		return err
 	}
-	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, run.origin.TaskID), env)
+	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, run.origin.TaskID), env, lib.WithResend())
 }
 
 // killGroup SIGTERMs the subprocess group and arms a SIGKILL for the grace

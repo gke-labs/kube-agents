@@ -1897,3 +1897,21 @@ dump_prow_artifacts_on_failure() {
     collect_bench_results
   fi
 }
+
+# ─── The fleet-audit lane (#7832) ─────────────────────────────────────────────
+# The scheduled-audit canaries (hack/eval/fleet-audit-lane-cases.txt) need an
+# install with the fleet-audit profile and the cluster profile's `unattended`
+# tier, and no lane renders that by default. They ride the nightly's main-c
+# shard, which hack/ci-eval-pr.sh and hack/ci-deploy.sh both read from here:
+# EVAL_FLEET_AUDIT_LANE turns on for EVAL_TIER=nightly with
+# EVAL_NIGHTLY_PART=main-c and is off everywhere else. A value the
+# environment already sets wins (a held twin forces it).
+readonly FLEET_AUDIT_LANE_PART="main-c"
+if [ -z "${EVAL_FLEET_AUDIT_LANE:-}" ]; then
+  if [ "${EVAL_TIER:-}" = "nightly" ] && [ "${EVAL_NIGHTLY_PART:-}" = "${FLEET_AUDIT_LANE_PART}" ]; then
+    EVAL_FLEET_AUDIT_LANE="true"
+  else
+    EVAL_FLEET_AUDIT_LANE="false"
+  fi
+fi
+export EVAL_FLEET_AUDIT_LANE
