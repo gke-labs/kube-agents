@@ -5672,6 +5672,10 @@ unit_cost_hint() {
     # one Deployment in its own namespace on the host. Unmeasured: priced at
     # the audit band.
     security-image-floating-tag-baseline) echo 900 ;;
+    # The full compliance audit with its ledger write (#6004), after a plant of
+    # one Role and RoleBinding in its own namespace on the host. Unmeasured:
+    # priced at the audit band.
+    security-wildcard-rbac-baseline) echo 900 ;;
     # Full stockout-prevention audit after provisioning a per-run one-node
     # NAP-enabled Standard cluster and three minimal Deployments (#2566).
     # Unmeasured: audit band plus per-run cluster apply/destroy.

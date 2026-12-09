@@ -27,3 +27,6 @@ nap-multifamily-node-affinity
 # Added 2026-12-04 when the case joined the nightly (#6004), priced at the
 # audit band (900s): main-c, one of the two shortest chains after main-d.
 security-podsecurity-gaps-baseline
+# Added 2026-12-09 with the 2.5 case (#6004), priced at the audit band (900s):
+# main-c, the shortest chain with the 2.15 and 2.16 cases in main-d and main-e.
+security-wildcard-rbac-baseline
