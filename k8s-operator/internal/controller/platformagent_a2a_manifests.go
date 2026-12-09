@@ -4545,7 +4545,33 @@ cap_cfg() { # the bucket's config with max_age, the server's metadata and an emp
     exit 1
   fi
 }
+# The limits that make the bucket what it is, held on every run and not only
+# after an edit: the deny on deletes, discard=new, its one subject, one
+# value per key, and a byte limit not below this render's (or none). The
+# read-back above catches an edit that moved one, but a retry would find
+# the age already raised, skip the edit and pass; this check fails that
+# retry too, and every one after, so the Job ends Failed (A2AProvisionFailed)
+# rather than Complete over a bucket that lost one. natscli 0.1.5's JSON
+# escapes the subject's ">" as \u003e, so both spellings count.
+cap_invariants() {
+  cap_bad=""
+  case "${cap_info_cfg}" in *'"deny_delete":true'*) ;; *) cap_bad="${cap_bad} deny_delete" ;; esac
+  case "${cap_info_cfg}" in *'"discard":"new"'*) ;; *) cap_bad="${cap_bad} discard" ;; esac
+  case "${cap_info_cfg}" in *'"subjects":["$KV.` + a2aCapBucket + `.>"]'*|*'"subjects":["$KV.` + a2aCapBucket + `.\u003e"]'*) ;; *) cap_bad="${cap_bad} subjects" ;; esac
+  case "${cap_info_cfg}" in *'"max_msgs_per_subject":1,'*|*'"max_msgs_per_subject":1}'*) ;; *) cap_bad="${cap_bad} max_msgs_per_subject" ;; esac
+  cap_bytes="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_bytes":-\{0,1\}[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
+  if [ -z "${cap_bytes}" ] || { [ "${cap_bytes}" != "-1" ] && [ "${cap_bytes}" -lt 268435456 ]; }; then
+    cap_bad="${cap_bad} max_bytes"
+  fi
+  if [ -n "${cap_bad}" ]; then
+    echo "the KV_` + a2aCapBucket + ` stream no longer holds the limits this render gives it:${cap_bad}; refusing to report this install as provisioned" >&2
+    echo "  config: ${cap_info_cfg}" >&2
+    echo "  Put them back with nats stream edit KV_` + a2aCapBucket + `, or delete the bucket and let this Job recreate it, which drops every entry." >&2
+    exit 1
+  fi
+}
 cap_cfg
+cap_invariants
 cap_want_ns=$((` + a2aCapBucketMaxAgeEnv + ` * 1000000000))
 if [ "${cap_info_age}" = "0" ] || [ "${cap_want_ns}" -gt "${cap_info_age}" ]; then
   cap_before="${cap_info_cfg}"
@@ -4558,6 +4584,7 @@ if [ "${cap_info_age}" = "0" ] || [ "${cap_want_ns}" -gt "${cap_info_age}" ]; th
     echo "  after:  ${cap_info_cfg}" >&2
     exit 1
   fi
+  cap_invariants
 fi
 
 # feedback: the 👍 and 👎 ratings chat users gave the gateway's answers, each with

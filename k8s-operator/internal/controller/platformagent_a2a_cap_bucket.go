@@ -140,18 +140,22 @@ func capBucketCondition(held, limit int64, age time.Duration, driver string) met
 	if driver != "" {
 		ages = fmt.Sprintf("Entries age out after %s, past the 7-day floor for AgentProfile %s's queue timeout; a longer age keeps more entries, which costs only the bucket's bytes.", capAgeText(age), driver)
 	}
+	// The fill is given in whole tens of percent, not bytes: the message is
+	// compared on every poll, and exact bytes would patch the status (and
+	// so reconcile the agent) on almost every one.
 	if limit <= 0 {
 		return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionTrue, Reason: capBucketReasonRoom,
-			Message: fmt.Sprintf("The cap bucket holds %d bytes and has no byte limit. %s", held, ages)}
+			Message: fmt.Sprintf("The cap bucket has no byte limit. %s", ages)}
 	}
 	percent := held * 100 / limit
+	limitMiB := limit >> 20
 	if percent < a2aCapBucketNearFullPercent {
 		return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionTrue, Reason: capBucketReasonRoom,
-			Message: fmt.Sprintf("The cap bucket holds %d of its %d bytes (%d%%). %s", held, limit, percent, ages)}
+			Message: fmt.Sprintf("The cap bucket holds under %d%% of its %d MiB. %s", percent/10*10+10, limitMiB, ages)}
 	}
 	return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionFalse, Reason: capBucketReasonNearFull,
-		Message: fmt.Sprintf("The cap bucket holds %d of its %d bytes (%d%%). At 100%% it refuses new capability entries, and the gateway refuses every new turn and task that needs one. %s To make room sooner, raise its byte limit (nats stream edit KV_%s --max-bytes=<bytes>), or wait for older entries to expire.",
-			held, limit, percent, ages, a2aCapBucket)}
+		Message: fmt.Sprintf("The cap bucket holds %d%% or more of its %d MiB. At 100%% it refuses new capability entries, and the gateway refuses every new turn and task that needs one. %s To make room sooner, raise its byte limit (nats stream edit KV_%s --max-bytes=<bytes>), or wait for older entries to expire.",
+			min(percent/10*10, 100), limitMiB, ages, a2aCapBucket)}
 }
 
 // capAgeText is an age in days, with any remainder after them.

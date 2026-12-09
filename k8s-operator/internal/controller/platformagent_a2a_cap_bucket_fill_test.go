@@ -81,14 +81,16 @@ func TestTheCapBucketCondition(t *testing.T) {
 		wantInMsg    []string
 		wantNotInMsg []string
 	}{
-		{"under 80%", 79, 100, 7 * day, "", metav1.ConditionTrue, capBucketReasonRoom,
-			[]string{"79 of its 100 bytes (79%)", "after 7d, the 7-day floor"}, []string{"nats stream edit"}},
-		{"at 80%", 80, 100, 7 * day, "", metav1.ConditionFalse, capBucketReasonNearFull,
-			[]string{"(80%)", "At 100% it refuses new capability entries", "nats stream edit KV_cap --max-bytes=", "wait for older entries to expire"}, nil},
+		{"under 80%", 79 << 20, 100 << 20, 7 * day, "", metav1.ConditionTrue, capBucketReasonRoom,
+			[]string{"under 80% of its 100 MiB", "after 7d, the 7-day floor"}, []string{"nats stream edit"}},
+		{"at 80%", 80 << 20, 100 << 20, 7 * day, "", metav1.ConditionFalse, capBucketReasonNearFull,
+			[]string{"80% or more of its 100 MiB", "At 100% it refuses new capability entries", "nats stream edit KV_cap --max-bytes=", "wait for older entries to expire"}, nil},
+		{"full", 100 << 20, 100 << 20, 7 * day, "", metav1.ConditionFalse, capBucketReasonNearFull,
+			[]string{"100% or more"}, nil},
 		{"no byte limit", 5, -1, 7 * day, "", metav1.ConditionTrue, capBucketReasonRoom,
 			[]string{"no byte limit"}, nil},
-		{"raised past the floor", 1, 100, 8*day + 7*time.Hour, "long", metav1.ConditionTrue, capBucketReasonRoom,
-			[]string{"after 8d 7h0m0s, past the 7-day floor for AgentProfile long's queue timeout"}, nil},
+		{"raised past the floor", 1, 100 << 20, 8*day + 7*time.Hour, "long", metav1.ConditionTrue, capBucketReasonRoom,
+			[]string{"under 10%", "after 8d 7h0m0s, past the 7-day floor for AgentProfile long's queue timeout"}, nil},
 	} {
 		got := capBucketCondition(c.held, c.limit, c.age, c.driver)
 		if got.Type != capBucketConditionType || got.Status != c.wantStatus || got.Reason != c.wantReason {
@@ -104,5 +106,19 @@ func TestTheCapBucketCondition(t *testing.T) {
 				t.Errorf("%s: message has %q:\n%s", c.name, w, got.Message)
 			}
 		}
+	}
+}
+
+// The message moves only when the fill crosses a tenth, so a busy bucket
+// doesn't patch the status on every poll.
+func TestTheCapBucketConditionIsStableWithinATenth(t *testing.T) {
+	a := capBucketCondition(31<<20, 100<<20, a2aCapBucketMinAge, "")
+	b := capBucketCondition(39<<20, 100<<20, a2aCapBucketMinAge, "")
+	c := capBucketCondition(40<<20, 100<<20, a2aCapBucketMinAge, "")
+	if a.Message != b.Message {
+		t.Errorf("31%% and 39%% differ:\n%s\n%s", a.Message, b.Message)
+	}
+	if a.Message == c.Message {
+		t.Errorf("31%% and 40%% read the same: %s", a.Message)
 	}
 }

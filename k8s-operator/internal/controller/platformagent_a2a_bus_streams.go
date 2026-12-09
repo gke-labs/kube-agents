@@ -586,6 +586,11 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
 			return err
 		}
+		// Nor can the cap bucket's fill be read: an old one is removed
+		// rather than left standing over byte counts that no longer move.
+		if err := p.removeConditionOf(ctx, agent, capBucketConditionType); err != nil {
+			return err
+		}
 		return p.writeCondition(ctx, agent, metav1.ConditionUnknown, busStreamsReasonDetectionUnavailable,
 			fmt.Sprintf("The operator does not know its own namespace and service account (%s, %s), so the A2A bus fence admits it to no exporter and it cannot see whether the provisioned streams are still on the bus.",
 				operatorNamespaceEnvVar, operatorServiceAccountEnvVar))
@@ -600,6 +605,10 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 		if err := p.writeCondition(ctx, agent, metav1.ConditionUnknown, busStreamsReasonDetectionUnavailable,
 			fmt.Sprintf("The A2A bus runs without its metrics exporter (%s is set and %s is not), so the operator cannot see whether the provisioned streams are still on the bus. Set %s to a copy of the exporter image to turn the check on.",
 				a2aNATSImageEnvVar, a2aNATSExporterImageEnvVar, a2aNATSExporterImageEnvVar)); err != nil {
+			return err
+		}
+		// The cap bucket's fill is read off the exporter too.
+		if err := p.removeConditionOf(ctx, agent, capBucketConditionType); err != nil {
 			return err
 		}
 	}

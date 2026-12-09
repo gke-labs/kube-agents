@@ -168,3 +168,54 @@ func TestTheProvisionJobIsRenamedOnlyWhenTheCapBucketAgeChanges(t *testing.T) {
 		t.Errorf("%s = %q, want 604800", a2aCapBucketMaxAgeEnv, env)
 	}
 }
+
+// The bucket's fixed limits are held on every run, the no-edit path
+// included, so a bucket that lost one fails each retry rather than passing
+// the first run that finds its age already raised: the Job ends Failed. The
+// subject passes in either spelling natscli writes it.
+func TestTheProvisionScriptHoldsTheCapBucketsLimitsOnEveryRun(t *testing.T) {
+	t.Setenv(a2aCapBucketMaxAgeEnv, strconv.Itoa(int(a2aCapBucketMinAge/time.Second)))
+	healthy := capBucketInfoJSON(a2aCapBucketMinAge)
+	for _, c := range []struct {
+		name    string
+		from    string
+		to      string
+		wantBad string
+	}{
+		{"the deny on deletes dropped", `"deny_delete":true`, `"deny_delete":false`, "deny_delete"},
+		{"discard turned to old", `"discard":"new"`, `"discard":"old"`, "discard"},
+		{"another subject added", `"subjects":["$KV.cap.>"]`, `"subjects":["$KV.cap.>","other.>"]`, "subjects"},
+		{"more than one value per key", `"max_msgs_per_subject":1,`, `"max_msgs_per_subject":10,`, "max_msgs_per_subject"},
+		{"a lower byte limit", `"max_bytes":268435456`, `"max_bytes":1024`, "max_bytes"},
+		{"the subject escaped", `"subjects":["$KV.cap.>"]`, `"subjects":["$KV.cap.\u003e"]`, ""},
+		{"no byte limit", `"max_bytes":268435456`, `"max_bytes":-1`, ""},
+		{"a higher byte limit", `"max_bytes":268435456`, `"max_bytes":536870912`, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if !strings.Contains(healthy, c.from) {
+				t.Fatalf("the fixture has no %s", c.from)
+			}
+			// The first run passes over the bucket as created; the tampered
+			// one is then run twice, as the Job's retries would be.
+			if exit, stderr, _, _ := runCapScript(t, map[string]string{"KV_cap.json": healthy}); exit != 0 {
+				t.Fatalf("the healthy bucket: exit %d\n%s", exit, stderr)
+			}
+			tampered := strings.Replace(healthy, c.from, c.to, 1)
+			for run := 1; run <= 2; run++ {
+				exit, stderr, _, calls := runCapScript(t, map[string]string{"KV_cap.json": tampered})
+				if edits := capEditCalls(calls); len(edits) != 0 {
+					t.Fatalf("run %d edited the bucket: %q", run, edits)
+				}
+				if c.wantBad == "" {
+					if exit != 0 {
+						t.Fatalf("run %d: exit %d, want 0\n%s", run, exit, stderr)
+					}
+					continue
+				}
+				if exit != 1 || !strings.Contains(stderr, "no longer holds the limits this render gives it: "+c.wantBad+";") {
+					t.Fatalf("run %d: exit %d, want 1 naming %s\n%s", run, exit, c.wantBad, stderr)
+				}
+			}
+		})
+	}
+}
