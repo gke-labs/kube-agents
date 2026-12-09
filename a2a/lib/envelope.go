@@ -231,7 +231,7 @@ func (e *Envelope) ValidateEmit() error {
 func newEnvelope(kind Kind, from Party, taskID, contextID, correlationID string, payload json.RawMessage, opts []EnvelopeOption) (*Envelope, error) {
 	env := &Envelope{
 		Protocol:      Protocol,
-		EnvelopeID:    "env-" + randomHex(16),
+		EnvelopeID:    "env-" + randomHex(idBytes),
 		CorrelationID: correlationID,
 		TaskID:        taskID,
 		ContextID:     contextID,

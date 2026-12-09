@@ -82,6 +82,9 @@ const (
 	// terminalEnvelopePrefix starts every dispatcher terminal's envelope id.
 	// The rest is random per retry loop (drawTerminalID), on both forms.
 	terminalEnvelopePrefix = "env-dispatch-terminal-"
+	// terminalIDBytes is how many random bytes a terminal's id
+	// carries: 128 bits, more than any writer can guess.
+	terminalIDBytes = 16
 	// noticeRole is the A2A role of the terminal's message.
 	noticeRole = "agent"
 	// noticeTextKind is the A2A part kind of its text.
@@ -182,10 +185,6 @@ func drawTerminalID() (string, error) {
 	}
 	return terminalEnvelopePrefix + hex.EncodeToString(b[:]), nil
 }
-
-// terminalIDBytes is how many random bytes a terminal's id
-// carries: 128 bits, more than any writer can guess.
-const terminalIDBytes = 16
 
 // publishAckOn is c.PublishAck, or the test hook publishAck in its place.
 func (d *Dispatcher) publishAckOn(ctx context.Context, c *lib.Client, subject string, env *lib.Envelope) (uint64, bool, error) {
