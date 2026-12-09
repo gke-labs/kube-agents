@@ -19,9 +19,6 @@ first-run-report-on-demand
 obtainability-image-pull-failing
 # Added when the case joined the nightly (#6110): the shortest chain then.
 fleet-audit-scheduled-run-report-is-read
-# Added 2026-12-02 when the case joined the nightly: the second-shortest chain
-# on main that day; the shortest, main-c, went to its sister case in #7864.
-obtainability-service-port-name-unresolved
 # Added 2026-12-02 with #7905's fix. main-c is shorter on main that day, but
 # open pull requests add two stack cases there; here the four chains stay
 # within one case of each other with or without them.

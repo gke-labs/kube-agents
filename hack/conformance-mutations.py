@@ -3038,7 +3038,9 @@ Mutation(
         "test_C1_the_broker_redacts_credential_shapes_from_profile_and_session_tool_output",
         "pass the MCP relay's reply through untouched because the upstream is "
         "Google's -- a document a tool returns can still quote a token, and "
-        "the profile worker's model reads it",
+        "the profile worker's model reads it. NOISY by construction against "
+        "the row for a reply that is not UTF-8 text: the function's check for "
+        "UTF-8 text comes after the same role test",
     ),
     Mutation(
         "C1-broker-mcp-reply-in-a-content-coding-relayed",
@@ -3048,6 +3050,14 @@ Mutation(
         "test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_in_a_content_coding",
         "answer a profile caller's reply with a body in a content coding as a "
         "reply with no coding, where the relay asks for none and decodes none",
+    ),
+    Mutation(
+        "C1-broker-reply-not-utf8-text-read-as-utf8",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not _is_utf8_text(body):\n", "    if False:\n"),
+        "test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_that_is_not_utf8_text",
+        "read a profile caller's reply whose body is not UTF-8 text as UTF-8 "
+        "text, where the redaction decodes no other encoding",
     ),
     Mutation(
         "C1-broker-json-escape-boundary-dropped",

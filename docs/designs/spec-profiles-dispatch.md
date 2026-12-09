@@ -344,6 +344,14 @@ paths:
   carries a `ProfileReservesShort` warning saying which and the smallest ceiling that does.
   At a ceiling of 2 there is a child reserve and no interactive one. At a ceiling of 1 there
   is neither: every task runs alone, so a parent can never start a child.
+  Amended 12/09 (#8864): past the child reserve, a child of a person's chain (any depth below a
+  human turn) takes the interactive reserve, then the shared slots, as that person's top-level
+  task does. A child below an unattended trigger's run takes only the shared slots. The
+  dispatcher tells them apart by the submission's requester: the trigger ingress writes
+  `trigger`, and every task below copies its parent's. A child the dispatcher re-adopts after a
+  restart counts as an unattended chain's until it ends. So a trigger's run and its children
+  never hold the slots people need (a user schedule's run takes its creator's tier, as before). When admission stalls over a cap, the
+  dispatcher's warning names the cap and counts the tasks holding slots by kind and side.
 - ~~Each durable counts against the TASKS consumer budget (#2077), so that formula includes
   them.~~ Amended 10/28: the durables live on `PROFILE_SUBMITS`, whose `max_consumers` is
   their allowance (64, so 16 profiles with both tiers). They take no TASKS slot.
@@ -417,7 +425,7 @@ leave open:
   UID, profile and tier as any other and then treats it as no task, the audit-report routes
   included; the kube-proxy gate refuses it for naming no cluster (#5624).
   They read a third `proxyToken` with no cluster too, a repository-read credential: `repo_read`
-  true, no permit, trigger, `interactive`, scheduled run or report run, never at `unattended`; a
+  true, no permit, trigger, `interactive` or scheduled run, never at `unattended`; a
   `requester` may come with it (#8290). The broker binds it as any other and then admits it to
   seven version-control read verbs alone (`identity`, `clone`, `issue-list`, `issue-view`,
   `proposal-list`, `proposal-view`, `branch-view`), refusing it on every other route; the worker

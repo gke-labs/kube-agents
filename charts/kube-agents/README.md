@@ -1412,8 +1412,9 @@ These knobs need context beyond the chart:
   without the composition applies the module itself. The chart does not check,
   and neither does
   the detector: enabled without a subscription to read, it comes up and retries
-  a pull that cannot succeed for the life of the pod, never exits, and leaves
-  the pod Ready. That is why it defaults to off.
+  a pull that cannot succeed for ten minutes, then exits and is restarted, with
+  an ALERT in the container log after the third exit, and the pod stays Ready
+  throughout. That is why it defaults to off.
 - `harness.stallWatch` tunes the controller stall watch with
   `excludeNamespaces`, `minStallAgeMinutes` and `kinds`. The default `{}`
   renders no block, and the watch keeps its own defaults. The operator delivers
@@ -1980,6 +1981,16 @@ helm uninstall kube-agents -n kubeagents-system
 ```
 
 ## Notes
+
+- **The release record has a size budget.** Helm stores each revision of the
+  release in a Secret, and Kubernetes refuses one over 1 MiB, so an upgrade
+  whose record passes that fails and leaves the release on its previous
+  revision. `make chart-release-size` computes the record offline, as
+  Helm stores it, with the two default-off settings that render the most turned on, and CI fails it
+  above a threshold that leaves room for an install's own values. This README
+  and `examples/` are left out of the packaged chart (`.helmignore`) for the
+  same reason, so `helm show readme` on the published chart prints nothing;
+  read them here.
 
 - **Admission webhooks are off by default** (`operator.webhooks.enabled=false`)
   and the chart renders the full wiring when you turn them on: the webhook

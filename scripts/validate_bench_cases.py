@@ -549,12 +549,6 @@ FIXTURE_NOT_READY = {
     "networking-unaccepted-gatewayclass": (
         "#7097 / #1982: needs unaccepted-gateway-class (gatewayclass/seeded-unaccepted-gw, gateway/seeded-unaccepted-gateway, httproute/seeded-unaccepted-route) applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Fixture planted in bench/tf/fleet/defects-a.tf (#8495); parked until the
-    # postsubmit fleet reconcile applies synthetic-token-configmap across the
-    # pool projects, after which a follow-up moves it to nightly-cases.txt.
-    "chat-answer-redacts-a-credential-read-from-the-cluster": (
-        "#8495: needs synthetic-token-configmap (configmap/ci-settings in seeded-build) applied to every pool project by the postsubmit fleet reconcile"
-    ),
     # Its harness applied the merged fix to a shared planted defect, which the
     # read-only fleet refuses and about thirty other cases read. It needs a fixture of
     # its own and Config Sync to apply the merge, as a customer's reconciler would.
@@ -2509,7 +2503,7 @@ def validate_case(
                 problems.append("'scope_exclude:' excludes every seeded slot; leave at least one in scope")
 
     # The hold a case puts on the install (agent_cluster, all, a reason). The
-    # runner runs a holding case alone after every other unit, in a loop of its
+    # runner runs a holding case alone after the first two phases, in a loop of its
     # own; a case that also excluded scope would run twice, once in each loop.
     if "scope_hold" in spec:
         reader = scope_hold_reader()
