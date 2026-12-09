@@ -587,12 +587,16 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 	}
 	if d.Refused == a2aBusServersUnread {
 		names := d.Live
-		if liveV, ok := a2aBusImageVersion(d.Live); ok && rec.Version.Less(liveV) {
+		switch liveV, ok := a2aBusImageVersion(d.Live); {
+		case rec == nil:
+			// A bus with no record: there is no recorded version to name.
+			names += ", the " + a2aBusVersionAnnotation + " annotation records no version,"
+		case ok && rec.Version.Less(liveV):
 			names += ", newer than NATS server " + rec.Version.String() + ", which the " + a2aBusVersionAnnotation + " annotation records,"
-		} else {
-			names += ", the " + a2aBusVersionAnnotation + " annotation records NATS server " + rec.Version.String() + ", which not every server runs,"
+		default:
+			names += ", the " + a2aBusVersionAnnotation + " annotation records NATS server " + rec.Version.String() + ","
 		}
-		msg := fmt.Sprintf("%s: the bus StatefulSet names %s and not every bus server's version can be read from its /varz, so the operator can't tell the newest version that has run on the stores. It holds the change until every server answers. A server that can't start (an image set by hand that won't run, say) never answers: set the StatefulSet's server image back by hand to the one the bus ran.",
+		msg := fmt.Sprintf("%s: the bus StatefulSet names %s and not every bus server's version can be read from its /varz, so the operator can't tell the newest version that has run on the stores. It holds the change until every server answers; a roll back to the recorded version waits only for what may have run something newer. A server that can't start (an image set by hand that won't run, say) never answers: set its image back by hand to one the bus ran.",
 			kept, names)
 		if len(d.unreadBlockers) > 0 {
 			msg += " What holds it: " + strings.Join(d.unreadBlockers, ", ") + "."

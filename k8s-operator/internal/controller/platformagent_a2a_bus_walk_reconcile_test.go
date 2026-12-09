@@ -873,7 +873,7 @@ func TestAStaleRecordUnderAnUnversionedTagWithAnUnreadableServerAdvisesNoImage(t
 		return inner(ctx, a, pod)
 	}
 	g := rig.reconcile()
-	if g.image != "" || g.message == "" || strings.Contains(g.message, "set the bus") || strings.Contains(g.message, "newer than NATS server") || !strings.Contains(g.message, "set the StatefulSet's server image back by hand") {
+	if g.image != "" || g.message == "" || strings.Contains(g.message, "set the bus") || strings.Contains(g.message, "newer than NATS server") || !strings.Contains(g.message, "set its image back by hand") {
 		t.Fatalf("guard = %+v; want the bus held, no image advised, and no claim the tag is newer", g)
 	}
 }
@@ -1297,5 +1297,18 @@ func TestTheRecordIsRaisedFromReadableServersWithOneUnread(t *testing.T) {
 	rig.reconcile()
 	if rig.record() != "2.14.10" {
 		t.Fatalf("record %s, want 2.14.10 from the two servers that answered", rig.record())
+	}
+}
+
+// A versioned pin on a bus with no record, where no server answers: the
+// unread hold has no recorded version to name and mustn't panic (#8568).
+func TestTheUnreadHoldWithNoRecordDoesntPanic(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21215, "")
+	t.Setenv(a2aNATSImageEnvVar, "mirror.example/x/nats:2.15.0-alpine")
+	unreadBusServers(rig, "test-agent-a2a-nats-0", "test-agent-a2a-nats-1", "test-agent-a2a-nats-2")
+	for pass := 1; pass <= 2; pass++ {
+		if g := rig.reconcile(); g.image != "" || g.message == "" {
+			t.Fatalf("pass %d = %+v; want the change held with a message", pass, g)
+		}
 	}
 }
