@@ -24,18 +24,43 @@ from pathlib import Path
 
 # The subsection release_vex.py renders (NOTES_KNOWN_ISSUES_HEADING).
 KNOWN_ISSUES_HEADING = "### Known Issues"
-# A Markdown heading of any level ends the subsection.
-HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
-CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE)
+# What a heading line says, however it is written: a Markdown heading of any
+# level, a line that is bold text alone, or an HTML heading. A maintainer edits
+# this subsection by hand, so `## Known issues:` or `**Known Issues**` counts
+# too. A line that is none of these is not a heading.
+_ATX_RE = re.compile(r"^\s{0,3}#{1,6}[ \t]+(.*?)[ \t#]*$")
+_BOLD_RE = re.compile(r"^\s{0,3}(?:\*\*|__)(.+?)(?:\*\*|__)\s*:?\s*$")
+_HTML_RE = re.compile(r"^\s{0,3}<h[1-6][^>]*>(.*?)</h[1-6]>\s*$", re.IGNORECASE)
+_FENCE_RE = re.compile(r"^\s{0,3}(```|~~~)")
+# The heading text that opens the subsection, case and trailing punctuation
+# aside. `Known Issues & Security`, the section that holds it, is not it.
+_KNOWN_ISSUES_TEXT = "known issues"
+# Not preceded by a letter or digit, so `foo_CVE-…` counts and `XCVE-…` does not.
+CVE_RE = re.compile(r"(?<![A-Za-z0-9])CVE-\d{4}-\d{4,}(?!\d)", re.IGNORECASE)
 EXIT_CVE = 1
 
 
+def _heading_text(line: str) -> str | None:
+    """The text of line when it is a heading, else None."""
+    for pattern in (_ATX_RE, _BOLD_RE, _HTML_RE):
+        match = pattern.match(line)
+        if match:
+            return match.group(1)
+    return None
+
+
 def known_issues(body: str) -> str:
-    """The text of every `### Known Issues` subsection in body, up to the next heading."""
-    out, inside = [], False
+    """The text of every Known Issues subsection in body, up to the next heading.
+
+    A heading inside a code fence is text, so it does not end the subsection.
+    """
+    out, inside, fenced = [], False, False
     for line in body.splitlines():
-        if HEADING_RE.match(line):
-            inside = line.strip().rstrip("#").strip() == KNOWN_ISSUES_HEADING
+        if _FENCE_RE.match(line):
+            fenced = not fenced
+        heading = None if fenced else _heading_text(line)
+        if heading is not None:
+            inside = heading.strip().rstrip(":").strip().casefold() == _KNOWN_ISSUES_TEXT
             continue
         if inside:
             out.append(line)

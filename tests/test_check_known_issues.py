@@ -49,6 +49,23 @@ class KnownIssuesTest(unittest.TestCase):
         body = "### Known Issues\n\n- a regression\n#### Details\n- CVE-2026-5555\n"
         self.assertEqual(cki.cves_in_known_issues(body), [])
 
+    def test_the_ways_a_maintainer_may_write_the_heading_all_count(self):
+        for heading in ("### Known issues", "## Known Issues", "### Known Issues:", "**Known Issues**",
+                        "<h3>Known Issues</h3>", "###\tKnown Issues", "#### KNOWN ISSUES ####"):
+            with self.subTest(heading=heading):
+                self.assertEqual(cki.cves_in_known_issues(f"{heading}\n\n- CVE-2026-7777 in libfoo\n"), ["CVE-2026-7777"])
+
+    def test_the_section_that_holds_the_subsection_is_not_it(self):
+        self.assertEqual(cki.cves_in_known_issues("## Known Issues & Security\n\n- CVE-2026-7777\n"), [])
+
+    def test_a_heading_inside_a_code_fence_does_not_end_the_subsection(self):
+        body = "### Known Issues\n\n```\n# a shell comment\n```\n- CVE-2026-8888 in libbar\n"
+        self.assertEqual(cki.cves_in_known_issues(body), ["CVE-2026-8888"])
+
+    def test_a_cve_after_an_underscore_or_in_a_link_counts_and_a_longer_word_does_not(self):
+        body = "### Known Issues\n- see foo_CVE-2026-1001 and [x](https://nvd.example/CVE-2026-1002)\n- XCVE-2026-1003\n"
+        self.assertEqual(cki.cves_in_known_issues(body), ["CVE-2026-1001", "CVE-2026-1002"])
+
     def test_notes_with_no_known_issues_subsection_pass(self):
         self.assertEqual(cki.cves_in_known_issues("## What's Changed\n- CVE-2026-1 mention\n"), [])
 

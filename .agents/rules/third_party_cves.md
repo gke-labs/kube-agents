@@ -18,4 +18,4 @@ description: "How a release or a CVE fix handles third-party CVEs in the images:
    SPDX SBOMs and SECURITY.md's targets cover it (7 days for Critical and 30 for High, from when an
    upstream fix exists).
 4. A **first-party** kube-agents vulnerability goes through g.co/vulnz and a GitHub Security
-   Advisory, not this file or a public issue.
+   Advisory, never a public issue or pull request.

@@ -64,7 +64,7 @@ When no fix is available upstream for a Critical vulnerability, the maintainers 
 assessment says that the image is not affected, with the reason, or that the image is affected,
 with the action to take until a fix is available. A High, Medium or Low vulnerability with no
 upstream fix is not listed in the release notes or the OpenVEX document: the software bill of
-materials of each image lists its packages, and the targets above start once a fix exists.
+materials of each image lists its packages, and the targets above apply once a fix exists.
 [`openvex_statements.json`](https://github.com/gke-labs/kube-agents/blob/main/scripts/release/openvex_statements.json)
 holds these assessments. Each assessment names the first release that it applies to. An earlier
 release, such as a patch of an older release line, does not get the statement. A release gets a
