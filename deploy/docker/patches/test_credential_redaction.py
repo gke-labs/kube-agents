@@ -588,6 +588,71 @@ class WrappedTokenPassTest(unittest.TestCase):
         redact(f"token {TOKEN}\nnext", force=True)
         self.assertEqual(["vault", "split"], steps)
 
+    def glued_install(self, steps):
+        def vault(text):
+            steps.append(("vault", text))
+            return text
+
+        def assignments(line):
+            steps.append(("assignments", line))
+            return line.replace("=SYNTHETICvalue", "=<masked>")
+
+        return cr.install_wrapped_token_pass(lambda text, **_kw: text, lambda: True, vault, None, assignments)
+
+    def test_the_assignment_pass_runs_first_only_on_a_line_where_a_token_meets_its_key(self):
+        # Upstream's prefix patterns run before its assignment pass, and the
+        # image's ya29. pattern takes a key glued to the token's end, so the
+        # assignment pass would no longer find the key (#8561).
+        steps = []
+        redact = self.glued_install(steps)
+        glued = f"{TOKEN}token=SYNTHETICvalue1"
+        text = f"{glued}\ntoken=SYNTHETICvalue2\n{TOKEN}\n"
+        out = redact(text, force=True)
+        self.assertEqual([("assignments", f"{glued}\n")], [s for s in steps if s[0] == "assignments"])
+        self.assertEqual(f"{TOKEN}token=<masked>1\ntoken=SYNTHETICvalue2\n{TOKEN}\n", out)
+        self.assertEqual("vault", steps[-2][0], "the vault scrub runs before the assignment pass")
+
+    def test_the_vault_scrub_runs_before_the_assignment_pass_on_one_line(self):
+        # Upstream scrubs registered vault values by exact match before its
+        # assignment pass; a value the pass masked would no longer match.
+        steps = []
+        glued = f"{TOKEN}token=SYNTHETICvalue"
+        self.glued_install(steps)(glued, force=True)
+        self.assertEqual([("vault", glued), ("assignments", glued)], steps)
+
+    def test_a_token_meeting_its_key_after_a_colon_or_space_is_gated_too(self):
+        for glued in (f"{TOKEN}secret: v", f"{TOKEN}password = v", f"x {TOKEN}key:v"):
+            with self.subTest(glued=glued):
+                steps = []
+                self.glued_install(steps)(glued, force=True)
+                self.assertIn(("assignments", glued), steps)
+
+    def test_text_without_a_glued_token_skips_the_assignment_pass(self):
+        steps = []
+        redact = self.glued_install(steps)
+        for text in ("token=SYNTHETICvalue", f"{TOKEN} next", f"{TOKEN}\ntoken=SYNTHETICvalue", "ya29.short=v"):
+            redact(text, force=True)
+        self.assertEqual([], [s for s in steps if s[0] == "assignments"])
+
+    def test_code_files_file_reads_and_redaction_off_skip_the_assignment_pass(self):
+        # Upstream skips its assignment passes for code files and file reads;
+        # so does this step, and it runs only when upstream masks.
+        steps = []
+        redact = cr.install_wrapped_token_pass(
+            lambda text, **_kw: text,
+            lambda: False,
+            no_vault_values,
+            None,
+            lambda line: steps.append(line) or line,
+        )
+        glued = f"{TOKEN}token=SYNTHETICvalue"
+        redact(glued, force=True, code_file=True)
+        redact(glued, force=True, file_read=True)
+        redact(glued)
+        self.assertEqual([], steps)
+        redact(glued, force=True)
+        self.assertEqual([glued], steps)
+
     def test_a_second_install_is_a_no_op(self):
         once = self.install()
         self.assertIs(once, cr.install_wrapped_token_pass(once, lambda: True, no_vault_values))
@@ -916,6 +981,10 @@ def _mask_token_nonreusable(token):
     return token
 
 
+def _redact_assignments(text):
+    return text
+
+
 def redact_sensitive_text(text, *, force=False):
     return text
 
@@ -1107,7 +1176,11 @@ class ApplierTest(unittest.TestCase):
         patched = self.read(root, apply_credential_redaction.REDACT_RELATIVE)
         install = (
             "    redact_sensitive_text = _kube_agents_install_wrapped_token_pass(\n"
-            "        redact_sensitive_text, _redact_enabled, redact_registered_vault_values, _kube_agents_mask_split_tokens\n"
+            "        redact_sensitive_text,\n"
+            "        _redact_enabled,\n"
+            "        redact_registered_vault_values,\n"
+            "        _kube_agents_mask_split_tokens,\n"
+            "        _redact_assignments,\n"
             "    )\n"
         )
         self.assertEqual(patched.count(install), 1)
