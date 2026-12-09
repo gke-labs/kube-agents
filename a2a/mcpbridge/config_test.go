@@ -679,3 +679,146 @@ func TestConversationNearMissesIgnoresASubstringOfALocalAlias(t *testing.T) {
 		t.Fatalf("ConversationNearMisses(DEFAULT) = %v; want [default]", got)
 	}
 }
+
+func TestFormatDeploymentsMarkdownShowsNoMCPServer(t *testing.T) {
+	profiles := []DeploymentProfile{
+		{Name: "with-server", Namespace: "ns", KubeContext: "ctx-1", Ready: true},
+		{Name: "ready-missing", Namespace: "ns", KubeContext: "ctx-2", Ready: true, MCPServerMissing: true},
+		{Name: "notready-missing", Namespace: "ns", KubeContext: "ctx-3", Ready: false, MCPServerMissing: true},
+		{Name: "direct-url", Namespace: "ns", DirectMCPURL: "https://mcp.example.com", Ready: true, MCPServerMissing: true},
+	}
+	out := FormatDeploymentsMarkdown(profiles, "with-server")
+	lines := strings.Split(out, "\n")
+	rowFor := func(name string) string {
+		for _, l := range lines {
+			if strings.Contains(l, "| **`"+name+"`** |") {
+				return l
+			}
+		}
+		t.Fatalf("no row for %q in:\n%s", name, out)
+		return ""
+	}
+	if row := rowFor("with-server"); !strings.Contains(row, "| "+badgeReady+" |") {
+		t.Errorf("with-server row = %q; want %q", row, badgeReady)
+	}
+	if row := rowFor("ready-missing"); !strings.Contains(row, "| "+badgeReadyNoMCPServer+" |") {
+		t.Errorf("ready-missing row = %q; want %q", row, badgeReadyNoMCPServer)
+	}
+	if row := rowFor("notready-missing"); !strings.Contains(row, "| "+badgeNotReadyNoMCPServer+" |") {
+		t.Errorf("notready-missing row = %q; want %q", row, badgeNotReadyNoMCPServer)
+	}
+	if row := rowFor("direct-url"); !strings.Contains(row, "| "+badgeReady+" |") {
+		t.Errorf("direct-url row = %q; want %q (direct URL ignores MCPServerMissing)", row, badgeReady)
+	}
+}
+
+func TestUpsertKeepsMCPServerMissingWhenUnknownAndClearsOnPresentOrConnect(t *testing.T) {
+	store, err := NewConfigStore(filepath.Join(t.TempDir(), "mcp-config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := DeploymentProfile{Name: "d", KubeContext: "ctx", Namespace: "ns", PlatformAgentName: "pa", Ready: true}
+	t0 := time.Now().UTC().Add(-time.Hour)
+
+	missing := base
+	missing.MCPServerMissing = true
+	missing.LastDiscoveredAt = t0
+	if err := store.UpsertDeployments([]DeploymentProfile{missing}); err != nil {
+		t.Fatal(err)
+	}
+	if !store.Snapshot().Deployments["d"].MCPServerMissing {
+		t.Fatal("expected MCPServerMissing=true after missing scan")
+	}
+
+	// A later scan whose Service Get was forbidden/unknown keeps the saved missing flag.
+	unknown := base
+	unknown.MCPServerUnknown = true
+	unknown.LastDiscoveredAt = t0.Add(time.Minute)
+	if err := store.UpsertDeployments([]DeploymentProfile{unknown}); err != nil {
+		t.Fatal(err)
+	}
+	if !store.Snapshot().Deployments["d"].MCPServerMissing {
+		t.Fatal("expected MCPServerMissing=true to stay when Service check is unknown")
+	}
+
+	// A later scan that finds the Service clears MCPServerMissing.
+	present := base
+	present.LastDiscoveredAt = t0.Add(2 * time.Minute)
+	if err := store.UpsertDeployments([]DeploymentProfile{present}); err != nil {
+		t.Fatal(err)
+	}
+	if store.Snapshot().Deployments["d"].MCPServerMissing {
+		t.Fatal("expected MCPServerMissing=false once Service is present")
+	}
+
+	// Re-mark missing, then confirm a successful live connection clears it.
+	missingAgain := base
+	missingAgain.MCPServerMissing = true
+	missingAgain.LastDiscoveredAt = t0.Add(3 * time.Minute)
+	if err := store.UpsertDeployments([]DeploymentProfile{missingAgain}); err != nil {
+		t.Fatal(err)
+	}
+	connected, err := store.MarkDeploymentConnected(store.Snapshot().Deployments["d"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if connected.MCPServerMissing || store.Snapshot().Deployments["d"].MCPServerMissing {
+		t.Fatal("expected MarkDeploymentConnected to clear MCPServerMissing")
+	}
+}
+
+func TestHandleDiscoverDeploymentsSortsMCPServerPresentAndDirectAheadOfMissing(t *testing.T) {
+	store, err := NewConfigStore(filepath.Join(t.TempDir(), "mcp-config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-seed a kubeconfig-backed deployment with a hand-configured DirectMCPURL;
+	// a rescan that gets NotFound on its in-cluster Service keeps DirectMCPURL and must
+	// still sort and render it alongside MCP-server-present installs.
+	if err := store.UpsertDeployments([]DeploymentProfile{
+		{
+			Name:              "b-direct",
+			KubeContext:       "ctx-b",
+			Namespace:         "ns",
+			PlatformAgentName: "pa",
+			DirectMCPURL:      "https://mcp.example.com",
+			Ready:             true,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	cluster := &failingClusterAccess{
+		discoverEntries: []DeploymentProfile{
+			{Name: "a-missing", KubeContext: "ctx-a", Namespace: "ns", PlatformAgentName: "pa", Ready: true, MCPServerMissing: true, LastDiscoveredAt: now},
+			{Name: "b-direct", KubeContext: "ctx-b", Namespace: "ns", PlatformAgentName: "pa", Ready: true, MCPServerMissing: true, LastDiscoveredAt: now},
+			{Name: "z-present", KubeContext: "ctx-z", Namespace: "ns", PlatformAgentName: "pa", Ready: true, LastDiscoveredAt: now},
+		},
+	}
+	srv, err := NewServer(ServerOptions{Store: store, Cluster: cluster})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(srv.Close)
+
+	res := srv.CallTool(context.Background(), ToolDiscoverDeployments, json.RawMessage(`{}`))
+	if res.IsError {
+		t.Fatalf("discover_deployments error: %+v", res)
+	}
+	out := res.Content[0].Text
+	idxDirect := strings.Index(out, "| **`b-direct`** |")
+	idxPresent := strings.Index(out, "| **`z-present`** |")
+	idxMissing := strings.Index(out, "| **`a-missing`** |")
+	if idxDirect < 0 || idxPresent < 0 || idxMissing < 0 {
+		t.Fatalf("expected all three deployments in output:\n%s", out)
+	}
+	if !(idxDirect < idxPresent && idxPresent < idxMissing) {
+		t.Fatalf("expected order b-direct < z-present < a-missing, got indices (%d, %d, %d) in:\n%s", idxDirect, idxPresent, idxMissing, out)
+	}
+	if !strings.Contains(out, "| **`a-missing`** | "+badgeReadyNoMCPServer+" |") {
+		t.Errorf("expected a-missing to show %q in:\n%s", badgeReadyNoMCPServer, out)
+	}
+	if !strings.Contains(out, "| **`b-direct`** | "+badgeReady+" |") {
+		t.Errorf("expected b-direct to show %q in:\n%s", badgeReady, out)
+	}
+}
