@@ -5597,6 +5597,7 @@ FLEET_RESOURCE_ROLES = {
     "google_compute_address": {"roles/compute.networkAdmin"},
     "google_service_account": {"roles/iam.serviceAccountAdmin"},
     "google_service_account_iam_member": {"roles/iam.serviceAccountAdmin"},
+    "google_project_service": {"roles/serviceusage.serviceUsageAdmin"},
     "google_project_iam_member": {"roles/resourcemanager.projectIamAdmin"},
     # terraform_data.scaled_zero_status's local-exec runs
     # bench/tf/fleet/gateway_status.py, which writes the Gateway and HTTPRoute

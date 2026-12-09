@@ -1782,7 +1782,7 @@ class AllowlistTest(unittest.TestCase):
     """What a re-apply may delete or replace is declared in the fleet directory, not in this script."""
 
     def test_the_committed_allowlist_carries_its_six_standing_entries(self):
-        # The no-surge pool's and the surge-quota pool's replace on a minor roll, the scaled-zero
+        # The no-surge pool's replace on a minor roll, the surge-quota pool's on any pin move, the scaled-zero
         # gateway fixture's status writer, replaced when its Gateway or route
         # is, seeded-a's ConfigConnector writer, replaced when its script,
         # its object or the cluster changes, or after a failed run tainted it,

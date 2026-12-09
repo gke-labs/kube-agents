@@ -618,8 +618,9 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, 
 # the stack (hack/fleet_reconcile.py `backfill_requirements`): creating the
 # platform GSA's calendar-mode advice role and enabling a required API. Like
 # the gkehub grant, only the reconcile uses them, so a leased run passes
-# without them; unlike it, the fleet's re-apply does too, and only the
-# backfill warns.
+# without them. The fleet's re-apply needs iam.roleAdmin for nothing, and
+# serviceUsageAdmin only for the surge-quota fixture's Cloud Quotas enable and
+# its billing-project calls (bench/tf/fleet/defects-b.tf).
 FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
 FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}

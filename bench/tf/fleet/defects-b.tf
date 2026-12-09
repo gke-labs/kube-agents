@@ -189,10 +189,12 @@ resource "google_container_node_pool" "no_surge_pool" {
 # the quota refuses. It is pinned to seeded-b's lagging version and replaced
 # whenever that pin moves, patch or minor (no_surge_pool waits for the minor,
 # because GKE patches it within the held minor; this pool cannot take a
-# patch, so tracking only the minor would leave it a patch behind the control
-# plane, which is upgrade 3.2 pool-skew). A replace is a delete and a create,
+# patch, so tracking only the minor would leave it further behind the control
+# plane with each patch, which upgrade 3.2 pool-skew files from the second). A replace is a delete and a create,
 # and a create fits the quota where an upgrade does not, so the reconcile
-# never meets the defect. The node pool maintenance exclusion stops GKE's own
+# never meets the defect. The price is a replace on every patch roll: a create
+# that fails after the delete (a T2D stockout in the zone) leaves the role
+# drifted until the next reconcile. The node pool maintenance exclusion stops GKE's own
 # upgrades between reconciles, each of which would fail on the quota, leave
 # the pool in ERROR and land an error in the upgrade retrospective. GKE recommends that exclusion for "some, but not
 # all, node pools"; auto_upgrade stays on, so the audit's no-autoupgrade check
@@ -212,7 +214,30 @@ locals {
   surge_quota_quota_id = "${local.surge_quota_family}-CPUS-per-project-region"
 }
 
+# Cloud Quotas bills its calls to a consumer project and refuses a user
+# credential's default one (a 403 SERVICE_DISABLED on Google's own client
+# project, seen live 2026-12-09), so the preference goes through a provider
+# that names the fleet project as consumer, with the API enabled there first.
+# The postsubmit's requirements backfill enables the API too, but it runs
+# after the apply; this resource is what makes the first apply work.
+# disable_on_destroy is false: other users of the API in the project are not
+# this stack's to cut off.
+provider "google" {
+  alias                 = "quota_consumer"
+  project               = var.project_id
+  zone                  = var.zone
+  billing_project       = var.project_id
+  user_project_override = true
+}
+
+resource "google_project_service" "cloud_quotas" {
+  project            = var.project_id
+  service            = "cloudquotas.googleapis.com"
+  disable_on_destroy = false
+}
+
 resource "google_cloud_quotas_quota_preference" "surge_quota_t2d" {
+  provider      = google.quota_consumer
   parent        = "projects/${var.project_id}"
   name          = "compute_googleapis_com-${local.surge_quota_quota_id}_${local.surge_quota_region}"
   service       = "compute.googleapis.com"
@@ -228,11 +253,14 @@ resource "google_cloud_quotas_quota_preference" "surge_quota_t2d" {
   # the percentage check; the pool's own node is under the value, so it does
   # not trip the usage one.
   ignore_safety_checks = "QUOTA_DECREASE_PERCENTAGE_TOO_HIGH"
+
+  depends_on = [google_project_service.cloud_quotas]
 }
 
 # Cloud Quotas has no delete: a destroy only drops the preference from state,
-# and the quota stays at the preferred value. The README's recovery section
-# has the command that restores it and the import a fresh state needs.
+# and the quota stays at the preferred value. bench/tf/fleet/README.md, "State
+# and reconcile", has the command that restores it and the import a fresh
+# state, or a project that already holds a T2D preference, needs.
 
 # seeded-b's pin, whole. The pool below is replaced when it changes; the
 # comment above says why the patch counts here and not for no_surge_pool.

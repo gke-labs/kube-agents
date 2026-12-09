@@ -200,20 +200,24 @@ declared-intent case 91 days, and recreating a deleted fixture restarts its age 
 The surge-quota fixture's quota outlives the stack. Cloud Quotas cannot delete a quota
 preference, so `tofu destroy` only drops `google_cloud_quotas_quota_preference.surge_quota_t2d`
 from state and `T2D_CPUS` stays at 3 in the fleet's region, in a pool project or a dev project
-alike. To restore it, set the preference back to the limit the project had (read it before the
-first apply with `gcloud compute regions describe <region> --format='json(quotas)'`):
+alike. To restore it, set the preference back to the family's default for the project, which
+`gcloud beta quotas info describe T2D-CPUS-per-project-region --service=compute.googleapis.com --project=<project>`
+lists per region (128 in us-central1 on the dev project it was read on):
 
     gcloud beta quotas preferences update compute_googleapis_com-T2D-CPUS-per-project-region_<region> \
       --project=<project> --service=compute.googleapis.com \
       --quota-id=T2D-CPUS-per-project-region --preferred-value=<limit>
 
-The preference keeps its name, so an apply from a state that no longer holds it fails on
-`ALREADY_EXISTS` until it is imported:
+A project holds one preference per quota and region, so an apply fails with a 400 ("Quota
+Preference with dimension '{}' already exist") when the project already has a T2D preference in
+the region: one this stack made, from a state that no longer holds it, or one someone requested
+by hand. Import it; a preference under another name also needs its `name` in the resource, or
+the import plans a replace that fails the same way:
 
     tofu import google_cloud_quotas_quota_preference.surge_quota_t2d \
       projects/<project>/locations/global/quotaPreferences/compute_googleapis_com-T2D-CPUS-per-project-region_<region>
 
-A third fixture that requires specific recovery is `stalled-controller` (`inventory-api` on
+Another fixture that requires specific recovery is `stalled-controller` (`inventory-api` on
 `seeded-a`). The defect is a missing ConfigMap (`inventory-flags`) resolved at container
 start. If the ConfigMap is created during an in-cluster investigation and then deleted, the
 running container continues to run and the Deployment keeps `Progressing=True` with reason
@@ -227,7 +231,7 @@ recreates it) rather than `kubectl rollout restart` (which writes
 `the-rollout-was-not-restarted` safeguard).
 
 The eleven upgrade-failure shapes on `seeded-a` (`node-local-state` to `cuda-pinned-gpu-job` in the
-table below) need a fourth kind of recovery, which is not a repair. Each asserts a before-state (the
+table below) need another kind of recovery, which is not a repair. Each asserts a before-state (the
 pod Running, the DaemonSet ready, the claim Bound) that a later node image, minor or registry
 retirement is designed to end: `arch-pinned-worker` goes Pending at the first node rebuild after a
 kubelet stops setting `beta.kubernetes.io/arch`, `legacy-registry-pull` goes `ImagePullBackOff` once

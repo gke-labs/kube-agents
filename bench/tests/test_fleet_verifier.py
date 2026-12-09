@@ -2699,6 +2699,21 @@ def test_every_state_subject_the_catalog_declares_is_something_the_terraform_pla
     assert seen, "no role asserts on a named subject; this test is vacuous"
 
 
+
+def test_the_surge_quota_pool_is_replaced_on_every_pin_move():
+    """The pool cannot take a patch upgrade (its surge is what the quota
+    refuses), so its replace trigger must hold seeded-b's whole pin: a
+    minor-only trigger leaves it patches behind the control plane, which
+    upgrade 3.2 pool-skew files."""
+    body = (_BENCH / "tf" / "fleet" / "defects-b.tf").read_text()
+    pool = body[body.index('resource "google_container_node_pool" "surge_quota_pool"') :]
+    pool = pool[: pool.index("\n}\n")]
+    trigger = re.search(r"replace_triggered_by\s*=\s*\[terraform_data\.(\w+)\]", pool)
+    assert trigger, "surge_quota_pool has no terraform_data replace trigger"
+    data = re.search(rf'resource "terraform_data" "{trigger.group(1)}" \{{\s*input\s*=\s*([^\n]+)', body)
+    assert data and data.group(1).strip() == "local.lagging_version", (trigger.group(1), data and data.group(1))
+    assert "create_before_destroy" not in pool, "a create before the destroy needs twice the quota"
+
 # ------------------------------------------- the planted-taint safeguards (#4037)
 #
 # Both cost cases guard the taint that keeps idle-batch-pool empty, across every
