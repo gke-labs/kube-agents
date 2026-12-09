@@ -10470,13 +10470,20 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
         if read.get("findings_block") == onboarding.FINDINGS_BLOCK_ABSENT:
             return "fail", f"{where}: {raw_file} on {pod} has no findings block", raw
 
-        def readings(ident: tuple[str, ...]) -> list[tuple[str, ...]]:
-            """Every identity a Coverage row's cells could have been written from."""
-            options = [("", part) if part == COVERAGE_EMPTY_CELL else (part,) for part in ident]
+        def readings(ident: tuple[str, ...], empty_cells: bool) -> list[tuple[str, ...]]:
+            """Every identity a row could have been written from. Coverage writes an empty field
+            as "n/a", so there "n/a" reads both ways; the findings block writes it raw."""
+            options = [("", part) if empty_cells and part == COVERAGE_EMPTY_CELL else (part,) for part in ident]
             return list(itertools.product(*options))
 
-        def in_order(before: tuple[str, ...], after: tuple[str, ...]) -> bool:
-            return any(b <= a for b in readings(before) for a in readings(after))
+        def first_out_of_order(order: list[tuple[str, ...]], empty_cells: bool) -> int | None:
+            """The first row that no single reading of the rows up to it puts in order."""
+            feasible = readings(order[0], empty_cells) if order else []
+            for i in range(1, len(order)):
+                feasible = [r for r in readings(order[i], empty_cells) if any(p <= r for p in feasible)]
+                if not feasible:
+                    return i
+            return None
 
         coverage = [onboarding.cluster_identity(row) for row in read["rows"]]
         if len(coverage) < CLUSTER_ORDER_MIN_ROWS:
@@ -10487,8 +10494,8 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
             )
         findings = [tuple(entry) for entry in read.get("finding_order") or []]
         problems = []
-        for section, order in (("Coverage", coverage), ("the findings block", findings)):
-            out_of_order = next((i for i in range(1, len(order)) if not in_order(order[i - 1], order[i])), None)
+        for section, order, empty_cells in (("Coverage", coverage, True), ("the findings block", findings, False)):
+            out_of_order = first_out_of_order(order, empty_cells)
             if out_of_order is not None:
                 problems.append(
                     f"{section} lists {'/'.join(order[out_of_order])} after {'/'.join(order[out_of_order - 1])}"

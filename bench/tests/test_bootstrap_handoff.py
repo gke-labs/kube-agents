@@ -544,6 +544,42 @@ def test_a_literal_na_location_is_read_as_written(install) -> None:
     assert _verify("raw_report_clusters_in_identity_order").status == "fail"
 
 
+def test_a_literal_na_location_in_the_findings_block_is_not_read_as_empty(install) -> None:
+    # The findings block writes an empty location raw, so "n/a" there is only the literal,
+    # which the writer sorts after europe-west1.
+    text = _composed({
+        "t_located": dict(METADATA["t_ccbfda55"], cluster="same", location="europe-west1"),
+        "t_na": dict(METADATA["t_ccbfda55"], cluster="same", location="n/a"),
+    })
+    block = _finding_lines(text)
+    install(_swap_lines(text, block[0], block[-1]))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "the findings block lists" in result.reason
+    assert "Coverage lists" not in result.reason
+
+
+def test_one_empty_location_cell_takes_one_reading_across_the_table(install) -> None:
+    # europe-west1, n/a, asia-east1: "n/a" after europe-west1 must be the literal, and the
+    # literal sorts after asia-east1, so no single reading puts the three rows in order.
+    text = _composed({
+        "t_asia": dict(METADATA["t_ccbfda55"], cluster="same", location="asia-east1"),
+        "t_empty": dict(METADATA["t_ccbfda55"], cluster="same", location=""),
+        "t_europe": dict(METADATA["t_ccbfda55"], cluster="same", location="europe-west1"),
+    })
+    lines = text.split("\n")
+    row = {loc: lines.index(next(l for l in lines if l.startswith(f"| same | example-project | {loc} |")))
+           for loc in ("n/a", "asia-east1", "europe-west1")}
+    slots = sorted(row.values())
+    wanted = [lines[row["europe-west1"]], lines[row["n/a"]], lines[row["asia-east1"]]]
+    for slot, line in zip(slots, wanted):
+        lines[slot] = line
+    install("\n".join(lines))
+    result = _verify("raw_report_clusters_in_identity_order")
+    assert result.status == "fail", result.reason
+    assert "Coverage lists example-project/asia-east1/same after example-project/n/a/same" in result.reason
+
+
 def test_the_coverage_read_keeps_the_findings_blocks_line_order() -> None:
     text = _composed(METADATA)
     order = onboarding.parse_raw_coverage(text)["finding_order"]
