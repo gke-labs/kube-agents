@@ -226,6 +226,7 @@ SURGE_EXCERPT_FORMAT = (
 #: The `vm_family` buckets Service Usage's `cpus_per_vm_family` metric carries,
 #: lower case as `machine_family` spells them: read live on two projects on
 #: 2026-12-07 (`gcloud alpha services quota list --service=compute.googleapis.com
+#: --consumer=projects/<project>
 #: --filter=metric=compute.googleapis.com/cpus_per_vm_family`). `regions
 #: describe` lists no `<FAMILY>_CPUS` metric for any of them, so a reader of
 #: that read has nothing to compare their CPUs against. Only these are noted as

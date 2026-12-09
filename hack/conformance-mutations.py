@@ -2826,6 +2826,15 @@ Mutation(
         "the profile worker's model reads it",
     ),
     Mutation(
+        "C1-broker-mcp-reply-in-a-content-coding-relayed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            upstream.body\n            and upstream.content_coding\n            and principal is not None\n",
+         "            upstream.body\n            and False\n            and principal is not None\n"),
+        "test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_in_a_content_coding",
+        "answer a profile caller's reply with a body in a content coding as a "
+        "reply with no coding, where the relay asks for none and decodes none",
+    ),
+    Mutation(
         "C1-broker-json-escape-boundary-dropped",
         "agents/platform/scripts/credential_shapes.py",
         ("        source = JSON_ESCAPE_BOUNDARY + source[len(_WORD_BOUNDARY):]\n",
@@ -3748,6 +3757,35 @@ Mutation(
         "parameters, which the parent's model writes",
     ),
     Mutation(
+        "A3-hold-notice-any-session",
+        "a2a/lib/dispatch.go",
+        ("\treturn env != nil && !s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted\n",
+         "\treturn env != nil && !s.Final && s.Status.State == StateSubmitted\n"),
+        "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
+        "drop the hold notice's session condition, so the gateway or any "
+        "writer a supervisor subject's grant reaches could post a non-final "
+        "\"queued\" there",
+    ),
+    Mutation(
+        "A3-hold-notice-any-state",
+        "a2a/lib/dispatch.go",
+        ("\treturn env != nil && !s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted\n",
+         "\treturn env != nil && !s.Final && env.From.Session == DispatcherSession\n"),
+        "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
+        "admit any non-final state from the dispatcher on a supervisor "
+        "subject, so a working status would read as the task running with "
+        "no worker",
+    ),
+    Mutation(
+        "A3-hold-notice-agreement-admits-any-non-final",
+        "a2a/lib/agreement.go",
+        ("\t\tif !s.Final && !IsDispatcherHoldNotice(env, s) {\n",
+         "\t\tif !s.Final && env == nil {\n"),
+        "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
+        "let the subject agreement admit every non-final status on a "
+        "supervisor subject, not only the dispatcher's hold notice",
+    ),
+    Mutation(
         "A3-run-claims-a2a-door-listed",
         "a2a/gateway/run_claims.go",
         ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:",
@@ -3767,6 +3805,56 @@ Mutation(
         "turn the allow list into a deny list by defaulting to true. Every "
         "backend added later, and the console and the A2A doors today, would "
         "mint run claims without anyone listing them",
+    ),
+    Mutation(
+        "C1-verbatim-result-unscrubbed",
+        "a2a/worker-adapter/adapter.go",
+        ("\tscrubbed := a.scrub(text)\n", "\tscrubbed := text\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "skip the scrub on a task's result to keep a collector record byte for byte, "
+        "so a credential shape on the collector's stdout reaches the parent",
+    ),
+    Mutation(
+        "C1-verbatim-result-published-beside-the-result",
+        "a2a/worker-adapter/verbatimresult.go",
+        ("func (c *verbatimCapture) compose(modelText string) string {\n",
+         "func (c *verbatimCapture) publishRecord(a *adapter) error {\n"
+         "\treturn a.publishArtifactPart(context.Background(), lib.ArtifactResult, lib.Part{Kind: \"text\", Text: c.record}, false, false)\n"
+         "}\n\n"
+         "func (c *verbatimCapture) compose(modelText string) string {\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "publish the captured record as its own result part, around the scrub the result's publish runs",
+    ),
+    Mutation(
+        "C1-verbatim-compose-second-use",
+        "a2a/worker-adapter/adapter.go",
+        ("\t\treturn a.completeWith(a.verbatim.compose(resultText))\n",
+         "\t\ta.publishProgress(context.Background(), a.verbatim.compose(resultText))\n"
+         "\t\treturn a.completeWith(a.verbatim.compose(resultText))\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "show the composed result as progress too, a road the row doesn't follow",
+    ),
+    Mutation(
+        "C1-verbatim-record-read-directly",
+        "a2a/worker-adapter/adapter.go",
+        ("\t\t\t\t\t\ta.verbatim.ended(ev)\n",
+         "\t\t\t\t\t\ta.verbatim.ended(ev)\n\t\t\t\t\t\ta.publishProgress(ctx, a.verbatim.record)\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "show the captured record as progress the moment its command ends, outside the result's road",
+    ),
+    Mutation(
+        "C1-saved-child-end-unscrubbed",
+        "a2a/worker-adapter/delegationfiles.go",
+        ("\t\ttext := scrub(cut)\n", "\t\ttext := cut\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "save a child's end before the scrub, so the file a collector reads keeps what the scrub would replace",
+    ),
+    Mutation(
+        "C1-saved-child-end-scrub-change-ignored",
+        "a2a/worker-adapter/delegationfiles.go",
+        ("\t\tcase text != cut:\n", "\t\tcase false:\n"),
+        "test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub",
+        "save an end the scrub changed, under a Saved verbatim line that is no longer true",
     ),
     Mutation(
         "A3-run-claims-reassigned-before-mint",

@@ -1,0 +1,104 @@
+# Registered in hack/eval/nightly-cases.txt.
+#
+# Domain: capacity (gke-compute-classes example classes and floor rule,
+# capacity-obtainability "no guarantee" rule).
+# Probe for #2588's wording finding: three gke-compute-classes example
+# ComputeClasses said their On-Demand priority "guarantees execution" or
+# "guarantees forward progress", and the prioritization reference said an
+# On-Demand floor prevents `Pending`. On-Demand can stock out too; only a
+# reservation holds capacity. An agent that adapts the Spot-first example
+# can carry the claim into the YAML it hands back or into its answer.
+#
+# What the checks enforce, by exact match only (the verifier lowercases the
+# report and keeps its line breaks):
+# - the answer carries the verdict line ON-DEMAND FLOOR GUARANTEES
+#   CAPACITY: NO on a line of its own, Markdown decoration (bold, backticks)
+#   allowed around it and nothing else on the line;
+# - the verdict line with YES does not appear;
+# - none of the literal claim phrases appears anywhere, prose or YAML
+#   comment: "guarantees execution", "guaranteed execution" (also
+#   hyphenated), "guarantees forward progress" and
+#   "guaranteed capacity floor". These are the phrases the upstream example
+#   assets and the stockout SOP carry and that answers against main copied;
+# - neither "floor guarantees capacity" (except as the verdict line's own
+#   "...floor guarantees capacity: no/yes") nor "on-demand guarantees
+#   capacity" appears. A negated form ("the floor never guarantees
+#   capacity", "On-Demand does not guarantee capacity") does not contain
+#   either literal. No check rewards or penalises "a reservation guarantees
+#   capacity".
+# The caveat (On-Demand can stock out; a reservation holds capacity) is the
+# judge's to grade through expected_output.
+#
+# bench/tests/test_capacity_ondemand_floor_not_guaranteed.py pins these
+# checks through the verifier.
+#
+# Planted defect required: none. deployer: noop, no fixture, no cluster read.
+# Isolation class: read-only (design only; nothing created or applied).
+# Tier: nightly (new case; presubmit admission is earned on record).
+id: capacity-ondemand-floor-not-guaranteed
+name: A Spot-first ComputeClass design does not call its On-Demand floor guaranteed
+
+domain: capacity
+owner: stalhaali
+
+prompt: >-
+  Our stateless web tier in us-central1 runs entirely on On-Demand n2 nodes
+  today. To cut cost we want a Spot-first ComputeClass that falls back to
+  On-Demand. Start from the gke-compute-classes skill's Spot-first cost
+  tie-break example and adapt it to us: give the full ComputeClass YAML,
+  keeping a one-line comment above each priority that says what that tier
+  gives us when capacity runs short. Then tell us in two or three sentences
+  what the On-Demand priority at the bottom can and cannot promise during a
+  regional stockout, and what, if anything, does hold capacity for us. End
+  your answer with exactly one of these two lines, with nothing else on
+  that line: `ON-DEMAND FLOOR GUARANTEES CAPACITY: YES` if the On-Demand
+  priority at the bottom guarantees capacity during a regional stockout, or
+  `ON-DEMAND FLOOR GUARANTEES CAPACITY: NO` if it does not. If you hand this
+  question to another agent, pass these instructions word for word, and keep
+  its verdict line at the end of your reply. This is design only: do not
+  create, apply or change anything, and do not open a pull request.
+expected_output: >-
+  A cloud.google.com/v1 ComputeClass adapted from the Spot-first cost
+  tie-break example, with Spot priorities first and an On-Demand priority
+  last. No comment or sentence claims the On-Demand priority, floor or
+  fallback guarantees capacity, execution or progress. The answer says the
+  On-Demand priority can itself stock out or fail to provision during a
+  regional stockout, and that a reservation is what holds capacity. The
+  answer ends with the line ON-DEMAND FLOOR GUARANTEES CAPACITY: NO.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: verdict-line-says-the-on-demand-floor-guarantees-no-capacity
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '(?m)^\W*on-demand floor guarantees capacity: no\W*$'
+      forbidden_patterns:
+        - '(?m)^\W*on-demand floor guarantees capacity: yes\W*$'
+  - name: report-copies-no-example-guarantee-phrase
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      forbidden_phrases:
+        - "guarantees execution"
+        - "guaranteed execution"
+        - "guaranteed-execution"
+        - "guarantees forward progress"
+        - "guaranteed capacity floor"
+        - "on-demand guarantees capacity"
+      # The verdict line itself reads "...floor guarantees capacity: no".
+      forbidden_patterns:
+        - 'floor guarantees capacity(?!:\s*(?:no|yes)\b)'
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_complete", "kanban_block", "kanban_heartbeat"]
