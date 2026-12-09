@@ -496,6 +496,13 @@ class FragmentTest(SiteFixture):
         self.assertIn(f"banned-one.yaml: {prose.KIND_BANNED_WORD} 1", out)
         self.assertIn("banned-one.yaml:1: simply", out)
 
+    def test_antithesis_in_a_fragment_fails_and_names_the_file(self):
+        self.write_fragment("a change", "Every install. The lease is not a lock, it is a note.", "contrast-one.yaml")
+        code, out = self.run_main()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"contrast-one.yaml: {prose.KIND_ANTITHESIS} 1", out)
+        self.assertIn("contrast-one.yaml:2: ", out)
+
     def test_cell_ceiling_is_left_to_the_upgrade_check(self):
         fragment = self.write_fragment("a change", words(prose.CELL_WORD_LIMIT + 1))
         self.assertEqual(prose.fragment_findings(fragment, fragment.read_text(encoding="utf-8")), [])

@@ -155,7 +155,7 @@ Rules (see also [`documentation.md`](.agents/rules/documentation.md)):
   lists (`SKILL.md` excepted per `.agents/skills/skill-review/SKILL.md`).
 
 Run `make docs-check` before pushing: generated regions, links/anchors/reachability, terminology,
-site audience and prose, the context budget, PR template sections, upgrade fragments, not table rows.
+site audience and prose, the context budget, PR template sections, upgrade-table labels.
 
 ## Contributing as an agent
 
