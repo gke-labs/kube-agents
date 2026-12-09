@@ -445,7 +445,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	// would move a server that answered more than one released line, no
 	// single image is safe, and the hold says so in its place.
 	if (d.Refused == a2aBusRecordAhead || d.Refused == a2aBusImageOlder) && rec != nil && srv.known {
-		if bad := a2aBusUnsafeTarget(rec.Version, rec.Version, srv); len(bad) > 0 {
+		if bad := a2aBusUnsafeTarget(rec.Version, srv); len(bad) > 0 {
 			d = a2aBusImageDecision{Refused: a2aBusUnsafeRoll, Live: live, Record: d.Record, unsafeTarget: rec.Version, unsafeNewest: rec.Version, unsafeServers: bad, unsafeAtNewest: bad}
 		}
 	}
@@ -468,7 +468,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			if srv.anyRead && n.Less(srv.newest) {
 				n = srv.newest
 			}
-			bad := a2aBusUnsafeTarget(x, n, srv)
+			bad := a2aBusUnsafeTarget(x, srv)
 			unsafe := x.Less(n) || len(bad) > 0
 			switch {
 			case unsafe && (roll || srv.known):
@@ -477,7 +477,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 				// uniform bus has a safe one below it.
 				var atFloor []string
 				if floor, ok := a2aBusFloor(rec, srv); ok {
-					atFloor = a2aBusUnsafeTarget(floor, floor, srv)
+					atFloor = a2aBusUnsafeTarget(floor, srv)
 				}
 				d = a2aBusImageDecision{Refused: a2aBusUnsafeRoll, Live: live, Record: raised, unsafeTarget: x, unsafeNewest: n, unsafeServers: bad, unsafeAtNewest: atFloor}
 				version = a2aBusVersionState{}

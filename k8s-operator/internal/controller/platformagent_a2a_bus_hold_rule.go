@@ -149,9 +149,9 @@ const a2aBusUnsafeRoll = "UnsafeRoll"
 
 // a2aBusUnsafeTarget reports which servers that answered x would move down
 // or more than one released line, as "pod runs version" phrases; empty when
-// x is safe for each of them. x below n (the newest that has run) is unsafe
-// on its own, whatever the servers: the caller checks that first.
-func a2aBusUnsafeTarget(x, n a2aBusServerVersion, servers a2aBusServers) []string {
+// x is safe for each of them. x below the newest version that has run is
+// unsafe on its own, whatever the servers: the caller checks that first.
+func a2aBusUnsafeTarget(x a2aBusServerVersion, servers a2aBusServers) []string {
 	var bad []string
 	for _, rv := range servers.running {
 		if rv.Err != nil || rv.Down {
