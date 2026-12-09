@@ -171,6 +171,9 @@ func run() int {
 	log.Info("verifying", "subject", capability.VerifySubscribe, "queue", capability.VerifyQueue,
 		"bucket", capability.Bucket)
 	serving.Store(true)
+	// A raise the bind could not make (capbucket.go) is retried while the
+	// verifier serves.
+	go keepRaisingCapBucket(ctx, log, js, capAge)
 
 	select {
 	case <-ctx.Done():

@@ -265,14 +265,7 @@ func TestOnlyTheVerifierMayUpdateTheCapabilityBucket(t *testing.T) {
 	t.Setenv(operatorNamespaceEnvVar, testOperatorNamespace)
 	t.Setenv(operatorServiceAccountEnvVar, testOperatorSA)
 	const capUpdate = "$JS.API.STREAM.UPDATE.KV_cap"
-	covers := func(grant string) bool {
-		switch grant {
-		case capUpdate, ">", "$JS.>", "$JS.API.>", "$JS.API.STREAM.>", "$JS.API.STREAM.UPDATE.>",
-			"$JS.API.STREAM.UPDATE.*", "$JS.API.*.*.KV_cap", "$JS.API.*.UPDATE.KV_cap", "$JS.API.STREAM.*.KV_cap":
-			return true
-		}
-		return false
-	}
+	covers := func(grant string) bool { return subjectMatches(grant, capUpdate) }
 	held := false
 	for _, id := range a2aIdentities(a2aTestAgent()) {
 		for _, grant := range id.publish {

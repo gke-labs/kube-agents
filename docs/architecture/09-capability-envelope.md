@@ -360,8 +360,8 @@ authenticates and evaluated by the server on every operation**. So, writing a bu
   it a carve-out and not a hole, and it is asserted as an allow in the conformance suite so that
   taking the grant away fails there instead of in an install.
   The verifier also holds `$JS.API.STREAM.UPDATE.KV_cap`, the one stream update on the bucket,
-  to raise an existing bucket's max age at start (#8958). Its code changes nothing else, and it
-  refuses to serve a bucket whose fixed limits have moved.
+  to raise an existing bucket's max age at start (#8958). Its code sends the config it read with
+  only the age raised, and it refuses to serve a bucket whose fixed limits have moved.
 
 > **The third bullet was false when it was first implemented, and it is worth knowing how** (9/9).
 > The verifier's own grants were correct. The hole was on the other side: the gateway, the worker

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -183,6 +184,7 @@ func TestTheCapBucketsFixedLimits(t *testing.T) {
 		{"a higher byte limit", func(c *jetstream.StreamConfig) { c.MaxBytes = 2 * capBucketMinBytes }, nil},
 		{"a mirror", func(c *jetstream.StreamConfig) { c.Mirror = &jetstream.StreamSource{Name: "OTHER"} }, []string{"mirror"}},
 		{"no byte limit set at all", func(c *jetstream.StreamConfig) { c.MaxBytes = 0 }, []string{"max_bytes"}},
+		{"sealed", func(c *jetstream.StreamConfig) { c.Sealed = true }, []string{"sealed"}},
 		{"two at once", func(c *jetstream.StreamConfig) {
 			c.DenyDelete = false
 			c.RePublish = &jetstream.RePublish{Source: ">", Destination: "x.>"}
@@ -258,5 +260,97 @@ func TestTheBindRaisesTheCapBucketsAge(t *testing.T) {
 	}
 	if got := liveCapBucket(t, js).Config.MaxAge; got != 10*day {
 		t.Errorf("max age %s after the bind, want %s", got, 10*day)
+	}
+}
+
+// A verifier whose update is denied (its grant not yet in the callout's
+// map) still serves, with the age unchanged, and keeps retrying the raise
+// until the grant arrives: here a reload adds it, and the retry then sets the
+// age and stops.
+func TestADeniedRaiseServesAndIsRetried(t *testing.T) {
+	update := "$JS.API.STREAM.UPDATE." + capability.Stream
+	users := func(deny []string) []*natsserver.User {
+		return []*natsserver.User{
+			{Username: "admin", Password: "admin"},
+			{Username: "verifier", Password: "verifier", Permissions: &natsserver.Permissions{
+				Publish:   &natsserver.SubjectPermission{Allow: []string{">"}, Deny: deny},
+				Subscribe: &natsserver.SubjectPermission{Allow: []string{">"}},
+			}},
+		}
+	}
+	opts := &natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+		JetStream: true, StoreDir: t.TempDir(), Users: users([]string{update})}
+	srv, err := natsserver.NewServer(opts)
+	if err != nil {
+		t.Fatalf("nats server: %v", err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("nats server did not come up")
+	}
+	t.Cleanup(srv.Shutdown)
+	jsAs := func(user string) jetstream.JetStream {
+		nc, err := nats.Connect(srv.ClientURL(), nats.UserInfo(user, user))
+		if err != nil {
+			t.Fatalf("connect as %s: %v", user, err)
+		}
+		t.Cleanup(nc.Close)
+		js, err := jetstream.New(nc, jetstream.WithDefaultTimeout(time.Second))
+		if err != nil {
+			t.Fatalf("jetstream: %v", err)
+		}
+		return js
+	}
+	admin, verifier := jsAs("admin"), jsAs("verifier")
+	if _, err := admin.CreateStream(context.Background(), capBucketAsProvisioned(0)); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	if err := holdCapBucket(context.Background(), quietLog(), verifier, 10*day); err != nil {
+		t.Fatalf("a denied raise: holdCapBucket = %v, want nil (serve)", err)
+	}
+	if got := liveCapBucket(t, admin).Config.MaxAge; got != 0 {
+		t.Fatalf("a denied raise set the age to %s", got)
+	}
+
+	old := capBucketRetryInterval
+	capBucketRetryInterval = 50 * time.Millisecond
+	t.Cleanup(func() { capBucketRetryInterval = old })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { keepRaisingCapBucket(ctx, quietLog(), verifier, 10*day); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("the retry stopped while the raise was still denied")
+	case <-time.After(2500 * time.Millisecond):
+	}
+
+	reloaded := *opts
+	reloaded.Users = users(nil)
+	if err := srv.ReloadOptions(&reloaded); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the retry never set the age after the grant arrived")
+	}
+	if got := liveCapBucket(t, admin).Config.MaxAge; got != 10*day {
+		t.Errorf("max age %s after the retry, want %s", got, 10*day)
+	}
+}
+
+// The retry has nothing to do with no bound, or with an age already at it.
+func TestTheRaiseRetryStopsWhenThereIsNothingToDo(t *testing.T) {
+	js := capBus(t, capBucketAsProvisioned(30*day))
+	for _, target := range []time.Duration{0, 10 * day} {
+		done := make(chan struct{})
+		go func() { keepRaisingCapBucket(context.Background(), quietLog(), js, target); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("target %s: the retry kept going on a bucket already at its age", target)
+		}
 	}
 }

@@ -1096,8 +1096,8 @@ func sessionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 // bucket's max age to the operator's bound, which the provision Job sets only
 // on a new bucket. An update permits any change to the bucket's config, not
 // only its age, so the grant goes to the principal that already reads every
-// entry rather than to a new one. The verifier's code raises the age and
-// changes nothing else, and it refuses to serve a bucket whose fixed limits
+// entry rather than to a new one. The verifier's code sends the config it
+// read with only the age raised, and it refuses to serve a bucket whose fixed limits
 // have moved (cmd/verifier/capbucket.go). Anyone who can run workloads as the
 // verifier's service account in the agent namespace has the same ability,
 // bounded by that namespace's access controls, as for the reads.

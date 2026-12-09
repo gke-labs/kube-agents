@@ -77,7 +77,7 @@ func capBucketTarget(getenv func(string) string) (time.Duration, error) {
 // Job creates the bucket with and the capability design depends on: deletes
 // denied, new entries refused rather than old ones dropped when full, the
 // bucket's one subject, one value per key, a byte limit not below the
-// Job's, and no republish, source or mirror.
+// Job's, no republish, source or mirror, and not sealed.
 func capBucketDrift(cfg jetstream.StreamConfig) []string {
 	var drift []string
 	if !cfg.DenyDelete {
@@ -103,6 +103,9 @@ func capBucketDrift(cfg jetstream.StreamConfig) []string {
 	}
 	if cfg.Mirror != nil {
 		drift = append(drift, "mirror")
+	}
+	if cfg.Sealed {
+		drift = append(drift, "sealed")
 	}
 	return drift
 }
@@ -175,4 +178,40 @@ func holdCapBucket(ctx context.Context, log *slog.Logger, js jetstream.JetStream
 			"from", cfg.MaxAge.String(), "to", target.String())
 	}
 	return nil
+}
+
+// capBucketRetryInterval paces keepRaisingCapBucket. A var so a test can
+// shorten it.
+var capBucketRetryInterval = time.Minute
+
+// keepRaisingCapBucket retries the age raise while the verifier serves, for
+// a raise the bind could not make: the update grant reaches the verifier
+// through the callout's identity map, which can take effect after the
+// verifier connects, and nothing else would roll the verifier to try again.
+// It stops once the bucket's age is at least target, on ctx's end, or on a
+// bucket that lost a fixed limit, which it logs; the next start refuses it.
+func keepRaisingCapBucket(ctx context.Context, log *slog.Logger, js jetstream.JetStream, target time.Duration) {
+	if target == 0 {
+		return
+	}
+	for {
+		s, err := js.Stream(ctx, capability.Stream)
+		if err == nil && s.CachedInfo().Config.MaxAge >= target {
+			return
+		}
+		if err == nil {
+			if err = holdCapBucket(ctx, log, js, target); errors.Is(err, errCapBucketLimits) {
+				log.Error("stopped retrying the cap bucket's max age: "+err.Error(), "stream", capability.Stream)
+				return
+			}
+		}
+		if err != nil && ctx.Err() == nil {
+			log.Warn("cannot read the cap bucket's config; retrying its max age later", "stream", capability.Stream, "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(capBucketRetryInterval):
+		}
+	}
 }
