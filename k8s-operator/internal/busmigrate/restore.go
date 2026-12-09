@@ -182,8 +182,10 @@ func widenedMaxConsumers(snapshot, rendered int) int {
 }
 
 // widenedMaxAge is the max_age a forward restore creates a stream with: the
-// render's, unless keepWider and the snapshot's is wider, zero (no age)
-// being wider than any. A render of zero is no age either way.
+// render's, unless keepWider and the snapshot's is longer. A snapshot with no
+// age (zero) keeps none: zero is an age not yet set, and the render's is only
+// the floor, which can be shorter than the install's bound, so setting it
+// could drop entries still in use. A render of zero is no age either way.
 func widenedMaxAge(snapshot, rendered time.Duration, keepWider bool) time.Duration {
 	if !keepWider || rendered <= 0 {
 		return rendered
