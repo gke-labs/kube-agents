@@ -31,28 +31,6 @@ variable "source_projects" {
   }
 }
 
-variable "project_number" {
-  description = "project_id's number, from which the module derives the Logging service agent its publish grant names. Empty (the default) makes the module read it with a data \"google_project\" of its own. A caller that gives the module a depends_on should pass it from a read outside that depends_on, as full-install does: a module-level depends_on defers every data source in the module while a target has a planned change, which leaves the grant's member unknown and, member being ForceNew, replaces the grant while the sink stays live. The value has to be known at plan time; one that is not (a project created in the same apply) cannot decide whether the module reads the number itself, so leave it empty there."
-  type        = string
-  default     = ""
-  nullable    = false
-}
-
-variable "source_project_numbers" {
-  description = "Per source project, keyed by its project ID, the project's number: project_number for a project in source_projects, for the same reason. A project in source_projects with no entry here has its number read inside the module; a key naming a project outside source_projects is ignored. The keys have to be known at plan time. Leave a project out, rather than giving it an empty value, to have the module read its number."
-  type        = map(string)
-  default     = {}
-  nullable    = false
-
-  # Unlike project_number, an empty value cannot mean "read it here": the keys
-  # decide which projects the module reads, and filtering on the values would
-  # make that set unknown whenever a value is.
-  validation {
-    condition     = alltrue([for number in values(var.source_project_numbers) : number != ""])
-    error_message = "source_project_numbers must not hold an empty value; leave the project out to have the module read its number."
-  }
-}
-
 variable "source_sink_writer_identity_overrides" {
   description = "Per source project, keyed by its project ID, the principal to grant roles/pubsub.publisher on the topic instead of the service-<project-number>@gcp-sa-logging.iam.gserviceaccount.com the module derives for it: what sink_writer_identity_override is for project_id, for the same dead end (a source sink reporting some other writer identity fails its postcondition on every later plan). Include the \"serviceAccount:\" prefix; an empty value means no override, and a key naming a project outside source_projects is ignored. As the host's override, a value also pins that project's grant against the replacement a plan that defers the module's project-number reads would otherwise make (the host grant's comment in main.tf). Leave empty unless an apply has told you to set one."
   type        = map(string)
