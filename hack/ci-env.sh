@@ -68,7 +68,8 @@ readonly GATEWAY_LOG_MAX_BYTES=$((8 * 1024 * 1024))
 # collect_credential_proxy_evidence keeps two artifacts of every eval run,
 # green ones included: the broker's log tail (envoy-credential-proxy.log, the
 # name the failure dump always used) and one scrape of its Prometheus
-# listener (credential-proxy-metrics.prom). The log used to be taken by the
+# listener (credential-proxy-metrics.prom). It also hands that tail to
+# keep_credential_proxy_event_lines, which has an artifact of its own. The log used to be taken by the
 # failure dump alone, so a green run kept no record of the broker's admission
 # queue, and nothing in the job read the listener (the chart's PodMonitoring
 # and the operator's usage poller do, on an install that has them): the queue
@@ -112,6 +113,16 @@ readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX=200
 readonly CREDENTIAL_PROXY_RATE_LIMIT_BOUND_SECONDS=60
 readonly CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS=300
 readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES=$((64 * 1024 * 1024))
+# The broker lines a run keeps whole, from each read of its log
+# (keep_credential_proxy_event_lines below says how): the artifact, the JSON
+# field that names a line's event and the one event kept, as the broker writes
+# them (PROFILE_WRITE_EVENT_FIELD and PROFILE_VCS_WRITE_EVENT in
+# agents/platform/scripts/credential_proxy.py), and the most lines the
+# artifact takes.
+readonly CREDENTIAL_PROXY_EVENT_LINES_ARTIFACT="credential-proxy-event-lines.jsonl"
+readonly CREDENTIAL_PROXY_EVENT_FIELD="event_type"
+readonly CREDENTIAL_PROXY_KEPT_EVENT="profile_vcs_write"
+readonly CREDENTIAL_PROXY_EVENT_LINES_MAX=5000
 
 # ─── LiteLLM log capture ─────────────────────────────────────────────────────
 # collect_litellm_log keeps the inference gateway's log as an artifact of
@@ -600,6 +611,71 @@ collect_litellm_log() {
     | last_bytes "${LITELLM_LOG_MAX_BYTES}" "${log}" || true
 }
 
+# ─── Credential-proxy event lines (kept whole, from every read of the log) ───
+# keep_credential_proxy_event_lines <broker log file> adds, to the job's
+# CREDENTIAL_PROXY_EVENT_LINES_ARTIFACT, each line of that file whose
+# CREDENTIAL_PROXY_EVENT_FIELD is CREDENTIAL_PROXY_KEPT_EVENT and that the
+# artifact does not hold yet, as the broker wrote it. The log artifact is the
+# end of the log, cut twice, and kubectl serves the container's current log
+# file only, so the lines of a case that ran early are in neither by the time
+# the trap reads. The read each repetition makes as it finishes
+# (extract_rep_forge_rate_limits) is earlier, and that read and the trap's
+# both feed this. The artifact holds what a read still held, so no artifact,
+# or no line for a write, does not show that no write occurred: a repetition
+# with no run directory makes no read, a read that timed out stops the job's
+# later ones, and a line the log rotated away before any read reached it is
+# in none (a repetition's `covered`, in its rate-limit file, says whether its
+# own read reached back past its start). A line more than one read saw is
+# kept once: units run in parallel against one broker, so the artifact is
+# read and appended under a lock on it. It is only ever appended to, so a
+# caller that reuses an artifact directory keeps the earlier run's lines. The
+# broker sanitises and caps every field of the kept event
+# (profile_write_record), and these are lines the log artifact already keeps
+# when they fall in its tail, in the same directory. A line the caller's read
+# cut in two is not JSON and is left out, and a last line of the artifact that
+# a stopped writer left cut is closed before the next one. Says how many
+# lines it added, when it found any new; at CREDENTIAL_PROXY_EVENT_LINES_MAX
+# lines it adds none and says how many of this read's it left out. Never
+# fails the caller.
+keep_credential_proxy_event_lines() {
+  local source="$1"
+  [ -n "${source}" ] && [ -f "${source}" ] || return 0
+  local artifact_dir="${ARTIFACTS:-/tmp/artifacts}"
+  python3 -c '
+import fcntl, json, os, sys
+source, out, field, event, cap = sys.argv[1:6]
+found = []
+with open(source, encoding="utf-8", errors="replace") as handle:
+    for line in handle:
+        if event not in line:
+            continue
+        line = line.rstrip("\n")
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get(field) == event:
+            found.append(line)
+if not found:
+    sys.exit(0)
+os.makedirs(os.path.dirname(out), exist_ok=True)
+with open(out, "a+", encoding="utf-8", errors="replace") as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    handle.seek(0)
+    text = handle.read()
+    kept = set(text.split("\n"))
+    new = [line for line in dict.fromkeys(found) if line not in kept]
+    added = new[:max(int(cap) - text.count("\n"), 0)]
+    if added:
+        handle.write(("\n" if text and not text.endswith("\n") else "") + "".join(line + "\n" for line in added))
+if new:
+    print("credential-proxy event lines: added=%d left_out_of_this_read=%d" % (len(added), len(new) - len(added)))
+' "${source}" "${artifact_dir}/${CREDENTIAL_PROXY_EVENT_LINES_ARTIFACT}" "${CREDENTIAL_PROXY_EVENT_FIELD}" \
+    "${CREDENTIAL_PROXY_KEPT_EVENT}" "${CREDENTIAL_PROXY_EVENT_LINES_MAX}" \
+    || echo "note: no credential-proxy event lines kept from this read" >&2
+  return 0
+}
+
 # ─── Credential-proxy evidence (runs on PASS as well as on failure) ──────────
 # The CREDENTIAL_PROXY_ constants above say what and why. Same contract as
 # collect_gateway_log: every command ends in `|| true`, so `$?` is left for
@@ -631,6 +707,9 @@ collect_credential_proxy_evidence() {
   "${kctl[@]}" logs "${CREDENTIAL_PROXY_DEPLOYMENT}" -c "${CREDENTIAL_PROXY_CONTAINER}" -n "${ns}" \
     --tail="${CREDENTIAL_PROXY_LOG_TAIL_LINES}" 2>&1 \
     | last_bytes "${CREDENTIAL_PROXY_LOG_MAX_BYTES}" "${log}" || true
+  # The kept event's lines since the last repetition's read, which this tail
+  # still holds.
+  keep_credential_proxy_event_lines "${log}"
   local bound=(timeout --foreground "${CREDENTIAL_PROXY_SCRAPE_BOUND_SECONDS}")
   command -v timeout >/dev/null 2>&1 || bound=()
   local scrape_status=0
@@ -652,8 +731,10 @@ collect_credential_proxy_evidence() {
 # repetition's window (CREDENTIAL_PROXY_RATE_LIMIT_FILE). The grader's
 # forge-infrastructure carve-out reads the refusal from the trajectory and the
 # reply, both written inside the agent's sandbox; the broker's log is written
-# outside it, so a matching line there corroborates them. It is a time-window
-# match: units run in parallel against one broker, so a refusal in the window
+# outside it, so the carve-out also needs a matching line here
+# (_credential_proxy_recorded_the_rate_limit_on in
+# bench/kube_agents_bench/scoring.py). It is a time-window match: units run
+# in parallel against one broker, so a refusal in the window
 # may be another case's. Each entry carries the repositories the refused mint
 # named, when the helper output the broker kept still holds them (it keeps the
 # last FORGE_HELPER_LOG_DETAIL_CHARS), so an empty list means "not known", not
@@ -668,7 +749,9 @@ collect_credential_proxy_evidence() {
 # run_one_unit), while the window is still in the broker's current log and
 # outside the grading lock. Only the matching lines' timestamps, helper action
 # and repository names are written, never a slice of the log or any message
-# text: the broker's log is an artifact-leak surface. The read starts
+# text: the broker's log is an artifact-leak surface. (The same read feeds the
+# job's event-line artifact, outside the run directory:
+# keep_credential_proxy_event_lines above.) The read starts
 # CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS before the window, so
 # `covered` can say whether the log reaches back past its start (false after
 # a broker restart or a log rotation inside the window); `log_truncated` says
@@ -677,7 +760,8 @@ collect_credential_proxy_evidence() {
 # job's later reads (the unreachable marker in CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE,
 # when the caller sets it). No file, an unparsable one, or `collected: false`
 # means no corroboration. Each extract prints one summary line (counts only) for
-# the repetition's log, so a run's artifacts show it ran. The file is replaced atomically (os.replace swaps a
+# the repetition's log, so a run's artifacts show it ran (the event-line keep
+# adds a line of its own when it finds new lines). The file is replaced atomically (os.replace swaps a
 # link at its name rather than writing through it). Never fails the caller.
 extract_rep_forge_rate_limits() {
   local run_dir="$1" start_ms="$2" end_ms="$3"
@@ -761,6 +845,11 @@ print("credential-proxy rate-limit extract: collected=%s refusals=%d covered=%s"
     "${CREDENTIAL_PROXY_RATE_LIMIT_MARKER}" "${CREDENTIAL_PROXY_RATE_LIMIT_MAX}" \
     "${CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES}" \
     || { rm -f "${out}.tmp" 2>/dev/null; echo "note: no credential-proxy rate-limit extract for ${run_dir}" >&2; }
+  # The same read feeds the job's event-line artifact: it is earlier than the
+  # trap's, so it can hold a line the trap's tail has lost. Whatever the read's
+  # status: the keep takes whole JSON lines of its one event and nothing else,
+  # so what a read that failed part-way did return is still worth keeping.
+  keep_credential_proxy_event_lines "${logs}"
   rm -f "${logs}"
   return 0
 }

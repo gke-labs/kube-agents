@@ -200,6 +200,9 @@ func TestTheRelaySendsNoReportCredential(t *testing.T) {
 	}{
 		{"report", report, ""},
 		{"targeted", targeted, targeted},
+		// A project target (#6667) is a task's target, not a report's: it is
+		// sent, and the broker decides which MCP reads it admits.
+		{"a project target", sharedFixtureToken(t, "a project target"), sharedFixtureToken(t, "a project target")},
 		{"unreadable claims", "a.b.c", "a.b.c"},
 		{"no nats claim", "eyJ0eXAiOiJKV1QifQ.eyJqdGkiOiJKIn0.c2ln", "eyJ0eXAiOiJKV1QifQ.eyJqdGkiOiJKIn0.c2ln"},
 	} {

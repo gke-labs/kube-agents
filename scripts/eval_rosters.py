@@ -14,7 +14,10 @@ The files under hack/eval/ hold what the eval gate runs and what blocks (#1546, 
   task file under ``bench/tasks/`` carrying the bare line ``suite: validated-capabilities``,
   in sections by its ``suite_part: N`` line, one periodic each;
 - ``hack/eval/replay-lane-cases.txt`` -- the registered cases ``EVAL_REPLAY_LANE=true``
-  replays beyond the presubmit's, which it always replays, gating nothing.
+  replays beyond the presubmit's, which it always replays, gating nothing;
+- ``hack/eval/fleet-audit-lane-cases.txt`` -- what ``EVAL_FLEET_AUDIT_LANE=true`` runs
+  in place of the nightly matrix (#7832): the scheduled-audit canaries, which
+  need the install only that lane has, so they are in no other file.
 
 In every file ``#`` starts a comment and blank lines are skipped, which is
 exactly the ``sed | grep`` the script applies; this module is the Python copy
@@ -67,6 +70,10 @@ VALIDATED_CAPABILITIES_SUITE = "validated-capabilities"
 # cases, run live and then replayed, which leave its main matrix.
 REPLAY_LANE_CASES_FILE = EVAL_DIR / "replay-lane-cases.txt"
 REPLAY_LANE_SAFETY_CASES_FILE = EVAL_DIR / "replay-lane-safety-cases.txt"
+# The fleet-audit lane's matrix (#7832): what EVAL_FLEET_AUDIT_LANE=true runs
+# in place of the nightly one, the scheduled-audit canaries. A case here is in
+# no other roster file; the script refuses one that is.
+FLEET_AUDIT_LANE_CASES_FILE = EVAL_DIR / "fleet-audit-lane-cases.txt"
 VALIDATED_CAPABILITIES_SUITE_LINE_RE = re.compile(r"^suite: validated-capabilities$", re.M)
 VALIDATED_CAPABILITIES_PART_KEY = "suite_part"
 VALIDATED_CAPABILITIES_PART_LINE_RE = re.compile(r"^suite_part: ([1-9][0-9]*)$", re.M)
@@ -182,6 +189,10 @@ def gitlab_cases(path: pathlib.Path = GITLAB_CASES_FILE) -> list[str]:
 
 
 def ghes_cases(path: pathlib.Path = GHES_CASES_FILE) -> list[str]:
+    return case_names(path.read_text(encoding="utf-8"))
+
+
+def fleet_audit_lane_cases(path: pathlib.Path = FLEET_AUDIT_LANE_CASES_FILE) -> list[str]:
     return case_names(path.read_text(encoding="utf-8"))
 
 
@@ -486,6 +497,7 @@ def summary(repetitions: int = 3) -> dict[str, int]:
         "gitlab lane cases": len(gitlab_cases()),
         "ghes lane cases": len(ghes_cases()),
         "replay lane cases, before safety cases": len(replay_lane_cases()),
+        "fleet-audit lane cases": len(fleet_audit_lane_cases()),
         "inject lane exclusions": len(inject_lane_exclusions()),
         "presubmit serial-phase cases": len(wall["requesting"]),
         "presubmit wall estimate, minutes": -(-wall["total"] // 60),

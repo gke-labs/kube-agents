@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
-"""Build-time behaviour gate for the KAGE_SLACK_UX reactions patch.
+"""Build-time behaviour gate for the KAGE_SLACK_UX reactions module.
 
 Run by ``deploy/docker/Dockerfile`` against the patched ``/opt/hermes`` tree,
-immediately after ``apply_slack_ux_reactions.py``, with ``slack_presenter.py``
-staged beside this script (``/opt/defaults/scripts`` is not populated yet at
-that point in the build).
+with ``slack_presenter.py`` staged beside this script (``/opt/defaults/scripts``
+is not populated yet at that point in the build).
 
 Three things are checked:
 
-1. The adapter. Each hook's first statement after its docstring is the flag
-   guard handing over to ``_kage_slack_ux``, and upstream's body still follows
-   it — so with the flag off the hook is upstream's. That the body still
-   reacts is ``verify_slack_reactions_scope.py``'s check, run just before this
-   one. The import the guard names is bound at module level. The
+1. The adapter. No patch wires the module into Hermes' own Slack adapter. The
    members the runtime calls on the adapter are still there in the shape it
    calls them: ``_reacting_target(event)`` returning a 3-tuple,
    ``_react(channel, ts, emoji, team_id, *, remove)``, and
@@ -51,12 +46,6 @@ FLAG_ENV = "KAGE_SLACK_UX"
 #: Unset is on, so the flag-off path needs a value.
 FLAG_OFF = "false"
 
-#: The adapter hooks the patch guards; each guard calls the runtime's function
-#: of the same name.
-HOOKS = ("on_processing_start", "on_processing_complete")
-GUARD_ALIAS = "_kage_slack_ux"
-IMPORT_MODULE = "gateway"
-IMPORT_NAME = "slack_ux_reactions"
 ADAPTER_CLASS = "SlackAdapter"
 UPSTREAM_HELPER = "_react"
 TARGET_HELPER = "_reacting_target"
@@ -87,79 +76,12 @@ def _fail(detail: str) -> SystemExit:
     return SystemExit(f"slack_ux_reactions verify: {detail}")
 
 
-def _is_guard(stmt: ast.stmt, target: str) -> bool:
-    """``if _kage_slack_ux.enabled(): return await _kage_slack_ux.<target>(self, ...)``."""
-    if not isinstance(stmt, ast.If) or stmt.orelse:
-        return False
-    test = stmt.test
-    if not (
-        isinstance(test, ast.Call)
-        and isinstance(test.func, ast.Attribute)
-        and test.func.attr == "enabled"
-        and isinstance(test.func.value, ast.Name)
-        and test.func.value.id == GUARD_ALIAS
-    ):
-        return False
-    if len(stmt.body) != 1 or not isinstance(stmt.body[0], ast.Return):
-        return False
-    value = stmt.body[0].value
-    if not isinstance(value, ast.Await) or not isinstance(value.value, ast.Call):
-        return False
-    call = value.value
-    return (
-        isinstance(call.func, ast.Attribute)
-        and call.func.attr == target
-        and isinstance(call.func.value, ast.Name)
-        and call.func.value.id == GUARD_ALIAS
-        and bool(call.args)
-        and isinstance(call.args[0], ast.Name)
-        and call.args[0].id == "self"
-    )
-
-
 def check_adapter(root: Path) -> None:
     path = root / ADAPTER
     if not path.is_file():
         raise _fail(f"{path} does not exist")
     tree = ast.parse(path.read_text())
-    adapter = _adapter_class(tree)
-    for name in HOOKS:
-        node = _method(adapter, name)
-        if not isinstance(node, ast.AsyncFunctionDef):
-            raise _fail(f"{ADAPTER_CLASS}.{name}() is no longer async")
-        body = node.body
-        if len(body) < 3 or not _is_guard(body[1], name):
-            raise _fail(f"{name}() does not open with the {FLAG_ENV} guard after its docstring")
-        # The applier anchors on the docstring, so a renamed parameter leaves
-        # a guard that compiles and raises NameError on every flag-on turn.
-        signature = node.args
-        params = {a.arg for a in signature.posonlyargs + signature.args + signature.kwonlyargs}
-        params.update(a.arg for a in (signature.vararg, signature.kwarg) if a is not None)
-        guard = body[1].body[0].value.value
-        unbound = [
-            n.id for arg in [*guard.args[1:], *(k.value for k in guard.keywords)]
-            for n in ast.walk(arg) if isinstance(n, ast.Name) and n.id not in params
-        ]
-        if unbound:
-            raise _fail(f"{name}() guard passes {', '.join(unbound)}, which the hook no longer takes")
-    bound = any(
-        isinstance(stmt, ast.ImportFrom)
-        and stmt.module == IMPORT_MODULE
-        and any(a.name == IMPORT_NAME and a.asname == GUARD_ALIAS for a in stmt.names)
-        for stmt in tree.body
-    )
-    if not bound:
-        raise _fail(f"{ADAPTER} does not import {IMPORT_MODULE}.{IMPORT_NAME} as {GUARD_ALIAS}")
     _check_members(tree)
-
-
-def _adapter_class(tree: ast.Module) -> ast.ClassDef:
-    adapter = next(
-        (node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == ADAPTER_CLASS), None,
-    )
-    if adapter is None:
-        raise _fail(f"{ADAPTER} has no class {ADAPTER_CLASS}")
-    return adapter
 
 
 def _method(adapter: ast.ClassDef, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
@@ -412,7 +334,7 @@ def main(root: Path = Path("/opt/hermes"), *, board_read: bool = True) -> None:
         check_board_read(module, root)
     asyncio.run(_drive(module))
     print(
-        "slack_ux_reactions verify: both hooks guarded ahead of upstream's body; "
+        "slack_ux_reactions verify: "
         "adapter members in the shape the runtime calls; board read finds open cards on every board; "
         "runtime reacts with the ask's kind until it is answered, at once for a direct answer and at the "
         "notifier for a delegated one, with ⏸️ while it waits on the user and ❌ left only on failure"

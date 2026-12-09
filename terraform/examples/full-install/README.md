@@ -189,9 +189,11 @@ install without the interview.
 > themselves — but not in `helm_release.kube_agents`'s `metadata` attribute,
 > which repeats every chart value and which the helm provider does not mark
 > sensitive. `lifecycle.sh` hides that block from `plan`, `apply` and
-> `destroy`, except for an `apply` that will ask for approval at a terminal, so
+> `destroy`, and from `install.sh --dry-run`'s plan, except for an `apply` that
+> will ask for approval at a terminal, so
 > that its prompt shows; a raw `terraform plan`, `apply`, `destroy` or `show`
-> prints it.
+> prints it. It also hides the release values quoted in the helm provider's
+> error diagnostics (on stderr), including that asking `apply`'s.
 > Like every secret passed through Terraform, they are also stored **in
 > plaintext in the Terraform state**.
 > The two generated `SESSION_KV_*` values live in state for the same reason.

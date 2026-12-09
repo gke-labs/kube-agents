@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -901,6 +902,46 @@ class ProfileRouteTest(unittest.TestCase):
             with self.subTest(path=path):
                 status, body = self.post({"argv": ["kubectl", "get", "pods"]}, token=project["token"], path=path)
                 self.assertEqual(403, status, body)
+        self.assertEqual([], self.executor.calls)
+
+    def test_a_namespace_target_is_refused_whole(self):
+        # The broker's half of the state "The proxy or the broker is below A,
+        # and a bound credential exists" of
+        # docs/designs/profile-namespace-bound.md (#3009): the verifier knows
+        # no target key namespace, so the gate refuses the credential itself,
+        # with the verifier's reason, for a cluster's kubectl, a gcloud read
+        # and a local command alike; nothing reaches the executor, and a POST
+        # to each path of the broker is refused.
+        bound = CASES["a namespace target"]
+        with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "unknown key 'namespace'"):
+            CredentialProxyHandler.profile_gate.admit(self.principal, bound["token"])
+        for argv in (
+            ["kubectl", "get", "pods"],
+            ["gcloud", "container", "clusters", "list"],
+            ["kubectl", "version", "--client"],
+        ):
+            with self.subTest(argv=argv):
+                status, body = self.post({"argv": argv}, token=bound["token"])
+                self.assert_refused(status, body, credential_proxy.RULE_TASK_CREDENTIAL)
+                self.assertIn("unknown key 'namespace'", body["message"])
+        by_role, by_credential = 0, 0
+        for path in broker_route_paths():
+            with self.subTest(path=path):
+                status, body = self.post({"argv": ["kubectl", "get", "pods"]}, token=bound["token"], path=path)
+                self.assertEqual(403, status, body)
+                # A route the profile role doesn't reach is refused by the
+                # role table first; every other one for the credential.
+                roles = credential_proxy.required_roles(path)
+                if roles and credential_proxy.CALLER_ROLE_PROFILE not in roles:
+                    by_role += 1
+                    self.assertEqual("CALLER_ROLE_FORBIDDEN", body.get("code"), body)
+                else:
+                    by_credential += 1
+                    self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+                    self.assertIn("unknown key 'namespace'", body["message"])
+        # Each group has a route, so each branch above ran its assertions.
+        self.assertGreater(by_role, 0)
+        self.assertGreater(by_credential, 0)
         self.assertEqual([], self.executor.calls)
 
     def test_a_refused_credential_is_refused_even_for_a_local_command(self):
@@ -3157,7 +3198,8 @@ REPO_READ_WITH_A_PERMIT = CASES["a repository-read credential with a write permi
 class RepoReadCredentialTest(unittest.TestCase):
     """A repository-read credential (#8290): no target, the version-control read verbs alone.
 
-    Nothing mints it yet; the broker reads it a release ahead.
+    The dispatcher mints it for a read-tier task naming no cluster of a profile
+    that sets spec.repositoryReads.
     """
 
     _restore = staticmethod(ProfileRouteTest._restore)
@@ -3183,6 +3225,20 @@ class RepoReadCredentialTest(unittest.TestCase):
         self.assertIsNone(principal.task.target)
         self.assertIsNone(principal.task_target)
         self.assertEqual(frozenset(), principal.task.permits)
+
+    def test_an_opted_in_persons_turn_gives_up_nothing_for_repo_reads(self):
+        # An opted-in profile's interactive turn is minted a repository-read
+        # credential in place of a claims-only one. The claims-only one is no
+        # task: the gate hands back the principal unchanged, exactly what no
+        # credential gets, so it reaches no route the turn now loses. The
+        # repository-read one keeps the requester and adds the read verbs.
+        gate = CredentialProxyHandler.profile_gate
+        self.assertEqual(gate.admit(self.principal, None), gate.admit(self.principal, CLAIMS_ONLY["token"]))
+        with_requester = CASES["a repository-read credential with a requester"]
+        principal = gate.admit(self.principal, with_requester["token"])
+        self.assertTrue(principal.task.repo_read_only)
+        self.assertIsNotNone(principal.task.requester)
+        self.assertFalse(principal.task.interactive)
 
     def test_the_gate_still_binds_a_repo_read_credential_to_its_pod_and_tier(self):
         for identities in (
@@ -3536,6 +3592,35 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
                                      (status, body.get("rule"), body.get("code")))
                     self.assertNotEqual(credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE, body.get("rule"), body)
         self.assertEqual([], self.executor.calls)
+
+    def test_refused_routes_with_split_header_and_body_writes_do_not_reset(self):
+        # http.client sends headers and body in two writes; when the handler
+        # refuses before reading the body (role check, report-credential gate,
+        # 404 in do_POST, or 501 in _serve_audit_report_write), it must wait to
+        # drain the framed body so a delayed second write does not land in an
+        # unread receive buffer at socket close and trigger a TCP RST (#8009).
+        body = b"{}"
+        for method, path in (
+            ("POST", "/v1/chat/events/ack"),
+            ("POST", "/v1/findings"),
+            ("PUT", "/v1/exec"),
+            ("PUT", f"{REPORT_STREAM}/runs/{RUN}"),
+        ):
+            for token in (CLAIMS_ONLY["token"], None):
+                with self.subTest(method=method, path=path, token=token is not None):
+                    connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+                    self.addCleanup(connection.close)
+                    connection.putrequest(method, path)
+                    connection.putheader("Content-Type", "application/json")
+                    connection.putheader("Content-Length", str(len(body)))
+                    if token is not None:
+                        connection.putheader(credential_proxy.TASK_CREDENTIAL_HEADER, token)
+                    connection.endheaders()
+                    time.sleep(0.05)
+                    connection.send(body)
+                    response = connection.getresponse()
+                    response.read()
+                    self.assertIn(response.status, (403, 404, 501, 503))
 
 
 class ReportCredentialRoutesTest(unittest.TestCase):

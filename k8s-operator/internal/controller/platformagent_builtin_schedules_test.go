@@ -356,7 +356,7 @@ func TestTheBuiltinNameSetIsTheTables(t *testing.T) {
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("names = %v, want %v", got, want)
 	}
-	t.Setenv(AgentSchedulesEnvVar, "")
+	t.Setenv(AgentSchedulesEnvVar, "false")
 	if got := agentScheduleBuiltinNames(builtinTestAgent()); len(got) != 0 {
 		t.Fatalf("names with schedules off = %v", got)
 	}
@@ -547,11 +547,11 @@ func unreadableBuiltinReconciler(t *testing.T, agent *agentv1alpha1.PlatformAgen
 		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return rows }}
 }
 
-// With schedules off, which is the default, an override naming neither a
+// With schedules off (A2A_AGENT_SCHEDULES=false), an override naming neither a
 // roster job nor a shipped built-in can never apply, and is reported. One
 // naming a roster job applies in the agent pod, and isn't.
 func TestAnOverrideNamingNothingIsReportedWhileSchedulesAreOff(t *testing.T) {
-	t.Setenv(AgentSchedulesEnvVar, "")
+	t.Setenv(AgentSchedulesEnvVar, "false")
 	agent := builtinTestAgent(
 		agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit", Suspend: true},
 		agentv1alpha1.AgentScheduleOverride{Name: "complaince-audit", Suspend: true},
@@ -599,7 +599,7 @@ func TestAnOverrideNamingAShippedBuiltinIsNotReportedWhileSchedulesAreOff(t *tes
 // naming nothing is still reported, from the PlatformAgent's spec alone: the
 // renderer reads and writes no schedule. A roster job's entry isn't reported.
 func TestAnOverrideNamingNothingIsReportedWhileSchedulesAreUnreadable(t *testing.T) {
-	for _, env := range []string{"", "true"} {
+	for _, env := range []string{"false", "", "true"} {
 		t.Run("A2A_AGENT_SCHEDULES="+env, func(t *testing.T) {
 			t.Setenv(AgentSchedulesEnvVar, env)
 			agent := builtinTestAgent(
@@ -866,7 +866,7 @@ func TestTheRetrospectiveCanaryRunsSlicesReviewsAndTheMerge(t *testing.T) {
 // hand and ran the merge again, which a sealed record refuses anyway and the write-once state
 // record refuses as a second save.
 func TestTheRetrospectiveCanaryMergesOnceAndNeverEditsAReview(t *testing.T) {
-	for _, part := range []string{"Run that merge once.", "that cluster is not reviewed", "never edit a review file or run the merge again", "Saved verbatim to <path>", "Never copy a child's quoted text into a file yourself.", "has no `Saved verbatim to` line, or no report, is not reviewed"} {
+	for _, part := range []string{"Run that merge once.", "that cluster is not reviewed", "never edit a review file or run the merge again", "Saved verbatim to <path>", "Never copy a child's quoted text into a file yourself.", "has no `Saved verbatim to` line, or no report, is not reviewed", "Finish once, after the merge: run no other collector pass and no finish before it"} {
 		if !strings.Contains(upgradeRetroCanaryPrompt, part) {
 			t.Errorf("the retrospective canary's prompt doesn't say %q", part)
 		}

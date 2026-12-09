@@ -135,7 +135,8 @@ const (
 		"A cluster whose report has no `Saved verbatim to` line, or no report, is not reviewed: name an empty file for it. " +
 		"Run that merge once. If it refuses a review, that cluster is not reviewed: never edit a review file or run the merge again. " +
 		"Compose the findings document from that manifest, reporting each cluster it holds or names under reads that failed as a cluster not reviewed, " +
-		"and finish with `--manifest-file` naming it."
+		"and finish with `--manifest-file` naming it. " +
+		"Finish once, after the merge: run no other collector pass and no finish before it, since the run's state is saved once."
 )
 
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
@@ -198,7 +199,7 @@ var builtinSchedulesConditionReasons = []string{
 }
 
 // builtinScheduleRows is the reconciler's table: BuiltinSchedules when a test sets it, the
-// shipped table otherwise. Off while the schedule reconciler is off (A2A_AGENT_SCHEDULES), so a
+// shipped table otherwise. Off while the schedule reconciler is off (A2A_AGENT_SCHEDULES=false), so a
 // schedule is rendered only where something will run it.
 func (r *PlatformAgentReconciler) builtinScheduleRows(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 	if r.BuiltinSchedules != nil {

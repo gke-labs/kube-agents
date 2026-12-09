@@ -1,0 +1,1384 @@
+#!/usr/bin/env bash
+# tests/scale/kwok/saturation.sh -- what one proxy does under concurrent CLI callers.
+#
+# Sweeps the k8s-api-proxy's shared in-flight cap against a number of
+# concurrent callers on an existing, seeded KWOK cluster (kwok-cluster.sh up
+# NAME, then k8s-operator/cmd/kwok-seed). Each (cap, callers) cell starts a
+# fresh proxy on loopback, as baseline.sh starts it, with --max-in-flight=CAP,
+# runs that many CLI loops for a fixed time, samples the proxy's metrics and
+# memory while they run, and records one row: the peak of the slots in use,
+# the refusals of the shared cap, the 429s, the CLI invocations that failed
+# after the CLI's own retries, the proxy's peak memory, and the CPU the proxy
+# and the whole host used.
+#
+# What it cannot show: the proxy's saturation point. Every read is a new CLI
+# process, with its own start-up, kubeconfig load and TLS handshake, so on a
+# small machine the request rate is set by the callers and the host's CPUs,
+# not by the proxy. The rows are observations at that rate. They do not say
+# how many callers the proxy could serve, and the table must not be used to
+# size the in-flight cap; the two CPU columns say, per cell, which side was
+# the limit. A generator that reuses one transport is the follow-up.
+#
+# A caller's read is one request: `kubectl get --raw` of one 500-object page
+# of pods, then of events, then of nodes, over and over, with the body sent to
+# /dev/null. That is the unit the cap was sized in, and it spares the client
+# the decoding and holding of a list, though not the process per read. It is
+# not baseline.sh's mix: that one times whole `kubectl get -o json` commands,
+# which page, decode and hold a list, and its numbers do not compare with
+# these.
+#
+# Before the first cell each read is made once, timed, through a proxy
+# started for that alone and stopped after it, so no cell's proxy has served
+# anything but its own warm-up read when its callers start.
+# A read that fails, or is still running when a cell would have ended, stops
+# the sweep there with the reason: on a cluster that large every row would
+# read "0 runs", and the sweep is meant for the smoke-sized cluster.
+#
+# The result is one JSON record and one Markdown table under
+# SATURATION_OUT_DIR, next to each cell's proxy log; the table also goes to
+# stdout and to the job summary. Each cell's row is appended to a rows file
+# there as the cell ends, and the record is built from that file: a sweep
+# that stops before its last cell (a signal, a cell that could not be
+# measured) still writes the record and the table from the rows it has, both
+# saying it was interrupted and which row is the last, and one that is killed
+# outright leaves the rows file itself. It measures and never grades: the run fails
+# only when a measurement could not be taken (the proxy did not build or did
+# not become healthy, a calibration read did not finish, its metrics could
+# not be read or lack a family this script names, the memory limit was
+# demanded and could not be applied). A proxy killed at its memory limit is a
+# result: its row says so and the sweep goes on.
+#
+# Usage:
+#   tests/scale/kwok/saturation.sh NAME PROFILE
+#
+#   NAME     the kwok cluster; kwok-cluster.sh kubeconfig NAME must resolve
+#   PROFILE  a name under profiles/ (smoke, large-cluster) or the path of a profile JSON;
+#            it names the record and picks the default sweep
+#
+# Environment:
+#   SATURATION_SWEEP                    small or full; default: small for the smoke profile, full otherwise
+#   SATURATION_CAPS                     space-separated --max-in-flight values; default: the sweep's
+#   SATURATION_CALLERS                  space-separated caller counts; default: the sweep's
+#   SATURATION_CELL_SECONDS             default: 30; how long callers start new reads in one cell
+#   SATURATION_GRACE_SECONDS            default: 15; how long a read in flight at the cell's end may finish
+#   SATURATION_DISTINCT_REQUESTS        default: 1; each caller's reads carry a field selector of its own
+#                                       that excludes nothing, so the proxy cannot answer two callers
+#                                       from one upstream fetch; 0 sends every caller the same request
+#   SATURATION_MEMORY_LIMIT_MODE        auto, cgroup or none; default: auto (cgroup when it can be applied)
+#   SATURATION_MEMORY_LIMIT_BYTES       default: 1073741824, the install's limit for the proxy
+#   SATURATION_HOST_MEMORY_FLOOR_BYTES  default: 2147483648; a cell stops its callers when the host's
+#                                       MemAvailable falls under it
+#   SATURATION_OUT_DIR                  default: tests/scale/kwok/results (gitignored)
+#   SATURATION_BIN_DIR                  default: $BASELINE_BIN_DIR, else $KWOK_STATE_DIR/bin
+#   SATURATION_SKIP_BUILD               set to anything to reuse the proxy binary in SATURATION_BIN_DIR
+#   SATURATION_PROXY_PORT               default: 18443
+#   SATURATION_PROXY_METRICS_PORT       default: 18444
+#   KWOK_WORKDIR, KWOK_STATE_DIR, KWOK_TOOLS_DIR   as in kwok-cluster.sh
+set -euo pipefail
+
+readonly SCHEMA_VERSION=1
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+readonly REPO_ROOT
+readonly CLUSTER_SCRIPT="$SCRIPT_DIR/kwok-cluster.sh"
+readonly PROFILES_DIR="$SCRIPT_DIR/profiles"
+readonly PROXY_MODULE_DIR="$REPO_ROOT/k8s-api-proxy"
+readonly PROXY_PACKAGE="./cmd/k8s-api-proxy/"
+readonly PROXY_BINARY="k8s-api-proxy"
+readonly KWOK_WORKDIR="${KWOK_WORKDIR:-$HOME/.kwok}"
+readonly KWOK_STATE_DIR="${KWOK_STATE_DIR:-$KWOK_WORKDIR/kube-agents}"
+readonly KWOK_TOOLS_DIR="${KWOK_TOOLS_DIR:-$KWOK_STATE_DIR/bin}"
+readonly SATURATION_OUT_DIR="${SATURATION_OUT_DIR:-$SCRIPT_DIR/results}"
+readonly DEFAULT_BIN_DIR="${BASELINE_BIN_DIR:-$KWOK_STATE_DIR/bin}"
+readonly SATURATION_BIN_DIR="${SATURATION_BIN_DIR:-$DEFAULT_BIN_DIR}"
+readonly SATURATION_SKIP_BUILD="${SATURATION_SKIP_BUILD:-}"
+readonly SATURATION_PROXY_PORT="${SATURATION_PROXY_PORT:-18443}"
+readonly SATURATION_PROXY_METRICS_PORT="${SATURATION_PROXY_METRICS_PORT:-18444}"
+readonly RECORD_PREFIX="saturation"
+# A record or table still being written; moved to its name when complete.
+readonly PARTIAL_SUFFIX=".partial"
+# One JSON line per finished cell, appended as the cell ends. It is what the
+# record's rows are read from, and it is removed once a record holds them.
+readonly ROWS_FILE_SUFFIX="-rows.jsonl"
+# The rows file as jq reads it, from its text: $lines is every line that is
+# not empty, $rows the ones that are a JSON object. A line that is neither, a
+# row cut short by a kill or a full disk, is left out and counted, so one bad
+# line does not cost the record the rows before it.
+# shellcheck disable=SC2016 # the variables are jq's
+readonly ROWS_PARSE_JQ='[split("\n")[] | select(length > 0)] as $lines | [$lines[] | fromjson? | select(type == "object")] as $rows'
+# Why a record says it is incomplete when the sweep itself ran every cell.
+readonly REASON_ROWS_UNREADABLE="the sweep ran every cell, but the rows file does not hold a readable row for each"
+# What the script exits with when a signal ends it: 128 plus the signal's
+# number, as a shell reports a process a signal killed.
+readonly SIGINT_EXIT=130
+readonly SIGTERM_EXIT=143
+readonly SIGNAL_INT="SIGINT"
+readonly SIGNAL_TERM="SIGTERM"
+
+# The sweeps. The proxy's own default cap (defaultMaxInFlight in
+# k8s-api-proxy/pkg/proxyserver/server.go) leads both, so every run has the
+# shipped configuration as its first rows. The small sweep is what a pull
+# request can afford: four cells, with callers under the default cap, over it,
+# and at the higher cap. The full one is the measurement.
+readonly DEFAULT_MAX_IN_FLIGHT=24
+readonly SWEEP_SMALL="small"
+readonly SWEEP_FULL="full"
+readonly SMALL_SWEEP_PROFILE="smoke"
+readonly SMALL_CAPS="$DEFAULT_MAX_IN_FLIGHT 64"
+readonly SMALL_CALLERS="16 64"
+readonly FULL_CAPS="$DEFAULT_MAX_IN_FLIGHT 32 48 64 96"
+readonly FULL_CALLERS="8 16 32 64 128 250"
+readonly SATURATION_SWEEP="${SATURATION_SWEEP:-}"
+readonly SATURATION_CAPS="${SATURATION_CAPS:-}"
+readonly SATURATION_CALLERS="${SATURATION_CALLERS:-}"
+# A cell is short because a sweep is many cells. It must still outlast the
+# CLI's retries of a 429 (ten, one second apart) or no read could fail on them
+# inside a cell.
+readonly SATURATION_CELL_SECONDS="${SATURATION_CELL_SECONDS:-30}"
+# A read in flight when the cell ends gets this long to finish and be counted;
+# after it the read is ended and counted as cut off, not as a failure.
+readonly SATURATION_GRACE_SECONDS="${SATURATION_GRACE_SECONDS:-15}"
+# What one cell usually costs beyond its callers' time, for the estimate
+# printed before the sweep: the proxy's start, the warm-up read, the stop, the
+# record. An estimate, not a bound: a proxy slow to answer its health path, a
+# cell stopped the hard way and a proxy slow to stop each have a longer wait.
+readonly CELL_OVERHEAD_SECONDS=10
+readonly POSITIVE_INT_PATTERN='^[1-9][0-9]*$'
+
+# The memory limit. `cgroup` puts each cell's proxy alone in a cgroup v2 group
+# with memory.max at the limit and no swap, and sets GOMEMLIMIT to the share
+# of the limit the operator sets (kubeProxyGoMemLimitPercent of
+# kubeProxyMemoryLimit in k8s-operator/internal/controller/kube_proxy_manifests.go).
+# `none` applies neither and only reports the peaks beside the limit. `auto`
+# is cgroup where a group can be made and none, with the reason printed,
+# where it cannot.
+readonly MODE_AUTO="auto"
+readonly MODE_CGROUP="cgroup"
+readonly MODE_NONE="none"
+readonly SATURATION_MEMORY_LIMIT_MODE="${SATURATION_MEMORY_LIMIT_MODE:-$MODE_AUTO}"
+readonly PROXY_MEMORY_LIMIT_BYTES=1073741824
+readonly SATURATION_MEMORY_LIMIT_BYTES="${SATURATION_MEMORY_LIMIT_BYTES:-$PROXY_MEMORY_LIMIT_BYTES}"
+readonly GOMEMLIMIT_PERCENT=85
+readonly PERCENT_DIVISOR=100
+readonly CGROUP_ROOT="/sys/fs/cgroup"
+readonly CGROUP_PREFIX="kube-agents-saturation"
+readonly CGROUP_CONTROLLERS_FILE="cgroup.controllers"
+readonly CGROUP_SUBTREE_FILE="cgroup.subtree_control"
+readonly CGROUP_PROCS_FILE="cgroup.procs"
+readonly CGROUP_MEMORY_MAX_FILE="memory.max"
+readonly CGROUP_SWAP_MAX_FILE="memory.swap.max"
+readonly CGROUP_EVENTS_FILE="memory.events"
+readonly CGROUP_PEAK_FILE="memory.peak"
+readonly CGROUP_OOM_KILL_EVENT="oom_kill"
+# CPU. The proxy's is the CPU time it used over a cell: from its group's
+# cpu.stat (usage_usec, every process the group ever held, still readable
+# after the proxy died) where it runs in one, else utime + stime of
+# /proc/<pid>/stat, in clock ticks. The host's is the share of all CPU time
+# over the same window that was not idle or waiting on I/O, from the first
+# line of /proc/stat.
+readonly CGROUP_CPU_STAT_FILE="cpu.stat"
+readonly CGROUP_CPU_USAGE_KEY="usage_usec"
+readonly CPU_SOURCE_CGROUP="cgroup cpu.stat usage_usec"
+readonly CPU_SOURCE_PROC="/proc/<pid>/stat utime+stime"
+# utime and stime are fields 14 and 15 of /proc/<pid>/stat; counted here from
+# after the command name, which may itself hold spaces and is cut away first.
+readonly PID_STAT_AFTER_COMM='s/^.*) //'
+readonly PID_STAT_UTIME_FIELD=12
+readonly PID_STAT_STIME_FIELD=13
+# Ticks per second of those two fields: asked of getconf, and Linux's USER_HZ
+# where getconf is missing.
+readonly CLOCK_TICK_CONF="CLK_TCK"
+readonly DEFAULT_CLOCK_TICKS=100
+readonly USEC_PER_SECOND=1000000
+readonly HOST_STAT_FILE="/proc/stat"
+readonly HOST_STAT_CPU_KEY="cpu"
+# Columns of that line: user nice system idle iowait irq softirq steal are 2
+# to 9 (guest time is already inside user and nice).
+readonly HOST_STAT_FIRST_FIELD=2
+readonly HOST_STAT_LAST_FIELD=9
+readonly HOST_STAT_IDLE_FIELD=5
+readonly HOST_STAT_IOWAIT_FIELD=6
+readonly CGROUP_NO_SWAP=0
+readonly CGROUP_REMOVE_ATTEMPTS=10
+# Run as root through `sudo -n sh -c`: the cgroup files are root's, and a
+# redirect written in this script would be opened by this shell, not by sudo.
+# shellcheck disable=SC2016 # the positional parameters are for the root shell, not this one
+readonly ROOT_WRITE_SCRIPT='printf "%s\n" "$1" >"$2"'
+# What the proxy's launching subshell exits with when it cannot enter its
+# group, so that is told apart from the proxy failing to start.
+readonly CGROUP_JOIN_FAILED_EXIT=97
+# Callers are local CLI processes. Each is small, since a raw read goes
+# straight to /dev/null, but there can be hundreds: should the machine run
+# out of memory anyway, the kernel should take one of them, not the kwok API
+# server or the runner. 1000 is the highest badness adjustment, and raising
+# one's own needs no privilege. The MemAvailable floor below is the same
+# safety net one step earlier.
+readonly CALLER_OOM_SCORE_ADJ=1000
+readonly OOM_SCORE_ADJ_FILE="/proc/self/oom_score_adj"
+readonly SATURATION_HOST_MEMORY_FLOOR_BYTES="${SATURATION_HOST_MEMORY_FLOOR_BYTES:-2147483648}"
+readonly MEMINFO_FILE="/proc/meminfo"
+readonly MEMINFO_AVAILABLE_KEY="MemAvailable:"
+readonly MEMINFO_TOTAL_KEY="MemTotal:"
+
+readonly LOOPBACK="127.0.0.1"
+# The proxy's identity and its caller, as baseline.sh sets them up; its
+# comments say why each is what it is. tests/test_scale_lane_wiring.py holds
+# the two scripts to the same values.
+readonly RBAC_NAMESPACE="default"
+readonly PROXY_SA="kube-proxy"
+readonly CALLER_NAME="scale-caller"
+readonly PROXY_AUTH_MODE="none"
+readonly CALLER_PLACEHOLDER_TOKEN="unused-under-auth-mode-none"
+readonly PROXY_VIEW_BINDING="kube-proxy-view"
+readonly PROXY_NODES_ROLE="kube-proxy-nodes-read"
+readonly PROXY_NODES_BINDING="kube-proxy-nodes-read"
+readonly PROXY_NODES_VERBS="get,list,watch"
+readonly PROXY_NODES_RESOURCE="nodes"
+readonly VIEW_CLUSTERROLE="view"
+readonly PROXY_CLUSTER_ID="in-cluster"
+# The token must outlive the sweep; the estimate is checked against it.
+readonly TOKEN_DURATION_SECONDS=7200
+readonly PROXY_CERT_SUBJECT="/CN=kube-proxy-local"
+readonly PROXY_CERT_SAN="subjectAltName=IP:127.0.0.1,DNS:localhost"
+readonly PROXY_CERT_CURVE="prime256v1"
+readonly PROXY_CERT_DAYS=2
+readonly PROXY_CONTEXT="proxy"
+readonly PROXY_HEALTHZ_PATH="/_kube_proxy/healthz"
+readonly PROXY_START_TIMEOUT_SECONDS=60
+readonly PROXY_MAX_IN_FLIGHT_FLAG="max-in-flight"
+readonly PROXY_LOG_TAIL_LINES=20
+readonly METRICS_PATH="/metrics"
+# Copied from k8s-api-proxy/pkg/k8sapiproxy/metrics.go; the wiring test reads
+# both sides.
+readonly PROXY_REQUESTS_METRIC="kubeagents_kube_proxy_requests_total"
+readonly PROXY_SLOTS_IN_USE_METRIC="kubeagents_kube_proxy_in_flight_slots_in_use"
+readonly PROXY_SLOTS_CAPACITY_METRIC="kubeagents_kube_proxy_in_flight_slots_capacity"
+readonly PROXY_SLOTS_REFUSED_METRIC="kubeagents_kube_proxy_in_flight_slots_refused_total"
+readonly PROXY_OUTCOME_LABEL="outcome"
+readonly PROXY_OUTCOME_THROTTLED="throttled"
+# What the CLI prints when a read is still answered 429 after its retries: the
+# Status reason, or client-go's own wording when the body is not a Status. The
+# proxy's message (throttledMessage in handler.go) matches the second form too.
+readonly THROTTLED_STDERR_PATTERN='TooManyRequests|too many requests'
+readonly SCRAPE_TIMEOUT_SECONDS=5
+readonly FINAL_SCRAPE_ATTEMPTS=5
+# The reads: one page of each collection baseline.sh lists, at the page size
+# the CLI and the fleet collectors read at. One `kubectl get --raw` is one
+# request, which client-go retries on a 429 with Retry-After as it does any
+# other (rest.Request.Stream), and whose path keeps the kubeconfig server's
+# /clusters/<id> prefix (rest.Request.RequestURI).
+readonly PAGE_LIMIT=500
+readonly READ_NAMES="pods events nodes"
+declare -A READ_PATHS=(
+  [pods]="/api/v1/pods"
+  [events]="/api/v1/events"
+  [nodes]="/api/v1/nodes"
+)
+readonly READ_PATHS
+# Identical concurrent reads are coalesced by the proxy into one upstream
+# fetch, which would let N callers hold N slots over one body. A field
+# selector that names an object no cluster has (metadata.name != this) keeps
+# every object in the page and makes each caller's request its own.
+readonly SATURATION_DISTINCT_REQUESTS="${SATURATION_DISTINCT_REQUESTS:-1}"
+readonly DISTINCT_SELECTOR_PREFIX="fieldSelector=metadata.name%21%3Dsaturation-caller-"
+readonly CALIBRATION_CALLER_INDEX=0
+readonly CALIBRATION_LABEL="calibration"
+readonly WARMUP_ARGS="get namespaces -o name"
+# How one CLI invocation ended, as a caller writes it down.
+readonly CLASS_OK="ok"
+readonly CLASS_THROTTLED="throttled_after_retries"
+readonly CLASS_FAILED="failed"
+readonly CLASS_CUT_OFF="cut_off"
+# What `timeout` exits with when the read outlived its deadline: 124, or 137
+# when it had to follow SIGTERM with SIGKILL.
+readonly TIMEOUT_EXIT=124
+readonly TIMEOUT_KILLED_EXIT=137
+# After a read's deadline `timeout` sends SIGTERM, and SIGKILL this much later.
+readonly CALLER_KILL_AFTER_SECONDS=5
+# A caller still running this long after its last read's own deadline is stuck.
+readonly CALLER_REAP_MARGIN_SECONDS=20
+readonly STOP_FILE_NAME="stop"
+readonly SAMPLE_INTERVAL_SECONDS="0.5"
+readonly POLL_SECONDS=1
+readonly STOP_TIMEOUT_SECONDS=30
+# How long the exit trap gives the proxy between SIGTERM and SIGKILL. Shorter
+# than a cell's: nothing is measured after this point, and a cancelled job has
+# about ten seconds before the runner kills what is left.
+readonly EXIT_STOP_TIMEOUT_SECONDS=5
+readonly STDERR_KEEP_BYTES=300
+readonly SECONDS_PER_MINUTE=60
+readonly KIB=1024
+readonly MIB=1048576
+readonly OUTCOME_OK="ok"
+# The column that divides the proxy's RSS growth over a cell by the slots in
+# use at their peak. Named for what it is: an observation on this profile's
+# pages, not what a slot costs.
+readonly RSS_GROWTH_COLUMN="RSS growth MiB per slot used"
+export KWOK_WORKDIR KWOK_STATE_DIR KWOK_TOOLS_DIR
+export PATH="$KWOK_TOOLS_DIR:$PATH"
+
+usage() { sed -n '2,/^[^#]/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'; }
+log() { echo "==> $*"; }
+warn() { echo "WARNING: $*" >&2; }
+die() { echo "ERROR: $*" >&2; exit 1; }
+need() {
+  local tool
+  for tool in "$@"; do command -v "$tool" >/dev/null 2>&1 || die "$tool is not on PATH"; done
+}
+now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+now_seconds() { date +%s; }
+now_float() { date +%s.%N; }
+elapsed() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.3f", b - a }'; }
+kc_admin() { kubectl --kubeconfig "$KC" --context "$CTX" "$@"; }
+
+# proc_mem PID FIELD: VmHWM or VmRSS of a live process in bytes, null once it is gone.
+proc_mem() {
+  local kb=""
+  if [ -r "/proc/$1/status" ]; then
+    kb="$(awk -v key="$2:" '$1 == key { print $2 }' "/proc/$1/status" 2>/dev/null || true)"
+  fi
+  if [ -n "$kb" ]; then echo $(( kb * KIB )); else echo null; fi
+}
+
+# meminfo_bytes KEY: one field of /proc/meminfo in bytes, empty when it cannot be read.
+meminfo_bytes() {
+  if [ -r "$MEMINFO_FILE" ]; then
+    awk -v key="$1" -v kib="$KIB" '$1 == key { printf "%d", $2 * kib; exit }' "$MEMINFO_FILE" 2>/dev/null || true
+  fi
+}
+
+# host_cpu_ticks: "<total> <idle>" from /proc/stat, every CPU summed, idle
+# with iowait; empty when it cannot be read.
+host_cpu_ticks() {
+  if [ -r "$HOST_STAT_FILE" ]; then
+    awk -v key="$HOST_STAT_CPU_KEY" -v first="$HOST_STAT_FIRST_FIELD" -v last="$HOST_STAT_LAST_FIELD" \
+      -v idle="$HOST_STAT_IDLE_FIELD" -v iowait="$HOST_STAT_IOWAIT_FIELD" '
+      $1 == key { total = 0; for (i = first; i <= last; i++) total += $i; printf "%d %d", total, $idle + $iowait; exit }' \
+      "$HOST_STAT_FILE" 2>/dev/null || true
+  fi
+}
+
+# host_busy_percent "TOTAL IDLE" "TOTAL IDLE": the share of CPU time between
+# two host_cpu_ticks readings that was not idle, one decimal; null without both.
+host_busy_percent() {
+  if [ -z "$1" ] || [ -z "$2" ]; then echo null; return 0; fi
+  awk -v before="$1" -v after="$2" 'BEGIN {
+    split(before, b, " "); split(after, a, " ")
+    if (a[1] <= b[1]) { print "null"; exit }
+    printf "%.1f", (1 - (a[2] - b[2]) / (a[1] - b[1])) * 100
+  }'
+}
+
+# proxy_cpu_usec: the CPU time the proxy has used so far, in microseconds,
+# from the source PROXY_CPU_SOURCE names; empty when it cannot be read (a
+# proxy that is gone, outside a group).
+PROXY_CPU_SOURCE=""
+CLOCK_TICKS=""
+proxy_cpu_usec() {
+  if [ "$PROXY_CPU_SOURCE" = "$CPU_SOURCE_CGROUP" ]; then
+    awk -v key="$CGROUP_CPU_USAGE_KEY" '$1 == key { printf "%d", $2; exit }' "$CELL_CGROUP/$CGROUP_CPU_STAT_FILE" 2>/dev/null || true
+  elif [ -n "$PROXY_PID" ] && [ -r "/proc/$PROXY_PID/stat" ]; then
+    { sed "$PID_STAT_AFTER_COMM" "/proc/$PROXY_PID/stat" 2>/dev/null || true; } \
+      | awk -v utime="$PID_STAT_UTIME_FIELD" -v stime="$PID_STAT_STIME_FIELD" -v ticks="$CLOCK_TICKS" -v usec="$USEC_PER_SECOND" \
+        'NF >= stime { printf "%d", ($utime + $stime) * usec / ticks }'
+  fi
+}
+
+# read_proxy_cpu: keep the latest reading and when it was taken, so a proxy
+# that dies outside a group still has its last one.
+LAST_PROXY_CPU_USEC=""
+LAST_PROXY_CPU_AT=""
+read_proxy_cpu() {
+  local usec
+  usec="$(proxy_cpu_usec)"
+  if [ -n "$usec" ]; then
+    LAST_PROXY_CPU_USEC="$usec"
+    LAST_PROXY_CPU_AT="$(now_float)"
+  fi
+}
+
+# scrape FILE: the proxy's metrics into FILE; non-zero when the listener does not answer.
+scrape() {
+  curl -fsS --max-time "$SCRAPE_TIMEOUT_SECONDS" -o "$1" \
+    "http://$LOOPBACK:$SATURATION_PROXY_METRICS_PORT$METRICS_PATH" 2>/dev/null
+}
+
+# metric_value FILE NAME: the value of a series without labels as an integer, empty when absent.
+metric_value() {
+  awk -v name="$2" '$1 == name { printf "%d", $2; exit }' "$1"
+}
+
+# requests_by_outcome FILE: the proxy's requests_total summed over every other
+# label, as a JSON object keyed by outcome; {} when the family has no series.
+requests_by_outcome() {
+  awk -v prefix="$PROXY_REQUESTS_METRIC{" -v key="$PROXY_OUTCOME_LABEL=\"" '
+    index($0, prefix) == 1 {
+      at = index($0, key)
+      if (at == 0) next
+      rest = substr($0, at + length(key))
+      outcome = substr(rest, 1, index(rest, "\"") - 1)
+      sum[outcome] += $NF
+    }
+    END { for (outcome in sum) printf "%s\t%d\n", outcome, sum[outcome] }' "$1" \
+    | jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {key: .[0], value: (.[1] | tonumber)}) | from_entries'
+}
+
+# stop_process PID [GRACE_SECONDS]: SIGTERM, wait up to GRACE_SECONDS
+# (STOP_TIMEOUT_SECONDS when not given), then SIGKILL, so a process that
+# ignores SIGTERM cannot hold the script. Sets STOPPED_EXIT; it must run in
+# this shell, since only the parent can wait.
+STOPPED_EXIT=""
+stop_process() {
+  local pid="$1" grace="${2:-$STOP_TIMEOUT_SECONDS}"
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 "$grace"); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep "$POLL_SECONDS"
+    done
+    if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+  fi
+  set +e
+  wait "$pid"
+  STOPPED_EXIT=$?
+  set -e
+}
+
+# ─── The memory limit ────────────────────────────────────────────────────────
+root_write() { sudo -n sh -c "$ROOT_WRITE_SCRIPT" sh "$1" "$2"; }
+
+# cgroup_probe: whether this machine lets the script make a memory-limited
+# group. Sets CGROUP_UNAVAILABLE_REASON when it does not.
+CGROUP_UNAVAILABLE_REASON=""
+cgroup_probe() {
+  local probe="$CGROUP_ROOT/$CGROUP_PREFIX-$$-probe" err="$TMP_DIR/cgroup-probe.err"
+  if [ ! -f "$CGROUP_ROOT/$CGROUP_CONTROLLERS_FILE" ]; then
+    CGROUP_UNAVAILABLE_REASON="$CGROUP_ROOT is not a cgroup v2 mount (no $CGROUP_CONTROLLERS_FILE)"
+    return 1
+  fi
+  if ! command -v sudo >/dev/null 2>&1; then
+    CGROUP_UNAVAILABLE_REASON="sudo is not on PATH, and only root may make a group under $CGROUP_ROOT"
+    return 1
+  fi
+  if ! sudo -n true 2>"$err"; then
+    CGROUP_UNAVAILABLE_REASON="sudo -n is refused ($(head -c "$STDERR_KEEP_BYTES" "$err" | tr '\n' ' '))"
+    return 1
+  fi
+  if ! sudo -n mkdir "$probe" 2>"$err"; then
+    CGROUP_UNAVAILABLE_REASON="mkdir $probe failed ($(head -c "$STDERR_KEEP_BYTES" "$err" | tr '\n' ' '))"
+    return 1
+  fi
+  if [ ! -f "$probe/$CGROUP_MEMORY_MAX_FILE" ]; then
+    sudo -n rmdir "$probe" 2>/dev/null || true
+    CGROUP_UNAVAILABLE_REASON="a group under $CGROUP_ROOT has no $CGROUP_MEMORY_MAX_FILE: the memory controller is not enabled for children ($CGROUP_SUBTREE_FILE: $(tr '\n' ' ' <"$CGROUP_ROOT/$CGROUP_SUBTREE_FILE" 2>/dev/null || true))"
+    return 1
+  fi
+  sudo -n rmdir "$probe" 2>/dev/null || warn "could not remove the probe group $probe"
+  return 0
+}
+
+# cgroup_create PATH: a group holding nothing yet, limited to the memory limit
+# with no swap, so reaching the limit is an OOM kill and not paging.
+cgroup_create() {
+  local path="$1" applied
+  sudo -n mkdir "$path" || die "could not create the cgroup $path"
+  root_write "$SATURATION_MEMORY_LIMIT_BYTES" "$path/$CGROUP_MEMORY_MAX_FILE" \
+    || die "could not write $SATURATION_MEMORY_LIMIT_BYTES to $path/$CGROUP_MEMORY_MAX_FILE"
+  if [ -f "$path/$CGROUP_SWAP_MAX_FILE" ]; then
+    root_write "$CGROUP_NO_SWAP" "$path/$CGROUP_SWAP_MAX_FILE" \
+      || die "could not write $CGROUP_NO_SWAP to $path/$CGROUP_SWAP_MAX_FILE"
+  fi
+  # The kernel rounds the limit down to a whole page, so a limit that is not
+  # a multiple of the page size reads back smaller; anything else is a limit
+  # that was not applied.
+  applied="$(tr -d '[:space:]' <"$path/$CGROUP_MEMORY_MAX_FILE")"
+  [[ "$applied" =~ $POSITIVE_INT_PATTERN ]] && [ "$applied" -le "$SATURATION_MEMORY_LIMIT_BYTES" ] \
+    || die "$path/$CGROUP_MEMORY_MAX_FILE reads '$applied' after writing $SATURATION_MEMORY_LIMIT_BYTES"
+}
+
+# cgroup_remove PATH: the kernel empties a group a moment after its last
+# process exits, so the removal is retried; a group left behind is a warning.
+cgroup_remove() {
+  local path="$1"
+  [ -d "$path" ] || return 0
+  for _ in $(seq 1 "$CGROUP_REMOVE_ATTEMPTS"); do
+    if sudo -n rmdir "$path" 2>/dev/null; then return 0; fi
+    sleep "$POLL_SECONDS"
+  done
+  warn "could not remove the cgroup $path (still holds: $(tr '\n' ' ' <"$path/$CGROUP_PROCS_FILE" 2>/dev/null || true))"
+  return 0
+}
+
+# cgroup_oom_kills PATH: how many processes the kernel killed in the group at its limit.
+cgroup_oom_kills() {
+  local count=""
+  if [ -r "$1/$CGROUP_EVENTS_FILE" ]; then
+    count="$(awk -v key="$CGROUP_OOM_KILL_EVENT" '$1 == key { print $2 }' "$1/$CGROUP_EVENTS_FILE" 2>/dev/null || true)"
+  fi
+  echo "${count:-0}"
+}
+
+# cgroup_peak PATH: the group's peak charge in bytes (memory.peak, kernel 5.19 and later), else null.
+cgroup_peak() {
+  local peak=""
+  if [ -r "$1/$CGROUP_PEAK_FILE" ]; then peak="$(tr -d '[:space:]' <"$1/$CGROUP_PEAK_FILE" 2>/dev/null || true)"; fi
+  if [[ "$peak" =~ $POSITIVE_INT_PATTERN ]]; then echo "$peak"; else echo null; fi
+}
+
+# ─── The proxy ───────────────────────────────────────────────────────────────
+# start_proxy CAP LOG: the proxy in the background, as baseline.sh starts it
+# plus the cap. The subshell enters the cell's group before it becomes the
+# proxy, so every page the proxy touches is charged to the group, and $! is
+# the proxy's own pid: /proc/<pid>/status, the signals and `wait` all reach it.
+PROXY_PID=""
+CELL_CGROUP=""
+start_proxy() {
+  local cap="$1" log_file="$2"
+  (
+    if [ -n "$CELL_CGROUP" ]; then
+      sudo -n sh -c "$ROOT_WRITE_SCRIPT" sh "$BASHPID" "$CELL_CGROUP/$CGROUP_PROCS_FILE" || exit "$CGROUP_JOIN_FAILED_EXIT"
+      export GOMEMLIMIT="$PROXY_GOMEMLIMIT_BYTES"
+    else
+      unset GOMEMLIMIT
+    fi
+    OTEL_SDK_DISABLED=true exec "$PROXY_BIN" \
+      --listen-addr="$LOOPBACK:$SATURATION_PROXY_PORT" --metrics-port="$SATURATION_PROXY_METRICS_PORT" \
+      --tls-cert-file="$PROXY_CERT" --tls-key-file="$PROXY_KEY" \
+      --kube-api-server="$SERVER" --kube-ca-file="$CA" --kube-token-file="$PROXY_TOKEN_FILE" \
+      --auth-mode="$PROXY_AUTH_MODE" "--$PROXY_MAX_IN_FLIGHT_FLAG=$cap"
+  ) >"$log_file" 2>&1 &
+  PROXY_PID=$!
+}
+
+# wait_proxy_healthy LOG: baseline.sh's readiness wait. A proxy that does not
+# answer is a cell that could not be measured, so it ends the run, with the
+# end of its log in this one.
+wait_proxy_healthy() {
+  local log_file="$1"
+  for _ in $(seq 1 "$PROXY_START_TIMEOUT_SECONDS"); do
+    curl -fsS --cacert "$PROXY_CERT" -o /dev/null "$PROXY_HEALTHZ_URL" 2>/dev/null && return 0
+    kill -0 "$PROXY_PID" 2>/dev/null || break
+    sleep "$POLL_SECONDS"
+  done
+  if curl -fsS --cacert "$PROXY_CERT" -o /dev/null "$PROXY_HEALTHZ_URL"; then return 0; fi
+  echo "---- last $PROXY_LOG_TAIL_LINES lines of $log_file ----" >&2
+  tail -n "$PROXY_LOG_TAIL_LINES" "$log_file" >&2 || true
+  if ! kill -0 "$PROXY_PID" 2>/dev/null; then
+    stop_process "$PROXY_PID"
+    PROXY_PID=""
+    if [ "$STOPPED_EXIT" -eq "$CGROUP_JOIN_FAILED_EXIT" ]; then
+      die "the proxy's launcher could not enter the cgroup $CELL_CGROUP (exit $STOPPED_EXIT); see $log_file"
+    fi
+    die "$PROXY_BINARY exited $STOPPED_EXIT before answering $PROXY_HEALTHZ_URL; see $log_file"
+  fi
+  die "$PROXY_BINARY did not answer $PROXY_HEALTHZ_URL within ${PROXY_START_TIMEOUT_SECONDS}s; see $log_file"
+}
+
+# ─── The callers ─────────────────────────────────────────────────────────────
+# read_path NAME INDEX: the raw path of one read for caller INDEX.
+read_path() {
+  local path="${READ_PATHS[$1]}?limit=$PAGE_LIMIT"
+  if [ "$SATURATION_DISTINCT_REQUESTS" -eq 1 ]; then path="$path&$DISTINCT_SELECTOR_PREFIX$2"; fi
+  echo "$path"
+}
+
+# calibrate LABEL LOG: each read once through the running proxy, timed. A
+# read that fails means the sweep's requests do not work here; one still
+# running after a cell's length means no caller could finish one inside a
+# cell. Either ends the run before a row is written.
+CALIBRATION_JSON="[]"
+calibrate() {
+  local label="$1" proxy_log="$2" name path start seconds rc bytes
+  local err="$TMP_DIR/calibration.err" size="$TMP_DIR/calibration.bytes"
+  for name in $READ_NAMES; do
+    path="$(read_path "$name" "$CALIBRATION_CALLER_INDEX")"
+    start="$(now_float)"
+    set +e
+    timeout -k "$CALLER_KILL_AFTER_SECONDS" "$SATURATION_CELL_SECONDS" \
+      kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" get --raw "$path" 2>"$err" | wc -c >"$size"
+    rc="${PIPESTATUS[0]}"
+    set -e
+    seconds="$(elapsed "$start" "$(now_float)")"
+    bytes="$(tr -d '[:space:]' <"$size")"
+    if [ "$rc" -eq "$TIMEOUT_EXIT" ] || [ "$rc" -eq "$TIMEOUT_KILLED_EXIT" ]; then
+      die "calibration ($label): the cell length of ${SATURATION_CELL_SECONDS}s is shorter than one $name read ($path) on this cluster, which was still running after ${seconds}s. No caller could finish a read inside a cell, so no cell was run. The sweep is meant for a smoke-sized cluster; seed a smaller profile or raise SATURATION_CELL_SECONDS."
+    fi
+    if [ "$rc" -ne 0 ]; then
+      die "calibration ($label): the $name read ($path) through the proxy exited $rc after ${seconds}s: $(head -c "$STDERR_KEEP_BYTES" "$err" | tr '\n' ' '); see $proxy_log"
+    fi
+    [ "$bytes" -gt 0 ] || die "calibration ($label): the $name read ($path) through the proxy returned no bytes; see $proxy_log"
+    log "calibration: $name read ($path) took ${seconds}s, $bytes bytes"
+    CALIBRATION_JSON="$(jq -n --argjson acc "$CALIBRATION_JSON" --arg name "$name" --arg path "$path" \
+      --arg seconds "$seconds" --argjson bytes "$bytes" \
+      '$acc + [{name: $name, path: $path, seconds: ($seconds | tonumber), bytes: $bytes}]')"
+  done
+}
+
+# run_calibration CAP: the calibration reads against a proxy of their own,
+# started as a cell's is and stopped before the first cell. The reads fill
+# that proxy's heap, cache and counters and no cell's, so every cell's idle
+# memory and request counts are taken from the same state.
+run_calibration() {
+  local cap="$1"
+  local proxy_log="$RUN_STEM-$CALIBRATION_LABEL-proxy.log"
+  log "calibration: starting $PROXY_BINARY with --$PROXY_MAX_IN_FLIGHT_FLAG=$cap for one read of each kind (log $proxy_log)"
+  if [ "$LIMIT_MODE" = "$MODE_CGROUP" ]; then
+    CELL_CGROUP="$CGROUP_ROOT/$CGROUP_PREFIX-$$-$CALIBRATION_LABEL"
+    cgroup_create "$CELL_CGROUP"
+  fi
+  start_proxy "$cap" "$proxy_log"
+  wait_proxy_healthy "$proxy_log"
+  kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null \
+    || die "calibration: the CLI cannot read through the proxy; see $proxy_log"
+  calibrate "$CALIBRATION_LABEL" "$proxy_log"
+  stop_process "$PROXY_PID"
+  PROXY_PID=""
+  if [ -n "$CELL_CGROUP" ]; then
+    cgroup_remove "$CELL_CGROUP"
+    CELL_CGROUP=""
+  fi
+}
+
+# classify_read RC STOPPING PROXY_ALIVE STDERR_FILE: how one CLI invocation
+# ended, into READ_CLASS. RC is its exit code, STOPPING whether the cell was
+# being stopped when it returned, PROXY_ALIVE whether the proxy still ran.
+# The order is the rule: a read that succeeded counts whatever else is true;
+# one that failed while the cell was stopping, at its own deadline or after
+# the proxy died was cut off, whatever it printed; only then does its stderr
+# say whether it was a 429 the retries did not outlast. It sets a variable
+# and starts no process but the grep, so a caller pays nothing more per read.
+# tests/test_scale_lane_wiring.py reads this function and evaluates its
+# branches, so they keep the form they have: one test per `||` term, one
+# assignment per branch.
+READ_CLASS=""
+classify_read() {
+  local rc="$1" stopping="$2" proxy_alive="$3" err="$4"
+  if [ "$rc" -eq 0 ]; then
+    READ_CLASS="$CLASS_OK"
+  elif [ "$stopping" = true ] || [ "$rc" -eq "$TIMEOUT_EXIT" ] || [ "$rc" -eq "$TIMEOUT_KILLED_EXIT" ] || [ "$proxy_alive" = false ]; then
+    READ_CLASS="$CLASS_CUT_OFF"
+  elif grep -qiE "$THROTTLED_STDERR_PATTERN" "$err"; then
+    READ_CLASS="$CLASS_THROTTLED"
+  else
+    READ_CLASS="$CLASS_FAILED"
+  fi
+}
+
+# caller_loop INDEX DEADLINE KILL_AT DIR: one caller, run in the background.
+# It makes the reads in order, over and over, until DEADLINE (epoch seconds)
+# or until the stop file appears, and writes one line per CLI invocation to
+# its own file: the read, the exit code and how it ended. Every invocation
+# carries its own timeout to KILL_AT, so a caller ends by itself even when
+# nothing stops it. A read that fails once the cell is being stopped, or once
+# the proxy is gone, was cut off and is not a failure of the read: a dead
+# proxy refuses every connection, and counting those would bury the reads
+# that failed while it was serving.
+caller_loop() {
+  local index="$1" deadline="$2" kill_at="$3" dir="$4"
+  local results="$dir/caller-$index.results" err="$dir/caller-$index.err"
+  local failure_sample="$dir/caller-$index.failure" stop_file="$dir/$STOP_FILE_NAME"
+  local read_name now rc stopping proxy_alive
+  { echo "$CALLER_OOM_SCORE_ADJ" >"$OOM_SCORE_ADJ_FILE"; } 2>/dev/null || true
+  while :; do
+    for read_name in $READ_NAMES; do
+      now="$(now_seconds)"
+      if [ -e "$stop_file" ] || [ "$now" -ge "$deadline" ]; then return 0; fi
+      rc=0
+      timeout -k "$CALLER_KILL_AFTER_SECONDS" "$(( kill_at - now ))" \
+        kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" get --raw "$(read_path "$read_name" "$index")" >/dev/null 2>"$err" || rc=$?
+      stopping=false
+      proxy_alive=true
+      if [ "$rc" -ne 0 ]; then
+        if [ -e "$stop_file" ]; then stopping=true; fi
+        if ! kill -0 "$PROXY_PID" 2>/dev/null; then proxy_alive=false; fi
+      fi
+      classify_read "$rc" "$stopping" "$proxy_alive" "$err"
+      if [ "$READ_CLASS" = "$CLASS_FAILED" ] && [ ! -s "$failure_sample" ]; then
+        head -c "$STDERR_KEEP_BYTES" "$err" >"$failure_sample"
+      fi
+      printf '%s %s %s\n' "$read_name" "$rc" "$READ_CLASS" >>"$results"
+    done
+  done
+}
+
+CALLER_PIDS=()
+callers_alive() {
+  local pid
+  for pid in ${CALLER_PIDS[@]+"${CALLER_PIDS[@]}"}; do
+    if kill -0 "$pid" 2>/dev/null; then return 0; fi
+  done
+  return 1
+}
+
+# signal_callers TERM|KILL: TERM ends each caller's running read through its
+# `timeout`, which passes the signal on; the caller then sees the stop file
+# and returns. KILL takes the caller and the process group `timeout` made for
+# the read, for a caller that TERM did not end.
+signal_callers() {
+  local signal="$1" pid child
+  for pid in ${CALLER_PIDS[@]+"${CALLER_PIDS[@]}"}; do
+    kill -0 "$pid" 2>/dev/null || continue
+    if [ "$signal" = KILL ]; then
+      for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+        kill -KILL -- "-$child" 2>/dev/null || kill -KILL "$child" 2>/dev/null || true
+      done
+      kill -KILL "$pid" 2>/dev/null || true
+    else
+      pkill -TERM -P "$pid" 2>/dev/null || true
+    fi
+  done
+}
+
+reap_callers() {
+  local pid
+  for pid in ${CALLER_PIDS[@]+"${CALLER_PIDS[@]}"}; do wait "$pid" 2>/dev/null || true; done
+  CALLER_PIDS=()
+}
+
+# request_stop REASON: stop the cell's callers before their time. The first reason is the one kept.
+CELL_DIR=""
+CELL_STOP_REASON=""
+CELL_STOP_AT=0
+request_stop() {
+  if [ -z "$CELL_STOP_REASON" ]; then
+    CELL_STOP_REASON="$1"
+    CELL_STOP_AT="$(now_seconds)"
+    : >"$CELL_DIR/$STOP_FILE_NAME"
+    log "stopping the callers early: $1"
+  fi
+}
+
+# sample_cell: one reading of the proxy while the callers run. A scrape that
+# fails is counted, not fatal: a busy machine can miss one, and the reading
+# after the callers is the one that must succeed.
+PEAK_SLOTS=0
+PEAK_RSS_BYTES=0
+LAST_HWM_BYTES=null
+SAMPLES_OK=0
+SAMPLES_FAILED=0
+sample_cell() {
+  local slots rss hwm
+  if scrape "$CELL_DIR/metrics.new"; then
+    mv "$CELL_DIR/metrics.new" "$CELL_DIR/metrics.last"
+    SAMPLES_OK=$(( SAMPLES_OK + 1 ))
+    slots="$(metric_value "$CELL_DIR/metrics.last" "$PROXY_SLOTS_IN_USE_METRIC")"
+    if [ -n "$slots" ] && [ "$slots" -gt "$PEAK_SLOTS" ]; then PEAK_SLOTS="$slots"; fi
+  else
+    SAMPLES_FAILED=$(( SAMPLES_FAILED + 1 ))
+  fi
+  rss="$(proc_mem "$PROXY_PID" VmRSS)"
+  hwm="$(proc_mem "$PROXY_PID" VmHWM)"
+  if [ "$rss" != null ] && [ "$rss" -gt "$PEAK_RSS_BYTES" ]; then PEAK_RSS_BYTES="$rss"; fi
+  if [ "$hwm" != null ]; then LAST_HWM_BYTES="$hwm"; fi
+  read_proxy_cpu
+}
+
+# ─── The record ──────────────────────────────────────────────────────────────
+# append_row ROW: one finished cell's row, on disk before the next cell starts.
+ROWS_FILE=""
+append_row() { printf '%s\n' "$1" >>"$ROWS_FILE"; }
+
+# build_record INTERRUPTED: the record, from the rows file. INTERRUPTED is
+# null when the file holds a row for every cell, else an object saying why it
+# does not; a complete sweep's record has no such key. Written beside its final name
+# and moved there only once jq has succeeded: a redirect straight to the
+# record would truncate it before jq ran, and a failure here would leave an
+# empty file where the sweep's data should be. The rows file goes once the
+# record holds its rows; should the record not build, it stays. From then on
+# the exit trap owes the table and no longer the record. Non-zero when the
+# record was not written; every step is checked, since a caller that tests
+# the result runs this without `set -e`.
+RECORD_OWED=false
+TABLE_OWED=false
+build_record() {
+  local interrupted="$1" finished_at elapsed_seconds git_commit host_nproc host_mem_total profile_json
+  finished_at="$(now_iso)"
+  elapsed_seconds=$(( $(now_seconds) - STARTED_SECONDS ))
+  git_commit="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
+  host_nproc="$(nproc 2>/dev/null || echo null)"
+  host_mem_total="$(meminfo_bytes "$MEMINFO_TOTAL_KEY")"
+  profile_json="$(jq --arg name "$PROFILE_NAME" '{name: $name} + .' "$PROFILE_FILE")" || return 1
+  jq -n \
+    --argjson schema_version "$SCHEMA_VERSION" --arg git_commit "$git_commit" \
+    --argjson profile "$profile_json" \
+    --arg cluster_name "$NAME" --argjson nproc "$host_nproc" --argjson mem_total "${host_mem_total:-null}" \
+    --arg sweep "$SWEEP" --argjson caps "$CAPS_JSON" --argjson callers "$CALLERS_JSON" \
+    --argjson cell_seconds "$SATURATION_CELL_SECONDS" --argjson grace_seconds "$SATURATION_GRACE_SECONDS" \
+    --argjson expected_seconds "$EXPECTED_SECONDS" --argjson elapsed_seconds "$elapsed_seconds" \
+    --arg limit_mode "$LIMIT_MODE" --arg limit_description "$LIMIT_DESCRIPTION" \
+    --argjson limit_bytes "$SATURATION_MEMORY_LIMIT_BYTES" --argjson gomemlimit_bytes "$PROXY_GOMEMLIMIT_BYTES" \
+    --argjson host_floor "$SATURATION_HOST_MEMORY_FLOOR_BYTES" \
+    --argjson calibration "$CALIBRATION_JSON" --argjson distinct "$SATURATION_DISTINCT_REQUESTS" \
+    --rawfile rows_text "$ROWS_FILE" --argjson interrupted "$interrupted" \
+    --arg started_at "$STARTED_AT" --arg finished_at "$finished_at" \
+    "\$rows_text | $ROWS_PARSE_JQ | "'{
+      schema_version: $schema_version,
+      git_commit: $git_commit,
+      profile: $profile,
+      cluster: {name: $cluster_name},
+      host: {nproc: $nproc, mem_total_bytes: $mem_total, mem_available_floor_bytes: $host_floor},
+      sweep: ({
+        name: $sweep, caps: $caps, callers: $callers,
+        cell_seconds: $cell_seconds, grace_seconds: $grace_seconds,
+        reads: $calibration, distinct_requests: ($distinct == 1),
+        estimated_seconds: $expected_seconds, elapsed_seconds: $elapsed_seconds
+      } + (if $interrupted == null then {} else {
+        interrupted: ($interrupted + {
+          cells_finished: ($rows | length), last_finished_cell: ($rows | last | {cap: .cap, callers: .callers}),
+          rows_dropped: (($lines | length) - ($rows | length))
+        })
+      } end)),
+      memory_limit: {
+        mode: $limit_mode, description: $limit_description, limit_bytes: $limit_bytes,
+        gomemlimit_bytes: (if $limit_mode == "cgroup" then $gomemlimit_bytes else null end)
+      },
+      rows: $rows,
+      started_at: $started_at,
+      finished_at: $finished_at
+    }' >"$RESULT_FILE$PARTIAL_SUFFIX" || return 1
+  mv "$RESULT_FILE$PARTIAL_SUFFIX" "$RESULT_FILE" || return 1
+  RECORD_OWED=false
+  TABLE_OWED=true
+  rm -f "$ROWS_FILE"
+}
+
+# record_sweep REASON: the record, complete when the rows file holds a
+# readable row for every cell, whatever ended the script, and otherwise
+# marked interrupted for REASON (when empty: the sweep ran, and a row is
+# unreadable). Non-zero, with the rows file left, when no row can be read or
+# the record did not build.
+record_sweep() {
+  local reason="${1:-$REASON_ROWS_UNREADABLE}" readable interrupted=null
+  readable="$(jq -R -s -r "$ROWS_PARSE_JQ"' | $rows | length' "$ROWS_FILE")" || return 1
+  [ "$readable" -gt 0 ] || return 1
+  if [ "$readable" -ne "$CELL_COUNT" ]; then
+    interrupted="$(jq -n -c --arg reason "$reason" --arg running "$RUNNING_CELL" --argjson planned "$CELL_COUNT" \
+      '{reason: $reason, cells_planned: $planned, running_cell: (if $running == "" then null else $running end)}')" || return 1
+  fi
+  build_record "$interrupted"
+}
+
+# write_summary: the table, from the record on disk, to stdout, to its file
+# and to the job summary, which is only ever appended to. Non-zero when it
+# could not be written; the record stays either way. The exit trap stops
+# owing the table once its file is in place.
+write_summary() {
+  local summary
+  summary="$(jq -r --arg name "$NAME" --arg file "$RESULT_FILE" --argjson mib "$MIB" --arg column "$RSS_GROWTH_COLUMN" '
+    def mib: if . == null then "n/a" else (((. / $mib * 10) | round) / 10 | tostring) end;
+    def one_decimal: if . == null then "n/a" else (((. * 10) | round) / 10 | tostring) end;
+    def rss_growth_per_slot: if .skipped or .peak_slots_in_use == 0 or .proxy.peak_vm_rss_bytes == null or .proxy.idle_vm_rss_bytes == null
+      then "n/a" else ((.proxy.peak_vm_rss_bytes - .proxy.idle_vm_rss_bytes) / .peak_slots_in_use | mib) end;
+    "## Proxy saturation: \(.sweep.name) sweep, \(.profile.name) on kwok cluster \($name) (\(.git_commit[0:12]))",
+    "",
+    (.sweep.interrupted | if . == null then empty else
+      "**Interrupted: \(.reason); the last row is cell cap \(.last_finished_cell.cap), N \(.last_finished_cell.callers).** \(.cells_finished) of the \(.cells_planned) cells have a row below\(if .running_cell == null then "" else "; cell `\(.running_cell)` was running and has none" end)\(if .rows_dropped > 0 then "; \(.rows_dropped) line(s) of the rows file could not be read and are left out" else "" end). A cell without a row was not run or did not finish.",
+      ""
+    end),
+    "One proxy process per cell, `--auth-mode=none`; \(.sweep.cell_seconds) s of callers per cell plus up to \(.sweep.grace_seconds) s for reads in flight. Took \(.sweep.elapsed_seconds) s (estimated \(.sweep.estimated_seconds) s).",
+    "",
+    "Read this first: every read is a new `kubectl` process, so the request rate in each row was set by the callers and this machine\(if .host.nproc == null then "" else " (\(.host.nproc) CPUs)" end), not necessarily by the proxy. The rows are observations at that rate. They do not locate the proxy saturation point, and the table must not be used to size the in-flight cap. A host near 100% busy with the proxy averaging a fraction of a core means the machine, not the proxy, was the limit in that cell.",
+    "",
+    "Each caller loops over single-page raw reads, one request each\(if .sweep.distinct_requests then ", with a field selector of its own that excludes nothing so no two callers share an upstream fetch" else ", identical for every caller, so the proxy may answer several from one upstream fetch" end). Not comparable with the baseline table, which times whole `kubectl get -o json` commands. One read alone, before the first cell:",
+    "",
+    (.sweep.reads[] | "- `\(.name)`: `kubectl get --raw \(.path)`, \(.seconds) s, \(.bytes | mib) MiB"),
+    "",
+    "Memory limit mode: \(.memory_limit.description). The limit is \(.memory_limit.limit_bytes | mib) MiB.",
+    "",
+    "| N | cap | peak slots in use | capacity | shared-cap refusals | throttled responses | kubectl runs | kubectl failures | of them 429 after retries | cut off | peak RSS MiB | VmHWM MiB | \($column) | proxy CPU, average cores used | whole-host CPU busy % | limit mode | outcome |",
+    "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |",
+    (.rows[] | if .skipped
+      then "| \(.callers) | \(.cap) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | \(.limit_mode) | \(.outcome) |"
+      else "| \(.callers) | \(.cap) | \(.peak_slots_in_use) | \(.slots_capacity) | \(.slots_refused_total) | \(.throttled_responses) | \(.kubectl.runs) | \(.kubectl.failures) | \(.kubectl.throttled_after_retries) | \(.kubectl.cut_off) | \(.proxy.peak_vm_rss_bytes | mib) | \(.proxy.vm_hwm_bytes | mib) | \(rss_growth_per_slot) | \(.cpu.proxy_cpu_cores_average | one_decimal) | \(.cpu.host_cpu_busy_percent | one_decimal) | \(.limit_mode) | \(.outcome) |"
+      end),
+    "",
+    "`\($column)` is the peak RSS less the RSS before the callers started, over the peak slots in use, on the `\(.profile.name)` profile and its pages: what this run showed, not what a slot costs.",
+    "",
+    "Record: `\($file)`"
+  ' "$RESULT_FILE")" || return 1
+  echo "$summary"
+  printf '%s\n' "$summary" >"$TABLE_FILE$PARTIAL_SUFFIX" || return 1
+  mv "$TABLE_FILE$PARTIAL_SUFFIX" "$TABLE_FILE" || return 1
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "$summary" >>"$GITHUB_STEP_SUMMARY" || return 1; fi
+  TABLE_OWED=false
+}
+
+# record_at_exit EXIT_CODE: what the exit trap writes for a script that ended
+# while it still owed the record: the record and the table from the rows on
+# disk, saying why it stopped and which row is the last when a cell has none.
+# A sweep that finished no cell writes neither, as before. Each failure has
+# its own warning: once the record is built the rows file is gone.
+RUNNING_CELL=""
+STOP_SIGNAL=""
+record_at_exit() {
+  local exit_code="$1" reason
+  if [ ! -s "$ROWS_FILE" ]; then
+    rm -f "$ROWS_FILE"
+    return 0
+  fi
+  if [ -n "$STOP_SIGNAL" ]; then reason="the sweep was stopped by $STOP_SIGNAL"; else reason="the sweep stopped with exit code $exit_code"; fi
+  if ! record_sweep "$reason"; then
+    warn "$reason; the record could not be built, and the rows of the cells that finished are in $ROWS_FILE"
+    return 0
+  fi
+  if ! write_summary; then
+    warn "$reason; wrote $RESULT_FILE, but the table could not be built from it"
+    return 0
+  fi
+  warn "$reason; wrote the cells that finished to $RESULT_FILE and $TABLE_FILE"
+}
+
+# cleanup: the exit trap. The record comes first, before anything is waited
+# for: a cancelled job is killed seconds after its signal. A script that
+# ended between the record and the table owes only the table. A second signal
+# must not end the trap half way, so both are ignored from here. The proxy
+# gets EXIT_STOP_TIMEOUT_SECONDS between SIGTERM and SIGKILL; the callers get
+# both at once, since nothing counts their reads any more.
+TMP_DIR=""
+cleanup() {
+  local exit_code=$?
+  trap '' INT TERM
+  if [ "$RECORD_OWED" = true ]; then
+    RECORD_OWED=false
+    record_at_exit "$exit_code" || true
+  elif [ "$TABLE_OWED" = true ]; then
+    TABLE_OWED=false
+    rm -f "$ROWS_FILE"
+    write_summary || warn "the table could not be built from $RESULT_FILE, which stays"
+  fi
+  if [ -n "$CELL_DIR" ] && [ -d "$CELL_DIR" ]; then : >"$CELL_DIR/$STOP_FILE_NAME"; fi
+  signal_callers TERM
+  signal_callers KILL
+  if [ -n "$PROXY_PID" ] && kill -0 "$PROXY_PID" 2>/dev/null; then
+    stop_process "$PROXY_PID" "$EXIT_STOP_TIMEOUT_SECONDS"
+  fi
+  if [ -n "$CELL_CGROUP" ]; then cgroup_remove "$CELL_CGROUP"; fi
+  if [ -n "${RESULT_FILE:-}" ]; then rm -f "$RESULT_FILE$PARTIAL_SUFFIX"; fi
+  if [ -n "${TABLE_FILE:-}" ]; then rm -f "$TABLE_FILE$PARTIAL_SUFFIX"; fi
+  if [ -n "$TMP_DIR" ]; then rm -rf "$TMP_DIR"; fi
+  return 0
+}
+trap cleanup EXIT
+# A signal ends the script through the exit trap, so the rows on disk become a
+# record. Without these, a SIGINT that reaches only this shell is dropped
+# when the command it was waiting on exits normally.
+on_signal() {
+  trap '' INT TERM
+  STOP_SIGNAL="$1"
+  exit "$2"
+}
+trap 'on_signal "$SIGNAL_INT" "$SIGINT_EXIT"' INT
+trap 'on_signal "$SIGNAL_TERM" "$SIGTERM_EXIT"' TERM
+
+# ─── One cell ────────────────────────────────────────────────────────────────
+# run_cell CAP CALLERS: appends one row to the rows file.
+HOST_MEMORY_CUT_CALLERS=""
+run_cell() {
+  local cap="$1" callers="$2"
+  local label="cap$cap-n$callers"
+  local proxy_log="$RUN_STEM-$label-proxy.log"
+  local started deadline kill_at hard_stop_at now available index
+  local capacity slots_after refused by_outcome throttled metrics_source oom_kills group_peak idle_rss
+  local proxy_died=false host_memory_cut=false min_available=null outcome results_json failure_sample cell_seconds
+  local cpu_start_usec cpu_start_at host_cpu_start host_cpu_end cpu_json row
+
+  RUNNING_CELL="$label"
+  CELL_DIR="$TMP_DIR/$label"
+  mkdir -p "$CELL_DIR"
+  CELL_STOP_REASON=""
+  CELL_STOP_AT=0
+  PEAK_SLOTS=0
+  PEAK_RSS_BYTES=0
+  LAST_HWM_BYTES=null
+  SAMPLES_OK=0
+  SAMPLES_FAILED=0
+
+  log "cell $label: starting $PROXY_BINARY with --$PROXY_MAX_IN_FLIGHT_FLAG=$cap (memory limit mode: $LIMIT_MODE; log $proxy_log)"
+  if [ "$LIMIT_MODE" = "$MODE_CGROUP" ]; then
+    CELL_CGROUP="$CGROUP_ROOT/$CGROUP_PREFIX-$$-$label"
+    cgroup_create "$CELL_CGROUP"
+  fi
+  start_proxy "$cap" "$proxy_log"
+  wait_proxy_healthy "$proxy_log"
+  # Also the check that the CLI reads through this proxy at all, and what
+  # fills the CLI's discovery cache before the callers share it.
+  kubectl --kubeconfig "$CALLER_KUBECONFIG" --context "$PROXY_CONTEXT" "${WARMUP_READ[@]}" >/dev/null \
+    || die "cell $label: the CLI cannot read through the proxy; see $proxy_log"
+  scrape "$CELL_DIR/metrics.last" \
+    || die "cell $label: the proxy's metrics port $SATURATION_PROXY_METRICS_PORT did not answer before the callers started; see $proxy_log"
+  capacity="$(metric_value "$CELL_DIR/metrics.last" "$PROXY_SLOTS_CAPACITY_METRIC")"
+  [ -n "$capacity" ] \
+    || die "cell $label: the proxy's metrics carry no $PROXY_SLOTS_CAPACITY_METRIC series; the name in this script no longer matches the proxy's"
+  [ "$capacity" -eq "$cap" ] \
+    || die "cell $label: the proxy reports a capacity of $capacity slots after --$PROXY_MAX_IN_FLIGHT_FLAG=$cap; the flag did not take"
+  # The cell's baseline, at the same point in every cell: a fresh proxy that
+  # has served the warm-up read and nothing else.
+  idle_rss="$(proc_mem "$PROXY_PID" VmRSS)"
+  # The CPU window opens here too, so the proxy's start and the warm-up read
+  # are outside it, as the calibration proxy is.
+  if [ -n "$CELL_CGROUP" ] && [ -r "$CELL_CGROUP/$CGROUP_CPU_STAT_FILE" ]; then
+    PROXY_CPU_SOURCE="$CPU_SOURCE_CGROUP"
+  else
+    PROXY_CPU_SOURCE="$CPU_SOURCE_PROC"
+  fi
+  LAST_PROXY_CPU_USEC=""
+  LAST_PROXY_CPU_AT=""
+  read_proxy_cpu
+  cpu_start_usec="$LAST_PROXY_CPU_USEC"
+  cpu_start_at="$LAST_PROXY_CPU_AT"
+  host_cpu_start="$(host_cpu_ticks)"
+
+  started="$(now_seconds)"
+  deadline=$(( started + SATURATION_CELL_SECONDS ))
+  kill_at=$(( deadline + SATURATION_GRACE_SECONDS ))
+  hard_stop_at=$(( kill_at + CALLER_KILL_AFTER_SECONDS + CALLER_REAP_MARGIN_SECONDS ))
+  log "cell $label: $callers callers for ${SATURATION_CELL_SECONDS}s, then up to ${SATURATION_GRACE_SECONDS}s for the reads in flight"
+  CALLER_PIDS=()
+  for index in $(seq 1 "$callers"); do
+    caller_loop "$index" "$deadline" "$kill_at" "$CELL_DIR" &
+    CALLER_PIDS+=("$!")
+  done
+
+  while callers_alive; do
+    sample_cell
+    now="$(now_seconds)"
+    if [ "$proxy_died" = false ] && ! kill -0 "$PROXY_PID" 2>/dev/null; then
+      proxy_died=true
+      request_stop "the proxy exited $(( now - started ))s into the cell"
+    fi
+    available="$(meminfo_bytes "$MEMINFO_AVAILABLE_KEY")"
+    if [ -n "$available" ]; then
+      if [ "$min_available" = null ] || [ "$available" -lt "$min_available" ]; then min_available="$available"; fi
+      if [ "$available" -lt "$SATURATION_HOST_MEMORY_FLOOR_BYTES" ] && [ "$host_memory_cut" = false ]; then
+        host_memory_cut=true
+        request_stop "the host's MemAvailable fell to $available bytes, under the floor of $SATURATION_HOST_MEMORY_FLOOR_BYTES, $(( now - started ))s into the cell"
+      fi
+    fi
+    if [ "$now" -ge "$hard_stop_at" ]; then
+      request_stop "callers were still running ${CALLER_REAP_MARGIN_SECONDS}s after their last read's own timeout"
+    fi
+    if [ -n "$CELL_STOP_REASON" ]; then
+      if [ "$now" -ge $(( CELL_STOP_AT + STOP_TIMEOUT_SECONDS )) ]; then signal_callers KILL; else signal_callers TERM; fi
+    fi
+    sleep "$SAMPLE_INTERVAL_SECONDS"
+  done
+  reap_callers
+  cell_seconds=$(( $(now_seconds) - started ))
+  # The CPU window closes with the callers. A proxy that died outside a group
+  # keeps the reading its last sample took.
+  read_proxy_cpu
+  host_cpu_end="$(host_cpu_ticks)"
+  cpu_json="$(jq -n --arg start "$cpu_start_usec" --arg end "$LAST_PROXY_CPU_USEC" --arg start_at "$cpu_start_at" \
+    --arg end_at "$LAST_PROXY_CPU_AT" --arg source "$PROXY_CPU_SOURCE" --argjson usec "$USEC_PER_SECOND" \
+    --argjson host_busy "$(host_busy_percent "$host_cpu_start" "$host_cpu_end")" '
+    (if $start == "" or $end == "" then null else {
+      seconds: ((($end | tonumber) - ($start | tonumber)) / $usec),
+      window: (($end_at | tonumber) - ($start_at | tonumber))
+    } end) as $proxy
+    | {
+      proxy_cpu_seconds: ($proxy.seconds? // null),
+      proxy_cpu_window_seconds: ($proxy.window? // null),
+      proxy_cpu_cores_average: (if $proxy == null or $proxy.window <= 0 then null else $proxy.seconds / $proxy.window end),
+      proxy_cpu_source: $source,
+      host_cpu_busy_percent: $host_busy
+    }')"
+
+  # The reading after the callers: the counters' final values. A live proxy
+  # must give one; a dead one leaves the last reading the samples took.
+  metrics_source="last sample before the proxy exited"
+  for _ in $(seq 1 "$FINAL_SCRAPE_ATTEMPTS"); do
+    kill -0 "$PROXY_PID" 2>/dev/null || break
+    if scrape "$CELL_DIR/metrics.new"; then
+      mv "$CELL_DIR/metrics.new" "$CELL_DIR/metrics.last"
+      metrics_source="after the callers"
+      break
+    fi
+    sleep "$POLL_SECONDS"
+  done
+  if kill -0 "$PROXY_PID" 2>/dev/null; then
+    [ "$metrics_source" = "after the callers" ] \
+      || die "cell $label: the proxy is running but its metrics port $SATURATION_PROXY_METRICS_PORT did not answer in $FINAL_SCRAPE_ATTEMPTS attempts after the callers; see $proxy_log"
+    sample_cell
+  else
+    proxy_died=true
+  fi
+  slots_after="$(metric_value "$CELL_DIR/metrics.last" "$PROXY_SLOTS_IN_USE_METRIC")"
+  refused="$(metric_value "$CELL_DIR/metrics.last" "$PROXY_SLOTS_REFUSED_METRIC")"
+  if [ -z "$slots_after" ] || [ -z "$refused" ]; then
+    die "cell $label: the proxy's metrics carry no $PROXY_SLOTS_IN_USE_METRIC or no $PROXY_SLOTS_REFUSED_METRIC series; a name in this script no longer matches the proxy's"
+  fi
+  by_outcome="$(requests_by_outcome "$CELL_DIR/metrics.last")"
+  [ "$(jq 'length' <<<"$by_outcome")" -gt 0 ] \
+    || die "cell $label: the proxy's metrics carry no $PROXY_REQUESTS_METRIC series after the warm-up read; the name in this script no longer matches the proxy's"
+  throttled="$(jq --arg key "$PROXY_OUTCOME_THROTTLED" '.[$key] // 0' <<<"$by_outcome")"
+
+  stop_process "$PROXY_PID"
+  PROXY_PID=""
+  oom_kills=0
+  group_peak=null
+  if [ -n "$CELL_CGROUP" ]; then
+    oom_kills="$(cgroup_oom_kills "$CELL_CGROUP")"
+    group_peak="$(cgroup_peak "$CELL_CGROUP")"
+    cgroup_remove "$CELL_CGROUP"
+    CELL_CGROUP=""
+  fi
+
+  if [ "$oom_kills" -gt 0 ]; then
+    outcome="proxy OOM-killed at its memory limit (exit $STOPPED_EXIT); the counters are its last sample"
+  elif [ "$proxy_died" = true ]; then
+    outcome="proxy exited during the cell (exit $STOPPED_EXIT); the counters are its last sample"
+  else
+    outcome="$OUTCOME_OK"
+  fi
+  if [ -n "$CELL_STOP_REASON" ] && [ "$proxy_died" = false ]; then outcome="$outcome; callers stopped early: $CELL_STOP_REASON"; fi
+  # The smallest caller count that took the host under its floor, at any cap:
+  # the sweep skips that many callers or more from here on.
+  if [ "$host_memory_cut" = true ]; then
+    if [ -z "$HOST_MEMORY_CUT_CALLERS" ] || [ "$callers" -lt "$HOST_MEMORY_CUT_CALLERS" ]; then HOST_MEMORY_CUT_CALLERS="$callers"; fi
+  fi
+
+  results_json="$(find "$CELL_DIR" -name 'caller-*.results' -exec cat {} + \
+    | jq -R -s --arg ok "$CLASS_OK" --arg throttled "$CLASS_THROTTLED" --arg failed "$CLASS_FAILED" --arg cut_off "$CLASS_CUT_OFF" '
+      [split("\n")[] | select(length > 0) | split(" ") | {list: .[0], exit_code: .[1], class: .[2]}] as $runs
+      | def count(c): [$runs[] | select(.class == c)] | length;
+      {
+        runs: (count($ok) + count($throttled) + count($failed)),
+        ok: count($ok),
+        failures: (count($throttled) + count($failed)),
+        throttled_after_retries: count($throttled),
+        other_failures: count($failed),
+        cut_off: count($cut_off),
+        other_failure_exit_codes: ([$runs[] | select(.class == $failed) | .exit_code] | group_by(.) | map({key: .[0], value: length}) | from_entries)
+      }')"
+  failure_sample="$(find "$CELL_DIR" -name 'caller-*.failure' -size +0 | sort | head -n 1 || true)"
+  if [ -n "$failure_sample" ]; then failure_sample="$(cat "$failure_sample")"; fi
+
+  row="$(jq -n -c --argjson cap "$cap" --argjson callers "$callers" \
+    --argjson cell_seconds "$cell_seconds" --argjson peak_slots "$PEAK_SLOTS" --argjson capacity "$capacity" \
+    --argjson refused "$refused" --argjson throttled "$throttled" --argjson by_outcome "$by_outcome" \
+    --arg metrics_source "$metrics_source" --argjson samples_ok "$SAMPLES_OK" --argjson samples_failed "$SAMPLES_FAILED" \
+    --argjson kubectl "$results_json" --arg failure_sample "$failure_sample" --argjson cpu "$cpu_json" \
+    --argjson idle_rss "$idle_rss" --argjson peak_rss "$PEAK_RSS_BYTES" --argjson hwm "$LAST_HWM_BYTES" \
+    --argjson cgroup_peak "$group_peak" --argjson oom_kills "$oom_kills" --argjson proxy_exit "$STOPPED_EXIT" \
+    --argjson proxy_died "$proxy_died" --argjson min_available "$min_available" \
+    --arg limit_mode "$LIMIT_MODE" --arg outcome "$outcome" --arg proxy_log "$proxy_log" \
+    '{
+      cap: $cap, callers: $callers, skipped: false, outcome: $outcome, limit_mode: $limit_mode, cell_seconds: $cell_seconds,
+      peak_slots_in_use: $peak_slots, slots_capacity: $capacity, slots_refused_total: $refused,
+      throttled_responses: $throttled, requests_by_outcome: $by_outcome,
+      metrics: {counters_read: $metrics_source, samples: $samples_ok, failed_samples: $samples_failed},
+      kubectl: ($kubectl + {other_failure_sample: $failure_sample}),
+      proxy: {
+        idle_vm_rss_bytes: $idle_rss, peak_vm_rss_bytes: (if $peak_rss > 0 then $peak_rss else null end), vm_hwm_bytes: $hwm,
+        cgroup_peak_bytes: $cgroup_peak, oom_kills: $oom_kills, exit_code: $proxy_exit, exited_during_cell: $proxy_died, log: $proxy_log
+      },
+      cpu: $cpu,
+      host_mem_available_min_bytes: $min_available
+    }')"
+  append_row "$row"
+  # The cell has its row: from here it is not the cell that was running.
+  RUNNING_CELL=""
+  log "cell $label: $outcome; peak $PEAK_SLOTS of $capacity slots, $refused refusals, kubectl $(jq -c . <<<"$results_json")"
+  rm -rf "$CELL_DIR"
+  CELL_DIR=""
+}
+
+# skip_cell CAP CALLERS REASON: a row for a cell that was not run.
+skip_cell() {
+  local row
+  log "cell cap$1-n$2: skipped: $3"
+  row="$(jq -n -c --argjson cap "$1" --argjson callers "$2" --arg outcome "skipped: $3" --arg limit_mode "$LIMIT_MODE" \
+    '{cap: $cap, callers: $callers, skipped: true, outcome: $outcome, limit_mode: $limit_mode}')"
+  append_row "$row"
+}
+
+# ─── Arguments ───────────────────────────────────────────────────────────────
+[ $# -ge 1 ] || { usage >&2; exit 2; }
+case "$1" in -h|--help) usage; exit 0 ;; esac
+[ $# -eq 2 ] || { usage >&2; exit 2; }
+NAME="$1"
+if [ -f "$2" ]; then PROFILE_FILE="$2"; else PROFILE_FILE="$PROFILES_DIR/$2.json"; fi
+[ -f "$PROFILE_FILE" ] || die "profile $2 is neither a file nor $PROFILES_DIR/$2.json"
+PROFILE_NAME="$(basename "$PROFILE_FILE" .json)"
+
+need kubectl jq curl openssl awk date mktemp timeout pgrep pkill find seq
+[ -n "$SATURATION_SKIP_BUILD" ] || need go
+
+SWEEP="$SATURATION_SWEEP"
+if [ -z "$SWEEP" ]; then
+  if [ "$PROFILE_NAME" = "$SMALL_SWEEP_PROFILE" ]; then SWEEP="$SWEEP_SMALL"; else SWEEP="$SWEEP_FULL"; fi
+fi
+case "$SWEEP" in
+  "$SWEEP_SMALL") CAPS="$SMALL_CAPS"; CALLERS="$SMALL_CALLERS" ;;
+  "$SWEEP_FULL") CAPS="$FULL_CAPS"; CALLERS="$FULL_CALLERS" ;;
+  *) die "SATURATION_SWEEP=$SWEEP must be $SWEEP_SMALL or $SWEEP_FULL" ;;
+esac
+if [ -n "$SATURATION_CAPS" ]; then CAPS="$SATURATION_CAPS"; fi
+if [ -n "$SATURATION_CALLERS" ]; then CALLERS="$SATURATION_CALLERS"; fi
+read -ra CAP_LIST <<<"$CAPS"
+read -ra CALLER_LIST <<<"$CALLERS"
+[ "${#CAP_LIST[@]}" -gt 0 ] || die "SATURATION_CAPS names no cap"
+[ "${#CALLER_LIST[@]}" -gt 0 ] || die "SATURATION_CALLERS names no caller count"
+for value in "${CAP_LIST[@]}"; do
+  [[ "$value" =~ $POSITIVE_INT_PATTERN ]] || die "cap '$value' in '$CAPS' is not a positive integer (0, no cap, has no capacity to measure)"
+done
+for value in "${CALLER_LIST[@]}"; do
+  [[ "$value" =~ $POSITIVE_INT_PATTERN ]] || die "caller count '$value' in '$CALLERS' is not a positive integer"
+done
+# From here on the lists are the arrays' contents, one space apart: the
+# environment may carry tabs or doubled, leading or trailing spaces, which
+# `read` drops and a later split on " " would not. The JSON arrays are built
+# now, from the arrays, so a list that cannot be recorded fails before the
+# sweep and not after it.
+CAPS="${CAP_LIST[*]}"
+CALLERS="${CALLER_LIST[*]}"
+CAPS_JSON="$(printf '%s\n' "${CAP_LIST[@]}" | jq -s -c .)"
+CALLERS_JSON="$(printf '%s\n' "${CALLER_LIST[@]}" | jq -s -c .)"
+for int_var in SATURATION_CELL_SECONDS SATURATION_GRACE_SECONDS SATURATION_MEMORY_LIMIT_BYTES SATURATION_HOST_MEMORY_FLOOR_BYTES \
+  SATURATION_PROXY_PORT SATURATION_PROXY_METRICS_PORT; do
+  [[ "${!int_var}" =~ $POSITIVE_INT_PATTERN ]] || die "$int_var=${!int_var} must be a positive integer"
+done
+case "$SATURATION_DISTINCT_REQUESTS" in
+  0|1) ;;
+  *) die "SATURATION_DISTINCT_REQUESTS=$SATURATION_DISTINCT_REQUESTS must be 0 or 1" ;;
+esac
+case "$SATURATION_MEMORY_LIMIT_MODE" in
+  "$MODE_AUTO"|"$MODE_CGROUP"|"$MODE_NONE") ;;
+  *) die "SATURATION_MEMORY_LIMIT_MODE=$SATURATION_MEMORY_LIMIT_MODE must be $MODE_AUTO, $MODE_CGROUP or $MODE_NONE" ;;
+esac
+
+CELL_COUNT=$(( ${#CAP_LIST[@]} * ${#CALLER_LIST[@]} ))
+CELL_BUDGET_SECONDS=$(( SATURATION_CELL_SECONDS + SATURATION_GRACE_SECONDS + CELL_OVERHEAD_SECONDS ))
+EXPECTED_SECONDS=$(( CELL_COUNT * CELL_BUDGET_SECONDS ))
+[ "$EXPECTED_SECONDS" -lt "$TOKEN_DURATION_SECONDS" ] \
+  || die "the sweep is estimated at ${EXPECTED_SECONDS}s, and the proxy's token lasts ${TOKEN_DURATION_SECONDS}s; run fewer cells or shorter ones"
+
+KC="$("$CLUSTER_SCRIPT" kubeconfig "$NAME")"
+CA="$("$CLUSTER_SCRIPT" ca "$NAME")"
+SERVER="$("$CLUSTER_SCRIPT" server "$NAME")"
+# The context is whatever kwokctl wrote into the kubeconfig, asked rather than assumed.
+CTX="$(kubectl config current-context --kubeconfig "$KC")"
+# The per-cluster files go beside the kubeconfig kwok-cluster.sh resolved, so
+# `down NAME` finds them whatever either script's state directory default is.
+STATE_DIR="$(dirname "$KC")"
+
+mkdir -p "$SATURATION_OUT_DIR" "$SATURATION_BIN_DIR" "$STATE_DIR"
+TMP_DIR="$(mktemp -d)"
+STARTED_AT="$(now_iso)"
+STARTED_SECONDS="$(now_seconds)"
+RUN_STEM="$SATURATION_OUT_DIR/$RECORD_PREFIX-$PROFILE_NAME-$(date -u +%Y%m%dT%H%M%SZ)"
+RESULT_FILE="$RUN_STEM.json"
+TABLE_FILE="$RUN_STEM.md"
+ROWS_FILE="$RUN_STEM$ROWS_FILE_SUFFIX"
+PROXY_BIN="$SATURATION_BIN_DIR/$PROXY_BINARY"
+# NAME.<what>: kwok-cluster.sh down removes NAME.* and cluster names carry no dot.
+PROXY_TOKEN_FILE="$STATE_DIR/$NAME.$RECORD_PREFIX.token"
+PROXY_CERT="$STATE_DIR/$NAME.$RECORD_PREFIX.crt"
+PROXY_KEY="$STATE_DIR/$NAME.$RECORD_PREFIX.key"
+CALLER_KUBECONFIG="$STATE_DIR/$NAME.$RECORD_PREFIX.kubeconfig"
+PROXY_HEALTHZ_URL="https://$LOOPBACK:$SATURATION_PROXY_PORT$PROXY_HEALTHZ_PATH"
+PROXY_GOMEMLIMIT_BYTES=$(( SATURATION_MEMORY_LIMIT_BYTES * GOMEMLIMIT_PERCENT / PERCENT_DIVISOR ))
+read -ra WARMUP_READ <<<"$WARMUP_ARGS"
+CLOCK_TICKS="$(getconf "$CLOCK_TICK_CONF" 2>/dev/null || true)"
+[[ "$CLOCK_TICKS" =~ $POSITIVE_INT_PATTERN ]] || CLOCK_TICKS="$DEFAULT_CLOCK_TICKS"
+
+log "sweep '$SWEEP' on kwok cluster $NAME (profile $PROFILE_NAME): caps [$CAPS] x callers [$CALLERS] = $CELL_COUNT cells"
+log "each cell: ${SATURATION_CELL_SECONDS}s of callers + up to ${SATURATION_GRACE_SECONDS}s for reads in flight + about ${CELL_OVERHEAD_SECONDS}s of start and stop = about ${CELL_BUDGET_SECONDS}s"
+log "estimated total: about ${EXPECTED_SECONDS}s ($(( (EXPECTED_SECONDS + SECONDS_PER_MINUTE - 1) / SECONDS_PER_MINUTE )) minutes); an estimate, not a bound"
+log "each caller reads, in order: $(for read_name in $READ_NAMES; do read_path "$read_name" "<caller>"; done | tr '\n' ' ')"
+
+# ─── 1. The memory limit mode ────────────────────────────────────────────────
+LIMIT_MODE="$SATURATION_MEMORY_LIMIT_MODE"
+LIMIT_NOTE=""
+if [ "$LIMIT_MODE" != "$MODE_NONE" ]; then
+  if cgroup_probe; then
+    LIMIT_MODE="$MODE_CGROUP"
+  elif [ "$LIMIT_MODE" = "$MODE_CGROUP" ]; then
+    die "SATURATION_MEMORY_LIMIT_MODE=$MODE_CGROUP, and a memory-limited cgroup cannot be made here: $CGROUP_UNAVAILABLE_REASON"
+  else
+    LIMIT_MODE="$MODE_NONE"
+    LIMIT_NOTE="no memory-limited cgroup could be made: $CGROUP_UNAVAILABLE_REASON"
+    warn "$LIMIT_NOTE"
+  fi
+fi
+if [ "$LIMIT_MODE" = "$MODE_CGROUP" ]; then
+  LIMIT_DESCRIPTION="cgroup: each cell's proxy runs alone in a cgroup v2 group with $CGROUP_MEMORY_MAX_FILE=$SATURATION_MEMORY_LIMIT_BYTES and no swap, GOMEMLIMIT=$PROXY_GOMEMLIMIT_BYTES (${GOMEMLIMIT_PERCENT}% of the limit)"
+else
+  LIMIT_DESCRIPTION="none: no memory limit and no GOMEMLIMIT on the proxy; peaks are reported beside the limit of $SATURATION_MEMORY_LIMIT_BYTES bytes, not held to it${LIMIT_NOTE:+ ($LIMIT_NOTE)}"
+fi
+log "memory limit mode: $LIMIT_DESCRIPTION"
+
+# ─── 2. Build ────────────────────────────────────────────────────────────────
+if [ -n "$SATURATION_SKIP_BUILD" ]; then
+  [ -x "$PROXY_BIN" ] || die "SATURATION_SKIP_BUILD is set but $PROXY_BIN is missing"
+  log "reusing $PROXY_BIN"
+else
+  log "building $PROXY_BINARY into $SATURATION_BIN_DIR"
+  (cd "$PROXY_MODULE_DIR" && CGO_ENABLED=0 go build -o "$PROXY_BIN" "$PROXY_PACKAGE") || die "$PROXY_BINARY did not build"
+fi
+
+# ─── 3. The proxy's identity and the caller's kubeconfig ─────────────────────
+log "proxy identities in namespace $RBAC_NAMESPACE"
+kc_admin create serviceaccount "$PROXY_SA" -n "$RBAC_NAMESPACE" --dry-run=client -o yaml | kc_admin apply -f -
+kc_admin create clusterrolebinding "$PROXY_VIEW_BINDING" --clusterrole="$VIEW_CLUSTERROLE" \
+  --serviceaccount="$RBAC_NAMESPACE:$PROXY_SA" --dry-run=client -o yaml | kc_admin apply -f -
+kc_admin create clusterrole "$PROXY_NODES_ROLE" --verb="$PROXY_NODES_VERBS" --resource="$PROXY_NODES_RESOURCE" \
+  --dry-run=client -o yaml | kc_admin apply -f -
+kc_admin create clusterrolebinding "$PROXY_NODES_BINDING" --clusterrole="$PROXY_NODES_ROLE" \
+  --serviceaccount="$RBAC_NAMESPACE:$PROXY_SA" --dry-run=client -o yaml | kc_admin apply -f -
+(
+  umask 077
+  kc_admin create token "$PROXY_SA" -n "$RBAC_NAMESPACE" --duration "${TOKEN_DURATION_SECONDS}s" >"$PROXY_TOKEN_FILE"
+  openssl req -x509 -newkey ec -pkeyopt "ec_paramgen_curve:$PROXY_CERT_CURVE" -nodes -days "$PROXY_CERT_DAYS" \
+    -subj "$PROXY_CERT_SUBJECT" -addext "$PROXY_CERT_SAN" -keyout "$PROXY_KEY" -out "$PROXY_CERT" 2>/dev/null
+)
+cat >"$CALLER_KUBECONFIG" <<EOF
+apiVersion: v1
+kind: Config
+clusters:
+- name: $PROXY_CONTEXT
+  cluster:
+    server: https://$LOOPBACK:$SATURATION_PROXY_PORT/clusters/$PROXY_CLUSTER_ID
+    certificate-authority: $PROXY_CERT
+contexts:
+- name: $PROXY_CONTEXT
+  context: {cluster: $PROXY_CONTEXT, user: $CALLER_NAME}
+current-context: $PROXY_CONTEXT
+users:
+- name: $CALLER_NAME
+  user:
+    token: $CALLER_PLACEHOLDER_TOKEN
+EOF
+
+# ─── 4. The sweep ────────────────────────────────────────────────────────────
+# From here the exit trap owes a record for whatever rows the file holds.
+: >"$ROWS_FILE"
+RECORD_OWED=true
+run_calibration "${CAP_LIST[0]}"
+for cap in "${CAP_LIST[@]}"; do
+  for callers in "${CALLER_LIST[@]}"; do
+    # What the callers themselves hold is the same at every cap: a caller
+    # count that ran the host out of memory once would again, and each try
+    # risks the kernel killing something that is not a caller.
+    if [ -n "$HOST_MEMORY_CUT_CALLERS" ] && [ "$callers" -ge "$HOST_MEMORY_CUT_CALLERS" ]; then
+      skip_cell "$cap" "$callers" "$HOST_MEMORY_CUT_CALLERS callers already took the host under its memory floor"
+      continue
+    fi
+    run_cell "$cap" "$callers"
+  done
+done
+
+# ─── 5. Record ───────────────────────────────────────────────────────────────
+# The exit trap goes on owing the record, then the table, until each is in
+# place, so a signal that arrives here still leaves both. A failure here is
+# reported here and not tried again by the trap.
+if ! record_sweep ""; then
+  RECORD_OWED=false
+  die "the record could not be built; the sweep's rows are in $ROWS_FILE"
+fi
+if ! write_summary; then
+  TABLE_OWED=false
+  die "the table could not be built from $RESULT_FILE, which stays"
+fi
+log "wrote $RESULT_FILE and $TABLE_FILE after $(( $(now_seconds) - STARTED_SECONDS ))s"

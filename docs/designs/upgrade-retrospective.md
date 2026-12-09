@@ -971,7 +971,9 @@ cluster also leaves its project's listing and operations read incomplete, so not
 project is pruned and its operation guards are held that week. A record reaches the merge only
 as the file the worker saves for each child's result (#8359), never as the model's copy of it,
 which a long record doesn't survive. A report with no saved file, as on a worker from before
-#8359, leaves its cluster held. The canary is not yet compared with the Hermes `upgrade-retrospective`
+#8359, leaves its cluster held. On the child's side the record skips the model too: the
+collector's `--cluster-review` command is on the worker's verbatim-record allowlist (#8653), so
+the child's worker returns the record line as the command printed it. The canary is not yet compared with the Hermes `upgrade-retrospective`
 job.
 
 ### 3.7 What the run may not do
