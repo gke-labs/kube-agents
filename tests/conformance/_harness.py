@@ -909,6 +909,13 @@ SOURCES: dict[str, Source] = {
         "a2a/worker-adapter/verbatimresult.go",
         ("func (c *verbatimCapture) compose(", "func (c *verbatimCapture) ended("),
     ),
+    # The worker-adapter's MCP relay: which task credential it sends to which
+    # brokered server. The A3 schedule-tool rows hold its claims-only rule to
+    # the Python client's (credential_proxy_client.task_credential_headers).
+    "a2a_worker_adapter_mcprelay": Source(
+        "a2a/worker-adapter/mcprelay.go",
+        ("func relayCredentials(", "func isReportCredential(", "func isClaimsOnlyCredential("),
+    ),
     "a2a_worker_adapter_delegationfiles": Source(
         "a2a/worker-adapter/delegationfiles.go",
         ("func (w *childWait) saveResults(", "func writeDelegationFile("),
