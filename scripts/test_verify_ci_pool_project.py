@@ -554,9 +554,9 @@ class GkeAndCmekTest(unittest.TestCase):
             | {"apis/cloudquotas.googleapis.com"},
         )
         # The reconciler's two backfill roles: only the reconcile uses them (its
-        # requirements backfill, and serviceUsageAdmin for the stack's Cloud
-        # Quotas enable where that API is off), so a leased run passes without
-        # them.
+        # requirements backfill, and serviceUsageAdmin on every fleet re-apply
+        # for the surge-quota fixture's Cloud Quotas enable and T2D quota
+        # preference), so a leased run passes without them.
         self.assertLessEqual(checker.FLEET_RECONCILER_BACKFILL_ROLES, checker.FLEET_RECONCILER_ROLES)
         # The seeded fleet's Config Sync needs the API and the reconciler's
         # gkehub grant; only the reconcile reads them, so a leased run passes
@@ -4594,13 +4594,14 @@ class IamGrantsTest(unittest.TestCase):
         self.assertIn("cannot create the calendar-mode advice role", named)
         self.assertNotIn("enable a required API", named)
         self.assertNotIn("T2D quota", named)
+        self.assertNotIn("re-apply of bench/tf/fleet fails", named)
 
-    def test_a_missing_backfill_role_does_not_say_the_fleet_apply_fails(self):
+    def test_missing_backfill_roles_name_the_backfill_and_the_fleet_apply(self):
         """The two roles the reconciler holds for its requirements backfill:
         without them the backfill cannot enable an API or create the
-        calendar-mode role, and the stack cannot set the surge-quota fixture's
-        T2D quota, so the message names those and not a failed re-apply of the
-        whole stack."""
+        calendar-mode role, and without serviceUsageAdmin the fleet re-apply
+        fails on the surge-quota fixture's T2D quota preference, whose refresh
+        needs cloudquotas.quotas.get on every plan."""
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
                 _ok(self._wi_policy("kube-agents-evals-3")),
@@ -4614,9 +4615,8 @@ class IamGrantsTest(unittest.TestCase):
         named = [d for d in result.details if "seeded-fleet reconciler" in d]
         self.assertEqual(len(named), 1, result.details)
         self.assertIn("requirements backfill cannot", named[0])
-        self.assertIn("cannot set the surge-quota fixture's T2D quota", named[0])
+        self.assertIn("re-apply of bench/tf/fleet fails here on the surge-quota fixture's T2D quota preference", named[0])
         self.assertIn("calendar-mode advice role", named[0])
-        self.assertNotIn("re-apply of bench/tf/fleet fails", named[0])
         self.assertEqual(
             {f.id for f in result.findings},
             {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"},

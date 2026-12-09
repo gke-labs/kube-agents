@@ -618,10 +618,13 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, 
 # (hack/fleet_reconcile.py `backfill_requirements`): creating the platform
 # GSA's calendar-mode advice role and enabling a required API. Like
 # the gkehub grant, only the reconcile uses them, so a leased run passes
-# without them. The fleet's re-apply needs iam.roleAdmin for nothing, and
-# serviceUsageAdmin only for the surge-quota fixture's Cloud Quotas enable and
-# quota preference (bench/tf/fleet/defects-b.tf); its billing-project calls need
-# serviceusage.services.use, which serviceUsageConsumer grants.
+# without them. The fleet's re-apply needs iam.roleAdmin for nothing, but it
+# needs serviceUsageAdmin on every run: the surge-quota fixture's Cloud Quotas
+# enable and T2D quota preference (bench/tf/fleet/defects-b.tf) use it, and
+# once the preference is in state each plan's refresh reads it
+# (cloudquotas.quotas.get), so without the role the whole re-apply fails. Its
+# billing-project calls need serviceusage.services.use, which
+# serviceUsageConsumer grants.
 FLEET_RECONCILER_ROLE_ADMIN = "roles/iam.roleAdmin"
 FLEET_RECONCILER_SERVICE_USAGE_ADMIN = "roles/serviceusage.serviceUsageAdmin"
 FLEET_RECONCILER_BACKFILL_ROLES = frozenset({FLEET_RECONCILER_ROLE_ADMIN, FLEET_RECONCILER_SERVICE_USAGE_ADMIN})
@@ -633,8 +636,9 @@ def _sentence_case(text: str) -> str:
 # What each backfill role's absence stops, worded per role for the message.
 FLEET_RECONCILER_BACKFILL_EFFECTS = {
     FLEET_RECONCILER_SERVICE_USAGE_ADMIN: (
-        "its requirements backfill cannot enable a required API here, and the fleet's "
-        "re-apply cannot set the surge-quota fixture's T2D quota"
+        "its requirements backfill cannot enable a required API here, and its scheduled "
+        "re-apply of bench/tf/fleet fails here on the surge-quota fixture's T2D quota "
+        "preference, so the fixtures drift unrepaired"
     ),
     FLEET_RECONCILER_ROLE_ADMIN: "its requirements backfill cannot create the calendar-mode advice role here",
 }
