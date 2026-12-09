@@ -313,6 +313,27 @@ refuses a ref that is not `main`.
 [`scripts/image_pin_tracking.py`](../scripts/image_pin_tracking.py) holds the rules and the text of
 the issue.
 
+**Tool pins.** A job of the same weekly workflow reports the pins of these tools in the image
+Dockerfiles: helm, yq and tofu in `deploy/sandbox/Dockerfile`, and gh in `deploy/docker/Dockerfile`.
+Each pin is a version and the sha256 of the download for amd64 and for arm64.
+[`scripts/tool_pin_report.py`](../scripts/tool_pin_report.py) holds the rules. The job changes no
+pin and opens no pull request: its report is the job summary, with one row for each tool. A pin
+moves only to a patch release on the line of the pin (`3.22.1` to `3.22.2`). A newer line (`4.3.3`)
+is in the table for a person, who decides that bump. The cooldown is 7 days: a pin moves to a
+release only when its publish time on GitHub is 7 days old or more. That is the same number as the
+`cooldown` of Dependabot in `.github/dependabot.yml`; `scripts/test_tool_pin_report.py` holds the
+two equal. A younger release is in the table with the day on which it leaves the cooldown. Before
+a pin moves, the job downloads the release file of each arch, computes its sha256, and requires
+that sum in the checksum file of the release; a tool with a failed read shows as not checked. The
+run keeps the pins that can move as one patch file, the artifact `tool-pin-patch`. To apply it, run
+`gh run download <run id> -n tool-pin-patch` and then `git apply tool-pins.patch` in the repository
+root, and open a pull request with the change. A Critical or High security fix does not wait for
+the weekly run or for the cooldown: bump the pin by hand at once. A run by hand with `skip_cooldown`
+on, and `dry_run` left on, gives the patch for a release that is younger than 7 days. That patch
+holds each tool with a newer patch release; remove the part of a tool that must wait. kubectl,
+leeway and gcloud stay a bump by hand. kubectl has a copy in each Dockerfile that installs it, and a
+version change measures its cost table again.
+
 **New pins.** A change that introduces a version (a dependency, a tool, an image, a GitHub Action)
 runs `make new-pins LATEST=1` and pastes what it prints under **Testing**.
 [`dependency_pins.md`](../.agents/rules/dependency_pins.md) owns the rule, the exceptions and what
@@ -376,13 +397,11 @@ report, and it stops no merge and no release: its job is not a required check, a
 workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
 fails: the job summary then says what was not scanned. It runs on a pull request only when the pull
 request changes the workflow or `scripts/image_scan.py`. A bump of a pin in `images.json` shows in the scan after the
-release that ships it. A scheduled run compares with the last scheduled or manual run on `main` that saved
-its result: a Critical or High finding is new when the earlier run had the image and not the finding. By
-the cache rules of GitHub, the first attempt of a run for a release reads that same result, and the runs
-on `main` do not read the result of a run for a release.
-[`image-scan-baseline.yml`](../.github/workflows/image-scan-baseline.yml) reads the saved result often, so
-that GitHub does not remove it from the Actions cache as unused. The header of `image-scan.yml` says what a
-run reports and where.
+release that ships it. A scheduled run compares with the last scheduled or manual run on `main` that sent
+its result to code scanning: a Critical or High finding is new when that run had the image and not the
+finding. A run for a release compares with that same result, and the runs on `main` do not compare with the
+result of a run for a release. A run of a pull request reads no earlier result, so it reports no finding as
+new. The header of `image-scan.yml` says what a run reports and where.
 
 **Terraform module tests.** If you change a module or composition under `terraform/`, run
 `make terraform-test`. It runs the `terraform test` suite of each directory under

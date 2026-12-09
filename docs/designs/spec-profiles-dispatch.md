@@ -64,11 +64,15 @@ mcp.yaml                MCP servers the persona needs, by reference to brokered 
 A thin **adapter** per harness runs at task start, in the worker, and writes that harness's
 own configuration into a **per-task configuration directory outside the task's workspace**, so
 the agent, which can write its working directory, can't change the configuration it runs
-under (the Claude Code adapter in `a2a/lib/persona/claudecode` does this). Claude Code and Antigravity get the first
+under. Claude Code and Antigravity get the first
 two adapters. An adapter only maps: anything a harness can't express is dropped with a
 warning, never a hard failure, so no persona can depend on one harness's feature. Task
 parameters (for example the target cluster) reach the agent as a preamble the dispatcher
 renders into the first message, so the persona stays static and harness-neutral.
+
+> The paragraph above is the design of 2026-10-22. On `main` at `9261bd2d5` the one adapter is
+> core-agent's (`a2a/lib/persona/coreagent`), and the worker makes no per-task configuration
+> directory: #7709 made core-agent the harness, and #8272 removed the Claude Code adapter.
 
 Each profile's own skills are baked into its persona image. Shared skill packs mount as
 plugins (#1726), so fixing a shared skill doesn't mean rebuilding every persona. A small

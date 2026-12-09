@@ -984,6 +984,15 @@ Consequences:
   reported it missing from the fleet (#3375). stdout and the exit code are
   unchanged, any other result comes back as it was, and the line avoids the
   words the refusal stop reads, so it's never counted as a refusal.
+- A `gcloud compute regions describe` that exits 0 and prints a `quotas` list
+  with no `N4_CPUS` or `C4_CPUS` row gets one `[credential-proxy]` line on
+  stderr on the same terms. The output has no per-family CPU row for N4, C4 and
+  the newer families, so the line gives the `gcloud alpha services quota list`
+  read of `compute.googleapis.com/cpus_per_vm_family` that has their limit,
+  with the region and project from the argv when they are plain IDs and
+  placeholders otherwise. It says how to read the value (`-1` is unlimited, an
+  empty value is unconfirmed) and that the read carries no usage. A profile
+  caller's confined call never gets it: task confinement admits no such read.
 - Proxied `kubectl` reads get `--request-timeout=30s` and a 60-second deadline,
   so an unreachable control plane fails in seconds rather than holding a broker
   worker for `kubectl`'s 300-second client default. Commands that are meant to

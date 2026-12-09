@@ -863,6 +863,14 @@ credential-proxy token.
   outside a not-started batch entry) is skipped: it is no event, where a malformed parameter set
   would change what runs.
 
+The task parameters may also carry `"maxTurns": <n>`, 0 (none) to 1000: a schedule's `spec.maxTurns`, which the
+gateway copies from the trigger submission onto the run's own task and onto no child (#8121). The
+worker runs each of the task's turns with the lower of it and its own per-turn budget (the profile's
+`spec.harness.maxTurns`, `A2A_MAX_TURNS`), so it can lower the profile's cap and never raise it, and
+it reaches the harness as the turn envelope's `max_turns`. When it is set the gateway attaches the
+part even with no parameters, with an empty `parameters` object. Absent means none. A
+dispatcher or worker from before the field ignores it, and the run keeps the profile's cap.
+
 **Child results.** When a child task ends, the gateway publishes a `message` on its parent's `…in`
 carrying `{"childResult": {"childTaskId", "addressee", "state", "text"?, "entry"?, "round"?}}`. The parent's worker
 collects its children's ends and hands them to its model together, as one turn, once each entry has
@@ -1119,7 +1127,9 @@ report, the root of the task it reported on. The gateway
 attaches it to a human turn, on any route, that names the task (`replyTo`, read as its chain's
 root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack,
 Google Chat or Teams thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
-report kept for the thread's key, after which the gateway forgets the reports that turn read
+report kept for the thread's key, after which the gateway forgets the reports that turn read, except on a thread with its own session
+pod, where every opening turn carries the newest; a report the gateway stored in its session-state
+bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way
