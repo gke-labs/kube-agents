@@ -346,13 +346,13 @@ func TestTheCardPublishersTrustIsReadFromTheBundleOnEachHandshake(t *testing.T) 
 	// The test pair names localhost, so the URL does too; the option derives
 	// the server name from it, as it does from the Service name in a pod.
 	url := strings.Replace(s.ClientURL(), "127.0.0.1", a2aTestServerName, 1)
-	consolePW := string(creds.Data["console-password"])
+	webPW := string(creds.Data["web-password"])
 	// One option for both dials, as one long-lived connection holds one: a
 	// pool built when the option was made would still trust the old CA.
 	trust := pub.busTLS(agent)
 	dial := func() error {
-		nc, err := nats.Connect(url, trust, nats.UserInfo("console", consolePW),
-			nats.CustomInboxPrefix("_INBOX.console"))
+		nc, err := nats.Connect(url, trust, nats.UserInfo("web", webPW),
+			nats.CustomInboxPrefix("_INBOX.web"))
 		if err == nil {
 			nc.Close()
 		}

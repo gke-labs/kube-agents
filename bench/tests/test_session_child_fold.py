@@ -355,4 +355,13 @@ def test_only_the_working_note_is_lifted() -> None:
     sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, [child]), profile=True)
     assert lifted == {0, 2} and len(sections) == 1
     assert harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, []), profile=True) == ([], set())
+    # A count of any width is the note; an answer that opens with the note's
+    # words and goes on is not.
+    posts = [
+        "ℹ️ waiting on 12 delegated tasks",
+        "ℹ️ waiting on 1 delegated task, then I will summarise what came back.",
+        "3 namespaces",
+    ]
+    _, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, [child]), profile=True)
+    assert lifted == {0, 2}
 

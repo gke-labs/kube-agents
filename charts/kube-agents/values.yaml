@@ -1203,8 +1203,7 @@ platformAgent:
   # entry that is not a namespace name (a lowercase RFC 1123 label) fails the
   # render too.
   # kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted records an
-  # install onto a cluster that enforces no NetworkPolicy; the operator then runs
-  # no A2A console, which requires NetworkPolicy enforcement.
+  # install onto a cluster that enforces no NetworkPolicy.
   annotations: {}
   # GKE managed-Prometheus PodMonitorings for the agent's pods: the gateway,
   # where the k8s-event-watcher serves its metrics on the agent-api-auth

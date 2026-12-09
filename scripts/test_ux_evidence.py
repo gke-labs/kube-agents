@@ -86,11 +86,10 @@ class ClassifyTest(unittest.TestCase):
                 "a2a/gateway/slack_chat_test.go",
                 "a2a/lib/chatmsg/testdata/x.json",
                 "a2a/cmd/web-console/static/app_test.go",
-                "a2a/web/package-lock.json",
-                "a2a/web/src/App.test.tsx",
-                "a2a/web/dev/seed.mjs",
-                "a2a/web/vite.config.ts",
-                "a2a/web/README.md",
+                "a2a/cmd/web-console/static/package-lock.json",
+                "a2a/cmd/web-console/static/page.test.js",
+                "a2a/cmd/web-console/vite.config.ts",
+                "a2a/cmd/web-console/README.md",
                 "admin_console/ui.py",
                 "docs/site/src/content/docs/install.md",
                 "docs/site/package.json",
@@ -103,11 +102,8 @@ class ClassifyTest(unittest.TestCase):
         files = [
             "install.sh",
             "scripts/installer/common.sh",
-            "a2a/web/index.html",
             "a2a/cmd/web-console/static/app.js",
             "charts/kube-agents/templates/web-console.yaml",
-            "a2a/console/console.go",
-            "a2a/cmd/console/main.go",
         ]
         _, other = ux.classify(files, chat=CHAT)
         self.assertEqual(other, files)
@@ -218,7 +214,7 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual((passed, chat), (True, True))
 
     def test_surface_with_the_box_ticked_passes(self):
-        passed, _, _ = ux.verdict(["a2a/console/console.go"], "- [x] No user-visible change", chat=CHAT)
+        passed, _, _ = ux.verdict(["a2a/cmd/web-console/main.go"], "- [x] No user-visible change", chat=CHAT)
         self.assertTrue(passed)
 
     def test_none_body(self):

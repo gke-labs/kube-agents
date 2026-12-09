@@ -74,11 +74,6 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "Whether the dispatcher runs profile tasks as Jobs: unattended ones, and permit-carrying ones at any tier. `Reason: InPlace` (`True`), `PolicyMissing`, `NamespaceNotSelected`, `NamespaceNotReady`, `ForeignJobTemplate`, or `GrantFailed`; [What `DispatcherJobMode` reports](#what-dispatcherjobmode-reports) has each.",
 	},
 	{
-		Type:    a2aConsoleCondition,
-		Written: "While the PlatformAgent carries kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted",
-		Meaning: "`status: False`, `Reason: NetworkPolicyNotEnforced`, with a Warning event: the A2A console requires NetworkPolicy enforcement, so the operator runs no `<agent>-a2a-console`. Removed once the annotation is gone: the cluster enforces NetworkPolicy and the installer has run again, or, on a direct Helm install that set it, it is removed from `platformAgent.annotations`.",
-	},
-	{
 		Type:    sessionHarnessCondition,
 		Written: "While spec.harness.sessionWorker.type names a harness this operator doesn't render",
 		Meaning: "`status: False`, `Reason: SessionHarnessNotSupported`, with a Warning event: the CRD admitted a session harness this operator doesn't know (after a rollback, for example), so the operator doesn't pass it to the gateway and session pods run the default harness, `core-agent`. Removed once the value is supported or unset.",
@@ -206,7 +201,7 @@ var platformAgentConditionDocs = []conditionDoc{
 	{
 		Type:    noChatPlatformConditionType,
 		Written: "While neither Google Chat nor Slack is enabled, and the gateway does not serve Microsoft Teams (`spec.integration.teams.backend`)",
-		Meaning: "`status: True`, `Reason: NoChatPlatform`. Nothing the agent raises unprompted reaches chat. Its audit findings stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests) when one is registered; alerts are still triaged on the board; other scheduled reports are not delivered. Ask the agent for the audits in the A2A console's chat pane (on an install that enforces NetworkPolicy), or read the volume with `kubectl exec`. Not `Degraded`; `Ready` is unaffected. A Discord-backed gateway carries it too, since no notifier posts to Discord. Written and cleared on the same passes as `HomeChannelUnset`. Enable one platform (`spec.integration.slack` or `spec.integration.googleChat` with `enabled: true`, or `spec.integration.teams` with `enabled: true`, unless `backend` is `hermes` or the operator's `A2A_TEAMS_BACKEND=false` applies) to clear it.",
+		Meaning: "`status: True`, `Reason: NoChatPlatform`. Nothing the agent raises unprompted reaches chat. Its audit findings stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests) when one is registered; alerts are still triaged on the board; other scheduled reports are not delivered. Ask the agent for the audits in the web console, if it is enabled, or read the volume with `kubectl exec`. Not `Degraded`; `Ready` is unaffected. A Discord-backed gateway carries it too, since no notifier posts to Discord. Written and cleared on the same passes as `HomeChannelUnset`. Enable one platform (`spec.integration.slack` or `spec.integration.googleChat` with `enabled: true`, or `spec.integration.teams` with `enabled: true`, unless `backend` is `hermes` or the operator's `A2A_TEAMS_BACKEND=false` applies) to clear it.",
 	},
 	{
 		Type:    shellSandboxImagePinnedConditionType,
