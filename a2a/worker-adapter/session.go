@@ -296,7 +296,10 @@ type taskWatcher struct {
 // nextTask blocks until a new task's submission arrives, or ctx ends.
 func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, error) {
 	filter := lib.TaskInSubject(w.addr, "*")
-	nc := w.js.Conn()
+	nc := w.nc
+	if nc == nil {
+		nc = w.js.Conn()
+	}
 	failures := 0
 	for {
 		if err := waitForBus(ctx, nc); err != nil {
@@ -336,8 +339,11 @@ func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, erro
 		if errors.Is(err, jetstream.ErrServerShutdown) {
 			// The server said it is going down; the connection drops a
 			// moment later. Wait for that, so the next attempt waits for
-			// the bus to come back rather than meeting it mid-shutdown.
-			waitForDrop(ctx, nc, nc.Stats().Reconnects)
+			// the bus to come back rather than meeting it mid-shutdown. A
+			// drop since the attempt began already counts: a read returns
+			// at a reconnect (errWatcherConnRenewed), so the attempt's
+			// count is current.
+			waitForDrop(ctx, nc, reconnects)
 		}
 		if nc.IsClosed() {
 			return nil, 0, fmt.Errorf("task watcher on %s: %w", filter, errBusClosed)
@@ -349,7 +355,14 @@ func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, erro
 			// to come back, however long that takes; while the bus is
 			// down the pod's activeDeadlineSeconds still bounds it, and
 			// once it's back the gateway's idle reap does.
-			w.log.Warn("task watcher lost the bus; waiting for it to come back", "filter", filter, "resumeSeq", w.next, "err", err)
+			// A connection already back is a renewal, a grant expiry
+			// among them, which happens to every reused pod; only a bus
+			// still away is worth a warning.
+			if nc.Status() == nats.CONNECTED {
+				w.log.Info("task watcher's bus connection was renewed; recreating its consumer", "filter", filter, "resumeSeq", w.next, "err", err)
+			} else {
+				w.log.Warn("task watcher lost the bus; waiting for it to come back", "filter", filter, "resumeSeq", w.next, "err", err)
+			}
 			continue
 		}
 		failures++
@@ -664,8 +677,12 @@ var errBusClosed = errors.New("the pod's bus connection is closed and will not r
 const busWaitPoll = 250 * time.Millisecond
 
 // shutdownDropWait bounds how long waitForDrop waits for a server that said
-// it is shutting down to drop the connection.
-const shutdownDropWait = 10 * time.Second
+// it is shutting down to drop the connection, and dropPoll is how often it
+// looks.
+const (
+	shutdownDropWait = 10 * time.Second
+	dropPoll         = 10 * time.Millisecond
+)
 
 // waitForDrop returns once nc is no longer the connected one it was at
 // reconnects (it dropped, or dropped and came back), after shutdownDropWait,
@@ -676,7 +693,7 @@ func waitForDrop(ctx context.Context, nc *nats.Conn, reconnects uint64) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(10 * time.Millisecond):
+		case <-time.After(dropPoll):
 		}
 	}
 }

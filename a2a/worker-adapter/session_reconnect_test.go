@@ -27,12 +27,14 @@ type restartableBus struct {
 	opts server.Options
 	s    *server.Server
 	url  string
+	// hold keeps the port while the server is down, so nothing else can
+	// take it before start (see stop).
+	hold net.Listener
 }
 
-// freePort is a client port the system says is free. The tests that take
-// their bus down leave its port unbound for seconds, so it comes from the
-// system rather than testPort, whose range every test process of this
-// package counts up from alike.
+// freePort is a client port the system says is free, rather than one from
+// testPort, whose range every test process of this package counts up from
+// alike.
 func freePort(t *testing.T) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -61,6 +63,10 @@ func startRestartableBus(t *testing.T) *restartableBus {
 
 func (b *restartableBus) start() {
 	b.t.Helper()
+	if b.hold != nil {
+		_ = b.hold.Close()
+		b.hold = nil
+	}
 	o := b.opts
 	s, err := server.NewServer(&o)
 	if err != nil {
@@ -74,9 +80,29 @@ func (b *restartableBus) start() {
 	b.s = s
 }
 
+// stop shuts the server down and holds its port until start: a listener that
+// closes every connection as it accepts it, which a client sees as a bus that
+// isn't there, the way it sees a refused dial. Leaving the port unbound for
+// the outage would let another test process take it.
 func (b *restartableBus) stop() {
+	b.t.Helper()
 	b.s.Shutdown()
 	b.s.WaitForShutdown()
+	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", b.opts.Port))
+	if err != nil {
+		b.t.Fatalf("hold port %d while the bus is down: %v", b.opts.Port, err)
+	}
+	b.hold = l
+	b.t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
 }
 
 // fastRawReconnects makes the raw connection retry every few milliseconds,
@@ -246,7 +272,7 @@ func TestTheWatcherEndsAtOnceWhenItsConnectionIsClosed(t *testing.T) {
 	}
 	nc.Close()
 	w := &taskWatcher{
-		js: js, log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		js: js, nc: nc, log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		stem: "chat-heron-c1d2", addr: "chat-heron-c1d2", handled: map[string]bool{},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
