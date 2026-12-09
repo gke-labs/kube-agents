@@ -77,6 +77,10 @@ updates:
       # caught by tests/test_credential_proxy_requirements.py and by the image
       # build, which installs with --require-hashes.
       - "/deploy/docker"
+      # The conformance suite's hashed package: tests/conformance/requirements.in
+      # and the .txt compiled from it, which the conformance workflow installs
+      # with --require-hashes.
+      - "/tests/conformance"
     schedule:
       interval: "weekly"
     cooldown:
