@@ -2010,8 +2010,8 @@ func busMigrationStreamsOverCapFrom(agent *agentv1alpha1.PlatformAgent, live map
 			over = append(over, fmt.Sprintf("%s holds %d bytes, over its %d-byte cap", p.Name, st.Bytes, p.MaxBytes))
 		}
 		// The age the restore will hold the stream to: the render's, or the
-		// live stream's own where the policy keeps a wider one (the
-		// capability bucket, whose age only rises), no age being the widest.
+		// live stream's own where the policy keeps a longer one, or none
+		// (the capability bucket; widenedMaxAge says why).
 		maxAge := p.MaxAge
 		if p.KeepWiderMaxAge && maxAge > 0 {
 			if st.MaxAge <= 0 {

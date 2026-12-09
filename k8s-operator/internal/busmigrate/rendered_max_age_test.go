@@ -10,8 +10,8 @@ import (
 )
 
 // A policy that keeps a wider max_age keeps the snapshot's own when it is
-// wider than the render's, no age at all being the widest; any other policy,
-// and a narrower snapshot, take the render's.
+// longer than the render's, and keeps none when the snapshot has none (an age
+// not yet set); any other policy, and a shorter snapshot, take the render's.
 func TestWidenedMaxAge(t *testing.T) {
 	const week = 7 * 24 * time.Hour
 	for _, c := range []struct {
@@ -22,10 +22,10 @@ func TestWidenedMaxAge(t *testing.T) {
 	}{
 		{"a policy that does not keep wider takes the render", 0, week, false, week},
 		{"a policy that does not keep wider lowers a wider snapshot", 2 * week, week, false, week},
-		{"no age on the snapshot is the widest", 0, week, true, 0},
+		{"no age on the snapshot is left unset", 0, week, true, 0},
 		{"a wider snapshot is kept", 2 * week, week, true, 2 * week},
 		{"a narrower snapshot takes the render", time.Hour, week, true, week},
-		{"no age in the render is the widest", 2 * week, 0, true, 0},
+		{"no age in the render is no age", 2 * week, 0, true, 0},
 	} {
 		if got := widenedMaxAge(c.snapshot, c.rendered, c.keepWider); got != c.want {
 			t.Errorf("%s: widenedMaxAge(%s, %s, %v) = %s, want %s", c.name, c.snapshot, c.rendered, c.keepWider, got, c.want)
