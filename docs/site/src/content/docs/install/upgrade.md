@@ -259,13 +259,15 @@ Before a move across several releases:
 
 The release notes list pull request titles only. A `!` before the colon marks a breaking change.
 0.10.0 and 0.11.0 have no `!` changes. The table also lists changes with no `!` that turn on something new for an existing install.
-A row labelled `pending` is for a change that had not shipped in a release when the row was written; the row is relabelled with the release number after the release ships. Rows run newest first, with `pending` rows on top, so the top of the table is what the newest release changed.
+A row labelled `pending` is for a change that has not shipped in a release yet; it is relabelled with the release number after the release ships. Rows run newest first, with `pending` rows on top, so the top of the table is what the newest release changed.
 After an upgrade whose row says the A2A bus rolls or restarts, check that every server rejoined it ([After an upgrade that rolls the bus](#after-an-upgrade-that-rolls-the-bus)).
 
-<!-- For contributors: put a new `pending` row where its Change text sorts among the other `pending` rows,
-ignoring case, backticks and a `#<number>: ` prefix, not at the very top. Changes open at the same time then
-add rows at different places and merge without a conflict; `make docs-check-upgrade-releases` names the row a
-misplaced one belongs below. The table is kept out of Prettier, so a new row is a one-line change. (#6286) -->
+To move from release A to release B, read every row from B down to the first release after A, and the `pending` rows too if you run a build of `main`.
+
+<!-- For contributors: a breaking change that has not shipped goes in a fragment under docs/upgrade-pending/
+(format: docs/upgrade-pending/README.md), not in this table: the site build shows each fragment as a `pending` row on top,
+and the release relabel moves it into the table. A change that already shipped with a missing or wrong row gets a row
+labelled with that release and a docs/upgrade-table-traces.txt entry instead (docs/README.md). (#8356) -->
 <!-- prettier-ignore -->
 | Release | Change                                                                     | What an existing install meets                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
