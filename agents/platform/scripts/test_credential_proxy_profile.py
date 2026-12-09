@@ -252,6 +252,22 @@ class GcloudConfinementTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.refused(argv)
 
+    def test_a_quota_consumer_above_a_project_is_refused_as_such(self):
+        # Refused by the flag, ahead of the allowlist, so a verb that takes
+        # --consumer added to the confined table later can't reach a folder
+        # or organization through it.
+        for verb in (["alpha", "services", "quota", "list", "--service=compute.googleapis.com"],
+                     ["container", "clusters", "list"]):
+            for consumer in (["--consumer=folders/9"], ["--consumer", "organizations/123"], ["--consumer="],
+                             ["--consumer=projects/proj-a/../folders/9"]):
+                argv = ["gcloud", *verb, *consumer]
+                with self.subTest(argv=argv):
+                    self.assertIn("--consumer must name a project", self.refused(argv))
+        # Ahead of the command words, too.
+        self.assertIn("--consumer must name a project",
+                      self.refused(["gcloud", "--consumer=folders/9", "alpha", "services", "quota", "list",
+                                    "--service=compute.googleapis.com"]))
+
     def test_project_less_reads_are_named_as_such(self):
         # The allowlist refuses these too; the explicit lists are what tell
         # the model why, so the message is pinned.
@@ -902,6 +918,46 @@ class ProfileRouteTest(unittest.TestCase):
             with self.subTest(path=path):
                 status, body = self.post({"argv": ["kubectl", "get", "pods"]}, token=project["token"], path=path)
                 self.assertEqual(403, status, body)
+        self.assertEqual([], self.executor.calls)
+
+    def test_a_namespace_target_is_refused_whole(self):
+        # The broker's half of the state "The proxy or the broker is below A,
+        # and a bound credential exists" of
+        # docs/designs/profile-namespace-bound.md (#3009): the verifier knows
+        # no target key namespace, so the gate refuses the credential itself,
+        # with the verifier's reason, for a cluster's kubectl, a gcloud read
+        # and a local command alike; nothing reaches the executor, and a POST
+        # to each path of the broker is refused.
+        bound = CASES["a namespace target"]
+        with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "unknown key 'namespace'"):
+            CredentialProxyHandler.profile_gate.admit(self.principal, bound["token"])
+        for argv in (
+            ["kubectl", "get", "pods"],
+            ["gcloud", "container", "clusters", "list"],
+            ["kubectl", "version", "--client"],
+        ):
+            with self.subTest(argv=argv):
+                status, body = self.post({"argv": argv}, token=bound["token"])
+                self.assert_refused(status, body, credential_proxy.RULE_TASK_CREDENTIAL)
+                self.assertIn("unknown key 'namespace'", body["message"])
+        by_role, by_credential = 0, 0
+        for path in broker_route_paths():
+            with self.subTest(path=path):
+                status, body = self.post({"argv": ["kubectl", "get", "pods"]}, token=bound["token"], path=path)
+                self.assertEqual(403, status, body)
+                # A route the profile role doesn't reach is refused by the
+                # role table first; every other one for the credential.
+                roles = credential_proxy.required_roles(path)
+                if roles and credential_proxy.CALLER_ROLE_PROFILE not in roles:
+                    by_role += 1
+                    self.assertEqual("CALLER_ROLE_FORBIDDEN", body.get("code"), body)
+                else:
+                    by_credential += 1
+                    self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+                    self.assertIn("unknown key 'namespace'", body["message"])
+        # Each group has a route, so each branch above ran its assertions.
+        self.assertGreater(by_role, 0)
+        self.assertGreater(by_credential, 0)
         self.assertEqual([], self.executor.calls)
 
     def test_a_refused_credential_is_refused_even_for_a_local_command(self):
@@ -1884,6 +1940,12 @@ class ProfileVcsRouteTest(unittest.TestCase):
         )
         self.managed = mock.Mock(return_value=True)
         patcher = mock.patch.object(credential_proxy, "repository_is_managed", self.managed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # acme/infra is a managed repository, not a project one: the project
+        # gate (_project_repository_answer) reads its own list, which this
+        # stand-in install doesn't mount.
+        patcher = mock.patch.object(credential_proxy, "repository_is_project", return_value=False)
         patcher.start()
         self.addCleanup(patcher.stop)
         # The task bar (#6400): a fresh record per test, seeded with what the

@@ -56,6 +56,9 @@ _ORACLE_CASES = (
     ["platformAgent.cleanupHook.enabled=false"],
     ["operator.enabled=false", "hindsight.enabled=true"],
     ["webConsole.enabled=true"],
+    # The console behind an ingress gateway rolls with Recreate: no surge pod.
+    ["webConsole.enabled=true", "webConsole.gateway.hosts={console.example.com}",
+     "webConsole.gateway.ingressFrom[0].namespace=ingress", "webConsole.gateway.gatewayAuthenticates=true"],
     # The replay proxy, with the values its schema requires (the probe chart drops the
     # schema, but a real render needs them), at its default replicas and at 5.
     ["litellm.replayShadow.enabled=true", "litellm.replayShadow.image.repository=r",

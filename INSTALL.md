@@ -1213,6 +1213,7 @@ kubectl apply -f config/admission/a2a-gateway-pod-policy.yaml
 kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
 kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 kubectl apply -f config/admission/agentschedule-creator-policy.yaml
+kubectl apply -f config/admission/operator-rbac-policy.yaml
 ```
 
 The operator admits no user `AgentSchedule` until the creator policy is in place and its Deployment sets `A2A_AGENTSCHEDULE_CREATOR_POLICY=true`. On this path nothing sets that variable: add it to the operator Deployment yourself, or every user schedule reads `Accepted=False` (`CreatorPolicyMissing`). The chart sets it for you.
@@ -1221,7 +1222,8 @@ The operator admits no user `AgentSchedule` until the creator policy is in place
 such step. On a manual Method 2 upgrade (or a shared cluster with multiple installs), re-apply
 `config/admission/a2a-gateway-pod-policy.yaml` **before** rolling the operator or setting
 `shellSandbox.runtimeClassName: gvisor` so the cluster-singleton policy admits gVisor A2A session
-pods. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
+pods. Re-apply `config/admission/operator-rbac-policy.yaml` too, which holds the operator's own RBAC
+writes to the objects it renders. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
 pods the A2A gateway creates free to run as any ServiceAccount in the
 namespace. The operator on this path does not get the chart's `A2A_GATEWAY_POD_POLICY` signal, so
 an operator feature that needs the second policy stays off. Likewise `A2A_DISPATCHER_JOB_POLICY`:
@@ -1670,7 +1672,7 @@ On Google Chat the gateway posts a status line for every task ([what a task look
      kubectl logs -n kubeagents-system deploy/platform-agent-a2a-gateway | grep -E 'chat.notify|notify'
      ```
      `notify refused` with `not a live conversation with that context` means the gateway has no session record for the conversation the report named, the record carries another context, or the record doesn't decode (logged first as `notify: session record unreadable`). A record that couldn't be read in time gets `the conversation's record couldn't be read in time; not posted` instead, which the sender retries.
-  2. The bridge recorded where the conversation is. If it could not, it logs `conversation route not recorded; a card this task files cannot report back`, and the answer carries `I couldn't save this conversation's details, so the result of any work I started that's still running won't be posted here on its own. If you need it, ask me about it later.` The bridge retries the session store for two minutes when it isn't listening, so `connection refused` in that line means session-kv, a background process in the `platform-agent` container, wasn't listening for longer. Nothing restarts it, so it can be gone while the container shows no restarts: check its log, `/opt/data/logs/session_kv_server.log`, with `kubectl exec` as in step 3, and the container's restarts. When the bridge gives up on the store it logs `the session store refused connections for the whole retry window`. With the agent's API server answering, session-kv is gone while the container runs on, and each later request tries once until the bridge logs `the session store is answering again`. With the API server refusing too, the container is restarting: the line says so, and the next request retries in full (`the agent container is restarting; retrying the session store`). `grep -E 'conversation route|session store'` shows them all.
+  2. The bridge recorded where the conversation is. If it could not, it logs `conversation route not recorded; a card this task files cannot report back`, and the answer of a task that filed a card carries `I couldn't save this conversation's details, so the result of any work I started that's still running won't be posted here on its own. If you need it, ask me about it later.` The bridge retries the session store for two minutes when it isn't listening, so `connection refused` in that line means session-kv, a background process in the `platform-agent` container, wasn't listening for longer. Nothing restarts it, so it can be gone while the container shows no restarts: check its log, `/opt/data/logs/session_kv_server.log`, with `kubectl exec` as in step 3, and the container's restarts. When the bridge gives up on the store it logs `the session store refused connections for the whole retry window`. With the agent's API server answering, session-kv is gone while the container runs on, and each later request tries once until the bridge logs `the session store is answering again`. With the API server refusing too, the container is restarting: the line says so, and the next request retries in full (`the agent container is restarting; retrying the session store`). `grep -E 'conversation route|session store'` shows them all.
      ```bash
      kubectl logs -n kubeagents-system deploy/platform-agent-gateway -c hermes-bridge | grep 'conversation route'
      ```
