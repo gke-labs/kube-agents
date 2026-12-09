@@ -196,7 +196,7 @@ func TestARefusedBridgeIsSaidAtErrorAndWaited(t *testing.T) {
 	if strings.Count(out, "the bus refused this bridge") < 2 {
 		t.Fatalf("a refused bridge stopped waiting after one attempt:\n%s", out)
 	}
-	if !strings.Contains(out, "retryIn=100ms") {
+	if !strings.Contains(out, "attempt=1 retryIn=100ms") {
 		t.Fatalf("initial retryIn was not clamped to BusWaitMax (100ms):\n%s", out)
 	}
 }
