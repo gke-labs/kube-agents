@@ -60,8 +60,12 @@ no model. Each tick:
    attached (docs/designs/stall-watch-inject.md). The watch files no card
    itself: a card it filed would have no session, and so no thread. It finds
    the card by the session that filed it, and from then on a new object in
-   the namespace is a comment on that card, and when every object has
-   cleared the card gets a closing comment and is completed. At most
+   the namespace is a comment on that card, or, once the card has finished,
+   a line in the alert's thread (a ``controller-stall-update`` inject, #8868)
+   for as long as the episode holds, at most ``EPISODE_MAX_AGE_SECONDS``; and
+   when every object has cleared the card gets a closing comment and is
+   completed. The server folds a stall into its workload's open event
+   incident and answers ``folded``: such an episode has no card of its own. At most
    ``MAX_ALERTS_PER_TICK`` alerts are raised per tick; the namespaces past
    that wait for the next one. Chat gets the alert for a new episode, and the
    watch's own lines: a stall cleared, namespaces held for the next tick,
@@ -726,6 +730,25 @@ SESSIONS_PATH = "/sessions"
 INJECT_SUFFIX = "/inject"
 INJECT_KIND = "controller-stall"
 INJECTED_STATUS = "injected"
+# The Session KV server's answer for a record whose every object folded into
+# its workload's open event incident (#8868): handled, with no alert of its own
+# and so no card to wait for (FOLDED_KEY on the episode).
+FOLDED_STATUS = "folded"
+FOLDED_KEY = "folded"
+# The note an open episode sends for an object that joined it (#8868): one line
+# in the alert's thread and on its card, never a second alert; and the answer
+# for one that landed.
+UPDATE_KIND = "controller-stall-update"
+UPDATED_STATUS = "updated"
+# How long one episode holds its namespace (#8868). Within it, an object that
+# joins after the alert's card finished is an update in the alert's thread; past
+# it, the next object raises a fresh alert that names everything still stalled.
+# A day: the watch ticks every thirty minutes and a triage card finishes in
+# minutes, so without a bound a stall that never clears would make every later
+# stall in its namespace a quiet line forever; a day is past any fix the first
+# alert's triage proposed, and one fresh alert a day is the most a stalled
+# namespace costs a person's attention.
+EPISODE_MAX_AGE_SECONDS = 24 * 60 * 60
 #: The Session KV server's field names: what /healthz lists, what POST
 #: /sessions answers, the inject envelope's one field, and its answer.
 INJECT_KINDS_KEY = "inject_kinds"
@@ -2501,8 +2524,9 @@ def open_session() -> str:
         raise AlertRefused(f"the Session KV server could not be reached: {exc}") from exc
 
 
-def inject(session_id: str, payload: dict) -> None:
-    """Hand the record to the session; raises AlertRefused unless it was taken."""
+def inject(session_id: str, payload: dict) -> str:
+    """Hand the record to the session and return the answer, INJECTED_STATUS or
+    FOLDED_STATUS (#8868); raises AlertRefused unless it was taken."""
     try:
         status = inject_status(session_id, payload)
     except urllib.error.HTTPError as exc:
@@ -2511,10 +2535,48 @@ def inject(session_id: str, payload: dict) -> None:
         raise AlertRefused(f"the inject failed: {exc}") from exc
     except (OSError, ValueError) as exc:
         raise AlertRefused(f"the inject failed: {exc}") from exc
-    if status != INJECTED_STATUS:
+    if status not in (INJECTED_STATUS, FOLDED_STATUS):
         # No session id in the text: the ledger compares it with the last
         # refusal to say each refusal once, and every attempt has a new session.
         raise AlertRefused(f"the Session KV server answered {status!r} to the inject")
+    return status
+
+
+def episode_update_payload(project: str, cluster: str, location: str, namespace: str, objects: list[str]) -> dict:
+    """The note an open episode sends for objects that joined it (#8868)."""
+    return {
+        "kind": UPDATE_KIND,
+        "cluster": cluster,
+        "project": project,
+        "location": location,
+        "namespace": namespace,
+        "objects": [{"object": name[:MAX_NAME_CHARS]} for name in sorted(objects)[:MAX_ROWS_IN_RECORD]],
+    }
+
+
+def send_episode_update(episode: dict, project: str, cluster: str, location: str, namespace: str, objects: list[str]) -> bool:
+    """Say objects that joined an open episode in its alert's thread (#8868);
+    whether the server took the note. A note it did not take leaves them
+    pending for the next tick."""
+    session = episode.get(SESSION_KEY)
+    if not session or not objects:
+        return False
+    try:
+        status = inject_status(str(session), episode_update_payload(project, cluster, location, namespace, objects))
+    except (urllib.error.HTTPError, OSError, ValueError) as exc:
+        sys.stderr.write(f"stall_watch: the update for {namespace} was not taken: {exc}\n")
+        return False
+    return status == UPDATED_STATUS
+
+
+def episode_within_age(episode: dict, now: str) -> bool:
+    """Whether an episode is younger than EPISODE_MAX_AGE_SECONDS (#8868); an
+    unreadable opening time is past it, so a fresh alert is never held back."""
+    try:
+        age = (datetime.fromisoformat(now) - datetime.fromisoformat(str(episode.get("opened_at")))).total_seconds()
+    except (ValueError, TypeError):
+        return False
+    return age < EPISODE_MAX_AGE_SECONDS
 
 
 def kanban(command: str) -> str:
@@ -2769,7 +2831,8 @@ def adopt_cards(state: dict, now: str) -> set[str]:
     expired: set[str] = set()
     for scope in sorted(episodes):
         episode = episodes[scope]
-        if episode.get("card") or not episode.get(SESSION_KEY):
+        if episode.get("card") or not episode.get(SESSION_KEY) or episode.get(FOLDED_KEY):
+            # A folded episode (#8868) filed no card and waits for none.
             continue
         try:
             if episode_card(episode):
@@ -2852,6 +2915,13 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
                 raised += 1
             lines.append(f"{DRY_RUN_PREFIX} {what} {scope_label_text(scope)}: {names_text(object_names(shown))}")
             continue
+        if episode and episode.get(FOLDED_KEY):
+            # Folded into the workload's event incident (#8868): nothing of its
+            # own was said. A new object goes to the server like a new episode,
+            # which folds what an open incident covers and alerts the rest.
+            if not new_rows:
+                continue
+            previous, episode = episode, None
         if episode:
             try:
                 card = episode_card(episode)
@@ -2874,10 +2944,25 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
                 comment_pending(episode, namespace, card)
                 continue
             if status is not None:
-                # The finished card's episode is replaced only by an alert that
-                # is sent. Until then the new objects wait as pending, which
-                # keeps the scope a candidate, and a clear still finds it.
+                # The alert's card finished (a triage card finishes once its
+                # report is in, in minutes), but the namespace's stall has not
+                # cleared: within EPISODE_MAX_AGE_SECONDS the joining objects are
+                # a line in the alert's thread, not a second alert (#8868).
                 episode["pending"] = sorted(set(episode.get("pending", [])) | set(object_names(new_rows)))
+                if episode_within_age(episode, now):
+                    # Said when an alert would be: on a tick that read the
+                    # namespace, for objects past the minimum age.
+                    if not would_raise(state, sweep, scope, now, min_age):
+                        continue
+                    joined = sorted(set(episode["pending"]) - set(episode.get("objects", [])))
+                    if not joined or send_episode_update(episode, project, name, location, namespace, joined):
+                        episode["objects"] = sorted(set(episode.get("objects", [])) | set(episode["pending"]))
+                        episode["pending"] = []
+                    continue
+                # Past it, the finished card's episode is replaced only by an
+                # alert that is sent, naming everything still stalled. Until then
+                # the new objects wait as pending, which keeps the scope a
+                # candidate, and a clear still finds it.
                 previous = episode
         if not would_raise(state, sweep, scope, now, min_age):
             continue
@@ -2909,7 +2994,12 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
             episodes[scope] = {SESSION_KEY: session, "card": None, "assignee": assignee, "opened_at": now, "objects": object_names(rows)}
             # An OSError stops the tick; the scheduler reports the failure.
             persist()
-            inject(session, payload)
+            folded = inject(session, payload) == FOLDED_STATUS
+            if folded:
+                # Every object folded into its workload's open event incident,
+                # and was said in that incident's thread: no alert, no card,
+                # and nothing spent of the tick's alert allowance.
+                episodes[scope][FOLDED_KEY] = True
         except RecordRefused as exc:
             # This record's fault, not the server's: the next namespace in line
             # still gets its alert.
@@ -2921,7 +3011,7 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
             refusal = str(exc)
             sys.stderr.write(f"stall_watch: no alert for {scope}: {refusal}\n")
             continue
-        raised += 1
+        raised += 0 if folded else 1
         opened.add(scope)
     # A namespace already said stays said while its rows stay ledgered: a tick
     # that did not read it, held it at the cap, or saw only some of the set

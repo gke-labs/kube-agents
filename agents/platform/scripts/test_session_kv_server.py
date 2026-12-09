@@ -1794,7 +1794,7 @@ class TestSessionKvServerAuth(unittest.TestCase):
         answer for them rather than a fallback.
         """
         watcher_kinds = {"k8s-event", "k8s-event-followup"}
-        handled = watcher_kinds | {session_kv_server.INJECT_KIND_DRIFT, session_kv_server.INJECT_KIND_STALL}
+        handled = watcher_kinds | {session_kv_server.INJECT_KIND_DRIFT, session_kv_server.INJECT_KIND_STALL, session_kv_server.INJECT_KIND_STALL_UPDATE}
         self.assertEqual(set(session_kv_server.INJECT_KINDS_SUPPORTED), handled)
 
     def test_protected_routes_reject_a_missing_key(self):
@@ -9052,6 +9052,118 @@ class TestStallInject(unittest.TestCase):
     def test_healthz_advertises_the_kind(self):
         response = self.client.get("/healthz")
         self.assertIn(session_kv_server.INJECT_KIND_STALL, response.json()["inject_kinds"])
+
+    # #8868: a stall whose workload's event incident is open folds into it.
+
+    def _event_anchor(self, fold_key, session="evt-sess", kind="Pod", severity="Warning", notified=True, namespace="checkout", cluster="prod-us-east1"):
+        return session_kv_server.record_intercepted_event(
+            cluster=cluster, namespace=namespace, workload=fold_key, object_uid=f"uid-{fold_key}-{session}",
+            object_kind=kind, reason="BackOff", message="back-off restarting", severity=severity, occurrences=1,
+            notified=notified, session_id=session, fold_key=fold_key,
+        )
+
+    def _clear_events(self):
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn:
+            with conn:
+                conn.execute("DELETE FROM intercepted_events WHERE reason = 'BackOff'")
+
+    @patch.object(session_kv_server, "_post_stall_update")
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_a_stall_every_object_of_which_has_an_open_event_incident_folds(self, trigger, post):
+        self.addCleanup(self._clear_events)
+        anchor_deploy = self._event_anchor("checkout-api", session="evt-a")
+        # An event on the Gateway itself folds on its own name (_fold_key).
+        self._event_anchor("edge", session="evt-b", kind="Gateway")
+        response = self._inject()
+        self.assertEqual(response.json()["status"], session_kv_server.STALL_FOLDED_STATUS)
+        trigger.assert_not_called()
+        self.assertEqual(sorted((c.args[0], tuple(c.args[2])) for c in post.call_args_list),
+                         [("evt-a", ("Deployment/checkout-api",)), ("evt-b", ("Gateway/edge",))])
+        (row,) = self._rows()
+        self.assertEqual(row[8], 0, "a folded row is not notified, so it never anchors or spends a budget")
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn:
+            dup = conn.execute("SELECT duplicate_of FROM intercepted_events WHERE reason = ?", (session_kv_server.STALL_LEDGER_REASON,)).fetchone()[0]
+        self.assertEqual(dup, anchor_deploy)
+
+    @patch.object(session_kv_server, "_post_stall_update")
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_a_partly_covered_stall_alerts_only_what_no_incident_covers(self, trigger, post):
+        self.addCleanup(self._clear_events)
+        self._event_anchor("checkout-api", session="evt-a")
+        self.assertEqual(self._inject().json()["status"], "injected")
+        delivered = trigger.call_args.args[2]
+        self.assertEqual({o["object"] for o in delivered["objects"]}, {"Gateway/edge"})
+        self.assertIn("Gateway/edge", trigger.call_args.args[1])
+        self.assertNotIn("checkout-api", trigger.call_args.args[1])
+        self.assertEqual([(c.args[0], c.args[2]) for c in post.call_args_list], [("evt-a", ["Deployment/checkout-api"])])
+
+    @patch.object(session_kv_server, "_post_stall_update")
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_no_fold_without_an_open_admitted_incident_in_the_same_place(self, trigger, post):
+        self.addCleanup(self._clear_events)
+        self._event_anchor("checkout-api", session="evt-x", notified=False)
+        self._event_anchor("checkout-api", session="evt-y", namespace="other")
+        self._event_anchor("checkout-api", session="evt-z", cluster="other-cluster")
+        self._event_anchor("checkout-api", session="evt-w", kind="StatefulSet")
+        self.assertEqual(self._inject().json()["status"], "injected")
+        post.assert_not_called()
+        self.assertEqual(len(trigger.call_args.args[2]["objects"]), 3)
+
+    def test_the_stall_fold_key_matches_the_event_sides(self):
+        # A Pod with a controller folds on it (_fold_key); the stall names the controller itself.
+        cases = {
+            "Deployment/crashy": ("Deployment", session_kv_server._fold_key("Pod", "crashy-6d9f-abcde", "Deployment/crashy"), session_kv_server._fold_key("Deployment", "crashy")),
+            "StatefulSet/web": ("StatefulSet", session_kv_server._fold_key("Pod", "web-0", "StatefulSet/web"), session_kv_server._fold_key("StatefulSet", "web")),
+        }
+        for obj, want in cases.items():
+            self.assertEqual(session_kv_server._stall_fold_key(obj), want, obj)
+        self.assertIsNone(session_kv_server._stall_fold_key("noslash"))
+
+    @patch.object(session_kv_server, "_post_stall_update")
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_the_cuj_ledger_gives_two_alerts_not_five(self, trigger, post):
+        # #8868's run: two event alerts, then the stall watch at 11:30, 12:00 and 12:30.
+        self.addCleanup(self._clear_events)
+        self._event_anchor("crashy", session="evt-crashy", namespace="cuj-demo")
+        self._event_anchor("checkout", session="evt-checkout", namespace="cuj-demo")
+        for session, objects in (("s1", ["Deployment/crashy"]), ("s2", ["Deployment/checkout"]), ("s3", ["Deployment/crashy", "Deployment/checkout"])):
+            answer = self._inject(session_id=session, namespace="cuj-demo",
+                                  objects=[{"object": o, "heuristic": "stale-condition", "stalled_for": "30m"} for o in objects])
+            self.assertEqual(answer.json()["status"], session_kv_server.STALL_FOLDED_STATUS)
+        trigger.assert_not_called()
+        self.assertEqual({c.args[0] for c in post.call_args_list}, {"evt-crashy", "evt-checkout"})
+
+    def _update(self, session_id="stall-sess", **overrides):
+        payload = {"kind": session_kv_server.INJECT_KIND_STALL_UPDATE, "cluster": "prod-us-east1", "namespace": "checkout",
+                   "objects": [{"object": "Deployment/cart-api"}], **overrides}
+        return self.client.post(f"/sessions/{session_id}/inject", json={"message": json.dumps(payload)})
+
+    @patch.object(session_kv_server, "_send_to_chat", return_value="ts")
+    @patch.object(session_kv_server, "_comment_alert_card", return_value=True)
+    @patch.object(session_kv_server, "_lookup_session_routing", return_value=("slack", "C1", "1234.5"))
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_an_update_is_one_line_in_the_thread_with_no_row_quota_or_turn(self, trigger, routing, comment, send):
+        before = len(self._rows())
+        self.assertEqual(self._update().json()["status"], session_kv_server.STALL_UPDATED_STATUS)
+        trigger.assert_not_called()
+        self.assertEqual(len(self._rows()), before)
+        (call,) = send.call_args_list
+        self.assertEqual(call.args[2:4], ("C1", "1234.5"), "a reply in the alert's own thread")
+        self.assertIn("Deployment/cart-api", call.args[1])
+        self.assertIn("`checkout`", call.args[1])
+        comment.assert_called_once()
+
+    @patch.object(session_kv_server, "_comment_alert_card", return_value=True)
+    @patch.object(session_kv_server, "_lookup_session_routing", return_value=("", "", ""))
+    def test_an_update_with_no_thread_goes_on_the_card_or_is_unrouted(self, routing, comment):
+        self.assertEqual(self._update().json()["status"], session_kv_server.STALL_UPDATED_STATUS)
+        comment.return_value = False
+        self.assertEqual(self._update().json()["status"], "unrouted")
+
+    def test_an_update_naming_nothing_is_refused(self):
+        self.assertEqual(self._update(objects=[]).status_code, 400)
 
     @patch.object(session_kv_server, "trigger_agent_troubleshooter")
     def test_a_stall_record_is_not_rendered_as_a_pod_event(self, trigger):
