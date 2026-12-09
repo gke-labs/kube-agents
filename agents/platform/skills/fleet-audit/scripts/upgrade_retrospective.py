@@ -231,7 +231,8 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, NamedTuple
 
 # Where the image and the shell sandbox ship the platform scripts the
 # collectors share (deploy/docker/Dockerfile and deploy/sandbox/Dockerfile
@@ -325,7 +326,7 @@ LOCK_PROBE_FREE_TEXT = "{path} is free; no retrospective run holds it"
 LOCK_PROBE_RESET_PENDING_FORMAT = "{line}; a reset is pending ({marker}): the next full run is a baseline the SOP files nothing from, run without start"
 LOCK_PROBE_HELD_TEXT = "another retrospective run holds {path} since {since}; nothing started"
 PROBE_LOCK_WITH_OTHERS_TEXT = "--probe-lock takes no other mode flag: it tests the lock and nothing else"
-PROBE_LOCK_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "dry_run", "reset_ledger", "report", "output", "manifest_file", "no_report")
+PROBE_LOCK_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "dry_run", "reset_ledger", "report", "output", "manifest_file", "no_report", "slices", "cluster_review", "merge_reviews", "slice_file")
 # What `--export-state` refuses beside it: every flag the lock probe refuses,
 # and the paths and scope it would otherwise ignore, since it always reads the
 # default store, whole (#5619).
@@ -334,7 +335,7 @@ EXPORT_EXCLUSIVE = PROBE_LOCK_EXCLUSIVE + ("project", "ledger", "guards", "scope
 # so a run-mode flag beside it would be ignored silently. --dry-run, --ledger
 # and --guards are its own.
 RESET_LEDGER_WITH_OTHERS_TEXT = "--reset-ledger takes no other mode flag (--dry-run, --ledger and --guards apart): it archives the store and runs nothing"
-RESET_LEDGER_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "report", "output", "manifest_file", "no_report")
+RESET_LEDGER_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "report", "output", "manifest_file", "no_report", "slices", "cluster_review", "merge_reviews", "slice_file")
 # Three triggers write the same files: a run that finds the lock held waits
 # this long for it, polling, and only then prints the line above and exits.
 # Two minutes: the SOP runs the collector in the foreground under the
@@ -6177,7 +6178,7 @@ def _held_candidates(cluster: str, guards: list[dict], covered: set[tuple[str, s
     return candidates, flagged
 
 
-def build_manifest(result: dict, ledger: dict, *, started_at: str, finished_at: str) -> dict:
+def build_manifest(result: dict, ledger: dict, *, started_at: str, finished_at: str, refused: Mapping[str, str] | None = None) -> dict:
     """The collector manifest `finish` cross-checks the SOP's document
     against: every enumerated target with an outcome, the commands behind
     each check, a candidate per Error and Warning, and the facts the SOP
@@ -6331,6 +6332,16 @@ def build_manifest(result: dict, ledger: dict, *, started_at: str, finished_at: 
         seen.add(key)
         project, location, _ = key.split(CLUSTER_KEY_SEPARATOR, 2)
         entries.append({"name": key, "project": project, "location": location, "outcome": MANIFEST_OUTCOME_GATE_FAILED, "error": BUDGET_SPENT_REASON.format(seconds=RUN_DEADLINE_S)})
+    # A cluster whose child record the parent refused: held with the
+    # refusal as its error. Ahead of the listing lines below, which give a
+    # ledger cluster only its project's listing, and the one entry a cluster
+    # new to the ledger gets, since no listing names it.
+    for key, reason in sorted((refused or {}).items()):
+        if key in seen or key.count(CLUSTER_KEY_SEPARATOR) != 2:
+            continue
+        seen.add(key)
+        project, location, _ = key.split(CLUSTER_KEY_SEPARATOR, 2)
+        entries.append({"name": key, "project": project, "location": location, "outcome": MANIFEST_OUTCOME_GATE_FAILED, "error": CHILD_RECORD_MISSING_TEXT.format(cluster=key, reason=reason).split(": ", 1)[-1][:ERROR_EXCERPT_CHARS]})
     for line in result["failed_reads"]:
         key, _, reason = line.partition(": ")
         if key in seen or key.count(CLUSTER_KEY_SEPARATOR) != 2 or not reason.startswith("its project's listing failed"):
@@ -6708,6 +6719,10 @@ class Reads(NamedTuple):
     # The Monitoring session a cluster's gate is re-read with: the run's
     # own, or, in the parent, whether that cluster's child had one.
     gate_session: Callable[[str, Any], Any] = lambda _key, session: session
+    # The parent's replay alone: each cluster whose child record it refused,
+    # with the reason, so the manifest names that cluster even when no
+    # ledger entry or listing carries it.
+    refused: Mapping[str, str] = MappingProxyType({})
 
 
 def live_reads() -> Reads:
@@ -7295,7 +7310,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
             not_saved = save_broker_records(broker, broker.run, new_ledger, new_guards, result["report"], report_index(result))
             result["baseline_saved"] = not_saved is None
         if getattr(args, "manifest_file", None):
-            result["manifest"] = build_manifest(result, ledger, started_at=seen_at, finished_at=fmt_ts(now_utc() if not clock_fixed else now))
+            result["manifest"] = build_manifest(result, ledger, started_at=seen_at, finished_at=fmt_ts(now_utc() if not clock_fixed else now), refused=reads.refused)
             if not_saved:
                 # The harness reads targets, not the top-level note: the gap
                 # reaches `finish` as a skipped target, as the scope note's does.
@@ -7327,7 +7342,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     write_json_atomically(json_path, {k: v for k, v in result.items() if k != "report"})
     result["json_path"] = str(json_path)
     if getattr(args, "manifest_file", None):
-        result["manifest"] = build_manifest(result, ledger, started_at=seen_at, finished_at=fmt_ts(now_utc() if not clock_fixed else now))
+        result["manifest"] = build_manifest(result, ledger, started_at=seen_at, finished_at=fmt_ts(now_utc() if not clock_fixed else now), refused=reads.refused)
         write_json_atomically(Path(args.manifest_file), result["manifest"])
         result["manifest_path"] = str(args.manifest_file)
     write_json_atomically(guards_path, new_guards)
@@ -8087,7 +8102,7 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
         recorded = (good.get(key) or {}).get("calls", {}).get("reread_gate")
         return _replay_session if recorded and recorded.get("session") else None
 
-    return Reads(enumerate_, operations, server_config, review, recheck, gate, gate_session), refused
+    return Reads(enumerate_, operations, server_config, review, recheck, gate, gate_session, MappingProxyType(refused)), refused
 
 
 def _no_parent_reads(argv: list[str], **_k) -> Run:

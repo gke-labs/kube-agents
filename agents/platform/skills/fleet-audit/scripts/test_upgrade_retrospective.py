@@ -3404,14 +3404,17 @@ class LedgerAndGuardsTest(unittest.TestCase):
         finally:
             held_by_us.close()
         marker.unlink()
-        for argv in (["--probe-lock", "--full", "--scope-projects", PROJECT], ["--probe-lock", "--after-upgrade"], ["--probe-lock", "--dry-run"], ["--probe-lock", "--reset-ledger"], ["--probe-lock", "--cluster", SEEDED]):
+        for argv in (["--probe-lock", "--full", "--scope-projects", PROJECT], ["--probe-lock", "--after-upgrade"], ["--probe-lock", "--dry-run"], ["--probe-lock", "--reset-ledger"], ["--probe-lock", "--cluster", SEEDED],
+                     # The profile modes are mode flags too: beside a single-mode flag, refused rather than one of the two dropped.
+                     ["--probe-lock", "--slices", SEEDED], ["--probe-lock", "--cluster-review", SEEDED, "--slice-file", "-"], ["--probe-lock", "--merge-reviews", f"{SEEDED}=r.txt"], ["--probe-lock", "--slice-file", "-"]):
             with self.subTest(argv=argv):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ur.main(argv), ur.EXIT_USAGE)
                 self.assertIn(ur.PROBE_LOCK_WITH_OTHERS_TEXT, err.getvalue())
         # The reset is the same kind of flag: a run-mode flag beside it is refused rather than ignored,
         # before any lock or archive; --dry-run, --ledger and --guards are its own.
-        for argv in (["--reset-ledger", "--full", "--scope-projects", PROJECT], ["--reset-ledger", "--after-upgrade"], ["--reset-ledger", "--cluster", SEEDED], ["--reset-ledger", "--since", "7"], ["--reset-ledger", "--manifest-file", str(self.home / "m.json")], ["--reset-ledger", "--no-report"], ["--reset-ledger", "--report", str(self.home / "r.md")]):
+        for argv in (["--reset-ledger", "--full", "--scope-projects", PROJECT], ["--reset-ledger", "--after-upgrade"], ["--reset-ledger", "--cluster", SEEDED], ["--reset-ledger", "--since", "7"], ["--reset-ledger", "--manifest-file", str(self.home / "m.json")], ["--reset-ledger", "--no-report"], ["--reset-ledger", "--report", str(self.home / "r.md")],
+                     ["--reset-ledger", "--slices", SEEDED], ["--reset-ledger", "--cluster-review", SEEDED, "--slice-file", "-"], ["--reset-ledger", "--merge-reviews", f"{SEEDED}=r.txt"], ["--reset-ledger", "--slice-file", "-"]):
             with self.subTest(argv=argv):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ur.main(argv), ur.EXIT_USAGE)
@@ -7664,6 +7667,23 @@ class ClusterReviewMergeTest(unittest.TestCase):
         parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
         self.assertIsNone(parsed)
         self.assertIn("past the cap", reason)
+
+    def test_a_refused_record_for_a_cluster_new_to_the_ledger_has_its_own_manifest_entry(self):
+        # A first run: no ledger cluster, so no listing line names GEMMA, and
+        # its sibling's accepted record already carries the project. The
+        # manifest still holds GEMMA, with the refusal as its error, so
+        # `finish` requires it in the document's scope.
+        self.assertFalse(self.state()[0].get("clusters"))
+        good = self.results(FakeFleet, NOW)
+        manifest_path = self.home / "m.json"
+        merged = ur.merge_reviews(args(manifest_file=str(manifest_path), output=str(self.home / "out.json"), report=str(self.home / "r.md")), [good[0], (GEMMA, "I could not reach it.")], now=NOW)
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
+        self.assertIn(SEEDED, entries)
+        self.assertIn(GEMMA, entries)
+        self.assertEqual(entries[GEMMA]["outcome"], ur.MANIFEST_OUTCOME_GATE_FAILED)
+        self.assertIn("the child's review was not used", entries[GEMMA]["error"])
+        self.assertIn("no review", entries[GEMMA]["error"])
 
     def test_a_record_nested_deep_is_refused_not_a_crash(self):
         # Deep enough that re-encoding it for the digest would overflow the
