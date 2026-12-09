@@ -77,7 +77,7 @@ import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Iterable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, NamedTuple
 
@@ -23170,6 +23170,7 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
             run_is_scheduled(bool(getattr(args, "scheduled", False))),
             datetime.now(timezone.utc),
         )
+        _restore_carry(audit_id)
     # The relay posts what this file holds instead of the run's final message,
     # so a run that dies before its `finish` must not leave the previous run's
     # report there.
@@ -26267,7 +26268,200 @@ def raise_if_broker_lost(exc: BaseException, command: str) -> None:
         ) from exc
 
 
+# The upgrade retrospective keeps its own state records (ledger and guards,
+# upgrade_retrospective.save_broker_records); its streams carry nothing else, so
+# `finish` never writes a carry record there.
+CARRY_EXCLUDED_AUDITS = frozenset({"upgrade-retrospective"})
+# A project's served order is dropped from the carry once its newest stamp is
+# this old: a project gone from the fleet stops growing the record.
+CARRY_PROJECT_MAX_AGE = timedelta(days=60)
+
+
+def _carry_target(audit_id: str):
+    """(store client, stream, store repo, run id) for this run's carry (#7466), or None.
+
+    Profile work only: the broker store, a task credential, and this audit's
+    own builtin schedule trigger. The shell, a run with no such trigger, a
+    canary (a shadow run, which neither restores nor records), and the
+    retrospective have none: the shell keeps its scratch, which persists.
+    """
+    if audit_id in CARRY_EXCLUDED_AUDITS:
+        return None
+    client = _report_store_client()
+    if client is None:
+        return None
+    status = _report_status()
+    run = status.task_id_from_credential()
+    trigger = status.task_trigger_stream()
+    if not run or trigger != audit_id:
+        return None
+    try:
+        repo = shadow_store_repo(audit_id)
+    except Exception as exc:  # noqa: BLE001 -- no key, no carry: the run goes on as a first run would
+        log(f"NOTE: no store key for {audit_id}'s carry ({exc}); this run reads and writes none.")
+        return None
+    return client, trigger, repo, run
+
+
+# patch_readiness's per-project served-order file under scratch
+# (READINESS_STATE_SUBDIR/<project>/READINESS_LAST_RUN_FILE there); a test
+# holds the two equal.
+READINESS_STATE_SUBDIR = "upgrade-readiness-state"
+READINESS_LAST_RUN_FILE = "last-run.json"
+# A GCP project id, with a legacy `<domain>:` prefix allowed, as collect.py's
+# KCC_TARGET_PROJECT_RE: the only directory name a restored served order is
+# written under. One path segment, never `.` or `..`.
+CARRY_PROJECT_RE = re.compile(r"(?:[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?")
+# Where `start` keeps the carry it read, for this run's `finish`: read before
+# `finish` publishes, when the store's current record is still the previous
+# run's, so `finish` needs no store read of its own.
+CARRY_READ_TEMPLATE = "carry_read_{audit_id}.json"
+
+
+def _carry_read_path(audit_id: str) -> Path:
+    return Path(SCRATCH_DIR) / CARRY_READ_TEMPLATE.format(audit_id=audit_id)
+
+
+def _keep_carry_read(audit_id: str, run: str | None, carry: dict) -> None:
+    try:
+        _carry_read_path(audit_id).write_text(json.dumps({"run": run, "carry": carry}, sort_keys=True), encoding="utf-8")
+    except OSError:
+        return
+
+
+def _kept_carry_read(audit_id: str) -> tuple[str | None, dict] | None:
+    """(run, carry) as `start` read it; None when `start` read none (an outage) or it can't be read."""
+    try:
+        kept = json.loads(_carry_read_path(audit_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(kept, dict) or not isinstance(kept.get("carry"), dict):
+        return None
+    run = kept.get("run")
+    return (run if isinstance(run, str) else None), kept["carry"]
+
+
+def _readiness_last_run_files() -> dict[str, Path]:
+    """Every project's served-order file this scratch holds, by project."""
+    root = Path(SCRATCH_DIR) / READINESS_STATE_SUBDIR
+    return {path.parent.name: path for path in root.glob(f"*/{READINESS_LAST_RUN_FILE}")}
+
+
+def _restore_carry(audit_id: str) -> None:
+    """On profile work, put the stream's carry (#7466) back where this run's steps read it. Best-effort.
+
+    The gate's record (manifest_delta's scratch file, read by `precheck`) and
+    each project's served order (patch_readiness's `last-run.json`), from the
+    current state record. A file already in scratch stands: it is this
+    task's. No carry, or none readable, leaves scratch as it is, and the run
+    is a first run, as every run on profile work was before.
+    """
+    target = _carry_target(audit_id)
+    if target is None:
+        return
+    client, stream, repo, _ = target
+    status = _report_status()
+    try:
+        current_run, carry = status.read_carry_record(client, stream, repo)
+    except status.ReportStoreUnavailable as exc:
+        log(f"NOTE: {stream}'s carry could not be read ({exc}); this run starts as a first run.")
+        return
+    _keep_carry_read(audit_id, current_run, carry)
+    if not carry:
+        return
+    try:
+        digest = _manifest_delta().usable_record(carry.get(status.CARRY_MANIFEST_DIGEST), audit_id)
+        path = _manifest_delta().digest_path_for(audit_id, SCRATCH_DIR)
+        if digest is not None and not path.exists():
+            path.write_text(json.dumps(digest, sort_keys=True), encoding="utf-8")
+        last_run = carry.get(status.CARRY_READINESS_LAST_RUN)
+        for project, stamps in (last_run.items() if isinstance(last_run, dict) else ()):
+            if not isinstance(stamps, dict) or not CARRY_PROJECT_RE.fullmatch(str(project)):
+                continue
+            path = Path(SCRATCH_DIR) / READINESS_STATE_SUBDIR / project / READINESS_LAST_RUN_FILE
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({str(k): str(v) for k, v in stamps.items()}, sort_keys=True), encoding="utf-8")
+        log(f"carry: restored {stream}'s carry from the store")
+    except OSError as exc:
+        log(f"WARNING: {stream}'s carry was not restored ({exc}); this run starts as a first run.")
+
+
+def _save_carry(audit_id: str, stored: dict | None) -> None:
+    """Write this scheduled profile run's carry as its state record (#7466). Best-effort: never fails the run.
+
+    The pieces: the gate's record `_record_scheduled_digest_file` just left in
+    scratch (or none, when it removed it), and each project's served order
+    patch_readiness left there, over the projects of the current record this
+    run did not serve. Only a published run writes one, so the record sits
+    beside a ring entry of its own run, where `current_run_record` finds it.
+    """
+    if not stored or is_diverted(stored) or stored.get(RUN_SCHEDULED_KEY) is not True:
+        return
+    target = _carry_target(audit_id)
+    if target is None:
+        return
+    client, stream, repo, run = target
+    status = _report_status()
+    kept = _kept_carry_read(audit_id)
+    if kept is not None:
+        current_run, carry = kept
+    else:
+        try:
+            current_run, carry = status.read_carry_record(client, stream, repo)
+        except status.ReportStoreUnavailable as exc:
+            # An outage is not an empty carry: writing now would drop every
+            # project this run didn't serve. The record before stays current.
+            log(f"WARNING: {stream}'s carry could not be read ({exc}); this run saves none, and the next starts from the one before.")
+            return
+    if current_run == run:
+        # A `finish` again in the same task: the record is written once.
+        log(f"carry: {stream}'s carry for this run is already saved")
+        return
+    try:
+        carry = dict(carry)
+        last_run = carry.get(status.CARRY_READINESS_LAST_RUN)
+        last_run = dict(last_run) if isinstance(last_run, dict) else {}
+        for project, path in _readiness_last_run_files().items():
+            try:
+                stamps = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(stamps, dict):
+                last_run[project] = {str(k): str(v) for k, v in stamps.items()}
+        # Only what `_restore_carry` would put back, and not a project the
+        # fleet stopped serving: the newest stamp under the age limit.
+        oldest = (datetime.now(timezone.utc) - CARRY_PROJECT_MAX_AGE).strftime("%Y-%m-%dT%H:%M:%SZ")
+        last_run = {
+            project: stamps
+            for project, stamps in last_run.items()
+            if CARRY_PROJECT_RE.fullmatch(str(project)) and isinstance(stamps, dict) and max(map(str, stamps.values()), default="") >= oldest
+        }
+        if last_run:
+            carry[status.CARRY_READINESS_LAST_RUN] = last_run
+        else:
+            carry.pop(status.CARRY_READINESS_LAST_RUN, None)
+        digest = _manifest_delta().read_record(audit_id, SCRATCH_DIR)
+        if digest is not None:
+            carry[status.CARRY_MANIFEST_DIGEST] = digest
+        else:
+            carry.pop(status.CARRY_MANIFEST_DIGEST, None)
+        client.write_run_record(status.STATE_RECORD_PREFIX, stream, repo, run, status.carry_record(run, carry))
+        # A `finish` again in this task then reads its own record as current.
+        _keep_carry_read(audit_id, run, carry)
+        log(f"carry: saved this run's carry for {stream} as {status.STATE_RECORD_PREFIX}{run}")
+    except Exception as exc:  # noqa: BLE001 -- the carry is for the next run; this one has published
+        log(f"WARNING: this run's carry for {stream} was not saved ({exc}); the next scheduled run starts from the one before.")
+
+
 def _record_scheduled_digest(args: argparse.Namespace, audit_id: str, stored: dict | None) -> None:
+    """Leave the gate's record, and on profile work the run's carry, after a scheduled `finish` published."""
+    _record_scheduled_digest_file(args, audit_id, stored)
+    if getattr(args, "scheduled", False):
+        _save_carry(audit_id, stored)
+
+
+def _record_scheduled_digest_file(args: argparse.Namespace, audit_id: str, stored: dict | None) -> None:
     """Leave the gate's record after a scheduled `finish` published. Best-effort: never fails the run.
 
     `stored` is what `_finish` handed back: the envelope the store kept of
