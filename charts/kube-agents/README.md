@@ -1556,6 +1556,34 @@ write access to admission policies, so it can't change this one. On Kubernetes
 its notes warn that only the API server's escalation check bounds the
 operator's RBAC writes.
 
+Another, `kube-agents-teambinding`, is generated from
+`k8s-operator/config/admission/teambinding-policy.yaml`. It lets only the
+principals that `admissionPolicy.teamBindingPrincipals` names create or change a
+`TeamBinding`. Each name is a user name as the API server sees it
+(`kubectl auth whoami` prints yours): on GKE the email of a Google account or of
+a Google service account, or `system:serviceaccount:<namespace>:<name>` for a
+ServiceAccount. A name must match exactly, letter case included. The list is
+empty by default, and an empty list refuses each create and each change. The
+chart adds no name itself: the principal that applies the chart and the operator
+are refused unless the list names them.
+
+The policy holds a direct write. An identity that can act as a named principal
+writes under that name: one with the `impersonate` verb on a named user, or one
+that can get a token of a named ServiceAccount or run a pod as it. So a
+ServiceAccount of the install's namespace or of a profile namespace is a poor
+name for the list. The policy does not hold a delete of a binding. A delete with
+foreground or orphan propagation still finishes only when a named principal
+removes the finalizer, because the garbage collector's update is refused like
+each other update.
+
+The policy holds bindings in each namespace. In a cluster with a second
+release, which sets `admissionPolicy.enabled=false`, the list of the release
+that installs the policy holds both releases' bindings; the second release's
+own list has no effect, and an uninstall of the first release removes the hold
+for both. On Kubernetes 1.29, or with `admissionPolicy.enabled=false`, the chart
+renders no policy, and each principal with a role for the kind can write a
+binding.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's

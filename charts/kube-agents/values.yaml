@@ -30,6 +30,8 @@
 # reference) or change a built-in's spec (spec.suspend excepted).
 # And templates/operator-rbac-admission-policy.yaml: the operator's own RBAC writes
 # are held to the names and labels it renders, bindings to its own roles.
+# And templates/teambinding-admission-policy.yaml: only a principal that
+# teamBindingPrincipals names may create or change a TeamBinding.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -37,6 +39,19 @@
 # nothing the operator creates.
 admissionPolicy:
   enabled: true
+  # The user names that may create or change a TeamBinding, as the API server
+  # sees them (`kubectl auth whoami` prints yours): on GKE the email of a
+  # Google account or of a Google service account, or
+  # system:serviceaccount:<namespace>:<name> for a ServiceAccount. A name must
+  # match exactly, letter case included. The list is empty by default, and an
+  # empty list refuses each create and each change of a TeamBinding. The chart
+  # adds no name itself: the principal that applies the chart and the operator
+  # are refused unless the list names them. An identity that can act as a
+  # named principal (the impersonate verb, a token of a named ServiceAccount)
+  # writes under that name. A delete is not held, but a delete with foreground
+  # or orphan propagation finishes only when a named principal removes the
+  # finalizer. templates/teambinding-admission-policy.yaml has the details.
+  teamBindingPrincipals: []
 
 # Preflight ResourceQuota validation at chart render time (#749).
 # When enabled and running against a live cluster (`helm install` or `helm upgrade`),
