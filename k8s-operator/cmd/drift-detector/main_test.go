@@ -19,6 +19,7 @@ import (
 	"errors"
 	"flag"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
@@ -682,5 +683,46 @@ func TestFirstPullDeadlineFlag(t *testing.T) {
 	}
 	if got := exitStatus(errors.New("anything else")); got != exitFailure {
 		t.Errorf("exitStatus of an ordinary error = %d, want exitFailure (%d)", got, exitFailure)
+	}
+}
+
+// applyMemoryLimit sets the runtime's soft limit to a quarter of what the
+// operator reports as the container's limit (#1934), and leaves it alone when
+// GOMEMLIMIT is set. internal/memlimit's tests cover the derivation; this pins
+// the detector's own variable and its own share.
+func TestApplyMemoryLimit_SetsTheRuntimeSoftLimit(t *testing.T) {
+	// SetMemoryLimit(-1) reads the current limit without changing it.
+	prev := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+
+	t.Setenv("GOMEMLIMIT", "")
+	t.Setenv("DRIFT_DETECTOR_MEMORY_LIMIT_BYTES", "2147483648")
+	applyMemoryLimit()
+	if got := debug.SetMemoryLimit(-1); got != 536870912 {
+		t.Errorf("runtime soft limit = %d, want 536870912", got)
+	}
+
+	debug.SetMemoryLimit(prev)
+	t.Setenv("GOMEMLIMIT", "256MiB")
+	applyMemoryLimit()
+	if got := debug.SetMemoryLimit(-1); got != prev {
+		t.Errorf("runtime soft limit = %d with GOMEMLIMIT set, want it untouched at %d", got, prev)
+	}
+}
+
+// realMain applies the limit before anything that can fail: a missing
+// --project stops the run straight after it, and the runtime's limit shows
+// whether the call happened.
+func TestRealMain_AppliesTheMemoryLimitBeforeValidating(t *testing.T) {
+	prev := debug.SetMemoryLimit(-1)
+	t.Cleanup(func() { debug.SetMemoryLimit(prev) })
+	t.Setenv("GOMEMLIMIT", "")
+	t.Setenv("DRIFT_DETECTOR_MEMORY_LIMIT_BYTES", "2147483648")
+
+	if err := realMain(nil); err == nil || !strings.Contains(err.Error(), "--project") {
+		t.Fatalf("want realMain to stop on the missing --project, got err=%v", err)
+	}
+	if got := debug.SetMemoryLimit(-1); got != 536870912 {
+		t.Errorf("runtime soft limit after realMain = %d, want 536870912", got)
 	}
 }

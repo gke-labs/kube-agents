@@ -58,6 +58,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
 )
 
 const (
@@ -69,6 +71,22 @@ const (
 	// step with that module's subscription_name variable; overriding one
 	// without the other is the likeliest reason this binary finds nothing.
 	defaultSubscriptionName = "platform-agent-drift-audit-sub"
+
+	// memoryLimitEnv carries the container's memory limit in bytes. The
+	// operator sets it through the Downward API from the agent-api-auth
+	// container's limits.memory (driftDetectorMemoryLimitEnv in
+	// platformagent_manifests.go). An explicit GOMEMLIMIT takes precedence
+	// (internal/memlimit).
+	memoryLimitEnv = "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES"
+	// memoryLimitFraction is the detector's share of that limit as its Go
+	// soft limit. The container also runs the event watcher, which takes 0.5
+	// (cmd/k8s-event-watcher/main.go), and the Python API authenticator and,
+	// in the api-proxy role, the audit-report store listener, so a quarter
+	// leaves those two the remaining quarter between them. The detector's working
+	// set is tens of megabytes (synchronous pull, at most one batch in
+	// flight), so this is a guard, not a budget it is expected to reach. #1635
+	// is where measured working sets can retune the split.
+	memoryLimitFraction = 0.25
 
 	// maxMessagesCeiling is the largest batch the Pub/Sub pull API accepts. A
 	// larger request is rejected on every pull, so rejecting it at startup
@@ -422,6 +440,21 @@ func exitStatus(err error) int {
 	return exitFailure
 }
 
+// applyMemoryLimit sets the Go runtime's soft memory limit to
+// memoryLimitFraction of the container's, when the operator has told the
+// detector what that is and nothing else has set a limit (memlimit.Apply, the
+// derivation the watcher shares). One line either way, so the startup log
+// says which limit the process is running under.
+func applyMemoryLimit() {
+	limitBytes, applied, reason := memlimit.Apply(memoryLimitEnv, memoryLimitFraction)
+	if !applied {
+		log.Printf("%s: memory limit not derived: %s", commandName, reason)
+		return
+	}
+	log.Printf("%s: Go soft memory limit set to %d bytes (%s=%s × %g)",
+		commandName, limitBytes, memoryLimitEnv, os.Getenv(memoryLimitEnv), memoryLimitFraction)
+}
+
 // realMain is separated from main so the startup path is testable: everything
 // except the process exit happens here.
 func realMain(argv []string) error {
@@ -429,6 +462,7 @@ func realMain(argv []string) error {
 	if err != nil {
 		return err
 	}
+	applyMemoryLimit()
 	if f.project == "" {
 		return errors.New("--project is required")
 	}
