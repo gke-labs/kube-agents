@@ -8,6 +8,7 @@ name: Release Notes Check
 # release, and by hand for any tag.
 
 on:
+  #checkov:skip=CKV_GHA_7:One input, the release tag to check, which reaches the step through env and is refused unless it is a release tag (1.2.3); nothing is built
   release:
     types: [published, edited]
   workflow_dispatch:
