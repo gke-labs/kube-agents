@@ -290,7 +290,8 @@ steps:
         build_and_push dispatcher "$_A2A_DISPATCHER_URI" a2a
         # The Teams inbound receiver (#1034), the same shape as the console.
         build_and_push teams-inbound "$_A2A_TEAMS_INBOUND_URI" a2a
-        # The cluster profile's persona: Debian and the persona directory.
+        # The cluster profile's persona: Debian, its packages upgraded, and the
+        # persona directory.
         build_and_push persona-cluster "$_PERSONA_CLUSTER_URI" agents/cluster/persona
         # The tse profile's persona, the same shape (#3842).
         build_and_push persona-tse "$_PERSONA_TSE_URI" agents/tse/persona

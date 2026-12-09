@@ -109,6 +109,9 @@ PLUGIN_IMAGE_REGISTRY_READY=0
 PLUGIN_IMAGE_STAGING_LEFT=""
 # Set by plugin_image_builder.
 PLUGIN_IMAGE_BUILDER_RESOLVED=""
+# Appended to the build failure when the builder was docker: the two causes the Dockerfile's
+# upgrade step adds to a build that used to be a FROM and a COPY, and the way past both.
+PLUGIN_DOCKER_FAILURE_HINT=" The Dockerfile's RUN step upgrades Debian packages, so docker has to reach the Debian archive, and a TARGET_PLATFORM that is not this machine's needs emulation (binfmt and QEMU) under docker. IMAGE_BUILDER=crane builds without running that step: the image then has the base's packages as pinned, without the upgrade."
 
 plugin_image_die() {
     printf 'error: %s\n' "$*" >&2
@@ -901,6 +904,21 @@ plugin_image_docker_publish() {
     docker push "$image" || return 1
 }
 
+# Whether the plugin's Dockerfile has a RUN instruction: the step docker runs and crane
+# cannot. A comment that mentions RUN is not one.
+plugin_image_dockerfile_has_run() {
+    local line=""
+
+    [ -f "$1/Dockerfile" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in
+            RUN\ *|run\ *) return 0 ;;
+        esac
+    done <"$1/Dockerfile"
+    return 1
+}
+
 # Assemble the image with crane and push it without requiring a Docker daemon: the same
 # plugin layer `docker build` makes, on the Dockerfile's base as the registry has it.
 #
@@ -911,7 +929,7 @@ plugin_image_docker_publish() {
 plugin_image_crane_publish() {
     local plugin_dir="$1" src_dir="$2" image="$3"
     local root="$4/root" layer="$4/layer.tar" staging="$3.staging"
-    local base_image="" has_files_copy=0 has_run=0 line=""
+    local base_image="" has_files_copy=0 line=""
 
     if [ -f "${plugin_dir}/Dockerfile" ]; then
         while IFS= read -r line || [ -n "$line" ]; do
@@ -925,13 +943,10 @@ plugin_image_crane_publish() {
                 COPY\ *\ /files*|copy\ *\ /files*)
                     has_files_copy=1
                     ;;
-                RUN\ *|run\ *)
-                    has_run=1
-                    ;;
             esac
         done <"${plugin_dir}/Dockerfile"
     fi
-    if [ "$has_run" = "1" ]; then
+    if plugin_image_dockerfile_has_run "$plugin_dir"; then
         printf '%s\n' \
             "  NOTE: crane cannot run the Dockerfile's RUN step, which upgrades the base image's" \
             "        Debian packages. This image has the plugin's files on the base as pinned," \
@@ -1002,7 +1017,7 @@ plugin_image_crane_publish() {
 #   plugin_dir  the chart directory, holding the Dockerfile and .dockerignore
 #   src_dir     the tree the Dockerfile copies to /, which crane tars directly
 plugin_image_publish() {
-    local plugin_dir="$1" src_dir="$2" image="$PLUGIN_IMAGE_REF" builder work
+    local plugin_dir="$1" src_dir="$2" image="$PLUGIN_IMAGE_REF" builder work hint=""
 
     [ -n "$image" ] || plugin_image_die "plugin_image_publish was called before plugin_image_resolve."
 
@@ -1052,6 +1067,16 @@ plugin_image_publish() {
             "        PLUGIN_IMAGE_TAG to get a content tag that changes when the source does."
     elif plugin_image_exists "$image" "$builder"; then
         echo "  ${image} is already published — the source has not changed since it was built."
+        # The content tag does not record the builder, so this run cannot tell whether the
+        # image it is about to install had its packages upgraded. Said only where the
+        # Dockerfile has a step crane would have skipped.
+        if plugin_image_dockerfile_has_run "$plugin_dir"; then
+            printf '%s\n' \
+                "  NOTE: the published image may be a crane build, which has the base image's Debian" \
+                "        packages as pinned, without the Dockerfile's upgrade. To publish a Docker" \
+                "        build, install again with IMAGE_BUILDER=docker and PLUGIN_IMAGE_TAG set to" \
+                "        a new tag, and set both on each later install."
+        fi
         plugin_image_logout "$image" "$builder"
         return 0
     fi
@@ -1067,7 +1092,8 @@ plugin_image_publish() {
     esac || {
         rm -rf "$work"
         plugin_image_logout "$image" "$builder"
-        plugin_image_die "could not build and publish ${image} with ${builder}. Nothing was left under that tag, so re-running the installer retries cleanly."
+        [ "$builder" = "docker" ] && hint="$PLUGIN_DOCKER_FAILURE_HINT"
+        plugin_image_die "could not build and publish ${image} with ${builder}. Nothing was left under that tag, so re-running the installer retries cleanly.${hint}"
     }
     rm -rf "$work"
     plugin_image_logout "$image" "$builder"

@@ -47,6 +47,12 @@ SHIPPED_PLUGIN_DOCKERFILES = (
 UPGRADE_COMMAND = "apt-get upgrade"
 CRANE_SKIPPED_RUN_NOTE = "NOTE: crane cannot run the Dockerfile's RUN step"
 DOCKER_NO_CACHE_FLAG = "--no-cache"
+# What the skip path says of a tag that is already published, where the Dockerfile has a
+# RUN: the builder is not in the content tag, so the image may be crane's.
+ALREADY_PUBLISHED = "is already published"
+PUBLISHED_MAY_BE_CRANE_NOTE = "NOTE: the published image may be a crane build"
+# What a failed docker build adds to its error: the two things the RUN needs.
+DOCKER_FAILURE_NEEDS = ("Debian archive", "TARGET_PLATFORM", "emulation", "IMAGE_BUILDER=crane")
 
 # Resolved once, and invoked by absolute path: several tests hand the library a PATH with
 # no image builder on it, and looking bash itself up on that PATH would fail to start.
@@ -1093,6 +1099,63 @@ class PublishGuardTests(PluginTreeMixin, unittest.TestCase):
         result = self.publish_unresolved(plugin, self.crane_stub_without_published_tag())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn(CRANE_SKIPPED_RUN_NOTE, result.stdout)
+
+    def test_a_published_tag_says_it_may_be_a_crane_build_when_the_dockerfile_has_a_run(self):
+        # The tag exists, so nothing is built and no builder's note is printed. The content
+        # tag does not record the builder: the image may be crane's, without the upgrade,
+        # and the skip says so, with the way to publish a docker build.
+        for shipped in SHIPPED_PLUGIN_DOCKERFILES:
+            with self.subTest(dockerfile=shipped):
+                plugin = self.make_plugin(
+                    dockerfile=(REPO_ROOT / shipped).read_text(), files={"files/a.txt": "a"}
+                )
+                result = self.publish_unresolved(plugin, self.crane_stub())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(ALREADY_PUBLISHED, result.stdout)
+                self.assertIn(PUBLISHED_MAY_BE_CRANE_NOTE, result.stdout)
+                self.assertIn("IMAGE_BUILDER=docker", result.stdout)
+                self.assertIn("PLUGIN_IMAGE_TAG", result.stdout)
+                self.assertIn("each later install", result.stdout)
+                self.assertNotIn("append", self.crane_calls.read_text())
+
+    def test_a_published_tag_says_nothing_of_crane_for_a_dockerfile_without_a_run(self):
+        # The control: with no RUN the two builders make the same image.
+        plugin = self.make_plugin(
+            dockerfile="FROM busybox:musl\n# RUN nothing: this image is a base and a copy\nCOPY files/ /\n",
+            files={"files/a.txt": "a"},
+        )
+        result = self.publish_unresolved(plugin, self.crane_stub())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(ALREADY_PUBLISHED, result.stdout)
+        self.assertNotIn(PUBLISHED_MAY_BE_CRANE_NOTE, result.stdout)
+
+    def test_a_failed_docker_build_names_what_the_upgrade_step_needs(self):
+        # The RUN made a docker build need the Debian archive and, for a foreign
+        # TARGET_PLATFORM, emulation. The failure names both and the builder that needs
+        # neither; a failed crane build, which runs nothing, does not.
+        plugin = self.make_plugin(files={"files/a.txt": "a"})
+        bin_dir = pathlib.Path(tempfile.mkdtemp(prefix="plugin-image-docker-"))
+        self.addCleanup(shutil.rmtree, bin_dir, ignore_errors=True)
+        stub = bin_dir / "docker"
+        stub.write_text('#!/bin/sh\ncase "$1" in\n    build|manifest) exit 1 ;;\n    *) exit 0 ;;\nesac\n')
+        stub.chmod(0o755)
+        result = self.publish_unresolved(
+            plugin, {"PATH": tool_only_path(self, bin_dir), "IMAGE_BUILDER": "docker"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not build and publish example.com/x/y:v1 with docker", result.stderr)
+        for needed in DOCKER_FAILURE_NEEDS:
+            self.assertIn(needed, result.stderr)
+
+        env = self.crane_stub()
+        pathlib.Path(env["CRANE_BIN"]).write_text(
+            '#!/bin/sh\ncase "$1" in\n    digest|append) exit 1 ;;\n    *) exit 0 ;;\nesac\n'
+        )
+        result = self.publish_unresolved(plugin, env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not build and publish example.com/x/y:v1 with crane", result.stderr)
+        for needed in DOCKER_FAILURE_NEEDS:
+            self.assertNotIn(needed, result.stderr)
 
     def crane_stub_without_published_tag(self):
         """crane_stub, with `crane digest` failing so the tag reads as not yet published."""

@@ -45,26 +45,32 @@ builder (Docker, or crane appending the plugin directory layer onto `debian:trix
 dual-layer image) is driven locally by [`lib/plugin_image.sh`](lib/plugin_image.sh) — shared by both
 installers. Nothing here submits a Cloud Build: that needs the API, the billing and a credential
 Cloud Build will accept for quota, none of which a laptop reliably has, and the installers have to
-work there.
+work there. A Docker build of a plugin image has to reach the Debian archive, and fails if it
+cannot; a crane build reads the registry alone.
 
 The two builders ship the same plugin files, and not the same Debian packages. The upgrade is
 a `RUN` in the `Dockerfile`, which takes the security updates Debian has published since the
 pinned base was built. Docker runs it, without its build cache, so the packages are those of
 the day of the build. crane cannot run a command: its image is the plugin layer on the base as
-pinned, and the installer prints a note that says so. The plugin loads the same from either;
-the difference is what an image scanner reports. The content tag does not record the builder,
+pinned, and the installer prints a note that says so. Docker runs the `RUN` on
+`TARGET_PLATFORM`, so a platform that is not the build machine's needs emulation (binfmt and
+QEMU) under Docker; crane runs nothing and only stamps the platform on the image. The plugin
+loads the same from either; the difference is what an image scanner reports. The content tag
+does not record the builder,
 and a content tag that is already published is not rebuilt, so the first builder to publish a
 tag decides which image it names. To replace a crane-built image with a Docker-built one, set
-`IMAGE_BUILDER=docker` and a new `PLUGIN_IMAGE_TAG`. A published image also keeps the packages
-of its build day until the plugin's source changes: the release images are rebuilt with every
-release, a locally built one is not.
+`IMAGE_BUILDER=docker` and a new `PLUGIN_IMAGE_TAG`, and repeat both on each later install: an
+install without them goes back to the content tag and the image it names. A published image
+also keeps the packages of its build day until the plugin's source changes. The release images
+are built when their commit lands on `main`, and a release retags them without a rebuild; a
+locally built one is rebuilt only when its source changes.
 
 | Variable           | Default                                                    | What it changes                                       |
 | ------------------ | ---------------------------------------------------------- | ----------------------------------------------------- |
 | `PLUGIN_IMAGE`     | unset                                                      | Install this exact reference; skip the build          |
 | `IMAGE_BUILDER`    | `auto` — `docker` when a daemon answers, otherwise `crane` | How the image is produced; only `docker` upgrades     |
 | `CRANE_BIN`        | `crane`                                                    | Where crane lives                                     |
-| `TARGET_PLATFORM`  | `linux/amd64`                                              | The platform stamped on the image                     |
+| `TARGET_PLATFORM`  | `linux/amd64`                                              | The image's platform; Docker may need emulation       |
 | `AR_LOCATION`      | the agent image's, else `$REGION`, else `us-central1`      | Artifact Registry location                            |
 | `AR_PROJECT`       | the agent image's, else the install project                | Artifact Registry project                             |
 | `AR_REPOSITORY`    | the agent image's, else `kube-agents`                      | Artifact Registry repository (created if absent)      |

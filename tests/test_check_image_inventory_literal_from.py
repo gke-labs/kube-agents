@@ -74,25 +74,45 @@ _RUN = _RUN_DECLARATION.strip().removeprefix(f"readonly {_RUN_CONSTANT}='").remo
 # the declaration looks for these, so a declaration emptied of one fails here
 # and not only in a scan of a published image.
 _RUN_COMMANDS = (
-    "apt-get update",
+    "apt-get update -o APT::Update::Error-Mode=any",
     "apt-get upgrade -y --no-install-recommends",
-    'test -z "$(apt-mark showhold)"',
-    'if apt-get -s dist-upgrade | grep "^Inst" >&2; then echo "the upgrade kept a package back" >&2; exit 1; fi',
+    'held="$(apt-mark showhold)"',
+    'if [ -n "${held}" ]; then echo "held packages block the upgrade: ${held}" >&2; exit 1; fi',
+    'simulated="$(apt-get -s dist-upgrade)"',
+    'if printf "%s\\n" "${simulated}" | grep "^Inst" >&2; then echo "the upgrade kept a package back" >&2; exit 1; fi',
     "rm -rf /var/lib/apt/lists/*",
+)
+# Where the four commands of the two guards sit in _RUN_COMMANDS.
+_GUARDS = slice(2, 6)
+# The forms the line had, which fail open: a plain `apt-get update` exits 0
+# when it fetched no index, and a pipeline or a bare `test -z "$(...)"` under
+# `sh -c` takes grep's or test's status and drops apt's.
+_FAIL_OPEN_FORMS = (
+    "apt-get update &&",
+    "apt-get -s dist-upgrade |",
+    'test -z "$(apt-mark showhold)"',
 )
 _COMMAND_SEPARATOR = " && "
 _RUN_KEYWORD = "RUN "
 # How a Dockerfile usually breaks a long RUN, which the fence refuses here.
 _CONTINUATION = " \\\n    && "
-# The six Dockerfiles the fence holds, read as they ship.
-_SHIPPED_DOCKERFILES = (
-    "agentplugins/pubsub-platform/Dockerfile",
-    "agentplugins/gke-stockout-investigator/Dockerfile",
-    "a2a/Dockerfile.persona-cluster",
-    "a2a/Dockerfile.persona-tse",
-    "a2a/Dockerfile.persona-fleet-audit",
-    "a2a/Dockerfile.persona-helpers",
+# The Dockerfiles the fence holds, read from the tree with the script's own two
+# globs (check_plugin_dockerfiles_are_fenced), so a new one is covered here
+# without an edit. A persona Dockerfile's .dockerignore matches its glob too.
+_DOCKERIGNORE_SUFFIX = ".dockerignore"
+_SHIPPED_DOCKERFILES = tuple(
+    sorted(
+        path.relative_to(_REPO_ROOT).as_posix()
+        for pattern in ("agentplugins/*/Dockerfile", "a2a/Dockerfile.persona-*")
+        for path in _REPO_ROOT.glob(pattern)
+        if path.suffix != _DOCKERIGNORE_SUFFIX
+    )
 )
+# The Dockerfile a failure points to for the upgrade line, declared in the
+# script and lifted with the function that reads it.
+_EXAMPLE_CONSTANT = "UPGRADE_RUN_EXAMPLE"
+_EXAMPLE_DECLARATION = lift_constant(_EXAMPLE_CONSTANT, _SCRIPT.read_text(), _SCRIPT)
+_MISSING_RUN = "the upgrade RUN is missing: copy the RUN line from a2a/Dockerfile.persona-cluster"
 
 
 def _run_check(dockerfile: str, pin: str = _PIN, src: str = _SRC, dest: str = "") -> subprocess.CompletedProcess:
@@ -102,7 +122,7 @@ def _run_check(dockerfile: str, pin: str = _PIN, src: str = _SRC, dest: str = ""
         root = pathlib.Path(tmp)
         (root / "Dockerfile").write_text(dockerfile, encoding="utf-8")
         script = (
-            "set -u\nstatus=0\nINVENTORY=images.json\n" + _RUN_DECLARATION +
+            "set -u\nstatus=0\nINVENTORY=images.json\n" + _RUN_DECLARATION + _EXAMPLE_DECLARATION +
             f'repo_of() {{ echo "{_REPOSITORY}"; }}\n'
             f'pin_of() {{ echo "{pin}"; }}\n'
             + functions
@@ -123,7 +143,7 @@ def _run_persona_sweep(fenced: bool) -> subprocess.CompletedProcess:
         (root / "a2a" / "Dockerfile.persona-x").write_text(f"FROM debian:{_PIN}\n{_RUN}\nCOPY . /files/\n", encoding="utf-8")
         call = f"check_literal_from {_NAME} a2a/Dockerfile.persona-x . /files/\n" if fenced else ""
         script = (
-            f"set -u\nstatus=0\nINVENTORY=images.json\n{_PLUGIN_DIR_DECLARATION}\n{_RUN_DECLARATION}"
+            f"set -u\nstatus=0\nINVENTORY=images.json\n{_PLUGIN_DIR_DECLARATION}\n{_RUN_DECLARATION}{_EXAMPLE_DECLARATION}"
             f'repo_of() {{ echo "{_REPOSITORY}"; }}\n'
             f'pin_of() {{ echo "{_PIN}"; }}\n'
             + functions
@@ -150,7 +170,7 @@ def _run_sweep(present: tuple, fenced: tuple, body: str = None) -> subprocess.Co
             (plugin_dir / "Dockerfile").write_text(body, encoding="utf-8")
         calls = "".join(f"check_literal_from {_NAME} agentplugins/{plugin}/Dockerfile {_SRC}\n" for plugin in fenced)
         script = (
-            f"set -u\nstatus=0\nINVENTORY=images.json\n{_PLUGIN_DIR_DECLARATION}\n{_RUN_DECLARATION}"
+            f"set -u\nstatus=0\nINVENTORY=images.json\n{_PLUGIN_DIR_DECLARATION}\n{_RUN_DECLARATION}{_EXAMPLE_DECLARATION}"
             f'repo_of() {{ echo "{_REPOSITORY}"; }}\n'
             f'pin_of() {{ echo "{_PIN}"; }}\n'
             + functions
@@ -237,7 +257,7 @@ class CheckLiteralFromTest(unittest.TestCase):
         # the pinned base's packages, and any other command there would pass
         # as it. Each case is the shape with one change to that line.
         guards_dropped = _RUN_KEYWORD + _COMMAND_SEPARATOR.join(
-            _RUN_COMMANDS[:2] + _RUN_COMMANDS[4:]
+            _RUN_COMMANDS[: _GUARDS.start] + _RUN_COMMANDS[_GUARDS.stop :]
         )
         continued = _RUN.replace(_COMMAND_SEPARATOR, _CONTINUATION)
         cases = {
@@ -270,13 +290,66 @@ class CheckLiteralFromTest(unittest.TestCase):
 
     def test_the_declared_upgrade_line_is_the_commands_it_has_to_run(self):
         # The fence compares to the declaration, so the declaration is what
-        # decides the image: it is the five commands, in order, and no more.
+        # decides the image: it is these commands, in order, and no more.
         self.assertEqual(_RUN, _RUN_KEYWORD + _COMMAND_SEPARATOR.join(_RUN_COMMANDS))
+        # Each takes its own status into the `&&` chain: none of the forms
+        # that let a failed fetch, hold list or simulation pass is in it.
+        for form in _FAIL_OPEN_FORMS:
+            self.assertNotIn(form, _RUN)
         # And the reader above is not vacuous: a declaration without a guard
         # is a different line.
         for command in _RUN_COMMANDS:
             kept = [c for c in _RUN_COMMANDS if c != command]
             self.assertNotEqual(_RUN, _RUN_KEYWORD + _COMMAND_SEPARATOR.join(kept))
+
+    def test_an_instruction_after_the_copy_fails_closed_with_the_shape(self):
+        # The three lines, right and in order, and then a fourth: the count is
+        # what refuses it, since the first three are all the fence reads.
+        for fourth in ("RUN rm -rf /bin", "USER 0", f"COPY {_SRC} /opt/", "ENTRYPOINT [\"/bin/sh\"]"):
+            with self.subTest(fourth=fourth):
+                result = _run_check(f"FROM debian:{_PIN}\n{_RUN}\nCOPY {_SRC} /\n{fourth}\n")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(_SHAPE, result.stderr)
+                self.assertNotIn(_MISSING_RUN, result.stderr)
+
+    def test_the_old_two_line_shape_is_told_to_copy_the_upgrade_line(self):
+        # A Dockerfile copied from before the upgrade, or written from memory:
+        # the FROM and the COPY, right, and nothing between them.
+        result = _run_check(f"FROM debian:{_PIN}\nCOPY {_SRC} /\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(_MISSING_RUN, result.stderr)
+        self.assertIn(_SHAPE, result.stderr)
+        # Not for a body that is wrong some other way: there the lines found
+        # are the message.
+        for text in (
+            f"FROM debian:{_PIN}\nCOPY other/ /\n",
+            f"FROM debian:{_PIN}\nRUN apt-get upgrade -y\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN}\n",
+        ):
+            with self.subTest(text=text):
+                result = _run_check(text)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn(_MISSING_RUN, result.stderr)
+
+    def test_every_dockerfile_in_the_tree_has_a_call_site(self):
+        # _CALL_SITES is a list kept by hand, and the tree is not: a new
+        # persona or plugin Dockerfile fails here until both name it.
+        self.assertTrue(_SHIPPED_DOCKERFILES, "the globs matched no Dockerfile")
+        text = _SCRIPT.read_text()
+        for path in _SHIPPED_DOCKERFILES:
+            with self.subTest(dockerfile=path):
+                call = f"check_literal_from {_NAME} {path} "
+                self.assertIn(
+                    f"\n{call}",
+                    text,
+                    f"add a `{call}<COPY source> [<COPY destination>]` line to hack/check-image-inventory.sh",
+                )
+                self.assertEqual(
+                    sum(site.startswith(call) for site in _CALL_SITES),
+                    1,
+                    f"add that line to _CALL_SITES in {pathlib.Path(__file__).name}",
+                )
+        self.assertEqual(len(_CALL_SITES), len(_SHIPPED_DOCKERFILES), "_CALL_SITES names a Dockerfile the tree does not hold")
 
     def test_every_shipped_dockerfile_holds_the_upgrade_before_its_copy(self):
         for path in _SHIPPED_DOCKERFILES:
