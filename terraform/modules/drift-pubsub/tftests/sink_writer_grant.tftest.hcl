@@ -609,6 +609,19 @@ run "reads_off_without_a_project_number_is_refused" {
   expect_failures = [google_pubsub_topic_iam_member.sink_writer]
 }
 
+# A blanked override is the documented "off" (variables.tf), so it stands in for no
+# number and is refused like a missing one, as the source grants' precondition does.
+run "reads_off_with_a_blanked_override_and_no_number_is_refused" {
+  command = plan
+
+  variables {
+    read_project_numbers          = false
+    sink_writer_identity_override = ""
+  }
+
+  expect_failures = [google_pubsub_topic_iam_member.sink_writer]
+}
+
 run "reads_off_without_a_source_project_number_is_refused" {
   command = plan
 

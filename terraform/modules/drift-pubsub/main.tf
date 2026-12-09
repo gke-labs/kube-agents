@@ -342,7 +342,7 @@ resource "google_pubsub_topic_iam_member" "sink_writer" {
 
   lifecycle {
     precondition {
-      condition     = var.read_project_numbers || var.project_number != "" || var.sink_writer_identity_override != null
+      condition     = var.read_project_numbers || var.project_number != "" || (var.sink_writer_identity_override != null && var.sink_writer_identity_override != "")
       error_message = "read_project_numbers is false and project_number is empty, so the host's publish grant has no project number to name. Pass project_number, set sink_writer_identity_override, or leave read_project_numbers on."
     }
   }
