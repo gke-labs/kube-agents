@@ -8437,7 +8437,8 @@ def inject_message(
     audit-log record of a change someone made; a stall producer
     (docs/designs/stall-watch-inject.md) sends `kind: controller-stall` and the
     objects it saw stop making progress. The
-    dispatch is an equality test against `INJECT_KIND_DRIFT`, `INJECT_KIND_STALL`
+    dispatch is an equality test against `INJECT_KIND_DRIFT`, `INJECT_KIND_STALL`,
+    `INJECT_KIND_STALL_UPDATE` (a stall episode's note, #8868)
     and `INJECT_KIND_FOLLOWUP` (the watcher's quiet follow-up, `_inject_followup`),
     so everything else — `k8s-event`, a kind a future producer invents, or no
     kind at all — takes the event path.

@@ -95,8 +95,10 @@ its workload's open event incident (`incidentWorkloadDedupSeconds`, the event fo
 object whose Pods' controller, or which itself, has an admitted event row inside the window is said
 as a line in that incident's thread, and the alert names only the objects no incident covers. With
 none left, the record is ledgered as a duplicate of the incident, unnotified, and answered `folded`.
-The watch then opens the episode with no card and waits for none, and a later new object in it goes
-to the daemon again. The #5622 helpers port carries this episode handling and the update call.
+The watch then opens the episode with no card and waits for none, and says nothing when it clears.
+A later new object in it waits as pending until it goes to the daemon (alone: the folded objects
+aren't sent again), so one held at the cap or refused is tried again. A folded episode has the same
+day's cap, past which the whole namespace goes again. The #5622 helpers port carries this episode handling and the update call.
 
 ### 3.3 The ledger is saved before the inject
 

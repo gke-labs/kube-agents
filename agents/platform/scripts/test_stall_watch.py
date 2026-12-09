@@ -480,7 +480,7 @@ class FakeSessionKV:
             exc, self.fail_next = self.fail_next, None
             raise exc
         if path == stall_watch.HEALTHZ_PATH:
-            kinds = ["k8s-event", "gitops-drift"] + ([stall_watch.INJECT_KIND] if self.advertise else [])
+            kinds = ["k8s-event", "gitops-drift"] + ([stall_watch.INJECT_KIND, stall_watch.UPDATE_KIND] if self.advertise else [])
             return {"status": "ok", "inject_kinds": kinds}
         if path == stall_watch.SESSIONS_PATH and method == "POST":
             self.sessions += 1
@@ -857,6 +857,51 @@ class Alerts(Base):
         self.assertTrue(episode[stall_watch.FOLDED_KEY])
         injects = [c for c in self.kv.calls if c[0].endswith(stall_watch.INJECT_SUFFIX)]
         self.assertEqual(len(injects), 1, "a folded episode waits for no card and is not raised again")
+
+    def test_a_new_object_in_a_folded_episode_refused_once_is_tried_again(self):
+        # The object is pending, not lost, when its first attempt isn't sent.
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        fleet = {"c": {"checkout": [DEPLOYMENT_ROW, other]}}
+        self.kv.fail_next = stall_watch.urllib.error.URLError("connection refused")
+        self.run_tick(fleet, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual(self.kv.alerts, [])
+        self.run_tick(fleet, now="2026-10-02T13:00:00+00:00")
+        self.assertEqual(len(self.kv.alerts), 1)
+
+    def test_a_folded_episode_sends_only_the_objects_that_joined(self):
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW, other]}}, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual([o["object"] for o in self.kv.alerts[0]["objects"]], ["Deployment/cart-api"],
+                         "the folded object isn't sent again, so its incident's thread isn't told twice")
+
+    def test_a_folded_episode_past_a_day_sends_the_whole_namespace_again(self):
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        self.kv.fold_objects = set()
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-03T12:00:01+00:00")
+        self.assertEqual(len(self.kv.alerts), 1, "past the cap the stall is alerted, its incident long closed")
+
+    def test_a_folded_episode_clears_without_a_line(self):
+        self.kv.fold_objects = {"Deployment/checkout-api"}
+        self.run_tick({"c": {"checkout": [DEADLINE_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        lines, _ = self.run_tick({"c": {"checkout": []}}, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual(self.cleared(lines), [], "nothing was announced, so the clear isn't news")
+        self.assertEqual(self.ledger()[stall_watch.EPISODES_KEY], {})
+
+    def test_an_update_waits_for_a_server_that_advertises_the_kind(self):
+        self.run_tick({"c": {"checkout": [DEPLOYMENT_ROW]}}, now="2026-10-02T12:00:00+00:00")
+        self.board.cards[self.card_of("checkout")]["status"] = "done"
+        other = finding("checkout", "Deployment/cart-api", "generation-lag", "generation 2 observed 1")
+        fleet = {"c": {"checkout": [DEPLOYMENT_ROW, other]}}
+        with patch.object(stall_watch, "healthz_kinds", return_value=["k8s-event", stall_watch.INJECT_KIND]):
+            self.run_tick(fleet, now="2026-10-02T12:30:00+00:00")
+        self.assertEqual(self.kv.updates, [])
+        self.run_tick(fleet, now="2026-10-02T13:00:00+00:00")
+        self.assertEqual(len(self.kv.updates), 1)
 
     def test_a_new_object_in_a_folded_episode_goes_to_the_server_again(self):
         self.kv.fold_objects = {"Deployment/checkout-api"}

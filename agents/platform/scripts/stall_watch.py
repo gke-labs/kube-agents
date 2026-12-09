@@ -2562,6 +2562,11 @@ def send_episode_update(episode: dict, project: str, cluster: str, location: str
     if not session or not objects:
         return False
     try:
+        if UPDATE_KIND not in healthz_kinds():
+            # A server without the kind would take the note down its event
+            # path and post a Pod alert naming nothing.
+            sys.stderr.write(f"stall_watch: the Session KV server does not advertise {UPDATE_KIND}; the update for {namespace} waits\n")
+            return False
         status = inject_status(str(session), episode_update_payload(project, cluster, location, namespace, objects))
     except (urllib.error.HTTPError, OSError, ValueError) as exc:
         sys.stderr.write(f"stall_watch: the update for {namespace} was not taken: {exc}\n")
@@ -2875,13 +2880,18 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         scope = scope_key(entry["cluster"], entry["namespace"])
         if scope not in candidates and (scope not in episodes or scope in expired) and would_raise(state, sweep, scope, now, min_age):
             candidates[scope] = []
-    # Objects held for a card go through the same card check as new ones, so a
-    # card finished before they reach it gets a new alert, not a comment.
-    # A cleared scope is left to the clearing step.
+    # Objects held for a card go through the same card check as new ones: a
+    # card finished before they reach it means a line in the alert's thread
+    # inside the episode's day, a fresh alert past it (#8868). A cleared scope
+    # is left to the clearing step.
+    # A folded episode past its day goes to the server again (#8868).
+    for scope, episode in episodes.items():
+        if not dry_run and episode.get(FOLDED_KEY) and scope not in candidates and scope_rows(state, scope) and not episode_within_age(episode, now):
+            candidates[scope] = []
     for scope, episode in episodes.items():
         if not dry_run and episode.get("pending") and scope not in candidates and scope_rows(state, scope):
             candidates[scope] = []
-    raised = held = 0
+    raised = held = folds = 0
     unrouted: list[str] = []
     opened: set[str] = set()
     refusal: str | None = None
@@ -2898,8 +2908,10 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         seen = {(r["object"], r["heuristic"], r["detail"]) for r in new_rows}
         rows = new_rows + [e for e in scope_rows(state, scope) if (e["object"], e["heuristic"], e["detail"]) not in seen]
         if dry_run:
-            if episode:
-                what, shown = f"would comment on card `{episode.get('card') or 'not yet filed'}` for", new_rows
+            if episode and episode.get(FOLDED_KEY):
+                what, shown = "would send the objects that joined a folded episode to the server for", new_rows
+            elif episode:
+                what, shown = f"would comment on card `{episode.get('card') or 'not yet filed'}`, or say in the alert's thread once it finished, for", new_rows
             elif not would_raise(state, sweep, scope, now, min_age):
                 continue
             elif cluster_agent_for(project, name, location) is None:
@@ -2915,12 +2927,19 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
                 raised += 1
             lines.append(f"{DRY_RUN_PREFIX} {what} {scope_label_text(scope)}: {names_text(object_names(shown))}")
             continue
+        folded_resend = False
         if episode and episode.get(FOLDED_KEY):
             # Folded into the workload's event incident (#8868): nothing of its
             # own was said. A new object goes to the server like a new episode,
-            # which folds what an open incident covers and alerts the rest.
-            if not new_rows:
+            # which folds what an open incident covers and alerts the rest. It
+            # waits as pending until an attempt is sent, so one held at the
+            # cap or refused is tried again. Past EPISODE_MAX_AGE_SECONDS the
+            # whole scope goes again, as a fresh episode's would.
+            episode["pending"] = sorted(set(episode.get("pending", [])) | set(object_names(new_rows)))
+            within = episode_within_age(episode, now)
+            if within and not episode["pending"]:
                 continue
+            folded_resend = within
             previous, episode = episode, None
         if episode:
             try:
@@ -2984,6 +3003,11 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         if raised >= MAX_ALERTS_PER_TICK:
             held += 1
             continue
+        if folded_resend:
+            # Only the objects that joined: the rest folded already, and
+            # sending them again would say them in their incident's thread twice.
+            joined = set(previous.get("pending", []))
+            rows = [row for row in rows if row["object"] in joined]
         payload = stall_payload(project, name, location, namespace, assignee, rows, scope_first_seen(state, scope) or now)
         try:
             if board_records_sessions() is False:
@@ -2998,8 +3022,12 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
             if folded:
                 # Every object folded into its workload's open event incident,
                 # and was said in that incident's thread: no alert, no card,
-                # and nothing spent of the tick's alert allowance.
+                # and nothing spent of the tick's alert allowance. A folded
+                # episode that folded again keeps its age and its objects.
                 episodes[scope][FOLDED_KEY] = True
+                if folded_resend:
+                    episodes[scope]["opened_at"] = previous.get("opened_at") or now
+                    episodes[scope]["objects"] = sorted(set(previous.get("objects", [])) | set(episodes[scope].get("objects", [])))
         except RecordRefused as exc:
             # This record's fault, not the server's: the next namespace in line
             # still gets its alert.
@@ -3011,7 +3039,10 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
             refusal = str(exc)
             sys.stderr.write(f"stall_watch: no alert for {scope}: {refusal}\n")
             continue
-        raised += 0 if folded else 1
+        if folded:
+            folds += 1
+        else:
+            raised += 1
         opened.add(scope)
     # A namespace already said stays said while its rows stay ledgered: a tick
     # that did not read it, held it at the cap, or saw only some of the set
@@ -3034,7 +3065,7 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         if state.get(INJECT_ERROR_KEY) != refusal:
             lines.append(f"{INJECT_FAILED_PREFIX} {refusal}")
         state[INJECT_ERROR_KEY] = refusal
-    elif raised and not dry_run:
+    elif (raised or folds) and not dry_run:
         # Only a sent alert shows the server is taking them again; a tick whose
         # one attempt was a refused record proves nothing either way.
         if state.get(INJECT_ERROR_KEY):
@@ -3093,8 +3124,12 @@ def episode_lines(state: dict, sweep: Sweep, new_by_scope: dict, cleared_by_scop
         if card is None:
             # No card came of the alert, so there is nothing to close. A card
             # filed later still runs the scan and reports the recovery itself.
+            # A folded episode said nothing of its own (#8868), so its clear
+            # isn't news either: the incident it folded into closes its own.
+            said_folded = episode.get(FOLDED_KEY)
             end_episode(state, scope)
-            lines.append(f"{CLEARED_PREFIX} in {scope_label_text(scope)}: {cleared}")
+            if not said_folded:
+                lines.append(f"{CLEARED_PREFIX} in {scope_label_text(scope)}: {cleared}")
             continue
         status = card_status(card)
         if status is None:
