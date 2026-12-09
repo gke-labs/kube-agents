@@ -1162,6 +1162,15 @@ OS_LINUX = "linux"
 ARCH_AMD64_VALUE = "amd64"
 # Arm machine families (Ampere Altra, Axion, NVIDIA Grace); any other family is amd64.
 ARM_MACHINE_FAMILIES = frozenset({"t2a", "c4a", "n4a", "a4x"})
+# Compute Engine names N1 custom and shared-core types with no family prefix
+# (`custom-4-8192`, `f1-micro`, `g1-small`), as `fleet_stockout._pool_family` reads them.
+PID_N1_TYPE_PREFIXES = frozenset({"custom", "f1", "g1"})
+PID_N1_FAMILY = "n1"
+# A GKE Sandbox pool: `config.sandboxConfig.type` GVISOR gives its nodes the label the gvisor
+# RuntimeClass selects on (`sandbox.gke.io/runtime: gvisor`).
+SANDBOX_CONFIG_FIELD = "sandboxConfig"
+SANDBOX_TYPE_FIELD = "type"
+SANDBOX_TYPE_GVISOR = "GVISOR"
 OS_DISTRIBUTION_LABEL = "cloud.google.com/gke-os-distribution"
 # `config.imageType` prefix -> the OS distribution label GKE sets.
 OS_DISTRIBUTION_BY_IMAGE_PREFIX = (("COS", "cos"), ("UBUNTU", "ubuntu"))
@@ -1186,7 +1195,7 @@ UNREAD_AFFINITY_KEY_TEMPLATE = "{part}:{key}"
 # The keys `_pool_listed_label_sets` decides for every pool, present or absent.
 LISTING_DECIDED_LABEL_KEYS = frozenset(
     {NODE_POOL_LABEL, MACHINE_FAMILY_LABEL, SPOT_LABEL, PREEMPTIBLE_LABEL, ACCELERATOR_LABEL,
-     OS_DISTRIBUTION_LABEL, METADATA_SERVER_LABEL,
+     OS_DISTRIBUTION_LABEL, METADATA_SERVER_LABEL, GVISOR_SANDBOX_TAINT_KEY,
      *OS_LABEL_KEYS, *ARCH_LABEL_KEYS, *INSTANCE_TYPE_LABEL_KEYS, *ZONE_LABEL_KEYS}
 )
 MACHINE_FAMILY_SEPARATOR = "-"
@@ -8869,6 +8878,8 @@ def _pool_listed_label_sets(pool: dict) -> list[dict]:
     config = pool.get("config") or {}
     machine = str(config.get(MACHINE_TYPE_FIELD) or "")
     family = machine.split(MACHINE_FAMILY_SEPARATOR, 1)[0]
+    if family in PID_N1_TYPE_PREFIXES:
+        family = PID_N1_FAMILY
     image = str(config.get(IMAGE_TYPE_FIELD) or "").upper()
     labels: dict = {NODE_POOL_LABEL: pool.get("name") or ""}
     for key in OS_LABEL_KEYS:
@@ -8885,6 +8896,8 @@ def _pool_listed_label_sets(pool: dict) -> list[dict]:
             labels[OS_DISTRIBUTION_LABEL] = distribution
     if (config.get(WORKLOAD_METADATA_FIELD) or {}).get(WORKLOAD_METADATA_MODE_FIELD) == WORKLOAD_METADATA_GKE_MODE:
         labels[METADATA_SERVER_LABEL] = LABEL_TRUE
+    if (config.get(SANDBOX_CONFIG_FIELD) or {}).get(SANDBOX_TYPE_FIELD) == SANDBOX_TYPE_GVISOR:
+        labels[GVISOR_SANDBOX_TAINT_KEY] = GVISOR_RUNTIME_CLASS
     if config.get(SPOT_FIELD):
         labels[SPOT_LABEL] = LABEL_TRUE
     if config.get(PREEMPTIBLE_FIELD):
@@ -8952,17 +8965,26 @@ def check_pid_exhaustion(workload: dict, context: dict) -> dict | None:
     ]
     if not hits:
         return None
+    # The selectors GKE admission adds to the pods: a namespace or cluster default ComputeClass
+    # (as §3.30 reads it), and the gvisor RuntimeClass's sandbox node selector.
+    effective_selector = dict(template.get("nodeSelector") or {})
+    default_cc = _default_compute_class_for_workload(workload, context)
+    if default_cc:
+        effective_selector[COMPUTE_CLASS_LABEL] = default_cc
+    if template.get("runtimeClassName") == GVISOR_RUNTIME_CLASS:
+        effective_selector[GVISOR_SANDBOX_TAINT_KEY] = GVISOR_RUNTIME_CLASS
+    effective_template = {**template, "nodeSelector": effective_selector}
     decided = set(LISTING_DECIDED_LABEL_KEYS)
     for pool in pools:
         decided.update((pool.get("config") or {}).get("labels") or {})
-    if not _template_selector_keys(template) <= decided:
+    if not _template_selector_keys(effective_template) <= decided:
         return None
-    tolerations = _gke_effective_tolerations(template)
+    tolerations = _gke_effective_tolerations(effective_template)
     reachable = [
         p for p in pools
         if _tolerates_pool(tolerations, p)
         and any(
-            _pool_satisfies_scheduling_selectors(template, _pool_with_labels(p, labels))
+            _pool_satisfies_scheduling_selectors(effective_template, _pool_with_labels(p, labels))
             for labels in _pool_listed_label_sets(p)
         )
     ]

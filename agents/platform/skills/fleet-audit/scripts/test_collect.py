@@ -20824,6 +20824,37 @@ class TestPidExhaustion(unittest.TestCase):
                 hits = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector=selector), pools=pools)
                 self.assertEqual(len(hits), expected)
 
+    def test_an_n1_custom_or_shared_core_pool_is_in_the_n1_family(self):
+        for machine in ("custom-4-8192", "f1-micro", "g1-small"):
+            pool = {"name": "n1", "config": {"machineType": machine}}
+            for family, expected in (("n1", 1), ("custom", 0)):
+                with self.subTest(machine=machine, family=family):
+                    worker = forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"cloud.google.com/machine-family": family})
+                    self.assertEqual(len(self._hits(worker, pools=[pool])), expected)
+
+    def test_a_gvisor_workload_reaches_only_sandbox_pools(self):
+        sandbox = {"name": "sandbox", "config": {"machineType": "n2-standard-8", "sandboxConfig": {"type": "GVISOR"},
+            "taints": [{"key": "sandbox.gke.io/runtime", "value": "gvisor", "effect": "NO_SCHEDULE"}]}}
+        limited_sandbox = {**sandbox, "config": {**sandbox["config"], "kubeletConfig": {"podPidsLimit": "4096"}}}
+        worker = forking_worker(PID_SUPERVISOR_COMMAND, runtimeClassName="gvisor")
+        # The open default pool is not one it can run on; its limited sandbox pool is.
+        self.assertEqual(self._hits(worker, pools=[PID_OPEN_POOL, limited_sandbox]), [])
+        (hit,) = self._hits(worker, pools=[PID_LIMITED_POOL, sandbox])
+        self.assertIn("sandbox (n2-standard-8)", hit["excerpt"])
+
+    def test_a_namespace_default_compute_class_decides_the_pools(self):
+        ns = {"kind": "Namespace", "metadata": {"name": "seeded-shapes",
+            "labels": {collect.DEFAULT_COMPUTE_CLASS_LABEL: "batch-cc"}}}
+        cc_pool = {"name": "cc", "config": {"machineType": "n2-standard-8",
+            "labels": {"cloud.google.com/compute-class": "batch-cc"},
+            "taints": [{"key": "cloud.google.com/compute-class", "value": "batch-cc", "effect": "NO_SCHEDULE"}]}}
+        limited_cc = {**cc_pool, "config": {**cc_pool["config"], "kubeletConfig": {"podPidsLimit": "4096"}}}
+        worker = forking_worker(PID_SUPERVISOR_COMMAND)
+        # Its pods land on the class's pool, not the open default pool.
+        self.assertEqual(self._hits(ns, worker, pools=[PID_OPEN_POOL, limited_cc]), [])
+        (hit,) = self._hits(ns, worker, pools=[PID_LIMITED_POOL, cc_pool])
+        self.assertIn("cc (n2-standard-8)", hit["excerpt"])
+
     def test_a_selector_key_the_listing_does_not_decide_names_nothing(self):
         not_in = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
             {"matchExpressions": [{"key": "example.com/rack", "operator": "NotIn", "values": ["r1"]}]}
