@@ -273,8 +273,10 @@ readonly A2A_DIAG_MAX_PROFILE_PODS=20
 # profile-watch-<profile>-<pod>.log, with the list of followed pods in
 # profile-watch-pods.txt; a stream that reached its cap is marked there, since
 # its end is missing. A stream that ended with under RETRY_BELOW_BYTES written
-# (an error line) is started again on a later poll, up to TRIES starts. No stream has a request timeout (it would cut a long
-# task's log); each is a named pid of the loop, killed with it.
+# (an error line) is started again on a later poll, up to TRIES starts; a
+# retry appends to the log, after a marker line. No stream has a request
+# timeout (it would cut a long task's log); each is a named pid of the loop,
+# killed with it.
 readonly A2A_DIAG_PROFILE_FOLLOW_POLL_SECONDS=5
 readonly A2A_DIAG_PROFILE_FOLLOW_JSONPATH='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.kubeagents\.x-k8s\.io/agentprofile}{"\t"}{.status.phase}{"\n"}{end}'
 readonly A2A_DIAG_PROFILE_FOLLOW_MAX_LIVE=30
@@ -1704,7 +1706,10 @@ _profile_log_follow_loop() {
       if [ -e "${dir}/${base}.log" ]; then
         # Followed already. A stream that ended at once (a blip, or a container
         # not yet serving logs) left only an error line: retry it a bounded
-        # number of times. One that ran, or is running, is left alone.
+        # number of times. One that ran, or is running, is left alone. A short
+        # Job's whole log can be that small too, and its pod still listed while
+        # it terminates, so a retry appends: a retry that finds the pod gone
+        # must not replace the log it has.
         pid=$(cat "${dir}/${base}.pid" 2>/dev/null)
         tries=$(cat "${dir}/${base}.tries" 2>/dev/null || echo 1)
         if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then continue; fi
@@ -1728,9 +1733,10 @@ _profile_log_follow_loop() {
         echo 1 > "${dir}/${base}.tries"
       else
         echo $((tries + 1)) > "${dir}/${base}.tries"
+        echo "--- retry $((tries + 1)) of ${A2A_DIAG_PROFILE_FOLLOW_TRIES}: the stream above ended early ---" >> "${dir}/${base}.log"
       fi
       kubectl ${ctx_args[@]+"${ctx_args[@]}"} logs -f "pod/${pod}" -n "${ns}" --all-containers --prefix \
-        --ignore-errors --limit-bytes="${A2A_DIAG_PROFILE_FOLLOW_STREAM_BYTES}" > "${dir}/${base}.log" 2>&1 &
+        --ignore-errors --limit-bytes="${A2A_DIAG_PROFILE_FOLLOW_STREAM_BYTES}" >> "${dir}/${base}.log" 2>&1 &
       followers+=("$!")
       echo "$!" > "${dir}/${base}.pid"
     done < <(kubectl --request-timeout="${timeout}" ${ctx_args[@]+"${ctx_args[@]}"} get pods -n "${ns}" \

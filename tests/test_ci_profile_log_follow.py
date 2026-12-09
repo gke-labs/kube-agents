@@ -39,7 +39,16 @@ _KUBECTL_STUB = textwrap.dedent(
         args="$*"; pod="${args#*logs -f pod/}"; pod="${pod%% *}"
         echo "STREAM ${pod}"
         case " ${STUB_FAST_PODS:-} " in *" ${pod} "*) exit 0 ;; esac
-        head -c "${STUB_STREAM_BYTES:-0}" /dev/zero | tr '\\0' 'x'
+        if [ -n "${STUB_GONE_DIR:-}" ]; then
+          if [ -e "${STUB_GONE_DIR}/${pod}" ]; then
+            echo "Error from server (NotFound): pods \"${pod}\" not found"
+          else
+            : > "${STUB_GONE_DIR}/${pod}"
+            echo "INFO terminal published ${pod}"
+          fi
+          exit 0
+        fi
+        [ "${STUB_STREAM_BYTES:-0}" -eq 0 ] || head -c "${STUB_STREAM_BYTES}" /dev/zero | tr '\\0' 'x'
         exec sleep "${STUB_STREAM_SECONDS:-60}"
         ;;
     esac
@@ -235,6 +244,21 @@ class ProfileLogFollowTest(unittest.TestCase):
         self.listing.write_text("job-b\tcluster\tRunning\n")
         os.kill(self.stream_pids()[-1], 9)
         self.wait_for(lambda: b_starts() == 3, "job-b's remaining retries once the slot freed")
+
+    def test_a_retry_that_finds_the_pod_gone_keeps_the_first_streams_log(self) -> None:
+        # A short Job: its whole log is one line, under the retry threshold,
+        # and its pod is still listed (terminating) after the Job is deleted.
+        # The retries answer NotFound; the real line must survive them.
+        gone = self.root / "gone"
+        gone.mkdir()
+        self.env["STUB_GONE_DIR"] = str(gone)
+        self.listing.write_text("job-a\tcluster\tSucceeded\n")
+        self.start(A2A_DIAG_PROFILE_FOLLOW_TRIES="3")
+        self.wait_for(lambda: len(self.stream_calls()) >= 3, "three starts")
+        log = (self.dir / "profile-watch-cluster-job-a.log").read_text()
+        self.assertIn("INFO terminal published job-a", log)
+        self.assertIn("NotFound", log)
+        self.assertIn("--- retry 2 of 3", log)
 
     def test_a_stream_that_wrote_its_log_is_not_retried(self) -> None:
         self.env["STUB_STREAM_SECONDS"] = "0"
