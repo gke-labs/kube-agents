@@ -81,7 +81,7 @@ ARG KUBE_AGENTS_VERSION=dev
 # you do. The form is fixed (YYYYMMDDTHHMMSSZ), and both Hermes stages that
 # read it fail the build on any other: hermes-pruned also reads it as the time
 # it gives every file the upgrade wrote.
-ARG DEBIAN_SNAPSHOT=20261204T180000Z
+ARG DEBIAN_SNAPSHOT=20261209T120000Z
 # Where that day is read from: the root that holds the `debian` and
 # `debian-security` archives by day, over https with the CA bundle the Hermes
 # image ships. A build that cannot reach snapshot.debian.org passes a mirror
