@@ -371,15 +371,22 @@ def _refuse_shadow_stream(root: str, args: argparse.Namespace) -> None:
     _refuse_shadow(args, shadow)
 
 
-def _stream_state_and_shadow(root: str, audit_id: str) -> tuple[str, str | None, bool]:
-    """`_stream_state`, and whether the projection reads the stream as a shadow run's."""
+def _stream_state_and_shadow(
+    root: str, audit_id: str, repo: str | None = None
+) -> tuple[str, str | None, bool]:
+    """`_stream_state`, and whether the projection reads the stream as a shadow run's.
+
+    With `repo`, the liveness is that repository's (`report_status.repo_liveness`):
+    its own newest run decides `completed` or `failed`.
+    """
     try:
         stream = report_status.project_stream(
             root, report_status.scratch_root(), audit_id, time.time()
         )
     except (OSError, ValueError, OverflowError) as exc:
         return "error", f"the stream could not be projected: {_oneline(exc)}", False
-    return stream["liveness"], stream.get("error"), report_status.stream_is_shadow(stream)
+    liveness = report_status.repo_liveness(stream, repo) if repo is not None else stream["liveness"]
+    return liveness, stream.get("error"), report_status.stream_is_shadow(stream)
 
 
 def _liveness(root: str, audit_id: str) -> dict:
@@ -463,14 +470,34 @@ def _refuse_failed(audit_id: str, name: str, envelope: dict) -> None:
     # A failure's stage is a helper's own short name for a step; anything but a
     # plain token is left out rather than quoted into an agent's answer.
     stage = (report_status._bounded_failure(envelope.get("failure")) or {}).get("stage")
+    last_good = report_status._token(envelope.get("last_good_run"))
     raise QueryError(
         f"{audit_id}/{name} is a failed run"
         + (f" (it failed at {stage})" if stage else "")
-        + ": it stored no report. That means unknown, not clean -- say so, and "
-        "answer from last_good_run if the question allows an older run.",
+        + ": it stored no report. That means unknown, not clean -- say so. "
+        + _last_good_hint(last_good),
         outcome=report_status.FAILED_OUTCOME,
-        last_good_run=report_status._token(envelope.get("last_good_run")),
+        last_good_run=last_good,
     )
+
+
+def _last_good_hint(last_good: str | None) -> str:
+    """What the refusal says about the run before the failure.
+
+    A helper may store `last_good_run` as a ring stamp or as a run id. Only a
+    stamp is what `--run` reads, so only a stamp gets that hint; a run id is
+    named as one, since `--run` with it would only fail.
+    """
+    if last_good is None:
+        return "The failure names no last good run."
+    try:
+        datetime.strptime(last_good, report_status.RUN_STAMP_FORMAT)
+    except ValueError:
+        return (
+            f"The last good run's id is {last_good}, a run id and not a stamp, so --run "
+            "cannot read it; name it if the question allows an older run."
+        )
+    return f"If the question allows an older run, read the last good one with --run {last_good}."
 
 
 def _findings_of(audit_id: str, name: str, envelope: dict) -> list[dict]:
@@ -886,7 +913,7 @@ def cmd_runs(args: argparse.Namespace) -> dict:
     # sibling repository's corrupt store, a stray directory, an unreadable
     # lease -- and a lease that makes liveness `running` does not clear it.
     # The ring still lists; the error makes the exit 2, as it does there.
-    liveness, error, shadow = _stream_state_and_shadow(root, args.stream)
+    liveness, error, shadow = _stream_state_and_shadow(root, args.stream, repo)
     _refuse_shadow(args, shadow)
     return {
         "root": root,

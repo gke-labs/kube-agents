@@ -221,6 +221,24 @@ _NEVER_PROJECTED = frozenset(
 # The keys `_project_latest` counts from. A failed run's are dropped before it
 # counts, so its counts read null.
 _COUNTED = frozenset({"document", "new_ids", "resolved_ids", "current_ids"})
+# The keys that describe a report: what it found, the issue it published and
+# how complete it was. A failed run published no report, so they are dropped
+# too and read null, whatever the stored object carries: a row never says
+# `outcome: failed` beside `status: CLEAN` or an issue number.
+_REPORT_ONLY = frozenset(
+    {
+        "status",
+        "issue_number",
+        "issue_url",
+        "partial",
+        "coverage_gaps",
+        "prs_opened",
+        "prs_closed",
+        "silent_ok",
+        "delta_known",
+        "ledger_held_open",
+    }
+)
 
 
 def reports_root(root: str | None = None) -> str:
@@ -750,6 +768,22 @@ def _stream_latest(repos: dict[str, dict]) -> dict | None:
     return stored[0] if stored else None
 
 
+def repo_liveness(stream: dict, repo: str | None) -> str | None:
+    """The stream's liveness as one repository reads it.
+
+    The lease and an error are the stream's, so `running`, `died`, `error`
+    and `never` stand for every repository. Between `completed` and `failed`
+    the named repository's own newest run decides: `_stream_latest` lets a
+    newer good run elsewhere supersede an older failure for the stream as a
+    whole, but not for the repository whose newest run failed.
+    """
+    state = stream.get("liveness")
+    entry = (stream.get("repos") or {}).get(repo) if repo is not None else None
+    if state not in ("completed", FAILED_OUTCOME) or not entry or entry.get("latest") is None:
+        return state
+    return FAILED_OUTCOME if run_failed(entry["latest"]) else "completed"
+
+
 def _project_repo(root: str, audit_id: str, repo: str) -> dict:
     latest: dict | None = None
     runs: list[str] = []
@@ -1024,12 +1058,17 @@ def _project_latest(envelope: dict | None) -> dict | None:
 
     Every count is guarded into null rather than a number, because a malformed
     envelope must read as "unknown" and not as "zero findings". A failed run
-    (`run_failed`) counts nothing, whatever else it carries: it is not a report.
+    (`run_failed`) counts nothing and carries none of a report's keys
+    (`_REPORT_ONLY`), whatever else it holds: it is not a report.
     """
     if envelope is None:
         return None
     if run_failed(envelope):
-        envelope = {key: value for key, value in envelope.items() if key not in _COUNTED}
+        envelope = {
+            key: value
+            for key, value in envelope.items()
+            if key not in _COUNTED and key not in _REPORT_ONLY
+        }
         envelope["failure"] = _bounded_failure(envelope.get("failure"))
         envelope["last_good_run"] = _token(envelope.get("last_good_run"))
     row: dict = {key: envelope.get(key) for key in LATEST_KEYS}
