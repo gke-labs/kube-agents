@@ -2629,8 +2629,9 @@
 # verifies `upgrade-surge-quota-insufficient` (check 3.12 of
 # `security-patch-orchestrator`), Autopilot `checks_not_applicable` / failed-read
 # `checks_unevaluated` semantics, and the shared `collector_run.py` evaluator
-# against a four-pool snapshot (C3 SURGE shortfall, scale-to-zero bounding,
-# N2 standard BLUE_GREEN shortfall, autoscaled BLUE_GREEN). deployer: noop,
+# against a five-pool snapshot (C3 SURGE shortfall, scale-to-zero bounding,
+# N2 standard BLUE_GREEN shortfall, autoscaled BLUE_GREEN, and an N4 pool whose
+# CPU quota `regions describe` cannot show, #8599). deployer: noop,
 # read-only, no fixture, no cluster read. Nightly from its first merge.
 ./tasks/upgrades-surge-quota-preflight-probe/task.yaml
 
