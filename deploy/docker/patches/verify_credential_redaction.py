@@ -271,6 +271,16 @@ GLUED_VALUE = "SYNTHETICvaluexyz123"
 for glued in (f"ya29.SYNTHETICabcdefghij1234token={GLUED_VALUE}", f"ya29.SYNTHETICabcdefghij1234secret: {GLUED_VALUE}"):
     out = R.redact_sensitive_text(glued, force=True)
     check(f"a value after a key glued to a ya29. token is masked: {glued[28:34]}", GLUED_VALUE not in out, out[:DETAIL_CHARS])
+# Whatever the token's body (#8828): upstream's pass alone finds a glued key
+# only when it reads the whole run as one dotted key, which it doesn't for
+# these, so the token is masked up to the key first.
+for label, glued in (
+    ("a long run of capitals", "ya29." + "A" * 200 + f"token={GLUED_VALUE}"),
+    ("a body holding _", "ya29.a0AfB_" + "x" * 150 + f"access_token: {GLUED_VALUE}"),
+    ("password after a word", "x ya29." + "B" * 40 + f"password={GLUED_VALUE}"),
+):
+    out = R.redact_sensitive_text(glued, force=True)
+    check(f"a value after a key glued to a real-length ya29. token is masked: {label}", GLUED_VALUE not in out, out[-DETAIL_CHARS:])
 plain = f"token={GLUED_VALUE}"
 check(
     "a plain assignment is masked as plain upstream masks it",

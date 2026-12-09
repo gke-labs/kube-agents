@@ -659,6 +659,48 @@ class WrappedTokenPassTest(unittest.TestCase):
                 self.assertLess(time.perf_counter() - start, 2.0)
         self.assertTrue(cr.has_glued_key("ya29." * 40000 + "=v"))
 
+    @staticmethod
+    def fake_assignments(text):
+        # Upstream's pass, as far as these tests need it: a credential key at
+        # the start of the text has its value masked.
+        return re.sub(r"^(token|secret|password|access_token)(\s*[=:]\s*)(\S+)", r"\1\2<masked>", text)
+
+    def test_a_glued_token_is_masked_up_to_its_key_and_the_pass_runs_from_the_key(self):
+        # Upstream's pass finds a key glued to a token only when it reads the
+        # whole run as one dotted key; masked up to the key, the token no
+        # longer hides it, whatever the token's length (#8828).
+        for body, key in (("A" * 200, "token"), ("a0AfB_" + "x" * 150, "access_token"), ("B" * 40, "password")):
+            with self.subTest(key=key):
+                line = f"x ya29.{body}{key}=SYNTHETICvalue\n"
+                out = cr.mask_glued_line(line, self.fake_assignments, lambda token: "<mask>")
+                self.assertEqual(f"x <mask>{key}=<masked>\n", out)
+
+    def test_each_glued_token_on_a_line_gets_its_own_segment(self):
+        line = f"{TOKEN}token=v1 then {TOKEN}secret: v2"
+        out = cr.mask_glued_line(line, self.fake_assignments, lambda token: "<mask>")
+        self.assertEqual("<mask>token=<masked> then <mask>secret: <masked>", out)
+
+    def test_many_glued_tokens_on_one_line_are_handled_in_one_pass(self):
+        # One segment each, in a loop: no recursion to run out of.
+        line = f"{TOKEN}token=v " * 5000
+        start = time.perf_counter()
+        out = cr.mask_glued_line(line, self.fake_assignments, lambda token: "<mask>")
+        self.assertLess(time.perf_counter() - start, 2.0)
+        self.assertEqual(5000, out.count("<mask>token=<masked>"))
+
+    def test_a_glued_token_ending_in_no_credential_word_leaves_the_line_to_the_pass(self):
+        seen = []
+        line = f"{TOKEN}foo=bar"
+        self.assertEqual(line, cr.mask_glued_line(line, lambda t: seen.append(t) or t, lambda token: "<mask>"))
+        self.assertEqual([line], seen)
+
+    def test_the_wrapper_masks_up_to_the_key_only_on_a_glued_line(self):
+        redact = cr.install_wrapped_token_pass(
+            lambda text, **_kw: text, lambda: True, no_vault_values, None, self.fake_assignments, lambda token: "<mask>"
+        )
+        text = f"{TOKEN}token=SYNTHETICvalue\ntoken=plain\n{TOKEN} next\n"
+        self.assertEqual("<mask>token=<masked>\ntoken=plain\n" + f"{TOKEN} next\n", redact(text, force=True))
+
     def test_code_files_file_reads_and_redaction_off_skip_the_assignment_pass(self):
         # Upstream skips its assignment passes for code files and file reads;
         # so does this step, and it runs only when upstream masks.
@@ -1206,6 +1248,7 @@ class ApplierTest(unittest.TestCase):
             "        redact_registered_vault_values,\n"
             "        _kube_agents_mask_split_tokens,\n"
             "        _redact_assignments,\n"
+            "        _mask_token,\n"
             "    )\n"
         )
         self.assertEqual(patched.count(install), 1)
