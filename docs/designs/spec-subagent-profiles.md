@@ -337,13 +337,14 @@ What the operator renders per profile, as built (amended 10/6):
   entry cannot work here. Every pod of a profile publishes as the profile, but two of them
   running at once need their own consumers and inboxes, and a shared consumer name or a
   wildcard one is worse than either. So the entry narrows on `profile`. It carries the
-  profile name and its topic grants, never subjects, and the callout derives the task subjects
-  from the profile and the consumer names and inbox from the attested pod name, the same way
-  it already does for session pods. A refused profile is left out of the map rather than
+  profile name and its topic grants, never subjects. The callout derives the dispatch subjects
+  and the inbox from the profile, the tier and the attested pod name. It derives a task's
+  subjects on a task connection only (next bullet), with the consumer names and the inbox from
+  the pod name and the task. A refused profile is left out of the map rather than
   failing it for everyone.
-- Per-task credentials (#3889), staged. A worker gets two connections. Its pod connection,
+- Per-task credentials (#3889). A worker gets two connections. Its pod connection,
   which presents the ServiceAccount token alone, gets the dispatch subjects, its inbox and
-  its topics. After it accepts a task it opens a task connection with the token as the
+  its topics, and no task subject. After it accepts a task it opens a task connection with the token as the
   connection token and a task credential as the password. The dispatcher signs the
   credential (`a2a/taskcred`) and sends it on the confirm as `taskCredential`, with a
   `proxyToken` for the credential proxy when the task names a cluster (contract addendum 8;
@@ -361,11 +362,9 @@ What the operator renders per profile, as built (amended 10/6):
   reconnects with the same credential. The password carries the credential because the
   server copies CONNECT's `jwt` field into its `$SYS` advisories and `connz`, and a refused
   connection would publish it. The operator generates the task-signing key beside the
-  callout's keys, in a Secret only the dispatcher will mount (nothing mounts it yet), and
-  renders the public half into the callout's environment. The narrowing lands in steps: the
-  first PR adds the task connection, and the pod connection keeps its profile-wide task
-  reach. The worker PR moves the worker onto the task connection and removes that reach, and
-  it has to land before #3659's tiers stronger than Read go live.
+  callout's keys, in a Secret that only the dispatcher mounts, and
+  renders the public half into the callout's environment. A worker runs no task for a
+  confirm that carries no task credential.
 - Proxy confinement (#3889). A worker's `gcloud` is the credential-proxy shim, and so is
   its `kubectl` until the operator routes it through `<agent>-kube-proxy`. The shim reaches
   the shared broker, not a proxy in the worker's pod (one there could
@@ -526,9 +525,7 @@ What the operator renders per profile, as built (amended 10/6):
   from a current one. The grant is a wildcard over the profile token because callout grants are
   fixed for the life of a connection, and a profile created later still has to be publishable.
 
-Two limits of what is built. Until #3889's later PRs (the dispatcher's mint and the worker's
-task connection) land, a worker's pod connection still reaches every task of its profile, so
-two pods of one profile can reach each other's task subjects. And nothing sweeps directory entries
+One limit of what is built. Nothing sweeps directory entries
 that have no profile: a profile deleted while its agent was still on `spec.mode: today`, before
 that mode went, released its finalizer with no tombstone, because there was no bus to publish one
 on, and its entry stays on the bus's PVC until the operator gains a read of the whole directory.
@@ -967,5 +964,7 @@ Three small items to fold back into the payload spec rather than fork here (fold
   worker's task connection, granted one task's subjects on a task credential the
   dispatcher signs; the worker PR moves the worker onto it and removes the pod
   connection's profile-wide task reach, before #3659's tiers stronger than Read go live.
+  **Amended 12/7 (#3889):** done. A worker runs each task on a task connection, and its
+  pod connection holds no grant on a task subject.
 - ~~**Worker session naming.**~~ Decided 8/24: the animals stay - `<profile>-<animal>`
   per run, with `from.profile` carrying the structure.

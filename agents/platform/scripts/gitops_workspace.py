@@ -86,6 +86,11 @@ DEFAULT_AGENT_HOME = "/opt/data"
 # so a hand-added `context_repos` survives it.
 MANAGED_REPOS_KEY = "managed_repos"
 CONTEXT_REPOS_KEY = "context_repos"
+# `project_repos`: repositories that hold one project's planner records. Never
+# folded into either list above. The broker opens one only to the install's
+# named planner profile's clone and the curator's snapshot (`project_read_refusal` in
+# credential_proxy.py); with no planner named, to nobody.
+PROJECT_REPOS_KEY = "project_repos"
 
 
 #: The gitops-state ConfigMap key that names the repository with role gitops,
@@ -1330,6 +1335,11 @@ def get_context_repo_entries() -> list[dict[str, str]]:
     return _read_state_key(CONTEXT_REPOS_KEY)
 
 
+def get_project_repo_entries() -> list[dict[str, str]]:
+    """The `project_repos` list, with the same resolution as the other two."""
+    return _read_state_key(PROJECT_REPOS_KEY)
+
+
 def _github_entries(
     entries: list[dict[str, str]], key: str, *, fold_case: bool, enterprise: bool = False
 ) -> list[dict]:
@@ -1499,6 +1509,11 @@ def get_managed_repo_keys() -> list[str]:
 def get_context_repo_keys() -> list[str]:
     """The `context_repos` entries of every forge, as `host/path` keys."""
     return _repository_keys(get_context_repo_entries(), CONTEXT_REPOS_KEY)
+
+
+def get_project_repo_keys() -> list[str]:
+    """The `project_repos` entries of every forge, as `host/path` keys."""
+    return _repository_keys(get_project_repo_entries(), PROJECT_REPOS_KEY)
 
 
 def get_managed_repos() -> list[str]:
