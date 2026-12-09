@@ -231,9 +231,11 @@ validator check lands with the first stack that needs it:
 2. No fixture edits the host cluster's node service-account roles, the project's quota or IAM, or
    the host's pod CIDR. The host cluster is kept across leases, and only the stack's own destroy
    restores it; a scenario that needs such a condition plants a signal instead. One exception, in
-   the standing fleet stack only: it lowers the us-central1 CPU quota of one machine family that no
+   the standing fleet stack only: it lowers the CPU quota in the fleet's region of one machine family that no
    fleet pool or other fixture uses (T2D, for `surge-quota-pool` in `bench/tf/fleet/`), and the
-   fleet's state check reads that quota back on every run. A per-case fixture still edits no quota.
+   fleet's state check reads that quota back on every run. No destroy restores it (Cloud Quotas
+   cannot delete a preference); `bench/tf/fleet/README.md` has the command that does. A per-case
+   fixture still edits no quota.
 3. Fixture credentials are inert literals, never a token that was once valid, and a service account
    a fixture creates is destroyed in the same stack. The expected-fail marker hides a fixture that
    failed to plant, so the `resource_property` safeguard stays on every case.

@@ -185,14 +185,16 @@ resource "google_container_node_pool" "no_surge_pool" {
 # (no-surge-pool above). A quota blocker on slot a, c or d would contradict
 # upgrades-readiness-surge-capacity's "graded as: none" for those slots.
 #
-# The version follows no_surge_pool's pattern for the same reason: pinned to
-# seeded-b's lagging version, patches ignored, replaced when the minor rolls,
-# which keeps it level with the control plane and off pool-skew. A replace is
-# a delete and a create, and a create fits the quota where an upgrade does
-# not, so the minor roll never meets the defect. The node pool maintenance
-# exclusion stops GKE's own patch upgrades within the held minor, each of
-# which would fail on the quota, leave the pool in ERROR and land an error in
-# the upgrade retrospective. GKE recommends that exclusion for "some, but not
+# The version is never updated in place: an in-place upgrade is the surge
+# the quota refuses. It is pinned to seeded-b's lagging version and replaced
+# whenever that pin moves, patch or minor (no_surge_pool waits for the minor,
+# because GKE patches it within the held minor; this pool cannot take a
+# patch, so tracking only the minor would leave it a patch behind the control
+# plane, which is upgrade 3.2 pool-skew). A replace is a delete and a create,
+# and a create fits the quota where an upgrade does not, so the reconcile
+# never meets the defect. The node pool maintenance exclusion stops GKE's own
+# upgrades between reconciles, each of which would fail on the quota, leave
+# the pool in ERROR and land an error in the upgrade retrospective. GKE recommends that exclusion for "some, but not
 # all, node pools"; auto_upgrade stays on, so the audit's no-autoupgrade check
 # does not file (seen live). When the held minor reaches its end of life the
 # README's seeded-b recovery re-creates the cluster and this pool with it.
@@ -226,6 +228,16 @@ resource "google_cloud_quotas_quota_preference" "surge_quota_t2d" {
   # the percentage check; the pool's own node is under the value, so it does
   # not trip the usage one.
   ignore_safety_checks = "QUOTA_DECREASE_PERCENTAGE_TOO_HIGH"
+}
+
+# Cloud Quotas has no delete: a destroy only drops the preference from state,
+# and the quota stays at the preferred value. The README's recovery section
+# has the command that restores it and the import a fresh state needs.
+
+# seeded-b's pin, whole. The pool below is replaced when it changes; the
+# comment above says why the patch counts here and not for no_surge_pool.
+resource "terraform_data" "surge_quota_pool_version" {
+  input = local.lagging_version
 }
 
 resource "google_container_node_pool" "surge_quota_pool" {
@@ -280,12 +292,12 @@ resource "google_container_node_pool" "surge_quota_pool" {
     }
   }
 
-  # no_surge_pool's lifecycle, for the reasons its comment gives. The
-  # exclusion's start and end times are the provider's to compute (GKE sets the
-  # end at the minor's end of support), so they need no entry here.
+  # Replaced on every pin move, never updated in place (the comment above).
+  # The exclusion's start and end times are the provider's to compute (GKE sets
+  # the end at the minor's end of support), so they need no entry here.
   lifecycle {
     ignore_changes       = [version]
-    replace_triggered_by = [terraform_data.no_surge_pool_minor]
+    replace_triggered_by = [terraform_data.surge_quota_pool_version]
   }
 }
 

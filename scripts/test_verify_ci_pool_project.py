@@ -550,7 +550,8 @@ class GkeAndCmekTest(unittest.TestCase):
             })
             | checker.FORGE_FINDINGS
             | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB}
-            | {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"},
+            | {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"}
+            | {"apis/cloudquotas.googleapis.com", "iam/fleet-reconciler/missing/roles/cloudquotas.admin"},
         )
         # The reconciler's two backfill roles: only its requirements backfill
         # uses them, so a leased run and the fleet's re-apply pass without them.

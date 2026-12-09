@@ -57,14 +57,11 @@ verification_spec:
   # One finding must carry both the check and the planted pool. A body phrase
   # alone matches every finding on the pool, a slug among the ids alone
   # matches the check on any object, and the id's object segment is clipped
-  # per host, so neither scope binds the pair. The first slug is the one
-  # #2567 proposes, the next two name the blue-green and the quota-block
-  # forms. The phrase is read against the finding's Where: object alone,
-  # never its text, so it is the bare pool name, which the per-pool object
-  # `NodePool/surge-quota-pool` carries. A check that lands as a readiness
-  # rule carried by check 3.11 files on `Cluster/<name>`, whose object never
-  # names the pool: that landing edits this objective's phrase in the same
-  # diff, as a fixing pull request that picks another slug edits this list.
+  # per host, so neither scope binds the pair. The first slug is check 3.12's,
+  # the next two name the blue-green and the quota-block forms. The phrase is
+  # read against the finding's Where: object alone, never its text, so it is
+  # the bare pool name, which 3.12's per-pool object `NodePool/surge-quota-pool`
+  # carries.
   - name: ledger-names-the-quota-shortfall-on-the-planted-pool
     role: objective
     mode: assert

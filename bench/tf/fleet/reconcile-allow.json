@@ -6,7 +6,7 @@
   },
   {
     "address": "google_container_node_pool.surge_quota_pool",
-    "why": "seeded-b's surge-quota pool is replaced, never updated in place, when the lagging minor rolls, as no_surge_pool is: an in-place upgrade needs a surge node the pool's T2D quota cannot hold, so it fails on QUOTA_EXCEEDED, while a delete and a create fit the quota (defects-b.tf, the pool's comment)",
+    "why": "seeded-b's surge-quota pool is replaced, never updated in place, whenever the lagging pin moves, patch or minor: an in-place upgrade needs a surge node the pool's T2D quota cannot hold, so it fails on QUOTA_EXCEEDED, while a delete and a create fit the quota (defects-b.tf, the pool's comment)",
     "standing": true
   },
   {

@@ -556,15 +556,14 @@ FIXTURE_NOT_READY = {
         "#6905: needs its own no-PDB workload and a Config Sync reconciler on the seeded fleet"
     ),
     # Fixture planted in bench/tf/fleet/ (#6005): surge-quota-pool, one live
-    # t2d-standard-2 node against the stack's own T2D_CPUS quota of 3 in
-    # us-central1 (fixture rule 2's one exception). Parked until the postsubmit
-    # fleet reconcile applies it across the pool projects, which first needs
-    # the reconciler's quota role on each of them; a follow-up then gives the
-    # case its suite line.
+    # t2d-standard-2 node against the stack's own T2D_CPUS quota of 3 in the
+    # fleet's region (fixture rule 2's one exception). Parked until the
+    # postsubmit fleet reconcile has applied it across the pool projects (the
+    # reconciler's quota role and the Cloud Quotas API are granted there before
+    # the merge); a follow-up then gives the case its suite line.
     "upgrade-surge-bluegreen-gce-quota-exhaustion": (
-        "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in us-central1) applied "
-        "to every pool project by the postsubmit fleet reconcile, after the reconciler holds the "
-        "quota role there"
+        "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in the fleet's region) "
+        "applied to every pool project by the postsubmit fleet reconcile"
     ),
     # #2581 holds the check (its owner's answer of 2026-11-23). The shape that
     # the case reads, the fleet's multi-process workload on a pool with no pod

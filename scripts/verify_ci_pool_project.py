@@ -623,6 +623,12 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, 
 FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
 FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
+# The surge-quota fixture's quota preference (bench/tf/fleet/defects-b.tf)
+# needs the Cloud Quotas API and the reconciler's quota role, and only the
+# reconcile uses them, as with Config Sync above.
+FINDING_CLOUD_QUOTAS_API = "apis/cloudquotas.googleapis.com"
+FINDING_FLEET_RECONCILER_CLOUDQUOTAS = FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role="roles/cloudquotas.admin")
+LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CLOUD_QUOTAS_API, FINDING_FLEET_RECONCILER_CLOUDQUOTAS}
 
 # ─── The eval nightlies' Gemini Developer API key ────────────────────────────
 # scripts/provision_ci_pool_gemini_key.sh mints the key and keeps its string as

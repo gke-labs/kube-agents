@@ -2666,16 +2666,23 @@ def test_every_state_subject_the_catalog_declares_is_something_the_terraform_pla
                 )
                 continue
             if subject.startswith("region-quota/"):
-                # A regional quota row, set by a quota preference in the slot's
-                # defects file: the metric `<FAMILY>_CPUS` ties to the quota id
-                # `<FAMILY>-CPUS-per-project-region`, and the asserted limit to
-                # its preferred value.
+                # A regional quota row, set by the surge-quota preference in
+                # the slot's defects file: the metric `<FAMILY>_CPUS` ties to
+                # its family, the asserted limit to its preferred value, and
+                # the pool's machine to a node that fits the limit while its
+                # surge node does not (vCPU <= limit < 2 x vCPU).
                 seen += 1
-                family = subject[len("region-quota/") :].removesuffix("_CPUS")
-                assert re.search(rf'surge_quota_family\s*=\s*"{re.escape(family)}"', body) or re.search(
-                    rf'quota_id\s*=\s*"{re.escape(family)}-CPUS-per-project-region"', body
-                ), f"role {role!r} asserts on {subject!r}, but no quota preference sets {family}-CPUS"
                 assert "google_cloud_quotas_quota_preference" in body, (role, subject)
+                family = subject[len("region-quota/") :].removesuffix("_CPUS")
+                assert re.search(rf'surge_quota_family\s*=\s*"{re.escape(family)}"', body), (
+                    f"role {role!r} asserts on {subject!r}, but no quota preference sets {family}-CPUS"
+                )
+                cpus = int(re.search(r"surge_quota_cpus\s*=\s*(\d+)", body).group(1))
+                assert (assertion["op"], assertion["path"], assertion["value"]) == ("eq", "limit", cpus), (role, subject, assertion)
+                machine = re.search(r'surge_quota_machine\s*=\s*"([a-z0-9]+)-[a-z]+-(\d+)"', body)
+                assert machine.group(1).upper() == family, (role, machine.group(0))
+                vcpu = int(machine.group(2))
+                assert vcpu <= cpus < 2 * vcpu, f"{machine.group(0)} against a limit of {cpus}: no surge shortfall"
                 continue
             if "?" in subject:
                 selector = subject.split("?", 1)[1]
