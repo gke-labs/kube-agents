@@ -20,7 +20,8 @@ Per project, in a temporary directory of its own:
 The checks are the verifier's POOL_STATE_CHECKS: the project and its APIs,
 IAM, Artifact Registry, the clusters and state bucket, the self-managed forge
 pieces, the GitOps repository's default branch, the eval nightlies' Gemini
-Developer API key with its secret, and the KMS half of the token minter. Every GCP
+Developer API key with its secret, the KMS half of the token minter, and the
+drift detector's ingress (topic, subscription, sink and their grants). Every GCP
 read runs as the bot itself (eval-dashboard-publisher@kube-agents-prow),
 which needs the project-level read roles bench/tf/fleet grants it
 (`pool_state_readers`); a project without them scans as "not checked" with

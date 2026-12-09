@@ -7513,37 +7513,52 @@ class PostMergeSyncCheckTest(unittest.TestCase):
         self.assertIn(checker.CHECK_POST_MERGE_SYNC, checker.GITHUB_CHECKS)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DriftAuditIngressTest(unittest.TestCase):
-    """check_drift_audit_ingress: the topic, the subscription on it, the sink
-    exporting to it, and the sink writer's publish grant (#2424, #2616 step 4)."""
+    """check_drift_audit_ingress: the topic and the runners' publish grant, the
+    subscription and the detector's grants, the sink and its writer's grant
+    (#2424, #2616 step 4)."""
 
     PROJECT = "kube-agents-evals-9"
     TOPIC = f"projects/{PROJECT}/topics/{checker.DRIFT_INGRESS_TOPIC}"
+    SUB = f"projects/{PROJECT}/subscriptions/{checker.DRIFT_INGRESS_SUBSCRIPTION}"
     WRITER = "serviceAccount:service-123@gcp-sa-logging.iam.gserviceaccount.com"
+    GSA = f"serviceAccount:kubeagents-platform-gsa@{PROJECT}.iam.gserviceaccount.com"
+    DENIED = "ERROR: (gcloud.pubsub.topics.list) PERMISSION_DENIED: User not authorized to perform this action."
+    DISABLED = (
+        "ERROR: (gcloud.pubsub.topics.list) PERMISSION_DENIED: Cloud Pub/Sub API has not been used in project "
+        f"{PROJECT} before or it is disabled. reason: SERVICE_DISABLED"
+    )
 
-    def answers(self, topics=True, sub_topic=True, sink=True, destination=True, granted=True, refuse=()):
-        """A fake run_cmd for the four reads; `refuse` names the reads (by gcloud group) that are denied."""
-        topic, sub_path = self.TOPIC, f"projects/{self.PROJECT}/subscriptions/{checker.DRIFT_INGRESS_SUBSCRIPTION}"
+    def answers(self, topics=True, sub_topic=True, sink=True, destination=True, disabled=False, writer_granted=True,
+                publishers=None, detector_roles=None, refuse=(), errors=None):
+        """A fake run_cmd for the reads. `refuse` names reads (by argv text) that
+        are denied; `errors` maps argv text to a stderr to fail with."""
+        publishers = checker.DRIFT_INGRESS_TOPIC_PUBLISHERS if publishers is None else publishers
+        detector_roles = checker.DRIFT_INGRESS_DETECTOR_ROLES if detector_roles is None else detector_roles
         def run(cmd, *args, **kwargs):
             what = " ".join(cmd[1:4])
             for denied in refuse:
-                if denied in what:
-                    return 1, "", "ERROR: (gcloud) PERMISSION_DENIED: The caller does not have permission"
+                if denied in " ".join(cmd):
+                    return 1, "", self.DENIED
+            for key, err in (errors or {}).items():
+                if key in " ".join(cmd):
+                    return 1, "", err
             if what == "pubsub topics list":
-                return 0, json.dumps([{"name": topic}] if topics else [{"name": f"projects/{self.PROJECT}/topics/other"}]), ""
+                return 0, json.dumps([{"name": self.TOPIC}] if topics else [{"name": f"projects/{self.PROJECT}/topics/other"}]), ""
             if what == "pubsub subscriptions list":
-                return 0, json.dumps([{"name": sub_path, "topic": topic if sub_topic else "projects/x/topics/y"}]), ""
+                return 0, json.dumps([{"name": self.SUB, "topic": self.TOPIC if sub_topic else "_deleted-topic_"}]), ""
             if what == "logging sinks list":
                 if not sink:
                     return 0, "[]", ""
-                return 0, json.dumps([{"name": checker.DRIFT_INGRESS_SINK, "destination": f"pubsub.googleapis.com/{topic}" if destination else "storage.googleapis.com/b", "writerIdentity": self.WRITER}]), ""
-            if what == f"pubsub topics get-iam-policy":
-                members = [self.WRITER] if granted else ["serviceAccount:someone@x.iam.gserviceaccount.com"]
+                entry = {"name": checker.DRIFT_INGRESS_SINK, "destination": f"pubsub.googleapis.com/{self.TOPIC}" if destination else "storage.googleapis.com/b", "writerIdentity": self.WRITER}
+                if disabled:
+                    entry["disabled"] = True
+                return 0, json.dumps([entry]), ""
+            if what == "pubsub topics get-iam-policy":
+                members = list(publishers) + ([self.WRITER] if writer_granted else [])
                 return 0, json.dumps({"bindings": [{"role": checker.DRIFT_INGRESS_PUBLISHER_ROLE, "members": members}]}), ""
+            if what == "pubsub subscriptions get-iam-policy":
+                return 0, json.dumps({"bindings": [{"role": role, "members": [self.GSA]} for role in detector_roles]}), ""
             raise AssertionError(f"unexpected command {cmd}")
         return run
 
@@ -7557,16 +7572,19 @@ class DriftAuditIngressTest(unittest.TestCase):
     def test_a_complete_ingress_passes(self):
         result = self.check()
         self.assertTrue(result.passed, result.details)
-        self.assertEqual(result.findings, [])
-        self.assertTrue(result.read)
+        self.assertEqual((result.findings, result.read, result.message), ([], True, "Topic, subscription, sink and their grants in place"))
 
     def test_each_missing_or_wrong_piece_is_its_own_finding(self):
+        prow, nightly = checker.DRIFT_INGRESS_TOPIC_PUBLISHERS
         cases = {
-            "topics": ([checker.FINDING_DRIFT_INGRESS_TOPIC_MISSING], dict(topics=False)),
+            "topic": ([checker.FINDING_DRIFT_INGRESS_TOPIC_MISSING], dict(topics=False)),
             "subscription topic": ([checker.FINDING_DRIFT_INGRESS_SUBSCRIPTION_TOPIC], dict(sub_topic=False)),
             "sink": ([checker.FINDING_DRIFT_INGRESS_SINK_MISSING], dict(sink=False)),
             "destination": ([checker.FINDING_DRIFT_INGRESS_SINK_DESTINATION], dict(destination=False)),
-            "grant": ([checker.FINDING_DRIFT_INGRESS_SINK_WRITER], dict(granted=False)),
+            "disabled sink": ([checker.FINDING_DRIFT_INGRESS_SINK_DISABLED], dict(disabled=True)),
+            "writer grant": ([checker.FINDING_DRIFT_INGRESS_SINK_WRITER], dict(writer_granted=False)),
+            "runner grant": ([checker.FINDING_DRIFT_INGRESS_PUBLISHER_PREFIX + nightly], dict(publishers=(prow,))),
+            "detector grant": ([checker.FINDING_DRIFT_INGRESS_DETECTOR_PREFIX + "roles/pubsub.subscriber"], dict(detector_roles=("roles/pubsub.viewer",))),
         }
         for label, (expected, kwargs) in cases.items():
             with self.subTest(label):
@@ -7576,20 +7594,45 @@ class DriftAuditIngressTest(unittest.TestCase):
                 for finding in result.findings:
                     self.assertIn("enable_drift_pubsub", finding.repair)
                     self.assertIn(finding.id, checker.LEASE_SILENT_FINDINGS)
+                    self.assertIn(finding.id, checker.DRIFT_INGRESS_FINDINGS)
 
     def test_the_partial_apply_2616_found_is_a_missing_sink(self):
-        """Topic and subscription made, the apply died before the sink: the
-        state six pool projects were left in, which a subscription-only check
-        read as done."""
-        result = self.check(sink=False)
-        self.assertEqual(self.ids(result), [checker.FINDING_DRIFT_INGRESS_SINK_MISSING])
+        """Topic, subscription and grants made, the apply died before the sink:
+        the state six pool projects were left in, which a subscription-only
+        check read as done."""
+        self.assertEqual(self.ids(self.check(sink=False)), [checker.FINDING_DRIFT_INGRESS_SINK_MISSING])
+
+    def test_pubsub_disabled_here_is_the_topic_and_subscription_absent(self):
+        """The drift module enables Pub/Sub; a project it never reached refuses
+        both lists with SERVICE_DISABLED, which is absence, not a refused read."""
+        result = self.check(sink=False, errors={"pubsub topics list": self.DISABLED, "pubsub subscriptions list": self.DISABLED.replace("topics", "subscriptions")})
+        self.assertEqual(
+            self.ids(result),
+            sorted([checker.FINDING_DRIFT_INGRESS_TOPIC_MISSING, checker.FINDING_DRIFT_INGRESS_SUBSCRIPTION_MISSING, checker.FINDING_DRIFT_INGRESS_SINK_MISSING]),
+        )
+        self.assertEqual(result.warnings, [])
 
     def test_a_refused_read_leaves_its_piece_unverified_not_missing(self):
         result = self.check(refuse=("logging",))
         self.assertTrue(result.passed, result.details)
         self.assertEqual(result.findings, [])
         self.assertTrue(any("Log Router sinks" in w for w in result.warnings))
-        self.assertIn("the sink not checked", result.message)
+        self.assertIn("the sink", result.message.split("verified;")[1])
+
+    def test_an_unread_list_does_not_claim_the_writer_grant_verified(self):
+        for refused in ("pubsub topics list", "logging sinks list"):
+            with self.subTest(refused=refused):
+                result = self.check(refuse=(refused,))
+                self.assertTrue(result.passed)
+                self.assertIn("the topic's publish grants", result.message.split("verified;")[-1], result.message)
+
+    def test_a_refused_policy_read_is_unverified(self):
+        result = self.check(refuse=("get-iam-policy",))
+        self.assertTrue(result.passed, result.details)
+        self.assertEqual(result.findings, [])
+        unchecked = result.message.split("verified;")[-1]
+        self.assertIn("the topic's publish grants", unchecked)
+        self.assertIn("the detector's grants", unchecked)
 
     def test_every_read_refused_is_not_checked(self):
         result = self.check(refuse=("pubsub", "logging"))
@@ -7601,10 +7644,19 @@ class DriftAuditIngressTest(unittest.TestCase):
             self.assertEqual(checker.GCLOUD_SURFACE_READ_ROLES[surface], ("roles/iam.securityReviewer",))
         self.assertIn("roles/iam.securityReviewer", checker.POOL_STATE_READER_ROLES)
 
-    def test_the_names_are_the_composition_defaults(self):
-        variables = (Path(__file__).resolve().parents[1] / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
+    def test_the_names_and_grants_are_the_composition_s(self):
+        root = Path(__file__).resolve().parents[1]
+        variables = (root / "terraform" / "examples" / "full-install" / "variables.tf").read_text()
         for var, value in (("drift_pubsub_topic", checker.DRIFT_INGRESS_TOPIC), ("drift_pubsub_subscription", checker.DRIFT_INGRESS_SUBSCRIPTION), ("drift_pubsub_sink", checker.DRIFT_INGRESS_SINK)):
             block = variables.split(f'variable "{var}" {{', 1)[1].split("\n}", 1)[0]
             self.assertIn(f'default     = "{value}"', block, var)
-        deploy = (Path(__file__).resolve().parents[1] / "hack" / "ci-deploy.sh").read_text()
-        self.assertIn(f'EVAL_DRIFT_SUBSCRIPTION="{checker.DRIFT_INGRESS_SUBSCRIPTION}"', deploy)
+        self.assertIn(f'EVAL_DRIFT_SUBSCRIPTION="{checker.DRIFT_INGRESS_SUBSCRIPTION}"', (root / "hack" / "ci-deploy.sh").read_text())
+        module = (root / "terraform" / "modules" / "drift-pubsub" / "main.tf").read_text()
+        for role in checker.DRIFT_INGRESS_DETECTOR_ROLES:
+            self.assertIn(f'"{role}"', module, role)
+        provision = (root / "scripts" / "provision_ci_pool_project.sh").read_text()
+        self.assertIn('drift_pubsub_topic_publishers = ["${PROW_RUNNER_SA}", "${NIGHTLY_RUNNER_SA}"]', provision)
+
+
+if __name__ == "__main__":
+    unittest.main()
