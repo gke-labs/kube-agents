@@ -5241,8 +5241,11 @@ def repository_is_managed(repository: str, forge: providers.Forge | None = None)
     a model, and the one in the ConfigMap from whoever registered it.
     """
     # A repository in `project_repos` is never a managed one, whatever else
-    # lists it: every write gate asks this question, so none opens it.
-    return _repository_key(repository, forge) in managed_repositories() and not repository_is_project(repository, forge)
+    # lists it: every write gate asks this question, so none opens it. The
+    # project list is read first, so an unreadable one raises on every
+    # repository, and the gate answers a fault, not a refusal it can't vouch
+    # for.
+    return not repository_is_project(repository, forge) and _repository_key(repository, forge) in managed_repositories()
 
 
 _context_repository_cache: tuple[float, frozenset[str]] | None = None
@@ -19517,8 +19520,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         tool status of the refusal or fault this has already answered.
 
         An unreadable project list on a gated verb is left to the managed
-        list's gate, which reads the project list too and so answers its own
-        503. On a role-selected verb it is a 503 here: that verb's broker call
+        list's gate, which reads the project list first (repository_is_managed)
+        and so answers its own 503, whatever the managed list holds. On a
+        role-selected verb it is a 503 here: that verb's broker call
         reads the lists again to choose its credential, and a read that
         succeeds there would pick the project's credential for a caller this
         gate never admitted.
@@ -19534,6 +19538,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             LOGGER.warning("vcs %s: the project repository list could not be read type=%s", verb, type(exc).__name__)
             if not role_selected:
                 return None
+            # A fault, counted as one, as the managed gate's 503 is.
+            self.metrics.record_failure(_route_failure_kind(getattr(self, "path", "")))
             self._json(
                 HTTPStatus.SERVICE_UNAVAILABLE,
                 {"error": "the repository lists could not be read", "code": "REPOSITORY_LISTS_UNAVAILABLE"},

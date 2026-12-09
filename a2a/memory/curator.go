@@ -1303,6 +1303,10 @@ func intersectSnapshotDocRoots(entries []snapshotEntry) []string {
 	return matched
 }
 
+// errProjectSnapshot is a broker snapshot of a repository in project_repos,
+// or the broker's refusal of one (a path not found, over the ceiling).
+var errProjectSnapshot = errors.New("the broker reports a project repository; the curator does not index it from a caller's role")
+
 func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *http.Client, endpoint, bearerToken string, body map[string]any) (int, []byte, brokerSnapshotResponse, error) {
 	reqBody, err := json.Marshal(body)
 	if err != nil {
@@ -1341,9 +1345,6 @@ func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *htt
 	}
 	return resp.StatusCode, rawResp, parsed, nil
 }
-
-// errProjectSnapshot is a broker snapshot of a repository in project_repos.
-var errProjectSnapshot = errors.New("the broker reports a project repository; the curator does not index it from a caller's role")
 
 func (c *Curator) syncVerifiedSnapshotFromBrokerLocked(ctx context.Context, repoID string) error {
 	_, err := c.syncVerifiedSnapshotWithRevisionLocked(ctx, repoID)

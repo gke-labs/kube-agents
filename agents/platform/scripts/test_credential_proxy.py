@@ -16150,6 +16150,7 @@ class ProjectRepositoryTest(unittest.TestCase):
         task = types.SimpleNamespace(profile=task_profile) if task_profile is not None else None
         handler.principal = types.SimpleNamespace(role=role, task=task)
         handler.planner_profile = planner
+        handler.metrics = mock.Mock()
         return handler
 
     def test_the_vcs_gate_answers_a_project_repository_before_the_managed_list(self):
@@ -16182,16 +16183,20 @@ class ProjectRepositoryTest(unittest.TestCase):
 
     def test_an_unreadable_project_list_fails_closed_on_every_path(self):
         # A gated verb is left to the managed list's gate, which reads the
-        # project list too and answers its own 503. A role-selected snapshot
-        # is a 503 here, because its broker call would read the list again.
+        # project list first and answers its own 503, whether or not the
+        # managed list names the repository: a project repository usually
+        # isn't on it. A role-selected snapshot is a 503 here, because its
+        # broker call would read the list again, and it counts as a fault.
         handler = self._handler(credential_proxy.CALLER_ROLE_SHELL)
         with mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")), \
-                mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/plans"]):
+                mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/gitops"]):
             with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
                 self.assertIsNone(handler._project_repository_answer("publish", handler.principal.role, "acme/plans", None))
             self.assertEqual([], handler.replies)
-            with self.assertRaises(RuntimeError):
-                credential_proxy.repository_is_managed("acme/plans")
+            for name in ("acme/plans", "acme/gitops"):
+                with self.subTest(managed_list_names_it=name == "acme/gitops"), self.assertRaises(RuntimeError):
+                    credential_proxy.repository_is_managed(name)
+            handler.metrics.record_failure.assert_not_called()
             with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
                 self.assertEqual(
                     credential_proxy.TOOL_STATUS_ERROR,
@@ -16200,6 +16205,7 @@ class ProjectRepositoryTest(unittest.TestCase):
         status, payload = handler.replies[0]
         self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
         self.assertEqual("REPOSITORY_LISTS_UNAVAILABLE", payload["code"])
+        handler.metrics.record_failure.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -882,6 +882,59 @@ func TestABrokerSnapshotOfAProjectRepositoryIsNeverUnpacked(t *testing.T) {
 	}
 }
 
+// The broker's refusals of a project repository (a path not found, over the
+// ceiling with nothing to narrow to) carry its role too. Either would
+// otherwise be read as an empty repository and indexed as one.
+func TestABrokerRefusalOfAProjectRepositoryIsNeverIndexed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   map[string]any
+	}{
+		{"path-not-found", http.StatusBadRequest, map[string]any{"code": "PATH_NOT_FOUND", "revision": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"}},
+		{"too-large", http.StatusRequestEntityTooLarge, map[string]any{"code": "SNAPSHOT_TOO_LARGE", "revision": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "entries": []string{"src/main.go"}}},
+	} {
+		for _, role := range []string{"", "project"} {
+			t.Run(tc.name+"/"+firstNonEmpty(role, "no-role"), func(t *testing.T) {
+				body := map[string]any{}
+				for k, v := range tc.body {
+					body[k] = v
+				}
+				if role != "" {
+					body["role"] = role
+				}
+				broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_ = json.NewEncoder(w).Encode(body)
+				}))
+				defer broker.Close()
+				cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = cur.syncVerifiedSnapshotWithRevisionLocked(context.Background(), "acme/plans")
+				if role == "" {
+					// Control: unlabelled, the refusal is indexed as empty.
+					if err != nil {
+						t.Fatalf("control: err = %v, want the refusal indexed as an empty repository", err)
+					}
+					if _, statErr := os.Stat(cur.verifiedRepoDirFor("acme/plans")); statErr != nil {
+						t.Fatalf("control: the empty index was not written: %v", statErr)
+					}
+					return
+				}
+				if !errors.Is(err, errProjectSnapshot) {
+					t.Fatalf("err = %v, want errProjectSnapshot", err)
+				}
+				if _, statErr := os.Stat(cur.verifiedRepoDirFor("acme/plans")); !os.IsNotExist(statErr) {
+					t.Fatalf("a project refusal was indexed: stat = %v", statErr)
+				}
+			})
+		}
+	}
+}
+
 // A caller can't index a repository as project; only project_repos names one.
 func TestIndexRepoRefusesACallerAssertedProjectRole(t *testing.T) {
 	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"})
