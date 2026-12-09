@@ -723,19 +723,22 @@ litellm:
   # concepts/inference-gateway page on the site owns the model, including why
   # a pseudonymised identifier is one the agent can no longer act on.
   redaction:
-    enabled: true
-    # IPv4 and IPv6 literals. Unset, the default, is "off": the gateway and
-    # the agent pod leave IP literals alone and redact credential patterns
-    # only, while the trace log below still pseudonymises them. action:
+    # Unset (the default) is on; false turns it off. Left unset here so the
+    # chart can tell the default from an explicit true, which keeps the
+    # pre-#8467 IP default (see ip.action below).
+    # enabled: true
+    # IPv4 and IPv6 literals. Unset action is "off" when enabled is unset and
+    # "pseudonym" when enabled is set true explicitly; an explicit action
+    # always wins. With "off" from that default the gateway and the agent pod
+    # leave IP literals alone and redact credential patterns only, while the
+    # trace log below still pseudonymises them. action:
     # pseudonym replaces each with a stable [ip:<12 hex>] token salted from
     # SESSION_KV_SALT in the credentials Secret (a missing salt still
     # redacts, with a per-pod salt); mask replaces each with [REDACTED_IP];
     # "off" leaves IP literals alone. Set, it applies to the trace log too.
     # Quote off: YAML reads the bare word as a boolean, and the chart refuses
     # that rather than guessing. allowCidrs lists networks the model must
-    # still see, in CIDR form. Before #8467 an unset action meant pseudonym:
-    # an install that relies on IP pseudonymisation sets
-    # action: pseudonym explicitly before upgrading.
+    # still see, in CIDR form.
     ip:
       # action: pseudonym
       allowCidrs: []

@@ -21,7 +21,6 @@
   "modelDefaultName": ""
   "modelProvider": "gemini"
   "redaction":
-    "enabled": true
     "ip":
       "allowCidrs": []
     "rules": []

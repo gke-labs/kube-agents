@@ -1,7 +1,8 @@
 # litellm_redaction: the chart's litellm.redaction, rendered on or off (#8467).
 # The chart turns redaction on by default, so off is rendered as
-# enabled = false; an unset ip_action and unset rule keys are left out, so the
-# chart's own defaults apply. Providers mocked and the cluster module's outputs
+# enabled = false and an unset enabled is left out (the chart reads an explicit
+# true as an opt-in that keeps IP pseudonymisation); an unset ip_action and
+# unset rule keys are left out, so the chart's own defaults apply. Providers mocked and the cluster module's outputs
 # fixed, as in litellm_budget.tftest.hcl; nothing here reaches a cloud.
 
 mock_provider "google" {
@@ -48,8 +49,22 @@ variables {
   api_server_key = "k"
 }
 
-run "unset_renders_redaction_on_with_no_ip_action" {
+run "unset_renders_no_enabled_key_and_no_ip_action" {
   command = apply
+  assert {
+    condition = jsonencode(yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).litellm.redaction) == jsonencode({
+      ip    = { allowCidrs = [] }
+      rules = []
+    })
+    error_message = "litellm: ${jsonencode(yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).litellm)}"
+  }
+}
+
+run "explicit_true_renders_enabled_true" {
+  command = apply
+  variables {
+    litellm_redaction = { enabled = true }
+  }
   assert {
     condition = jsonencode(yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).litellm.redaction) == jsonencode({
       enabled = true
@@ -82,9 +97,8 @@ run "an_ip_action_and_rules_reach_the_chart_without_null_keys" {
   }
   assert {
     condition = jsonencode(yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).litellm.redaction) == jsonencode({
-      enabled = true
-      ip      = { action = "pseudonym", allowCidrs = ["10.0.0.0/8"] }
-      rules   = [{ literal = "prod-eu-1", name = "cluster-name" }]
+      ip    = { action = "pseudonym", allowCidrs = ["10.0.0.0/8"] }
+      rules = [{ literal = "prod-eu-1", name = "cluster-name" }]
     })
     error_message = "litellm: ${jsonencode(yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).litellm)}"
   }
@@ -96,4 +110,19 @@ run "an_unknown_ip_action_is_refused_at_the_plan" {
     litellm_redaction = { ip_action = "hash" }
   }
   expect_failures = [var.litellm_redaction]
+}
+
+run "an_unknown_ip_action_is_refused_when_enabled_is_explicit" {
+  command = plan
+  variables {
+    litellm_redaction = { enabled = true, ip_action = "hash" }
+  }
+  expect_failures = [var.litellm_redaction]
+}
+
+run "a_leftover_bad_ip_action_does_not_block_when_off" {
+  command = plan
+  variables {
+    litellm_redaction = { enabled = false, ip_action = "hash" }
+  }
 }

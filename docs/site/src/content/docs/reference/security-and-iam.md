@@ -352,7 +352,7 @@ The gateway is the one point every provider request transits, and it redacts tho
 
 #### Hiding IP addresses too
 
-IP literals are left alone by default. To hide them, set `litellm.redaction.ip.action` (`LITELLM_REDACTION_IP_ACTION` in `install.env`, or the Terraform example's `ip_action`):
+IP literals are left alone by default. Unset means off, but an install that sets `litellm.redaction.enabled: true` explicitly keeps IP pseudonymisation unless it sets an action. To hide them, set `litellm.redaction.ip.action` (`LITELLM_REDACTION_IP_ACTION` in `install.env`, or the Terraform example's `ip_action`):
 
 - `pseudonym` replaces each address with a stable `[ip:<12 hex>]` token, salted from `SESSION_KV_SALT`, so the model can still tell two addresses apart.
 - `mask` replaces each with `[REDACTED_IP]`.

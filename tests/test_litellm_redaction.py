@@ -1367,6 +1367,65 @@ class TestChartRender(unittest.TestCase):
         checksum = lambda d: d["spec"]["template"]["metadata"]["annotations"]["checksum/config"]
         self.assertNotEqual(checksum(unset), checksum(explicit))
 
+    def test_the_ip_default_follows_how_redaction_was_switched_on(self) -> None:
+        # #8467: an unset ip.action is "off" while enabled is left at the chart
+        # default, and "pseudonym" (the pre-change behaviour) when enabled is
+        # set true explicitly; an explicit action always wins, and false is
+        # off whatever the action. The trace log keeps its own pseudonym rule
+        # file only when the request action came from the "unset -> off"
+        # default. Each cell: (enabled, ip.action) -> (request action or None
+        # when off, trace rule file rendered).
+        unset = object()
+        cells = {
+            (unset, unset): ("off", True),
+            (unset, "pseudonym"): ("pseudonym", False),
+            (unset, "mask"): ("mask", False),
+            (unset, "off"): ("off", False),
+            (True, unset): ("pseudonym", False),
+            (True, "pseudonym"): ("pseudonym", False),
+            (True, "mask"): ("mask", False),
+            (True, "off"): ("off", False),
+            (False, unset): (None, False),
+            (False, "pseudonym"): (None, False),
+            (False, "mask"): (None, False),
+            (False, "off"): (None, False),
+        }
+        for (enabled, action), (want_action, want_trace) in cells.items():
+            redaction: dict = {}
+            if enabled is not unset:
+                redaction["enabled"] = enabled
+            if action is not unset:
+                redaction["ip"] = {"action": action}
+            label = f"enabled={'unset' if enabled is unset else enabled} action={'unset' if action is unset else action}"
+            with self.subTest(cell=label):
+                configmap, deployment = self._documents({"litellm": {"traceLogEnabled": True, "redaction": redaction}})
+                data = configmap["data"]
+                env_names = [e["name"] for e in deployment["spec"]["template"]["spec"]["containers"][0]["env"]]
+                if want_action is None:
+                    self.assertNotIn("redaction.yaml", data)
+                    self.assertNotIn(_CONFIG_ENV_VAR, env_names)
+                else:
+                    self.assertEqual(yaml.safe_load(data["redaction.yaml"])["ip"]["action"], want_action)
+                self.assertEqual("trace-redaction.yaml" in data, want_trace)
+                self.assertEqual(_TRACE_CONFIG_ENV_VAR in env_names, want_trace)
+                if want_trace:
+                    self.assertEqual(yaml.safe_load(data["trace-redaction.yaml"])["ip"]["action"], "pseudonym")
+                # Without the trace log there is never a trace rule file.
+                configmap_no_trace, _ = self._documents({"litellm": {"redaction": redaction}})
+                self.assertNotIn("trace-redaction.yaml", configmap_no_trace["data"])
+
+    def test_an_explicit_true_in_a_values_file_merges_over_the_unset_default(self) -> None:
+        # The chart's values.yaml leaves enabled unset so hasKey can tell the
+        # default from an explicit true; an -f file and a --set both add it.
+        configmap, _ = self._documents({"litellm": {"redaction": {"enabled": True}}})
+        self.assertEqual(yaml.safe_load(configmap["data"]["redaction.yaml"])["ip"]["action"], "pseudonym")
+        proc = self._render(None, ["--set", "litellm.redaction.enabled=true"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        configmap = next(d for d in yaml.safe_load_all(proc.stdout) if d and d["kind"] == "ConfigMap")
+        self.assertEqual(yaml.safe_load(configmap["data"]["redaction.yaml"])["ip"]["action"], "pseudonym")
+        defaults = yaml.safe_load((_CHART / "values.yaml").read_text())
+        self.assertNotIn("enabled", defaults["litellm"]["redaction"])
+
     def test_enabled_renders_the_hook_its_module_and_its_rule_file_beside_the_config(self) -> None:
         configmap, deployment = self._documents(
             {"litellm": {"redaction": {"enabled": True, **_RULES_CONFIG}}}
@@ -1477,7 +1536,8 @@ class TestCompositionWiring(unittest.TestCase):
 
     def test_the_variable_accepts_what_the_chart_accepts(self) -> None:
         for chart_literal, variable_literal in (
-            # Unset (null) is the chart's default, "off".
+            # Unset (null) is the chart's default: "off", or "pseudonym" under an
+            # explicit enabled = true; either way an accepted value.
             ('(list "mask" "pseudonym" "off")', 'contains(["mask", "pseudonym", "off"], var.litellm_redaction.ip_action == null ? "off" : var.litellm_redaction.ip_action)'),
             ('(list "mask" "pseudonym")', 'contains(["mask", "pseudonym"], r.action == null ? "mask" : r.action)'),
             ("`^[A-Za-z0-9][A-Za-z0-9_.\\-]*$`", 'regex("^[A-Za-z0-9][A-Za-z0-9_.-]*$", r.name)'),
@@ -1488,21 +1548,28 @@ class TestCompositionWiring(unittest.TestCase):
 
     def test_every_validation_applies_only_while_enabled(self) -> None:
         # The chart reads none of these while redaction is off, so a leftover
-        # value must not stop a plan, an upgrade or a destroy.
+        # value must not stop a plan, an upgrade or a destroy. enabled is null
+        # when unset (the chart's default, on), hence the coalesce.
         conditions = [line for line in self.variable.splitlines() if line.strip().startswith("condition")]
         self.assertEqual(len(conditions), 5)
         for line in conditions:
             with self.subTest(line=line):
-                self.assertIn("condition     = !var.litellm_redaction.enabled || ", line)
+                self.assertIn("condition     = !coalesce(var.litellm_redaction.enabled, true) || ", line)
 
     def test_redaction_reaches_the_chart_on_or_off_without_null_keys(self) -> None:
         # The chart turns redaction on by default (#8467), so off has to be
-        # rendered as enabled = false; a null rule key or ip action fails the
-        # chart's checks, so an unset one is dropped. What each plans to is
-        # held by tftests/litellm_redaction.tftest.hcl under `terraform test`;
-        # this reads the text only.
-        self.assertIn("var.litellm_redaction.enabled ? {\n        redaction = {", self.main_tf)
-        self.assertIn("var.litellm_redaction.enabled ? {} : { redaction = { enabled = false } },", self.main_tf)
+        # rendered as enabled = false, and enabled = true only when set: the
+        # chart reads an explicit true as an opt-in that keeps IP
+        # pseudonymisation. A null rule key or ip action fails the chart's
+        # checks, so an unset one is dropped. What each plans to is held by
+        # tftests/litellm_redaction.tftest.hcl under `terraform test`; this
+        # reads the text only.
+        self.assertIn("coalesce(var.litellm_redaction.enabled, true) ? {\n        redaction = merge(", self.main_tf)
+        self.assertIn("var.litellm_redaction.enabled == null ? {} : { enabled = true },", self.main_tf)
+        self.assertIn(
+            "coalesce(var.litellm_redaction.enabled, true) ? {} : { redaction = { enabled = false } },", self.main_tf
+        )
+        self.assertIn("enabled     = optional(bool)\n", self.variable)
         # The chart value names, which the chart reads with defaults: a
         # misspelt key would drop the setting without an error.
         for line in (

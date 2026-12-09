@@ -2000,7 +2000,7 @@ notice_recorded_redaction_off() {
     return 0
   fi
   print_info "Gateway request redaction is now on by default, but ${file} records LITELLM_REDACTION_ENABLED=${LITELLM_REDACTION_ENABLED}, so this install keeps it off. Nothing is changed."
-  print_info "To turn it on, set LITELLM_REDACTION_ENABLED=true and empty LITELLM_REDACTION_IP_ACTION in ${file}, then run upgrade.sh again. This notice is shown once."
+  print_info "To turn it on with the new defaults, empty LITELLM_REDACTION_ENABLED and LITELLM_REDACTION_IP_ACTION in ${file}, then run upgrade.sh again; LITELLM_REDACTION_ENABLED=true also turns it on but pseudonymises IP literals unless LITELLM_REDACTION_IP_ACTION names another action. This notice is shown once."
   if [ "${PARAM_DRY_RUN:-false}" != "true" ] && [ "${PARAM_PLAN:-false}" != "true" ]; then
     { printf '%s\n' "$REDACTION_DEFAULT_NOTICE_ID" >>"$notices"; } 2>/dev/null || true
   fi

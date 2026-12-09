@@ -62,9 +62,8 @@ run "sap_with_the_secret_renders_env_from_secret" {
       modelProvider    = "sap"
       # On by default (#8467).
       redaction = {
-        enabled = true
-        ip      = { allowCidrs = [] }
-        rules   = []
+        ip    = { allowCidrs = [] }
+        rules = []
       }
     })
     error_message = "litellm: ${jsonencode(yamldecode(nonsensitive(helm_release.kube_agents[0].values[0])).litellm)}"

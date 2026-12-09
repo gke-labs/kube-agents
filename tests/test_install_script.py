@@ -7587,7 +7587,11 @@ class LitellmRedactionPersistsThroughInstallEnvTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = self._bootstrap_with_export(tmp, ":")
             text = dest.read_text()
-            self.assertIn("LITELLM_REDACTION_ENABLED=true\n", text)
+            # Unset, recorded empty: the chart's default (on). A recorded true
+            # would read as an explicit opt-in, which keeps IP pseudonymisation
+            # when no IP action is set (#8467).
+            self.assertIn("LITELLM_REDACTION_ENABLED=''\n", text)
+            self.assertNotIn("LITELLM_REDACTION_ENABLED=true", text)
             # Unset, recorded empty: the chart's default leaves IP literals alone (#8467).
             self.assertIn("LITELLM_REDACTION_IP_ACTION=''\n", text)
             self.assertIn("LITELLM_REDACTION_IP_ALLOW_CIDRS=''\n", text)
@@ -7672,15 +7676,26 @@ class LitellmRedactionPersistsThroughInstallEnvTest(unittest.TestCase):
                 tmp, "PROJECT_ID=p\n",
                 'PARAM_LITELLM_REDACTION_ENABLED=true; PARAM_LITELLM_REDACTION_IP_ALLOW_CIDRS="10.0.0.0/8 fd00::/8"',
             )
-        # On over a file that records nothing: unrecorded already renders on
-        # (#8467), so the next run does not undo it and nothing is said.
-        self.assertNotIn("--litellm-redaction=true applies to this run only", out)
+        # On over a file that records nothing, with no IP action: unrecorded
+        # renders on, but leaves IP literals alone where an explicit true
+        # pseudonymises them (#8467), so the next run undoes that part.
+        self.assertIn("--litellm-redaction=true applies to this run only", out)
+        self.assertIn("leaving IP literals alone unless the file sets LITELLM_REDACTION_IP_ACTION", out)
         self.assertIn("Set LITELLM_REDACTION_IP_ALLOW_CIDRS=10.0.0.0/8\\ fd00::/8 in", out)
+        # With an IP action recorded the next run renders the same, and
+        # nothing is said.
+        with tempfile.TemporaryDirectory() as tmp:
+            quiet = self._bootstrap_over(
+                tmp, "LITELLM_REDACTION_IP_ACTION=mask\n",
+                "PARAM_LITELLM_REDACTION_ENABLED=true; PARAM_LITELLM_REDACTION_IP_ACTION=mask",
+            )
+        self.assertNotIn("--litellm-redaction=true applies to this run only", quiet)
         with tempfile.TemporaryDirectory() as tmp:
             off = self._bootstrap_over(tmp, "PROJECT_ID=p\n", "PARAM_LITELLM_REDACTION_ENABLED=false")
         self.assertIn("--litellm-redaction=false applies to this run only", off)
         self.assertIn("records no LITELLM_REDACTION_ENABLED", off)
-        self.assertIn("on when it records none, so the next upgrade.sh or --menu apply can undo what this run set", off)
+        self.assertIn("on when it records none", off)
+        self.assertIn("so the next upgrade.sh or --menu apply can undo what this run set", off)
         self.assertIn("Set LITELLM_REDACTION_ENABLED=false in", off)
 
     def test_turning_redaction_off_over_an_empty_recorded_value_warns(self):
@@ -7731,8 +7746,8 @@ class LitellmRedactionPersistsThroughInstallEnvTest(unittest.TestCase):
             'export LITELLM_REDACTION_IP_ALLOW_CIDRS="$PARAM_LITELLM_REDACTION_IP_ALLOW_CIDRS"',
         )
         rules_line = 'hcl_redaction_rules "$LITELLM_REDACTION_RULES" >/dev/null || exit 1'
-        toggle_line = 'if ! is_bool_spelling "$redaction_enabled"; then'
-        gate_line = 'if is_truthy "$redaction_enabled" || [ "${PARAM_LITELLM_REDACTION_IP_ACTION_PASSED:-false}" = "true" ]; then'
+        toggle_line = 'if [ -n "$redaction_enabled" ] && ! is_bool_spelling "$redaction_enabled"; then'
+        gate_line = 'if [ "$redaction_on" = "true" ] || [ "${PARAM_LITELLM_REDACTION_IP_ACTION_PASSED:-false}" = "true" ]; then'
         for line in (seed_line, validate_line, rules_line, toggle_line, gate_line, *export_lines):
             self.assertIn(line, text[main_start:], f"main() no longer carries: {line}")
         # The early checks stop the run before the rest of the interview.

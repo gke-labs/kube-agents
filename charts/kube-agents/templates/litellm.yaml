@@ -122,12 +122,16 @@
 {{- fail (printf "litellm.redaction.ip.action must be a string, got %v; YAML reads a bare off/yes/no as a boolean, so quote it: action: \"off\"" $ip.action) }}
 {{- end }}
 {{- /*
-  Unset means "off" (#8467): the request hook and the agent pod's rule file
-  redact credential patterns only, and an operator opts in to pseudonym or
-  mask. The trace log keeps pseudonymising IPs unless ip.action is set
-  ($traceRedactionConfig below), as it did before the default changed.
+  Unset follows how redaction got switched on (#8467). With enabled left at
+  the chart default it means "off": the request hook and the agent pod's rule
+  file redact credential patterns only, and the trace log keeps
+  pseudonymising IPs through $traceRedactionConfig below, as it did before
+  the default changed. With enabled set true explicitly it means "pseudonym",
+  what an install that opted in got before the default changed. An explicit
+  ip.action always wins.
 */}}
-{{- $ipAction := $ip.action | default "off" }}
+{{- $ipDefaultOff := and (not (hasKey $ip "action")) (not (hasKey $redaction "enabled")) }}
+{{- $ipAction := $ip.action | default (ternary "off" "pseudonym" $ipDefaultOff) }}
 {{- if not (has $ipAction (list "mask" "pseudonym" "off")) }}
 {{- fail (printf "litellm.redaction.ip.action %q is not one of mask, pseudonym, off" $ipAction) }}
 {{- end }}
@@ -156,7 +160,7 @@
 {{- end }}
 {{- end }}
 {{- $redactionConfig = toYaml (dict "ip" (dict "action" $ipAction "allowCidrs" ($ip.allowCidrs | default list)) "rules" $rules) }}
-{{- if not (hasKey $ip "action") }}
+{{- if $ipDefaultOff }}
 {{- $traceRedactionConfig = toYaml (dict "ip" (dict "action" "pseudonym" "allowCidrs" ($ip.allowCidrs | default list)) "rules" $rules) }}
 {{- end }}
 {{- $redactorSource = .Files.Get "files/redactor.py" }}

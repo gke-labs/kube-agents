@@ -360,7 +360,9 @@ that ConfigMap at `/etc/kube-agents-redaction/redaction.yaml`, the fixed path
 the agent image looks for, so the image applies the rules to what it writes to
 its volume as well. `litellm.redaction.ip.action` (`pseudonym`, `mask`, `"off"` — quoted,
 because YAML reads the bare word as a boolean and the render refuses it; unset,
-the default, leaves IP literals alone at the gateway and in the agent pod) and
+the default, leaves IP literals alone at the gateway and in the agent pod, but
+an install that sets `enabled: true` explicitly keeps IP pseudonymisation
+unless it sets an action) and
 `litellm.redaction.ip.allowCidrs` govern IP literals; `litellm.redaction.rules`
 adds named `literal` or `pattern` rules with a `mask` or `pseudonym` action, and
 a name, action or source the chart does not accept fails the render.

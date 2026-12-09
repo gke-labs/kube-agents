@@ -1268,7 +1268,10 @@ echo "rc=$?"
         with tempfile.TemporaryDirectory() as tmp:
             first, env_file = self._run(tmp, recorded)
             self.assertIn("records LITELLM_REDACTION_ENABLED=false, so this install keeps it off", first)
-            self.assertIn("set LITELLM_REDACTION_ENABLED=true and empty LITELLM_REDACTION_IP_ACTION", first)
+            # Emptying both is what gives the new defaults (#8467); a true
+            # recorded instead is an opt-in that keeps IP pseudonymisation.
+            self.assertIn("empty LITELLM_REDACTION_ENABLED and LITELLM_REDACTION_IP_ACTION", first)
+            self.assertIn("LITELLM_REDACTION_ENABLED=true also turns it on but pseudonymises IP literals", first)
             second, _ = self._run(tmp, recorded)
             self.assertNotIn("keeps it off", second)
             self.assertEqual(env_file.read_text(), recorded, "install.env is never changed")

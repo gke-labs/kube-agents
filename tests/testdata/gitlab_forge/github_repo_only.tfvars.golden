@@ -57,9 +57,9 @@ platform_agent_storage_size = "50Gi"
 platform_agent_sizing_profile = "auto"
 
 # Gateway redaction (LITELLM_REDACTION_* in install.env), on by default.
-# An unset ip_action leaves IP literals alone at the gateway.
+# An unset ip_action leaves IP literals alone at the gateway, unless
+# enabled is set true, which keeps pseudonymising them.
 litellm_redaction = {
-  enabled     = true
   allow_cidrs = []
   rules       = []
 }

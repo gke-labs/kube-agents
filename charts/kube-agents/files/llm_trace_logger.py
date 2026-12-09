@@ -13,8 +13,10 @@ IP literals are pseudonymised by default. With `litellm.redaction.enabled` on
 and `litellm.redaction.ip.action` set, they follow the rule file's `ip` block
 instead: `off` writes them
 verbatim, `mask` masks them, and addresses in `allowCidrs` pass through. While
-it is unset, the chart hands this logger a rule file of its own
-(`KUBE_AGENTS_TRACE_REDACTION_CONFIG`) that keeps pseudonymising them.
+it is unset and `litellm.redaction.enabled` is left at the chart default (so
+the gateway's own IP action defaults to off), the chart hands this logger a
+rule file of its own (`KUBE_AGENTS_TRACE_REDACTION_CONFIG`) that keeps
+pseudonymising them.
 The trace file rotates at `TRACE_FILE_MAX_BYTES` (5 MiB) across
 `TRACE_FILE_BACKUP_COUNT` (3) backups under an `flock` on `<path>.lock`. A
 record over `TRACE_RECORD_MAX_BYTES` (1 MiB) keeps its metadata and drops

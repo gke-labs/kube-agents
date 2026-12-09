@@ -90,7 +90,9 @@ install without the interview.
   `model_max_tokens` (default `0`, meaning none) sets the output-token budget
   the gateway asks for on a request that names none; `litellm_redaction`
   (on by default) redacts every request body the gateway forwards to the
-  provider, and `install.sh` sets it from the `LITELLM_REDACTION_*` keys in
+  provider (an unset `ip_action` means off, but an install that sets
+  `enabled = true` explicitly keeps IP pseudonymisation unless it sets an
+  action), and `install.sh` sets it from the `LITELLM_REDACTION_*` keys in
   `install.env`; `litellm_budget` (default `{}`, meaning no ceiling) caps what
   the gateway spends per period, and `install.sh` sets it from
   `LITELLM_BUDGET_USD` and `LITELLM_BUDGET_PERIOD` in `install.env`;
