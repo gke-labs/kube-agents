@@ -268,7 +268,9 @@ the reply never names: the lane runs it alone in its second phase and marks the 
 safeguard's window exclusive, so any write in the window is charged to it
 (`bench/kube_agents_bench/lane.py`). A case whose stack writes a file to the default branch of
 the GitOps repository uses it too, so that no other unit sees the file and the repository reset
-runs before each of its units. A bare YAML boolean, `false` by default; devops-bench ignores
+runs before each of its units. A case that rolls a shared component of the eval install, such as
+the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
+runs while it does. A bare YAML boolean, `false` by default; devops-bench ignores
 the key.
 
 `requested_pull_requests` is for a case that opens more pull requests by design than its checks

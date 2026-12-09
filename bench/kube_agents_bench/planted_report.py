@@ -43,14 +43,16 @@ On either front door the reply is graded: the gateway attaches the kept report
 on every route, where the hermes-bridge (the platform door) or the session
 worker (#7774, the session door) frames it.
 
-The run writes two trajectory entries (``cases.HARNESS_WRITTEN_ENTRIES`` names
-both):
+The run writes up to three trajectory entries (``cases.HARNESS_WRITTEN_ENTRIES``
+names all three):
 
-- :data:`PLANTED_ENTRY`, ``completed``, once the door planted the report and
-  answered with its root.
+- :data:`PLANTED_ENTRY`, ``completed``, once the door planted the report (or,
+  with ``opening:``, kept the card's report) and answered with its root.
+- :data:`RESTARTED_ENTRY`, ``completed``, after ``restart: gateway`` (below).
 - :data:`REPLY_ENTRY`, ``completed`` when the reply's answer carries both facts
-  (matched as :func:`carries` matches one), ``error`` otherwise.
-  A reply missing a fact is graded: the path ran and the answer did not use it.
+  (matched as :func:`carries` matches one), and with ``opening:`` the attached
+  report's log line too, ``error`` otherwise. A reply missing a fact is graded:
+  the path ran and the answer did not use it.
 
 After a gateway restart (#8694)
 -------------------------------
@@ -85,7 +87,7 @@ platform agent, which files the card, so no session pod exists for the
 conversation, and a reply that starts ``/session`` lands on a fresh one. Before
 the reply the run asserts that no session pod exists for the conversation, and
 a pod there is infrastructure, since that session may have seen the card's
-result. The red twin of #8694 (the gateway's store removed) answered with both
+result. #8694's red twin, #8869 (the gateway's store removed), answered with both
 facts from the primed history and was graded red on the missing log line.
 
 Nothing here imports ``devops_bench`` at module scope.

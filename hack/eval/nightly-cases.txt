@@ -1088,9 +1088,11 @@
 # A reply under a kept card report still carries it after the gateway
 # restarts (#8694, for #6889): the opening files a card on the platform front
 # door, the harness rolls the gateway, and a /session reply on a fresh session
-# pod can know the facts only from the stored report. deployer: noop; rolls the
-# gateway's Deployment, so writes_alone and nightly only. Red before #6889
-# (kept reports in memory only); green with it.
+# pod is graded on the worker's attached-report log line (the primed history
+# carries the opening's text, so the facts alone don't decide it). deployer:
+# noop; rolls the gateway's Deployment, so writes_alone and nightly only. Red
+# before #6889 (kept reports in memory only; red twin #8869); green with it
+# (green twin #8870).
 ./tasks/chat-reply-under-kept-report-after-roll/task.yaml
 
 # A reply under a report the session never produced (#6870): the harness

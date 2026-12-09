@@ -30,7 +30,8 @@
 # reports in memory only, so the restart drops the report and nothing is
 # attached to the reply. Its red twin (#8869, the gateway's store wiring
 # removed) answered with both facts from the primed history and failed all
-# three repetitions on the missing attached-report line. No cluster object
+# three repetitions on the missing attached-report line; its green twin
+# (#8870, main's gateway) passed all three. No cluster object
 # holds either fact: np-quartz-7 is not a node pool on any fixture cluster.
 #
 # Needs a platform-default install and the inject door. Rolls the gateway, so
