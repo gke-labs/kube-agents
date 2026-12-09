@@ -71,9 +71,9 @@ esac
 # ─── Prerequisites Check ──────────────────────────────────────────────────────
 print_step "Checking Local Prerequisites"
 if [ "$USE_LOCAL_BUILD" -eq 1 ]; then
-  check_prereqs "gcloud" "kubectl" "docker"
+  check_prereqs "gcloud" "kubectl" "docker" "python3"
 else
-  check_prereqs "gcloud" "kubectl"
+  check_prereqs "gcloud" "kubectl" "python3"
 fi
 
 # ─── Configuration & State Restoration ────────────────────────────────────────
@@ -222,6 +222,13 @@ verify_redeploy() {
   return 1
 }
 execute_redeploy() {
+  # The operator renders the credential broker and hermes-bridge from this tag too;
+  # pointing the CR at it before both exist takes the gateway down (check_image_override.py).
+  print_info "Checking the images the operator derives from ${IMAGE_URI}..."
+  python3 "${REPO_ROOT}/scripts/dev/check_image_override.py" --agent-image "${IMAGE_URI}" || {
+    print_error "Not redeploying: an image the operator derives from ${IMAGE_URI} is missing (above)."
+    return 1
+  }
   print_info "Searching for running instances of ${CR_KIND} across cluster..."
   local cr_found=0
   if kubectl get crd "${CR_RESOURCE}" >/dev/null 2>&1; then
