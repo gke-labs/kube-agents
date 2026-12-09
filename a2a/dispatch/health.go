@@ -98,6 +98,7 @@ func (d *Dispatcher) clearWaiting(hk holdKey) {
 	defer d.mu.Unlock()
 	delete(d.waiting, hk)
 	delete(d.jobRefusals, hk)
+	delete(d.heldNoticed, hk)
 }
 
 // Health reports the current state.
@@ -136,6 +137,13 @@ func (d *Dispatcher) Health() Health {
 		}
 		if age := now.Sub(w.queued); age > h.OldestWait[w.durable] {
 			h.OldestWait[w.durable] = age
+		}
+	}
+	// A hold notice's mark goes with its task: one neither waiting (its
+	// entry just forgotten, or cleared) nor held here has left the queue.
+	for hk := range d.heldNoticed {
+		if _, waiting := d.waiting[hk]; !waiting && d.active[hk] == nil {
+			delete(d.heldNoticed, hk)
 		}
 	}
 	for durable, oldest := range h.OldestWait {

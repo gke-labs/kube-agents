@@ -103,9 +103,23 @@ type bus struct {
 
 	mu        sync.Mutex
 	terminals map[string][]terminalSeen
+	// holdNotices is each task's hold notices (lib.IsDispatcherHoldNotice
+	// on a supervisor subject), in the order they landed.
+	holdNotices map[string][]holdNoticeSeen
 	// onTerminal, if set before the dispatcher runs, is called with each
 	// terminal's task as it arrives.
 	onTerminal func(taskID string)
+}
+
+type holdNoticeSeen struct {
+	id, text, subject string
+}
+
+// holdNoticesOf is a task's hold notices so far.
+func (b *bus) holdNoticesOf(taskID string) []holdNoticeSeen {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]holdNoticeSeen(nil), b.holdNotices[taskID]...)
 }
 
 type terminalSeen struct {
@@ -154,7 +168,7 @@ func newBusWith(t *testing.T, extra []*natsserver.User, pods ...string) *bus {
 	t.Cleanup(srv.Shutdown)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
-	b := &bus{t: t, ctx: ctx, srv: srv, url: srv.ClientURL(), terminals: map[string][]terminalSeen{}}
+	b := &bus{t: t, ctx: ctx, srv: srv, url: srv.ClientURL(), terminals: map[string][]terminalSeen{}, holdNotices: map[string][]holdNoticeSeen{}}
 	b.admin, err = nats.Connect(b.url, nats.UserInfo(adminUser, adminPass))
 	if err != nil {
 		t.Fatal(err)
@@ -215,7 +229,20 @@ func (b *bus) onEvent(msg *nats.Msg) {
 		return
 	}
 	var su lib.StatusUpdate
-	if json.Unmarshal(env.Payload, &su) != nil || !su.Final {
+	if json.Unmarshal(env.Payload, &su) != nil {
+		return
+	}
+	if lib.IsDispatcherHoldNoticeEnvelope(msg.Subject, env) {
+		b.mu.Lock()
+		seen := holdNoticeSeen{id: env.EnvelopeID, subject: msg.Subject}
+		if su.Status.Message != nil && len(su.Status.Message.Parts) > 0 {
+			seen.text = su.Status.Message.Parts[0].Text
+		}
+		b.holdNotices[env.TaskID] = append(b.holdNotices[env.TaskID], seen)
+		b.mu.Unlock()
+		return
+	}
+	if !su.Final {
 		return
 	}
 	var text string
