@@ -4526,12 +4526,7 @@ fi
 $NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --ttl="${` + a2aCapBucketMaxAgeEnv + `}s"
 # An existing cap bucket keeps the age it was created with: this principal
 # cannot edit a stream (no STREAM.UPDATE; see the provision identity). One
-# created before #8910 has none (0), and one an older operator's bus restore
-# put back has none either, so its entries never age out and it fills. That
-# is reported here with the edit that sets it, which an admin runs, and the
-# operator's A2ACapBucketHealthy condition says the same from the bus.
-# Raising the age is safe at any time; lowering it drops every older entry
-# at once.
+# created before #8910 has none; #8958 sets it.
 #
 # The limits that make the bucket what it is are held on every run: the deny
 # on deletes, discard=new, its one subject, one value per key, and a byte
@@ -4562,13 +4557,6 @@ if [ -n "${cap_bad}" ]; then
   echo "  config: ${cap_info_cfg}" >&2
   echo "  Put them back with nats stream edit KV_` + a2aCapBucket + `, or delete the bucket and let this Job recreate it, which drops every entry." >&2
   exit 1
-fi
-if [ "${cap_info_age}" = "0" ]; then
-  echo "NOTE: the cap bucket has no max age, so nothing ever leaves it and it fills; this render's is ${` + a2aCapBucketMaxAgeEnv + `}s." >&2
-  echo "  An admin sets it with: nats stream edit KV_` + a2aCapBucket + ` --max-age=${` + a2aCapBucketMaxAgeEnv + `}s" >&2
-elif [ $((` + a2aCapBucketMaxAgeEnv + ` * 1000000000)) -gt "${cap_info_age}" ]; then
-  echo "NOTE: the cap bucket's max age is $((cap_info_age / 1000000000))s, under this render's ${` + a2aCapBucketMaxAgeEnv + `}s, so an entry can expire while its task still needs it." >&2
-  echo "  An admin raises it with: nats stream edit KV_` + a2aCapBucket + ` --max-age=${` + a2aCapBucketMaxAgeEnv + `}s" >&2
 fi
 
 # feedback: the 👍 and 👎 ratings chat users gave the gateway's answers, each with
@@ -5119,8 +5107,7 @@ func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool, c
 						}, {
 							// The cap bucket's age in seconds
 							// (a2aCapBucketAge): what the script creates
-							// the bucket with, and reports an existing one
-							// short of. An env var rather than script text, so a
+							// the bucket with. An env var rather than script text, so a
 							// change of bound is a new Job name and a run,
 							// and a profile change that leaves it at the
 							// floor is neither.

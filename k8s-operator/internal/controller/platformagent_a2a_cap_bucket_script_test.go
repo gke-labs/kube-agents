@@ -36,42 +36,20 @@ func capEditCalls(calls string) []string {
 	return edits
 }
 
-
-
-// The provision script never edits the cap bucket: an existing bucket with
-// no age, or one short of the bound, is reported with the edit an admin
-// runs, and the run passes; a bucket at or past the bound is not mentioned.
-func TestTheProvisionScriptReportsAShortCapBucketAgeWithoutEditing(t *testing.T) {
+// The provision script never edits the cap bucket, whatever age an existing
+// one has: provisioning edits no stream (TestTheProvisionerNeverEditsAStream),
+// and a bucket with no age or a shorter one passes.
+func TestTheProvisionScriptLeavesAnExistingCapBucketsAge(t *testing.T) {
 	const day = 24 * time.Hour
-	for _, c := range []struct {
-		name     string
-		live     time.Duration
-		bound    time.Duration
-		wantNote string
-	}{
-		{"a bucket with no age", 0, 7 * day, "the cap bucket has no max age, so nothing ever leaves it and it fills"},
-		{"a bucket younger than the bound", 7 * day, 10 * day, "the cap bucket's max age is 604800s, under this render's 864000s"},
-		{"a bucket at the bound", 7 * day, 7 * day, ""},
-		{"a bucket past the bound", 10 * day, 7 * day, ""},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			t.Setenv(a2aCapBucketMaxAgeEnv, strconv.Itoa(int(c.bound/time.Second)))
-			exit, stderr, _, calls := runCapScript(t, map[string]string{"KV_cap.json": capBucketInfoJSON(c.live)})
+	for _, live := range []time.Duration{0, 7 * day, 30 * day} {
+		t.Run(live.String(), func(t *testing.T) {
+			t.Setenv(a2aCapBucketMaxAgeEnv, strconv.Itoa(int(10*day/time.Second)))
+			exit, stderr, _, calls := runCapScript(t, map[string]string{"KV_cap.json": capBucketInfoJSON(live)})
 			if exit != 0 {
 				t.Fatalf("exit %d, want 0\nstderr:\n%s", exit, stderr)
 			}
 			if edits := capEditCalls(calls); len(edits) != 0 {
 				t.Errorf("edits %q, want none", edits)
-			}
-			edit := "nats stream edit KV_cap --max-age=" + strconv.Itoa(int(c.bound/time.Second)) + "s"
-			if c.wantNote == "" {
-				if strings.Contains(stderr, "cap bucket") {
-					t.Errorf("a note for a bucket at or past the bound:\n%s", stderr)
-				}
-				return
-			}
-			if !strings.Contains(stderr, c.wantNote) || !strings.Contains(stderr, edit) {
-				t.Errorf("stderr lacks %q and %q:\n%s", c.wantNote, edit, stderr)
 			}
 		})
 	}

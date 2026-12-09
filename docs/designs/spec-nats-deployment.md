@@ -497,14 +497,11 @@ Eight KV buckets ride the same JetStream deployment:
   verbs, and neither returns an entry. Nothing deletes an entry, so the bucket has a max age
   (#8910): the operator's bound on the longest an entry can still be resolved, at least 7
   days, longer when a profile's queue timeout needs it (`a2aCapBucketAge`). The provision
-  Job creates the bucket with it. No principal holds `$JS.API.STREAM.UPDATE.KV_cap`, which
-  would permit any change to the bucket's config, so a bucket created before #8910 (with no
-  age) keeps the config it has; the provision Job and the `A2ACapBucketHealthy` condition
-  report that, with the `nats stream edit` an admin runs. Raising the age is safe at any
-  time; lowering it drops every older entry at once. The Job also checks the bucket's fixed
+  Job creates the bucket with it and doesn't edit an existing one, so a bucket created
+  before #8910 keeps no age until #8958 sets it. The Job also checks the bucket's fixed
   limits on every run (the deny on deletes, discard=new, its subject, one value per key, a
-  byte limit not below the render's) and fails if one is gone. The condition turns False
-  at 80% full; at 100% new mints are refused. That asymmetry is
+  byte limit not below the render's) and fails if one is gone. The `A2ACapBucketHealthy`
+  condition turns False at 80% full; at 100% new mints are refused. That asymmetry is
   the point - the minter must not be able to see what anyone else minted - and because
   it is a denial it has to be enumerated over every principal on the bus rather than
   asserted of one. 09 §3 owns the entry shape; the permissions are asserted in

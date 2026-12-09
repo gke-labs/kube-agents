@@ -17,7 +17,7 @@ limitations under the License.
 package controller
 
 import (
-	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -25,8 +25,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
 // The exporter's body gives the cap bucket's bytes and byte limit, and only
@@ -71,43 +69,34 @@ func TestTheCapBucketFillIsTheFullestServers(t *testing.T) {
 	}
 }
 
-// A2ACapBucketHealthy: True under 80% with an age at or past the bound;
-// False from 80% with the refusal and the two ways out; False for a bucket
-// with no age, or one short of the bound, with the edit an admin runs; the
-// fill nearer the outage named first. The age is given in days, and the
-// profile that raised the bound past the floor is named.
+// A2ACapBucketHealthy: True under 80% or with no byte limit, False from 80%
+// with the refusal and the two ways out; the fill to the nearest tenth, the
+// age in days, and the profile that raised it past the floor named.
 func TestTheCapBucketCondition(t *testing.T) {
 	const day = 24 * time.Hour
 	const mib = 1 << 20
-	week := 7 * day
 	for _, c := range []struct {
 		name         string
-		st           capBucketState
+		held, limit  int64
+		age          time.Duration
+		driver       string
 		wantStatus   metav1.ConditionStatus
 		wantReason   string
 		wantInMsg    []string
 		wantNotInMsg []string
 	}{
-		{"under 80% at the bound", capBucketState{held: 79 * mib, limit: 100 * mib, bound: week, live: week, liveKnown: true},
-			metav1.ConditionTrue, capBucketReasonHealthy, []string{"under 80% of its 100 MiB", "after 7d, the 7-day floor"}, []string{"nats stream edit"}},
-		{"past the bound", capBucketState{held: 1, limit: 100 * mib, bound: week, live: 30 * day, liveKnown: true},
-			metav1.ConditionTrue, capBucketReasonHealthy, []string{"under 10%"}, []string{"nats stream edit"}},
-		{"at 80%", capBucketState{held: 80 * mib, limit: 100 * mib, bound: week, live: week, liveKnown: true},
-			metav1.ConditionFalse, capBucketReasonNearFull, []string{"80% or more of its 100 MiB", "At 100% it refuses new capability entries", "nats stream edit KV_cap --max-bytes=", "wait for older entries to expire"}, []string{"--max-age"}},
-		{"full", capBucketState{held: 100 * mib, limit: 100 * mib, bound: week, live: week, liveKnown: true},
-			metav1.ConditionFalse, capBucketReasonNearFull, []string{"100% or more"}, nil},
-		{"no age", capBucketState{held: 1, limit: 100 * mib, bound: week, live: 0, liveKnown: true},
-			metav1.ConditionFalse, capBucketReasonAgeShort, []string{"no max age, so nothing ever leaves it and it fills", "nats stream edit KV_cap --max-age=604800s"}, nil},
-		{"an age short of a raised bound", capBucketState{held: 1, limit: 100 * mib, bound: 8*day + 7*time.Hour, driver: "long", live: week, liveKnown: true},
-			metav1.ConditionFalse, capBucketReasonAgeShort, []string{"max age is 7d, so an entry can expire while its task still needs it", "past the 7-day floor for AgentProfile long's queue timeout", "--max-age=716400s"}, nil},
-		{"near full with no age", capBucketState{held: 90 * mib, limit: 100 * mib, bound: week, live: 0, liveKnown: true},
-			metav1.ConditionFalse, capBucketReasonNearFull, []string{"90% or more", "no max age", "--max-age=604800s"}, nil},
-		{"no byte limit", capBucketState{held: 5, limit: -1, bound: week, live: week, liveKnown: true},
-			metav1.ConditionTrue, capBucketReasonHealthy, []string{"no byte limit"}, nil},
-		{"an unread age", capBucketState{held: 1, limit: 100 * mib, bound: week},
-			metav1.ConditionTrue, capBucketReasonHealthy, []string{"live max age could not be read"}, []string{"nats stream edit"}},
+		{"under 80%", 79 * mib, 100 * mib, 7 * day, "", metav1.ConditionTrue, capBucketReasonHealthy,
+			[]string{"under 80% of its 100 MiB", "after 7d, the 7-day floor"}, []string{"nats stream edit"}},
+		{"at 80%", 80 * mib, 100 * mib, 7 * day, "", metav1.ConditionFalse, capBucketReasonNearFull,
+			[]string{"80% or more of its 100 MiB", "At 100% it refuses new capability entries", "nats stream edit KV_cap --max-bytes=", "wait for older entries to expire"}, nil},
+		{"full", 100 * mib, 100 * mib, 7 * day, "", metav1.ConditionFalse, capBucketReasonNearFull,
+			[]string{"100% or more"}, nil},
+		{"no byte limit", 5, -1, 7 * day, "", metav1.ConditionTrue, capBucketReasonHealthy,
+			[]string{"no byte limit"}, nil},
+		{"raised past the floor", 1, 100 * mib, 8*day + 7*time.Hour, "long", metav1.ConditionTrue, capBucketReasonHealthy,
+			[]string{"under 10%", "after 8d 7h0m0s, past the 7-day floor for AgentProfile long's queue timeout"}, nil},
 	} {
-		got := capBucketCondition(c.st)
+		got := capBucketCondition(c.held, c.limit, c.age, c.driver)
 		if got.Type != capBucketConditionType || got.Status != c.wantStatus || got.Reason != c.wantReason {
 			t.Errorf("%s: %s %s %s, want %s %s", c.name, got.Type, got.Status, got.Reason, c.wantStatus, c.wantReason)
 		}
@@ -128,7 +117,7 @@ func TestTheCapBucketCondition(t *testing.T) {
 // doesn't patch the status on every poll.
 func TestTheCapBucketConditionIsStableWithinATenth(t *testing.T) {
 	at := func(held int64) string {
-		return capBucketCondition(capBucketState{held: held << 20, limit: 100 << 20, bound: a2aCapBucketMinAge, live: a2aCapBucketMinAge, liveKnown: true}).Message
+		return capBucketCondition(held<<20, 100<<20, a2aCapBucketMinAge, "").Message
 	}
 	if at(31) != at(39) {
 		t.Errorf("31%% and 39%% differ:\n%s\n%s", at(31), at(39))
@@ -138,29 +127,30 @@ func TestTheCapBucketConditionIsStableWithinATenth(t *testing.T) {
 	}
 }
 
-// The poll writes A2ACapBucketHealthy from the exporter's fill and the live
-// age off the monitor port: False while the bucket has no age, True once an
-// admin has set it, and removed when the operator can no longer read the bus.
+// The poll writes A2ACapBucketHealthy from the exporter's fill: True with
+// room, False near full, and removed when the operator can no longer read
+// the bus.
 func TestThePollWritesTheCapBucketCondition(t *testing.T) {
 	agent := busStreamsAgent(1)
 	rig := newBusStreamsRig(t, 1, busStreamsJob(agent, busStreamsTestNow.Add(-time.Hour), batchv1.JobComplete))
-	rig.serve(1, a2aProvisionedStreams...)
-	rig.source.bodies[busStreamsAddr(0)] += "jetstream_stream_limit_bytes{stream_name=\"KV_cap\"} 268435456\n"
-	live := time.Duration(0)
-	rig.poller.r.busStreamState = func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
-		return map[string]a2aBusStream{"KV_" + a2aCapBucket: {MaxAge: live}}, nil
+	serveCap := func(held int64) {
+		rig.serve(1, a2aProvisionedStreams...)
+		// After the stream list's own KV_cap line, so these values are the
+		// ones the fold keeps.
+		rig.source.bodies[busStreamsAddr(0)] += fmt.Sprintf("jetstream_stream_total_bytes{stream_name=\"KV_cap\"} %d\njetstream_stream_limit_bytes{stream_name=\"KV_cap\"} %d\n", held, 100<<20)
 	}
 	cond := func() *metav1.Condition {
 		return meta.FindStatusCondition(rig.agent().Status.Conditions, capBucketConditionType)
 	}
-	rig.poll()
-	if c := cond(); c == nil || c.Status != metav1.ConditionFalse || c.Reason != capBucketReasonAgeShort {
-		t.Fatalf("with no age: %+v, want False %s", c, capBucketReasonAgeShort)
-	}
-	live = a2aCapBucketMinAge
+	serveCap(10 << 20)
 	rig.poll()
 	if c := cond(); c == nil || c.Status != metav1.ConditionTrue || c.Reason != capBucketReasonHealthy {
-		t.Fatalf("with the age set: %+v, want True %s", c, capBucketReasonHealthy)
+		t.Fatalf("with room: %+v, want True %s", c, capBucketReasonHealthy)
+	}
+	serveCap(90 << 20)
+	rig.poll()
+	if c := cond(); c == nil || c.Status != metav1.ConditionFalse || c.Reason != capBucketReasonNearFull {
+		t.Fatalf("near full: %+v, want False %s", c, capBucketReasonNearFull)
 	}
 	t.Setenv(operatorNamespaceEnvVar, "")
 	rig.poll()
