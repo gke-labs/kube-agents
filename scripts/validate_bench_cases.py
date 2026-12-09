@@ -336,9 +336,10 @@ KNOWN_UNREGISTERED = {
     "fleet-drift-canary-votes-over-child-records": (
         "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
     ),
-    # The upgrade retrospective canary's case, parked for the same reason.
+    # The upgrade retrospective canary's case, parked for the same reason;
+    # its entry goes when it joins the lane's file.
     "upgrade-retrospective-canary-merges-child-reviews": (
-        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or

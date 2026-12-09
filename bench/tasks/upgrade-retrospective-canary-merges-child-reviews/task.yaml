@@ -1,7 +1,8 @@
 # PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
-# roster, for the reason fleet-audit-canary-shadow-run-stores-only is: no
-# shared lane enables the fleet-audit profile, schedules and the cluster
-# profile's `unattended` tier. Held twin pull requests run it.
+# roster, as fleet-drift-canary-votes-over-child-records is. It needs the
+# fleet-audit profile, schedules and the cluster profile's `unattended` tier,
+# which only the fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt);
+# it joins that file once measured. Held twin pull requests run it.
 #
 # Domain: fleet audits. Journey: the upgrade-retrospective canary (#5620) runs
 # the weekly upgrade retrospective in shadow on the fleet-audit profile. The
