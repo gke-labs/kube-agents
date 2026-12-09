@@ -888,11 +888,18 @@ class TestGluedKey(unittest.TestCase):
             f"x {self.TOKEN}password={self.VALUE}",
             f"x{self.TOKEN}token={self.VALUE}",
             f"{self.TOKEN}token = {self.VALUE}",
+            # A real token's length: the key/value rule's walk back from the
+            # key stops after 64 characters, short of the token's start.
+            "ya29." + "A" * 200 + f"token={self.VALUE}",
+            "ya29.a0AfB_" + "x" * 150 + "-" + "y" * 70 + f"access_token: {self.VALUE}",
+            # Quoted keys, as the key/value rule's separator allows.
+            f'{{"{self.TOKEN}token": "{self.VALUE}"}}',
+            f"{self.TOKEN}token'={self.VALUE}",
         ):
             with self.subTest(glued=glued):
                 out = AuditRedactor.redact(glued)
                 self.assertNotIn(self.VALUE, out)
-                self.assertNotIn(self.TOKEN, out)
+                self.assertNotIn("ya29.", out)
                 self.assertIn(self.VALUE, self._without_the_pass(glued), "the case must leak without the pass")
 
     def test_every_other_line_is_masked_as_before(self):
@@ -930,6 +937,19 @@ class TestGluedKey(unittest.TestCase):
                     AuditRedactor.redact(f"{glued} {other}"),
                 )
 
+    def test_only_a_glued_line_gets_the_early_pass(self):
+        # Every other line keeps the usual order of the passes; no output this
+        # file checks depends on it today, so the calls are what's pinned.
+        glued = f"{self.TOKEN}token={self.VALUE}\n"
+        text = f"token={self.VALUE}\n{glued}token: Bearer abcdefghijklmnop1234\n"
+        seen = []
+        real = AuditRedactor._redact_kv_pairs.__func__
+        with unittest.mock.patch.object(
+            AuditRedactor, "_redact_kv_pairs", classmethod(lambda cls, t: seen.append(t) or real(cls, t))
+        ):
+            AuditRedactor._redact_glued_kv_pairs(text)
+        self.assertEqual(["[REDACTED_SECRET]token=" + self.VALUE + "\n"], seen)
+
     def test_the_shared_fixture_is_masked_as_before(self):
         # Every case of the shared credential-shapes fixture: none glues a key
         # to a ya29. token, so none may change.
@@ -947,6 +967,12 @@ class TestGluedKey(unittest.TestCase):
                 AuditRedactor._has_glued_key(text)
                 self.assertLess(time.perf_counter() - start, 2.0)
         self.assertTrue(AuditRedactor._has_glued_key("ya29." * 40000 + "=v"))
+        # And the whole redaction of long glued lines.
+        for text in (("ya29." + "a" * 200 + "token=v\n") * 1000, "ya29." * 40000 + "token=v"):
+            with self.subTest(redact=len(text)):
+                start = time.perf_counter()
+                AuditRedactor.redact(text)
+                self.assertLess(time.perf_counter() - start, 5.0)
 
 
 class TestMaskPrivateKeys(unittest.TestCase):

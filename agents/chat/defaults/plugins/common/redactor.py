@@ -235,8 +235,10 @@ class AuditRedactor:
     GCP_OAUTH_TOKEN_PATTERN = re.compile(r"ya29\.[0-9A-Za-z\-_.]{20,}")
     # A credential key glued to a ya29. token's end (#8714): the token's body
     # takes the key's letters, so its mask leaves the key/value rule no key.
-    # The sign after a token match, with any whitespace before it.
-    GLUED_KEY_SIGN_PATTERN = re.compile(r"\s*[=:]")
+    # The sign after a token match, as the key/value rule's separator allows
+    # it, and the credential name word that ends the match.
+    GLUED_KEY_SIGN_PATTERN = re.compile(r"[\"']?[ \t]*[:=]")
+    GLUED_KEY_NAME_PATTERN = re.compile(r"(?i)" + CREDENTIAL_NAME_WORDS + r"$")
     # `basic` as well as `bearer`, and the base64 alphabet in the value: a
     # `Authorization: Basic <b64>` header is a credential in exactly the way a
     # bearer token is. The scheme is preserved so the record still says which.
@@ -1123,24 +1125,50 @@ class AuditRedactor:
         )
 
     @classmethod
+    def _mask_glued_token_heads(cls, line: str) -> str:
+        """Each ``ya29.`` token that a credential key is glued to, masked up to
+        the key, which stays: ``ya29.<body>token=v`` becomes
+        ``[REDACTED_SECRET]token=v``. The key/value rule can then find the key
+        whatever the token's length; its walk back from the key's name stops
+        after SECRET_KV_PREFIX_MAX characters, short of a real token's start.
+        """
+        out: List[str] = []
+        last = 0
+        for found in cls.GCP_OAUTH_TOKEN_PATTERN.finditer(line):
+            if not cls.GLUED_KEY_SIGN_PATTERN.match(line, found.end()):
+                continue
+            name = cls.GLUED_KEY_NAME_PATTERN.search(found.group())
+            if name is None:
+                continue
+            out.append(line[last:found.start()])
+            out.append(REDACTED_SECRET_MARKER)
+            last = found.start() + name.start()
+        if not out:
+            return line
+        out.append(line[last:])
+        return "".join(out)
+
+    @classmethod
     def _redact_glued_kv_pairs(cls, text: str) -> str:
         """The key/value rule, ahead of the ``ya29.`` mask, on each line where
-        a ``ya29.`` token runs straight into ``=`` or ``:`` (#8714).
+        a credential key is glued to a ``ya29.`` token's end (#8714).
 
-        The token's body takes a key glued to its end, so masking the token
-        first leaves the key/value rule no key, and the value after the sign
-        would stay. Run first on that line, the rule masks the value; the
-        token's mask then takes the token and the key. The bearer rule runs on
-        that line just before it, as it does before the key/value rule
-        everywhere: run first, the key/value rule would take only the scheme
-        word of a ``token: Bearer <value>`` on the same line, and the bearer
-        rule would then find no scheme. Every other line is left to the passes
-        in their usual order.
+        The token's body takes the key's letters, so masking the token first
+        leaves the key/value rule no key, and the value after the sign would
+        stay. On that line the token is masked up to the key, which stays, and
+        the key/value rule then masks the value. The bearer rule runs on that
+        line just before it, as it does before the key/value rule everywhere:
+        run first, the key/value rule would take only the scheme word of a
+        ``token: Bearer <value>`` on the same line, and the bearer rule would
+        then find no scheme. Every other line is left to the passes in their
+        usual order.
         """
         if not cls._has_glued_key(text):
             return text
         return "".join(
-            cls._redact_kv_pairs(cls.BEARER_TOKEN_PATTERN.sub(r"\1 [REDACTED_SECRET]", line))
+            cls._redact_kv_pairs(
+                cls.BEARER_TOKEN_PATTERN.sub(r"\1 [REDACTED_SECRET]", cls._mask_glued_token_heads(line))
+            )
             if cls._has_glued_key(line)
             else line
             for line in text.splitlines(keepends=True)
