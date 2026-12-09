@@ -243,6 +243,19 @@ class DigestTest(unittest.TestCase):
         metric_changed["dr_region_parity"]["findings"][0]["quota_shortfalls"][0]["metric"] = "CPUS"
         self.assertNotEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(metric_changed))
 
+    def test_dr_region_parity_notes_order_leaves_digest_unchanged(self):
+        # One shared list collects every pair's unmeasured-family notes in
+        # cluster arrival order, which the collector does not fix.
+        notes = [
+            "DR regional parity did not measure the per-family CPU quota of NodePool/a (n4-standard-8) in r1: x",
+            "DR regional parity did not measure the per-family CPU quota of NodePool/b (c4-standard-8) in r2: x",
+        ]
+        first = manifest(dr_region_parity={"notes": list(notes)})
+        reordered = manifest(dr_region_parity={"notes": list(reversed(notes))})
+        self.assertEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(reordered))
+        dropped = manifest(dr_region_parity={"notes": notes[:1]})
+        self.assertNotEqual(manifest_delta.manifest_digest(first), manifest_delta.manifest_digest(dropped))
+
 
 class GateTest(unittest.TestCase):
     def setUp(self):
