@@ -209,6 +209,10 @@ var (
 	// startWithRetry checking that it landed on the current connection, so a
 	// test can replace the connection in that window. Nil outside tests.
 	afterBind func()
+	// afterRebuildDial, when set, runs after a rebuild's dial connects and
+	// before it re-subscribes, so a test can end the new connection there.
+	// Nil outside tests.
+	afterRebuildDial func(nc *nats.Conn)
 	// beforeBindAttempt, when set, runs before each first-bind attempt with
 	// its number, so a test can end the caller's context on a chosen attempt.
 	// Nil outside tests.
@@ -559,6 +563,9 @@ func (c *Client) rebuild() {
 		subs := append([]*durableSub(nil), c.subs...)
 		cores := append([]*coreSub(nil), c.cores...)
 		c.mu.Unlock()
+		if afterRebuildDial != nil {
+			afterRebuildDial(nc)
+		}
 
 		// Core subscriptions first: they need no JetStream, so they are not
 		// held behind a durable whose stream is still recovering.

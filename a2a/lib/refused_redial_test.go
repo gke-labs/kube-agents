@@ -40,6 +40,9 @@ func overShortCap(t *testing.T, n int, refusedFor, limit time.Duration) int {
 }
 
 func TestARefusalThatLastsBacksOffToTheLongerCap(t *testing.T) {
+	if refusedBackoffCap != 30*time.Second {
+		t.Fatalf("refusedBackoffCap = %v; #8752 and NR-6 give 30s", refusedBackoffCap)
+	}
 	for _, refusedFor := range []time.Duration{refusedBackoffAfter, refusedBackoffAfter + time.Second, time.Hour} {
 		// Uniform over [0, 30s): P(a sample under 5s) = 1/6, so 256
 		// samples all under it would be (1/6)^256.
@@ -226,9 +229,14 @@ func TestARebuildRefusedByTheServerCountsFromOneAfterEachConnect(t *testing.T) {
 			}
 		}
 		// Timed from this rebuild's first refused dial: its first redial
-		// is at zero, not carried over from an earlier refusal.
+		// is at zero, not carried over from an earlier refusal, and the
+		// time grows over the run, so the rebuild hands the timer its
+		// refusals.
 		if len(got) > 0 && got[0].refusedFor != 0 {
 			t.Errorf("first redial of a rebuild: refused for %v, want 0 (all: %v)", got[0].refusedFor, got)
+		}
+		if len(got) > 1 && got[len(got)-1].refusedFor <= 0 {
+			t.Errorf("last redial of a refused run: refused for %v, want more than 0 (all: %v)", got[len(got)-1].refusedFor, got)
 		}
 	}
 
@@ -287,4 +295,83 @@ func TestARebuildWaitingBetweenRefusedDialsEndsOnClose(t *testing.T) {
 		t.Fatal("the rebuild never reached a redial delay")
 	}
 	closeAndAwaitRebuild(t, c)
+}
+
+// A dial that connects ends the run of refusals even when its connection
+// dies before the rebuild completes: the next refusal is timed from zero,
+// while the attempt count carries on across the rebuild.
+func TestARefusalAfterAConnectionThatDiedMidRebuildIsTimedFromZero(t *testing.T) {
+	snapshot, _ := recordRedials(t)
+	s, err := natsserver.NewServer(authServerOpts("right"))
+	if err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	go s.Start()
+	if !s.ReadyForConnections(5 * time.Second) {
+		t.Fatal("server not ready")
+	}
+	t.Cleanup(s.Shutdown)
+	reload := func(password string) {
+		t.Helper()
+		o := authServerOpts(password)
+		o.Port = serverPort(s)
+		if err := s.ReloadOptions(o); err != nil {
+			t.Errorf("reload: %v", err)
+		}
+	}
+	c, err := Connect(testCtx(t), fmt.Sprintf("nats://pod:right@%s", s.Addr().String()), WithName("refused-midrebuild"))
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	t.Cleanup(func() { closeAndAwaitRebuild(t, c) })
+
+	// The first dial the rebuild gets through is refused again before it
+	// re-subscribes, and its connection closes.
+	var once sync.Once
+	died := make(chan int, 1)
+	afterRebuildDial = func(nc *nats.Conn) {
+		once.Do(func() {
+			reload("changed")
+			deadline := time.Now().Add(10 * time.Second)
+			for !nc.IsClosed() && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			died <- len(snapshot())
+		})
+	}
+	t.Cleanup(func() { afterRebuildDial = nil })
+
+	reload("changed")
+	deadline := time.Now().Add(15 * time.Second)
+	for len(snapshot()) < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the rebuild redialed %d times within 15s, want 3", len(snapshot()))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	reload("right")
+	var before int
+	select {
+	case before = <-died:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the rebuild never connected once the server admitted the credential again")
+	}
+	deadline = time.Now().Add(15 * time.Second)
+	for len(snapshot()) <= before {
+		if time.Now().After(deadline) {
+			t.Fatal("the rebuild did not redial after its new connection died")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	got := snapshot()
+	first, after := got[before-1], got[before]
+	if first.refusedFor <= 0 {
+		t.Errorf("last redial before the connect: refused for %v, want more than 0 (all: %v)", first.refusedFor, got)
+	}
+	if !after.refused || after.refusedFor != 0 {
+		t.Errorf("first redial after the connection died: refused=%v for %v, want a refusal timed from 0 (all: %v)", after.refused, after.refusedFor, got)
+	}
+	if after.attempt != first.attempt+1 {
+		t.Errorf("first redial after the connection died counted as attempt %d, want %d: the count spans the rebuild (all: %v)", after.attempt, first.attempt+1, got)
+	}
 }
