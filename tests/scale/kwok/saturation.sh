@@ -435,6 +435,8 @@ requests_by_outcome() {
 # every call, so it keeps the form it has: the locals on one line, a loop
 # counted by the grace that only tests the process and sleeps, the SIGKILL on
 # the line after it. A call passes the proxy's pid and, at most, a constant.
+# The test holds a call by where it is: one in cleanup, or in a function
+# cleanup reaches, may wait no longer than the exit trap can afford.
 STOPPED_EXIT=""
 stop_process() {
   local pid="$1" grace="${2:-$STOP_TIMEOUT_SECONDS}"
@@ -560,7 +562,8 @@ start_proxy() {
 
 # wait_proxy_healthy LOG: baseline.sh's readiness wait. A proxy that does not
 # answer is a cell that could not be measured, so it ends the run, with the
-# end of its log in this one.
+# end of its log in this one. The loop probes PROXY_START_TIMEOUT_SECONDS
+# times and the line after it once more, so the message counts that one too.
 wait_proxy_healthy() {
   local log_file="$1"
   for _ in $(seq 1 "$PROXY_START_TIMEOUT_SECONDS"); do
@@ -579,7 +582,7 @@ wait_proxy_healthy() {
     fi
     die "$PROXY_BINARY exited $STOPPED_EXIT before answering $PROXY_HEALTHZ_URL; see $log_file"
   fi
-  die "$PROXY_BINARY did not answer $PROXY_HEALTHZ_URL in $PROXY_START_TIMEOUT_SECONDS probes of up to ${HEALTH_PROBE_TIMEOUT_SECONDS}s each, ${POLL_SECONDS}s apart; see $log_file"
+  die "$PROXY_BINARY did not answer $PROXY_HEALTHZ_URL in $(( PROXY_START_TIMEOUT_SECONDS + 1 )) probes of up to ${HEALTH_PROBE_TIMEOUT_SECONDS}s each, ${POLL_SECONDS}s apart; see $log_file"
 }
 
 # ─── The callers ─────────────────────────────────────────────────────────────

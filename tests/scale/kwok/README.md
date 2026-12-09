@@ -186,9 +186,11 @@ when the sweep stopped has no row.
 A shell runs a signal's trap only once the command in the foreground returns, so the script
 bounds what it waits on outside a cell's callers, each by a constant at its top: a probe of the
 proxy's health path (`HEALTH_PROBE_TIMEOUT_SECONDS`), a metrics read (`SCRAPE_TIMEOUT_SECONDS`),
-the warm-up read (a cell's length, `SATURATION_CELL_SECONDS`), and the proxy's stop
-(`STOP_TIMEOUT_SECONDS`, and `EXIT_STOP_TIMEOUT_SECONDS` in the exit trap). A job killed before
-such a wait ends still leaves only the rows file. The job summary gets the table once at most:
+the warm-up read and each calibration read (a cell's length, `SATURATION_CELL_SECONDS`), and the
+proxy's stop (`STOP_TIMEOUT_SECONDS`, and `EXIT_STOP_TIMEOUT_SECONDS` in the exit trap). A job
+killed before such a wait ends still leaves only the rows file. Setup is not bounded: the build
+and the `kubectl` calls to the KWOK cluster itself (`kc_admin` and the context lookup) all run
+before a record is owed. The job summary gets the table once at most:
 the append is marked as started before it is made, so a signal that lands on the append cannot
 add a second copy, and a signal that lands between the mark and the append leaves the table in
 its file and on stdout only. In either case the exit trap builds the table again, so stdout has
@@ -232,7 +234,7 @@ row carries it.
 
 Two sweeps. The durations are estimates at about 55 seconds a cell (30 of callers, up to 15 of
 grace, about 10 to start and stop the proxy), not bounds: a proxy slow to answer its health path
-(60 probes of up to 5 seconds, a second apart), a warm-up read that does not return (up to a
+(61 probes of up to 5 seconds, a second apart), a warm-up read that does not return (up to a
 cell's length), a cell stopped the hard way (up to 70) or a proxy slow to stop (up to 30) takes
 longer. The job adds about three minutes to create and seed the cluster and build the proxy.
 
@@ -266,16 +268,28 @@ What the sweep does not say:
   and evaluates its branches in Python. No test runs the function in bash, nor the stop file and
   the proxy liveness check that feed it; only the sweep does.
 - The same test reads and evaluates two more pieces: the loop the proxy's stop waits in, timed
-  for every call and held under a ceiling, and the jq program that reads the rows file, applied
-  in Python to a file with a row cut short. Everything else it holds is a wiring pin, a check of
-  the script's text and its order. For an interrupted sweep: where the record becomes owed and
-  where it stops being; the signal traps; the `--max-time` on every `curl` and the `timeout`,
-  with its length, on every `kubectl` through the proxy; the single append to the job summary;
-  that both readers of the rows file use that jq program, and how dropped lines are counted.
-  Besides those: the RSS growth column's name and the health probe's count and length, each
-  against this page. Not checked: that the record's `rows` are the readable rows, which cell
-  `last_finished_cell` names, and how long the `wait` after the proxy's SIGKILL and the cgroup
-  removal take. No test and no run has interrupted a sweep.
+  for every call and held under a ceiling set by where the call is (in `cleanup`, the stops'
+  waits summed against the exit trap's; a cell's anywhere else; a stop in a loop in `cleanup`,
+  or in another function it reaches, fails as one that cannot be summed), and the jq program
+  that reads the rows file, applied in Python to a file with a row cut short. Everything else it
+  holds is a wiring pin, a check of the script's text and its order. For an interrupted sweep:
+  where the record becomes owed and where it stops being; the signal traps, and that they are
+  the script's only traps; the `--max-time` on every `curl`; the `timeout`, with its length, on
+  every `kubectl` in the script's code that is neither a listed mention that runs nothing (the
+  table's text, a jq name, a log line, the `need` line) nor one of the two calls to the cluster
+  itself (`kubectl --kubeconfig "$KC" --context "$CTX"` in `kc_admin`, and
+  `kubectl config current-context --kubeconfig "$KC"`), which must name no other kubeconfig,
+  context or server, keep the one assignment each variable has, and come before the record is
+  owed; the lines that make a caller's `timeout` run to the cell's kill time; the single append
+  to the job summary; that both readers of the rows file use that jq program, and how dropped
+  lines are counted. Besides those: the RSS growth column's name; the readiness wait's loop,
+  line by line, and the health probes' count, the loop's and the one after it, and their
+  length, each against this page and the script's own message. Not checked: that the record's
+  `rows` are the readable rows; which cell `last_finished_cell` names; how long the `wait` after
+  the proxy's SIGKILL and the cgroup removal take; a command run through a variable or through
+  a function that shadows it; a variable these pins read (`KC`, `CTX`, `kill_at`, `deadline`,
+  `now`) set by anything but an assignment; how long the calls to the cluster itself take,
+  which have no bound; and any interrupted run. No test and no run has interrupted a sweep.
 - A runner is a shared machine. Compare rows within one run before comparing runs.
 
 ## Known limits
