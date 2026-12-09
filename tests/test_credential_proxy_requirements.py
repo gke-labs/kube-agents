@@ -581,30 +581,43 @@ class GcloudPinTest(unittest.TestCase):
 APT_UPDATE = "apt-get update"
 APT_UPGRADE = "apt-get upgrade"
 APT_INSTALL = "apt-get install"
+# An install however its options are placed: `apt-get -y install` is one too.
+APT_INSTALL_RE = re.compile(r"apt-get(?:\s+-\S+)*\s+install\b")
+STEP_END = " && \\\n"
 # The upgrade as the RUN must write it: answered yes, and the next command
 # only on its success.
-APT_UPGRADE_STEP = "apt-get upgrade -y --no-install-recommends && \\\n"
-# `upgrade` leaves out an update that needs a new package; this simulation
-# lists it, and the RUN fails on it.
-KEPT_BACK_CHECK = "if apt-get -s dist-upgrade | grep -q '^Inst'; then"
+APT_UPGRADE_STEP = "apt-get upgrade -y --no-install-recommends" + STEP_END
+# `upgrade` leaves out a package on hold, and an update that needs a new
+# package. The two commands after it fail the RUN on either, each in full: a
+# guard that prints and does not exit holds nothing.
+HOLD_CHECK = 'test -z "$(apt-mark showhold)"' + STEP_END
+KEPT_BACK_CHECK = (
+    "if apt-get -s dist-upgrade | grep -q '^Inst'; "
+    'then echo "the upgrade kept a package back" >&2; exit 1; fi' + STEP_END
+)
+KEPT_BACK_EXIT = "exit 1; "
 SNAPSHOT_ARG = "DEBIAN_SNAPSHOT"
 SNAPSHOT_REFERENCE = "${" + SNAPSHOT_ARG + "}"
 NOT_FOUND = -1
+LAST_COMMAND = "mkdir -p /etc/envoy"
 
 
 def _apt_layer_problems(stage: str) -> list[str]:
     """What is wrong with the stage's apt RUNs; empty when each upgrades first."""
-    runs = [run for run in RUN_RE.findall(stage) if APT_INSTALL in run]
+    runs = [run for run in RUN_RE.findall(stage) if APT_INSTALL_RE.search(run)]
     if not runs:
         return ["the stage has no RUN that installs packages with apt-get"]
     problems = []
     for run in runs:
-        update, upgrade, install = (
-            run.find(command) for command in (APT_UPDATE, APT_UPGRADE_STEP, APT_INSTALL)
-        )
-        if NOT_FOUND in (update, upgrade) or not update < upgrade < install:
+        install = APT_INSTALL_RE.search(run).start()
+        steps = [
+            run.find(step)
+            for step in (APT_UPDATE, APT_UPGRADE_STEP, HOLD_CHECK, KEPT_BACK_CHECK)
+        ]
+        if NOT_FOUND in steps or steps != sorted(steps) or steps[-1] > install:
             problems.append(
-                "an apt-get install RUN does not update, then upgrade, first"
+                "an apt-get install RUN does not update, upgrade, and fail on a"
+                " held or kept-back package, in that order, before its first install"
             )
         if SNAPSHOT_REFERENCE not in run:
             problems.append(
@@ -615,9 +628,6 @@ def _apt_layer_problems(stage: str) -> list[str]:
             problems.append(
                 f"the stage does not declare ARG {SNAPSHOT_ARG} before the RUN"
             )
-        kept_back = run.find(KEPT_BACK_CHECK)
-        if kept_back == NOT_FOUND or not upgrade < kept_back < install:
-            problems.append("the RUN does not fail on a package the upgrade kept back")
     return problems
 
 
@@ -630,23 +640,32 @@ class DebianUpgradeTest(unittest.TestCase):
 
     def test_the_check_fails_on_a_stage_that_breaks_it(self) -> None:
         stage = self._stage()
+        guarded_upgrade = (
+            APT_UPGRADE_STEP + "    " + HOLD_CHECK + "    " + KEPT_BACK_CHECK
+        )
+        self.assertIn(guarded_upgrade, stage)
+        moved_to_the_end = stage.replace(guarded_upgrade + "    ", "").replace(
+            LAST_COMMAND, guarded_upgrade + "    " + LAST_COMMAND
+        )
         broken = {
             "no upgrade": stage.replace(APT_UPGRADE, "apt-get check"),
-            "upgrade after install": stage.replace(APT_UPGRADE_STEP, "").replace(
-                "mkdir -p /etc/envoy",
-                "mkdir -p /etc/envoy && " + APT_UPGRADE_STEP + "    true",
+            "upgrade after install": moved_to_the_end,
+            "upgrade after a first install with its options first": moved_to_the_end.replace(
+                APT_INSTALL + " -y", "apt-get -y install", 1
             ),
             "upgrade that cannot fail the RUN": stage.replace(
-                APT_UPGRADE_STEP, "{ apt-get upgrade -y || true; } && \\\n"
+                APT_UPGRADE_STEP, "{ apt-get upgrade -y || true; }" + STEP_END
             ),
             "simulated upgrade": stage.replace(
-                APT_UPGRADE_STEP, "apt-get upgrade -s && \\\n"
+                APT_UPGRADE_STEP, "apt-get upgrade -s" + STEP_END
             ),
-            "no kept-back check": stage.replace(KEPT_BACK_CHECK, "if false; then"),
-            "ARG after the RUN": stage.replace(f"ARG {SNAPSHOT_ARG}\n", "")
-            + f"ARG {SNAPSHOT_ARG}\n",
+            "no hold check": stage.replace("    " + HOLD_CHECK, ""),
+            "no kept-back check": stage.replace("    " + KEPT_BACK_CHECK, ""),
+            "kept-back check that does not exit": stage.replace(KEPT_BACK_EXIT, ""),
             "no date in the RUN": stage.replace(SNAPSHOT_REFERENCE, "today"),
             "no ARG": stage.replace(f"ARG {SNAPSHOT_ARG}\n", ""),
+            "ARG after the RUN": stage.replace(f"ARG {SNAPSHOT_ARG}\n", "")
+            + f"ARG {SNAPSHOT_ARG}\n",
             "no install": stage.replace(APT_INSTALL, "apt-get check"),
         }
         for name, text in broken.items():
