@@ -54,7 +54,9 @@ blocks the harness files itself, so cards blocked before this job existed are co
 run: a breaker trip (`gave_up`) retries one hour after the trip; a `transient` block (the rate-limit
 exit, or a worker's `kanban_block(kind="transient")`) thirty minutes after the block
 (`RETRY_AFTER_SECONDS`). A `needs_input`, `capability`, `dependency` or untyped block is a question
-for a person and gets no record.
+for a person and gets no record. So does a `capacity` block, the dispatcher's refusal for memory or
+slots, which the requester answers by changing the request
+([`safe-throttling.md`](safe-throttling.md) §5).
 
 **`k8s`** names an object on a cluster and the predicate its kind implies (`PREDICATE_BY_KIND`): a
 pod is `Ready`, a deployment is `Available`.
