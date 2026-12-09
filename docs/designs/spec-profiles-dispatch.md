@@ -721,7 +721,14 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   grace is never shorter than a renewal and two ticks, so one silent since before the stop is
   always past the count's threshold when it ends). The
   state is in memory, and the dispatcher's health lists open and half-open breakers. A held
-  task isn't told it is held yet (#4362). The breaker guards the tier's runner: at an
+  task's requester is to be told it is queued (#4362), by the dispatcher's hold notice on
+  the task's `…supervisor` subject: a non-final `submitted` status from `DispatcherSession`,
+  the one non-final status a supervisor subject carries (payload spec 22). The dispatcher
+  sends it once per hold, and a restart may repeat it; readers tolerate a repeat, and the
+  gateway shows it on a chat or console turn's status line once per task (a gateway restart
+  may show a repeat once more), never in a door conversation or for a batch's child. Readers take a stream holding only the notice as a
+  task that hasn't started, so the gateway's never-started release is unchanged. The
+  readers ship first; until the dispatcher's sender ships after them, no notice is sent. The breaker guards the tier's runner: at an
   unattended tier that is Job mode, and at any other tier the warm pool. A permit-carrying
   task's own Job at a pool's tier (#5646) stays clear of that breaker: it doesn't wait on it,
   is never its probe, and its finish or lost worker neither opens nor closes it.

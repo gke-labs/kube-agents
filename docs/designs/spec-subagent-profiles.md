@@ -738,8 +738,8 @@ sweeps its own chat sessions the same way (the ratified 8/24 split - every task'
 supervisor is its janitor). The janitor's grant is publish on its own profiles'
 `…supervisor` subjects (the 9/9 split; before it, `…events`, which made every
 executor's subject two-writer) - subject-level, since NATS permissions cannot see the
-envelope `kind`; that a janitor emits only terminal `status-update` is a conformance
-assertion (payload spec 22), not a connect-time control. The grant is in the
+envelope `kind`; that a janitor emits only terminal `status-update` (the dispatcher's hold
+notice aside) is a conformance assertion (payload spec 22), not a connect-time control. The grant is in the
 identity-to-permissions map like every other. Replay distinguishes "the worker said
 failed" from "the janitor declared it dead" by which subject the terminal is on, and
 consumers check `from` for agreement with that subject rather than trusting it. Until

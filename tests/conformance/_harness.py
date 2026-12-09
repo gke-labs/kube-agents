@@ -495,6 +495,17 @@ SOURCES: dict[str, Source] = {
         "a2a/capability/verb.go",
         ("func PermitsProfile(", "func PermitsProfileScript(", "func Permits("),
     ),
+    # The one non-final status a task's supervisor subject admits: the
+    # profile dispatcher's hold notice (#4362), recognised in lib and let
+    # through the subject agreement by that recognition alone.
+    "a2a_lib_hold_notice": Source(
+        "a2a/lib/dispatch.go",
+        ("func IsDispatcherHoldNotice(",),
+    ),
+    "a2a_lib_agreement": Source(
+        "a2a/lib/agreement.go",
+        ("func checkTaskAgreement(", "case TaskClassSupervisor:"),
+    ),
     "a2a_capability_entry": Source(
         "a2a/capability/entry.go",
         ("func (s Scope) IsProject() bool", "func (s Scope) Contains("),
