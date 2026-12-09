@@ -61,6 +61,44 @@ To have it written up and filed for you, send `+"`/feedback <what happened>`"+` 
 For a usage summary of this install you can paste into a report, send `+"`/feedback summary`"+`.`,
 	chattext.FeedbackTrackerURL, chattext.FeedbackFormURL)
 
+// startFresh ends the conversation's session for "/new" on the session
+// route: with no session task running, it retires the pod (as /session off
+// does) and the record (as the reaper does for an expired one), so the next
+// message mints a fresh record, with a new context and no history for the
+// next pod's primer. It reports whether the record is gone; a running task
+// is refused in one line and nothing changes.
+func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord) bool {
+	if rec.ActiveTask != nil && !rec.ActiveTask.Detached {
+		g.post(rec.Key, noticeFreshWhileRunning)
+		return false
+	}
+	if !g.retireIncarnation(ctx, rec, "new", retireRefusalFresh) {
+		return false
+	}
+	if err := g.reg.DeleteSession(ctx, rec.Key); err != nil {
+		g.log.Error("fresh conversation: session record delete failed", "conversation", rec.Key, "err", err)
+		g.post(rec.Key, noticeFreshFailed)
+		return false
+	}
+	if err := g.reg.DropDoorTasks(ctx, rec); err != nil {
+		g.log.Warn("fresh conversation: door task index cleanup failed", "conversation", rec.Key, "err", err)
+	}
+	g.log.Info("fresh conversation", "conversation", rec.Key)
+	g.post(rec.Key, noticeFreshConversation)
+	return true
+}
+
+// noticeFreshConversation answers "/new" (alias "/reset") on the session
+// route, once the conversation's session and its history are gone: the
+// gateway's own command there, as it is the platform front door's on the
+// platform route. noticeFreshWhileRunning refuses it while a session task
+// runs, saying what works instead.
+const (
+	noticeFreshConversation = "🆕 fresh conversation — the next message here starts with no history"
+	noticeFreshWhileRunning = "⚠️ a task is still running — `stop` it first, then `/new`"
+	noticeFreshFailed       = "⚠️ couldn't start a fresh conversation; try `/new` again in a moment"
+)
+
 // nothingRunningNotice answers a "stop" in a conversation with no active
 // task. nothingRunningCardNotice is the same answer for a conversation that
 // has run a task before: its turn may have filed a kanban card (the gateway
@@ -82,6 +120,7 @@ const (
 // one leaves the route, and the user needs to hear which did not happen.
 const (
 	retireRefusalNotStarted = "⚠️ not started: could not close the previous task on the bus; try again in a moment"
+	retireRefusalFresh      = "⚠️ couldn't start a fresh conversation: the previous task couldn't be closed on the bus; try `/new` again in a moment"
 	retireRefusalStillOn    = "⚠️ could not close the previous task on the bus; the session route is still on and its pod still there — try `/session off` again in a moment"
 )
 
@@ -1739,6 +1778,10 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	// (chattext.IsFeedbackCommand, IsFeedbackSummaryCommand).
 	feedbackRest, feedbackCmd := chattext.IsFeedbackCommand(msg.Text)
 	bareFeedback := feedbackCmd && feedbackRest == ""
+	// "/new" (alias "/reset") on the session route is the gateway's: it ends
+	// the conversation's session and history (startFresh). Off it, the text
+	// reaches the platform front door, whose own command it is.
+	newCmd := chattext.IsNewCommand(msg.Text)
 	summaryFeedback := feedbackCmd && chattext.IsFeedbackSummaryCommand(msg.Text)
 	// An explicit cancel from a backend that can express one is read before
 	// the text is read at all: it is not an ask, and a program must never
@@ -1789,6 +1832,11 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	parked := g.routeParked(rec, msg, backend, stopping)
 	switch {
 	case parked:
+	case msg.Intent == "" && newCmd && rec.SessionRouted:
+		if g.startFresh(ctx, rec) {
+			// The record is gone; writing it below would bring it back.
+			return
+		}
 	case msg.Intent == "" && bareFeedback:
 		// Answered without touching the record's task state: not a steer,
 		// not a stop, not a new task.
