@@ -252,6 +252,17 @@ class GcloudConfinementTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.refused(argv)
 
+    def test_a_quota_consumer_above_a_project_is_refused_as_such(self):
+        # Refused by the flag, ahead of the allowlist, so a verb that takes
+        # --consumer added to the confined table later can't reach a folder
+        # or organization through it.
+        for verb in (["alpha", "services", "quota", "list", "--service=compute.googleapis.com"],
+                     ["container", "clusters", "list"]):
+            for consumer in (["--consumer=folders/9"], ["--consumer", "organizations/123"], ["--consumer="]):
+                argv = ["gcloud", *verb, *consumer]
+                with self.subTest(argv=argv):
+                    self.assertIn("--consumer must name a project", self.refused(argv))
+
     def test_project_less_reads_are_named_as_such(self):
         # The allowlist refuses these too; the explicit lists are what tell
         # the model why, so the message is pinned.

@@ -793,6 +793,22 @@ RECOMMENDER_ALLOWED_INSIGHT_TYPES: frozenset[str] = frozenset(
     }
 )
 
+# `alpha services quota list` is held to the read the capacity skills and the stockout SOP give:
+# the compute service's quotas, for one project. `--consumer` also takes `folders/<id>` and
+# `organizations/<id>`, scopes above a project, and `--service` any API, so the verb without
+# these constraints would read further than any shipped caller asks. `--consumer` is a scope
+# selector, so it is refused on every other command too, as `--billing-account` is.
+_QUOTA_LIST_VERB = ("alpha", "services", "quota", "list")
+_QUOTA_SERVICE_FLAG = "--service"
+_QUOTA_CONSUMER_FLAG = "--consumer"
+QUOTA_LIST_ALLOWED_SERVICES: frozenset[str] = frozenset({"compute.googleapis.com"})
+# A project consumer: `projects/` and one path segment, the project. Not the id's own syntax:
+# the proxy's quota hint gives `projects/<project>` when it has no id to fill in, and gcloud
+# itself refuses an id that isn't one. A folder, an organization or a longer path is refused.
+_QUOTA_PROJECT_CONSUMER_RE = re.compile(r"projects/[^/\s]+\Z")
+_QUOTA_SERVICE_RULE = "gcp.quota-service-required"
+_QUOTA_CONSUMER_RULE = "gcp.quota-consumer-project"
+
 # `--billing-account` names a scope above a project. _GCLOUD_FLAGS_WITH_VALUE is one list for every
 # command, so the flag `billing budgets list` requires was also read on every other allowlisted
 # command, and `logging read` takes it: with it the read is of a billing account's logs, where the
@@ -2434,6 +2450,31 @@ def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) 
                 offending_flag=_INSIGHT_TYPE_FLAG,
             )
 
+        if tuple(words[: len(_QUOTA_LIST_VERB)]) == _QUOTA_LIST_VERB:
+            if _gcloud_single_flag_value(argv, _QUOTA_SERVICE_FLAG) not in QUOTA_LIST_ALLOWED_SERVICES:
+                allowed = ", ".join(sorted(QUOTA_LIST_ALLOWED_SERVICES))
+                return Decision(
+                    allowed=False,
+                    rule_id=_QUOTA_SERVICE_RULE,
+                    message=(
+                        "alpha services quota list is restricted to the capacity reads: pass one "
+                        f"{_QUOTA_SERVICE_FLAG} value from {{{allowed}}}."
+                    ),
+                    offending_flag=_QUOTA_SERVICE_FLAG,
+                )
+            consumer = _gcloud_single_flag_value(argv, _QUOTA_CONSUMER_FLAG)
+            if consumer is None or not _QUOTA_PROJECT_CONSUMER_RE.match(consumer):
+                return Decision(
+                    allowed=False,
+                    rule_id=_QUOTA_CONSUMER_RULE,
+                    message=(
+                        "alpha services quota list reads one project's quotas: pass one "
+                        f"{_QUOTA_CONSUMER_FLAG}=projects/<project-id>. A folder or organization "
+                        "consumer is a scope above a project and stays closed to the sandbox."
+                    ),
+                    offending_flag=_QUOTA_CONSUMER_FLAG,
+                )
+
         if not _gcloud_is_read_only(words):
             nearest = _nearest_gcloud_read(words)
             return Decision(
@@ -2446,6 +2487,16 @@ def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) 
 
         # Only on a command the lines above found to be an allowed read, so a write keeps its own
         # refusal.
+        if (
+            _gcloud_names_flag(argv, _QUOTA_CONSUMER_FLAG)
+            and tuple(words[: len(_QUOTA_LIST_VERB)]) != _QUOTA_LIST_VERB
+        ):
+            return Decision(
+                allowed=False,
+                rule_id=_QUOTA_CONSUMER_RULE,
+                message=f"{_QUOTA_CONSUMER_FLAG} selects a quota consumer and is allowed on `gcloud alpha services quota list` only.",
+                offending_flag=_QUOTA_CONSUMER_FLAG,
+            )
         if (
             _gcloud_names_flag(argv, _BILLING_ACCOUNT_FLAG)
             and tuple(words[: len(_BILLING_ACCOUNT_VERB)]) != _BILLING_ACCOUNT_VERB
