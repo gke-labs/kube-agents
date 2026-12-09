@@ -165,7 +165,6 @@ class PromotionPipelineWiringTest(unittest.TestCase):
         self.assertIn("github.repository == 'gke-labs/kube-agents'", job_if)
         self.assertIn("needs.step-1-resolve-candidate.outputs.skip_pipeline != 'true'", job_if)
 
-        expected_step_if = "needs.step-1-resolve-candidate.outputs.skip_promotion != 'true'"
         runs = [str(step.get("run", "")) for step in job["steps"]]
         self.assertTrue(
             any("gcloud auth login --cred-file=" in cmd for cmd in runs),
@@ -178,10 +177,10 @@ class PromotionPipelineWiringTest(unittest.TestCase):
         ]
         self.assertEqual(len(gate_steps), 1, "step-3c must have exactly one Slack canary gate step")
         gate_step = gate_steps[0]
-        self.assertEqual(
-            str(gate_step.get("if", "")).strip(),
-            expected_step_if,
-            "the Slack canary gate step must run whenever skip_promotion != 'true'",
+        self.assertNotIn(
+            "if",
+            gate_step,
+            "the Slack canary gate step must run unconditionally (including on quiet nights)",
         )
         gate_lines = [
             line.strip()
@@ -196,7 +195,7 @@ class PromotionPipelineWiringTest(unittest.TestCase):
         for step in job["steps"]:
             with self.subTest(step=step.get("name", step.get("uses"))):
                 self.assertNotIn("continue-on-error", step)
-                self.assertEqual(str(step.get("if", "")).strip(), expected_step_if)
+                self.assertNotIn("if", step)
                 body = str(step.get("run", ""))
                 for swallower in _EXIT_CODE_SWALLOWERS:
                     self.assertNotIn(

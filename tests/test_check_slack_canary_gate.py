@@ -549,6 +549,133 @@ class CheckSlackCanaryGateTest(unittest.TestCase):
         self.assertTrue(passed, msg)
         self.assertEqual([r["build_id"] for r in results], ["343", "342", "341"])
 
+    def test_blocks_when_fewer_distinct_nights_than_required(self) -> None:
+        dirs = [f"{PREFIX}351/", f"{PREFIX}352/"]
+        objects = {
+            f"{PREFIX}352/finished.json": json.dumps({"timestamp": NOW - 3600, "passed": True}),
+            f"{PREFIX}352/artifacts/slack-lane/summary.jsonl": _green_summary(),
+            f"{PREFIX}351/finished.json": json.dumps({"timestamp": NOW - 90000, "passed": True}),
+            f"{PREFIX}351/artifacts/slack-lane/summary.jsonl": _green_summary(),
+        }
+        with mock.patch.object(gate, "_run_gcloud", side_effect=_fake_gcloud(dirs, objects)):
+            passed, msg, results = gate.check_gate(PREFIX, required_nights=3, now_ts=NOW)
+
+        self.assertFalse(passed)
+        self.assertIn("only 2 distinct UTC night(s)", msg)
+        self.assertEqual(len(results), 2)
+
+    def test_blocks_when_oldest_build_in_window_has_multi_night_gap(self) -> None:
+        # Newest build is fresh (1h old), but an 8-night gap precedes the other two green builds.
+        dirs = [f"{PREFIX}361/", f"{PREFIX}362/", f"{PREFIX}363/"]
+        objects = {
+            f"{PREFIX}363/finished.json": json.dumps({"timestamp": NOW - 3600, "passed": True}),
+            f"{PREFIX}363/artifacts/slack-lane/summary.jsonl": _green_summary(),
+            f"{PREFIX}362/finished.json": json.dumps(
+                {"timestamp": NOW - (9 * 86400), "passed": True}
+            ),
+            f"{PREFIX}362/artifacts/slack-lane/summary.jsonl": _green_summary(),
+            f"{PREFIX}361/finished.json": json.dumps(
+                {"timestamp": NOW - (10 * 86400), "passed": True}
+            ),
+            f"{PREFIX}361/artifacts/slack-lane/summary.jsonl": _green_summary(),
+        }
+        with mock.patch.object(gate, "_run_gcloud", side_effect=_fake_gcloud(dirs, objects)):
+            passed, msg, _ = gate.check_gate(
+                PREFIX, required_nights=3, max_stale_hours=48.0, now_ts=NOW
+            )
+
+        self.assertFalse(passed)
+        self.assertIn("361", msg)
+        self.assertIn("limit 96h", msg)
+
+    def test_blocks_when_non_then_case_reports_unsettled_then_outcome(self) -> None:
+        dirs = [f"{PREFIX}371/", f"{PREFIX}372/", f"{PREFIX}373/"]
+        bad_non_then = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "case": "chat-voice-answer-first",
+                        "exit": 0,
+                        "passed": True,
+                        "timing": {"slack_then_outcome": "error: unexpected"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "case": "chat-question-asked-to-choose-pauses",
+                        "exit": 0,
+                        "passed": True,
+                        "timing": {"slack_then_outcome": "settled"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "case": "chat-voice-capabilities-names-cluster-agents",
+                        "exit": 0,
+                        "passed": True,
+                        "timing": {"slack_then_outcome": "settled"},
+                    }
+                ),
+            ]
+        )
+        objects = {
+            f"{PREFIX}373/finished.json": json.dumps({"timestamp": NOW - 3600, "passed": True}),
+            f"{PREFIX}373/artifacts/slack-lane/summary.jsonl": bad_non_then,
+            f"{PREFIX}372/finished.json": json.dumps({"timestamp": NOW - 90000, "passed": True}),
+            f"{PREFIX}372/artifacts/slack-lane/summary.jsonl": _green_summary(),
+            f"{PREFIX}371/finished.json": json.dumps({"timestamp": NOW - 176400, "passed": True}),
+            f"{PREFIX}371/artifacts/slack-lane/summary.jsonl": _green_summary(),
+        }
+        with mock.patch.object(gate, "_run_gcloud", side_effect=_fake_gcloud(dirs, objects)):
+            passed, _, results = gate.check_gate(PREFIX, required_nights=3, now_ts=NOW)
+
+        self.assertFalse(passed)
+        self.assertIn("then='error: unexpected'", results[0]["reason"])
+
+    def test_main_enforces_default_three_nights_and_48h_staleness_without_flags(self) -> None:
+        # 1) Red third night must block when main() uses default --required-nights (3).
+        dirs_red3 = [f"{PREFIX}381/", f"{PREFIX}382/", f"{PREFIX}383/"]
+        objects_red3 = {
+            f"{PREFIX}383/finished.json": json.dumps({"timestamp": NOW - 3600, "passed": True}),
+            f"{PREFIX}383/artifacts/slack-lane/summary.jsonl": _green_summary(),
+            f"{PREFIX}382/finished.json": json.dumps({"timestamp": NOW - 90000, "passed": True}),
+            f"{PREFIX}382/artifacts/slack-lane/summary.jsonl": _green_summary(),
+            f"{PREFIX}381/finished.json": json.dumps(
+                {"timestamp": NOW - 176400, "passed": False, "result": "FAILURE"}
+            ),
+            f"{PREFIX}381/artifacts/slack-lane/summary.jsonl": _green_summary(),
+        }
+        with (
+            mock.patch.object(gate, "_run_gcloud", side_effect=_fake_gcloud(dirs_red3, objects_red3)),
+            mock.patch.object(gate.time, "time", return_value=NOW),
+        ):
+            rc = gate.main(["--logs-prefix", PREFIX])
+        self.assertNotEqual(rc, 0)
+
+        # 2) Newest build 60h old must block when main() uses default --max-stale-hours (48h).
+        stale_60h = NOW - (60 * 3600)
+        dirs_stale = [f"{PREFIX}391/", f"{PREFIX}392/", f"{PREFIX}393/"]
+        objects_stale = {
+            f"{PREFIX}393/finished.json": json.dumps({"timestamp": stale_60h, "passed": True}),
+            f"{PREFIX}393/artifacts/slack-lane/summary.jsonl": _green_summary(),
+            f"{PREFIX}392/finished.json": json.dumps(
+                {"timestamp": stale_60h - 86400, "passed": True}
+            ),
+            f"{PREFIX}392/artifacts/slack-lane/summary.jsonl": _green_summary(),
+            f"{PREFIX}391/finished.json": json.dumps(
+                {"timestamp": stale_60h - 172800, "passed": True}
+            ),
+            f"{PREFIX}391/artifacts/slack-lane/summary.jsonl": _green_summary(),
+        }
+        with (
+            mock.patch.object(
+                gate, "_run_gcloud", side_effect=_fake_gcloud(dirs_stale, objects_stale)
+            ),
+            mock.patch.object(gate.time, "time", return_value=NOW),
+        ):
+            rc = gate.main(["--logs-prefix", PREFIX])
+        self.assertNotEqual(rc, 0)
+
     def test_blocks_when_newest_build_is_stale(self) -> None:
         dirs = [f"{PREFIX}401/", f"{PREFIX}402/", f"{PREFIX}403/"]
         stale = NOW - (50 * 3600)

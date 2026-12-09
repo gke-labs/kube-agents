@@ -12,13 +12,16 @@ case's ``results.json`` verification report), and every ``then:`` case
 reporting ``timing.slack_then_outcome == "settled"``.
 
 Builds are grouped by UTC calendar date (using ``finished.json``'s timestamp)
-and only the newest finished build per UTC date is evaluated, so multiple Prow
-reruns on the same day cannot wash out an earlier red night. Only the single
-newest build may be skipped when ``finished.json`` is missing (still in
-flight). Any older build without ``finished.json`` is treated as an
-incomplete/crashed run and fails the gate. The newest finished build must also
-be fresher than ``--max-stale-hours`` so a stopped cron cannot pass forever on
-old builds.
+and only the newest finished build per UTC date is evaluated, so a later green
+rerun on the same UTC date supersedes an earlier red build for that date while
+multiple reruns on one day still count as a single night and cannot wash out an
+earlier red night. Only the single newest build may be skipped when
+``finished.json`` is missing (still in flight). Any older build without
+``finished.json`` is treated as an incomplete/crashed run and fails the gate.
+The newest finished build must be fresher than ``--max-stale-hours`` (default
+48h) and the oldest build in the N-night window must be fresher than
+``max_stale_hours + (required_nights - 1) * 24h`` (default 96h) so a stopped
+cron or multi-night gap cannot pass on old builds.
 
 Fails closed (exits non-zero) on fewer than ``--required-nights`` distinct UTC
 nights of finished builds, a stale newest build, any non-green night in the
@@ -354,6 +357,22 @@ def check_gate(
         return (
             False,
             f"{len(failed)} of the last {required_nights} Slack canary nightlies failed ({ids})",
+            results,
+        )
+
+    oldest_ts = results[-1].get("timestamp")
+    max_window_hours = max_stale_hours + (required_nights - 1) * 24.0
+    if not _is_valid_timestamp(oldest_ts):
+        return (
+            False,
+            f"oldest finished build {results[-1]['build_id']} has no valid finite timestamp",
+            results,
+        )
+    oldest_age_hours = (now - float(oldest_ts)) / SECONDS_PER_HOUR
+    if oldest_age_hours > max_window_hours:
+        return (
+            False,
+            f"oldest build {results[-1]['build_id']} in the {required_nights}-night window is {oldest_age_hours:.1f}h old (limit {max_window_hours:.0f}h; missing nights in window)",
             results,
         )
 
