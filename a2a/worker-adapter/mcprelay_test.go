@@ -243,6 +243,10 @@ func TestTheRelaySendsAClaimsOnlyCredentialToTheScheduleServerAlone(t *testing.T
 	noInteractive := jwtShaped(t, map[string]any{"type": "task", "tier": "read", "requester": requester})
 	triggered := jwtShaped(t, map[string]any{"type": "task", "tier": "read", "requester": requester, "interactive": true,
 		"trigger": map[string]string{"name": "t"}})
+	// A repository-read credential is not claims-only, whatever else it
+	// carries: repo_read wins, as in credential_proxy_client.
+	repoRead := jwtShaped(t, map[string]any{"type": "task", "tier": "read", "requester": requester, "interactive": true,
+		"repo_read": true})
 	targeted := jwtShaped(t, map[string]any{"type": "task", "target": map[string]string{"cluster": "c"}})
 	for _, tc := range []struct {
 		name, server, token, want string
@@ -255,6 +259,7 @@ func TestTheRelaySendsAClaimsOnlyCredentialToTheScheduleServerAlone(t *testing.T
 		{"report to developer_knowledge", "developer_knowledge", report, ""},
 		{"requester without interactive to schedule", "schedule", noInteractive, ""},
 		{"interactive with a trigger to schedule", "schedule", triggered, ""},
+		{"repo_read with requester and interactive to schedule", "schedule", repoRead, ""},
 		{"targeted to schedule", "schedule", targeted, targeted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

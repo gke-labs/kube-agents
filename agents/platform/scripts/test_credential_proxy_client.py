@@ -1832,6 +1832,16 @@ class TestTaskCredential(SubmittedPayloadTestCase):
                 self.token_path.write_text(self.jwt_shaped(nats), encoding="utf-8")
                 self.assertEqual({}, self.headers_for(credential_proxy_client.SCHEDULE_ROUTE))
 
+    def test_repo_read_wins_over_a_claims_only_shape(self):
+        # repo_read true with a requester and interactive is still a
+        # repository-read credential: the version-control read verbs alone, as
+        # the Go relay holds it (mcprelay isClaimsOnlyCredential).
+        token = self.jwt_shaped({**self.CLAIMS_ONLY_NATS, "repo_read": True})
+        self.token_path.write_text(token, encoding="utf-8")
+        self.assertEqual({}, self.headers_for(credential_proxy_client.SCHEDULE_ROUTE))
+        self.assertEqual({}, self.headers_for("/v1/audit-reports"))
+        self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for("/v1/vcs/clone"))
+
     def test_a_repo_read_credential_is_sent_only_on_the_version_control_read_verbs(self):
         # No target, repo_read: the broker admits it on the seven read verbs
         # alone, so on any other call the task goes without it.

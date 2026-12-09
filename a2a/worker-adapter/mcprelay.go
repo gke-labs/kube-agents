@@ -477,7 +477,10 @@ func isReportCredential(token string) bool {
 // isClaimsOnlyCredential is whether a task credential reads as claims-only
 // (taskcred's ClaimsOnly), unverified: no target and no trigger, a
 // requester, and interactive true. A report credential carries a trigger, so
-// it never reads as one (credential_proxy_client._is_claims_only).
+// it never reads as one (credential_proxy_client._is_claims_only). A
+// repository-read credential (repo_read true) never reads as one either: the
+// client sends it on the version-control read verbs alone, and so does the
+// relay, to no server (credential_proxy_client.task_credential_headers).
 func isClaimsOnlyCredential(token string) bool {
 	nats := credentialNATSClaims(token)
 	if nats == nil {
@@ -486,7 +489,8 @@ func isClaimsOnlyCredential(token string) bool {
 	_, targeted := nats["target"]
 	_, triggered := nats["trigger"]
 	_, requester := nats["requester"]
-	return !targeted && !triggered && requester && string(nats["interactive"]) == "true"
+	return !targeted && !triggered && requester && string(nats["interactive"]) == "true" &&
+		string(nats["repo_read"]) != "true"
 }
 
 // credentialNATSClaims is a task credential's nats claims, read without
