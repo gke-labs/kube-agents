@@ -49,6 +49,15 @@ const (
 const (
 	activityFileNameMaxBytes = 80
 	activityFileNameClipMark = "…"
+
+	// consumerOpTimeout bounds one JetStream consumer API request. jetstream's
+	// wrapContextWithoutDeadline applies its five-second default only when the
+	// caller's context has no deadline, so a task or test context with a longer
+	// deadline would otherwise let a lost reply wait out the whole task.
+	consumerOpTimeout = 5 * time.Second
+	// consumerOpAttempts bounds how many times a consumer create, delete or
+	// initial fetch is tried across transient connection drops.
+	consumerOpAttempts = 3
 )
 
 var (
@@ -67,6 +76,10 @@ var (
 	// (kubectl get, git status). Any other program's next word could be data, so
 	// its title is the program alone.
 	verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
+
+	// errConsumerConnDropped marks a consumer API request or fetch aborted
+	// because the raw bus connection disconnected or reconnected mid-call.
+	errConsumerConnDropped = errors.New("the bus connection dropped or reconnected while the consumer operation was in flight")
 )
 
 // Config is the adapter's contract with its pod: everything here arrives as
@@ -764,7 +777,8 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect (lib): %w", err)
 	}
-	// The raw connection takes the library's dial timeout, as the lib client
+	// The raw connection takes the library's dial timeout, jittered
+	// reconnect delay, and unlimited reconnect attempts, as the lib client
 	// above does. nats.go gives the TCP dial that long, then the TLS and
 	// CONNECT handshake that long again, on every reconnect, and under the
 	// auth callout that handshake holds the server's TokenReview round
@@ -777,13 +791,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 	// own authorization.timeout still caps the callout's share of the
 	// handshake (spec-nats-deployment.md); what the longer value buys is
 	// the dial, TLS and scheduling share of an attempt on a loaded host.
-	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout))
-	// A profile worker's pod lives for days and takes task after task on
-	// this connection, so it rides out a bus outage of any length rather
-	// than closing after nats.go's default sixty attempts.
-	if cfg.ProfileExecutor {
-		rawOpts = append(rawOpts, nats.MaxReconnects(-1))
-	}
+	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1))
 	nc, err := nats.Connect(cfg.NATSURL, append(rawOpts, lib.TLSOptions()...)...)
 	if err != nil {
 		c.Close()
@@ -921,7 +929,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		return done(Result{Abandoned: true}, nil)
 	}
 	if !skipSubmitted {
-		if err := exec.PublishStatus(ctx, lib.StateSubmitted, false); err != nil {
+		if err := a.publishStatusAcked(ctx, lib.StateSubmitted); err != nil {
 			return done(Result{}, fmt.Errorf("publish submitted: %w", err))
 		}
 	}
@@ -995,7 +1003,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	if a.abandoned() {
 		return done(Result{Abandoned: true}, nil)
 	}
-	if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+	if err := a.publishStatusAcked(ctx, lib.StateWorking); err != nil {
 		return done(Result{State: lib.StateFailed}, fmt.Errorf("publish working: %w", err))
 	}
 
@@ -2482,6 +2490,17 @@ func (a *adapter) publishWorkingNote(text string) {
 	}
 }
 
+// publishStatusAcked builds a non-final status-update envelope once and
+// publishes it through publishAcked, so an ack lost to a dropped connection
+// is answered by a resend of the same envelope rather than failing the turn.
+func (a *adapter) publishStatusAcked(ctx context.Context, state lib.TaskState) error {
+	env, err := a.exec.StatusEnvelope(state, false)
+	if err != nil {
+		return err
+	}
+	return a.publishAcked(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
+}
+
 // publishWorking publishes one non-final status-update in state working
 // carrying text: never the thing that moves the task, and never final.
 func (a *adapter) publishWorking(ctx context.Context, text string) error {
@@ -2684,9 +2703,121 @@ func (a *adapter) sessionConsumer(ctx context.Context, role, filter string, cfg 
 	// task credential), so the previous task's consumer goes first rather
 	// than lending this one its delivery state.
 	if a.cfg.SessionReuse || a.cfg.ProfileExecutor {
-		_ = a.js.DeleteConsumer(ctx, lib.TasksStream, name)
+		_ = deleteConsumer(ctx, a.nc, a.js, name)
 	}
-	return a.js.CreateOrUpdateConsumer(ctx, lib.TasksStream, sessionConsumerConfig(name, filter, cfg))
+	cons, _, err := createConsumer(ctx, a.nc, a.js, sessionConsumerConfig(name, filter, cfg))
+	return cons, err
+}
+
+// runConsumerOp runs fn under a per-call timeout (consumerOpTimeout) after
+// waiting for nc to be connected, and cancels the call's context as soon as
+// nc disconnects or reconnects after the call begins. reconnects is nc's
+// reconnect count when fn began.
+func runConsumerOp[T any](ctx context.Context, nc *nats.Conn, fn func(context.Context) (T, error)) (res T, reconnects uint64, err error) {
+	opCtx, cancel := context.WithTimeout(ctx, consumerOpTimeout)
+	defer cancel()
+	if nc == nil {
+		res, err = fn(opCtx)
+		return res, 0, err
+	}
+	if werr := awaitBus(opCtx, func() bool { return nc.IsConnected() || nc.IsClosed() }); werr != nil {
+		if ctx.Err() == nil && !nc.IsClosed() {
+			werr = fmt.Errorf("%w: %w", errConsumerConnDropped, werr)
+		}
+		return res, 0, werr
+	}
+	if nc.IsClosed() {
+		res, err = fn(opCtx)
+		return res, 0, err
+	}
+	reconnects = nc.Stats().Reconnects
+	var lost atomic.Bool
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		if awaitBus(opCtx, func() bool {
+			return !nc.IsConnected() || nc.Stats().Reconnects != reconnects
+		}) == nil {
+			if !nc.IsClosed() {
+				lost.Store(true)
+			}
+			cancel()
+		}
+	}()
+	res, err = fn(opCtx)
+	cancel()
+	<-watched
+	if err != nil && lost.Load() && ctx.Err() == nil && !nc.IsClosed() {
+		err = fmt.Errorf("%w: %w", errConsumerConnDropped, err)
+	}
+	return res, reconnects, err
+}
+
+// isTransientConsumerErr reports whether err is a transient connection or
+// request failure that should be retried once the connection is back.
+func isTransientConsumerErr(err error) bool {
+	if err == nil || errors.Is(err, nats.ErrConnectionClosed) {
+		return false
+	}
+	return errors.Is(err, errConsumerConnDropped) ||
+		errors.Is(err, nats.ErrDisconnected) ||
+		errors.Is(err, nats.ErrConnectionReconnecting) ||
+		errors.Is(err, nats.ErrTimeout) ||
+		errors.Is(err, nats.ErrNoResponders) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+// deleteConsumer deletes name from TASKS, bounding each attempt by
+// consumerOpTimeout and retrying across a connection drop or reconnect.
+func deleteConsumer(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, name string) error {
+	var lastErr error
+	for attempt := range consumerOpAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(resendConnPoll):
+			}
+		}
+		_, _, err := runConsumerOp(ctx, nc, func(opCtx context.Context) (struct{}, error) {
+			return struct{}{}, js.DeleteConsumer(opCtx, lib.TasksStream, name)
+		})
+		if err == nil || errors.Is(err, jetstream.ErrConsumerNotFound) {
+			return nil
+		}
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
+			return err
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+// createConsumer creates or updates cfg on TASKS, bounding each attempt by
+// consumerOpTimeout and retrying across a connection drop or reconnect. It
+// returns the consumer and nc's reconnect count when the create began.
+func createConsumer(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, cfg jetstream.ConsumerConfig) (jetstream.Consumer, uint64, error) {
+	var lastErr error
+	for attempt := range consumerOpAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, 0, ctx.Err()
+			case <-time.After(resendConnPoll):
+			}
+		}
+		cons, reconnects, err := runConsumerOp(ctx, nc, func(opCtx context.Context) (jetstream.Consumer, error) {
+			return js.CreateOrUpdateConsumer(opCtx, lib.TasksStream, cfg)
+		})
+		if err == nil {
+			return cons, reconnects, nil
+		}
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
+			return nil, 0, err
+		}
+		lastErr = err
+	}
+	return nil, 0, lastErr
 }
 
 // sessionConsumerConfig completes a session consumer's config: the exact name
@@ -2724,57 +2855,97 @@ func sessionConsumerConfig(name, filter string, cfg jetstream.ConsumerConfig) je
 func (a *adapter) priorEvents(ctx context.Context) (*lib.Task, error) {
 	subject := lib.TaskEventsSubject(a.cfg.Addressee(), a.cfg.TaskID)
 	name := lib.SessionConsumerName(a.cfg.consumerStem(), lib.SessionConsumerEvents)
-	cons, err := a.sessionConsumer(ctx, lib.SessionConsumerEvents, subject, jetstream.ConsumerConfig{
-		DeliverPolicy: jetstream.DeliverAllPolicy,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("events consumer on %s: %w", subject, err)
-	}
 	// Best effort: the inactivity threshold reaps it anyway, and a delete
 	// that fails must not fail the task.
-	defer func() { _ = a.js.DeleteConsumer(ctx, lib.TasksStream, name) }()
+	defer func() { _ = deleteConsumer(ctx, a.nc, a.js, name) }()
 
-	// FetchNoWait drains what the stream holds now and stops. A task still
-	// emitting is not a case here: this runs before the adapter has published
-	// anything, so whatever is present belongs to a predecessor.
+	var lastErr error
+	for attempt := range consumerOpAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(resendConnPoll):
+			}
+			// On a retry after a mid-batch disconnect, drop the previous
+			// attempt's AckNonePolicy consumer even on a one-task pod so
+			// CreateOrUpdateConsumer does not rebind to an advanced cursor.
+			_ = deleteConsumer(ctx, a.nc, a.js, name)
+		}
+		cons, err := a.sessionConsumer(ctx, lib.SessionConsumerEvents, subject, jetstream.ConsumerConfig{
+			DeliverPolicy: jetstream.DeliverAllPolicy,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("events consumer on %s: %w", subject, err)
+		}
+		events, err := a.fetchPriorEvents(ctx, cons, subject)
+		if err == nil {
+			if len(events) == 0 {
+				return nil, nil
+			}
+			task, ferr := lib.FoldTask(a.cfg.TaskID, events)
+			if ferr != nil {
+				return nil, fmt.Errorf("folding prior events for %s: %w", a.cfg.TaskID, ferr)
+			}
+			return task, nil
+		}
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// fetchPriorEvents drains what the stream holds now on cons with FetchNoWait,
+// aborting the batch wait if a.nc disconnects or reconnects mid-fetch.
+func (a *adapter) fetchPriorEvents(ctx context.Context, cons jetstream.Consumer, subject string) ([]*lib.Envelope, error) {
 	var events []*lib.Envelope
 	for {
-		batch, err := cons.FetchNoWait(originFetchBatch)
-		if err != nil {
-			return nil, fmt.Errorf("events fetch on %s: %w", subject, err)
-		}
-		n := 0
-		for msg := range batch.Messages() {
-			n++
-			env, perr := lib.ParseEnvelope(msg.Data())
-			switch {
-			case perr != nil:
-				a.log.Error("respawn check skipping unparseable event", "subject", subject, "err", perr)
-			case env.Kind != lib.KindStatusUpdate && env.Kind != lib.KindArtifactUpdate:
-				a.log.Error("respawn check skipping non-event kind", "subject", subject, "kind", env.Kind)
-			case env.TaskID != a.cfg.TaskID:
-				a.log.Error("respawn check skipping event for another task", "subject", subject, "taskId", env.TaskID)
-			case env.To != nil && env.To.Session != a.cfg.Addressee():
-				a.log.Error("respawn check skipping to/addressee mismatch", "subject", subject, "to", env.To.Session)
-			default:
-				events = append(events, env)
+		n, _, err := runConsumerOp(ctx, a.nc, func(opCtx context.Context) (int, error) {
+			batch, err := cons.FetchNoWait(originFetchBatch)
+			if err != nil {
+				return 0, fmt.Errorf("events fetch on %s: %w", subject, err)
 			}
-		}
-		if err := batch.Error(); err != nil {
-			return nil, fmt.Errorf("events batch on %s: %w", subject, err)
+			count := 0
+			msgs := batch.Messages()
+			for msgs != nil {
+				select {
+				case <-opCtx.Done():
+					return 0, fmt.Errorf("events batch on %s: %w", subject, opCtx.Err())
+				case msg, ok := <-msgs:
+					if !ok {
+						msgs = nil
+						continue
+					}
+					count++
+					env, perr := lib.ParseEnvelope(msg.Data())
+					switch {
+					case perr != nil:
+						a.log.Error("respawn check skipping unparseable event", "subject", subject, "err", perr)
+					case env.Kind != lib.KindStatusUpdate && env.Kind != lib.KindArtifactUpdate:
+						a.log.Error("respawn check skipping non-event kind", "subject", subject, "kind", env.Kind)
+					case env.TaskID != a.cfg.TaskID:
+						a.log.Error("respawn check skipping event for another task", "subject", subject, "taskId", env.TaskID)
+					case env.To != nil && env.To.Session != a.cfg.Addressee():
+						a.log.Error("respawn check skipping to/addressee mismatch", "subject", subject, "to", env.To.Session)
+					default:
+						events = append(events, env)
+					}
+				}
+			}
+			if err := batch.Error(); err != nil {
+				return 0, fmt.Errorf("events batch on %s: %w", subject, err)
+			}
+			return count, nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		if n < originFetchBatch {
-			break
+			return events, nil
 		}
 	}
-	if len(events) == 0 {
-		return nil, nil
-	}
-	task, err := lib.FoldTask(a.cfg.TaskID, events)
-	if err != nil {
-		return nil, fmt.Errorf("folding prior events for %s: %w", a.cfg.TaskID, err)
-	}
-	return task, nil
 }
 
 // fetchOrigin reads the task's originating kind:message envelope off the
@@ -2980,14 +3151,6 @@ func (a *adapter) consumeIn(ctx context.Context, startSeq uint64, originEnvelope
 	// The first consumer is created synchronously: a task whose in subject
 	// cannot be opened at all has not started, and the caller needs that as
 	// an error rather than as a goroutine that fails later.
-	cons, err := a.sessionConsumer(ctx, lib.SessionConsumerIn, subject, jetstream.ConsumerConfig{
-		DeliverPolicy: jetstream.DeliverByStartSequencePolicy,
-		OptStartSeq:   nextSeq,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("in consumer: %w", err)
-	}
-
 	superCtx, stopSuper := context.WithCancel(ctx)
 	// Buffered by one: the error handler must never block the nats.go
 	// callback it runs on, and only the first terminal error of a given
@@ -3010,7 +3173,36 @@ func (a *adapter) consumeIn(ctx context.Context, startSeq uint64, originEnvelope
 		a.log.Warn("in consumer reported a non-terminal error", "task", a.cfg.TaskID, "err", cErr)
 	}
 
-	cc, err := cons.Consume(handler, jetstream.ConsumeErrHandler(errHandler))
+	var cons jetstream.Consumer
+	var cc jetstream.ConsumeContext
+	var err error
+	for attempt := range consumerOpAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				stopSuper()
+				return nil, fmt.Errorf("in consumer: %w", ctx.Err())
+			case <-time.After(resendConnPoll):
+			}
+			_ = deleteConsumer(ctx, a.nc, a.js, lib.SessionConsumerName(a.cfg.consumerStem(), lib.SessionConsumerIn))
+		}
+		cons, err = a.sessionConsumer(ctx, lib.SessionConsumerIn, subject, jetstream.ConsumerConfig{
+			DeliverPolicy: jetstream.DeliverByStartSequencePolicy,
+			OptStartSeq:   nextSeq,
+		})
+		if err != nil {
+			stopSuper()
+			return nil, fmt.Errorf("in consumer: %w", err)
+		}
+		cc, err = cons.Consume(handler, jetstream.ConsumeErrHandler(errHandler))
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
+			stopSuper()
+			return nil, fmt.Errorf("consume in subject: %w", err)
+		}
+	}
 	if err != nil {
 		stopSuper()
 		return nil, fmt.Errorf("consume in subject: %w", err)
