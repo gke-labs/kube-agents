@@ -3613,6 +3613,13 @@ SHADOW_STREAM_KEY = "shadow_stream"
 SHADOW_SUMMARY_KEY = "shadow_summary"
 # The run record's mark that `start` began a shadow run.
 RUN_RECORD_SHADOW_KEY = "shadow"
+# A delegated declared-intent search (#7950): a fleet-audit profile task's
+# credential reads no repository, so its `start` asks the credential broker to
+# search the install's publish repository (`search_is_delegated`: a scheduled
+# shadow run, decided by the task). This run's record
+# says so: `searched` is empty, the record carries this key, and `finish`
+# joins the broker's record or withholds every declarable posture.
+RUN_RECORD_SEARCH_DELEGATED_KEY = "search_delegated"
 # What reads as "not a shadow run" in SHADOW_TASK_ENV; anything else set reads
 # as one, so a spelling the runtime didn't mean as false can't publish live.
 SHADOW_TASK_FALSE = frozenset({"false", "0", "no", "off"})
@@ -19154,6 +19161,7 @@ def write_run_record(
     sources: list[dict] | None = None,
     decision: LedgerDecision | None = None,
     shadow: bool = False,
+    search_delegated: bool = False,
 ) -> str:
     """Record which repositories this run's declared-intent step must search.
 
@@ -19188,6 +19196,7 @@ def write_run_record(
                 RUN_RECORD_SOURCES_KEY: list(sources or []),
                 RUN_RECORD_STARTED_KEY: datetime.now(timezone.utc).strftime(RUN_TIMESTAMP_FORMAT),
                 **({RUN_RECORD_SHADOW_KEY: True} if shadow else {}),
+                **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if search_delegated else {}),
                 **(
                     {
                         RUN_RECORD_UNREACHABLE_KEY: {"repo": unreachable[0], "reason": unreachable[1]},
@@ -20096,6 +20105,10 @@ def read_run_record(audit_id: str, repo: str | None = None) -> dict | None:
             if isinstance(sources, list)
             else []
         ),
+        # A delegated search (#7950): the broker computed the record, and it
+        # is joined from the report store. Present only then,
+        # so every other run's record reads as it did.
+        **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if data.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is True else {}),
     }
 
 
@@ -20121,19 +20134,178 @@ def join_harness_declarations(
     derived ones.
     """
     fold_searched_record(data, record)
+    # A delegated search's result, from the report store (#7950): its
+    # `searched` joins as start's own does, and its declarations join start's
+    # file. Nothing joins when the run's record says the search was its own.
+    delegated = delegated_search_result(audit_id, record)
+    if delegated is not None:
+        fold_searched_record(data, {RUN_RECORD_SEARCHED_KEY: delegated[0]})
     # Split once, against the day the run started — the same day the
     # validator holds a hand-written `declaration.expires` to — so one
     # `finish`, or a later `remediate`, gives a date one answer whichever
     # route filed it, and a retry after midnight reads the run as the run.
     # The join reports a lapsed entry against the finding it covered; the
     # manifest route and the shields read only the standing ones.
-    standing, expired = split_expired_declarations(
-        read_declarations(audit_id, repo=repo), today=run_start_day(audit_id)
-    )
+    filed = read_declarations(audit_id, repo=repo) + (delegated[1] if delegated is not None else [])
+    standing, expired = split_expired_declarations(filed, today=run_start_day(audit_id))
     moved = apply_declarations(data, standing, expired=expired)
     from_manifest = declare_collector_candidates(data, standing, manifest)
     shielded = shield_declared_account_siblings(data, standing, manifest)
     return [str(finding.get("id", "")) for finding in moved] + from_manifest, shielded, shield_filed_namespaces(standing)
+
+
+def search_is_delegated(shadow: bool) -> bool:
+    """Whether this `start` leaves its declared-intent search to the credential broker (#7950).
+
+    Decided by the task, not the model's command line, as shadow mode is: a
+    shadow run dispatched from a schedule (SHADOW_TRIGGER_STREAM_ENV set) is a
+    profile task, whose credential reads no repository, so its search is the
+    broker's, which admits a request only under the run's trigger. A shadow
+    run started by hand has no trigger and searches for itself, and a live
+    run's search is always its own.
+    """
+    return shadow and bool((os.environ.get(SHADOW_TRIGGER_STREAM_ENV) or "").strip())
+
+
+def request_delegated_search(audit_id: str) -> bool:
+    """Ask the broker to compute this run's declared-intent record (#7950); whether it answered with one.
+
+    A scheduled shadow run on a profile reads no repository, so its `start`
+    leaves the search to the credential broker (`search_is_delegated`): an empty PUT of
+    `runs/declared-<this task>` on the run's own stream (`shadow_stream`) and
+    the install's store key (`shadow_store_repo`, the key the broker admits),
+    and the broker searches the install's publish repository itself and
+    stores the result. Nothing here raises: a store that can't be reached, a refusal
+    or a failed search leaves no record, and `finish` then withholds every
+    declarable posture, as it does for a search of its own that failed.
+    """
+    # An install with no repository has nothing to search, so the step owes
+    # nothing and nothing is withheld; the broker would only refuse (409).
+    try:
+        store_repo = shadow_store_repo(audit_id)
+    except Exception:  # noqa: BLE001 - a list that can't be read is no request
+        store_repo = None
+    if store_repo == NO_FORGE_REPO:
+        log("Declared intent: the install has no repository to search; nothing is asked or owed.")
+        return False
+    store = _report_store_client()
+    run_id = _report_status().task_id_from_credential()
+    if store is None or run_id is None or store_repo is None:
+        log("Declared intent: the search is delegated, but no report store, task id or store key is available; withheld.")
+        return False
+    try:
+        store.request_declared(shadow_stream(audit_id), store_repo, run_id)
+    except Exception as exc:  # noqa: BLE001 - no record is the one answer
+        log(f"Declared intent: the broker computed no record for this run ({type(exc).__name__}); withheld.")
+        return False
+    log("Declared intent: the broker searched the publish repository for this run; finish reads its record.")
+    return True
+
+
+def delegated_search_result(audit_id: str, record: dict | None) -> tuple[list[str], list[dict]] | None:
+    """`(searched, declarations)` from this run's declared-intent record in the report store, or None.
+
+    Read only when the run's record says its search was delegated
+    (`search_is_delegated`, #7950), and only from the broker store, on
+    the run's own stream (`shadow_stream`) and the install's store key
+    (`shadow_store_repo`), under this task's own run id: the record the broker
+    computed itself when `start` asked for it (`request_delegated_search`).
+    Anything that isn't that record, for this run and repository, is no
+    record, and no record leaves every declarable posture withheld. A
+    `searched` entry is kept only when it names the record's own repository
+    with a commit, so the record can credit nothing else.
+    """
+    if not isinstance(record, dict) or record.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is not True:
+        return None
+    store = _report_store_client()
+    run_id = _report_status().task_id_from_credential()
+    # The install's store key, as `start` asked under and as the broker
+    # names the record's repository: never the run record's word for it.
+    try:
+        repo = shadow_store_repo(audit_id)
+    except Exception:  # noqa: BLE001 - a list that can't be read is no record
+        repo = None
+    if store is None or run_id is None or not isinstance(repo, str) or not repo or repo == NO_FORGE_REPO:
+        log("Declared intent: the search was delegated, but no report store record can be read; withheld.")
+        return None
+    try:
+        raw = store.read_declared(shadow_stream(audit_id), repo, run_id)
+    except Exception as exc:  # noqa: BLE001 — an unreadable record is no record
+        log(f"Declared intent: the delegated search's record could not be read ({type(exc).__name__}); withheld.")
+        return None
+    if raw is None:
+        log("Declared intent: the delegated search wrote no record for this run; withheld.")
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        log("Declared intent: the delegated search's record is not JSON; withheld.")
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("run_id") != run_id
+        or not isinstance(data.get("repo"), str)
+        or _ledger_key(data["repo"].strip()) != _ledger_key(repo.strip())
+    ):
+        log("Declared intent: the delegated search's record names another run or repository; withheld.")
+        return None
+    own = _ledger_key(repo.strip())
+    searched = [
+        entry
+        for entry in data.get(RUN_RECORD_SEARCHED_KEY) or []
+        if isinstance(entry, str)
+        and _ledger_key(entry.partition("@")[0].strip()) == own
+        and _searched_entry(entry.partition("@")[0], entry.partition("@")[2]) == entry
+    ]
+    if not searched:
+        # No search credited: nothing the record declares is joined either.
+        return [], []
+    declarations = _revalidated_delegated_declarations(data.get(DECLARATIONS_KEY), audit_id, repo)
+    return searched, declarations
+
+
+def _revalidated_delegated_declarations(entries: object, audit_id: str, repo: str) -> list[dict]:
+    """The record's declarations, each rebuilt through `parse_declarations`' own rules.
+
+    A declaration silences a finding, and the record comes from outside this
+    run (the broker computed it), so none is taken as written: each is fed back through the parser as a
+    one-item note (a declarable check for this stream, `Kind/name`, no
+    roll-up, a valid cluster and expiry), keeps only the fields that parser
+    files, and must name the record's own repository and a plain
+    repository-relative path. The excerpt is kept as bounded text.
+    """
+    import yaml
+
+    declarable = audit_declarable_checks(audit_id)
+    own = _ledger_key(repo.strip())
+    out: list[dict] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        entry_repo = entry.get("repo")
+        if (
+            not isinstance(entry_repo, str)
+            or _ledger_key(entry_repo.strip()) != own
+            or not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or ".." in Path(path).parts
+        ):
+            continue
+        item = {field: entry.get(field) for field in DECLARATION_ITEM_FIELDS}
+        for optional in (DECLARATION_CLUSTER_FIELD, DECLARATION_EXPIRES_FIELD):
+            if optional in entry:
+                item[optional] = entry[optional]
+        note = "---\n" + yaml.safe_dump({"type": "declaration", DECLARES_KEY: [item]}, sort_keys=True) + "---\n"
+        parsed = parse_declarations(note, repo=repo, path=path, declarable=declarable)
+        if len(parsed) != 1:
+            continue
+        rebuilt = parsed[0]
+        excerpt = entry.get("excerpt")
+        rebuilt["excerpt"] = clip_text(excerpt, MAX_EXCERPT_CHARS) if isinstance(excerpt, str) else ""
+        out.append(rebuilt)
+    return out
 
 
 def run_start_day(audit_id: str) -> date:
@@ -23055,13 +23227,29 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     # `.kube-agents/intent.yaml` names, and each one read completely recorded
     # as `owner/name@sha`. Nothing in it raises; a repository it could not
     # read is left out and `finish` withholds that repository's postures.
-    declarations, searched, sources = discover_declarations(
-        audit_id, repo, root, context_entries
-    )
+    #
+    # A delegated search reads nothing here: the run's credential reads no
+    # repository, so the broker searches, and the record says so.
+    search_delegated = search_is_delegated(shadow)
+    if search_delegated:
+        declarations, searched, sources = [], [], []
+    else:
+        declarations, searched, sources = discover_declarations(
+            audit_id, repo, root, context_entries
+        )
     declarations_path = write_declarations(audit_id, repo, declarations)
     write_run_record(
-        audit_id, repo, context, searched=searched, sources=sources, decision=decision, shadow=shadow
+        audit_id,
+        repo,
+        context,
+        searched=searched,
+        sources=sources,
+        decision=decision,
+        shadow=shadow,
+        search_delegated=search_delegated,
     )
+    if search_delegated:
+        request_delegated_search(audit_id)
 
     print(
         json.dumps(
