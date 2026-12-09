@@ -1972,6 +1972,12 @@ class ProfileVcsRouteTest(unittest.TestCase):
         patcher = mock.patch.object(credential_proxy, "repository_is_managed", self.managed)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # acme/infra is a managed repository, not a project one: the project
+        # gate (_project_repository_answer) reads its own list, which this
+        # stand-in install doesn't mount.
+        patcher = mock.patch.object(credential_proxy, "repository_is_project", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         # The task bar (#6400): a fresh record per test, seeded with what the
         # permit's task made, so the write tests below write on its own work.
         self.record = credential_proxy.ProfileTaskWrites()
