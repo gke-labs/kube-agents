@@ -3,7 +3,9 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -29,11 +31,49 @@ func finishSessionTurn(t *testing.T, r *rig, spawn *fakeSpawner, conv, id, text 
 	return call.Session
 }
 
-// On the session route, "/new" ends the conversation's session: its pod
-// goes, its record goes, the gateway says so in one line, and the next
-// message starts a conversation with no history (a new context, holding
-// only that turn).
-func TestNewOnTheSessionRouteStartsAFreshConversation(t *testing.T) {
+// sendAs is one chat message from author into conv.
+func sendAs(r *rig, conv, id, author, text string) {
+	r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: author, MessageID: id, Text: text}
+}
+
+// freshPromptID is the message id of the /new prompt posted into conv.
+func freshPromptID(t *testing.T, r *rig, conv string) string {
+	t.Helper()
+	var id string
+	waitFor(t, "the /new prompt", func() bool {
+		r.adapter.mu.Lock()
+		defer r.adapter.mu.Unlock()
+		for _, p := range r.adapter.posts {
+			if p.Conversation == conv && strings.HasPrefix(p.Text, noticeFreshPrompt) {
+				id = p.MessageID
+				return true
+			}
+		}
+		return false
+	})
+	return id
+}
+
+// editedTo reports whether message id in conv was edited to text.
+func promptEditedTo(r *rig, conv, id, text string) func() bool {
+	return func() bool {
+		r.adapter.mu.Lock()
+		defer r.adapter.mu.Unlock()
+		for _, e := range r.adapter.edits {
+			if e.Conversation == conv && e.MessageID == id && e.Text == text {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// On the session route, "/new" asks first, and only the asker's yes acts:
+// someone else's yes is refused and changes nothing; the asker's ends the
+// conversation's session (its pod and its record go), the prompt is edited
+// to say so, and the next message starts a conversation with no history (a
+// new context, holding only that turn).
+func TestNewAsksFirstAndOnlyTheAskersYesStartsFresh(t *testing.T) {
 	t.Parallel()
 	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
 	conv := "discord:g1/thread-new1"
@@ -44,8 +84,21 @@ func TestNewOnTheSessionRouteStartsAFreshConversation(t *testing.T) {
 		t.Fatalf("record before /new: %+v", old)
 	}
 
-	sessionRigTurn(r, conv, "n-2", "/new")
-	waitFor(t, "the fresh-start line", postedContaining(r, noticeFreshConversation))
+	sendAs(r, conv, "n-2", "1001", "/new")
+	prompt := freshPromptID(t, r, conv)
+	waitForRecord(t, r, conv, "the prompt on the record", func(rec *SessionRecord) bool { return rec.FreshPrompt != nil })
+	if d := spawn.deleted(); len(d) != 0 {
+		t.Fatalf("/new acted before its yes: deleted %v", d)
+	}
+
+	sendAs(r, conv, "n-3", "1002", "yes")
+	waitFor(t, "someone else's yes refused", postedContaining(r, noticeFreshNotYours))
+	if rec, _ := r.g.reg.Get(ctx, conv); rec == nil || rec.FreshPrompt == nil || len(spawn.deleted()) != 0 {
+		t.Fatalf("someone else's yes changed something: %+v deleted=%v", rec, spawn.deleted())
+	}
+
+	sendAs(r, conv, "n-4", "1001", "yes")
+	waitFor(t, "the prompt edited to the fresh start", promptEditedTo(r, conv, prompt, noticeFreshConversation))
 	waitFor(t, "the pod retired", func() bool {
 		for _, d := range spawn.deleted() {
 			if d == pod {
@@ -60,7 +113,7 @@ func TestNewOnTheSessionRouteStartsAFreshConversation(t *testing.T) {
 	})
 
 	before := len(spawn.calls())
-	sessionRigTurn(r, conv, "n-3", "what fruit trees do I have?")
+	sendAs(r, conv, "n-5", "1001", "what fruit trees do I have?")
 	waitFor(t, "a fresh spawn", func() bool { return len(spawn.calls()) == before+1 })
 	fresh := waitForRecord(t, r, conv, "a fresh record", func(rec *SessionRecord) bool { return len(rec.Tasks) == 1 })
 	if fresh.ContextID == old.ContextID {
@@ -73,6 +126,85 @@ func TestNewOnTheSessionRouteStartsAFreshConversation(t *testing.T) {
 	}
 	if got := joinTextParts(m.Parts); got != "what fruit trees do I have?" {
 		t.Fatalf("the next turn's text = %q", got)
+	}
+}
+
+// The asker's no keeps the conversation: the prompt is edited to say so,
+// nothing goes, and a later "yes" is an ordinary turn again.
+func TestNewNoKeepsTheConversation(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+	conv := "discord:g1/thread-new4"
+	ctx := context.Background()
+	finishSessionTurn(t, r, spawn, conv, "k-1", "first")
+	old, _ := r.g.reg.Get(ctx, conv)
+
+	sendAs(r, conv, "k-2", "1001", "/new")
+	prompt := freshPromptID(t, r, conv)
+	sendAs(r, conv, "k-3", "1001", "no")
+	waitFor(t, "the prompt edited to kept", promptEditedTo(r, conv, prompt, noticeFreshKept))
+	rec := waitForRecord(t, r, conv, "the prompt cleared", func(rec *SessionRecord) bool { return rec.FreshPrompt == nil })
+	if rec.ContextID != old.ContextID || len(spawn.deleted()) != 0 {
+		t.Fatalf("no changed the conversation: %+v deleted=%v", rec, spawn.deleted())
+	}
+	before := len(spawn.calls())
+	finishSessionTurn(t, r, spawn, conv, "k-4", "yes")
+	if len(spawn.calls()) != before+1 {
+		t.Fatal("a yes with no prompt open was not an ordinary turn")
+	}
+}
+
+// A second "/new" while the prompt is open points at it rather than asking
+// again.
+func TestARepeatedNewWhileThePromptIsOpenPointsToIt(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+	conv := "discord:g1/thread-new5"
+	finishSessionTurn(t, r, spawn, conv, "p-1", "first")
+	sendAs(r, conv, "p-2", "1001", "/new")
+	freshPromptID(t, r, conv)
+	sendAs(r, conv, "p-3", "1002", "/new")
+	waitFor(t, "the pointer to the open prompt", postedContaining(r, noticeFreshAlreadyAsked))
+	prompts := 0
+	for _, p := range r.adapter.postTextsFor(conv) {
+		if strings.HasPrefix(p, noticeFreshPrompt) {
+			prompts++
+		}
+	}
+	if prompts != 1 {
+		t.Fatalf("%d /new prompts posted, want 1", prompts)
+	}
+}
+
+// An unanswered prompt expires and says so on its own line, by the reaper's
+// pass or by a late answer; either way nothing goes.
+func TestAnUnansweredNewExpiresAndSaysSo(t *testing.T) {
+	t.Parallel()
+	for _, late := range []bool{false, true} {
+		t.Run(map[bool]string{false: "reaper", true: "late yes"}[late], func(t *testing.T) {
+			t.Parallel()
+			r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+			conv := "discord:g1/thread-new6"
+			ctx := context.Background()
+			finishSessionTurn(t, r, spawn, conv, "e-1", "first")
+			sendAs(r, conv, "e-2", "1001", "/new")
+			prompt := freshPromptID(t, r, conv)
+			rec := waitForRecord(t, r, conv, "the prompt on the record", func(rec *SessionRecord) bool { return rec.FreshPrompt != nil })
+			rec.FreshPrompt.At = time.Now().Add(-freshPromptTTL - time.Minute)
+			if err := r.g.reg.Put(ctx, rec); err != nil {
+				t.Fatal(err)
+			}
+			if late {
+				sendAs(r, conv, "e-3", "1001", "yes")
+			} else {
+				r.g.reapSession(ctx, rec)
+			}
+			waitFor(t, "the prompt edited to expired", promptEditedTo(r, conv, prompt, noticeFreshExpired))
+			got := waitForRecord(t, r, conv, "the prompt cleared", func(rec *SessionRecord) bool { return rec.FreshPrompt == nil })
+			if got.ContextID != rec.ContextID || len(spawn.deleted()) != 0 {
+				t.Fatalf("an expired /new changed the conversation: %+v deleted=%v", got, spawn.deleted())
+			}
+		})
 	}
 }
 

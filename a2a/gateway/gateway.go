@@ -61,15 +61,120 @@ To have it written up and filed for you, send `+"`/feedback <what happened>`"+` 
 For a usage summary of this install you can paste into a report, send `+"`/feedback summary`"+`.`,
 	chattext.FeedbackTrackerURL, chattext.FeedbackFormURL)
 
-// startFresh ends the conversation's session for "/new" on the session
-// route: with no session task running, it retires the pod (as /session off
-// does) and the record (as the reaper does for an expired one), so the next
-// message mints a fresh record, with a new context and no history for the
-// next pod's primer. It reports whether the record is gone; a running task
-// is refused in one line and nothing changes.
-func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord) bool {
+// promptFresh answers "/new" on the session route by asking first, as the
+// platform front door does: one prompt with a yes and a no, whose asker
+// alone can answer it (answerFresh), kept on the record until it is
+// answered or lapses. A session task running is refused at once, and a
+// second "/new" while a prompt is open points at that one.
+func (g *Gateway) promptFresh(rec *SessionRecord, asker TaskRequester) {
 	if rec.ActiveTask != nil && !rec.ActiveTask.Detached {
 		g.post(rec.Key, noticeFreshWhileRunning)
+		return
+	}
+	if p := rec.FreshPrompt; p != nil {
+		if time.Since(p.At) < freshPromptTTL {
+			g.post(rec.Key, noticeFreshAlreadyAsked)
+			return
+		}
+		g.editLine(rec.Key, p.MessageID, noticeFreshExpired, "")
+	}
+	m := OutMessage{Text: noticeFreshPrompt, Chat: &chatmsg.Message{
+		Schema:   chatmsg.Schema,
+		Headline: noticeFreshPrompt,
+		Choices: []chatmsg.Choice{
+			{Text: "Start fresh", Reply: freshYes, Primary: true},
+			{Text: "Keep this conversation", Reply: freshNo},
+		},
+	}}
+	id, err := g.adapter.PostMessage(rec.Key, m)
+	if err != nil {
+		// A backend that draws no buttons (or refused these) gets the
+		// prompt as text, naming the two answers.
+		id, err = g.adapter.PostMessage(rec.Key, OutMessage{Text: noticeFreshPrompt + " Answer " + freshYes + " or " + freshNo + "."})
+	}
+	if err != nil {
+		g.log.Error("fresh conversation: prompt post failed", "conversation", rec.Key, "err", err)
+		return
+	}
+	rec.FreshPrompt = &FreshPrompt{Requester: asker, At: time.Now().UTC(), MessageID: id}
+}
+
+// freshYes and freshNo answer a "/new" prompt, typed or sent by its buttons.
+const (
+	freshYes = "yes"
+	freshNo  = "no"
+)
+
+// freshAnswer reads a message as an answer to a "/new" prompt: 1 for yes,
+// -1 for no, 0 for anything else.
+func freshAnswer(text string) int {
+	switch chattext.Normalize(text) {
+	case freshYes:
+		return 1
+	case freshNo:
+		return -1
+	}
+	return 0
+}
+
+// answerFresh takes an answer to the open "/new" prompt. A lapsed prompt
+// says so and does nothing; an answer from anyone but the asker is refused
+// and leaves the prompt open; the asker's no keeps the conversation, and
+// their yes starts fresh (startFresh). The prompt is edited to the outcome.
+// It reports whether the record is gone.
+func (g *Gateway) answerFresh(ctx context.Context, rec *SessionRecord, author TaskRequester, yes bool) bool {
+	p := rec.FreshPrompt
+	if time.Since(p.At) >= freshPromptTTL {
+		rec.FreshPrompt = nil
+		g.editLine(rec.Key, p.MessageID, noticeFreshExpired, "")
+		return false
+	}
+	if author != p.Requester {
+		g.post(rec.Key, noticeFreshNotYours)
+		return false
+	}
+	rec.FreshPrompt = nil
+	if !yes {
+		g.editLine(rec.Key, p.MessageID, noticeFreshKept, "")
+		return false
+	}
+	return g.startFresh(ctx, rec, p.MessageID)
+}
+
+// expireFreshPrompt closes a "/new" prompt nobody answered in time (the
+// reaper's pass): the prompt is edited to say so and nothing else changes.
+func (g *Gateway) expireFreshPrompt(ctx context.Context, key string) {
+	l := g.lockSession(key)
+	l.Lock()
+	defer l.Unlock()
+	rec, err := g.reg.Get(ctx, key)
+	if err != nil || rec == nil || rec.FreshPrompt == nil || time.Since(rec.FreshPrompt.At) < freshPromptTTL {
+		return
+	}
+	id := rec.FreshPrompt.MessageID
+	rec.FreshPrompt = nil
+	if err := g.reg.Put(ctx, rec); err != nil {
+		g.log.Warn("fresh conversation: expired prompt not cleared", "conversation", key, "err", err)
+		return
+	}
+	g.editLine(key, id, noticeFreshExpired, "")
+}
+
+// startFresh ends the conversation's session once the "/new" prompt's asker
+// says yes: with no session task running, it retires the pod (as /session
+// off does) and the record (as the reaper does for an expired one), so the
+// next message mints a fresh record, with a new context and no history for
+// the next pod's primer. The prompt at promptID is edited to the outcome. It
+// reports whether the record is gone; a task started meanwhile is refused
+// and nothing changes.
+func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID string) bool {
+	say := func(text string) {
+		if promptID == "" || !g.editLine(rec.Key, promptID, text, "") {
+			g.post(rec.Key, text)
+		}
+	}
+	if rec.ActiveTask != nil && !rec.ActiveTask.Detached {
+		say(noticeFreshWhileRunning)
 		return false
 	}
 	if !g.retireIncarnation(ctx, rec, "new", retireRefusalFresh) {
@@ -77,14 +182,23 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord) bool {
 	}
 	if err := g.reg.DeleteSession(ctx, rec.Key); err != nil {
 		g.log.Error("fresh conversation: session record delete failed", "conversation", rec.Key, "err", err)
-		g.post(rec.Key, noticeFreshFailed)
+		say(noticeFreshFailed)
 		return false
 	}
 	if err := g.reg.DropDoorTasks(ctx, rec); err != nil {
 		g.log.Warn("fresh conversation: door task index cleanup failed", "conversation", rec.Key, "err", err)
 	}
+	// A detached task's routing goes with the record, as the reaper drops it:
+	// its stragglers would find no record to land on.
+	if rec.ActiveTask != nil {
+		_ = g.reg.DropTask(ctx, rec.ActiveTask.TaskID)
+		g.mu.Lock()
+		delete(g.relays, rec.ActiveTask.TaskID)
+		delete(g.taskSessions, rec.ActiveTask.TaskID)
+		g.mu.Unlock()
+	}
 	g.log.Info("fresh conversation", "conversation", rec.Key)
-	g.post(rec.Key, noticeFreshConversation)
+	say(noticeFreshConversation)
 	return true
 }
 
@@ -97,7 +211,17 @@ const (
 	noticeFreshConversation = "🆕 fresh conversation — the next message here starts with no history"
 	noticeFreshWhileRunning = "⚠️ a task is still running — `stop` it first, then `/new`"
 	noticeFreshFailed       = "⚠️ couldn't start a fresh conversation; try `/new` again in a moment"
+	// The prompt "/new" posts first, and what it is edited to.
+	noticeFreshPrompt       = "🆕 start a fresh conversation? The next message here would start with no history."
+	noticeFreshKept         = "↩️ kept this conversation; nothing changed"
+	noticeFreshExpired      = "⌛ `/new` wasn't confirmed within 5 minutes; nothing changed"
+	noticeFreshNotYours     = "ℹ️ only the person who sent `/new` can confirm it"
+	noticeFreshAlreadyAsked = "ℹ️ the `/new` above is still waiting for a yes or no"
 )
+
+// freshPromptTTL is how long a "/new" prompt waits for its asker's answer
+// (noticeFreshExpired names it).
+const freshPromptTTL = 5 * time.Minute
 
 // nothingRunningNotice answers a "stop" in a conversation with no active
 // task. nothingRunningCardNotice is the same answer for a conversation that
@@ -1833,7 +1957,9 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	switch {
 	case parked:
 	case msg.Intent == "" && newCmd && rec.SessionRouted:
-		if g.startFresh(ctx, rec) {
+		g.promptFresh(rec, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)})
+	case msg.Intent == "" && rec.FreshPrompt != nil && freshAnswer(msg.Text) != 0:
+		if g.answerFresh(ctx, rec, TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}, freshAnswer(msg.Text) > 0) {
 			// The record is gone; writing it below would bring it back.
 			return
 		}
