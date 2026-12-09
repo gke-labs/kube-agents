@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -39,25 +40,36 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
-from eval_dashboard.links import GS_SCHEME, SPYGLASS_VIEW, console_url, is_private  # noqa: E402
-
-DEFAULT_LOGS_PREFIX = (
-    "gs://kube-agents-evals-nightly-logs/logs/ci-kube-agents-eval-nightly-slack/"
+from eval_dashboard.collect import SLACK_LANE_PREFIX  # noqa: E402
+from poll_rc_eval_verdict import (  # noqa: E402
+    _NOT_FOUND_PATTERNS,
+    build_dirs,
+    build_url,
 )
+
+DEFAULT_LOGS_PREFIX = SLACK_LANE_PREFIX
 DEFAULT_CASES_FILE = REPO_ROOT / "hack" / "slack-lane" / "cases.txt"
 DEFAULT_REQUIRED_NIGHTS = 3
 DEFAULT_MAX_STALE_HOURS = 48.0
 GCLOUD_TIMEOUT_SECONDS = 60
 SECONDS_PER_HOUR = 3600.0
 
-_NOT_FOUND_MARKERS = ("matched no objects", "no urls matched", "not found")
-
 
 def _build_url(gcs_base: str) -> str:
-    if is_private(gcs_base):
-        return console_url(gcs_base)
-    return SPYGLASS_VIEW + gcs_base.removeprefix(GS_SCHEME).rstrip("/")
+    return build_url(gcs_base) or gcs_base
+
+
+def _is_valid_timestamp(ts: Any) -> bool:
+    """Return True iff ``ts`` is a finite int/float convertible to UTC datetime."""
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool) or not math.isfinite(ts):
+        return False
+    try:
+        datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return False
+    return True
 
 
 def _cell(value: str) -> str:
@@ -114,14 +126,7 @@ def _list_build_dirs(logs_prefix: str) -> list[str]:
         raise RuntimeError(
             f"gcloud storage ls {prefix} failed (exit {proc.returncode}): {proc.stderr.strip()}"
         )
-    dirs = [line.strip() for line in proc.stdout.splitlines() if line.strip().endswith("/")]
-
-    def _sort_key(path: str) -> tuple[int, str]:
-        name = path.rstrip("/").rsplit("/", 1)[-1]
-        return (int(name), name) if name.isdigit() else (-1, name)
-
-    dirs.sort(key=_sort_key, reverse=True)
-    return dirs
+    return [url for _, url in build_dirs(proc.stdout)]
 
 
 def _read_gcs_object(uri: str) -> str | None:
@@ -130,7 +135,7 @@ def _read_gcs_object(uri: str) -> str | None:
     if proc.returncode == 0:
         return proc.stdout
     stderr_lower = proc.stderr.lower()
-    if any(marker in stderr_lower for marker in _NOT_FOUND_MARKERS):
+    if any(pattern in stderr_lower for pattern in _NOT_FOUND_PATTERNS):
         return None
     raise RuntimeError(
         f"gcloud storage cat {uri} failed (exit {proc.returncode}): {proc.stderr.strip()}"
@@ -148,7 +153,7 @@ def _fail_verdict(
         "build_id": build_id,
         "gcs_base": base,
         "url": _build_url(base),
-        "timestamp": ts if isinstance(ts, (int, float)) and not isinstance(ts, bool) else None,
+        "timestamp": ts if _is_valid_timestamp(ts) else None,
         "passed": False,
         "reason": reason,
         "cases": cases or [],
@@ -190,6 +195,13 @@ def evaluate_build(
             base,
             ts,
             f"finished.json passed={finished.get('passed')!r} result={finished.get('result')!r}",
+        )
+    if not _is_valid_timestamp(ts):
+        return _fail_verdict(
+            build_id,
+            base,
+            None,
+            f"finished.json has missing or invalid timestamp={ts!r}",
         )
 
     summary_raw = _read_gcs_object(f"{base}artifacts/slack-lane/summary.jsonl")
@@ -321,10 +333,10 @@ def check_gate(
         )
 
     newest_ts = results[0].get("timestamp")
-    if isinstance(newest_ts, bool) or not isinstance(newest_ts, (int, float)):
+    if not _is_valid_timestamp(newest_ts):
         return (
             False,
-            f"newest finished build {results[0]['build_id']} has no numeric timestamp",
+            f"newest finished build {results[0]['build_id']} has no valid finite timestamp",
             results,
         )
 

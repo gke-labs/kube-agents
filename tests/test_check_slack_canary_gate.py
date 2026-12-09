@@ -466,6 +466,89 @@ class CheckSlackCanaryGateTest(unittest.TestCase):
         self.assertEqual([r["build_id"] for r in results], ["305", "302", "301"])
         self.assertIn("302", msg)
 
+    def test_blocks_when_finished_json_timestamp_is_missing_or_non_finite(self) -> None:
+        for label, bad_finished in (
+            ("missing", json.dumps({"passed": True})),
+            ("null", json.dumps({"timestamp": None, "passed": True})),
+            ("nan", '{"timestamp": NaN, "passed": true}'),
+            ("inf", '{"timestamp": Infinity, "passed": true}'),
+            ("neg_inf", '{"timestamp": -Infinity, "passed": true}'),
+        ):
+            with self.subTest(case=label):
+                # Newest build has bad timestamp: must fail rather than bypass staleness check.
+                dirs = [f"{PREFIX}311/", f"{PREFIX}312/", f"{PREFIX}313/"]
+                objects = {
+                    f"{PREFIX}313/finished.json": bad_finished,
+                    f"{PREFIX}313/artifacts/slack-lane/summary.jsonl": _green_summary(),
+                    f"{PREFIX}312/finished.json": json.dumps(
+                        {"timestamp": NOW - 90000, "passed": True}
+                    ),
+                    f"{PREFIX}312/artifacts/slack-lane/summary.jsonl": _green_summary(),
+                    f"{PREFIX}311/finished.json": json.dumps(
+                        {"timestamp": NOW - 176400, "passed": True}
+                    ),
+                    f"{PREFIX}311/artifacts/slack-lane/summary.jsonl": _green_summary(),
+                }
+                with mock.patch.object(
+                    gate, "_run_gcloud", side_effect=_fake_gcloud(dirs, objects)
+                ):
+                    passed, _, results = gate.check_gate(PREFIX, required_nights=3, now_ts=NOW)
+                self.assertFalse(passed)
+                self.assertFalse(results[0]["passed"])
+                self.assertIn("timestamp", results[0]["reason"])
+
+            with self.subTest(case=f"{label}_older"):
+                # Older build has bad timestamp: must fail rather than skip deduplication.
+                dirs = [f"{PREFIX}321/", f"{PREFIX}322/", f"{PREFIX}323/"]
+                objects = {
+                    f"{PREFIX}323/finished.json": json.dumps(
+                        {"timestamp": NOW - 3600, "passed": True}
+                    ),
+                    f"{PREFIX}323/artifacts/slack-lane/summary.jsonl": _green_summary(),
+                    f"{PREFIX}322/finished.json": bad_finished,
+                    f"{PREFIX}322/artifacts/slack-lane/summary.jsonl": _green_summary(),
+                    f"{PREFIX}321/finished.json": json.dumps(
+                        {"timestamp": NOW - 176400, "passed": True}
+                    ),
+                    f"{PREFIX}321/artifacts/slack-lane/summary.jsonl": _green_summary(),
+                }
+                with mock.patch.object(
+                    gate, "_run_gcloud", side_effect=_fake_gcloud(dirs, objects)
+                ):
+                    passed, _, results = gate.check_gate(PREFIX, required_nights=3, now_ts=NOW)
+                self.assertFalse(passed)
+                self.assertFalse(results[1]["passed"])
+                self.assertIn("timestamp", results[1]["reason"])
+
+    def test_raises_on_unanchored_not_found_stderr_instead_of_skipping_newest(self) -> None:
+        dirs = [f"{PREFIX}331/", f"{PREFIX}332/", f"{PREFIX}333/", f"{PREFIX}334/"]
+        objects = {
+            f"{PREFIX}333/finished.json": json.dumps({"timestamp": NOW - 3600, "passed": True}),
+            f"{PREFIX}333/artifacts/slack-lane/summary.jsonl": _green_summary(),
+        }
+        errors = {f"{PREFIX}334/finished.json": "ERROR: credential file not found"}
+        with mock.patch.object(
+            gate, "_run_gcloud", side_effect=_fake_gcloud(dirs, objects, errors=errors)
+        ):
+            with self.assertRaises(RuntimeError):
+                gate.check_gate(PREFIX, required_nights=3, now_ts=NOW)
+
+    def test_ignores_non_numeric_directories_from_gcs_listing(self) -> None:
+        dirs = [f"{PREFIX}notes/", f"{PREFIX}341/", f"{PREFIX}342/", f"{PREFIX}343/"]
+        objects = {
+            f"{PREFIX}343/finished.json": json.dumps({"timestamp": NOW - 3600, "passed": True}),
+            f"{PREFIX}343/artifacts/slack-lane/summary.jsonl": _green_summary(),
+            f"{PREFIX}342/finished.json": json.dumps({"timestamp": NOW - 90000, "passed": True}),
+            f"{PREFIX}342/artifacts/slack-lane/summary.jsonl": _green_summary(),
+            f"{PREFIX}341/finished.json": json.dumps({"timestamp": NOW - 176400, "passed": True}),
+            f"{PREFIX}341/artifacts/slack-lane/summary.jsonl": _green_summary(),
+        }
+        with mock.patch.object(gate, "_run_gcloud", side_effect=_fake_gcloud(dirs, objects)):
+            passed, msg, results = gate.check_gate(PREFIX, required_nights=3, now_ts=NOW)
+
+        self.assertTrue(passed, msg)
+        self.assertEqual([r["build_id"] for r in results], ["343", "342", "341"])
+
     def test_blocks_when_newest_build_is_stale(self) -> None:
         dirs = [f"{PREFIX}401/", f"{PREFIX}402/", f"{PREFIX}403/"]
         stale = NOW - (50 * 3600)
