@@ -20800,6 +20800,9 @@ class TestPidExhaustion(unittest.TestCase):
             "workloadMetadataConfig": {"mode": "GKE_METADATA"}}}
         windows = {"name": "w", "config": {"machineType": "n2-standard-8", "imageType": "WINDOWS_LTSC_CONTAINERD"}}
         grace = {"name": "g", "config": {"machineType": "a4x-highgpu-4g"}}
+        axion = {"name": "x", "config": {"machineType": "n4a-standard-4"}}
+        gce_metadata = {"name": "m", "config": {"machineType": "n2-standard-8",
+            "workloadMetadataConfig": {"mode": "GCE_METADATA"}}}
         cases = (
             ({"cloud.google.com/machine-family": "n2"}, [pool], 1),
             ({"cloud.google.com/machine-family": "e2"}, [pool], 0),
@@ -20808,10 +20811,13 @@ class TestPidExhaustion(unittest.TestCase):
             ({"cloud.google.com/gke-os-distribution": "cos"}, [pool], 1),
             ({"cloud.google.com/gke-os-distribution": "ubuntu"}, [pool], 0),
             ({"iam.gke.io/gke-metadata-server-enabled": "true"}, [pool], 1),
+            ({"iam.gke.io/gke-metadata-server-enabled": "true"}, [gce_metadata], 0),
             ({"kubernetes.io/os": "windows"}, [windows], 1),
             ({"kubernetes.io/os": "linux"}, [windows], 0),
             ({"kubernetes.io/arch": "arm64"}, [grace], 1),
             ({"kubernetes.io/arch": "amd64"}, [grace], 0),
+            ({"kubernetes.io/arch": "arm64"}, [axion], 1),
+            ({"kubernetes.io/arch": "amd64"}, [axion], 0),
         )
         for selector, pools, expected in cases:
             with self.subTest(selector=selector, pool=pools[0]["name"]):

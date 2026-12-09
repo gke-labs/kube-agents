@@ -1114,12 +1114,13 @@ _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER = (
 # supervisor) on a node pool whose kubelet configuration sets no pod PID limit
 # (`config.kubeletConfig.podPidsLimit` unset, GKE's default). Every process
 # takes one of the node's process IDs; with no pod limit, a container that
-# leaks child processes is held back only by its node. A live test recorded in
-# the case node-pid-pressure-fork-exhaustion took a node to PIDPressure that
-# way, with evictions of unrelated pods, and a pod PID limit on the pool held
-# the same leak inside its pod. `minor`: the template shows a container that
-# can start processes, not a leak, and the excerpt says so. The image's own
-# entrypoint is not read: a container that forks from an entrypoint the
+# leaks child processes is held back only by its node. Live tests recorded in
+# the case node-pid-pressure-fork-exhaustion took a node with no pod PID limit
+# to PIDPressure with leaking pods, with evictions of unrelated pods, and a pod
+# PID limit on the pool held each leak inside its pod. `minor`: the template
+# shows a container that can start processes, not a leak, and the excerpt says
+# so. An image's own entrypoint is read only for the supervisor images the
+# predicate below lists: a container that forks from any other entrypoint the
 # template does not override is not named. Autopilot is not applicable, as for
 # §3.31: the cluster owner manages no node pool there.
 PID_EXHAUSTION_SLUG = "pid-exhaustion"
@@ -1139,10 +1140,11 @@ PID_SHAPE_IMPORT_FAILED_REASON = (
     "This check cleared nothing on this cluster."
 )
 # Node labels GKE sets from fields of the pool listing, so a selector on them is decided by the
-# listing: `kubernetes.io/os` from `config.imageType`, `kubernetes.io/arch` from the machine
-# family, the instance type and machine family from `config.machineType`, Spot and preemptible
-# from `config.spot` and `config.preemptible`, the accelerator from `config.accelerators`, and
-# the zone from the pool's `locations`. A selector key neither these nor any pool's
+# listing: `kubernetes.io/os` and the OS distribution (`cos`, `ubuntu`) from `config.imageType`,
+# `kubernetes.io/arch` from the machine family, the instance type and machine family from
+# `config.machineType`, Spot and preemptible from `config.spot` and `config.preemptible`, the
+# accelerator from `config.accelerators`, the GKE metadata server from
+# `config.workloadMetadataConfig.mode`, and the zone from the pool's `locations`. A selector key neither these nor any pool's
 # `config.labels` decide (a compute class, a label set by a DaemonSet) leaves the workload's
 # pools unknown, and the check names nothing for that workload.
 OS_LABEL_KEYS = ("kubernetes.io/os", "beta.kubernetes.io/os")
@@ -1159,7 +1161,7 @@ OS_WINDOWS = "windows"
 OS_LINUX = "linux"
 ARCH_AMD64_VALUE = "amd64"
 # Arm machine families (Ampere Altra, Axion, NVIDIA Grace); any other family is amd64.
-ARM_MACHINE_FAMILIES = frozenset({"t2a", "c4a", "a4x"})
+ARM_MACHINE_FAMILIES = frozenset({"t2a", "c4a", "n4a", "a4x"})
 OS_DISTRIBUTION_LABEL = "cloud.google.com/gke-os-distribution"
 # `config.imageType` prefix -> the OS distribution label GKE sets.
 OS_DISTRIBUTION_BY_IMAGE_PREFIX = (("COS", "cos"), ("UBUNTU", "ubuntu"))
