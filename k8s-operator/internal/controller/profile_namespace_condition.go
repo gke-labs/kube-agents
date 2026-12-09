@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,7 +24,13 @@ import (
 // before that write in the same pass, and none can fail while the namespace
 // is absent, so a full pass with no failure is a clean one. A pass that parks
 // early (updateStatusDegraded) writes it when that pass failed and otherwise
-// leaves it as it stands, since such a pass never reached most of the sites.
+// leaves it as it stands, since such a pass never reached most of the sites,
+// and a pass that ends in an error writes no status at all. A site behind a
+// gate of its own (kube-proxy's Role apply after a failed read, the served
+// keys only while the probe is up) can be skipped by a full pass, which then
+// clears the condition for that pass and the next failing pass sets it again:
+// one write each way, not a loop. Failures during deletion never surface, as
+// the deletion path writes no status.
 const profileNamespaceConditionType = "ProfileNamespaceReady"
 
 // profileNamespaceMessageMax bounds the condition's message: an API error
@@ -83,7 +90,14 @@ func (f *profileNamespaceFailures) message() string {
 	}
 	msg := f.first
 	if len(msg) > profileNamespaceMessageMax {
-		msg = msg[:profileNamespaceMessageMax] + "..."
+		// Cut on a rune boundary: a cut through a multibyte character is stored
+		// as U+FFFD, so the stored message would never equal this one and every
+		// pass would rewrite the status.
+		cut := profileNamespaceMessageMax
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = msg[:cut] + "..."
 	}
 	if f.count > 1 {
 		msg = fmt.Sprintf("%s (and %d more profile-namespace failures this pass)", msg, f.count-1)
@@ -103,7 +117,8 @@ func profileNamespaceConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg st
 		return !clearClean || existing == nil
 	}
 	return existing != nil && existing.Status == metav1.ConditionFalse &&
-		existing.Reason == reasonProfileNamespaceFailed && existing.Message == msg
+		existing.Reason == reasonProfileNamespaceFailed && existing.Message == msg &&
+		existing.ObservedGeneration == agent.Generation
 }
 
 // setProfileNamespaceCondition writes the condition False with msg when the

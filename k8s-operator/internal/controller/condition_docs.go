@@ -231,8 +231,8 @@ var platformAgentConditionDocs = []conditionDoc{
 	},
 	{
 		Type:    profileNamespaceConditionType,
-		Written: "While a failure confined to the AgentProfile namespace (`<namespace>-profiles`) keeps happening: a refused fence, quota or key write, a refused delete, or a failed read there.",
-		Meaning: "`status: False`, `Reason: ProfileNamespaceFailed`, with the pass's first failure (and how many more it had) as the message, beside the `ProfileNamespaceFailed` Warning event each failure writes. The profile namespace is optional, so the agent's own namespace carries on; profile workers may not run until it clears. Fix what refused the operator there (RBAC, an admission policy, a quota). Removed by the next full reconcile pass that hits no such failure; a pass that parks early leaves it as it stands.",
+		Written: "While a failure confined to the AgentProfile namespace (`<namespace>-profiles`) keeps happening: a refused fence, quota or key write, a refused delete, or a failed read",
+		Meaning: "`status: False`, `Reason: ProfileNamespaceFailed`, with the pass's first failure (and how many more it had) as the message, beside the `ProfileNamespaceFailed` Warning event each failure writes. The profile namespace is optional, so the agent's own namespace carries on; profile workers may not run until it clears. Fix what refused the operator there (RBAC, an admission policy, a quota). Removed by the next full reconcile pass that hits no such failure; a pass that parks early, or ends in an error, leaves it as it stands. Failures while the PlatformAgent is being deleted don't surface here.",
 	},
 	{
 		Type:    hostPathDroppedConditionType,

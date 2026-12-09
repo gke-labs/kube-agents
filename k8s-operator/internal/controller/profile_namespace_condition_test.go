@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -129,6 +130,14 @@ func TestTheConditionMessageIsTheFirstFailureAndACount(t *testing.T) {
 		t.Errorf("a long failure gives a message of %d bytes; want it cut to %d plus an ellipsis", len(got), profileNamespaceMessageMax)
 	}
 
+	// A multibyte character across the cut is not split: a split one would be
+	// stored as U+FFFD and never compare equal, rewriting the status every pass.
+	multi := profileNamespaceFailuresFrom(withProfileNamespaceFailures(context.Background()))
+	multi.add(strings.Repeat("x", profileNamespaceMessageMax-1) + "é" + strings.Repeat("y", 10))
+	if got := multi.message(); !utf8.ValidString(got) || got != strings.Repeat("x", profileNamespaceMessageMax-1)+"..." {
+		t.Errorf("a cut through a multibyte character gives %q (valid UTF-8: %v); want the cut before it", got[len(got)-8:], utf8.ValidString(got))
+	}
+
 	// Outside Reconcile there is no collector, and adding to it is a no-op.
 	var none *profileNamespaceFailures = profileNamespaceFailuresFrom(context.Background())
 	none.add("ignored")
@@ -171,5 +180,14 @@ func TestAParkWritesAFailureButNeverClearsOne(t *testing.T) {
 	setProfileNamespaceCondition(agent, msg, true, now)
 	if profileNamespaceConditionCurrent(agent, msg+" again", false) {
 		t.Error("a different failure reads as current")
+	}
+
+	// A spec edit with the same failure refreshes the condition's generation.
+	if !profileNamespaceConditionCurrent(agent, msg, false) {
+		t.Fatal("the condition just written is not current")
+	}
+	agent.Generation++
+	if profileNamespaceConditionCurrent(agent, msg, false) {
+		t.Error("a condition from an older generation reads as current")
 	}
 }
