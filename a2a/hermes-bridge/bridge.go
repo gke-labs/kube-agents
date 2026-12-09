@@ -684,7 +684,7 @@ func busRefused(err error) bool {
 // meanwhile: the agent's own API serves without the bus, and the
 // PlatformAgent's BusProvisioned condition says the bus is not there yet.
 func (b *Bridge) waitForBus(ctx context.Context) error {
-	wait := busWaitStart
+	wait := min(busWaitStart, b.cfg.BusWaitMax)
 	start := time.Now()
 	for attempt := 1; ; attempt++ {
 		err := b.connectBus(ctx)
