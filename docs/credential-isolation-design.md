@@ -1082,8 +1082,8 @@ Consequences:
   split over lines, the shared module's wrapped-token pass runs
   (`AuditRedactor._redact_wrapped_tokens`, applied by
   `deploy/docker/patches/credential_redaction.py` whenever Hermes masks). So a
-  token wrapped once past a line break goes whole there too; one wrapped
-  across three or more lines can still keep its last line (#8321).
+  token wrapped past line breaks goes whole there too, across any number of
+  lines.
   The same redaction, on every string value and object key of the JSON
   answer, applies to these roles' MCP relay replies, their audit-report reads
   and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
