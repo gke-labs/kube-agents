@@ -37,6 +37,8 @@ class _Kubectl:
     old pods before the restart, and a failure injected at a named step."""
 
     holders: list[str] = field(default_factory=lambda: ["gw-old-a", "gw-old-a", "gw-new-x"])
+    #: The pods the selector matches once the rollout has started.
+    pods_after: list[str] = field(default_factory=lambda: ["gw-new-x", "gw-new-y"])
     no_lease: bool = False
     fail: str = ""
     raise_timeout: str = ""
@@ -58,7 +60,8 @@ class _Kubectl:
         if args[:2] == ["get", "deployment"]:
             return _done('{"app.kubernetes.io/component":"a2a-gateway","app.kubernetes.io/instance":"platform-agent"}')
         if args[:2] == ["get", "pods"]:
-            return _done(" ".join(OLD))
+            rolled = any(call[:2] == ["rollout", "restart"] for call in self.calls)
+            return _done(" ".join(self.pods_after if rolled else OLD))
         return _done()
 
 
@@ -120,6 +123,13 @@ def test_a_kubectl_that_times_out_fails_the_restart():
 def test_a_lease_read_that_fails_other_than_not_found_fails_the_restart():
     with pytest.raises(gateway_restart.RestartFailed, match="reading lease"):
         _restart(_Kubectl(fail="get lease"))
+
+
+def test_a_lease_holder_that_is_not_one_of_the_deployments_pods_is_not_taken():
+    # A Lease holder is a string anyone who can write the Lease sets.
+    kubectl = _Kubectl(holders=["gw-old-a", "somebody-else"])
+    with pytest.raises(gateway_restart.RestartFailed, match="still held by somebody-else"):
+        _restart(kubectl, lease_timeout=10)
 
 
 def test_an_install_with_no_lease_needs_only_the_rollout():

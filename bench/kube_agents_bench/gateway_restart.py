@@ -138,7 +138,8 @@ def restart(
         deadline = clock() + lease_timeout
         while True:
             holder_after = _holder(kubectl, lease) or ""
-            if holder_after and holder_after not in pods_before:
+            # A new pod, and one of the Deployment's own: a Lease holder is a string anyone who can write the Lease sets.
+            if holder_after and holder_after not in pods_before and holder_after in _pods(kubectl, deployment):
                 break
             if clock() >= deadline:
                 raise RestartFailed(

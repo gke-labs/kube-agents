@@ -123,6 +123,8 @@ _REQUIRED_FIELDS = ("reply", "fact1", "fact2")
 _SOURCES = ("report", "opening")
 #: The one value ``restart:`` takes.
 RESTART_GATEWAY = "gateway"
+#: How a reply with ``opening:`` starts: a session turn on a platform-default install.
+SESSION_PREFIX = "/session"
 #: The trajectory entries the run writes.
 PLANTED_ENTRY = "harness_report_planted"
 REPLY_ENTRY = "harness_planted_reply"
@@ -284,6 +286,9 @@ def parse(prompt: str) -> Planted | None:
         raise ValueError(f"{DIRECTIVE}: restart takes {RESTART_GATEWAY!r} only, not {fields['restart']!r}")
     if "restart" in fields and "report" in fields:
         raise ValueError(f"{DIRECTIVE}: a planted report is never stored, so it cannot outlive a restart; use opening")
+    if "opening" in fields and not fields["reply"].startswith(SESSION_PREFIX):
+        # On a platform-default install the reply has to land on a fresh session pod.
+        raise ValueError(f"{DIRECTIVE}: with opening, the reply starts {SESSION_PREFIX!r} so it lands on a fresh session")
     planted = Planted(**fields)
     if carries(planted.fact1, planted.fact2) or carries(planted.fact2, planted.fact1):
         raise ValueError(f"{DIRECTIVE}: fact1 and fact2 overlap, so one stated fact would pass both")
