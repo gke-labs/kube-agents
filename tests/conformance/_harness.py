@@ -823,7 +823,18 @@ SOURCES: dict[str, Source] = {
     # ask becomes the reserved artifact on the bus.
     "a2a_worker_adapter": Source(
         "a2a/worker-adapter/adapter.go",
-        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart("),
+        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts("),
+    ),
+    # A delegated child's verbatim collector record (#5620) and the parent's
+    # saved copy of a child's end (#8359): C1's "a child's verbatim record
+    # reaches its parent only through the scrub".
+    "a2a_worker_adapter_verbatim": Source(
+        "a2a/worker-adapter/verbatimresult.go",
+        ("func (c *verbatimCapture) compose(", "func (c *verbatimCapture) ended("),
+    ),
+    "a2a_worker_adapter_delegationfiles": Source(
+        "a2a/worker-adapter/delegationfiles.go",
+        ("func (w *childWait) saveResults(", "func writeDelegationFile("),
     ),
     # The worker-adapter's own share of the delegate-request check: the
     # length cap, read through the shared constant rather than a hand-copied

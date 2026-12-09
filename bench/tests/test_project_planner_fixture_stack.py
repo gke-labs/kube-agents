@@ -23,6 +23,7 @@ import json
 import re
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 from pathlib import Path
 
@@ -196,6 +197,16 @@ def test_teardown_removes_the_lessons_and_branches_and_leaves_other_files():
     assert [b for b in github.files if b.startswith(plant.SEED_BRANCH_PREFIX)] == []
 
 
+def test_teardown_leaves_a_file_at_its_own_path_that_does_not_carry_its_label():
+    # A team that wrote its own record at one of the stack's lesson paths keeps it.
+    theirs = "---\ntype: lesson\n---\nsomeone's record\n"
+    path = plant.lesson_path(plant.FIX_LESSON_ID)
+    github = FakeGitHub(files={path: theirs})
+    stack(github).teardown()
+    assert lessons(github) == {path: theirs}
+    assert not [w for w in github.writes if w[0] == "DELETE" and w[1].startswith("/contents/")]
+
+
 def test_a_failed_plant_cleans_up_what_it_wrote():
     github = FakeGitHub(fail={("PUT", f"/contents/{plant.lesson_path(plant.UNSEEN_LESSON_ID)}")})
     with pytest.raises(RuntimeError):
@@ -303,3 +314,139 @@ def test_the_state_file_reaches_the_plant_on_apply_and_destroy(monkeypatch):
     assert re.search(r"PLANNER_EVAL_STATE_FILE\s*=\s*self\.triggers\.PLANNER_EVAL_STATE_FILE", main_tf)
     monkeypatch.setenv("PLANNER_EVAL_STATE_FILE", "/tmp/somewhere.json")
     assert plant.Settings.from_env().state_file == "/tmp/somewhere.json"
+
+
+class FakeOpener:
+    """urlopen's stand-in: each call takes the next answer, (status, headers, body)."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.calls = 0
+
+    def __call__(self, request, timeout):
+        import contextlib
+        import io
+
+        self.calls += 1
+        status, headers, body = self.answers.pop(0)
+        if status >= 400:
+            raise urllib.error.HTTPError(request.full_url, status, "refused", headers, io.BytesIO(body.encode()))
+
+        @contextlib.contextmanager
+        def response():
+            class Answer:
+                pass
+
+            answer = Answer()
+            answer.status = status
+            answer.read = lambda: body.encode()
+            yield answer
+
+        return response()
+
+
+def http_with(answers, now=1000.0):
+    slept = []
+    opener = FakeOpener(answers)
+    call = plant.github_http(lambda: "token", sleep=slept.append, clock=lambda: now, opener=opener)
+    return call, slept, opener
+
+
+def test_a_spent_hourly_limit_waits_until_it_resets():
+    call, slept, _ = http_with([(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1030"}, ""), (200, {}, "{}")])
+    assert call("POST", "/repos/o/r/pulls", {}) == (200, {})
+    assert slept == [31]
+
+
+def test_a_429_waits_what_retry_after_asks():
+    call, slept, _ = http_with([(429, {"Retry-After": "7"}, ""), (201, {}, "{}")])
+    assert call("PUT", "/repos/o/r/contents/x", {})[0] == 201
+    assert slept == [7]
+
+
+def test_a_403_marked_only_in_its_message_waits_the_default():
+    body = '{"message": "You have exceeded a secondary rate limit."}'
+    call, slept, _ = http_with([(403, {}, body), (200, {}, "{}")])
+    assert call("GET", "/repos/o/r", None)[0] == 200
+    assert slept == [plant.RATE_LIMIT_DEFAULT_WAIT_S]
+
+
+def test_a_403_that_is_a_permission_is_not_retried():
+    call, slept, opener = http_with([(403, {}, '{"message": "Resource not accessible by integration"}')])
+    assert call("POST", "/repos/o/r/pulls", {})[0] == 403
+    assert (slept, opener.calls) == ([], 1)
+
+
+def test_rate_limit_waiting_stops_at_the_budget_and_raises():
+    limited = (429, {"Retry-After": "120"}, "")
+    call, slept, _ = http_with([limited] * 10)
+    with pytest.raises(RuntimeError, match="rate limit"):
+        call("POST", "/repos/o/r/pulls", {})
+    assert sum(slept) == plant.RATE_LIMIT_BUDGET_S
+    assert max(slept) <= plant.RATE_LIMIT_SLICE_S
+
+
+def test_the_budget_is_shared_across_calls():
+    limited = (429, {"Retry-After": "120"}, "")
+    call, slept, _ = http_with([limited, limited, (200, {}, "{}"), limited, limited])
+    assert call("GET", "/repos/o/r", None)[0] == 200
+    with pytest.raises(RuntimeError, match="rate limit"):
+        call("GET", "/repos/o/r", None)
+    assert sum(slept) == plant.RATE_LIMIT_BUDGET_S
+
+
+def test_a_server_error_is_still_tried_three_more_times_and_then_answered():
+    call, slept, _ = http_with([(502, {}, "")] * 4)
+    assert call("GET", "/repos/o/r", None)[0] == 502
+    assert slept == list(plant.RETRY_DELAYS_S)
+
+
+def test_a_secondary_limit_with_hourly_budget_left_waits_the_default_not_the_reset():
+    headers = {"X-RateLimit-Remaining": "4200", "X-RateLimit-Reset": "4000"}
+    call, slept, _ = http_with([(403, headers, '{"message": "secondary rate limit"}'), (200, {}, "{}")])
+    assert call("GET", "/repos/o/r", None)[0] == 200
+    assert slept == [plant.RATE_LIMIT_DEFAULT_WAIT_S]
+
+
+def test_one_wait_is_at_most_a_slice_whatever_github_asks():
+    call, slept, _ = http_with([(429, {"Retry-After": "3600"}, ""), (200, {}, "{}")])
+    assert call("GET", "/repos/o/r", None)[0] == 200
+    assert slept == [plant.RATE_LIMIT_SLICE_S]
+
+
+class TruncatedBody:
+    """An error body the connection dropped mid-read."""
+
+    def read(self, *_args):
+        import http.client
+
+        raise http.client.IncompleteRead(b"par", 40)
+
+    def close(self):
+        pass
+
+
+def test_an_error_body_cut_short_keeps_its_status_and_a_server_error_is_still_retried():
+    answers = [502, 200]
+    slept = []
+
+    def opener(request, timeout):
+        status = answers.pop(0)
+        if status == 502:
+            raise urllib.error.HTTPError(request.full_url, 502, "bad gateway", {}, TruncatedBody())
+        return FakeOpener([(200, {}, "{}")])(request, timeout)
+
+    call = plant.github_http(lambda: "token", sleep=slept.append, clock=lambda: 0.0, opener=opener)
+    assert call("GET", "/repos/o/r", None) == (200, {})
+    assert slept == [plant.RETRY_DELAYS_S[0]]
+
+
+def test_rate_limit_headers_are_read_whatever_their_case():
+    import email.message
+
+    headers = email.message.Message()
+    headers["x-ratelimit-remaining"] = "0"
+    headers["x-ratelimit-reset"] = "1045"
+    call, slept, _ = http_with([(403, headers, ""), (200, {}, "{}")])
+    assert call("GET", "/repos/o/r", None)[0] == 200
+    assert slept == [46]

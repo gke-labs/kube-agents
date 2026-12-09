@@ -35,6 +35,7 @@ _CALL_SITES = (
     "check_go_directive a2a/Dockerfile.worker GOLANG_VERSION a2a/go.mod",
     "check_go_directive a2a/Dockerfile.worker GOLANG_VERSION hack/licenses/go.mod",
     "check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod",
+    "check_go_directive a2a/Dockerfile.tools GOLANG_VERSION a2a/go.mod",
 )
 
 # What the check requires of the builder stage besides the ARG default, and

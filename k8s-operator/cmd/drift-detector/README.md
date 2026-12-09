@@ -200,6 +200,11 @@ differently at each:
   Only the switch is written on every reconcile. The other seven appear when it is on, so that
   an install that will never run the detector does not carry the harness triple twice under a
   second set of names.
+- The switch is written `false` when `enabled: true` is set but `spec.harness` lacks its
+  `projectId`, `location` or `clusterName`, or gives the project as a number: the detector would
+  exit on every start. The operator then writes a `DriftDetectorNotStarted` Warning Event on the
+  `PlatformAgent` naming the fields to fix (`kubectl describe platformagent <name>`), because the
+  entrypoint's disabled branch is silent for the ordinary off state and cannot tell the two apart.
 - At startup the detector sets the Go runtime's soft memory limit to a quarter of
   `DRIFT_DETECTOR_MEMORY_LIMIT_BYTES`. The event watcher takes half of the same limit, and the API
   authenticator and the audit-report store listener share the remaining quarter. An explicit
