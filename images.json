@@ -411,7 +411,7 @@
       "tag": "trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
       "buildArg": "DEBIAN_IMAGE",
       "pulledBy": "agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage.",
-      "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image. Also the runtime base of the session worker image, which installs python3, jq, git and kubectl on it and creates the worker's user."
+      "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image. Each of those builds upgrades the base's packages from the Debian archive, so a built image holds the security updates published since this pin. Also the runtime base of the session worker image, which installs python3, jq, git and kubectl on it and creates the worker's user."
     }
   ]
 }

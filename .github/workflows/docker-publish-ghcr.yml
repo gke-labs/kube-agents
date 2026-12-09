@@ -263,6 +263,11 @@ jobs:
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/agent-sandbox:${{ github.sha }}
 
+      # The two plugin images and the four persona images below upgrade the
+      # Debian base's packages in a RUN whose text never changes, so none of
+      # these steps takes cache-from or cache-to: a cached layer would hold the
+      # packages of the day it was first built
+      # (tests/test_persona_plugin_upgrade_not_cached.py).
       - name: Build and Push Pubsub Platform Plugin
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build-pubsub-platform

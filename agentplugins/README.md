@@ -37,8 +37,8 @@ establishes. Everything after that point is idempotent.
 
 ## Images
 
-A plugin image is built on `debian:trixie-slim` (pinned by immutable multi-arch digest in `images.json`)
-plus a COPY of the plugin files. The Debian base provides the userland (`/bin/sh`,
+A plugin image is built on `debian:trixie-slim` (pinned by immutable multi-arch digest in `images.json`),
+with that base's Debian packages upgraded and then a COPY of the plugin files. The Debian base provides the userland (`/bin/sh`,
 `cp`, `ls`) required by the staging init container on clusters where native `ImageVolumeSource`
 is unsupported (such as GKE Autopilot, where GKE Warden restricts raw image volume mounts). The
 builder (Docker, or crane appending the plugin directory layer onto `debian:trixie-slim` to create a
@@ -47,10 +47,22 @@ installers. Nothing here submits a Cloud Build: that needs the API, the billing 
 Cloud Build will accept for quota, none of which a laptop reliably has, and the installers have to
 work there.
 
+The two builders ship the same plugin files, and not the same Debian packages. The upgrade is
+a `RUN` in the `Dockerfile`, which takes the security updates Debian has published since the
+pinned base was built. Docker runs it, without its build cache, so the packages are those of
+the day of the build. crane cannot run a command: its image is the plugin layer on the base as
+pinned, and the installer prints a note that says so. The plugin loads the same from either;
+the difference is what an image scanner reports. The content tag does not record the builder,
+and a content tag that is already published is not rebuilt, so the first builder to publish a
+tag decides which image it names. To replace a crane-built image with a Docker-built one, set
+`IMAGE_BUILDER=docker` and a new `PLUGIN_IMAGE_TAG`. A published image also keeps the packages
+of its build day until the plugin's source changes: the release images are rebuilt with every
+release, a locally built one is not.
+
 | Variable           | Default                                                    | What it changes                                       |
 | ------------------ | ---------------------------------------------------------- | ----------------------------------------------------- |
 | `PLUGIN_IMAGE`     | unset                                                      | Install this exact reference; skip the build          |
-| `IMAGE_BUILDER`    | `auto` — `docker` when a daemon answers, otherwise `crane` | How the layer is produced                             |
+| `IMAGE_BUILDER`    | `auto` — `docker` when a daemon answers, otherwise `crane` | How the image is produced; only `docker` upgrades     |
 | `CRANE_BIN`        | `crane`                                                    | Where crane lives                                     |
 | `TARGET_PLATFORM`  | `linux/amd64`                                              | The platform stamped on the image                     |
 | `AR_LOCATION`      | the agent image's, else `$REGION`, else `us-central1`      | Artifact Registry location                            |
@@ -162,7 +174,8 @@ renders an `AgentPlugin`, a `Dockerfile` over the files the agent loads, and an
   `<plugin>:<skill>` and does not resolve anywhere else. See
   [the AgentPlugin CRD reference](../docs/site/src/content/docs/operator/agentplugin-crd.md).
 - **`make images-check` fences the `Dockerfile`.** After comment and blank lines it must be
-  exactly `FROM <the debian reference images.json pins>` and `COPY <src> /`, and
-  `hack/check-image-inventory.sh` needs a `check_literal_from` line for it beside the existing
-  two, naming the inventory entry and the `COPY` source. The check fails, naming the file, for a
-  plugin `Dockerfile` that has no such line.
+  exactly three lines: `FROM <the debian reference images.json pins>`, the upgrade `RUN` copied
+  byte for byte from an existing plugin (`DEBIAN_UPGRADE_RUN` in the script), and
+  `COPY <src> /`. `hack/check-image-inventory.sh` needs a `check_literal_from` line for it
+  beside the existing two, naming the inventory entry and the `COPY` source. The check fails,
+  naming the file, for a plugin `Dockerfile` that has no such line.

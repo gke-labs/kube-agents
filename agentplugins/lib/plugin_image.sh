@@ -8,7 +8,14 @@
 # and a local build is the point:
 #
 #   docker  builds the plugin's own Dockerfile and pushes it. Validates the Dockerfile.
-#   crane   assembles the same layer and pushes it. No daemon, no Dockerfile.
+#   crane   assembles the same plugin layer and pushes it. No daemon, no Dockerfile.
+#
+# The two ship the same plugin files and not the same image. The Dockerfile upgrades the
+# base's Debian packages before it copies the tree (the RUN that hack/check-image-inventory.sh
+# holds), and only docker can run it: crane appends the plugin layer onto the pinned base as
+# it is, so its image has the packages of the day that base was built. The plugin loads the
+# same from either. plugin_image_crane_publish says which one was built, and
+# IMAGE_BUILDER=docker is how to get the other.
 #
 # `gcloud builds submit` is deliberately not one of the options. Cloud Build rejects some
 # corporate credentials for its own quota (`ACCESS_TOKEN_TYPE_UNSUPPORTED` on
@@ -881,20 +888,30 @@ plugin_image_stage() {
 # The context is the staged copy rather than plugin_dir itself, so the modes in the image
 # are the ones plugin_image_stage sets. The Dockerfile and .dockerignore are copied along
 # with everything else, so every COPY path in the Dockerfile still resolves unchanged.
+#
+# --no-cache because the Dockerfile's upgrade step reads the Debian archive: its text never
+# changes, so a daemon that has built a plugin before would answer it from the layer it
+# kept, with the packages of that day, however old. The build is one small RUN and a COPY.
 plugin_image_docker_publish() {
     local plugin_dir="$1" image="$2" ctx="$3/context"
 
     plugin_image_stage "$plugin_dir" "$plugin_dir" "$ctx" || return 1
-    docker build --platform "$PLUGIN_TARGET_PLATFORM" \
+    docker build --no-cache --platform "$PLUGIN_TARGET_PLATFORM" \
         -t "$image" -f "${ctx}/Dockerfile" "$ctx" || return 1
     docker push "$image" || return 1
 }
 
-# Assemble the same image with crane and push it without requiring a Docker daemon.
+# Assemble the image with crane and push it without requiring a Docker daemon: the same
+# plugin layer `docker build` makes, on the Dockerfile's base as the registry has it.
+#
+# Not the same image when the Dockerfile has a RUN. crane cannot run one, so the step that
+# upgrades the base's Debian packages is skipped and the image carries the pinned base's
+# packages. That is said in the install log, where the person who chose the builder (or got
+# it by having no Docker daemon) reads it, and not only here.
 plugin_image_crane_publish() {
     local plugin_dir="$1" src_dir="$2" image="$3"
     local root="$4/root" layer="$4/layer.tar" staging="$3.staging"
-    local base_image="" has_files_copy=0 line=""
+    local base_image="" has_files_copy=0 has_run=0 line=""
 
     if [ -f "${plugin_dir}/Dockerfile" ]; then
         while IFS= read -r line || [ -n "$line" ]; do
@@ -908,8 +925,20 @@ plugin_image_crane_publish() {
                 COPY\ *\ /files*|copy\ *\ /files*)
                     has_files_copy=1
                     ;;
+                RUN\ *|run\ *)
+                    has_run=1
+                    ;;
             esac
         done <"${plugin_dir}/Dockerfile"
+    fi
+    if [ "$has_run" = "1" ]; then
+        printf '%s\n' \
+            "  NOTE: crane cannot run the Dockerfile's RUN step, which upgrades the base image's" \
+            "        Debian packages. This image has the plugin's files on the base as pinned," \
+            "        without the security updates published since. The plugin loads the same." \
+            "        For the upgraded packages, start Docker and install again with" \
+            "        IMAGE_BUILDER=docker and PLUGIN_IMAGE_TAG set to a new tag: the content" \
+            "        tag now names this image, and a content tag that exists is not rebuilt."
     fi
 
     plugin_image_stage "$plugin_dir" "$src_dir" "$root" || return 1

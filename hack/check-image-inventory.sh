@@ -24,6 +24,15 @@ readonly GOTOOLCHAIN_PIN='ENV GOTOOLCHAIN=local'
 # Where the agent plugins live; every <plugin>/Dockerfile under it must go
 # through check_literal_from, which check_plugin_dockerfiles_are_fenced enforces.
 readonly PLUGIN_DIR=agentplugins
+# The one RUN a plugin or persona Dockerfile holds, between its FROM and its
+# COPY (check_literal_from compares the line to this, byte for byte). The base
+# is pinned by digest, so without it the image keeps the packages of the day
+# that base was built until the pin moves; with it a build takes what Debian
+# has published since. `upgrade` installs no new package and so leaves out an
+# update that needs one: the two tests after it fail the build if a package is
+# on hold or was kept back.
+# shellcheck disable=SC2016 # the text of a Dockerfile line, not expanded here
+readonly DEBIAN_UPGRADE_RUN='RUN apt-get update && apt-get upgrade -y --no-install-recommends && test -z "$(apt-mark showhold)" && if apt-get -s dist-upgrade | grep "^Inst" >&2; then echo "the upgrade kept a package back" >&2; exit 1; fi && rm -rf /var/lib/apt/lists/*'
 MIRROR=registry.example.invalid/mirror
 
 # The Terraform variable that picks the cert-manager chart version the
@@ -243,14 +252,28 @@ check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 # The agent plugin images pin their base with a literal `FROM repo:tag@digest`
 # rather than an ARG pair, so the ARG check above never reaches them. This
 # fence does not parse Dockerfiles and carries no grammar of its own: a plugin
-# Dockerfile is exactly `FROM <ref>` plus `COPY <src> /` (the shape both
-# builders read alike -- `docker build`, and the crane reader in
-# agentplugins/lib/plugin_image.sh, which takes the first word after `FROM`
-# as the base and stages the tree at `/`), so once comment and blank lines are
-# dropped the remainder must be exactly those two lines, byte for byte, with
-# the FROM reference normalised and compared to the inventory. Anything else
+# Dockerfile is exactly `FROM <ref>`, the upgrade line DEBIAN_UPGRADE_RUN and
+# `COPY <src> /`, so once comment and blank lines are dropped the remainder
+# must be exactly those three lines, byte for byte, with the FROM reference
+# normalised and compared to the inventory.
+#
+# Two builders read the file, and they do not build the same image.
+# `docker build` runs all three lines. The crane reader in
+# agentplugins/lib/plugin_image.sh, which a plugin installer falls back to
+# where no Docker daemon answers, cannot run a command: it takes the first
+# word after `FROM` as the base, stages the tree at `/`, and skips the RUN, so
+# its image has the payload of a docker build on the Debian packages of the
+# pinned base, not upgraded (it says so when it builds). The FROM and the COPY
+# are still the lines both read alike, which is why their shape is fixed. The
+# RUN is fixed so that a line which does anything else to the image (removes a
+# file, adds one, fetches something) cannot pass as the upgrade, and so that
+# every image here has the same one: the layer it makes is then one layer,
+# shared by all of them in a build that runs them together.
+#
+# Anything else
 # -- an indented or lowercase keyword, an empty reference, a flag, a tab, a
-# CR, a stage name, a continuation, a second stage, a RUN, a heredoc, another
+# CR, a stage name, a continuation, a second stage, a missing, altered, moved
+# or second RUN, a heredoc, another
 # COPY destination than the call names (the fourth argument, `/` by default;
 # a persona image's is `/files/`) --
 # fails closed with the expected lines and the lines found, printed through
@@ -266,7 +289,7 @@ check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 # comment to Docker and to this fence alike.
 check_literal_from() {
   local name=$1 dockerfile=$2 src=$3 dest=${4:-/}
-  local want body other first second ref got
+  local want body other first second third ref got
   fenced_plugin_dockerfiles="${fenced_plugin_dockerfiles:-}$dockerfile"$'\n'
   want="$(normalise "$(repo_of "$name")"):$(pin_of "$name")"
   other="$(sed -n -e '/^[[:blank:]]*#/!q' -e '/^[[:blank:]]*#.*=/p' "$dockerfile" | head -n1)"
@@ -277,12 +300,13 @@ check_literal_from() {
   body="$(sed -e '/^[[:blank:]]*#/d' -e '/^[[:blank:]]*$/d' "$dockerfile")"
   first="$(printf '%s\n' "$body" | sed -n '1p')"
   second="$(printf '%s\n' "$body" | sed -n '2p')"
+  third="$(printf '%s\n' "$body" | sed -n '3p')"
   ref="${first#FROM }"
   got="$(normalise "$ref")"
-  if [ "$(printf '%s\n' "$body" | wc -l | tr -d ' ')" != 2 ] || [ "$ref" = "$first" ] || [ -z "$got" ] ||
-    [ "$ref" != "${ref%% *}" ] || [ "$second" != "COPY $src $dest" ] ||
+  if [ "$(printf '%s\n' "$body" | wc -l | tr -d ' ')" != 3 ] || [ "$ref" = "$first" ] || [ -z "$got" ] ||
+    [ "$ref" != "${ref%% *}" ] || [ "$second" != "$DEBIAN_UPGRADE_RUN" ] || [ "$third" != "COPY $src $dest" ] ||
     LC_ALL=C grep -q '[^[:print:]]' <<<"$body"; then
-    fail "$dockerfile: after comment and blank lines, a plugin or persona Dockerfile must be exactly two lines, 'FROM <ref>' (one space, nothing after the reference) and 'COPY $src $dest', the shape docker build and the crane reader in agentplugins/lib/plugin_image.sh read alike; found: $(printf '%s\n' "$body" | LC_ALL=C cat -vet | tr '\n' ' ')"
+    fail "$dockerfile: after comment and blank lines, a plugin or persona Dockerfile must be exactly three lines: 'FROM <ref>' (one space, nothing after the reference), the upgrade line '$DEBIAN_UPGRADE_RUN' (DEBIAN_UPGRADE_RUN in hack/check-image-inventory.sh, byte for byte) and 'COPY $src $dest'. docker build runs all three; the crane reader in agentplugins/lib/plugin_image.sh reads the FROM and the COPY and cannot run the upgrade; found: $(printf '%s\n' "$body" | LC_ALL=C cat -vet | tr '\n' ' ')"
     return
   fi
   [ "$got" = "$want" ] ||
@@ -291,7 +315,7 @@ check_literal_from() {
 
 check_literal_from debian agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/
 check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile files/
-# A persona image has the same two-line shape, with the persona directory as
+# A persona image has the same three-line shape, with the persona directory as
 # its build context and the payload under /files, where profilepod mounts it.
 check_literal_from debian a2a/Dockerfile.persona-cluster . /files/
 check_literal_from debian a2a/Dockerfile.persona-tse . /files/
