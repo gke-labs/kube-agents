@@ -1,6 +1,6 @@
 # Reaching the Consoles Through an Internal Gateway
 
-**Status:** proposed for review. Nothing in this document is built.
+**Status:** The web console part (step 2 of [What ships, in order](#what-ships-in-order)) is built; the A2A console part (step 3) is not. The sections below describe the consoles as they were before either step.
 
 ## Summary
 
@@ -349,6 +349,16 @@ the rule has already admitted. So a range is a weaker protection than the one pr
 Supporting these ingress gateways, with stricter conditions of their own, is follow-up work, and
 the docs state the limit.
 
+A GKE Gateway with Identity-Aware Proxy (IAP) is the first candidate for that follow-up. GKE lists
+IAP for every GatewayClass, the internal `gke-l7-rilb` included, and IAP hands the backend a signed
+token (`x-goog-iap-jwt-assertion`, `ES256`, issuer `https://cloud.google.com/iap`) whose audience
+names the backend service, which is what [`identityToken`](#checking-the-ingress-gateways-signed-login-token-identitytoken)
+checks. With that check required, another load balancer in the same proxy-only subnet could still
+connect to the console, but it could not present a token for this backend's audience, so the
+shared range would no longer decide who is served. This version still leaves it out for two
+reasons: the peer rule would need the address range this design declines to render, tied to a
+required `identityToken`, and no such Gateway was tried.
+
 The report's ingress gateway, an Istio ingress gateway Deployment, is covered.
 
 What was tried is GKE Dataplane V2, with and without Istio sidecars. Other dataplanes and meshes
@@ -454,7 +464,9 @@ while the block is set, and port-forward access to that console stops for as lon
 How each server takes the list:
 
 - **Web console.** A new env on the Deployment carries the list. `requireLocalHost` applies the two
-  rules above. `/healthz` keeps answering any host. The 403 text, which today says the console
+  rules above. `/healthz` keeps answering any host, and so does the readiness path the block adds:
+  the kubelet asks both from the node, with the pod's address as
+  `Host`. The 403 text, which today says the console
   only answers on localhost, names the hosts it answers.
 - **A2A console.** A new env carries the listed hosts, apart from `CONSOLE_ALLOWED_HOSTS`, which
   keeps the two loopback entries it has today, with their port. Two lists let `guard` tell a
@@ -477,7 +489,9 @@ TLS. Three things hold a listed host to `https`:
   plain-HTTP listener, other than to redirect to `https`.
 - **`X-Forwarded-Proto`.** On a listed host each console refuses a request whose
   `X-Forwarded-Proto` is not `https`. The header is set by the ingress gateway, and an admitted peer can
-  lie in it, but only to be refused, never to be let in: the check narrows and cannot widen. An
+  write what it likes in it: one that writes `https` passes this check. So the check catches an
+  ingress gateway that routes a listed host over plain `http` and says so truthfully; it is no
+  protection against a peer the network rule has admitted. An
   ingress gateway that does not set the header gets a refusal that names it. When the header carries
   several values the last one is used, the one written by the nearest proxy. An Istio ingress
   gateway was observed to write the header itself from the listener the request came in on, and to
@@ -544,7 +558,7 @@ With it set, on a listed host:
 - A request is served only when the named header carries a token that the issuer's keys signed, that names the issuer and one of the audiences, that is inside its validity time, and that carries every claim `requiredClaims` names. Any other request is refused, and the refusal names the setting.
 - The signature must use `RS256` or `ES256`, and the algorithm must fit the type of the key that the token's key id selects. A token with the `none` algorithm, with a shared-secret algorithm (`HS256` and the like), or with an algorithm that does not fit the key is refused.
 - The token's expiry (`exp`) is required. Its not-before time (`nbf`) is checked when the token carries one. Both are checked with 30 seconds of allowed clock difference.
-- `requiredClaims` is optional. It names claims and, for each, the values the install accepts, for example the `hd` claim with the organisation's domain, or the `email` claim with a list of addresses. A token passes when each named claim is present and equals one of its listed values; a claim that holds a list, such as `groups`, passes when one of its entries does. Values are compared as exact text.
+- `requiredClaims` is optional. It names claims and, for each, the values the install accepts, for example the `hd` claim with the organisation's domain. "Which claims to name" below lists the ones fit for this. A token passes when each named claim is present and equals one of its listed values; a claim that holds a list, such as `groups`, passes when one of its entries does. Values are compared as exact text.
 - The websocket's opening request is checked the same way, so the [socket lifetime](#closing-connections-so-the-login-is-checked-again-socketlifetime) below also re-checks the token.
 - The console logs the token's subject with the request, which is the first time a console can say who a request was from.
 - A port-forward is not affected: it carries no token and is not asked for one.
@@ -557,6 +571,13 @@ What it changes: without it the console trusts whatever the admitted ingress gat
 - Where the issuer is a general login system, a client can ask it for a token for the audience and send that token itself in the header. Google's login system was tried: it signed a token for a service account with an audience the caller chose, with issuer `https://accounts.google.com` and no `hd` or `email` claim (see [What was tried before review](#what-was-tried-before-review)). There the check without `requiredClaims` stops only callers who have no account at that issuer at all.
 
 An install whose issuer is a general login system therefore sets `requiredClaims` to what marks its own people, and the docs say so beside the setting. With it set, a token the client obtained for itself passes only when it carries those claims, which the issuer and not the client fills in.
+
+**Which claims to name.** A claim is fit for `requiredClaims` when the issuer fills it in, neither the person nor an administrator of another organisation can set it, and it does not change while the person stays. An address does not meet that, so `email` is not a claim to decide by:
+
+- **Google's login system:** `hd`, the organisation's domain, which Google says must be checked to hold access to one domain's members; `sub` for one account. Google says not to identify a person by `email`, which is not unique to an account and can change.
+- **IAP:** `hd` and `sub`, as above, but IAP writes `sub` with a prefix (`accounts.google.com:` and the account's id). Values are compared as exact text, so the bare id does not match.
+- **Microsoft Entra ID:** `tid`, the tenant, together with `roles` or `groups`; or `tid` with `oid` for one person. `tid` alone also passes the tenant's service principals. Prefer `roles`: for a person in more than 200 groups Entra ID leaves the `groups` claim out of the token, and the check then refuses that person. Microsoft says never to decide access by `email`, `preferred_username` or `unique_name`, which are not unique and which an administrator or the person can set, nor by `upn`, which changes.
+- **Another issuer:** the claim its own guidance names for access decisions, by the same three conditions.
 
 What was observed with an Istio ingress gateway (see [What was tried before review](#what-was-tried-before-review)):
 
@@ -575,6 +596,13 @@ What was observed with an Istio ingress gateway (see [What was tried before revi
 | Written in | Yes                                                                                                                                                                                                                                                                       | The install updates the setting by hand at every key change. A missed update locks everyone out until it is corrected |
 
 The consoles' own network rules cover incoming traffic only, so they do not stop the fetch. What stops it is a rule the install adds, or a proxy or certificate authority in between.
+
+**Bounds on the keys.** Each console holds the fetch and the key set to fixed limits:
+
+- The fetch is over `https`, follows no redirect, is given 10 seconds, and reads at most 1 MiB. A key set written in is held to the same size.
+- A fetched set is used for 24 hours and then fetched again. A set that cannot be fetched again stays in use.
+- A token that names a key the console does not hold causes a new fetch, at most one a minute, so a stream of such tokens cannot make the console call the login system once per request.
+- Keys come from the setting alone. A key or a key address in a token's own header (`jwk`, `jku`, `x5u`) is never read, and a key's own `x5u` and `x5c` are ignored.
 
 Why both: each way alone leaves some installs worse off. With fetching alone, the check could not
 be used at all on an install where the console's pod cannot reach the login system. With
@@ -632,7 +660,9 @@ login. So opening is a recorded step and not a consequence of the block being se
   its configuration. The callout and the console are the product's own binaries, and an image from
   before this change would ignore the new settings and still become ready. So with the block set
   their readiness probes ask a path that only a binary from this change answers; an older image
-  never becomes ready, its Service has no endpoint, and the record is never set.
+  never becomes ready, its Service has no endpoint, and the record is never set. Like `/healthz`,
+  that path answers any host and is not held to the listed hosts: the kubelet's probe comes from
+  the node with the pod's address as `Host`, and the network rule does not filter it.
 - The fence builder renders the ingress gateway's rule from that record and not from the block. Opening
   happens only on the normal reconcile. A refused, degraded or frozen resource keeps what was
   last recorded: it never opens a console that was closed.
@@ -660,8 +690,8 @@ login. So opening is a recorded step and not a consequence of the block being se
 
 The conformance rows hold the result: over the websocket listener, nothing but `console` and `web`
 logs in. The operator's tests run a newer bus server than the image an install runs, so the limit
-was tried on that server version: a user limited to other connection types was refused over the websocket
-listener. The conformance rows are checked on it again in live validation. The limit is not rendered on an
+was tried on the image an install ran then, NATS 2.11.17: a user limited to other connection types was refused over the websocket
+listener. The conformance rows are checked again in live validation, on the version an install runs then. The limit is not rendered on an
 install without the block: that would harden today's default, and would restart the bus once on
 upgrade for every install.
 
@@ -699,7 +729,7 @@ request to its own server is answered by the ingress gateway's login instead of 
 `allowed_origins` is in the static part of `nats.conf`. The operator stamps a hash of that
 configuration on the bus's pod template, so any change to it rolls the bus servers; only the
 A2A gateway's per-profile deny is delivered by reload. The NATS server refuses to reload a change to
-its websocket settings: on the bus server version an install runs, a reload with a changed origin list
+its websocket settings: on NATS 2.11.17, a reload with a changed origin list
 logged that reload is not supported for websocket and the old list stayed in force until a
 restart. Moving the origin list to the reload path is not available.
 
@@ -710,6 +740,15 @@ Consequences, stated plainly:
   as an upgrade that changes bus configuration; this change does not make that better or worse,
   but it adds an occasion for it.
 - The docs say to make the change in a maintenance window, and the upgrade page carries it.
+- During an upgrade the operator steps the bus to the version it pins, 2.14.10, one version at a
+  time (2.11.17, then 2.12.15, then 2.14.10), each step a rolling restart taken once every server
+  is current on the last. A change to the A2A console's `hosts` in the middle of that is not held
+  back: the operator rolls the bus with the new configuration at the version it is on, takes no
+  version step on that reconcile, and takes the next step once the bus has passed the step's check
+  again. So a change to `hosts` never starts a version step; it adds a rollout to the upgrade
+  and delays the next step. A change made while a step is still rolling reaches the servers not
+  yet restarted together with that step. A `busReplicas` change waits for the steps to finish,
+  and a bus reshape request is refused until they have, as today.
 - The web console's block never touches the bus.
 
 An alternative that avoids the restart, and why it is not proposed, is alternative L.
@@ -1025,7 +1064,7 @@ item is decided here, with what was considered and why it was not chosen.
 | What goes wrong                                                                         | What the person sees                                                                               | What stops it being worse                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The install's ingress gateway has a route to the console that requires no login         | Anyone who can reach that route uses the console, with no login                                    | If the install set `identityToken`, the console refuses every request that carries no valid login token. That stops such a route when a client cannot get a token for the audience by itself: the issuer gives one out only after its own login for this application, or `requiredClaims` names what marks the install's people. With a general login system as issuer and no `requiredClaims`, anyone with an account there can get a token and is served. If it did not, nothing in kube-agents stops this: kube-agents cannot see how the install's ingress gateway is configured. It can only require the install to state in the setting that its ingress gateway signs people in (`gatewayAuthenticates`), and say so in the docs. Whether that is enough is question 1 for the reviewers |
-| The install exposes its ingress gateway to the internet                                 | Anyone on the internet who can reach a route to the console uses the console                       | If the install set `identityToken`, the console refuses every request that carries no valid login token. That stops such a route when a client cannot get a token for the audience by itself: the issuer gives one out only after its own login for this application, or `requiredClaims` names what marks the install's people. With a general login system as issuer and no `requiredClaims`, anyone with an account there can get a token and is served. If it did not, nothing in kube-agents stops this: kube-agents cannot see how the install's ingress gateway is configured. It can only require the install to state in the setting that its ingress gateway signs people in (`gatewayAuthenticates`), and say so in the docs. Whether that is enough is question 1 for the reviewers |
+| The install exposes its ingress gateway to the internet                                 | Anyone on the internet who can reach a route to the console uses the console                       | The same as the row above: the login in front of the route, or `identityToken`, is what stands between the internet and the console                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | A pod that is not the ingress gateway carries the product's label                       | That pod can use the console, whatever `Host` it sends                                             | Nothing after the NetworkPolicy unless `identityToken` is set. Put the label on the ingress gateway's pods only                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | The ingress gateway rewrites the authority to a loopback name                           | A refusal, logged                                                                                  | The peer-address rule: a loopback name is refused from the pod network                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | The ingress gateway rewrites the authority to something else                            | A refusal, logged                                                                                  | The host list                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
@@ -1083,7 +1122,8 @@ What a reviewer should weigh, stated without softening:
    listed name can itself be spoofed in a victim's DNS; against that, the defence is the ingress gateway's
    TLS certificate for the name, which is why a listed host is held to `https`.
 7. **Plain HTTP on the last hop**, unless the install's mesh covers it.
-8. **A forwarded header is read**, `X-Forwarded-Proto`, only to refuse. Where `identityToken` is
+8. **A forwarded header is read**, `X-Forwarded-Proto`, only to refuse a request that does not
+   say `https`; a peer that writes `https` passes. Where `identityToken` is
    set, each console also receives every person's login token, which it must never log or pass
    on, and makes a new outgoing call to fetch the issuer's keys; both are new for the consoles.
 9. **The agent's own tools and credentials do not change**, with one consequence to weigh. On an
@@ -1202,11 +1242,15 @@ refusal log lines, beside the tests already listed for the web console's.
 
 ## What was tried before review
 
-Nothing in this design is built. What it says about the network, the ingress gateway and the bus server
+None of this design was built when these trials were made. What it says about the network, the ingress gateway and the bus server
 was tried by hand first, on a throwaway GKE cluster with Dataplane V2, a stand-in server that
 reports the peer address and headers it receives, Istio 1.30.9 installed with Helm, and the bus
 server in a local container. The bus results were first recorded on NATS 2.10.29 and were repeated,
-with the same outcome, on 2.11.17, the version an install runs.
+with the same outcome, on 2.11.17, the version an install ran when they were made. A new install
+now runs 2.14.10, and an upgraded one is stepped to it through 2.11.17 and 2.12.15
+([Changing a console's address restarts the bus](#changing-a-consoles-address-restarts-the-bus)).
+The bus trials were not repeated on 2.12.15 or 2.14.10; the step that builds the A2A console's
+part repeats them on the version an install runs then, before it relies on them.
 
 **Port-forward.** The server saw `127.0.0.1` for a port-forward whether the client dialled
 `127.0.0.1`, `localhost` or `[::1]` on a pod without a sidecar, and for `localhost` on a pod with
@@ -1339,9 +1383,8 @@ rollout:
 - `docs/site/src/content/docs/reference/security-and-iam.md`: the sentence that the browser's own
   leg is the port-forward tunnel.
 - `docs/site/src/content/docs/operator/platformagent-crd.md` and the generated field reference: the
-  new field, and the sentence that the enforcement annotation "is a record, not a control", which
-  the operator reading it for this block makes untrue; `reference/security-and-iam.md` says the
-  annotation "records that choice".
+  new field, and that the operator also reads the enforcement annotation for this block. Both that
+  page and `reference/security-and-iam.md` already say the operator reads it for the A2A console.
 - `docs/site/src/content/docs/install/upgrade.md`: a row for the bus rollout and the rollback note.
 - `charts/kube-agents/README.md` and `values.yaml`: the web console's port-forward-only text and
   the new block.
