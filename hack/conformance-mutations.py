@@ -5283,6 +5283,33 @@ Mutation(
         "holds it with no task credential",
     ),
     Mutation(
+        "A3-profile-pod-connection-gains-a-reassigned-subject",
+        "a2a/authcallout/profile_narrowing.go",
+        ("\t\tg.Publish = append(g.Publish, subject)\n",
+         '\t\tsubject = lib.TaskEventsSubject(profile, "*")\n'
+         "\t\tg.Publish = append(g.Publish, subject)\n"),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "assign the profile's events subject to the topic subject of "
+        "profileGrants a second time, after topicSubject admitted the topic. "
+        "The append is spelled as before, and the pod connection then holds a "
+        "publish on the events of every task of the profile with no task "
+        "credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-grant-through-a-helper",
+        "a2a/authcallout/profile_narrowing.go",
+        ("\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n\treturn g\n}\n",
+         "\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n"
+         "\taddProfileTaskReach(&g, profile)\n\treturn g\n}\n\n"
+         "func addProfileTaskReach(g *Grants, profile string) {\n"
+         '\tg.Publish = append(g.Publish, lib.TaskEventsSubject(profile, "*"))\n}\n'),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "pass the grant set of profileWorkerGrants to a new helper, which "
+        "appends a publish on the profile's events subject. No write to the "
+        "grant set is in the function itself, and the pod connection then "
+        "holds the publish with no task credential",
+    ),
+    Mutation(
         "A3-session-gains-publish-on-anothers-in-subject",
         "a2a/authcallout/session.go",
         ('\tg.Publish = append(g.Publish, inbox)\n\treturn g, nil\n}',

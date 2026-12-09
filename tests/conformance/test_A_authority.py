@@ -4127,97 +4127,81 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
 
         The check is a closed list, not a search for task-plane spellings: a
         grant can be spelled in more ways than a search names (another lib
-        helper, a new helper, a formatted string, a wildcard). So every grant
-        expression of the two functions must be one of the forms below, the
-        grant set must be built and returned in the known way, and the pod
-        branch of `Service.authorize` must pass it on unchanged. This reads
-        the source text. The refusals on a real server are the Go tests of
-        `a2a/authcallout` (`TestOnARealServerThePodConnectionReachesNoTaskSubject`).
+        helper, a new helper, a formatted string, a wildcard, a second
+        assignment). So each of the two functions must be the lines below and
+        no other line, and the pod branch of `Service.authorize` must pass the
+        grant set on unchanged. A change of one of the three changes this row
+        with it. This reads the source text. The refusals on a real server
+        are the Go tests of `a2a/authcallout`
+        (`TestOnARealServerThePodConnectionReachesNoTaskSubject`).
         """
         src = h.text("a2a_profile_grants")
-
-        def code(name: str) -> str:
-            return re.sub(r"//[^\n]*", "", h.go_function_body(src, name))
 
         def squeeze(text: str) -> str:
             return re.sub(r"\s+", "", text)
 
-        def appended(body: str) -> dict[str, list[str]]:
-            """Each argument that the body appends to g.Publish and to g.Subscribe."""
-            found: dict[str, list[str]] = {"Publish": [], "Subscribe": []}
-            for match in re.finditer(r"g\.(\w+)\s*=\s*append\(\s*g\.(\w+)\s*,", body):
-                target, source = match.group(1), match.group(2)
-                self.assertEqual(target, source, f"an append to g.{source} is stored in g.{target}")
-                self.assertIn(target, found, f"the grant set has no half named {target}")
-                depth, start, position = 1, match.end(), match.end()
-                while depth:
-                    char = body[position]
-                    depth += char in "([{"
-                    depth -= char in ")]}"
-                    if depth == 1 and char == "," or depth == 0:
-                        argument = squeeze(body[start:position])
-                        if argument:
-                            found[target].append(argument)
-                        start = position + 1
-                    position += 1
-            return found
+        def lines(name: str) -> list[str]:
+            """Each line of a function with code on it, with no comment and no white space."""
+            body = re.sub(r"//[^\n]*", "", h.go_function_body(src, name))
+            return [squeeze(line) for line in body.splitlines() if line.strip()]
 
-        def other_writes(body: str) -> list[str]:
-            """Each write to g that is not an append to its own half."""
-            writes = re.findall(r"\bg(?:\.\w+)?(?:\[[^\]]*\])?\s*(?::=|=)(?!=)[^\n]*", body)
-            return [squeeze(w) for w in writes if not re.match(r"g\.(\w+)\s*=\s*append\(\s*g\.\1\s*,", w)]
-
-        worker = code("profileWorkerGrants")
         self.assertEqual(
-            ['g:=Grants{Subscribe:[]string{"_INBOX."+pod+".>"}}'], other_writes(worker),
-            "profileWorkerGrants builds its grant set in another way than from the pod's inbox alone",
+            [
+                "funcprofileWorkerGrants(profile,tier,podstring)Grants{",
+                'g:=Grants{Subscribe:[]string{"_INBOX."+pod+".>"}}',
+                'iftier==""{',
+                "returng",
+                "}",
+                "g.Subscribe=append(g.Subscribe,lib.DispatchSubject(profile,tier,pod))",
+                "g.Publish=append(g.Publish,",
+                "lib.DispatchAcceptSubject(profile,tier,pod),",
+                "lib.DispatchLeaseSubject(profile,tier,pod),",
+                ")",
+                "returng",
+                "}",
+            ],
+            lines("profileWorkerGrants"),
+            "profileWorkerGrants is not the known function: the pod's inbox and, with a tier, the hand-off "
+            "and the lease of its own (profile, tier, pod). Another line can give the pod connection a "
+            "grant that it holds with no task credential",
         )
         self.assertEqual(
-            {
-                "Subscribe": ["lib.DispatchSubject(profile,tier,pod)"],
-                "Publish": ["lib.DispatchAcceptSubject(profile,tier,pod)", "lib.DispatchLeaseSubject(profile,tier,pod)"],
-            },
-            appended(worker),
-            "profileWorkerGrants appends a grant that is not the hand-off or the lease of its own "
-            "(profile, tier, pod): the pod connection would hold it with no task credential",
-        )
-        self.assertEqual(
-            {"returng"}, {squeeze(r) for r in re.findall(r"\breturn\b[^\n]*", worker)},
-            "profileWorkerGrants returns something other than the grant set it built",
-        )
-
-        profile = code("profileGrants")
-        self.assertEqual(
-            ["g:=profileWorkerGrants(profile,tier,pod)"], other_writes(profile),
-            "profileGrants no longer starts from profileWorkerGrants alone",
-        )
-        self.assertEqual(
-            {
-                "Subscribe": ["subject"],
-                "Publish": [
-                    "subject",
-                    '"$JS.API.STREAM.INFO."+stream',
-                    '"$JS.API.DIRECT.GET."+stream+"."+subject',
-                    '"_INBOX."+pod+".>"',
-                ],
-            },
-            appended(profile),
-            "profileGrants appends a grant that is not a topic of the profile, a topic-stream read "
-            "or the pod's inbox: the pod connection would hold it with no task credential",
-        )
-        self.assertEqual(
-            {"subject,err:=topicSubject(t)"},
-            {squeeze(a) for a in re.findall(r"\bsubject\b[^\n]*:=[^\n]*", profile)},
-            "a subject in profileGrants comes from somewhere other than topicSubject, which admits a topic only",
-        )
-        self.assertEqual(
-            {"for_,stream:=rangetopicStreams{"},
-            {squeeze(a) for a in re.findall(r"[^\n]*\bstream\b\s*:=[^\n]*", profile)},
-            "a stream in profileGrants comes from somewhere other than the two topic streams",
-        )
-        self.assertEqual(
-            {"returnGrants{},err", "returng,nil"}, {squeeze(r) for r in re.findall(r"\breturn\b[^\n]*", profile)},
-            "profileGrants returns something other than the grant set it built",
+            [
+                "funcprofileGrants(profile,tier,podstring,topicsTopicGrants)(Grants,error){",
+                "g:=profileWorkerGrants(profile,tier,pod)",
+                "for_,t:=rangetopics.Publish{",
+                "subject,err:=topicSubject(t)",
+                "iferr!=nil{",
+                "returnGrants{},err",
+                "}",
+                "iferr:=ownsAgentTopic(profile,t);err!=nil{",
+                "returnGrants{},err",
+                "}",
+                "g.Publish=append(g.Publish,subject)",
+                "}",
+                "iflen(topics.Publish)>0||len(topics.Subscribe)>0{",
+                "for_,stream:=rangetopicStreams{",
+                'g.Publish=append(g.Publish,"$JS.API.STREAM.INFO."+stream)',
+                "}",
+                "}",
+                "for_,t:=rangetopics.Subscribe{",
+                "subject,err:=topicSubject(t)",
+                "iferr!=nil{",
+                "returnGrants{},err",
+                "}",
+                "g.Subscribe=append(g.Subscribe,subject)",
+                "for_,stream:=rangetopicStreams{",
+                'g.Publish=append(g.Publish,"$JS.API.DIRECT.GET."+stream+"."+subject)',
+                "}",
+                "}",
+                'g.Publish=append(g.Publish,"_INBOX."+pod+".>")',
+                "returng,nil",
+                "}",
+            ],
+            lines("profileGrants"),
+            "profileGrants is not the known function: the grant set of profileWorkerGrants, the topics of "
+            "the profile (each through topicSubject), the reads of the two topic streams, and the pod's "
+            "inbox. Another line can give the pod connection a grant that it holds with no task credential",
         )
 
         authorize = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_callout_service"), "authorize"))
