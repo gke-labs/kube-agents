@@ -2374,7 +2374,7 @@ reports in order (`pushedReportsPerConversation`), each with the text (cut to 64
 `lib.PushedReportTextCap`, with a note) and, for a console report, the root of the task it reported on, over at most 1024
 conversations (`pushedReportsConversationsMax`) and 32 MiB of text in all
 (`pushedReportsBytesMax`); past either bound the conversation least recently posted a report to is
-forgotten whole, so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
+forgotten whole from memory (its stored row still serves it, below), so the cache holds at most 32 MiB or one conversation (the per-conversation bounds
 alone would allow 1024 × 8 × 64 KiB). A human turn, on any route, that names a task (the console
 frame's `replyTo`, or the inject door's, read as its chain's root) carries the newest report kept on that root, as often
 as a turn names it; a human turn that opens a task in a chat thread names no task and carries the
@@ -2385,11 +2385,22 @@ bus (the session at work there answers it; a report kept since that task opened 
 either), so the next opening turn there is not under a report it was not about (the executor's
 session keeps what that turn was shown, and the next turn is as likely to be about the next report,
 or the alert the thread hangs under, as about this one; the bridge's own lookup serves it, as it did
-before); a turn naming none anywhere else carries nothing. The turn's submission gets it as a
+before); a turn naming none anywhere else carries nothing. A thread on its own session pod is the exception: every opening turn there carries the thread's newest report within 14 days, neither a turn nor a steer forgets it, and the pod frames a report it was already shown only once. The turn's submission gets it as a
 `pushedReport` part (`spec-a2a-payloads.md`), which the hermes-bridge frames ahead of the words on
 the platform route, the install's default, and the a2a-worker frames the same way on the session
-route (`lib.FrameReport`). Process memory: a restart forgets every report, and a reply then falls back to the
-executor's own lookup (`a2a/docs/hermes-bridge.md`).
+route (`lib.FrameReport`). Memory is the first read; each report is also
+stored in the gateway's `session-state` bucket under `report.<sha256 of chat id and thread id>`
+(`lib.ReportRecord`, at the addresses `lib.ReportAddresses` gives, which are the hermes-bridge's
+incident addresses): a thread's newest report at the thread's address, a console report at
+`(key, key#root)`. A read memory has nothing for falls back to the bucket, so a reply after a restart
+or a failover still carries its report, and the first opening turn in a thread after one carries the
+thread's newest report once (memory's note of what it forgot does not survive the process). Writes
+are fenced by the gateway term as session records are and replace only the relay's own rows; the
+active gateway prunes rows past 14 days (session-kv's incident retention) and the oldest past
+4096 rows or 32 MiB. A report the inject door's plant route planted stays in its own in-memory cache
+and is never stored: it is an eval's test plant, and must not outlive the run. A bucket error leaves
+the turn on memory alone, and a reply memory and the bucket miss falls back to the executor's own
+lookup (`a2a/docs/hermes-bridge.md`).
 
 A notify is not a task. It mints no capability, starts no executor, opens no session and
 carries no `authority` block; the requester rules above do not apply, because nobody
