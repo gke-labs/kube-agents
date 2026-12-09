@@ -1207,8 +1207,8 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-node-describe-unreadable-name-passes",
         "agents/platform/scripts/cluster_metadata_scope.py",
-        ("        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, unreadable)\n",
-         "        return\n"),
+        ("    if not scope_exclude.INSTANCE_NAME.fullmatch(name):\n",
+         "    if False:\n"),
         "test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused",
         "let a describe name its resource in a spelling the broker can't "
         "check, so a node is described under another form of its name",
