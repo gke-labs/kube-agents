@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,6 +147,37 @@ func testCtx(t *testing.T) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 	return ctx
+}
+
+// holdPort binds a stopped server's port and holds it until release, closing
+// every connection it accepts, so a client sees a bus that isn't there the way
+// it sees a refused dial. Left unbound for the outage, the port is free for
+// another server to take: go test ./... runs other packages' test servers in
+// parallel processes, and the kernel hands out a freed port to the next bind
+// to port 0. A client reconnecting then reaches that server instead of failing
+// (#8931). The same hold as the worker adapter's restartableBus.stop.
+//
+// Call release right before starting the replacement server on the port; it
+// is also registered as a cleanup and is safe to call twice.
+func holdPort(t *testing.T, port int) (release func()) {
+	t.Helper()
+	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("hold port %d while the server is down: %v", port, err)
+	}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	var once sync.Once
+	release = func() { once.Do(func() { _ = l.Close() }) }
+	t.Cleanup(release)
+	return release
 }
 
 func serverPort(s *natsserver.Server) int {

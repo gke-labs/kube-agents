@@ -259,7 +259,10 @@ func TestSubscribeDurable_WaitForStreamSurvivesARebuild(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
+	release()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 15e9, "the rebuild to complete with no stream", func() bool { return c.rebuilds.Load() == 1 })
