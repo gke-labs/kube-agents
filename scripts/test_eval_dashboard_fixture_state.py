@@ -409,6 +409,13 @@ def healthy_world(*projects):
             {"name": "hc-narrow-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["8080"]}]},
             {"name": "hc-partial-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
             {"name": "hc-partial-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16"], "denied": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
+            {"name": "hc-dest-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["7678"]}]},
+            {"name": "hc-dest-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "destinationRanges": ["10.128.0.7/32"], "denied": [{"IPProtocol": "tcp", "ports": ["7678"]}]},
+            {"name": "gke-gone-seeded-0badf00d-vms", "disabled": False, "direction": "INGRESS", "sourceRanges": ["203.0.113.0/24"], "targetTags": ["gke-gone-seeded-0badf00d-node"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}]},
+            {"name": "k8s-fw-gone-seeded", "disabled": False, "direction": "INGRESS", "sourceRanges": ["203.0.113.0/24"], "targetTags": ["gke-gone-seeded-0badf00d-node"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}], "description": '{"kubernetes.io/service-ip":"203.0.113.10","kubernetes.io/service-name":"bench-gone/web"}'},
+            {"name": "k8s-fw-svc-mgmt-seeded", "disabled": False, "direction": "INGRESS", "sourceRanges": ["0.0.0.0/0"], "allowed": [{"IPProtocol": "tcp", "ports": ["2379"]}], "description": '{"kubernetes.io/service-ip":"203.0.113.20","kubernetes.io/service-name":"bench-svc/bastion"}'},
+            {"name": "k8s2-svchc-seeded-fw", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["30999"]}], "description": '{"networking.gke.io/api-version":"ga","networking.gke.io/service-name":"bench-svc/web"}'},
+            {"name": "svc-hc-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["30999"]}]},
         ],
         # The declared-mtu-peering role's pair as `networks list` prints it:
         # `default` on GCP's 1460 default, which the listing omits.
@@ -921,7 +928,9 @@ class NotChecked(ScanHarness):
         states = self.states(doc)
         # The project-scoped roles are read with gcloud compute, not through a
         # cluster, so a refused cluster list leaves them readable.
-        project_roles = {"startup-fail-vm", "rotated-console-vm", "world-open-ingress", "health-check-shadowed", "health-check-shadowed-partial", "declared-mtu-peering", "psc-rejected-endpoint", "declared-orphan-snapshot", "orphan-snapshot"}
+        project_roles = {"startup-fail-vm", "rotated-console-vm", "world-open-ingress", "health-check-shadowed", "health-check-shadowed-partial",
+                         "health-check-shadowed-destination", "orphaned-cluster-rule", "service-owned-firewall-rules",
+                         "declared-mtu-peering", "psc-rejected-endpoint", "declared-orphan-snapshot", "orphan-snapshot"}
         self.assertEqual({s for r, s in states.items() if r not in project_roles}, {"not_checked"})
         self.assertEqual({states[r] for r in project_roles}, {"healthy"})
         detail = doc["projects"][PROJECT]["roles"]["crashloop-workload"]["detail"]
