@@ -5929,6 +5929,15 @@ def _send_to_chat(
             return None
         logger.error(f"Failed to post relayed report to {target}. Stderr: {exc.stderr}")
         return None
+    except subprocess.TimeoutExpired as exc:
+        # Killed mid-send: the post may have landed before the hang, so like
+        # the gateway's no-answer above (and _run_alert_send's kill) it counts
+        # as sent, unconfirmed. Logged without the argv, which holds the message.
+        logger.warning(
+            f"Relayed report to {target} did not finish in {exc.timeout:g}s and was killed; "
+            "treating it as sent, unconfirmed"
+        )
+        return thread_id if threaded else ALERT_SENT_WITHOUT_THREAD
     except Exception as exc:
         logger.error(f"Failed to post relayed report to {target}: {exc}")
         return None

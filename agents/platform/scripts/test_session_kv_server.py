@@ -16050,6 +16050,25 @@ class TestKeptRefusals(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["timeout"], session_kv_server.CHAT_SEND_TIMEOUT_SECONDS)
             self.assertNotIn("--timeout", run.call_args.args[0])
 
+    def test_a_chat_send_killed_at_its_deadline_counts_as_sent_unconfirmed(self):
+        """#8745 review: a send killed by the deadline may have posted before the
+        hang, so it reads as sent, as _run_alert_send's kill does, not as undelivered."""
+        killed = session_kv_server.subprocess.TimeoutExpired(cmd=["a2a", "notify", "secret body"], timeout=600)
+        cases = (
+            ({}, session_kv_server.ALERT_SENT_WITHOUT_THREAD),
+            ({"chat_id": "spaces/A", "thread_id": "spaces/A/threads/T"}, "spaces/A/threads/T"),
+        )
+        for kwargs, expected in cases:
+            with self.subTest(threaded=bool(kwargs)), \
+                    patch.object(session_kv_server.subprocess, "run", side_effect=killed), \
+                    patch.object(session_kv_server.chat_notify, "routes", return_value=False), \
+                    self.assertLogs(session_kv_server.logger, level="WARNING") as logs:
+                outcome = session_kv_server._send_to_chat("google_chat", "a report", **kwargs)
+            self.assertEqual(outcome, expected)
+            text = "\n".join(logs.output)
+            self.assertIn("did not finish in 600s", text)
+            self.assertNotIn("secret body", text)
+
     def test_a_chat_send_with_a_deadline_keeps_it(self):
         res = MagicMock(stdout=json.dumps({"message_id": "m1"}))
         with patch.object(session_kv_server.subprocess, "run", return_value=res) as run, \
