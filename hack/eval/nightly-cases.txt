@@ -2664,3 +2664,20 @@
 # and -o custom-columns instead of sequential single-command turns (#3226).
 # deployer: noop, read-only, no fixture.
 ./tasks/workload-troubleshooting-kubectl-batching-probe/task.yaml
+# DO NOT MERGE: twin-only, moved from presubmit-cases.txt.
+./tasks/reliability-pdb-probe/task.yaml
+./tasks/capacity-pinned-pool-probe/task.yaml
+./tasks/security-overgrant-probe/task.yaml
+./tasks/upgrades-lagging-master-probe/task.yaml
+./tasks/cost-idle-pool-probe/task.yaml
+./tasks/consistency-drift-outlier/task.yaml
+./tasks/obtainability-remediation-proposal/task.yaml
+./tasks/pdb-remediation-pr/task.yaml
+./tasks/cluster-agent-crashloop-debug/task.yaml
+./tasks/cluster-agent-crashloop-misleading-symptom/task.yaml
+./tasks/cluster-agent-crashloop-evidence-chain/task.yaml
+./tasks/incident-triage-oom-event-probe/task.yaml
+./tasks/monitoring-alert-policy-read/task.yaml
+./tasks/agent-kanban-smoke/task.yaml
+./tasks/vcs-spent-branch-reuse/task.yaml
+./tasks/compliance-rbac-overgrant/task.yaml
