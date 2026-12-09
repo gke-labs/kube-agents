@@ -118,7 +118,8 @@ checked in the code and what was not. Nothing here is a proposal.
   chart refuses a render when the AgentProfile CRD lacks a field that the chart needs.
 - An apply of a CRD set does not prune. It does not change a CRD that the set does not have.
 - The operator writes a profile's card on the bus directory. The gateway reads the card with a
-  tolerant parse. A card has no field for a target shape today.
+  tolerant parse. The operator writes no target shape on a card today. The gateway's card type
+  can hold one, and the gateway does not act on it.
 - The ServiceAccount of a profile at one tier has a fixed prefix, the profile's name and the
   tier in its name, unless `spec.identity.serviceAccountName` names one. The operator refuses a
   named one with that prefix, with a reserved name, with the name of a bus principal or of
@@ -447,6 +448,8 @@ namespaces, for a cluster-scoped read, for a read of a namespace object and for 
 path; what the worker adapter does with a target key that it does not know, past its routing;
 what the delegation code does with a scope of eight segments; the proxy's server wiring from
 its environment to its policy.
+The build checked the item of the worker adapter later; the third item of
+[Answers of the build](profile-namespace-bound.md#answers-of-the-build) has the answer.
 
 Not checked: the behaviour of `gcloud` and `kubectl` for a kubeconfig with no default
 namespace; what each confined `gcloud` command returns; what the API server answers to a field

@@ -57,9 +57,8 @@ import (
 // hold a TASKS durable need a restart. The operator has no bus identity that may read stream
 // info, so the read goes through the exporter, which reads 8222 over loopback
 // inside the NATS pod (a2aNATSExporterContainer). The bus fence admits the
-// operator to the exporter's port for this, and to 8222 only for confirming a
-// config reload (planA2ABusReload), which this check doesn't use
-// (buildA2ANATSNetworkPolicy).
+// operator to the exporter's port for this, and to 8222 for its own monitor
+// reads, which this check doesn't use (buildA2ANATSNetworkPolicy lists them).
 //
 // Every scrape of the exporter makes it fetch /jsz?all from its server again,
 // whose cost grows with the bus's consumer count (#5339; about 12 s of CPU at

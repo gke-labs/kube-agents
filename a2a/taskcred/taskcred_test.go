@@ -891,3 +891,39 @@ func TestCheckTargetKeys(t *testing.T) {
 		}
 	}
 }
+
+// The Go verifier's half of the state "The proxy or the broker is below A,
+// and a bound credential exists" of docs/designs/profile-namespace-bound.md
+// (#3009): Verify refuses a target with the key namespace, and each near
+// shape, for the key: the decode knows no such field, in any case and with
+// any value, and the strict walk refuses the key twice. Each variant below is
+// validly signed by a trusted key, and the base payload, which differs by
+// that key (the second variant by its location and cluster too), verifies.
+func TestATargetWithANamespaceKeyIsRefusedForTheKey(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	const clusterTarget = `"target":{"project":"proj-a","location":"us-central1","cluster":"cluster-a"}`
+	base := fmt.Sprintf(`{"jti":"J","iat":%d,"iss":%q,"sub":"nonce","aud":"credential-proxy","exp":%d,`+
+		`"nats":{"type":"kube-agents-task","version":2,"task":"task-1","profile":"auditor","tier":"read","pod":"auditor-read-x7k2p","pod_uid":"uid-1",`+
+		clusterTarget+`}}`, now.Unix(), pub, now.Add(10*time.Minute).Unix())
+	if _, err := Verify(signRaw(t, kp, jwt.AlgorithmNkey, base), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew); err != nil {
+		t.Fatalf("the base payload was refused, so the variants prove nothing: %v", err)
+	}
+	for name, c := range map[string]struct{ target, want string }{
+		"a namespace target": {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"}`, "unknown field"},
+		"a namespace target with no location and no cluster":   {`{"project":"proj-a","namespace":"team-a"}`, "unknown field"},
+		"a namespace target with an empty namespace":           {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":""}`, "unknown field"},
+		"a namespace target with a null namespace":             {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":null}`, "unknown field"},
+		"a namespace target with a case-variant namespace key": {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","Namespace":"team-a"}`, "unknown field"},
+		"a namespace target with a duplicate namespace key":    {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-b","namespace":"team-a"}`, "appears twice"},
+	} {
+		payload := strings.Replace(base, clusterTarget, `"target":`+c.target, 1)
+		if payload == base {
+			t.Fatalf("%s: the edit did not apply", name)
+		}
+		_, err := Verify(signRaw(t, kp, jwt.AlgorithmNkey, payload), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: Verify = %v, want a refusal that names %q", name, err, c.want)
+		}
+	}
+}
