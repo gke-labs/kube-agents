@@ -574,6 +574,20 @@ func buildKubeProxyNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networking
 	return np
 }
 
+// kubeProxyNetworkPolicyWithOperatorPeer is kube-proxy's policy as
+// buildKubeProxyNetworkPolicy renders it, plus the operator-peer rule on the
+// metrics port, so the operator can read each replica's loaded profile map
+// generation (kubeagents_kube_proxy_profile_gate_info) from its pod IP, as it
+// already reads the broker's. The rule goes last: withKubeProxyProfilePeer
+// widens rule 0, the proxy port, and nothing may widen this one.
+func kubeProxyNetworkPolicyWithOperatorPeer(agent *agentv1alpha1.PlatformAgent, operatorNamespace string) *networkingv1.NetworkPolicy {
+	np := buildKubeProxyNetworkPolicy(agent)
+	if rule, ok := operatorMetricsIngressRule(operatorNamespace, kubeProxyMetricsPort); ok {
+		np.Spec.Ingress = append(np.Spec.Ingress, rule)
+	}
+	return np
+}
+
 func generateKubeProxyTLSBundle(serviceName, namespace string) (caPEM, certPEM, keyPEM []byte, err error) {
 	now := time.Now().Add(-kubeProxyTLSClockSkew)
 	notAfter := now.Add(kubeProxyTLSValidity)
@@ -811,7 +825,7 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 		buildKubeProxyService(agent),
 		buildKubeProxyDeploymentWithGateEnv(agent, otlpEndpoint, otlpDisabled, tlsHash, gateEnv),
 		buildKubeProxyPDB(agent),
-		withKubeProxyProfilePeer(buildKubeProxyNetworkPolicy(agent), agent, admitProfiles),
+		withKubeProxyProfilePeer(kubeProxyNetworkPolicyWithOperatorPeer(agent, r.OperatorNamespace), agent, admitProfiles),
 	}
 	for _, obj := range objs {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {

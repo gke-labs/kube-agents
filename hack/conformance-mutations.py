@@ -4461,6 +4461,67 @@ Mutation(
         "server reports that as success",
     ),
     Mutation(
+        "C1-kube-proxy-operator-peer-without-its-pod-selector",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n",
+         "kubeagents-system\n      ports:\n        - port: 8444\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "drop the podSelector from kube-proxy's operator peer, so every pod in "
+        "the operator's namespace, the agent's own sandbox included on a "
+        "single-namespace install, reaches kube-proxy's metrics port",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-peer-split-in-two",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n",
+         "kubeagents-system\n        - podSelector:\n            matchLabels:\n"
+         "              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "split kube-proxy's operator peer into two peers, one dash too many: "
+        "the selectors are then ORed, admitting every pod in the operator's "
+        "namespace and any pod carrying the operator's label in the agent's",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-rule-on-the-proxy-port",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kube-agents-operator\n      ports:\n        - port: 8444\n",
+         "kube-agents-operator\n      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "point kube-proxy's operator rule at the proxy port instead of the "
+        "metrics port, so the operator's pods reach the Kubernetes API proxy",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-rule-on-every-port",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kube-agents-operator\n      ports:\n        - port: 8444\n          protocol: TCP\n",
+         "kube-agents-operator\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "drop the ports from kube-proxy's operator rule, which admits the "
+        "operator's pods on every port, the proxy port included",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-on-the-proxy-port-rule",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",
+         "              app: platformagent-shell\n        - namespaceSelector:\n            matchLabels:\n"
+         "              kubernetes.io/metadata.name: kubeagents-system\n          podSelector:\n"
+         "            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n"
+         "      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "add the operator peer to the callers' rule as well, the edit that "
+        "reads as \"the operator needs kube-proxy\" and admits it to the proxy port",
+    ),
+    Mutation(
+        "C1-kube-proxy-fourth-ingress-rule",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n          protocol: TCP\n",
+         "kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n          protocol: TCP\n    - from:\n        - podSelector: {}\n"
+         "      ports:\n        - port: 8444\n          protocol: TCP\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "add a rule beside the operator's admitting every pod in the agent's "
+        "namespace to kube-proxy's metrics port",
+    ),
+    Mutation(
         "C1-report-store-admits-every-pod",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("    - from:\n        - podSelector:\n            matchLabels:\n"
