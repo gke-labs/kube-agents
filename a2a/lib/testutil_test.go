@@ -150,11 +150,12 @@ func testCtx(t *testing.T) context.Context {
 }
 
 // holdPort binds a stopped server's port and holds it until release, closing
-// every connection it accepts, so a client sees a bus that isn't there the way
-// it sees a refused dial. Left unbound for the outage, the port is free for
-// another server to take: go test ./... runs other packages' test servers in
-// parallel processes, and the kernel hands out a freed port to the next bind
-// to port 0. A client reconnecting then reaches that server instead of failing
+// every connection it accepts. A client's dial then connects and its NATS
+// handshake fails, which costs a reconnect attempt as a refused dial does, so
+// the client fails as it would against a dead bus. Left unbound for the outage,
+// the port is free for another server to take: go test ./... runs other
+// packages' test servers in parallel processes, and the kernel can hand a
+// freed port to the next bind to port 0. A client reconnecting then reaches that server instead of failing
 // (#8931). The same hold as the worker adapter's restartableBus.stop.
 //
 // Call release right before starting the replacement server on the port; it
