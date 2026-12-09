@@ -1078,7 +1078,11 @@ func (rec *SessionRecord) hasTask(taskID string) bool {
 
 // triggerTaskID derives the run's task id from its idempotency key and the
 // mint attempt, so the same run always names the same task (and the same
-// grant key) unless an earlier attempt's grant took it.
+// grant key) unless an earlier attempt's grant took it. The key already
+// names its trigger (lib.TriggerSubmit's validation: <source>/<kind>/<token>
+// for an event source, schedule/<ns>/<name>/<slot> or run-now/<ns>/<name>/
+// <token> for a schedule), so two triggers never share a key, and the hash
+// needs no trigger name of its own.
 func triggerTaskID(idempotencyKey string, attempt int) string {
 	sum := sha256.Sum256([]byte("trigger-run\x00" + idempotencyKey + "\x00" + strconv.Itoa(attempt)))
 	return "task-" + hex.EncodeToString(sum[:])[:triggerTaskIDHex*2]
