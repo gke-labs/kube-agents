@@ -99,6 +99,7 @@ CALLER_ROUTES = (
     "/models",
     "/model/info",
     "/v1/model/info",
+    "/v1/vertex/models",
     "/health",
 )
 # The Gemini-format generation routes LiteLLM serves (route_checks.py's Google

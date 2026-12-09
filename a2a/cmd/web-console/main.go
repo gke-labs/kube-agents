@@ -514,12 +514,14 @@ type server struct {
 
 	// resolver finds the LiteLLM replicas and fetchMetrics reads one of
 	// them. Tests replace both.
-	resolver     hostResolver
-	fetchMetrics metricsFetcher
-	peerPort     string
-	usage        usageCache
-	model        modelCache
-	fetchModel   func(ctx context.Context, baseURL string) (modelInfo, error)
+	resolver        hostResolver
+	fetchMetrics    metricsFetcher
+	peerPort        string
+	usage           usageCache
+	model           modelCache
+	probeCache      modelProbeCache
+	vertexDiscovery vertexDiscoveryCache
+	fetchModel      func(ctx context.Context, baseURL string) (modelInfo, error)
 
 	summaries summaryCache
 
@@ -568,6 +570,9 @@ func newServer(cfg config) *server {
 		inflight:      map[string]bool{},
 		resolver:      net.DefaultResolver,
 		peerPort:      litellmMetricsPort,
+		probeCache: modelProbeCache{
+			entries: map[string]probeEntry{},
+		},
 		summaries: summaryCache{
 			entries: map[string]summaryEntry{},
 		},

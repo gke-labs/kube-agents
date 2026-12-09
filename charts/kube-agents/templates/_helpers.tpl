@@ -1395,6 +1395,23 @@ model_list:
       {{- end }}
       reasoning_effort: {{ $fallbackEffort | quote }}
 {{- end }}
+{{- /*
+  Wildcard vertex_ai/* routing when the Web Console is enabled on a vertex_ai
+  install, so the console can probe and test dynamically discovered Vertex AI
+  models through the gateway without hand-patching litellm-config. Off when
+  vertexWildcard is false, leaving all other renders byte-identical.
+*/}}
+{{- if and (eq .provider "vertex_ai") .vertexWildcard }}
+  - model_name: "vertex_ai/*"
+    litellm_params:
+      model: "vertex_ai/*"
+      {{- with .apiBase }}
+      api_base: {{ . | quote }}
+      {{- end }}
+      {{- if gt $maxTokens 0 }}
+      max_tokens: {{ $maxTokens }}
+      {{- end }}
+{{- end }}
 litellm_settings:
   {{- if or .dropParams $fallbackEffort }}
   drop_params: true

@@ -261,6 +261,23 @@
 {{- end }}
 {{- $callbackList = append $callbackList "litellm_session_affinity_callback.proxy_handler_instance" }}
 {{- end }}
+{{- /*
+  Vertex AI model discovery: enabled on vertex_ai installs when the Web Console
+  is enabled. Mounts litellm_vertex_discovery.py beside config.yaml (exposing
+  GET /v1/vertex/models through LiteLLM's own Workload Identity so web-console
+  needs no GCP credentials) and adds the vertex_ai/* wildcard route so the
+  console can probe and test discovered models without hand-patching
+  litellm-config.
+*/}}
+{{- $vertexDiscoveryEnabled := and (eq $provider "vertex_ai") (default false (.Values.webConsole | default dict).enabled) }}
+{{- $vertexDiscoverySource := "" }}
+{{- if $vertexDiscoveryEnabled }}
+{{- $vertexDiscoverySource = .Files.Get "files/litellm_vertex_discovery.py" }}
+{{- if empty $vertexDiscoverySource }}
+{{- fail "the chart's files/litellm_vertex_discovery.py is missing" }}
+{{- end }}
+{{- $callbackList = append $callbackList "litellm_vertex_discovery.proxy_handler_instance" }}
+{{- end }}
 {{- $traceLogEnabled := default false .Values.litellm.traceLogEnabled }}
 {{- $traceLogPath := .Values.litellm.traceLogPath | default "/tmp/litellm_traces.jsonl" }}
 {{- $traceLogSource := "" }}
@@ -300,18 +317,18 @@
   concrete model gets routed rather than a 404 from the gateway.
 */}}
 {{- $fallback := .Values.litellm.fallback | default dict }}
-{{- $config := include "kube-agents.litellmConfig" (merge (dict "provider" $provider "model" $model "callbacks" $callbacks "maxTokens" .Values.litellm.maxTokens "reasoningEffort" .Values.litellm.reasoningEffort "dropParams" .Values.litellm.dropParams "fallback" $fallback "timeoutSeconds" $fallback.timeoutSeconds "numRetries" $fallback.numRetries "retryAfterSeconds" $fallback.retryAfterSeconds "budget" .Values.litellm.budget "replicas" .Values.litellm.replicaCount) $configEndpoint) }}
+{{- $config := include "kube-agents.litellmConfig" (merge (dict "provider" $provider "model" $model "callbacks" $callbacks "maxTokens" .Values.litellm.maxTokens "reasoningEffort" .Values.litellm.reasoningEffort "dropParams" .Values.litellm.dropParams "fallback" $fallback "timeoutSeconds" $fallback.timeoutSeconds "numRetries" $fallback.numRetries "retryAfterSeconds" $fallback.retryAfterSeconds "budget" .Values.litellm.budget "replicas" .Values.litellm.replicaCount "vertexWildcard" $vertexDiscoveryEnabled) $configEndpoint) }}
 {{- /*
   Every key the ConfigMap carries feeds the checksum: the thinking-replay
   and cache-marker hooks, the caller-auth hook, the rule file, the two redaction modules, the OAuth2
-  hook, the session-affinity hook and the optional trace logger are subPath
+  hook, the session-affinity hook, the Vertex discovery hook and the optional trace logger are subPath
   mounts too, so an edit to any of them has to roll the pods the same way an
   edit to config.yaml does. With redaction or trace logging off their extras
-  are empty strings, as are the OAuth2 and session-affinity hooks' sources
+  are empty strings, as are the OAuth2, session-affinity and Vertex discovery hooks' sources
   while those hooks are not shipped. The slot count reaches the pod as an env
   var, which rolls it by itself.
 */}}
-{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource }}
+{{- $checksumInput := printf "%s%s%s%s%s%s%s%s%s%s%s" $config $thinkingReplaySource $cacheControlStripSource $callerAuthSource $redactionConfig $redactorSource $redactionCallbackSource $oauthHookSource $traceLogSource $sessionAffinitySource $vertexDiscoverySource }}
 {{- /*
   The shadow-mode replay proxy (litellm.replayShadow; values.yaml says what it
   is). On, it and the LiteLLM pods are told apart by one label key with two
@@ -361,6 +378,10 @@ data:
   {{- if $sessionAffinityEnabled }}
   litellm_session_affinity_callback.py: |
     {{- $sessionAffinitySource | nindent 4 }}
+  {{- end }}
+  {{- if $vertexDiscoveryEnabled }}
+  litellm_vertex_discovery.py: |
+    {{- $vertexDiscoverySource | nindent 4 }}
   {{- end }}
 {{- if $generateMasterKey }}
 ---
@@ -744,6 +765,11 @@ spec:
             - name: config-volume
               mountPath: /app/litellm_session_affinity_callback.py
               subPath: litellm_session_affinity_callback.py
+            {{- end }}
+            {{- if $vertexDiscoveryEnabled }}
+            - name: config-volume
+              mountPath: /app/litellm_vertex_discovery.py
+              subPath: litellm_vertex_discovery.py
             {{- end }}
             {{- if $redactionEnabled }}
             # Beside config.yaml, because LiteLLM resolves a custom callback

@@ -157,6 +157,8 @@ To run a specific runbook, type `$` in the message box for autocomplete or open 
 
 From the header bar, you can also test a model against the cluster's inference gateway and record a preferred model or reasoning level. The selector lists the models the gateway names, and a fixed preset list when the gateway cannot be asked or names no model. Picking a model does not switch the model in use: only a Helm change does.
 
+On Vertex AI installs with the web console enabled, the gateway enables `vertex_ai/*` routing and discovers Vertex AI publisher models through its own credentials. The console probes each discovered model (cached for 5 minutes) and hides models the project cannot call. Because `vertex_ai/*` is a gateway route, any caller admitted to the gateway can also invoke other Vertex AI models accessible to the gateway's identity.
+
 A pick that answers the test writes `kubeagents.x-k8s.io/active-model` and `kubeagents.x-k8s.io/active-model-target` on the `PlatformAgent` resource, and `kubeagents.x-k8s.io/reasoning-level` for a preset model that has a reasoning level. A console with no inference gateway to ask records the pick untested. A note under the header then shows the Helm values that switch the agent to it. A pick that fails the test records nothing, and the note shows the failure with the same Helm values.
 
 A recorded model the gateway no longer serves, as after a Helm change of the default model, is ignored, and the header shows the model in use. On a gateway that routes models by pattern the record stands, because such a gateway can serve a model it does not name.
