@@ -1044,6 +1044,28 @@ func TestADelegatingProfileTaskShowsTheRoomOneAnswer(t *testing.T) {
 	}
 }
 
+// TestAChildsAnswerPostsWhenItsWaitingProfileParentIsNotSentIt: the relay
+// holds a completed child's answer back for its waiting profile parent, but
+// a hand-over that fails leaves the parent without it, so the room is shown
+// the answer after all, as before #7904, instead of nobody.
+func TestAChildsAnswerPostsWhenItsWaitingProfileParentIsNotSentIt(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	r.g.childResultFails = func() bool { return true }
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
+	conv := "discord:30/unsent"
+	_, child, _ := delegatingProfileTurn(t, r, conv)
+	completeTask(t, child, "CHILD-ANSWER: 3 namespaces")
+	waitFor(t, "the child's answer, posted once the hand-over failed", func() bool {
+		for _, p := range postsFor(r, conv) {
+			if strings.Contains(p, "CHILD-ANSWER") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // TestAWaitingProfileParentsFailedChildStillShowsItsNotice: only a completed
 // child's answer is left to the parent; a child that fails still posts its
 // notice, so the room sees what went wrong.

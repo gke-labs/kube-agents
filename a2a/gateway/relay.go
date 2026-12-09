@@ -1358,6 +1358,10 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// leaves it be, and any other completed task ends it as lineDoneMark.
 	doneLine := g.answerLineFor(rec, taskID)
 	lineAnswered := false
+	// A completed child's answer held back for its waiting profile parent,
+	// posted below after all if the parent isn't sent it.
+	var heldForParent *OutMessage
+	var heldChat chatmsg.Reading
 	switch s.Status.State {
 	case lib.StateCompleted:
 		// Whole, to the adapter whose caller is a program, before the chunked
@@ -1402,8 +1406,10 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 			// as well (#7904; spec-profiles-dispatch.md, "Results and
 			// stop": a child's terminal goes to its parent task). A parent
 			// that already ended or was stopped reads nothing, so the
-			// child's answer posts as any task's does.
+			// child's answer posts as any task's does, and so does one the
+			// hand-over below fails to send.
 			g.log.Info("child result left to its waiting profile parent", "taskId", taskID, "parent", ref.ParentTaskID)
+			heldForParent, heldChat = &answer, answerChat
 			answerChat = chatmsg.Reading{}
 		} else if !isConsoleConversation(rec.Key) {
 			if ref.TerminalObserved && result == completedNonTextResult {
@@ -1617,7 +1623,21 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	}
 	// A delegated child's end wakes the session that asked, or reaches a
 	// parent addressed to an AgentProfile, which waits open, on its .in.
-	if ref, ok := rec.TaskRefFor(taskID); ok && ref.Role == taskRoleChild && !g.deliverChildResult(ctx, rec, ref, s.Status.State, result, reason) {
+	if ref, ok := rec.TaskRefFor(taskID); ok && ref.Role == taskRoleChild {
+		handled, sent := g.handChildResult(ctx, rec, ref, s.Status.State, result, reason)
+		if heldForParent != nil && !sent {
+			// The answer was held back for a parent that didn't get it (it
+			// stopped reading, or the publish failed), so the room is shown
+			// it, as before #7904, instead of nobody.
+			g.log.Info("child result posted: its waiting profile parent was not sent it", "taskId", taskID, "parent", ref.ParentTaskID)
+			if !isConsoleConversation(rec.Key) {
+				g.postMessage(rec.Key, *heldForParent)
+			}
+			g.markFrom(rec, taskID, heldChat)
+		}
+		if handled {
+			return false
+		}
 		// Only the wake's copy carries the stand-in: the room and the
 		// observers have the result and the reason as they are.
 		wakeResult, wakeReason := result, reason

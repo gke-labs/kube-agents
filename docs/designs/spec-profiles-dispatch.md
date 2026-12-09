@@ -812,7 +812,11 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   parent's end was read but before that end canceled it posts its answer, since no parent will
   read it. A parent that is ending, but whose end the gateway hasn't read yet, still counts as
   waiting, so a child completing in that window is handed to a parent that won't answer with it.
-  While a profile task waits on its children, its waiting note isn't posted: the child's status
+  The same holds for a parent that fails, is stopped or times out after its child completed:
+  the conversation sees the parent's notice, not the child's answer. A child whose result
+  couldn't be handed to its parent (the publish failed) posts its answer instead. Only the
+  child's result is left to the parent; a turn answer the child posts before its result still
+  posts. While a profile task waits on its children, its waiting note isn't posted: the child's status
   line, "(delegated to <profile>)", shows the wait (#7904).
 - Stop on a conversation cancels its task tree through the supervisor path: the dispatcher
   tells warm workers to abandon the task (and resets them) or deletes the Job. It learns of the
