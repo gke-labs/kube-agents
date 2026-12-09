@@ -653,7 +653,7 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	if err := g.reg.IndexTask(ctx, taskID, rec.Key); err != nil {
 		g.log.Error("trigger task index write failed", "taskId", taskID, "err", err)
 	}
-	if _, err := g.client.PublishSeq(ctx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env); err != nil {
+	if _, err := g.client.PublishSeq(ctx, lib.TaskSubmitSubject(route.Profile, string(tier), lib.SubmitKindTop, taskID), env, lib.WithResend()); err != nil {
 		g.log.Error("trigger task publish failed", "trigger", s.Trigger.Name, "taskId", taskID, "err", err)
 		g.mu.Lock()
 		delete(g.taskSessions, taskID)
@@ -867,7 +867,10 @@ func (g *Gateway) handleTriggerStop(ctx context.Context, subject string, data []
 	// are sent again (the record is one per subject, and a second cancel for
 	// the same task is answered as the first).
 	if ref.Tier != "" {
-		if err := g.client.PublishDispatchStop(ctx, ref.Addressee, ref.ID); err != nil {
+		stopCtx, cancel := context.WithTimeout(ctx, dispatchStopWait)
+		err := g.client.PublishDispatchStop(stopCtx, ref.Addressee, ref.ID)
+		cancel()
+		if err != nil {
 			g.log.Error("trigger stop record publish failed", "taskId", q.TaskID, "profile", ref.Addressee, "err", err)
 			return refuse(lib.TriggerRefusedUnavailable, "the stop record could not be published")
 		}

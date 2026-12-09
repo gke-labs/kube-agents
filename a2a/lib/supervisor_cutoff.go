@@ -552,8 +552,7 @@ func IsDispatcherHoldNoticeOn(subject string, data []byte) bool {
 // IsDispatcherHoldNoticeEnvelope is whether env, read on subject, is the
 // dispatcher's hold notice (IsDispatcherHoldNotice) on a supervisor subject,
 // the only subject class it may be on. A look-alike on an events subject,
-// which a profile's pods can write for every task of the profile, is not
-// one.
+// which a profile worker can write for the task that it runs, is not one.
 func IsDispatcherHoldNoticeEnvelope(subject string, env *Envelope) bool {
 	if env == nil || env.Kind != KindStatusUpdate || !strings.HasSuffix(subject, "."+TaskClassSupervisor) {
 		return false

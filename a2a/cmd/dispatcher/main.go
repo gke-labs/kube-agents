@@ -164,7 +164,8 @@ type settings struct {
 
 // taskSigning loads the task-signing key from envTaskSigningSeedFile and the
 // credential lifetime cap. Unset, there is no key: a warning says so, once,
-// and the dispatcher runs as before. Set, the file must hold a task-signing
+// and the dispatcher's confirms carry no task credentials, so a profile
+// worker runs none of its tasks. Set, the file must hold a task-signing
 // seed: one that can't be read or isn't one is an error, and the process
 // refuses to start rather than run minting nothing. An unusable lifetime is
 // an error too. Neither the seed nor any token is ever logged.
@@ -175,7 +176,7 @@ func taskSigning(getenv func(string) string, log *slog.Logger) (nkeys.KeyPair, t
 	}
 	path := strings.TrimSpace(getenv(envTaskSigningSeedFile))
 	if path == "" {
-		log.Warn("running without a task-signing key ("+envTaskSigningSeedFile+" is unset): confirms will carry no task credentials, so profile workers keep their profile-wide bus reach",
+		log.Warn("running without a task-signing key ("+envTaskSigningSeedFile+" is unset): confirms will carry no task credentials, so profile workers will run no task",
 			"env", envTaskSigningSeedFile)
 		return nil, maxLifetime, nil
 	}

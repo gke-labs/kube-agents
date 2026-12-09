@@ -1,8 +1,9 @@
 name: Image Vulnerability Scan
 
-# Scans each image that an install pulls for known vulnerabilities and reports
-# what it finds. It is a report: its job is not a required check, and the
-# release workflow has no step for it, so it stops no merge and no release.
+# Scans each image that an install pulls for known vulnerabilities and for the
+# licenses of its packages, and reports what it finds. It is a report: its job
+# is not a required check, and the release workflow has no step for it, so it
+# stops no merge and no release.
 #
 # The job also stays green when something outside the commit fails: GitHub, a
 # registry, the scanner or its database, or code scanning. The summary then
@@ -22,12 +23,19 @@ name: Image Vulnerability Scan
 #   `images.json`, no later run closes the alerts of its category: delete the
 #   analyses of that category then;
 # - the job summary. `PUBLIC_OUTPUT` below says how much of a finding the
-#   summary shows, and if the results are kept as an artifact.
+#   summary shows, and if the results are kept as an artifact;
+# - the license part of the summary: the count of each license category for
+#   each image, and each package with a forbidden license, which also gives a
+#   warning. The license list of each image is the artifact
+#   `image-license-lists`, with each value of `PUBLIC_OUTPUT`: the license of a
+#   package in a public image is not a finding about a weakness. Licenses go to
+#   no code scanning analysis and no baseline; the header of the script says
+#   why.
 #
 # One job scans each image in turn (some minutes in total). Two jobs can pass
 # a file only as an artifact, and each person can download an artifact of a
-# public repository; with one job, the only artifact is the one that
-# `PUBLIC_OUTPUT` asks for.
+# public repository; with one job, the artifacts are the license lists and the
+# one that `PUBLIC_OUTPUT` asks for.
 #
 # The baseline is in code scanning: the analyses that the last scheduled or
 # manual run on the default branch uploaded, one for each image. A run reads
@@ -108,9 +116,10 @@ jobs:
     # is this repository, so the guard does not skip that run.
     if: github.repository == 'gke-labs/kube-agents'
     runs-on: ubuntu-latest
-    # The script starts no scan after 40 minutes, gives the uploads to code
-    # scanning 5 minutes, and gives each read of the baseline one minute;
-    # this limit is far above these, for a runner that hangs.
+    # The script starts no scan after 40 minutes, a scan ends at most 40
+    # minutes after it starts, the uploads to code scanning get 5 minutes, and
+    # each read of the baseline gets one minute; this limit is above these, for
+    # a runner that hangs.
     timeout-minutes: 120
     permissions:
       contents: read
@@ -269,6 +278,18 @@ jobs:
           path: |
             ${{ runner.temp }}/image-scan/scan/
             ${{ runner.temp }}/image-scan/sarif/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
+
+      # With each value of PUBLIC_OUTPUT: it names licenses, not findings.
+      - name: Keep the license lists
+        if: steps.images.outputs.ok == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-license-lists
+          path: ${{ runner.temp }}/image-scan/licenses/
           if-no-files-found: ignore
           overwrite: true
           retention-days: 30

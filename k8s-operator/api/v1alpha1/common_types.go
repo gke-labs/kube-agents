@@ -948,11 +948,12 @@ type DriftDetectorSpec struct {
 	// the opposite of EventWatcher, and the reason is a dependency rather than
 	// caution: the detector reads a Pub/Sub subscription that exists only where the
 	// drift-pubsub Terraform module was applied. An install without one that started
-	// the detector anyway would get a process that never exits and never reports a
-	// change — the subscription is not checked at startup, and a pull that fails
-	// because it does not exist is retried for the life of the pod. The pod stays
-	// Ready, so an install left on by accident is indistinguishable from a fleet
-	// nobody has touched.
+	// the detector anyway would get a process that never reports a change — the
+	// subscription is not checked at startup, and a pull that fails because it does
+	// not exist is retried until --first-pull-deadline (ten minutes) passes; the
+	// detector then exits and is restarted, and the third such exit logs the
+	// entrypoint's ALERT. The pod stays Ready, so an install left on by accident is
+	// otherwise indistinguishable from a fleet nobody has touched.
 	//
 	// Setting it is necessary and not sufficient. The detector also needs
 	// spec.harness.projectId, .location and .clusterName, because it verifies the
@@ -3612,9 +3613,11 @@ type BusMigrationStatus struct {
 // ProposalHumanTouches and ProposalsMergedUntouched) from the broker's, and
 // the two people readings (PeopleSeen7d and PeopleSeen30d) from the A2A
 // gateway's, TopTools, the broker's top five tool and subcommand pairs,
-// and the nine origin readings (ProposalsFromChat to ProposalsFromOther)
-// from the chat plugin's, all of which it reads every five minutes on the
-// leader; the
+// the nine origin readings (ProposalsFromChat to ProposalsFromOther)
+// from the chat plugin's, and the four stockout proposal readings
+// (StockoutProposalsAuthored, StockoutProposalsOpen, StockoutProposalsMerged
+// and StockoutProposalsClosed) from the broker's, all of which it reads every
+// five minutes on the leader; the
 // agent's own ServiceAccount holds no write verb on this status.
 type AgentUsageStatus struct {
 	// SessionsTotal is the cumulative count of sessions the agent opened: the
@@ -4021,6 +4024,50 @@ type AgentUsageStatus struct {
 	// +optional
 	ProposalsFromOther *int64 `json:"proposalsFromOther,omitempty"`
 
+	// StockoutProposalsAuthored is the forge's count now of Stockout
+	// Investigator proposals (platform-agent/remediate-stockout-* source
+	// branches; scheduled stockout-prevention fleet-audit branches are not
+	// included) this install authored in its managed repositories across open,
+	// merged and closed: kubeagents_vcs_stockout_proposals summed over state.
+	// Part of the stockout proposals reading, served by the broker alongside
+	// the details reading: absent while the details reading is warming or
+	// stale (older than an hour), against a broker that does not export the
+	// series, after two polls in a row without a reading, and while the served
+	// CRD predates the field. A 0 is a reading. Moves neither LastActiveTime
+	// nor LastHumanActiveTime.
+	// +optional
+	StockoutProposalsAuthored *int64 `json:"stockoutProposalsAuthored,omitempty"`
+
+	// StockoutProposalsOpen is the forge's count now of this install's
+	// Stockout Investigator proposals that are open:
+	// kubeagents_vcs_stockout_proposals under state open. Part of the stockout
+	// proposals reading, absent on the same terms as
+	// StockoutProposalsAuthored. Moves neither LastActiveTime nor
+	// LastHumanActiveTime.
+	// +optional
+	StockoutProposalsOpen *int64 `json:"stockoutProposalsOpen,omitempty"`
+
+	// StockoutProposalsMerged is the forge's count now of this install's
+	// Stockout Investigator proposals that are merged:
+	// kubeagents_vcs_stockout_proposals under state merged. Part of the
+	// stockout proposals reading, absent on the same terms as
+	// StockoutProposalsAuthored. Moves neither LastActiveTime nor
+	// LastHumanActiveTime.
+	// +optional
+	StockoutProposalsMerged *int64 `json:"stockoutProposalsMerged,omitempty"`
+
+	// StockoutProposalsClosed is the forge's count now of this install's
+	// Stockout Investigator proposals closed without a merge as the forge
+	// reports (every closer included, so StockoutProposalsAuthored equals
+	// open plus merged plus closed, unlike RemediationsClosedUnmergedTotal
+	// which excludes install-closed proposals):
+	// kubeagents_vcs_stockout_proposals under state closed. Part of the
+	// stockout proposals reading, absent on the same terms as
+	// StockoutProposalsAuthored. Moves neither LastActiveTime nor
+	// LastHumanActiveTime.
+	// +optional
+	StockoutProposalsClosed *int64 `json:"stockoutProposalsClosed,omitempty"`
+
 	// ClustersRegistered is the number of clusters the event watcher has
 	// built a client for: the management cluster and the Cluster Agent
 	// profiles the GKE API would describe, the management cluster counted
@@ -4076,7 +4123,7 @@ type AgentUsageStatus struct {
 	// NegativeFeedbackTotal, PositiveFeedbackTotal, the two autonomous
 	// feedback totals and the three inference totals (InputTokensTotal,
 	// OutputTokensTotal, SpendMicrosUSDTotal) alone leave it where it was,
-	// and the six proposal readings never move it.
+	// and none of the readings or TopTools move it.
 	// Scheduled maintenance jobs that run brokered commands move it too --
 	// the Controller Stall Watch cron runs some every 30 minutes by default
 	// -- so it marks agent activity of any origin, not human or operator use
