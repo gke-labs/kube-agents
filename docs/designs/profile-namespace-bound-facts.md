@@ -117,7 +117,8 @@ checked in the code and what was not. Nothing here is a proposal.
   chart refuses a render when the AgentProfile CRD lacks a field that the chart needs.
 - An apply of a CRD set does not prune. It does not change a CRD that the set does not have.
 - The operator writes a profile's card on the bus directory. The gateway reads the card with a
-  tolerant parse. A card has no field for a target shape today.
+  tolerant parse. The operator writes no target shape on a card today. The gateway's card type
+  can hold one, and the gateway does not act on it.
 - The ServiceAccount of a profile at one tier has a fixed prefix, the profile's name and the
   tier in its name, unless `spec.identity.serviceAccountName` names one. The operator refuses a
   named one with that prefix, with a reserved name, with the name of a bus principal or of
@@ -461,3 +462,5 @@ minter and both verifiers for the credential form; which clients other than `kub
 strict field validation; what an informer does after a delete of its CRD; the
 128 KiB limit on a running pod; each other design document for a scope below the cluster; a
 running install.
+The build read the code for the item of the LiteLLM key later; the second item of
+[Answers of the build](profile-namespace-bound.md#answers-of-the-build) has what it found.

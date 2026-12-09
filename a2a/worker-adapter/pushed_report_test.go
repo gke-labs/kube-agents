@@ -417,3 +417,120 @@ func TestPushedReport_ATurnThatDelegatedBeforeItsResultLeavesTheReportUnframed(t
 	cancel()
 	waitOutcome(t, done, 30*time.Second)
 }
+
+// On a harness whose conversation keeps only completed turns (core-agent), a
+// fresh pod's first turn carries the primer, the conversation's earlier
+// turns. A first turn that delegates is ended before the harness writes its
+// result, so the conversation kept nothing of it, primer included. The next
+// run starts from the conversation as it was: with the primer, not resuming
+// a session that holds none of it (#8584).
+func TestAFirstTurnThatDelegatedBeforeItsResultKeepsThePrimer(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{"mode": "delegate", "steer-sent": "1"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	url := startServer(t)
+	c := testClient(t, url)
+	const session = "chat-heron-primer1"
+	targets, err := lib.DelegateTargetsPart(lib.DelegateTargets{Targets: []lib.DelegateTarget{{Name: "platform"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	submitParts(t, c, session, "task-primer-1", "first ask", targets)
+	inner := toyRespawnStub(t, dir, "task-primer-1")
+	harness := stub(t, fmt.Sprintf("echo \"$%s\" > %q\nexec %s %q \"$@\"\n", EnvDelegateSocket, filepath.Join(dir, "sock"), inner[0], inner[1]))
+	cfg := reuseConfig(url, "task-primer-1", session, harness)
+	cfg.Primer = "EARLIER-TURNS"
+	_, d := useToyRespawn(t, &cfg)
+	cfg.Driver = completedOnlyToy{d}
+	cfg.DelegateSocket = delegateSock(t)
+	cfg.KillGrace = 5 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := runAdapter(ctx, cfg)
+
+	waitFileFor(t, filepath.Join(dir, "mid-turn"), 10*time.Second)
+	sock := strings.TrimSpace(waitFileFor(t, filepath.Join(dir, "sock"), 10*time.Second))
+	if reply := askDelegate(t, sock, lib.DelegateRequest{Addressee: "platform", Text: "which pool?"}); !reply.OK {
+		t.Fatalf("delegation refused: %+v", reply)
+	}
+	waitState(t, c, session, "task-primer-1", lib.StateCompleted)
+
+	if err := os.WriteFile(filepath.Join(dir, "mode"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	submit(t, c, session, "task-primer-2", "second ask")
+	waitState(t, c, session, "task-primer-2", lib.StateCompleted)
+	if a := readRunIfAny(dir, "argv", 2); strings.Contains(a, "--again") {
+		t.Errorf("run 2 resumed a session (%q) that kept nothing of the delegated first turn", a)
+	}
+	// The toy harness records its first line: the primer opens the prompt.
+	if p := readRunIfAny(dir, "prompt", 2); !strings.Contains(p, "You are continuing an ongoing conversation") {
+		t.Errorf("run 2's prompt %q lost the primer", p)
+	}
+	cancel()
+	waitOutcome(t, done, 30*time.Second)
+}
+
+// The same, when the harness writes a failed result before the delegation's
+// SIGTERM lands (its turn cap trips on the delegate tool's reply, say). A
+// failed result commits nothing on a completed-turns harness either, so the
+// primer is kept all the same.
+func TestAFirstTurnThatDelegatedAndThenFailedKeepsThePrimer(t *testing.T) {
+	dir := t.TempDir()
+	url := startServer(t)
+	c := testClient(t, url)
+	const session = "chat-heron-primer2"
+	targets, err := lib.DelegateTargetsPart(lib.DelegateTargets{Targets: []lib.DelegateTarget{{Name: "platform"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	submitParts(t, c, session, "task-primer-f1", "first ask", targets)
+	// A toy-dialect harness: the first run waits mid-turn for the delegation
+	// and, on its SIGTERM, writes a failed result; later runs answer.
+	harness := stub(t, fmt.Sprintf(`
+dir=%q
+n=$(( $(cat "$dir/runs" 2>/dev/null || echo 0) + 1 )); echo $n > "$dir/runs"
+echo "$*" > "$dir/argv.$n"
+echo "$%s" > "$dir/sock"
+read first || exit 1
+printf '%%s' "$first" > "$dir/prompt.$n"
+echo 'S conv-t'
+if [ $n = 1 ]; then
+  echo 1 > "$dir/mid-turn"
+  trap 'echo "ERR max_turns the turn cap tripped"; exit 0' TERM
+  while :; do sleep 0.05; done
+fi
+echo "OK turn $n"
+while read -r more; do :; done
+`, dir, EnvDelegateSocket))
+	cfg := reuseConfig(url, "task-primer-f1", session, harness)
+	cfg.Primer = "EARLIER-TURNS"
+	_, d := useToyRespawn(t, &cfg)
+	cfg.Driver = completedOnlyToy{d}
+	cfg.DelegateSocket = delegateSock(t)
+	cfg.KillGrace = 5 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := runAdapter(ctx, cfg)
+
+	waitFileFor(t, filepath.Join(dir, "mid-turn"), 10*time.Second)
+	sock := strings.TrimSpace(waitFileFor(t, filepath.Join(dir, "sock"), 10*time.Second))
+	if reply := askDelegate(t, sock, lib.DelegateRequest{Addressee: "platform", Text: "which pool?"}); !reply.OK {
+		t.Fatalf("delegation refused: %+v", reply)
+	}
+	waitState(t, c, session, "task-primer-f1", lib.StateCompleted)
+
+	submit(t, c, session, "task-primer-f2", "second ask")
+	waitState(t, c, session, "task-primer-f2", lib.StateCompleted)
+	if a := readRunIfAny(dir, "argv", 2); strings.Contains(a, "--again") {
+		t.Errorf("run 2 resumed a session (%q) that kept nothing: the first turn's only result failed", a)
+	}
+	if p := readRunIfAny(dir, "prompt", 2); !strings.Contains(p, "You are continuing an ongoing conversation") {
+		t.Errorf("run 2's prompt %q lost the primer", p)
+	}
+	cancel()
+	waitOutcome(t, done, 30*time.Second)
+}

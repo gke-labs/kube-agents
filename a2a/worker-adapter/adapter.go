@@ -308,6 +308,12 @@ type Config struct {
 	// child, named in the delivery turn. Empty writes none.
 	DelegationResultDir string
 
+	// VerbatimResults is the allowlist of collector commands whose record a
+	// delegated child returns as its command printed it (verbatimresult.go).
+	// A profile worker sets it on a child task's Config only; nil returns
+	// every result as the model wrote it.
+	VerbatimResults *VerbatimResults
+
 	// TaskStem names the consumers of a profile worker's task connection
 	// (lib.TaskConsumerStem), which the callout grants instead of the pod's.
 	// Empty for every other run.
@@ -554,6 +560,10 @@ type adapter struct {
 	// tools writes the task's per-tool log lines (Config.ToolLines), or is
 	// nil and writes none.
 	tools *toolLog
+	// verbatim follows a child task's allowlisted collector calls and
+	// returns the record its command printed (Config.VerbatimResults,
+	// verbatimresult.go). Nil-safe, and nil outside a child task.
+	verbatim *verbatimCapture
 	// askKind is the mark.ask token for the task's prompt (lib/askkind),
 	// carried on every progress line as the hermes-bridge carries it, so the
 	// gateway's reaction follows a profile task as it follows a platform one
@@ -583,9 +593,10 @@ type adapter struct {
 	// task framed into its opening prompt, "" when it framed none, handed
 	// to the session loop on the outcome.
 	reportFramed string
-	// harnessResult is whether the harness wrote a result for any turn of
-	// this task. A turn the adapter ended first (a delegation, a cancel)
-	// wrote none, and a harness that keeps only completed turns
+	// harnessResult is whether the harness wrote a result that didn't fail
+	// for any turn of this task. A turn the adapter ended first (a
+	// delegation, a cancel) wrote none, and one whose only result failed
+	// committed nothing: a harness that keeps only completed turns
 	// (completedTurnsOnly) never kept it, nor the report framed into it.
 	harnessResult bool
 
@@ -863,6 +874,7 @@ func newTaskAdapter(cfg Config, b *busConns) *adapter {
 		from:     lib.Party{Session: cfg.Addressee(), AgentType: string(cfg.driver().Harness()), Profile: cfg.Profile},
 		appended: map[string]bool{},
 		tools:    newToolLog(cfg.Logger, cfg.TaskID, cfg.ToolLines),
+		verbatim: newVerbatimCapture(cfg.VerbatimResults),
 	}
 }
 
@@ -1617,6 +1629,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					switch ev.Kind {
 					case EventToolResult:
 						a.tools.ended(ev)
+						a.verbatim.ended(ev)
 						// A tool step's result is in. Its content, when the
 						// driver carries one, feeds the seen-values set for the
 						// answer's scrub and is never published. And the call
@@ -1677,10 +1690,16 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						a.flushProgressTail(ctx)
 						a.seam(seamActivity, ev.Tool)
 						a.tools.started(ev)
+						a.verbatim.started(ev)
 						a.cfg.Trajectory.Record(a.taskID, ev.Tool, ev.Input, nil, time.Now())
 						a.publishActivity(ctx, ev)
 					case EventResult:
-						a.harnessResult = true
+						// A failed result commits nothing on a harness that
+						// keeps only completed turns, so only one that didn't
+						// fail counts as kept (#8584).
+						if !ev.Failed {
+							a.harnessResult = true
+						}
 						a.flushProgressTail(ctx)
 						// What the turn cost goes out first, whatever the turn
 						// decided: a delegating turn, a steered one and an errored
@@ -2152,7 +2171,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
 	case sawResult && resultErr == "":
-		return a.completeWith(resultText)
+		// A child that ran an allowlisted collector command returns the
+		// record that command printed, at the head of its result.
+		return a.completeWith(a.verbatim.compose(resultText))
 	case sawResult:
 		state := lib.StateFailed
 		// The token is the driver's: a reason word, but a driver may

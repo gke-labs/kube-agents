@@ -196,16 +196,19 @@ func sessionLoop(ctx context.Context, cfg Config, b *busConns, w *taskWatcher, f
 	for {
 		if out.launched {
 			switch {
-			case out.harnessSession != "" && keepsOnlyCompletedTurns(cfg.driver()) && out.res.State != lib.StateCompleted && !out.turnCommitted:
+			case out.harnessSession != "" && keepsOnlyCompletedTurns(cfg.driver()) && (out.res.State != lib.StateCompleted || !out.harnessResult) && !out.turnCommitted:
 				// This driver's conversation keeps a turn only when it
 				// completes, so a task none of whose turns completed added
 				// nothing: the loop stays where it was. Before any turn has
 				// completed that means the next run starts fresh with the
 				// primer; after one, it resumes the same conversation. A
-				// task whose earlier turn completed on a process a later one
-				// replaced (turnCommitted) added that turn, and resumes below.
-				log.Warn("the turn did not complete, and this harness keeps only completed turns; the next run starts from the conversation as it was",
-					"task", out.lastTask(cfg), "resume", resume != "")
+				// task that ended completed with no result the harness
+				// wrote (a turn that delegated is ended before its result)
+				// added nothing either (#8584). A task whose earlier turn
+				// completed on a process a later one replaced
+				// (turnCommitted) added that turn, and resumes below.
+				log.Warn("no turn of the task was kept, and this harness keeps only completed turns; the next run starts from the conversation as it was",
+					"task", out.lastTask(cfg), "resume", resume != "", "state", out.res.State)
 			case out.harnessSession != "":
 				// The primer went into a harness session that said it
 				// exists, so every later run resumes it instead. So did

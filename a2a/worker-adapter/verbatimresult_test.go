@@ -1,0 +1,389 @@
+package workeradapter
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/answerscrub"
+)
+
+const (
+	testDriftScript = lib.ScriptRoot + "fleet-audit/fleet_drift.py"
+	testRetroScript = lib.ScriptRoot + "fleet-audit/upgrade_retrospective.py"
+	testDriftPrefix = "FLEET_DRIFT_RECORD "
+	testRetroPrefix = "UPGRADE_RETROSPECTIVE_REVIEW "
+)
+
+func testVerbatim() *VerbatimResults {
+	return &VerbatimResults{commands: []VerbatimCommand{
+		{Script: testDriftScript, Flag: "--cluster-record", Prefix: testDriftPrefix},
+		{Script: testRetroScript, Flag: "--cluster-review", Prefix: testRetroPrefix},
+	}}
+}
+
+const (
+	driftCmd = "python3 " + testDriftScript + " --cluster-record --project p1 --location us-central1 --cluster c1 --scope-projects p1 --config-connector"
+	retroCmd = "python3 " + testRetroScript + " --scope-projects p1 --cluster-review p1/us-central1/c1 --slice-file - <<'SLICE'\nUPGRADE_RETROSPECTIVE_SLICE {\"a\": \"b c\", \"d\": [1, 2]}\nSLICE"
+)
+
+// The commands the canaries' prompts name qualify; a command shaped any
+// other way, or naming another script or flag, does not, so a prompt can't
+// make the worker return any other command's output.
+func TestOnlyAnAllowlistedCollectorCommandQualifies(t *testing.T) {
+	v := testVerbatim()
+	for name, cmd := range map[string]string{
+		"the drift record":                 driftCmd,
+		"the retrospective review":         retroCmd,
+		"the heredoc with a trailing line": retroCmd + "\n",
+	} {
+		if got := v.match(cmd); got == nil {
+			t.Errorf("%s: %q does not qualify, want it to", name, cmd)
+		}
+	}
+	for name, cmd := range map[string]string{
+		"another script":              "python3 " + lib.ScriptRoot + "fleet-audit/collect.py --cluster-record --project p1",
+		"the script without its flag": "python3 " + testDriftScript + " --project p1 --location l --cluster c",
+		"another script's flag":       "python3 " + testDriftScript + " --cluster-review p1/l/c",
+		"echo of a record":            "echo " + testDriftPrefix + "{}",
+		"a second command":            driftCmd + "; echo " + testDriftPrefix + "{}",
+		"an and-list":                 driftCmd + " && echo hi",
+		"a pipe":                      driftCmd + " | tail -1",
+		"a redirect":                  driftCmd + " > /tmp/out",
+		"a command substitution":      "python3 " + testDriftScript + " --cluster-record --project $(cat p)",
+		"a variable":                  "python3 " + testDriftScript + " --cluster-record --project $P",
+		"a quoted argument":           "python3 " + testDriftScript + " --cluster-record --project 'p1'",
+		"a glob":                      "python3 " + testDriftScript + " --cluster-record --project p*",
+		"a background job":            driftCmd + " &",
+		"python, not python3":         "python " + testDriftScript + " --cluster-record --project p1",
+		"through bash -c":             "bash -c 'python3 " + testDriftScript + " --cluster-record'",
+		"a relative script":           "python3 fleet_drift.py --cluster-record --project p1",
+		"a second line":               driftCmd + "\necho " + testDriftPrefix + "{}",
+		"an unquoted heredoc":         strings.Replace(retroCmd, "<<'SLICE'", "<<SLICE", 1),
+		"a heredoc never closed":      strings.TrimSuffix(retroCmd, "\nSLICE"),
+		"a command after the heredoc": retroCmd + "\necho " + testRetroPrefix + "{}",
+		"a heredoc not at the end":    "python3 " + testRetroScript + " --cluster-review p/l/c <<'SLICE' --slice-file -\nx\nSLICE",
+		"empty":                       "",
+	} {
+		if got := v.match(cmd); got != nil {
+			t.Errorf("%s: %q qualifies under %+v, want it not to", name, cmd, *got)
+		}
+	}
+	var none *VerbatimResults
+	if none.match(driftCmd) != nil {
+		t.Error("a nil allowlist qualified a command")
+	}
+}
+
+func bashCall(t *testing.T, id, command string) Event {
+	t.Helper()
+	in, err := json.Marshal(map[string]string{"command": command})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Event{Kind: EventActivity, Tool: "bash", CallID: id, Input: in}
+}
+
+func bashResult(t *testing.T, id string, exit int, stdout string) Event {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"exit_code": exit, "stdout": stdout, "stderr": ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Event{Kind: EventToolResult, Tool: "bash", CallID: id, ToolResult: raw}
+}
+
+const testRecord = testDriftPrefix + `{"calls":"eJyrVkrOz0nNTVWyUlAqzy/KSVGqBQBGgwbq","digest":"0123"}`
+
+// The result a child returns: the record its command printed at the head,
+// the model's reply after it with its own copy of the record dropped.
+func TestTheChildReturnsTheRecordItsCommandPrinted(t *testing.T) {
+	c := newVerbatimCapture(testVerbatim())
+	c.started(bashCall(t, "c1", driftCmd))
+	c.ended(bashResult(t, "c1", 0, "reading p1/us-central1/c1\n"+testRecord+"\n"))
+	reply := "Done.\n" + testDriftPrefix + `{"calls":"eJyrVkrOz0nNTVWyUlAqzy/KSVGqBQBGgwbX","digest":"0123"}`
+	got := c.compose(reply)
+	lines := strings.Split(got, "\n")
+	if lines[0] != testRecord {
+		t.Fatalf("the result's head = %q, want the record as printed", lines[0])
+	}
+	if n := strings.Count(got, testDriftPrefix); n != 1 {
+		t.Errorf("the result carries %d record lines, want the worker's one:\n%s", n, got)
+	}
+	if !strings.Contains(got, "Done.") || !strings.Contains(got, verbatimDropped) {
+		t.Errorf("the model's reply isn't kept beside the record with its copy dropped:\n%s", got)
+	}
+}
+
+// When no allowlisted command ran, the result is the model's reply, byte for
+// byte, record lines included: what a child returns today.
+func TestAResultWithNoAllowlistedCommandIsTheModelsReply(t *testing.T) {
+	c := newVerbatimCapture(testVerbatim())
+	c.started(bashCall(t, "c1", "echo "+testRecord))
+	c.ended(bashResult(t, "c1", 0, testRecord+"\n"))
+	reply := "Here it is:\n" + testRecord
+	if got := c.compose(reply); got != reply {
+		t.Errorf("compose = %q, want the reply unchanged", got)
+	}
+	var none *verbatimCapture
+	if got := none.compose(reply); got != reply {
+		t.Errorf("a nil capture's compose = %q, want the reply unchanged", got)
+	}
+	off := newVerbatimCapture(nil)
+	off.started(bashCall(t, "c1", driftCmd))
+	off.ended(bashResult(t, "c1", 0, testRecord+"\n"))
+	if got := off.compose(reply); got != reply {
+		t.Errorf("with no allowlist, compose = %q, want the reply unchanged", got)
+	}
+}
+
+// An allowlisted call that gives no single whole record leaves no record, and
+// the model's copy is still dropped, so its cluster is reported as not
+// reviewed rather than merged from text the model wrote.
+func TestAnAllowlistedRunWithNoWholeRecordReturnsNone(t *testing.T) {
+	for name, res := range map[string]Event{
+		"no record line":    bashResult(t, "c1", 0, "nothing\n"),
+		"two record lines":  bashResult(t, "c1", 0, testRecord+"\n"+testRecord+"\n"),
+		"an open last line": bashResult(t, "c1", 0, "reading\n"+testRecord),
+		"a cut output":      bashResult(t, "c1", 0, testRecord[:20]+"\n... [truncated by core-agent: original size 99999 bytes; ask with a narrower scope or read in chunks]"),
+		"a failed call":     {Kind: EventToolResult, Tool: "bash", CallID: "c1", Failed: true},
+		"no exit code":      {Kind: EventToolResult, Tool: "bash", CallID: "c1", ToolResult: json.RawMessage(`{"stdout":"` + testDriftPrefix + `{}"}`)},
+		"timed out":         {Kind: EventToolResult, Tool: "bash", CallID: "c1", ToolResult: json.RawMessage(`{"exit_code":0,"timed_out":true,"stdout":"` + testDriftPrefix + `{}"}`)},
+	} {
+		c := newVerbatimCapture(testVerbatim())
+		c.started(bashCall(t, "c1", driftCmd))
+		c.ended(res)
+		got := c.compose("ok\n" + testRecord)
+		if !strings.HasPrefix(got, verbatimNone) || strings.Contains(got, testDriftPrefix) {
+			t.Errorf("%s: compose = %q, want the no-record note and no record line", name, got)
+		}
+	}
+}
+
+// The last allowlisted run decides: a retry that succeeds returns its record,
+// and a good run followed by a failed one returns none.
+func TestTheLastAllowlistedRunDecides(t *testing.T) {
+	c := newVerbatimCapture(testVerbatim())
+	c.started(bashCall(t, "c1", driftCmd))
+	c.ended(bashResult(t, "c1", 1, "boom\n"))
+	c.started(bashCall(t, "c2", driftCmd))
+	c.ended(bashResult(t, "c2", 0, testRecord+"\n"))
+	if got := c.compose("ok"); !strings.HasPrefix(got, testRecord+"\n") {
+		t.Errorf("after a good retry, compose = %q, want its record", got)
+	}
+	c.started(bashCall(t, "c3", driftCmd))
+	c.ended(bashResult(t, "c3", 1, "boom\n"))
+	if got := c.compose("ok"); !strings.HasPrefix(got, verbatimNone) {
+		t.Errorf("after a failed last run, compose = %q, want none", got)
+	}
+	// A result for a call that ran no allowlisted command changes nothing.
+	c.started(bashCall(t, "c4", "ls"))
+	c.ended(bashResult(t, "c4", 0, testRecord+"\n"))
+	if got := c.compose("ok"); !strings.HasPrefix(got, verbatimNone) {
+		t.Errorf("an unlisted call's result changed the record: %q", got)
+	}
+}
+
+func writeAllowlist(t *testing.T, root, body string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(root, "fleet-audit", "verbatim-results.json")
+	writeScript(t, path, body, mode)
+	return lib.ScriptRoot + "fleet-audit/verbatim-results.json"
+}
+
+// The allowlist loads only from a file the script mode's check passes, with
+// entries of the right shapes; a missing file is no allowlist.
+func TestTheAllowlistLoadsOnlyFromAnImageFile(t *testing.T) {
+	good := `{"commands":[{"script":"` + testDriftScript + `","flag":"--cluster-record","prefix":"` + testDriftPrefix + `"}]}`
+	root, check := scriptRoot(t)
+	if v, err := LoadVerbatimResults(lib.ScriptRoot+"fleet-audit/verbatim-results.json", check); v != nil || err != nil {
+		t.Fatalf("a missing allowlist = %v, %v; want none and no error", v, err)
+	}
+	path := writeAllowlist(t, root, good, 0o644)
+	v, err := LoadVerbatimResults(path, check)
+	if err != nil || v.match(driftCmd) == nil {
+		t.Fatalf("the image's allowlist = %v, %v; want it loaded", v, err)
+	}
+	for name, body := range map[string]string{
+		"an unknown field":          `{"commands":[],"extra":1}`,
+		"a script outside the root": `{"commands":[{"script":"/usr/bin/python3","flag":"--x","prefix":"ABCD "}]}`,
+		"a flag that isn't one":     `{"commands":[{"script":"` + testDriftScript + `","flag":"-x;","prefix":"ABCD "}]}`,
+		"a lower-case prefix":       `{"commands":[{"script":"` + testDriftScript + `","flag":"--x","prefix":"abcd "}]}`,
+		"a prefix with no space":    `{"commands":[{"script":"` + testDriftScript + `","flag":"--x","prefix":"ABCD"}]}`,
+		"not JSON":                  `commands`,
+	} {
+		root, check := scriptRoot(t)
+		path := writeAllowlist(t, root, body, 0o644)
+		if v, err := LoadVerbatimResults(path, check); err == nil {
+			t.Errorf("%s: loaded %v, want an error", name, v)
+		}
+	}
+	root, check = scriptRoot(t)
+	path = writeAllowlist(t, root, good, 0o666)
+	if v, err := LoadVerbatimResults(path, check); err == nil {
+		t.Errorf("a world-writable allowlist loaded: %v", v)
+	}
+	root, check = scriptRoot(t)
+	path = writeAllowlist(t, root, good, 0o644)
+	other := scriptFileCheck{root: check.root, ownerUID: check.ownerUID + 1, workerUID: check.workerUID, set: true}
+	if v, err := LoadVerbatimResults(path, other); err == nil {
+		t.Errorf("an allowlist another uid owns loaded: %v", v)
+	}
+}
+
+// Through the adapter: a child task whose harness ran the drift collector
+// publishes the record its bash step printed at the head of its result, even
+// though the model's reply changed a character in it; the result still goes
+// through the scrub.
+func TestAChildTaskPublishesTheCollectorsRecordAsPrinted(t *testing.T) {
+	line := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	changed := strings.Replace(testRecord, "BGgwbq", "BGgwbX", 1)
+	response := line(map[string]any{"exit_code": 0, "stderr": "", "stdout": testRecord + "\n" + secretManifest(t, synthSeenValue)})
+	lines := []string{
+		line(map[string]any{"type": "init", "session": "s-verbatim-1", "model": "model-default"}),
+		line(map[string]any{"type": "tool_call", "id": "c1", "tool": "bash", "input": map[string]any{"command": driftCmd}}),
+		line(map[string]any{"type": "tool_result", "id": "c1", "tool": "bash", "text": response}),
+		line(map[string]any{"type": "result", "text": changed + "\nThe secret was " + synthSeenValue + "."}),
+	}
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const session, taskID = "chat-verbatim-a1", "task-verbatim-1"
+	url := startServer(t)
+	c := testClient(t, url)
+	submit(t, c, session, taskID, "review cluster c1")
+	cfg := adapterConfig(url, taskID, session, stub(t, fmt.Sprintf("read first || exit 1\ncat %q\n", path)))
+	cfg.Driver = countingDriver{coreAgentDriver: newCoreAgentDriver(), onStart: func() {}}
+	cfg.VerbatimResults = testVerbatim()
+	out := waitOutcome(t, runAdapter(context.Background(), cfg), 30*time.Second)
+	task := foldTask(t, c, session, taskID)
+	if out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("state=%q err=%v final=%+v", out.res.State, out.err, task.FinalMessage)
+	}
+	got := artifactText(task, lib.ArtifactResult)
+	if !strings.HasPrefix(got, testRecord+"\n") {
+		t.Errorf("the result = %q, want the record as printed at its head", got)
+	}
+	if strings.Contains(got, changed) {
+		t.Errorf("the model's changed copy reached the result: %q", got)
+	}
+	if strings.Contains(got, synthSeenValue) || !strings.Contains(got, answerscrub.Redacted) {
+		t.Errorf("the result = %q, want the seen value redacted", got)
+	}
+}
+
+// Only a delegated child's task gets the allowlist.
+func TestOnlyAChildTaskReturnsARecordVerbatim(t *testing.T) {
+	v := testVerbatim()
+	if verbatimFor(lib.SubmitKindChild, v) != v {
+		t.Error("a child task didn't get the allowlist")
+	}
+	for _, kind := range []string{lib.SubmitKindTop, "", "other"} {
+		if verbatimFor(kind, v) != nil {
+			t.Errorf("a %q task got the allowlist", kind)
+		}
+	}
+}
+
+// A collector that read its cluster with an error prints a record naming it
+// and exits non-zero; that record is still the one returned, so the parent
+// reports the read error rather than a missing record.
+func TestARecordFromANonZeroExitIsStillReturned(t *testing.T) {
+	c := newVerbatimCapture(testVerbatim())
+	c.started(bashCall(t, "c1", driftCmd))
+	c.ended(bashResult(t, "c1", 1, testRecord+"\n"))
+	if got := c.compose("the read failed"); !strings.HasPrefix(got, testRecord+"\n") {
+		t.Errorf("compose = %q, want the record at its head", got)
+	}
+}
+
+// Every line the collectors would read as a record in the model's reply is
+// dropped, however Python's splitlines and strip would find it.
+func TestARecordLineInTheReplyIsDroppedAsTheCollectorsSplitIt(t *testing.T) {
+	for name, reply := range map[string]string{
+		"after a carriage return":            "ok\r" + testRecord,
+		"after a line separator":             "ok\u2028" + testRecord,
+		"after a form feed":                  "ok\f" + testRecord,
+		"behind a no-break space":            "ok\n\u00a0" + testRecord,
+		"behind a unit separator":            "ok\n\x1f" + testRecord,
+		"behind spaces and a unit separator": "ok\n \x1f\t" + testRecord,
+		"behind a quote":                     "ok\n> " + testRecord,
+		"in backticks":                       "ok\n`" + testRecord + "`",
+	} {
+		c := newVerbatimCapture(testVerbatim())
+		c.started(bashCall(t, "c1", driftCmd))
+		c.ended(bashResult(t, "c1", 0, testRecord+"\n"))
+		got := c.compose(reply)
+		if n := strings.Count(got, testDriftPrefix); n != 1 {
+			t.Errorf("%s: %d record lines in %q, want the worker's one", name, n, got)
+		}
+	}
+}
+
+// An override that names a path outside the script root is refused, not read
+// as a missing file.
+func TestAnAllowlistOutsideTheScriptRootIsRefused(t *testing.T) {
+	_, check := scriptRoot(t)
+	if v, err := LoadVerbatimResults("/tmp/verbatim-results.json", check); err == nil {
+		t.Errorf("an allowlist outside the root = %v, want an error", v)
+	}
+}
+
+// A credential shape inside the record line itself is scrubbed from the
+// child's result on its way out: the worker's verbatim record takes the
+// answer scrub like any result, and the parent then saves no file for a
+// result the scrub changed.
+func TestACredentialInTheCollectorsRecordIsScrubbedFromTheChildsResult(t *testing.T) {
+	line := func(v any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	const token = "ghp_SYNTHETIC0000000000000000"
+	record := testDriftPrefix + `{"calls":"eJyrVkrOz0nNTVWyUlAqzy/KSVGqBQBGgwbq","note":"` + token + `","digest":"0123"}`
+	response := line(map[string]any{"exit_code": 0, "stderr": "", "stdout": record + "\n"})
+	lines := []string{
+		line(map[string]any{"type": "init", "session": "s-verbatim-2", "model": "model-default"}),
+		line(map[string]any{"type": "tool_call", "id": "c1", "tool": "bash", "input": map[string]any{"command": driftCmd}}),
+		line(map[string]any{"type": "tool_result", "id": "c1", "tool": "bash", "text": response}),
+		line(map[string]any{"type": "result", "text": "Done."}),
+	}
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const session, taskID = "chat-verbatim-a2", "task-verbatim-2"
+	url := startServer(t)
+	c := testClient(t, url)
+	submit(t, c, session, taskID, "review cluster c1")
+	cfg := adapterConfig(url, taskID, session, stub(t, fmt.Sprintf("read first || exit 1\ncat %q\n", path)))
+	cfg.Driver = countingDriver{coreAgentDriver: newCoreAgentDriver(), onStart: func() {}}
+	cfg.VerbatimResults = testVerbatim()
+	out := waitOutcome(t, runAdapter(context.Background(), cfg), 30*time.Second)
+	task := foldTask(t, c, session, taskID)
+	if out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("state=%q err=%v final=%+v", out.res.State, out.err, task.FinalMessage)
+	}
+	got := artifactText(task, lib.ArtifactResult)
+	if !strings.HasPrefix(got, testDriftPrefix) {
+		t.Errorf("the result = %q, want the worker's record at its head", got)
+	}
+	if strings.Contains(got, token) || !strings.Contains(got, answerscrub.Redacted) {
+		t.Errorf("the result = %q, want the token in the record redacted", got)
+	}
+}

@@ -24,7 +24,7 @@ spec:
       - name: tpu-v5e-training-reservation
         zones: ['us-central1-a']    # TPU reservations are zonal — pin explicitly
 
-  # 2. On-Demand — guarantees forward progress when reservation is exhausted
+  # 2. On-Demand — fallback when reservation is exhausted; subject to zonal capacity, so it can stock out
   - tpu:
       type: tpu-v5-lite-podslice
       count: 8
