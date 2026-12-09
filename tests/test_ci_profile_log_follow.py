@@ -38,6 +38,7 @@ _KUBECTL_STUB = textwrap.dedent(
         echo "$$" >> "${STUB_STREAM_PIDS}"
         args="$*"; pod="${args#*logs -f pod/}"; pod="${pod%% *}"
         echo "STREAM ${pod}"
+        case " ${STUB_FAST_PODS:-} " in *" ${pod} "*) exit 0 ;; esac
         head -c "${STUB_STREAM_BYTES:-0}" /dev/zero | tr '\\0' 'x'
         exec sleep "${STUB_STREAM_SECONDS:-60}"
         ;;
@@ -214,6 +215,26 @@ class ProfileLogFollowTest(unittest.TestCase):
         time.sleep(1.0)
         self.assertEqual(len(self.stream_calls()), 3)
         self.assertEqual((self.dir / "followed.txt").read_text(), "job-a\tcluster\n")
+
+    def test_a_retry_the_live_cap_holds_back_keeps_its_tries(self) -> None:
+        # job-b's stream fails at once; job-a holds the only live slot for
+        # many polls. Once it frees, job-b still gets its retries.
+        self.env["STUB_FAST_PODS"] = "job-b"  # ends at once, with one line
+        self.env["STUB_STREAM_BYTES"] = "2048"  # job-a's stream ran: never retried
+        self.listing.write_text("job-b\tcluster\tRunning\n")
+        self.start(A2A_DIAG_PROFILE_FOLLOW_MAX_LIVE="1", A2A_DIAG_PROFILE_FOLLOW_TRIES="3")
+        b_starts = lambda: sum("pod/job-b " in f"{c} " for c in self.stream_calls())  # noqa: E731
+        self.wait_for(lambda: b_starts() >= 1, "job-b's first stream")
+        self.listing.write_text("job-a\tcluster\tRunning\n")
+        self.wait_for(lambda: any("pod/job-a " in f"{c} " for c in self.stream_calls()), "job-a's stream")
+        before = b_starts()
+        self.listing.write_text("job-a\tcluster\tRunning\njob-b\tcluster\tRunning\n")
+        time.sleep(1.5)  # several polls at the cap
+        self.assertEqual(b_starts(), before)
+        # job-a's task ends: its stream ends and its pod is deleted.
+        self.listing.write_text("job-b\tcluster\tRunning\n")
+        os.kill(self.stream_pids()[-1], 9)
+        self.wait_for(lambda: b_starts() == 3, "job-b's remaining retries once the slot freed")
 
     def test_a_stream_that_wrote_its_log_is_not_retried(self) -> None:
         self.env["STUB_STREAM_SECONDS"] = "0"

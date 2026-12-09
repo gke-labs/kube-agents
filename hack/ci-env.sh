@@ -1710,7 +1710,6 @@ _profile_log_follow_loop() {
         if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then continue; fi
         (( $(wc -c < "${dir}/${base}.log" 2>/dev/null || echo 0) < A2A_DIAG_PROFILE_FOLLOW_RETRY_BELOW_BYTES )) || continue
         (( tries < A2A_DIAG_PROFILE_FOLLOW_TRIES )) || continue
-        echo $((tries + 1)) > "${dir}/${base}.tries"
       elif (( followed >= A2A_DIAG_PROFILE_FOLLOW_MAX_FOLLOWED )); then
         grep -q '^truncated' "${dir}/followed.txt" 2>/dev/null \
           || echo "truncated: followed the first ${A2A_DIAG_PROFILE_FOLLOW_MAX_FOLLOWED} pods" >> "${dir}/followed.txt"
@@ -1721,10 +1720,14 @@ _profile_log_follow_loop() {
         kill -0 "${pid}" 2>/dev/null && live+=("${pid}")
       done
       (( ${#live[@]} < A2A_DIAG_PROFILE_FOLLOW_MAX_LIVE )) || break
+      # Counted only once a stream starts: a retry the live cap held back
+      # keeps its tries.
       if [ ! -e "${dir}/${base}.tries" ]; then
         followed=$((followed + 1))
         printf '%s\t%s\n' "${pod}" "${profile}" >> "${dir}/followed.txt"
         echo 1 > "${dir}/${base}.tries"
+      else
+        echo $((tries + 1)) > "${dir}/${base}.tries"
       fi
       kubectl ${ctx_args[@]+"${ctx_args[@]}"} logs -f "pod/${pod}" -n "${ns}" --all-containers --prefix \
         --ignore-errors --limit-bytes="${A2A_DIAG_PROFILE_FOLLOW_STREAM_BYTES}" > "${dir}/${base}.log" 2>&1 &
