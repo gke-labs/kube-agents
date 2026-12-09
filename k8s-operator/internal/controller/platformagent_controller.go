@@ -605,12 +605,17 @@ type PlatformAgentReconciler struct {
 	// leaves ObservedVersion out of its unchanged check so the write the API
 	// server prunes does not repeat on every pass.
 	prunedObservedVersion sync.Map
+	// driftDetectorNotHonouredRecorded holds, per CR, the UID, generation and
+	// message recordDriftDetectorNotHonoured last wrote, so the Warning is
+	// written once per generation rather than every reconcile.
+	driftDetectorNotHonouredRecorded sync.Map
 
 	// prunedNewerFields records, per CR (usagePollKey) and per newer
 	// status.usage field -- the cluster gauges as one (usageNewerFieldGauges),
 	// the proposal readings as one (usageNewerFieldReadings), the two people
 	// readings as one (usageNewerFieldPeople), the nine origin readings as one
-	// (usageNewerFieldOrigins), the three inference totals as one
+	// (usageNewerFieldOrigins), the four stockout proposal readings as one
+	// (usageNewerFieldStockoutProposals), the three inference totals as one
 	// (usageNewerFieldInference), lastHumanActiveTime, and each other
 	// counter after the first schema by its name -- the last poll in which the usage counters poller wrote the field
 	// and it came back absent: a served CRD at a previous schema, which has
@@ -1102,7 +1107,10 @@ type PlatformAgentReconciler struct {
 // carries the copy for the profile namespace, and the chart renders the same rules as a Role
 // in the release namespace and in the profile namespace. A PlatformAgent in any other
 // namespace needs that Role and a RoleBinding there. The writers:
-// ensureKubeProxyTLSSecret creates and renews the kube-proxy TLS Secret on every install; the
+// ensureKubeProxyTLSSecret creates and renews the kube-proxy TLS Secret on every install;
+// ensureProfileIdentitiesSecret creates and rewrites the profile identity map's Secret on every
+// install; ensureCredentialProxyControlSecret creates the broker's control Secret under
+// `sizingProfile: auto`; the
 // mode-next A2A stack creates, repairs, patches and deletes the NATS credentials, config, TLS,
 // callout-key, inject-token, door-token and MCP-access Secrets it generates; and
 // reconcileInferenceKeys creates and repairs the inference gateway caller-key Secrets and their
@@ -1214,12 +1222,15 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.recordIntegrationWarnings(instance)
 	}
 	r.recordRetiredBridgeExecutor(instance)
-
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
 		r.forgetA2ABusWalk(instance)
 		return r.handleDeletion(ctx, instance)
 	}
+
+	// After the deletion intercept: a CR on its way out needs no advice on its
+	// spec, and a pass after handleDeletion forgot the record would re-insert it.
+	r.recordDriftDetectorNotHonoured(instance)
 
 	// 1a. spec.hold, for kube-proxy and the broker, before any step that can
 	// fail or park the reconcile: an operator's kill switch must not wait on an
@@ -6184,6 +6195,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.prunedBusMigrationStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.singleServerBusWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedObservedVersion.Delete(client.ObjectKeyFromObject(agent))
+	r.driftDetectorNotHonouredRecorded.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedSizingTier.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedSizingStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.sizingUtilState.Delete(client.ObjectKeyFromObject(agent))
@@ -7317,6 +7329,35 @@ func (r *PlatformAgentReconciler) recordIntegrationWarnings(agent *agentv1alpha1
 	for _, warning := range resolved.Warnings() {
 		r.recordEvent(agent, corev1.EventTypeWarning, conditionReasonIntegrationWarning, warning)
 	}
+}
+
+// reasonDriftDetectorNotStarted is the Event reason for a driftDetector.enabled:
+// true the operator turned off (driftDetectorNotHonoured).
+const reasonDriftDetectorNotStarted = "DriftDetectorNotStarted"
+
+// recordDriftDetectorNotHonoured writes a Warning Event on an agent whose
+// driftDetector.enabled: true is turned off for want of the harness triple or
+// for a numeric projectId, naming the fields to fix (#1933). An Event rather
+// than a status condition: a condition would change the CRD's status contract
+// for one field, and an Event needs no grant the operator lacks.
+//
+// Once per generation and message, not every reconcile: client-go's spam
+// filter shares one Warning budget per object across every reason, so a
+// standing misconfiguration written each pass would crowd out the controller's
+// other Warnings on the same CR. A spec edit, or an operator restart, writes it
+// again.
+func (r *PlatformAgentReconciler) recordDriftDetectorNotHonoured(agent *agentv1alpha1.PlatformAgent) {
+	reason := driftDetectorNotHonoured(agent)
+	objKey := client.ObjectKeyFromObject(agent)
+	if reason == "" {
+		r.driftDetectorNotHonouredRecorded.Delete(objKey)
+		return
+	}
+	key := fmt.Sprintf("%s\x00%d\x00%s", agent.UID, agent.Generation, reason)
+	if prev, loaded := r.driftDetectorNotHonouredRecorded.Swap(objKey, key); loaded && prev == key {
+		return
+	}
+	r.recordEvent(agent, corev1.EventTypeWarning, reasonDriftDetectorNotStarted, reason)
 }
 
 // recordEvent writes an Event on obj through the manager's recorder, and

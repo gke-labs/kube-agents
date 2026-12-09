@@ -512,6 +512,27 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 	add(refused("a project target on the nats audience",
 		projectTarget(`{"project":"proj-a"}`, `"aud":"credential-proxy"`, `"aud":"nats"`)))
 
+	// A namespace target (#3009, docs/designs/profile-namespace-bound.md):
+	// the three keys of a cluster target with the key namespace beside them,
+	// and the near shapes. Neither verifier knows the key, and both refuse a
+	// key that comes twice, which is the reason for the duplicate, so both
+	// refuse every one of these. The last case differs from "a builtin
+	// schedule trigger naming a script", which both accept, by the key alone.
+	// A later change makes the four-key target valid; the names stay.
+	add(refused("a namespace target",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"}`)))
+	add(refused("a namespace target with no location and no cluster", projectTarget(`{"project":"proj-a","namespace":"team-a"}`)))
+	add(refused("a namespace target with an empty namespace",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":""}`)))
+	add(refused("a namespace target with a null namespace",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":null}`)))
+	add(refused("a namespace target with a case-variant namespace key",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","Namespace":"team-a"}`)))
+	add(refused("a namespace target with a duplicate namespace key",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-b","namespace":"team-a"}`)))
+	add(refused("a namespace target, a builtin schedule trigger naming a script",
+		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"},"trigger":{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`)))
+
 	// The run claims (#4685, Track 7): optional, read by both verifiers, and
 	// refused when present and malformed.
 	withRun := func(claims string) string { return edited(trig, trig+claims) }

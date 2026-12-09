@@ -88,7 +88,7 @@ MANAGED_REPOS_KEY = "managed_repos"
 CONTEXT_REPOS_KEY = "context_repos"
 # `project_repos`: repositories that hold one project's planner records. Never
 # folded into either list above. The broker opens one only to the install's
-# named planner profile and the curator's snapshot (`project_read_refusal` in
+# named planner profile's clone and the curator's snapshot (`project_read_refusal` in
 # credential_proxy.py); with no planner named, to nobody.
 PROJECT_REPOS_KEY = "project_repos"
 

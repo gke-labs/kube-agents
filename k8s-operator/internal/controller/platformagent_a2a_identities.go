@@ -743,6 +743,11 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// The gateway is its one writer, which is what makes an end on it
 		// the gateway's.
 		a2aSessionTurnEndSubject,
+		// The answer to a session pod's ask for its turn's credential
+		// (a2a/gateway/session_credential_fetch.go): the gateway is the one
+		// writer, and the callout lets each pod read only its own
+		// credential.session.turnreply.<pod>.>.
+		a2aSessionTurnCredentialReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the
@@ -832,6 +837,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			a2aTriggerStopSubjects,
 			// The bridge's answer to an incident write.
 			a2aIncidentReplySubjects,
+			// Session pods' asks for their turn's credential (#7878). The
+			// callout binds each pod to its own credential.session.turn.<pod>,
+			// so the token names the caller.
+			a2aSessionTurnCredentialAskWildcard,
 			"_INBOX.gateway.>",
 		},
 		// Defence in depth rather than a live subtraction. This deny was

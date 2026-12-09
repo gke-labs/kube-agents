@@ -526,15 +526,17 @@ func TestAProjectIndexIgnoresThePlannerConfig(t *testing.T) {
 }
 
 // A project repository too large for one snapshot is indexed through the
-// narrowed request: the broker's too-large answer carries no role, and only
-// the archive it then serves must be labelled project.
+// narrowed request. The broker labels its too-large answer project as it
+// labels the archive; either one unlabelled means the broker doesn't list the
+// repository as project, and nothing is indexed.
 func TestAProjectRepositoryTooLargeForOneSnapshotIsNarrowed(t *testing.T) {
 	const repo = "acme/plans"
 	for _, tc := range []struct {
+		tooLargeRole string
 		narrowedRole string
 		indexed      bool
-	}{{"project", true}, {"managed", false}, {"", false}} {
-		t.Run("narrowed role "+tc.narrowedRole, func(t *testing.T) {
+	}{{"project", "project", true}, {"project", "managed", false}, {"project", "", false}, {"", "project", false}} {
+		t.Run("too-large role "+tc.tooLargeRole+" narrowed role "+tc.narrowedRole, func(t *testing.T) {
 			listProject(t, repo)
 			rec := projectRecord("LES-2026-228", goodPR)
 			rec.Meta.Repo = repo
@@ -548,6 +550,7 @@ func TestAProjectRepositoryTooLargeForOneSnapshotIsNarrowed(t *testing.T) {
 					w.WriteHeader(http.StatusRequestEntityTooLarge)
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"code": "SNAPSHOT_TOO_LARGE", "entries": []map[string]any{{"path": "knowledge", "type": "tree"}, {"path": "src", "type": "tree"}},
+						"role": tc.tooLargeRole,
 					})
 					return
 				}

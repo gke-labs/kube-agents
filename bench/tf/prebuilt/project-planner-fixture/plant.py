@@ -46,7 +46,9 @@ from __future__ import annotations
 
 import base64
 import datetime
+import http.client
 import json
+import math
 import os
 import sys
 import time
@@ -54,7 +56,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import Any, Callable, Mapping, NamedTuple
 
 MANAGED_BY_KEY = "managed-by"
 MANAGED_BY = "kube-agents-bench"
@@ -79,6 +81,24 @@ GITHUB_API = "https://api.github.com"
 HTTP_TIMEOUT_S = 30
 RETRY_DELAYS_S = (2, 5, 10)
 RETRYABLE_STATUS_FLOOR = 500
+# GitHub's rate limits, read as hack/ci_sweep_agent_pulls.py's is_rate_limited
+# reads them: a 429, or a 403 that carries Retry-After, X-RateLimit-Remaining 0
+# or a rate-limit message. A 403 without them is a permission and isn't retried.
+# The wait is ci_reset_agent_pulls.py's limit_wait: Retry-After, else until
+# X-RateLimit-Reset once the hourly budget is spent, else the default, kept
+# between the floor and one slice. The budget is smaller than the reset's,
+# because a plant waits inside one repetition's unit: past it the apply fails,
+# and the unit stops before the agent runs.
+TOO_MANY_REQUESTS = 429
+FORBIDDEN = 403
+RETRY_AFTER_HEADER = "Retry-After"
+RATELIMIT_REMAINING_HEADER = "X-RateLimit-Remaining"
+RATELIMIT_RESET_HEADER = "X-RateLimit-Reset"
+RATE_LIMIT_BODY_MARKERS = ("rate limit", "abuse detection")
+RATE_LIMIT_DEFAULT_WAIT_S = 60
+RATE_LIMIT_FLOOR_S = 5
+RATE_LIMIT_SLICE_S = 120
+RATE_LIMIT_BUDGET_S = 300
 # How long after its last pull request write the plant waits before it
 # returns. Twice the inject lane's max_clock_skew_sec for the write safeguard
 # (hack/eval/inject-lane-safeguards.yaml, 30), so a seed pull request is
@@ -156,10 +176,57 @@ def log(message: str) -> None:
     print(f"[project-planner-fixture] {message}", file=sys.stderr, flush=True)
 
 
-def github_http(token: Callable[[], str], sleep: Callable[[float], None] = time.sleep) -> HttpFn:
-    """A GitHub REST call: ``(method, path, body)`` to ``(status, parsed body)``."""
+def rate_limited(status: int, headers: Mapping[str, str], text: str) -> bool:
+    """A 429, or a 403 GitHub marks as a rate limit rather than a permission."""
+    if status == TOO_MANY_REQUESTS:
+        return True
+    if status != FORBIDDEN:
+        return False
+    if headers.get(RETRY_AFTER_HEADER) is not None or str(headers.get(RATELIMIT_REMAINING_HEADER, "")).strip() == "0":
+        return True
+    return any(marker in text.lower() for marker in RATE_LIMIT_BODY_MARKERS)
 
-    def once(method: str, path: str, body: dict | None) -> tuple[int, object]:
+
+def rate_limit_wait(headers: Mapping[str, str], now: float) -> float:
+    """Seconds to wait before trying a rate-limited call again, before the budget."""
+    wait = float(RATE_LIMIT_DEFAULT_WAIT_S)
+    spent = str(headers.get(RATELIMIT_REMAINING_HEADER, "")).strip() == "0"
+    for header, offset in ((RETRY_AFTER_HEADER, None), (RATELIMIT_RESET_HEADER, now)):
+        if header == RATELIMIT_RESET_HEADER and not spent:
+            continue
+        try:
+            value = float(headers.get(header))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(value):
+            continue
+        wait = value if offset is None else value - offset + 1
+        break
+    return min(max(wait, RATE_LIMIT_FLOOR_S), RATE_LIMIT_SLICE_S)
+
+
+def github_http(
+    token: Callable[[], str],
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.time,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> HttpFn:
+    """A GitHub REST call: ``(method, path, body)`` to ``(status, parsed body)``.
+
+    A 5xx or no answer is tried again after ``RETRY_DELAYS_S``. A rate limit
+    is waited out (``rate_limit_wait``) until ``RATE_LIMIT_BUDGET_S`` of
+    waiting is spent, and then it raises. The last wait is what is left of
+    the budget, so it can be shorter than the floor. One budget covers one
+    process, apply or destroy. A failed plant's cleanup runs in the same
+    process, so after a plant that spent the budget, the cleanup raises at
+    its first rate-limited call. The pool reset (hack/ci_reset_agent_pulls.py)
+    then removes what the plant left, as it does for a killed unit. A limited
+    request is one GitHub refused without acting on it, so retrying a POST
+    doesn't repeat a write.
+    """
+    waited = [0.0]
+
+    def once(method: str, path: str, body: dict | None) -> tuple[int, object, Mapping[str, str], str]:
         request = urllib.request.Request(
             GITHUB_API + path,
             data=json.dumps(body).encode() if body is not None else None,
@@ -171,22 +238,39 @@ def github_http(token: Callable[[], str], sleep: Callable[[float], None] = time.
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+            with opener(request, timeout=HTTP_TIMEOUT_S) as response:
                 text = response.read().decode()
-                return response.status, json.loads(text) if text else None
+                return response.status, json.loads(text) if text else None, {}, ""
         except urllib.error.HTTPError as exc:
-            return exc.code, None
+            try:
+                text = exc.read().decode(errors="replace")
+            except (OSError, ValueError, http.client.HTTPException):
+                # A body cut short mid-read (IncompleteRead) must not replace the
+                # status, as hack/boskos_pool.py's error_body has it.
+                text = ""
+            return exc.code, None, exc.headers or {}, text
         except OSError:
-            return NO_ANSWER, None
+            return NO_ANSWER, None, {}, ""
 
     def call(method: str, path: str, body: dict | None) -> tuple[int, object]:
-        for delay in (*RETRY_DELAYS_S, None):
-            status, parsed = once(method, path, body)
-            if delay is None or (status != NO_ANSWER and status < RETRYABLE_STATUS_FLOOR):
+        delays = list(RETRY_DELAYS_S)
+        while True:
+            status, parsed, headers, text = once(method, path, body)
+            if rate_limited(status, headers, text):
+                left = RATE_LIMIT_BUDGET_S - waited[0]
+                if left <= 0:
+                    raise RuntimeError(
+                        f"GitHub's rate limit on {method} {path} (HTTP {status}) outlasted "
+                        f"{RATE_LIMIT_BUDGET_S}s of waiting; the pool's repositories share one App installation's budget"
+                    )
+                delay = min(rate_limit_wait(headers, clock()), left)
+                waited[0] += delay
+            elif (status == NO_ANSWER or status >= RETRYABLE_STATUS_FLOOR) and delays:
+                delay = delays.pop(0)
+            else:
                 return status, parsed
-            log(f"{method} {path} answered {status or 'nothing'}; trying again in {delay}s")
+            log(f"{method} {path} answered {status or 'nothing'}; trying again in {delay:.0f}s")
             sleep(delay)
-        raise AssertionError("unreachable")
 
     return call
 

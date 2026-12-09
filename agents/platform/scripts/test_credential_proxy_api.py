@@ -6,6 +6,7 @@ Run: python3 -m unittest test_credential_proxy_api -v
 """
 
 import contextlib
+import gzip
 import http.client
 import itertools
 import json
@@ -1890,6 +1891,29 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(200, status)
         self.assertEqual(1, len(self.upstream_requests))
         self.assertEqual(f"/v3/projects/kagents-dev/timeSeries?{at_cap}", self.upstream_requests[0][0])
+
+    def test_the_answer_object_names_the_content_coding_of_the_upstream(self):
+        # `identity` and an empty header name no coding; the names are lower-cased.
+        for header, named in (
+            (None, ""), ("", ""), ("identity", ""), ("Identity", ""), ("gzip", "gzip"), ("GZIP", "gzip"),
+            ("gzip, identity", "gzip"), ("deflate, gzip", "deflate,gzip"),
+        ):
+            with self.subTest(header=header):
+                self.reply["headers"] = {} if header is None else {"Content-Encoding": header}
+                answer = self.relay.fetch(
+                    "monitoring.googleapis.com", "/v3/projects/kagents-dev/timeSeries", "Bearer broker-token"
+                )
+                self.assertEqual((named, b'{"timeSeries":[]}'), (answer.content_coding, answer.body))
+
+    def test_an_answer_in_a_content_coding_reaches_the_shell_role_as_it_came(self):
+        # The relay decodes nothing. The shell is no caller of
+        # REDACTED_OUTPUT_ROLES: its status, headers and bytes are as before.
+        coded = gzip.compress(b'{"timeSeries":[]}')
+        self.reply.update(body=coded, headers={"Content-Encoding": "gzip"})
+        status, headers, body = self._request(self.ALLOWED)
+        self.assertEqual((200, coded), (status, body))
+        self.assertEqual("application/json; charset=UTF-8", headers["Content-Type"])
+        self.assertNotIn("Content-Encoding", headers)
 
     def test_an_upstream_response_with_no_content_type_still_passes(self):
         self.reply.update(content_type="", body=b"raw")
