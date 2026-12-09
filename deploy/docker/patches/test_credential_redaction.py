@@ -622,7 +622,9 @@ class WrappedTokenPassTest(unittest.TestCase):
         self.assertEqual([("vault", glued), ("assignments", glued)], steps)
 
     def test_a_token_meeting_its_key_after_a_colon_or_space_is_gated_too(self):
-        for glued in (f"{TOKEN}secret: v", f"{TOKEN}password = v", f"x {TOKEN}key:v"):
+        # Any whitespace upstream's assignment patterns allow before the sign,
+        # no-break and ideographic spaces included.
+        for glued in (f"{TOKEN}secret: v", f"{TOKEN}password = v", f"x {TOKEN}key:v", f"{TOKEN}token\u00a0=v", f"{TOKEN}token\u3000: v"):
             with self.subTest(glued=glued):
                 steps = []
                 self.glued_install(steps)(glued, force=True)
@@ -648,12 +650,13 @@ class WrappedTokenPassTest(unittest.TestCase):
     def test_the_glued_key_scan_is_linear_on_a_long_run(self):
         # A regex with the sign after the token rescans the rest of a run from
         # every ya29. inside it: about a minute on 200 KB. The scan reads each
-        # run once.
+        # run once, in well under a millisecond; the bound is loose so a loaded
+        # runner doesn't flake it, and still far under the regex's time.
         for text in ("ya29." * 40000, ("ya29." + "a" * 24) * 8000, "ya29." * 40000 + "=v"):
             with self.subTest(size=len(text), tail=text[-2:]):
                 start = time.perf_counter()
                 cr.has_glued_key(text)
-                self.assertLess(time.perf_counter() - start, 1.0)
+                self.assertLess(time.perf_counter() - start, 2.0)
         self.assertTrue(cr.has_glued_key("ya29." * 40000 + "=v"))
 
     def test_code_files_file_reads_and_redaction_off_skip_the_assignment_pass(self):

@@ -91,23 +91,22 @@ GCP_OAUTH_TOKEN_PATTERN = r"ya29\.[0-9A-Za-z\-_.]{20,}"
 #: lookbehind, from ``_compile_prefix_matcher``). Its matches don't overlap, so
 #: scanning a text with it is linear, however long the run.
 _GCP_TOKEN_AT_START_RE = re.compile(r"(?<![A-Za-z0-9_-])" + GCP_OAUTH_TOKEN_PATTERN)
+#: The sign after the token, with the whitespace upstream's assignment
+#: patterns allow before it (``\s``, Unicode included).
+_SIGN_AFTER_RE = re.compile(r"\s*[=:]")
 
 
 def has_glued_key(text: str) -> bool:
     """True when a ``ya29.`` token in ``text`` runs straight into ``=`` or ``:``.
 
     Then the token's mask would take the credential key glued to its end
-    (#8561). Spaces may come between the token and the sign. The scan is
-    linear: a regex with the sign after the token would rescan the rest of a
-    long run from every ``ya29.`` inside it.
+    (#8561). Whitespace may come between the token and the sign, as upstream's
+    assignment patterns allow. The scan is linear: each sign match starts at a
+    token's end and reads only the whitespace after it, where a regex with the
+    sign after the token would rescan the rest of a long run from every
+    ``ya29.`` inside it.
     """
-    for match in _GCP_TOKEN_AT_START_RE.finditer(text):
-        end = match.end()
-        while end < len(text) and text[end] in " \t\f\v":
-            end += 1
-        if end < len(text) and text[end] in "=:":
-            return True
-    return False
+    return any(_SIGN_AFTER_RE.match(text, match.end()) for match in _GCP_TOKEN_AT_START_RE.finditer(text))
 
 #: Everything this deployment registers on top of upstream's list.
 KUBE_AGENTS_PATTERNS: tuple[str, ...] = (GCP_OAUTH_TOKEN_PATTERN,)
