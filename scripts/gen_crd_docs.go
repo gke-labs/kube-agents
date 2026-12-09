@@ -1,3 +1,5 @@
+//go:build ignore
+
 // Command gen_crd_docs reads the operator's API types with go/ast and prints
 // the fields of the PlatformAgent, AgentProfile and AgentPlugin resources as
 // JSON. scripts/generate_docs.py renders that model into the field reference

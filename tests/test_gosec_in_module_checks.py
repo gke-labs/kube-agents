@@ -43,6 +43,7 @@ _PIN_INPUTS = (f"{_PIN_MODULE}/go.mod", f"{_PIN_MODULE}/go.sum")
 #: module runs the scanner with `go run` from its own module; the rest build
 #: it from there first.
 _MODULE_CHECKS = {
+    ".": ("fleet-cache-test.yml", "Test", None),
     "k8s-operator": ("k8s-operator-test.yml", "Run Tests", "operator"),
     "k8s-api-proxy": ("k8sapiproxy-test.yml", "Test", "k8sapiproxy"),
     "a2a": ("a2a-test.yml", "Run Tests", "a2a"),

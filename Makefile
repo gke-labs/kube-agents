@@ -572,7 +572,7 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 GOSEC_PIN_MODULE := k8s-operator
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
 GOSEC_OPERATOR_EXCLUDE := G703,G706
-GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy k8s-api-proxy kube-proxy
+GOSEC_UNEXCLUDED_MODULES := . a2a hack/ghes-proxy k8s-api-proxy kube-proxy
 
 gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
 	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec

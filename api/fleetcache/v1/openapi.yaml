@@ -1,0 +1,669 @@
+openapi: 3.0.3
+info:
+  title: Fleet Cache API
+  version: 1.0.0
+  description: >-
+    Frozen v1 HTTP/JSON wire contract for the standalone Fleet Cache service
+    (cmd/fleet-cache). All read endpoints enforce grant-scoped authorization via
+    a2a/taskcred JWT verification and Kubernetes TokenReview pod-UID binding.
+    See docs/designs/fleet-cache.md for architectural decisions and R5a/R6 rules.
+servers:
+  - url: http://fleet-cache.kube-agents.svc.cluster.local:8080
+    description: In-cluster Fleet Cache service
+security:
+  - TaskCredBearer: []
+
+paths:
+  /v1/clusters:
+    get:
+      operationId: listClusters
+      summary: List grant-scoped cached clusters with per-row freshness metadata
+      parameters:
+        - name: project_id
+          in: query
+          schema:
+            type: string
+        - name: location
+          in: query
+          schema:
+            type: string
+        - name: k8s_version
+          in: query
+          schema:
+            type: string
+        - name: freshness_ttl_seconds
+          in: query
+          description: Caller freshness threshold in seconds (defaults to 900).
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            default: 900
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 200
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Authorized clusters matching the filter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListClustersResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /v1/workloads:
+    get:
+      operationId: listWorkloads
+      summary: List grant-scoped R5a-allowlisted workload metadata
+      parameters:
+        - name: project_id
+          in: query
+          schema:
+            type: string
+        - name: cluster_id
+          in: query
+          schema:
+            type: string
+        - name: namespace
+          in: query
+          schema:
+            type: string
+        - name: kind
+          in: query
+          schema:
+            $ref: "#/components/schemas/AllowedWorkloadKind"
+        - name: label_key
+          in: query
+          schema:
+            type: string
+        - name: freshness_ttl_seconds
+          in: query
+          description: Caller freshness threshold in seconds (defaults to 3600).
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            default: 3600
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 200
+        - name: cursor
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Authorized workload metadata matching the filter
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListWorkloadsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /v1/sweep:
+    get:
+      operationId: sweepFleet
+      summary: Execute a grant-scoped fleet sweep with staleness circuit breaker
+      description: >-
+        Returns cached cluster records (and optional workload metadata) with
+        per-row freshness and discovery coverage. Computes stale_ratio strictly
+        over authorized in-scope clusters. If stale_ratio exceeds
+        stale_abort_ratio (default 0.20), returns HTTP 503 cache_stale instead
+        of triggering a fleet-wide live fallback.
+      parameters:
+        - name: freshness_ttl_seconds
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+            default: 900
+        - name: stale_abort_ratio
+          in: query
+          description: Optional override (capped by server policy); defaults to 0.20.
+          schema:
+            type: number
+            format: double
+            minimum: 0
+            maximum: 1
+            default: 0.2
+        - name: include_workloads
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Sweep results within staleness threshold
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SweepResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          description: Stale or missing cluster share exceeded stale_abort_ratio
+          headers:
+            Retry-After:
+              description: Suggested wait in seconds before retrying the sweep.
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CacheStaleError"
+
+  /v1/admin/export:
+    post:
+      operationId: adminExport
+      summary: Export cached fleet metadata on demand
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                project_id:
+                  type: string
+                include_checkpoints:
+                  type: boolean
+                  default: false
+      responses:
+        "200":
+          description: Exported cache snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExportBundle"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/admin/data:
+    delete:
+      operationId: adminDeleteData
+      summary: Delete cached fleet data on demand
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteDataRequest"
+      responses:
+        "200":
+          description: Deletion summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted_rows]
+                properties:
+                  deleted_rows:
+                    type: integer
+                    format: int64
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /healthz:
+    get:
+      operationId: healthz
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+
+  /readyz:
+    get:
+      operationId: readyz
+      summary: Readiness probe
+      security: []
+      responses:
+        "200":
+          description: Store is open and migrations are current
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+        "503":
+          description: Service is not ready to serve traffic
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+
+  /metrics:
+    get:
+      operationId: metrics
+      summary: Prometheus metrics endpoint
+      security: []
+      responses:
+        "200":
+          description: Prometheus text exposition format
+          content:
+            text/plain:
+              schema:
+                type: string
+
+components:
+  securitySchemes:
+    TaskCredBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        a2a/taskcred JWT with AudienceFleetCache, verified alongside Kubernetes
+        TokenReview pod-UID binding.
+
+  responses:
+    BadRequest:
+      description: Invalid request parameter or forbidden resource kind
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Missing or invalid task credential
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: Caller grant does not permit the requested scope or admin operation
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    TooManyRequests:
+      description: Throttled due to R8 memory/disk watermark pressure
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    AllowedWorkloadKind:
+      type: string
+      enum:
+        - Deployment
+        - StatefulSet
+        - DaemonSet
+
+    ResourceKind:
+      type: string
+      enum:
+        - Cluster
+        - NodePool
+        - Namespace
+        - Deployment
+        - StatefulSet
+        - DaemonSet
+
+    DiscoveryStage:
+      type: integer
+      enum: [0, 1, 2, 3]
+      description: "0=unknown, 1=stage1_shape, 2=stage2_health, 3=stage3_detail"
+
+    NodePoolRecord:
+      type: object
+      required: [name, version, node_count, status]
+      properties:
+        name:
+          type: string
+        version:
+          type: string
+        node_count:
+          type: integer
+        machine_type:
+          type: string
+        status:
+          type: string
+        locations:
+          type: array
+          items:
+            type: string
+
+    ClusterRecord:
+      type: object
+      required:
+        - id
+        - project_id
+        - name
+        - location
+        - k8s_version
+        - status
+        - workload_count
+        - observed_at
+        - source
+        - stage
+      properties:
+        id:
+          type: string
+        project_id:
+          type: string
+        name:
+          type: string
+        location:
+          type: string
+        k8s_version:
+          type: string
+        status:
+          type: string
+        endpoint:
+          type: string
+        ca_cert_hash:
+          type: string
+        node_pools:
+          type: array
+          items:
+            $ref: "#/components/schemas/NodePoolRecord"
+        workload_count:
+          type: integer
+        observed_at:
+          type: string
+          format: date-time
+        source:
+          type: string
+        stage:
+          $ref: "#/components/schemas/DiscoveryStage"
+
+    WorkloadMetadataRecord:
+      type: object
+      required:
+        - cluster_id
+        - project_id
+        - namespace
+        - kind
+        - name
+        - replicas
+        - ready_replicas
+        - observed_at
+      properties:
+        cluster_id:
+          type: string
+        project_id:
+          type: string
+        namespace:
+          type: string
+        kind:
+          $ref: "#/components/schemas/ResourceKind"
+        name:
+          type: string
+        images:
+          type: array
+          items:
+            type: string
+        replicas:
+          type: integer
+          format: int32
+        ready_replicas:
+          type: integer
+          format: int32
+        label_keys:
+          type: array
+          items:
+            type: string
+        allowed_labels:
+          type: object
+          additionalProperties:
+            type: string
+        annotation_keys:
+          type: array
+          items:
+            type: string
+        allowed_annotations:
+          type: object
+          additionalProperties:
+            type: string
+        observed_at:
+          type: string
+          format: date-time
+
+    SyncCheckpoint:
+      type: object
+      required: [pipeline, scope_key, cursor, stage, updated_at]
+      properties:
+        pipeline:
+          type: string
+        scope_key:
+          type: string
+        cursor:
+          type: string
+        stage:
+          $ref: "#/components/schemas/DiscoveryStage"
+        updated_at:
+          type: string
+          format: date-time
+
+    FreshnessInfo:
+      type: object
+      required: [observed_at, age_seconds, stale, freshness_ttl_seconds]
+      properties:
+        observed_at:
+          type: string
+          format: date-time
+        age_seconds:
+          type: integer
+          format: int64
+        stale:
+          type: boolean
+        freshness_ttl_seconds:
+          type: integer
+          format: int64
+
+    CoverageInfo:
+      type: object
+      required: [stage]
+      properties:
+        stage:
+          $ref: "#/components/schemas/DiscoveryStage"
+        gaps:
+          type: array
+          items:
+            type: string
+
+    ClusterItem:
+      type: object
+      required: [cluster, freshness]
+      properties:
+        cluster:
+          $ref: "#/components/schemas/ClusterRecord"
+        freshness:
+          $ref: "#/components/schemas/FreshnessInfo"
+
+    WorkloadItem:
+      type: object
+      required: [workload, freshness]
+      properties:
+        workload:
+          $ref: "#/components/schemas/WorkloadMetadataRecord"
+        freshness:
+          $ref: "#/components/schemas/FreshnessInfo"
+
+    ListClustersResponse:
+      type: object
+      required: [items, coverage]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClusterItem"
+        next_cursor:
+          type: string
+        coverage:
+          $ref: "#/components/schemas/CoverageInfo"
+
+    ListWorkloadsResponse:
+      type: object
+      required: [items, coverage]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkloadItem"
+        next_cursor:
+          type: string
+        coverage:
+          $ref: "#/components/schemas/CoverageInfo"
+
+    SweepItem:
+      type: object
+      required: [cluster, freshness]
+      properties:
+        cluster:
+          $ref: "#/components/schemas/ClusterRecord"
+        freshness:
+          $ref: "#/components/schemas/FreshnessInfo"
+        workloads:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkloadMetadataRecord"
+
+    SweepResponse:
+      type: object
+      required:
+        - items
+        - total_in_scope
+        - stale_count
+        - missing_count
+        - stale_ratio
+        - coverage
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SweepItem"
+        total_in_scope:
+          type: integer
+        stale_count:
+          type: integer
+        missing_count:
+          type: integer
+        stale_ratio:
+          type: number
+          format: double
+        coverage:
+          $ref: "#/components/schemas/CoverageInfo"
+
+    CacheStaleError:
+      type: object
+      required:
+        - code
+        - message
+        - total_in_scope
+        - stale_count
+        - missing_count
+        - stale_ratio
+        - threshold
+        - max_live_fallback
+      properties:
+        code:
+          type: string
+          enum: [cache_stale]
+        message:
+          type: string
+        total_in_scope:
+          type: integer
+        stale_count:
+          type: integer
+        missing_count:
+          type: integer
+        stale_ratio:
+          type: number
+          format: double
+        threshold:
+          type: number
+          format: double
+        max_live_fallback:
+          type: integer
+        retry_after_seconds:
+          type: integer
+
+    ExportBundle:
+      type: object
+      required: [exported_at, clusters, workloads]
+      properties:
+        exported_at:
+          type: string
+          format: date-time
+        clusters:
+          type: array
+          items:
+            $ref: "#/components/schemas/ClusterRecord"
+        workloads:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkloadMetadataRecord"
+        checkpoints:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncCheckpoint"
+
+    DeleteDataRequest:
+      type: object
+      properties:
+        project_id:
+          type: string
+        cluster_id:
+          type: string
+        all:
+          type: boolean
+
+    HealthStatus:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, not_ready]
+        detail:
+          type: string
+
+    ErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
