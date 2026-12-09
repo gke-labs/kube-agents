@@ -1288,3 +1288,14 @@ func TestTheHoldRuleIgnoresAStatusImageWithNoVersion(t *testing.T) {
 		t.Fatalf("guard = %+v; want the repair to 2.14.10, a digest-only status image not blocking it", g)
 	}
 }
+
+// #8687: with one server unread, the record is still raised to the newest
+// server that answered, on the first pass.
+func TestTheRecordIsRaisedFromReadableServersWithOneUnread(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", "nats:alpine", recJSON("2.10.29"))
+	unreadBusServers(rig, "test-agent-a2a-nats-2")
+	rig.reconcile()
+	if rig.record() != "2.14.10" {
+		t.Fatalf("record %s, want 2.14.10 from the two servers that answered", rig.record())
+	}
+}
