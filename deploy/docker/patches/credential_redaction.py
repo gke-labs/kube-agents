@@ -95,9 +95,9 @@ _GCP_TOKEN_AT_START_RE = re.compile(r"(?<![A-Za-z0-9_-])" + GCP_OAUTH_TOKEN_PATT
 #: patterns allow before it (``\s``, Unicode included).
 _SIGN_AFTER_RE = re.compile(r"\s*[=:]")
 #: The credential name word a glued token's match ends with: the words
-#: upstream's assignment patterns key on.
+#: upstream's assignment patterns key on, plural too, as upstream takes them.
 _GLUED_KEY_NAME_RE = re.compile(
-    r"(?i)(?:(?:access|client|api|secret|auth|private)[_-]?)?(?:password|passwd|pass|pw|secret|token|key|credential|auth)$"
+    r"(?i)(?:(?:access|client|api|secret|auth|private)[_-]?)?(?:password|passwd|pass|pw|secret|token|key|credential|auth)s?$"
 )
 
 
@@ -110,23 +110,27 @@ def mask_glued_line(line: str, assignments: Callable[[str], str], mask: Callable
     and not others (a long run of capitals, a body holding ``_``). Masked up to
     the key with upstream's own mask, the token no longer hides the key: the
     pass, run on the text from the key on, finds it whatever the token's body.
-    A glued token whose match ends in no credential name word leaves the line
-    to the assignment pass whole, as before.
+    A glued token whose match ends in no credential name word stays inside
+    its segment, which goes through the assignment pass whole, as the line
+    did before; so does the text before the first masked token.
     """
     out: list[str] = []
-    key: int | None = None
+    key = 0
+    masked = False
     for match in _GCP_TOKEN_AT_START_RE.finditer(line):
         if not _SIGN_AFTER_RE.match(line, match.end()):
             continue
         name = _GLUED_KEY_NAME_RE.search(match.group())
         if name is None:
             continue
-        # The text up to this token: as it was, or the previous key's segment
-        # through the assignment pass, once.
-        out.append(line[: match.start()] if key is None else assignments(line[key : match.start()]))
+        # The text up to this token (the line's start, or the previous key)
+        # through the assignment pass, once: it may hold a glued token whose
+        # key this loop doesn't name, which the pass alone masks.
+        out.append(assignments(line[key : match.start()]))
         out.append(mask(match.group()[: name.start()]))
         key = match.start() + name.start()
-    if key is None:
+        masked = True
+    if not masked:
         return assignments(line)
     out.append(assignments(line[key:]))
     return "".join(out)
@@ -622,9 +626,10 @@ def install_wrapped_token_pass(
     assignment pass; on such a line the token's mask takes the key's name
     with it, and the assignment pass no longer finds the key, so the value
     went out where upstream alone masks it. Run first on that line, the pass
-    masks the value as upstream masks that line. (Upstream skips its lowercase
-    assignment pass for a whole text holding ``://``; this runs it on the line
-    alone, so the value is masked even when another line holds a URL.) It runs on no other line, because
+    masks the value. (Upstream skips its lowercase assignment pass for a whole
+    text holding ``://``; this runs it on the line alone, or on a key's segment
+    of it, so the value is masked even when the line or another one holds a
+    URL.) It runs on no other line, because
     upstream's own pass would mask a masked value again (``token=SYNTHE...z123``
     becomes ``token=***``), and it skips ``code_file`` and ``file_read``, the
     calls upstream skips its assignment passes for. ``mask_token``

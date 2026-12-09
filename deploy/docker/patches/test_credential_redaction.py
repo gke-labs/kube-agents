@@ -694,6 +694,24 @@ class WrappedTokenPassTest(unittest.TestCase):
         self.assertEqual(line, cr.mask_glued_line(line, lambda t: seen.append(t) or t, lambda token: "<mask>"))
         self.assertEqual([line], seen)
 
+    def test_the_text_before_the_first_masked_token_goes_through_the_pass(self):
+        # A glued token whose key this step doesn't name, ahead of one it
+        # does: the pass alone masks the first one's value, so the text up to
+        # the masked token must still go through it, as the whole line did.
+        seen = []
+        line = f"{TOKEN}.auth_header=v0 {TOKEN}token=v1"
+
+        def recording(text):
+            seen.append(text)
+            return self.fake_assignments(text)
+
+        cr.mask_glued_line(line, recording, lambda token: "<mask>")
+        self.assertEqual([f"{TOKEN}.auth_header=v0 ", "token=v1"], seen)
+
+    def test_a_plural_key_is_masked_up_to_as_well(self):
+        out = cr.mask_glued_line(f"ya29.{'A' * 200}tokens=v1", lambda t: t, lambda token: "<mask>")
+        self.assertEqual("<mask>tokens=v1", out)
+
     def test_the_wrapper_masks_up_to_the_key_only_on_a_glued_line(self):
         redact = cr.install_wrapped_token_pass(
             lambda text, **_kw: text, lambda: True, no_vault_values, None, self.fake_assignments, lambda token: "<mask>"

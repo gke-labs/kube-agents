@@ -1080,7 +1080,10 @@ Consequences:
   across three or more lines can still keep its last line (#8321). On a line
   where a `ya29.` token runs straight into `=` or `:`, Hermes's assignment
   pass runs before its masking too, so the token's mask can't take the
-  credential key and leave its value (#8561).
+  credential key and leave its value (#8561). There each glued token is
+  first masked up to its key with Hermes's own token mask, and the pass runs
+  on the text from each key on, so the value is masked whatever the token's
+  body (#8828).
   The same redaction, on every string value and object key of the JSON
   answer, applies to these roles' MCP relay replies, their audit-report reads
   and the `a2a-reports` role's (the A2A gateway's relay, which posts a report

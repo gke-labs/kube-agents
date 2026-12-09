@@ -278,6 +278,10 @@ for label, glued in (
     ("a long run of capitals", "ya29." + "A" * 200 + f"token={GLUED_VALUE}"),
     ("a body holding _", "ya29.a0AfB_" + "x" * 150 + f"access_token: {GLUED_VALUE}"),
     ("password after a word", "x ya29." + "B" * 40 + f"password={GLUED_VALUE}"),
+    (
+        "a key this step doesn't name, ahead of one it does",
+        f"ya29.SYNTHETICabcdefghij1234.auth_header={GLUED_VALUE} ya29.SYNTHETICabcdefghij1234token=v",
+    ),
 ):
     out = R.redact_sensitive_text(glued, force=True)
     check(f"a value after a key glued to a real-length ya29. token is masked: {label}", GLUED_VALUE not in out, out[-DETAIL_CHARS:])
