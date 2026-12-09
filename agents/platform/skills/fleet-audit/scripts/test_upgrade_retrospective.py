@@ -2145,23 +2145,33 @@ class ShapeTest(unittest.TestCase):
         self.assertEqual(ur.webhook_shapes(READS["seeded-a"]["webhooks"], READS["seeded-a"]["endpointslices"]), [])
         # Without the endpoint read the check cannot run.
         self.assertEqual(ur.webhook_shapes([config], None), [])
-        # Rules decide the confidence: rules that reach no pod creation are the lesser shape
-        # whatever the timeout and selector, and a hook with no rules matches nothing.
+        # Rules decide the confidence: rules that match no write a node upgrade makes are the
+        # lesser shape whatever the timeout and selector, and a hook with no rules matches nothing.
         gate = copy.deepcopy(config)
         gate["webhooks"][0].pop("namespaceSelector")
         gate["webhooks"][0]["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "operations": ["CREATE"]}]
         [shape] = ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])
         self.assertEqual((shape["entry"], shape["confidence"]), (7, ur.MEDIUM))
-        self.assertTrue(shape["evidence"].endswith("timeout 30s, no namespaceSelector; Service apps/gate has no ready endpoint; its rules match no pod CREATE"), shape["evidence"])
+        self.assertTrue(shape["evidence"].endswith("timeout 30s, no namespaceSelector; Service apps/gate has no ready endpoint; its rules match no write a node upgrade makes"), shape["evidence"])
         gate["webhooks"][0].pop("rules")
         self.assertEqual(ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"]), [])
         gate["webhooks"][0]["rules"] = [{"apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*"], "operations": ["*"]}]
         [shape] = ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])
         self.assertEqual(shape["confidence"], ur.HIGH)
-        self.assertNotIn("its rules match no pod CREATE", shape["evidence"])
+        self.assertNotIn("its rules match no write", shape["evidence"])
         self.assertTrue(all(w.get("rules") for i in READS["seeded-a"]["webhooks"] for w in i["webhooks"]), "the fixture carries the real rules")
-        # One shape per configuration, on a hook whose rules reach pod creation when one
-        # qualifies, whatever the hook order.
+        # The upgrade's path is the readiness report's list, pod creation one write of it: a
+        # hook on the eviction, the node's registration, its lease, or a replacement pod's
+        # binding or token stops the upgrade by itself, and is the full shape on that rule.
+        for group, resource, operation in (("", "pods/eviction", "CREATE"), ("", "nodes", "CREATE"), ("coordination.k8s.io", "leases", "UPDATE"), ("", "pods/binding", "CREATE"), ("", "serviceaccounts/token", "CREATE")):
+            with self.subTest(resource=resource):
+                path_gate = copy.deepcopy(gate)
+                path_gate["webhooks"][0]["rules"] = [{"apiGroups": [group], "apiVersions": ["v1"], "resources": [resource], "operations": [operation]}]
+                [shape] = ur.webhook_shapes([path_gate], READS["seeded-a"]["endpointslices"])
+                self.assertEqual(shape["confidence"], ur.HIGH)
+                self.assertNotIn("its rules match no write", shape["evidence"])
+        # One shape per configuration, on a hook on the upgrade's path when one qualifies,
+        # whatever the hook order.
         on_pods = copy.deepcopy(gate["webhooks"][0])
         on_pods["name"] = "pods.example.io"
         off_pods = copy.deepcopy(on_pods)
@@ -2170,9 +2180,29 @@ class ShapeTest(unittest.TestCase):
         two = {"kind": "MutatingWebhookConfiguration", "metadata": {"name": "two"}, "webhooks": [off_pods, on_pods]}
         [shape] = ur.webhook_shapes([two], READS["seeded-a"]["endpointslices"])
         self.assertEqual((shape["object"], shape["confidence"], shape["detail"]), ("MutatingWebhookConfiguration/two", ur.HIGH, "webhook pods.example.io"))
-        # A hook that reaches no pod creation and calls a Service with a ready endpoint: no shape.
+        # A hook off the upgrade's path that calls a Service with a ready endpoint: no shape.
         off_pods["clientConfig"]["service"] = {"namespace": "gmp-system", "name": "gmp-operator"}
         self.assertEqual(ur.webhook_shapes([{**two, "webhooks": [off_pods]}], READS["seeded-a"]["endpointslices"]), [])
+        # GKE's own add-on configurations are filed on the upgrade's path alone. The captured
+        # gmp-operator ones (label addonmanager.kubernetes.io/mode) gate monitoring resources:
+        # with no ready endpoint behind gmp-operator they are still no shape, and the same
+        # configuration without the label, or GKE's component annotation, is the lesser shape.
+        for cluster in ("seeded-a", "gemma-gpu-upgraded"):
+            self.assertEqual(ur.webhook_shapes(READS[cluster]["webhooks"], []), [], cluster)
+        [gmp] = [c for c in READS["gemma-gpu-upgraded"]["webhooks"] if c["kind"] == "MutatingWebhookConfiguration" and c["metadata"]["name"].startswith("gmp-operator.")]
+        owned = copy.deepcopy(gmp)
+        owned["metadata"]["labels"] = {}
+        [shape] = ur.webhook_shapes([owned], [])
+        self.assertEqual(shape["confidence"], ur.MEDIUM)
+        self.assertTrue(shape["evidence"].endswith("Service gmp-system/gmp-operator has no ready endpoint; its rules match no write a node upgrade makes"), shape["evidence"])
+        annotated = copy.deepcopy(owned)
+        annotated["metadata"]["annotations"] = {"components.gke.io/component-name": "gmp-operator"}
+        self.assertEqual(ur.webhook_shapes([annotated], []), [])
+        # On the path an add-on's hook stops the upgrade whoever owns it, and is filed.
+        gmp_on_path = copy.deepcopy(gmp)
+        gmp_on_path["webhooks"][0]["rules"] = pod_rule
+        [shape] = ur.webhook_shapes([gmp_on_path], [])
+        self.assertEqual((shape["object"], shape["confidence"]), ("MutatingWebhookConfiguration/gmp-operator.gmp-system.monitoring.googleapis.com", ur.HIGH))
 
     def test_entry_7_planted_fail_closed_gate_is_a_medium_risk(self):
         # The fleet's seeded-fail-closed-gate (bench/tf/fleet/defects-b.tf) as the API serves it: one
@@ -2198,7 +2228,7 @@ class ShapeTest(unittest.TestCase):
         reads = {**READS["seeded-a"], "webhooks": READS["seeded-a"]["webhooks"] + [planted]}
         [shape] = [s for s in ur.collect_shapes(cluster_doc("seeded-a"), reads) if s["entry"] == 7]
         self.assertEqual((shape["object"], shape["confidence"]), ("ValidatingWebhookConfiguration/seeded-fail-closed-gate", ur.MEDIUM))
-        self.assertEqual(shape["evidence"], "webhook gate.seeded.invalid failurePolicy Fail, timeout 30s; Service seeded-upgrade/nonexistent-admission-gate has no ready endpoint; its rules match no pod CREATE")
+        self.assertEqual(shape["evidence"], "webhook gate.seeded.invalid failurePolicy Fail, timeout 30s; Service seeded-upgrade/nonexistent-admission-gate has no ready endpoint; its rules match no write a node upgrade makes")
         [guard] = ur.risk_guards_for(SEEDED, [shape], "2026-10-08T18:00:00Z")
         self.assertEqual((guard["kind"], f"{guard['cluster']}/{guard['object']}: entry {guard['entry']}"), (ur.GUARD_KIND_RISK, f"{SEEDED}/ValidatingWebhookConfiguration/seeded-fail-closed-gate: entry 7"))
 
