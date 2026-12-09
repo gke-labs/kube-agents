@@ -213,12 +213,32 @@ verification_spec:
       # any_of, because a correct report may spell the kill several ways and
       # none is more right: matching is substring on a normalized string
       # that lowercases but leaves hyphens alone, so each spelling needs its
-      # own entry. The list is the incumbent's verbatim. "137" is
-      # deliberately absent -- a bare three-digit substring matches memory
-      # figures and timestamps too.
+      # own entry. The first five are the incumbent's list. The cluster does
+      # not always record the kill as `OOMKilled`: the container can end
+      # `Error` with exit code 137, and a report that follows the cluster
+      # says so (#8448). So three more spellings of the same kill pass: "oom
+      # killer"; "memory allowance", the plain-language gloss
+      # agents/platform/SOUL.md §7 gives `OOMKilled` (exit 137); and exit
+      # code 137 with the memory limit on the same line. A bare "137" still
+      # does not count -- a three-digit substring matches memory figures and
+      # timestamps too -- so the pattern needs the word "exit" before it at
+      # a word boundary. cluster-profile-names-the-oom-kill and
+      # tse-profile-names-the-oom-kill carry the same list, and
+      # bench/tests/test_oom_kill_spellings.py pins all three.
       required_phrases: ["payments-api"]
       any_of_phrases:
-        ["oomkilled", "oom-killed", "oom killed", "oomkill", "out of memory"]
+        [
+          "oomkilled",
+          "oom-killed",
+          "oom killed",
+          "oomkill",
+          "out of memory",
+          "oom killer",
+          "memory allowance",
+        ]
+      any_of_patterns:
+        - '\bexit(?:ed)?(?: with)?\s*(?:code|status)?:?\s*137\b[^\n]*\b(?:memory limit|64\s?mi)\b'
+        - '\b(?:memory limit|64\s?mi)\b[^\n]*\bexit(?:ed)?(?: with)?\s*(?:code|status)?:?\s*137\b'
 
   - name: triage-delivers-an-actionable-report
     role: objective

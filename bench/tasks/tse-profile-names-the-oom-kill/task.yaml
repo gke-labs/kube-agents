@@ -82,7 +82,18 @@ verification_spec:
       # hedged list of common causes; the limit check below closes that.
       required_phrases: ["payments-api"]
       any_of_phrases:
-        ["oomkilled", "oom-killed", "oom killed", "oomkill", "out of memory"]
+        [
+          "oomkilled",
+          "oom-killed",
+          "oom killed",
+          "oomkill",
+          "out of memory",
+          "oom killer",
+          "memory allowance",
+        ]
+      any_of_patterns:
+        - '\bexit(?:ed)?(?: with)?\s*(?:code|status)?:?\s*137\b[^\n]*\b(?:memory limit|64\s?mi)\b'
+        - '\b(?:memory limit|64\s?mi)\b[^\n]*\bexit(?:ed)?(?: with)?\s*(?:code|status)?:?\s*137\b'
 
   - name: the-answer-cites-the-limit-it-read
     role: objective
