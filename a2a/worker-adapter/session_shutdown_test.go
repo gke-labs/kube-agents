@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,36 +17,29 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
-// On a bus of three servers, the server that holds the watcher's consumer can
-// shut down while the pod is connected to another one. The pod's connection
-// stays up, so there is no drop to wait for: the watcher recreates its
-// consumer at once and takes a task sent meanwhile, rather than waiting out
-// shutdownDropWait. The test raises shutdownDropWait to a minute and cuts the
-// recreate backoff, so waiting for a drop that never comes cannot pass for a
-// slow recovery, and a recovery is not slowed by the backoff.
-func TestAShutdownNoticeFromAnotherServerDoesNotWaitForTheConnectionToDrop(t *testing.T) {
-	old := shutdownDropWait
-	shutdownDropWait = time.Minute
-	t.Cleanup(func() { shutdownDropWait = old })
-	scaleWatcher(t, watchRecreateAttempts, 100*time.Millisecond)
-	const within = 30 * time.Second
-	servers := busproxy.StartReplicatedBusServers(t)
-	const session, taskID = "chat-wren-s3h4", "t1"
-	name := lib.SessionConsumerName(session, lib.SessionConsumerOrigin)
+// placedWatcher is a task watcher started on one server of a three-server
+// bus, with its consumer's pull pending on the server named holder.
+type placedWatcher struct {
+	podOn, holder *server.Server
+	done          chan shutdownWatchResult
+	log           *lockedLog
+}
 
-	// The consumer has one replica, placed by the bus; start the watcher on
-	// each server in turn until its consumer lands on another one.
-	type nextResult struct {
-		env *lib.Envelope
-		err error
-	}
-	var (
-		done   chan nextResult
-		cancel context.CancelFunc
-		podOn  *server.Server
-		holder *server.Server
-	)
-	for _, s := range append(append([]*server.Server{}, servers...), servers...) {
+type shutdownWatchResult struct {
+	env *lib.Envelope
+	err error
+}
+
+// placeWatcher starts a watcher for session on each server in turn until its
+// consumer, which has one replica placed by the bus, lands on the pod's own
+// server (own) or on another one (!own), and returns once the watcher's pull
+// is pending there: the server sends its shutdown notice to pending pulls
+// only.
+func placeWatcher(t *testing.T, servers []*server.Server, session string, own bool) placedWatcher {
+	t.Helper()
+	name := lib.SessionConsumerName(session, lib.SessionConsumerOrigin)
+	tries := append(append(append([]*server.Server{}, servers...), servers...), servers...)
+	for _, s := range tries {
 		nc, err := nats.Connect(s.ClientURL(), nats.MaxReconnects(-1))
 		if err != nil {
 			t.Fatalf("raw connect: %v", err)
@@ -55,17 +49,15 @@ func TestAShutdownNoticeFromAnotherServerDoesNotWaitForTheConnectionToDrop(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		w := &taskWatcher{nc: nc, js: js, log: slog.Default(), stem: session, addr: session, next: 1, handled: map[string]bool{}}
-		var ctx context.Context
-		ctx, cancel = context.WithTimeout(context.Background(), 2*time.Minute)
+		logs := &lockedLog{}
+		w := &taskWatcher{nc: nc, js: js, log: slog.New(slog.NewTextHandler(logs, nil)), stem: session, addr: session, next: 1, handled: map[string]bool{}}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		t.Cleanup(cancel)
-		done = make(chan nextResult, 1)
+		done := make(chan shutdownWatchResult, 1)
 		go func() {
 			env, _, err := w.nextTask(ctx)
-			done <- nextResult{env, err}
+			done <- shutdownWatchResult{env, err}
 		}()
-		// Waiting for the watcher's pull to be pending on the consumer: the
-		// server sends its shutdown notice to pending pulls only.
 		var leader string
 		awaitResend(t, "the watcher's pull to be waiting on its consumer", func() bool {
 			cctx, ccancel := context.WithTimeout(ctx, time.Second)
@@ -81,14 +73,12 @@ func TestAShutdownNoticeFromAnotherServerDoesNotWaitForTheConnectionToDrop(t *te
 			leader = info.Cluster.Leader
 			return leader != ""
 		})
-		if leader != s.Name() {
-			podOn = s
+		if (leader == s.Name()) == own {
 			for _, h := range servers {
 				if h.Name() == leader {
-					holder = h
+					return placedWatcher{podOn: s, holder: h, done: done, log: logs}
 				}
 			}
-			break
 		}
 		cancel()
 		<-done
@@ -101,14 +91,40 @@ func TestAShutdownNoticeFromAnotherServerDoesNotWaitForTheConnectionToDrop(t *te
 			return errors.Is(err, jetstream.ErrConsumerNotFound)
 		})
 	}
-	if holder == nil {
-		t.Fatalf("the watcher's consumer was on the pod's own server each of %d times", 2*len(servers))
-	}
+	t.Fatalf("the watcher's consumer never landed where the test needs it (own server: %v) in %d tries", own, len(tries))
+	return placedWatcher{}
+}
+
+// raiseShutdownDropWait sets shutdownDropWait to a minute and cuts the
+// recreate backoff for one test, so a wait for a drop that never comes
+// cannot pass for a slow recovery, and a recovery is not slowed by the
+// backoff.
+func raiseShutdownDropWait(t *testing.T) {
+	t.Helper()
+	old := shutdownDropWait
+	shutdownDropWait = time.Minute
+	t.Cleanup(func() { shutdownDropWait = old })
+	scaleWatcher(t, watchRecreateAttempts, 100*time.Millisecond)
+}
+
+// On a bus of three servers, the server that holds the watcher's consumer can
+// shut down while the pod is connected to another one. The pod's connection
+// stays up, so there is no drop to wait for: the watcher recreates its
+// consumer at once and takes a task sent meanwhile, rather than waiting out
+// shutdownDropWait. The bound is well under the watcher's 30s pull, so a
+// notice that never arrived cannot pass by the pull expiring, and the log
+// shows the notice was read.
+func TestAShutdownNoticeFromAnotherServerDoesNotWaitForTheConnectionToDrop(t *testing.T) {
+	raiseShutdownDropWait(t)
+	const within = 10 * time.Second
+	servers := busproxy.StartReplicatedBusServers(t)
+	const session, taskID = "chat-wren-s3h4", "t1"
+	pw := placeWatcher(t, servers, session, false)
 
 	start := time.Now()
-	holder.Shutdown()
+	pw.holder.Shutdown()
 	time.Sleep(300 * time.Millisecond)
-	pub, err := nats.Connect(podOn.ClientURL())
+	pub, err := nats.Connect(pw.podOn.ClientURL())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +144,7 @@ func TestAShutdownNoticeFromAnotherServerDoesNotWaitForTheConnectionToDrop(t *te
 	})
 
 	select {
-	case res := <-done:
+	case res := <-pw.done:
 		if res.err != nil {
 			t.Fatalf("nextTask returned %v after %s", res.err, time.Since(start))
 		}
@@ -137,9 +153,36 @@ func TestAShutdownNoticeFromAnotherServerDoesNotWaitForTheConnectionToDrop(t *te
 		}
 		t.Logf("took task %s %s after the consumer's server shut down", taskID, time.Since(start))
 	case <-time.After(within):
-		t.Fatalf("no task %s within %s of the consumer's server shutting down: the watcher is waiting for its own connection to drop", taskID, within)
+		t.Fatalf("no task %s within %s of the consumer's server shutting down: the watcher is waiting for its own connection to drop\n%s", taskID, within, pw.log.String())
 	}
-	cancel()
+	if !strings.Contains(pw.log.String(), "server shutdown") {
+		t.Fatalf("the watcher took the task without reading the shutdown notice, so this did not test the notice:\n%s", pw.log.String())
+	}
+}
+
+// When the server shutting down is the pod's own, on a bus of three servers,
+// the watcher still waits for its connection to drop before its next
+// attempt, so that attempt waits for the bus rather than meeting the server
+// mid-shutdown: the watcher logs the lost bus, never a lost consumer it
+// tried to recreate on the server going away. The pod's connection names
+// only its own server, so it stays down once that server is gone.
+func TestAShutdownNoticeFromThePodsOwnServerStillWaitsForTheConnectionToDrop(t *testing.T) {
+	raiseShutdownDropWait(t)
+	servers := busproxy.StartReplicatedBusServers(t)
+	pw := placeWatcher(t, servers, "chat-finch-o5w6", true)
+
+	pw.holder.Shutdown()
+	awaitResend(t, "the watcher to log the lost bus or a lost consumer", func() bool {
+		logs := pw.log.String()
+		return strings.Contains(logs, "lost the bus") || strings.Contains(logs, "lost its consumer")
+	})
+	logs := pw.log.String()
+	if !strings.Contains(logs, "server shutdown") {
+		t.Fatalf("the watcher did not read the shutdown notice, so this did not test it:\n%s", logs)
+	}
+	if strings.Contains(logs, "lost its consumer") {
+		t.Fatalf("the watcher went on from its own server's shutdown notice without waiting for the drop:\n%s", logs)
+	}
 }
 
 // taskSubmission is a task's first message as publishMessage builds it, under

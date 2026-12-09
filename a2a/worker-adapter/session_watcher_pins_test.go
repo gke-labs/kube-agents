@@ -451,6 +451,12 @@ func TestThePodsOwnCloseOfItsRawConnectionIsNotLoggedAsALoss(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dialBus: %v", err)
 	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			closeBus()
+		}
+	})
 	if err := conns.nc.Publish("forbidden.x", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -460,6 +466,7 @@ func TestThePodsOwnCloseOfItsRawConnectionIsNotLoggedAsALoss(t *testing.T) {
 	})
 
 	closeBus()
+	closed = true
 	if conns.nc.LastError() == nil {
 		t.Fatal("the raw connection's last error was cleared at the close; the test no longer shows anything")
 	}

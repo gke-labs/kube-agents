@@ -1011,9 +1011,9 @@ func (w *profileWorker) serveReadiness(addr string, ln net.Listener) (func(), er
 	// reconnects forever, so only a fatal error closes it) can't take a task
 	// again, so liveness fails and the kubelet restarts the worker.
 	//
-	// A bus that refuses the worker's credential does not close it: the raw
-	// connection ignores nats.go's close after repeated authentication
-	// errors (dialBus). With a projected token (BusTokenFile) it reads the
+	// A bus that refuses the worker's credential after it has connected does
+	// not close the connection: the raw connection ignores nats.go's close
+	// after repeated authentication errors (dialBus). With a projected token (BusTokenFile) it reads the
 	// file again on every dial, so a rotated token is picked up without a
 	// restart; a static user and password is what a restart would dial with
 	// too. A worker refused for good therefore stays alive but not Ready,
