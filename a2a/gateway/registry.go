@@ -256,8 +256,9 @@ type TriggerRun struct {
 	// Request is what the first submission asked for, and the route its
 	// grant was minted for, pinned like Trigger: a pending run is published
 	// again with them, so the task, and the record that holds its children
-	// to a scope, are the grant's whatever the retry carries. Nil on runs
-	// recorded before the field existed, which are not published again.
+	// to a scope, are the grant's whatever the retry carries. Dropped once
+	// the run is published, whose retry is answered with its task. Nil on
+	// runs recorded before the field existed, which are not published again.
 	Request *TriggerRunRequest `json:"request,omitempty"`
 	// Published says the run's submission is on the bus.
 	Published bool `json:"published,omitempty"`

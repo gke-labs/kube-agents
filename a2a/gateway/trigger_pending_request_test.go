@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -27,9 +28,30 @@ func clusterProfileRig(t *testing.T) (*triggerRig, lib.TriggerSubmit) {
 	return tr, s
 }
 
+// asStillPending leaves r, a run published from s, as a run whose publish
+// failed: unmarked, and holding the request its mint pinned, which publishing
+// drops. The pinned route is the one s resolves to at the run's tier.
+func asStillPending(t *testing.T, g *Gateway, r *TriggerRun, s lib.TriggerSubmit) {
+	t.Helper()
+	tier := capability.TierUnattended
+	if r.Tier != "" {
+		tier = capability.Tier(r.Tier)
+	}
+	script := s.Trigger.Script
+	if r.Trigger != nil {
+		script = r.Trigger.Script
+	}
+	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Published = false
+	r.Request = triggerRunRequest(s, route)
+}
+
 // submitThenPending submits s, waits for its publish, and leaves its run as
-// a failed publish does: recorded, unmarked, its task entry and active task
-// put back. edit, when set, changes the recorded run.
+// a failed publish does: recorded, unmarked, with the request pinned at mint,
+// its task entry and active task put back. edit, when set, changes the recorded run.
 func submitThenPending(t *testing.T, tr *triggerRig, s lib.TriggerSubmit, edit func(*TriggerRun)) lib.TriggerSubmitReply {
 	t.Helper()
 	first := tr.submit(t, "schedule", s)
@@ -42,7 +64,7 @@ func submitThenPending(t *testing.T, tr *triggerRig, s lib.TriggerSubmit, edit f
 	if err != nil || rec == nil || len(rec.TriggerRuns) != 1 {
 		t.Fatalf("record: %+v, %v", rec, err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	rec.Tasks = slices.DeleteFunc(rec.Tasks, func(r TaskRef) bool { return r.ID == first.TaskID })
 	rec.ActiveTask = nil
 	if edit != nil {
@@ -99,8 +121,39 @@ func TestAPendingRunIsPublishedWithItsFirstRequestAndRoute(t *testing.T) {
 	if !strings.HasSuffix(entry.Scope, "/cluster/a") {
 		t.Errorf("the task entry's scope = %s, want the first submission's cluster a", entry.Scope)
 	}
-	if run := rec.triggerRun(s.IdempotencyKey); run == nil || run.Request == nil || run.Request.MaxTurns != 7 {
-		t.Errorf("the recorded run = %+v, want its first submission's turn cap pinned", run)
+	if !strings.Contains(string(env.Payload), `"maxTurns":7`) || strings.Contains(string(env.Payload), `"maxTurns":30`) {
+		t.Errorf("the republished task carries %s, want the first submission's turn cap 7", env.Payload)
+	}
+	// Published now, so its pinned request is no longer kept.
+	if run := rec.triggerRun(s.IdempotencyKey); run == nil || !run.Published || run.Request != nil {
+		t.Errorf("the recorded run = %+v, want it published with no request kept", run)
+	}
+}
+
+// TestOnlyAnUnpublishedRunKeepsItsRequest: a run's pinned request is dropped
+// once it is published, whose retry is answered with its task, so a
+// schedule's record holds at most the unpublished runs' requests. With the
+// longest prompt a submission may carry, every kept run's request would
+// outgrow the bus's message size well before the record's run cap.
+func TestOnlyAnUnpublishedRunKeepsItsRequest(t *testing.T) {
+	tr := startTriggerRig(t, func(c *Config) { c.TriggerRatePerHour = 1000 })
+	s := goodScheduleSubmit()
+	s.Prompt = strings.Repeat("審", lib.TriggerSubmitPromptMaxLen)
+	runs := triggerRunsKept + 10
+	for i := range runs {
+		s.IdempotencyKey = fmt.Sprintf("schedule/kubeagents-system/compliance-audit/%d", 1763100000+60*i)
+		if reply := tr.submit(t, "schedule", s); reply.Refused != nil || reply.TaskID == "" {
+			t.Fatalf("run %d of %d: reply %+v, want a task", i+1, runs, reply)
+		}
+	}
+	rec, err := tr.g.reg.Get(context.Background(), pendingRequestRecKey)
+	if err != nil || rec == nil {
+		t.Fatalf("record: %v", err)
+	}
+	for _, r := range rec.TriggerRuns {
+		if r.Published && r.Request != nil {
+			t.Errorf("published run %s keeps its request", r.Key)
+		}
 	}
 }
 

@@ -1034,6 +1034,16 @@ func (rec *SessionRecord) triggerRun(key string) *TriggerRun {
 
 // addTriggerRun records a run, keeping the newest triggerRunsKept.
 func (rec *SessionRecord) addTriggerRun(r TriggerRun) {
+	// A published run's retry is answered with its task before Request is
+	// read, so only an unpublished run keeps it. A run marked published by
+	// an earlier write still carries it, so it is dropped here as well as
+	// at the mark: kept on every run, the record grows by up to a prompt
+	// per run and can outgrow the bus's message size.
+	for i := range rec.TriggerRuns {
+		if rec.TriggerRuns[i].Published {
+			rec.TriggerRuns[i].Request = nil
+		}
+	}
 	rec.TriggerRuns = append(rec.TriggerRuns, r)
 	if n := len(rec.TriggerRuns) - triggerRunsKept; n > 0 {
 		rec.TriggerRuns = append([]TriggerRun(nil), rec.TriggerRuns[n:]...)
@@ -1044,6 +1054,9 @@ func (rec *SessionRecord) addTriggerRun(r TriggerRun) {
 func (rec *SessionRecord) markTriggerRunPublished(key string) {
 	if r := rec.triggerRun(key); r != nil {
 		r.Published = true
+		// On the bus: its retry is answered with its task, so its pinned
+		// request is no longer read (addTriggerRun).
+		r.Request = nil
 	}
 }
 
