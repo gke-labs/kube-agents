@@ -393,7 +393,24 @@ classifier, before the gate runs.
 | A resource request with another verb                                                     | Refused, also a write with a dry run, which the proxy's mode admits for each other caller (decided on 2026-11-28)                                                                                                                                                                                 |
 | A path that is no resource                                                               | `GET` or `HEAD` on the discovery paths that `kubectl` needs pass: `/api`, `/api/<version>`, `/apis`, `/apis/<group>`, `/apis/<group>/<version>`, `/version`, `/openapi/v2`, `/openapi/v3` and the paths below it. Each other path is refused, also `/metrics`, `/healthz`, `/livez` and `/readyz` |
 | A path with no cluster                                                                   | Refused, as today                                                                                                                                                                                                                                                                                 |
+| A resource request for the resource `namespaces`                                         | Proposed: refused, in each API group, with the name compared without case. The classifier gives the name of a namespace object as its namespace, so the compare alone admits a read of the task's own namespace object. The other way: the rule admits a `get` of that one object                 |
+| A resource request for the `exec`, `attach`, `portforward` or `proxy` subresource        | Proposed: refused by the rule, compared without case. The classifier gives the verb `get` for a `GET` of one. The proxy's policy refuses these four in its read-only modes and admits them in its read-write mode with one setting. The other way: the rule leaves them to that policy            |
+| A resource request with a method that is not `GET` or `HEAD`, or with no request         | Proposed: refused, also with the verb `get`, `list` or `watch`. The classifier gives the verb `watch` for a `DELETE` of a path with the watch prefix. The proxy's policy has the same line for a read verb. The other way: the rule leaves the method to that policy                              |
+| A resource request with no resource, or with an empty or dot part after its namespace    | Proposed: refused: no resource, or an empty part or a dot segment after its namespace. For `/api/v1/namespaces/<namespace>/pods/../../<other>/secrets` the classifier gives the first namespace. The proxy refuses such a path before the gate. The other way: leave it to the proxy              |
+| A request with no classification, or a task whose namespace is no namespace name         | Proposed: refused, each request. A namespace name is a DNS label of 1 to 63 bytes, the form that [Names for the build](#names-for-the-build) gives the `namespace` key                                                                                                                            |
 | A credential with a cluster target, of a profile that is not bound                       | The rule of today. This rule does not apply                                                                                                                                                                                                                                                       |
+
+The rows that start with "Proposed" are lines of the build, and the table did not have them:
+`checkNamespaceRequest` in `kube-proxy/taskgate/namespacerule.go` refuses each of these requests.
+No gate calls the function yet. The function makes these checks for each resource request and
+passes a request only after the last of them, so today it refuses a request of the first row that
+is also a request of a proposed row. What these rows say of the proxy is in
+`k8s-api-proxy/pkg/k8sapiproxy/policy.go`: `permitsUpgrade` admits the four subresources only in
+the read-write mode, with `AllowUpgradeSubresources` and with no `DenyStreaming`; `Evaluate` admits
+a read verb only with a read method; `ValidateURLPath` refuses an empty segment and a dot segment.
+The line of the list below on the four subresources is the policy of the read-only modes. The
+approver decides each line, as [Answers of the build](#answers-of-the-build) says for a case for
+which the design has no line.
 
 Behind the gate the proxy's policy of today applies to a bound task as to each caller:
 
@@ -421,7 +438,8 @@ Limits of the rule:
 - An object of the namespace can name things outside it, such as a pod's node. The rule reads
   the request, not the answer.
 - A read of the namespace object itself, and what the classifier gives for it, is not checked.
-  The build checks it; the rule admits no list of namespaces.
+  The build checks it; the rule admits no list of namespaces. The proposed row for the resource
+  `namespaces` has what the build found.
 - The rule refuses each cluster-scoped read and each health path. The other way: a later design
   gives a chosen one a line in the rule, such as a node's state or `/readyz`. A read that has no
   line stays refused.
@@ -625,8 +643,9 @@ of row 2, the rule id `caller.task-namespace`, the kind `TeamBinding`, and the t
 
 ### Answers of the build
 
-The list has no answer now. Proposed: the change that an item names records its answer here,
-in one line. The first three items are the three checks of "Done when" 9.
+The third item has its answer; the other items have none now. Proposed: the change that an item
+names records its answer here, in one line. The first three items are the three checks of "Done
+when" 9.
 
 - The API requests of `kubectl describe` and `kubectl top pod` for a namespace, against the
   table of [The request rule](#the-request-rule). The change with the handler tests of the gate
@@ -637,12 +656,16 @@ in one line. The first three items are the three checks of "Done when" 9.
 - What the worker adapter of today does with a target key that it does not know. This is also
   the result of the state "The worker adapter is below A" of row 6. The change with the fixture
   of a namespace target records the answer.
+  The answer: the routing drops the key and routes by the cluster of the other three keys, with
+  no refusal for the key and no namespace bound of its own, and the script check refuses the
+  whole credential, so a script run is closed.
 - Each case for which the design has no line. Proposed: the change that meets the case adds
   the line at its row as a proposal, and names it here. The approver decides the line, as for
   each row. Three cases are known. A bound profile has a tier that is a Tier of the mode
   `unattended` with another name. A pool pod from before the mark takes a task with no restart
   between two tasks (row 8). An operator renders the gate and gives a worker no route, so that
-  the worker's `kubectl` goes to the broker (row 5).
+  the worker's `kubectl` goes to the broker (row 5). Named so far, as proposals: the rows of the
+  table of [The request rule](#the-request-rule) that start with "Proposed" (row 4).
 
 ## Options for the task bound
 

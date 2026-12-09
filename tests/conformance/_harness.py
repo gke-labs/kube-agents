@@ -404,6 +404,12 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
         ("credentialProxyA2AChatAudienceEnvVar: true,",),
     ),
+    # The exec tier's Secret-backed volumes: every one is dropped by source
+    # except the two it keeps by name.
+    "exec_tier_volumes_go": Source(
+        "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
+        ("if volumeHoldsSecret(v) && v.Name != ",),
+    ),
     "a2a_session_fence": Source(
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ("func buildA2ASessionNetworkPolicy", "a2aSessionComponent", "a2aPartOf ="),
@@ -856,6 +862,26 @@ SOURCES: dict[str, Source] = {
     "a2a_gateway_delegation_chain": Source(
         "a2a/gateway/delegation_chain.go",
         ("func (g *Gateway) profileChildRefusal(", "func (g *Gateway) parentScopeHolds("),
+    ),
+    # A builtin run's stored report (#5618): the store is read by the run's
+    # own trigger stream, and an envelope naming another audit is refused
+    # unless it is a shadow canary of that audit whose stream the schedule
+    # watch shows is a built-in dry-run canary row (#8623). The operator half
+    # names the canary suffix and dry-run parameter the gateway copies; two
+    # modules, so only this suite compares the two.
+    "a2a_gateway_report_store": Source(
+        "a2a/gateway/report_store.go",
+        (
+            "func (g *Gateway) storedReportFor(",
+            "func (g *Gateway) envelopeMismatch(",
+            "func (g *Gateway) shadowCanaryMismatch(",
+            "reportStoreCanarySuffix = ",
+            "reportStoreDryRunParameter = ",
+        ),
+    ),
+    "operator_builtin_schedules": Source(
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        ("const builtinCanarySuffix = ", "const builtinDryRunParameter = "),
     ),
     # The callout's reader of the static principal list and the fixed-name
     # addressee list the operator renders into its Deployment. The operator
