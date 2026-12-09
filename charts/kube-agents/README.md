@@ -1412,8 +1412,9 @@ These knobs need context beyond the chart:
   without the composition applies the module itself. The chart does not check,
   and neither does
   the detector: enabled without a subscription to read, it comes up and retries
-  a pull that cannot succeed for the life of the pod, never exits, and leaves
-  the pod Ready. That is why it defaults to off.
+  a pull that cannot succeed for ten minutes, then exits and is restarted, with
+  an ALERT in the container log after the third exit, and the pod stays Ready
+  throughout. That is why it defaults to off.
 - `harness.stallWatch` tunes the controller stall watch with
   `excludeNamespaces`, `minStallAgeMinutes` and `kinds`. The default `{}`
   renders no block, and the watch keeps its own defaults. The operator delivers

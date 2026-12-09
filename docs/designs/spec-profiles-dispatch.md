@@ -417,7 +417,7 @@ leave open:
   UID, profile and tier as any other and then treats it as no task, the audit-report routes
   included; the kube-proxy gate refuses it for naming no cluster (#5624).
   They read a third `proxyToken` with no cluster too, a repository-read credential: `repo_read`
-  true, no permit, trigger, `interactive`, scheduled run or report run, never at `unattended`; a
+  true, no permit, trigger, `interactive` or scheduled run, never at `unattended`; a
   `requester` may come with it (#8290). The broker binds it as any other and then admits it to
   seven version-control read verbs alone (`identity`, `clone`, `issue-list`, `issue-view`,
   `proposal-list`, `proposal-view`, `branch-view`), refusing it on every other route; the worker
