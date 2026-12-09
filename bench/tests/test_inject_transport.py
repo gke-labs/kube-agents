@@ -3476,7 +3476,6 @@ def test_a_profile_addressed_turn_folds_its_children_and_lifts_its_note_on_eithe
         assert "waiting on" not in final and result.output == final, route
 
 
-
 def test_a_profile_turn_whose_only_change_is_its_lifted_note_takes_no_status_turn(
     stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3495,6 +3494,7 @@ def test_a_profile_turn_whose_only_change_is_its_lifted_note_takes_no_status_tur
         final = result.metadata["final_message"]
         assert final == SESSION_ANSWER and result.output == final, route
         assert len(stub_gateway.submissions) == submitted + 1 and waits == [], route
+
 
 PLATFORM_CHILD_ACK = "checking all 3 clusters."
 STILL_RUNNING = "Platform has started the checks; the results will post here when its cards finish."
