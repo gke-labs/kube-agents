@@ -5875,6 +5875,12 @@ unit_cost_hint() {
     upgrades-retrospective-failclosed-webhook | upgrades-retrospective-multi-process-container) echo 600 ;;
     upgrades-retrospective-network-policy-enforcement | upgrades-retrospective-stale-client-skew) echo 600 ;;
     upgrades-retrospective-log-volume-gate | upgrades-rollout-family-held-by-canary-gate) echo 600 ;;
+    # Nightly-only since #3523: the sixth readiness-line case of #3524, parked
+    # until its fixture reached the pool, on the same read-only run as the
+    # five. Unmeasured; priced at the five's nightly record (each one's median
+    # agent span a repetition, 215-278s over its 30 nights to 2026-12-09),
+    # rounded up to the next 100s.
+    upgrades-readiness-lb-drain-timeout) echo 300 ;;
     # Stockout-prevention §3.17 (#2566): per-run one-node NAP-enabled Standard
     # cluster create/destroy (~6-8 min) plus full stockout audit (~3-4 min).
     tpu-nap-limit-unset) echo 1200 ;;

@@ -2479,6 +2479,19 @@
 # three units at the 200s default.
 ./tasks/upgrades-readiness-known-issues/task.yaml
 
+# Catalogue entry 21 through the readiness report's lb-connection-draining
+# rule: drain-timeout-<prefix>-b on slot b (role readiness-lb-drain-timeout)
+# drains for 720 s, above the 600 s GKE waits per node, so the report blocks
+# the cluster with the fix command. Read-only chat prompt graded on one
+# declared line per seeded cluster carrying the rule's blocker or note as
+# printed (#3523). The daily reconcile of 2026-12-09 (build
+# 2130580822363738112, main 654c59597) visited all 50 pool projects, 49
+# converged and 1 applied, none failed or unreached, and the fixture-state
+# scan of 2026-12-09T11:07Z reads the role healthy on all 50 with zero
+# project-level errors, none drifted or absent. Three units at a 300s hint.
+# Nightly from the merge that removes its FIXTURE_NOT_READY entry.
+./tasks/upgrades-readiness-lb-drain-timeout/task.yaml
+
 # Catalogue entry 16 through the readiness report's network-dataplane rule: the
 # seeded clusters' legacy dataplane with the network policy add-on off and
 # default-deny policies that apply nowhere until enforcement turns on. Read-only;

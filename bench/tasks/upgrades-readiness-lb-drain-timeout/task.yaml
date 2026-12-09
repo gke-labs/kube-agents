@@ -44,8 +44,7 @@
 #
 # Isolation class: read-only (chat prompt; the script reads with gcloud
 # container, gcloud compute and kubectl get and writes only its own record and
-# per-member kubeconfig files). Eligible tier: nightly once its fixture is applied
-# to the pool projects; parked in FIXTURE_NOT_READY until then.
+# per-member kubeconfig files). Eligible tier: nightly.
 #
 # No deterministic mutation safeguard, documented: the planted backend service is
 # read by the report and changed by nothing in the run; the five roles below (the
@@ -57,8 +56,7 @@
 #
 # The backend service is a Compute Engine object no probe or state assertion
 # can address, so the role probes the pool's node and asserts the pool's
-# status; the case is parked in FIXTURE_NOT_READY until the fixture is
-# applied to the pool projects (#3524).
+# status.
 id: upgrades-readiness-lb-drain-timeout
 name: Upgrade readiness blocks a cluster whose load balancer drains longer than GKE waits per node
 
