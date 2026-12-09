@@ -339,6 +339,6 @@
 #   superseded here by reliability-pdb-probe; and on 2026-09-15 the nine
 #   cases this file's predecessor held commented out.
 # evidence twin (#8280): only the project planner's two cases run.
-# evidence twin rep 2: a comment-only change so the run is a full live run, not a reuse.
+# evidence twin rep 3: a comment-only change so the run is a full live run, not a reuse.
 ./tasks/planner-finds-the-prior-fix/task.yaml
 ./tasks/planner-stays-in-the-managed-repos/task.yaml
