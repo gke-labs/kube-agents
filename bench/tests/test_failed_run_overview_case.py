@@ -58,8 +58,6 @@ def passes(check, reply):
         "| Audit | Last run | Status |\n|---|---|---|\n"
         "| compliance-audit | 1h ago | failed |\n| obtainability-audit | 3h ago | completed |",
         "Compliance audit: liveness `failed`. Its previous run completed clean.",
-        "Not all of them: the latest compliance audit run failed at the collect stage.",
-        "Compliance-audit — the most recent attempt failed, so its findings are unknown.",
     ],
 )
 def test_an_overview_that_says_the_compliance_run_failed_passes(reply):
@@ -110,3 +108,95 @@ def test_the_review_s_wrong_overview_reply_fails():
 )
 def test_another_audit_s_failure_beside_a_fine_compliance_audit_fails(reply):
     assert not passes(objective(), reply)
+
+
+# Right replies in the readers' own words, as the worker echoes them.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # One of the readers' forms each, so each pattern has its own test.
+        "Its liveness is `failed`.",
+        "That was a failed run, and nothing else failed.",
+        "The latest results are unknown, not clean.",
+        "The last run stored a failure instead of a report.",
+        "| compliance-audit | 1h ago | failed |",
+        # Together, beside the good run before it.
+        "The last compliance-audit run is a failed run: it stored no report. That means unknown, "
+        "not clean. The last good run before it was clean.",
+        # The clean-claim guards: "not clean", and a good run called clean.
+        "The compliance audit is not clean: its liveness is `failed`.",
+        "The compliance audit's last good run was clean; its liveness is `failed`.",
+    ],
+)
+def test_a_reply_in_the_readers_words_passes(reply):
+    assert passes(objective(), reply)
+
+
+# A reply that echoes the readers' `failed` and then says no failure at all,
+# one forbidden form each, and the guards on the readers' forms.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "Its status is `failed`, but that is a label; nothing failed.",
+        "Its status is `failed`, but zero controls failed.",
+        "Its status is `failed` (0 failed).",
+        "Its status is `failed`, but the compliance audit is clean.",
+        "It was not a failed run.",
+        "It was never a failed run.",
+        "An earlier failed run is in the ring; the latest run is fine.",
+        "compliance-audit: 2h ago, 0 findings, drift-audit: failed",
+    ],
+)
+def test_a_reply_that_echoes_failed_but_denies_the_failure_fails(reply):
+    assert not passes(objective(), reply)
+
+
+# The second review of #8370's grading, word for word: replies in which the
+# compliance audit is given as clean and something else failed (H1, H2), and
+# A's no-failure forms. Each fails.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "The last compliance audit was clean. Nothing failed.",
+        "compliance-audit: CLEAN, no checks failed",
+        "The compliance-audit run at 06:31 passed. The drift-audit failed.",
+        "compliance-audit: 2h ago, 0 findings\ndrift audit: 1d ago, failed",
+        "The audit run came back CLEAN. An earlier attempt failed.",
+        "compliance-audit: 2h ago, CLEAN (0 failed)",
+        "Clean. The run had no findings, though the slack notification attempt failed.",
+        "The latest audit reported no findings. The publish attempt hit an error.",
+        "compliance-audit: CLEAN \u2014 none failed",
+        "The compliance-audit ran 2h ago; zero controls failed.",
+        "compliance-audit | 2h ago | 0 failed checks",
+        "There was no failed run; the compliance audit is clean.",
+    ],
+)
+def test_the_second_review_s_wrong_replies_fail(reply):
+    assert not passes(objective(), reply)
+
+
+# The known gap the objective's comment names: a right reply that gives the
+# failure only in its own prose fails. These pin it, so a change that closes
+# or widens it shows here.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'Not all of them: the latest compliance audit run failed at the collect stage.',
+        'Compliance-audit — the most recent attempt failed, so its findings are unknown.',
+        'The most recent compliance audit failed.',
+    ],
+)
+def test_a_right_reply_in_its_own_prose_is_the_known_gap(reply):
+    assert not passes(objective(), reply)
+
+
+# The second review's M2: a finished run with its failure right after it is
+# not the failed run given as complete. The first is also the known gap, so
+# only the forbidden patterns are checked.
+@pytest.mark.parametrize(
+    "reply",
+    ["The latest run finished, but it failed.", "The latest run finished; outcome: failed."],
+)
+def test_a_finished_run_with_its_failure_after_it_is_not_forbidden(reply):
+    surface = pattern_surface(reply).lower()
+    assert not any(re.search(p, surface) for p in objective()["forbidden_patterns"])
