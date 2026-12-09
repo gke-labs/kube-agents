@@ -185,7 +185,9 @@ checked in the code and what was not. Nothing here is a proposal.
   `kubectl` and `gcloud` shims; the task's processes can read it. The dispatcher sets a
   credential's expiry from the task's deadline. After each task the worker adapter empties
   each reset path (the working directory, `HOME`, `/tmp` and the like) and ends the worker when
-  that fails. That no process of a task outlives the task was not checked.
+  that fails. That no process of a task outlives the task was not checked. The worker of the
+  warm pool of a profile with the mark (`spec.targetShape: namespace`) also ends after each
+  task that reached its start, and the kubelet then starts its container again.
 - A worker pod's own connection to the bus reaches the task subjects of each task of its
   profile. The callout's code names the change that gives each task a connection of its own
   (#3889); it is not merged.

@@ -306,6 +306,11 @@ The worker pod:
   of the dispatch spec, and it leaves no process. Its cost is the start of a container for
   each task. The decision did not take the other ways: the build shows that the adapter ends
   each process of a task; a pod for each task; a pool for each team.
+- Proposed: each worker says in its answer to an offer if it restarts its container after each
+  task, and the dispatcher gives a namespace target only to a pod whose answer says so. A pool
+  pod whose answer does not say so then gets no namespace target. In the code, the pool worker
+  of a profile with the mark sets the field `restartsAfterTask` in each answer, and no reader
+  uses the field.
 
 The bus:
 
@@ -672,7 +677,8 @@ The first three items are the three checks of "Done when" 9.
   `unattended` with another name. A pool pod from before the mark takes a task with no restart
   between two tasks (row 8). An operator renders the gate and gives a worker no route, so that
   the worker's `kubectl` goes to the broker (row 5). Named so far, as proposals: the rows of the
-  table of [The request rule](#the-request-rule) that start with "Proposed" (row 4).
+  table of [The request rule](#the-request-rule) that start with "Proposed" (row 4); the bullet
+  of [What the teams share](#what-the-teams-share) that starts with "Proposed" (row 8).
 
 ## Options for the task bound
 

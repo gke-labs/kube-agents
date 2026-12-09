@@ -386,6 +386,9 @@ leave open:
   write, so it expires a lease after that like any record. A renewal from the pod its key
   names has the dispatcher, the bucket's one writer, write it back readable. Answers a pod
   sends for tasks it doesn't hold are held to a small budget per pod.
+  An accept can carry `restartsAfterTask`: a worker that ends after each task that reached its
+  start, so that the kubelet starts its container again, sets it in each answer, each other
+  worker leaves it out, and no reader uses it yet.
 - **Task credentials.** With a task-signing key (a cluster seed, read from the file
   `A2A_TASK_SIGNING_SEED_FILE` names), the confirm carries two credentials the dispatcher
   mints for the pod that accepted, before the lease record is written (contract addendum 8, #3889).

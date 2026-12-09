@@ -51,6 +51,13 @@ const (
 	profileWorkerDelegateToolEnv = "A2A_DELEGATE_TOOL"
 	profileWorkerDelegateToolOff = "off"
 	profileWorkerDelegatesEnv    = "A2A_PROFILE_DELEGATES"
+	// profileWorkerRestartAfterTaskEnv and profileWorkerRestartAfterTaskOn
+	// are the worker adapter's EnvProfileRestartAfterTask turned on: a
+	// worker that reads the entry ends after each task that reached its
+	// start, and the kubelet starts its container again. Only on the warm
+	// pool of a profile with the mark (spec.targetShape: namespace).
+	profileWorkerRestartAfterTaskEnv = "A2A_PROFILE_RESTART_AFTER_TASK"
+	profileWorkerRestartAfterTaskOn  = "true"
 	// profileWorkerUID is the worker image's user (a2a-worker, the node user
 	// a2a/Dockerfile.worker creates), and its FSGroup.
 	profileWorkerUID = 1000
@@ -510,6 +517,16 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 	if mode == profileWorkerOneShot {
 		env = append(env, corev1.EnvVar{Name: "PROFILE_WORKER_ONE_SHOT", Value: "1"})
 		restart = corev1.RestartPolicyNever
+	}
+	// The warm pool of a profile with the mark: a worker that reads the entry
+	// ends after each task that reached its start, and the kubelet starts the
+	// container again (restartPolicy Always). The worker empties its reset
+	// paths (the writable emptyDir mounts, below) after the task and again at
+	// its start, and each process of the container ends with the container.
+	// A Job's worker ends after its one task. The pool of a profile with no
+	// mark has no such entry.
+	if mode == profileWorkerPool && profile.Spec.TargetShape == agentv1alpha1.AgentProfileTargetShapeNamespace {
+		env = append(env, corev1.EnvVar{Name: profileWorkerRestartAfterTaskEnv, Value: profileWorkerRestartAfterTaskOn})
 	}
 
 	mounts := []corev1.VolumeMount{

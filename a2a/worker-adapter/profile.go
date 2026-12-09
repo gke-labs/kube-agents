@@ -37,6 +37,30 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
 
+// EnvProfileRestartAfterTask set to profileRestartAfterTaskOn turns on
+// ProfileWorkerConfig.RestartAfterTask: the worker ends after each task that
+// reached its start, and the kubelet starts its container again. The operator
+// renders it on the warm pool of a profile with the mark (spec.targetShape:
+// namespace), under the same name (k8s-operator's
+// profileWorkerRestartAfterTaskEnv). Any other value, and no value, is off
+// (ProfileRestartAfterTask).
+const (
+	EnvProfileRestartAfterTask = "A2A_PROFILE_RESTART_AFTER_TASK"
+	profileRestartAfterTaskOn  = "true"
+)
+
+// finalRenewalRetryPause is the pause between two tries to flush a final
+// renewal that the first flush did not send (flushFinalRenewal).
+const finalRenewalRetryPause = 250 * time.Millisecond
+
+// ProfileRestartAfterTask reads EnvProfileRestartAfterTask through getenv:
+// whether the worker ends after each task that reached its start
+// (ProfileWorkerConfig.RestartAfterTask). Only the value the operator renders
+// is on.
+func ProfileRestartAfterTask(getenv func(string) string) bool {
+	return getenv(EnvProfileRestartAfterTask) == profileRestartAfterTaskOn
+}
+
 // ProfileWorkerConfig is what a profile worker needs beyond Config, which
 // must be a profile executor (ProfileExecutor, a pod name and the bus token).
 type ProfileWorkerConfig struct {
@@ -47,6 +71,20 @@ type ProfileWorkerConfig struct {
 	// after an abandon, or when no confirm arrives in time. A Job's pod runs
 	// this way (PR 6); a warm pool's pods don't.
 	OneShot bool
+	// RestartAfterTask ends the worker, with no error, after each task that
+	// reached its start (its confirm came in time, and start ran for it):
+	// after the after-task reset and, for a task that owes a final renewal,
+	// after a flush of that renewal passed or the task's lease is over. The
+	// worker of a warm pool runs this way when the operator sets
+	// EnvProfileRestartAfterTask: the kubelet then starts the container
+	// again (the pool's restartPolicy is Always). The worker empties
+	// ResetPaths after the task and again at its start, and each process of
+	// the container ends with the container. The worker does not end for a
+	// task that did not reach its start (an abandon before the confirm, no
+	// confirm in time, a confirm too late to run). The worker says so in
+	// each answer to an offer (lib.DispatchAccept.RestartsAfterTask). It is
+	// not OneShot: a script still runs only in Job mode.
+	RestartAfterTask bool
 	// ReadyAddr is the pod-local address the readiness endpoint listens on.
 	// /readyz answers 200 only once the dispatch subscription is live, so
 	// the dispatcher, which offers only to Ready pods, never offers into a
@@ -135,9 +173,9 @@ const declineBusy = "busy: this pod already holds a task"
 var errNoTaskCredential = errors.New("the confirm carries no task credential, and a task runs on a task connection only")
 
 // RunProfileWorker serves dispatched tasks until ctx ends or, with OneShot,
-// after the first. A SIGTERM during a task is the eviction path execute
-// already has: the task fails as worker-evicted and the final renewal goes
-// out.
+// after the first, or, with RestartAfterTask, after the first that reached
+// its start. A SIGTERM during a task is the eviction path execute already
+// has: the task fails as worker-evicted and the final renewal goes out.
 func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) error {
 	cfg.applyDefaults()
 	switch {
@@ -218,7 +256,7 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 		defer stop()
 	}
 	w.ready.Store(true)
-	cfg.Logger.Info("profile worker listening", "profile", cfg.Profile, "tier", pw.Tier, "pod", cfg.PodName, "oneShot", pw.OneShot)
+	cfg.Logger.Info("profile worker listening", "profile", cfg.Profile, "tier", pw.Tier, "pod", cfg.PodName, "oneShot", pw.OneShot, "restartAfterTask", pw.RestartAfterTask)
 	return w.loop(ctx)
 }
 
@@ -375,7 +413,7 @@ func (w *profileWorker) loop(ctx context.Context) error {
 				// (or, abandoned, nothing); wait for it so the final
 				// renewal still goes out when it's owed.
 				out := <-taskDone
-				w.finish(cur, out)
+				_ = w.finish(cur, out)
 			}
 			if cur != nil {
 				release()
@@ -389,7 +427,17 @@ func (w *profileWorker) loop(ctx context.Context) error {
 			}
 
 		case out := <-taskDone:
-			w.finish(cur, out)
+			// RestartAfterTask: the worker ends after this task, and a final
+			// renewal that its flush did not send would end with the bus
+			// client's buffer. So after the reset the worker flushes again,
+			// until a flush passes or the task's lease time is over: the
+			// dispatcher counts that time from the last renewal it got, which
+			// is before now.
+			var flushUntil time.Time
+			leaseEnd := time.Now().Add(time.Duration(cur.offer.LeaseSeconds) * time.Second)
+			if err := w.finish(cur, out); err != nil && w.pw.RestartAfterTask {
+				flushUntil = leaseEnd
+			}
 			// The workspace is emptied after the terminal and the final
 			// renewal are out, so the reset never eats into the deadline
 			// margin, and before the task is released, so no offer is
@@ -397,7 +445,13 @@ func (w *profileWorker) loop(ctx context.Context) error {
 			// answering offers (busy) meanwhile.
 			taskDone, finished = nil, out
 			rd := make(chan error, 1)
-			go func(task string) { rd <- w.resetWorkspace("after-task", task) }(cur.offer.TaskID)
+			go func(task string) {
+				err := w.resetWorkspace("after-task", task)
+				if !flushUntil.IsZero() {
+					w.flushFinalRenewal(ctx, task, flushUntil)
+				}
+				rd <- err
+			}(cur.offer.TaskID)
 			resetDone = rd
 
 		case resetErr := <-resetDone:
@@ -412,7 +466,10 @@ func (w *profileWorker) loop(ctx context.Context) error {
 			if out.podBroken {
 				return fmt.Errorf("this pod can't run a harness (%v); ending so it restarts", out.err)
 			}
-			if oneShot {
+			// RestartAfterTask: this task reached its start, so the worker
+			// ends here, after its final renewal and its reset, and the
+			// kubelet starts the container again.
+			if oneShot || w.pw.RestartAfterTask {
 				return nil
 			}
 
@@ -528,7 +585,7 @@ func (w *profileWorker) admitOffer(m lib.DispatchMessage) (*lib.Envelope, string
 }
 
 func (w *profileWorker) answer(task string, accepted bool, reason string) {
-	a := lib.DispatchAccept{TaskID: task, Accepted: accepted, Reason: reason}
+	a := lib.DispatchAccept{TaskID: task, Accepted: accepted, Reason: reason, RestartsAfterTask: w.pw.RestartAfterTask}
 	if err := w.publish(lib.DispatchAcceptSubject(w.cfg.Profile, w.pw.Tier, w.cfg.PodName), a); err != nil {
 		w.cfg.Logger.Warn("could not answer an offer", "task", task, "accepted", accepted, "err", err)
 	}
@@ -816,8 +873,10 @@ func (w *profileWorker) makeActiveSkillFile(cfg *Config) func() {
 
 // finish sends the final renewal for a task whose terminal went out. A task
 // that ended without one (abandoned, or refused before any publish) gets
-// none, and its lease settles the way the dispatcher decides.
-func (w *profileWorker) finish(h *held, out turnOutcome) {
+// none, and its lease settles the way the dispatcher decides. It returns the
+// error of the final renewal's flush, nil when the flush passed or no
+// renewal was owed.
+func (w *profileWorker) finish(h *held, out turnOutcome) error {
 	if out.err != nil {
 		w.cfg.Logger.Warn("the task ended with an error", "task", h.offer.TaskID, "err", out.err)
 	}
@@ -825,14 +884,41 @@ func (w *profileWorker) finish(h *held, out turnOutcome) {
 	// the terminal itself failed), so there's nothing for a final renewal
 	// to vouch for: the lease settles it, as for an abandon.
 	if out.res.State == "" || out.res.Abandoned || out.err != nil {
-		return
+		return nil
 	}
 	// Renewals stop before the final one, so Final is the last word.
 	h.stopRenew()
 	<-h.renewDone
 	w.renew(h.offer.TaskID, true)
-	if err := w.b.nc.Flush(); err != nil {
+	err := w.b.nc.Flush()
+	if err != nil {
 		w.cfg.Logger.Warn("flushing the final renewal", "task", h.offer.TaskID, "err", err)
+	}
+	return err
+}
+
+// flushFinalRenewal flushes the pod connection again, for a final renewal
+// that finish's flush did not send, until a flush passes, until is over, or
+// ctx ends. The bus client keeps the renewal in its buffer while it
+// reconnects and sends it once it is connected again; a flush that passes
+// says the server has it.
+func (w *profileWorker) flushFinalRenewal(ctx context.Context, task string, until time.Time) {
+	flushCtx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	for {
+		err := w.b.nc.FlushWithContext(flushCtx)
+		if err == nil {
+			w.cfg.Logger.Info("the final renewal is out after a new flush", "task", task)
+			return
+		}
+		if flushCtx.Err() != nil || w.b.nc.IsClosed() {
+			w.cfg.Logger.Warn("the final renewal was not flushed before the end of the task's lease", "task", task, "err", err)
+			return
+		}
+		select {
+		case <-flushCtx.Done():
+		case <-time.After(finalRenewalRetryPause):
+		}
 	}
 }
 
