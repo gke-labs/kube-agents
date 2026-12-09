@@ -76,10 +76,18 @@ readonly ALERT_DAILY_LIMIT_DEFAULT_CRITICAL=10
 readonly ALERT_DAILY_LIMIT_DEFAULT_WARNING=5
 readonly ALERT_DAILY_LIMIT_DEFAULT_DRIFT=20
 readonly ALERT_DAILY_LIMIT_DOCS_URL="https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling"
-# spec.harness.eventWatcher.enabled of the install's PlatformAgent, and what
-# live_event_watcher_enabled prints when it cannot read the field.
-readonly EVENT_WATCHER_ENABLED_JSONPATH='{.items[0].spec.harness.eventWatcher.enabled}'
+# What the closing summary reads from the first PlatformAgent of the
+# namespace, with | between the fields: its name,
+# spec.harness.eventWatcher.enabled, spec.harness.driftDetector.enabled, the
+# name of a WATCHER_ALERT_EXCLUDE entry of spec.deployment.env, and
+# spec.harness.eventWatcher.alertExclude. The operator takes that entry when
+# the list is empty. A name and a boolean hold no |, and the exclude list
+# comes last. EVENT_WATCHER_STATE_UNREAD is what live_event_watcher_state
+# prints when the read failed.
+readonly EVENT_WATCHER_STATE_JSONPATH='{.items[0].metadata.name}|{.items[0].spec.harness.eventWatcher.enabled}|{.items[0].spec.harness.driftDetector.enabled}|{.items[0].spec.deployment.env[?(@.name=="WATCHER_ALERT_EXCLUDE")].name}|{.items[0].spec.harness.eventWatcher.alertExclude}'
 readonly EVENT_WATCHER_STATE_UNREAD="unread"
+# How kubectl prints an alertExclude list that holds no rule.
+readonly EVENT_WATCHER_NO_EXCLUDE_RULES="[]"
 # Where read_recorded_install_env_values parks what one evaluation of
 # install.env found, mangled onto the key. A key the file can assign is a shell
 # name, so the mangled slot is one too.
@@ -1653,10 +1661,11 @@ require_creatable_cluster_mode() {
   fi
 }
 
-# How to open the web console. It is reached only by port-forward: its Service
-# is ClusterIP behind a deny-all NetworkPolicy, and it answers only on
-# localhost. The console pod is not sandboxed, so port-forward reaches it even
-# when the agent runs under gVisor.
+# How to open the web console. Unless the install's Helm values set
+# webConsole.gateway, it is reached only by port-forward: its Service is
+# ClusterIP behind a deny-all NetworkPolicy, and it answers only on localhost.
+# The console pod is not sandboxed, so port-forward reaches it even when the
+# agent runs under gVisor.
 print_web_console_access() {
   local namespace=$1
   echo -e "  • ${C_CYAN}Web Console:${C_RESET} ${C_GREEN}Enabled${C_RESET}"
@@ -1664,13 +1673,15 @@ print_web_console_access() {
   echo -e "    ${C_YELLOW}Browser URL:${C_RESET} ${C_UNDERLINE}http://localhost:${WEB_CONSOLE_PORT}${C_RESET}"
 }
 
-# spec.harness.eventWatcher.enabled on the live PlatformAgent: "false", "true",
-# nothing when the field is absent (the watcher then runs), or
+# The five fields of EVENT_WATCHER_STATE_JSONPATH on the live PlatformAgent,
+# as "name|watcher|drift|exclude entry|exclude list". A field that the
+# PlatformAgent does not set is empty: the watcher then runs, the drift
+# detector is not set to run, and no event is excluded.
 # EVENT_WATCHER_STATE_UNREAD when the read failed. $1 namespace, $2 context.
-live_event_watcher_enabled() {
+live_event_watcher_state() {
   local value
   if value="$( (trap - ERR; kubectl --context "$2" --request-timeout="$KUBECTL_PROBE_REQUEST_TIMEOUT" \
-    get "$PLATFORM_AGENT_CRD_NAME" -n "$1" -o "jsonpath=${EVENT_WATCHER_ENABLED_JSONPATH}" 2>/dev/null) )"; then
+    get "$PLATFORM_AGENT_CRD_NAME" -n "$1" -o "jsonpath=${EVENT_WATCHER_STATE_JSONPATH}" 2>/dev/null) )"; then
     printf '%s' "$value"
   else
     printf '%s' "$EVENT_WATCHER_STATE_UNREAD"
@@ -1693,21 +1704,47 @@ alert_daily_limit_summary() {
 
 # The closing summary's lines on alerts: whether the event watcher runs, and
 # the daily alert ceilings as install.env sets them, with the keys that change
-# them. $1 is live_event_watcher_enabled's answer: only "false" stops the
-# watcher. The ceilings are not read from the PlatformAgent, so an entry that
-# reached its spec.deployment.env another way is not in this text.
+# them. $1 is live_event_watcher_state's answer; an empty answer counts as a
+# failed read. Only a watcher field of "false" stops the watcher. The
+# GitOpsDrift ceiling and its key follow the drift field: "true" sets the
+# detector to run, and the summary says that it is set to run, not that the
+# operator started it. With another value, no alert counts against that
+# ceiling. A failed read keeps the three ceilings and has no line on the
+# detector, because it says nothing about it. The ceilings are not read from
+# the PlatformAgent, so an entry that reached its spec.deployment.env another
+# way is not in this text.
 print_event_watcher_summary() {
-  case "${1:-}" in
+  local agent="" watcher="${1:-$EVENT_WATCHER_STATE_UNREAD}" drift="" exclude_entry="" exclude="" drift_ceiling=""
+  local ceiling_keys="${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET}"
+  if [ "$watcher" != "$EVENT_WATCHER_STATE_UNREAD" ]; then
+    IFS='|' read -r agent watcher drift exclude_entry exclude <<<"$watcher"
+  fi
+  case "$watcher" in
     false)
-      echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} Off (spec.harness.eventWatcher.enabled is false on the PlatformAgent, so no cluster event raises an alert)" ;;
+      echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} Off (spec.harness.eventWatcher.enabled is false on the PlatformAgent ${agent}, so no cluster event raises an alert)" ;;
     "$EVENT_WATCHER_STATE_UNREAD")
       echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} On by default (this run could not read its state from the PlatformAgent)" ;;
     *)
-      echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (Warning and Critical events in every watched cluster raise alerts)" ;;
+      if [ -n "$exclude" ] && [ "$exclude" != "$EVENT_WATCHER_NO_EXCLUDE_RULES" ]; then
+        echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (PlatformAgent ${agent}: Warning and Critical events raise alerts, except the events that a spec.harness.eventWatcher.alertExclude rule matches)"
+      elif [ -n "$exclude_entry" ]; then
+        echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (PlatformAgent ${agent}: Warning and Critical events raise alerts, except the events that the ${exclude_entry} entry of spec.deployment.env excludes)"
+      else
+        echo -e "  • ${C_CYAN}Event Watcher:${C_RESET} ${C_GREEN}On${C_RESET} (PlatformAgent ${agent}: Warning and Critical events in every watched cluster raise alerts)"
+      fi ;;
   esac
-  echo -e "  • ${C_CYAN}Daily Alert Ceiling (install.env):${C_RESET} Critical $(alert_daily_limit_summary ALERT_DAILY_LIMIT_CRITICAL "$ALERT_DAILY_LIMIT_DEFAULT_CRITICAL"), Warning $(alert_daily_limit_summary ALERT_DAILY_LIMIT_WARNING "$ALERT_DAILY_LIMIT_DEFAULT_WARNING"), GitOpsDrift $(alert_daily_limit_summary ALERT_DAILY_LIMIT_DRIFT "$ALERT_DAILY_LIMIT_DEFAULT_DRIFT") alerts a day, counted across all clusters"
+  if [ "$watcher" = "$EVENT_WATCHER_STATE_UNREAD" ] || [ "$drift" = "true" ]; then
+    drift_ceiling=", GitOpsDrift $(alert_daily_limit_summary ALERT_DAILY_LIMIT_DRIFT "$ALERT_DAILY_LIMIT_DEFAULT_DRIFT")"
+    ceiling_keys="${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET}, ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_DRIFT${C_RESET}"
+  fi
+  echo -e "  • ${C_CYAN}Daily Alert Ceiling (install.env):${C_RESET} Critical $(alert_daily_limit_summary ALERT_DAILY_LIMIT_CRITICAL "$ALERT_DAILY_LIMIT_DEFAULT_CRITICAL"), Warning $(alert_daily_limit_summary ALERT_DAILY_LIMIT_WARNING "$ALERT_DAILY_LIMIT_DEFAULT_WARNING")${drift_ceiling} alerts a day, counted across all clusters"
+  if [ -z "$drift_ceiling" ]; then
+    echo -e "    The drift detector is not set to run on the PlatformAgent ${agent} (${C_BOLD}ENABLE_DRIFT_DETECTOR${C_RESET} in install.env), so no alert counts against a GitOpsDrift ceiling."
+  elif [ "$watcher" != "$EVENT_WATCHER_STATE_UNREAD" ]; then
+    echo -e "    The drift detector is set to run on the PlatformAgent ${agent}."
+  fi
   echo -e "    An alert past its ceiling does not go to chat, and no triage starts. The count resets at 00:00 UTC."
-  echo -e "    Change a ceiling with ${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET}, ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_DRIFT${C_RESET} in install.env: ${C_UNDERLINE}${ALERT_DAILY_LIMIT_DOCS_URL}${C_RESET}"
+  echo -e "    Change a ceiling with ${ceiling_keys} in install.env: ${C_UNDERLINE}${ALERT_DAILY_LIMIT_DOCS_URL}${C_RESET}"
 }
 
 # How GKE writes the shape. bash 3.2, still macOS's /bin/bash, has no ${var^}.
@@ -9462,7 +9499,12 @@ main() {
         print_info "Previewing the resources a real run would create (terraform plan)..."
         (
           cd "$(tf_compose_dir "$repo_dir")"
-          terraform plan -input=false -lock=false
+          # lifecycle.sh's filter keeps helm_release's values (chart credentials
+          # included) out of the plan and its diagnostics, on stdout and stderr,
+          # as on every other plan; sourced for its functions alone.
+          # shellcheck source=/dev/null
+          KUBE_AGENTS_SOURCE_ONLY=true source ./lifecycle.sh
+          run_redacted terraform plan -input=false -lock=false
         )
       fi
     else
@@ -9755,7 +9797,7 @@ main() {
   if is_truthy "${PARAM_ENABLE_WEB_CONSOLE:-${WEB_CONSOLE_ENABLED:-$DEFAULT_ENABLE_WEB_CONSOLE}}"; then
     print_web_console_access "$namespace"
   fi
-  print_event_watcher_summary "$(live_event_watcher_enabled "$namespace" "$expected_ctx")"
+  print_event_watcher_summary "$(live_event_watcher_state "$namespace" "$expected_ctx")"
   if is_truthy "${PARAM_ENABLE_STOCKOUT_INVESTIGATOR:-$DEFAULT_ENABLE_STOCKOUT_INVESTIGATOR}"; then
     echo -e "  • ${C_CYAN}GKE Stockout Investigator:${C_RESET} ${C_GREEN}Enabled${C_RESET} (monitoring cluster-autoscaler noScaleUp events)"
   else

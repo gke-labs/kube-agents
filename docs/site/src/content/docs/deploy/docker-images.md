@@ -12,17 +12,17 @@ Every image an install pulls or a rebuild needs, and how their tags are managed.
 [`images.json`](https://github.com/gke-labs/kube-agents/blob/main/images.json) at the repository root is the source of truth for this list. It is what `make mirror-images` copies from, what the chart and the dev tooling resolve their third-party pins from, and what the table below is generated from — so there is one pin per image, not one per install path.
 
 The A2A stack pulls NATS, nats-box, the NATS config reloader, its metrics exporter, the gateway, the session worker, the auth callout,
-the capability verifier, the AgentProfile dispatcher, the console server and the Hermes bridge sidecar. Each is in the
+the capability verifier, the AgentProfile dispatcher, the console server, the MCP server and the Hermes bridge sidecar. Each is in the
 tables below. The first-party ones (`a2a-gateway`, `a2a-worker`, `a2a-authcallout`,
-`a2a-verifier`, `a2a-dispatcher`, `a2a-console`, `a2a-teams-inbound`, `hermes-bridge`) are built and tagged with the rest of the
-release; `a2a-teams-inbound` runs only when `spec.integration.teams.inbound` is enabled.
+`a2a-verifier`, `a2a-dispatcher`, `a2a-console`, `a2a-tools`, `a2a-teams-inbound`, `hermes-bridge`) are built and tagged with the rest of the
+release. `a2a-tools` carries the MCP server and the opt-in OKF memory curator; `a2a-teams-inbound` runs only when `spec.integration.teams.inbound` is enabled.
 
 The operator derives the A2A images it renders by default from its own image (`OPERATOR_IMAGE`, which the chart
 sets beside `PLATFORM_AGENT_IMAGE`) when it carries a tag, else from the agent image it resolves
 for itself. They get the same registry and tag, so an install at a release pulls them at that
 release and a mirrored install pulls them from the mirror. A `PlatformAgent`'s own
 `spec.deployment.image` does not move them; `A2A_GATEWAY_IMAGE`, `A2A_WORKER_IMAGE`,
-`A2A_CALLOUT_IMAGE`, `A2A_VERIFIER_IMAGE`, `A2A_CONSOLE_IMAGE`, `A2A_DISPATCHER_IMAGE` and
+`A2A_CALLOUT_IMAGE`, `A2A_VERIFIER_IMAGE`, `A2A_CONSOLE_IMAGE`, `A2A_TOOLS_IMAGE`, `A2A_DISPATCHER_IMAGE` and
 `A2A_TEAMS_INBOUND_IMAGE` on the operator override one at a time.
 
 The AgentProfile dispatcher runs by default, from the release set's image, which on a mirror is the mirror's copy. `A2A_DISPATCHER_IMAGE` overrides the image, and the chart's `operator.profileDispatcher.enabled: false` switches the dispatcher off.
@@ -63,7 +63,7 @@ if it exits.
 
 The bases those images are built from are inventory entries too. `golang`, `node`, `debian` and
 `distroless-static` in the build-time table below carry `a2a/Dockerfile.authcallout`,
-`a2a/Dockerfile.console`, `a2a/Dockerfile.dispatcher`, `a2a/Dockerfile.gateway`, `a2a/Dockerfile.verifier`,
+`a2a/Dockerfile.console`, `a2a/Dockerfile.tools`, `a2a/Dockerfile.dispatcher`, `a2a/Dockerfile.gateway`, `a2a/Dockerfile.verifier`,
 `a2a/Dockerfile.worker`, `a2a/Dockerfile.hermes-bridge`, `a2a/Dockerfile.teams-inbound` and `a2a/Dockerfile.web-console` alongside
 every other builder, so a build in a mirrored environment can resolve them like any other.
 
@@ -95,8 +95,10 @@ Tagged with the release version; `:latest` is the newest release.
 | `persona-cluster` | `ghcr.io/gke-labs/kube-agents/persona-cluster` | release tag | — | The worker pods of the cluster AgentProfile, when the chart's profiles.cluster.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `persona-tse` | `ghcr.io/gke-labs/kube-agents/persona-tse` | release tag | — | The worker pods of the tse AgentProfile, when the chart's profiles.tse.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `persona-fleet-audit` | `ghcr.io/gke-labs/kube-agents/persona-fleet-audit` | release tag | — | The worker pods of the fleet-audit AgentProfile, when the chart's profiles.fleetAudit.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
+| `persona-helpers` | `ghcr.io/gke-labs/kube-agents/persona-helpers` | release tag | — | The worker pods of the helpers AgentProfile, when the chart's profiles.helpers.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `a2a-authcallout` | `ghcr.io/gke-labs/kube-agents/a2a-authcallout` | release tag | `A2A_CALLOUT_IMAGE` | The auth callout Deployment the operator renders. |
-| `a2a-console` | `ghcr.io/gke-labs/kube-agents/a2a-console` | release tag | `A2A_CONSOLE_IMAGE` | The console server Deployment the operator renders, the MCP server Deployment it renders unless `operator.mcpServer.enabled` is `false`, and the opt-in OKF memory curator Deployment when A2A_CURATOR is set. |
+| `a2a-console` | `ghcr.io/gke-labs/kube-agents/a2a-console` | release tag | `A2A_CONSOLE_IMAGE` | The console server Deployment the operator renders. |
+| `a2a-tools` | `ghcr.io/gke-labs/kube-agents/a2a-tools` | release tag | `A2A_TOOLS_IMAGE` | The MCP server Deployment the operator renders unless `operator.mcpServer.enabled` is `false`, and the opt-in OKF memory curator Deployment when A2A_CURATOR is set. |
 | `a2a-teams-inbound` | `ghcr.io/gke-labs/kube-agents/a2a-teams-inbound` | release tag | `A2A_TEAMS_INBOUND_IMAGE` | The Teams inbound receiver Deployment the operator renders when spec.integration.teams.inbound is enabled. |
 | `a2a-verifier` | `ghcr.io/gke-labs/kube-agents/a2a-verifier` | release tag | `A2A_VERIFIER_IMAGE` | The capability verifier Deployment the operator renders. It resolves the same way the gateway, the worker and the callout do. |
 | `a2a-dispatcher` | `ghcr.io/gke-labs/kube-agents/a2a-dispatcher` | release tag | `A2A_DISPATCHER_IMAGE` | The AgentProfile dispatcher Deployment the operator renders unless `operator.profileDispatcher.enabled` is `false`. |
@@ -136,10 +138,10 @@ Needed only to rebuild the images above from source, not to run an install. Each
 | ----- | ------------------ | --- | -------- | --------- |
 | `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
-| `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.console builder stages. |
+| `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.console and a2a/Dockerfile.tools builder stages. |
 | `node` | `docker.io/library/node` | `26-slim` | `NODE_IMAGE` | a2a/Dockerfile.console page build stage. |
 | `python` | `docker.io/library/python` | `3.14-slim` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage). |
-| `distroless-static` | `gcr.io/distroless/static` | `nonroot` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.console runtime stages. |
+| `distroless-static` | `gcr.io/distroless/static` | `nonroot` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.console and a2a/Dockerfile.tools runtime stages. |
 | `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | `DEBIAN_IMAGE` | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage. |
 
 <!-- prettier-ignore-end -->
@@ -262,7 +264,7 @@ The copy also leaves out python-telegram-bot, the LGPL-licensed library behind H
 
 Before the copy, the build upgrades every Debian package in the Hermes files to one pinned day of the Debian archive (`DEBIAN_SNAPSHOT` in the Dockerfile), read from `snapshot.debian.org`. Move that date forward in the Dockerfile to take newer Debian security fixes. A build that cannot reach that host passes a mirror of it with `--build-arg DEBIAN_SNAPSHOT_URL=<root>`, where the root holds the `debian` and `debian-security` archives by day. The same step removes what Hermes installs and these images do not run: `ffmpeg`, the C and C++ compilers with their headers, the Docker CLI, and the headless Chromium with the fonts and X11 libraries it loads.
 
-`npm` is used only to build `mcp-remote` and is then removed from the image. The step also moves `uv`, `npm` and the Python packages listed in [`deploy/docker/python-security-overrides.txt`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/python-security-overrides.txt) to releases that carry published fixes, and the copy leaves out the `node_modules` trees that only Hermes' own build used. The build fails if that install changes a Python package the file does not list.
+`npm` is used only to build `mcp-remote`, in a build stage of its own, and no layer of the image holds it. The copy of the Hermes files leaves out `npm`, `npx` and `corepack`, and the image takes only the built `mcp-remote` from that stage. The upgrade step also moves `uv`, `npm` (for the `mcp-remote` build only) and the Python packages listed in [`deploy/docker/python-security-overrides.txt`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/python-security-overrides.txt) to releases that carry published fixes, and the copy leaves out the `node_modules` trees that only Hermes' own build used. The build fails if that install changes a Python package the file does not list.
 
 Three things follow for an install. Voice messages and text-to-speech do not work, because they need `ffmpeg`. The `browser` toolset has no browser to drive, so Hermes does not offer its tools even when a profile enables the toolset. A Python package that has no prebuilt wheel cannot be installed into the image, because there is no compiler.
 
@@ -358,7 +360,7 @@ when a prefix is in effect:
 `CREDENTIAL_PROXY_IMAGE` and `KUBE_PROXY_IMAGE` need nothing on a mirror. The operator derives
 the credential proxy from each agent's own image by swapping the trailing name (`platform-agent` to
 `credential-proxy`). It derives `kube-proxy`, and the A2A images it renders (`a2a-gateway`,
-`a2a-worker`, `a2a-authcallout`, `a2a-verifier`, `a2a-console`, `a2a-dispatcher`, `a2a-teams-inbound`), from `OPERATOR_IMAGE`, else
+`a2a-worker`, `a2a-authcallout`, `a2a-verifier`, `a2a-console`, `a2a-tools`, `a2a-dispatcher`, `a2a-teams-inbound`), from `OPERATOR_IMAGE`, else
 `PLATFORM_AGENT_IMAGE`, the same way. The sandbox follows `AGENT_SANDBOX_IMAGE`, else
 `OPERATOR_IMAGE` with the repository swapped to `agent-sandbox`, else the ghcr.io default; the
 chart always sets `AGENT_SANDBOX_IMAGE`. Setting `CREDENTIAL_PROXY_IMAGE` or `KUBE_PROXY_IMAGE`

@@ -43,9 +43,26 @@ const DefaultAgentProfileQueueTimeoutSeconds = 3600
 // anything else in the same position.
 const AgentProfileTopicPattern = `^(shared\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?|agent\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)$`
 
+// AgentProfileTargetShapeNamespace is the one value of
+// AgentProfileSpec.TargetShape: the mark of a profile whose tasks are for one
+// namespace of a cluster (docs/designs/profile-namespace-bound.md, "The
+// profile and the binding").
+const AgentProfileTargetShapeNamespace = "namespace"
+
 // AgentProfileSpec defines the desired state of AgentProfile.
 // +kubebuilder:validation:XValidation:rule="!has(self.scripts) || self.scripts.all(s, s.timeoutSeconds <= self.lifecycle.activeDeadlineSeconds)",message="each spec.scripts timeoutSeconds must be at most spec.lifecycle.activeDeadlineSeconds"
 // +kubebuilder:validation:XValidation:rule="!has(self.identity) || !has(self.identity.serviceAccountName) || self.identity.serviceAccountName.size() == 0 || !has(self.allowedTiers) || size(self.allowedTiers) <= 1",message="spec.identity.serviceAccountName names one ServiceAccount, so it can serve only one tier: leave it unset (the operator creates one per tier) or allow one tier"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.clusterRef)",message="a profile with spec.targetShape may not set spec.clusterRef: it takes no cluster of its own"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.yieldToPinned) || !self.yieldToPinned",message="a profile with spec.targetShape may not set spec.yieldToPinned"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.identity) || !has(self.identity.serviceAccountName) || self.identity.serviceAccountName.size() == 0",message="a profile with spec.targetShape may not set spec.identity.serviceAccountName: the operator creates its ServiceAccounts"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.delegates) || !self.delegates",message="a profile with spec.targetShape may not set spec.delegates"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.repositoryReads) || !self.repositoryReads",message="a profile with spec.targetShape may not set spec.repositoryReads"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.bus) || ((!has(self.bus.publishTopics) || size(self.bus.publishTopics) == 0) && (!has(self.bus.subscribeTopics) || size(self.bus.subscribeTopics) == 0))",message="a profile with spec.targetShape may not set a topic in spec.bus"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.scripts) || size(self.scripts) == 0",message="a profile with spec.targetShape may not set spec.scripts"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.scriptsOnly) || !self.scriptsOnly",message="a profile with spec.targetShape may not set spec.scriptsOnly"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.allowedTiers) || !self.allowedTiers.exists(t, t == 'unattended')",message="a profile with spec.targetShape may not list the unattended tier in spec.allowedTiers"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || !has(self.parameters) || !self.parameters.exists(p, p.name == 'project' || p.name == 'location' || p.name == 'cluster')",message="a profile with spec.targetShape may not declare the parameter project, location or cluster"
+// +kubebuilder:validation:XValidation:rule="!has(self.targetShape) || (has(self.parameters) && self.parameters.exists(p, p.name == 'namespace' && has(p.required) && p.required))",message="a profile with spec.targetShape must declare the parameter namespace as required"
 type AgentProfileSpec struct {
 	// Description is the routing blurb, rendered into the A2A agent card.
 	// +kubebuilder:validation:MinLength=1
@@ -92,7 +109,8 @@ type AgentProfileSpec struct {
 	ClusterRef *AgentProfileClusterRef `json:"clusterRef,omitempty"`
 
 	// YieldToPinned hands a task addressed to this profile to the profile
-	// pinned to the task's target cluster (clusterRef), when there is one.
+	// pinned to the task's target cluster (clusterRef), when there is one
+	// that doesn't set scriptsOnly.
 	// Set it on the generic cluster agent, whose pinned profiles are its
 	// per-cluster variants. Leave it unset on a specialist: a task addressed
 	// to one by name keeps its own persona on a pinned cluster. It has no
@@ -199,6 +217,20 @@ type AgentProfileSpec struct {
 	// refuse model turns. Absent or false, the profile takes both.
 	// +optional
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
+
+	// TargetShape marks the profile for tasks whose target is one namespace
+	// of a cluster, not a whole cluster. The one value is namespace. With it
+	// set, the profile may set only description, persona, harness, tools,
+	// lifecycle, queueTimeoutSeconds, concurrency, allowedTiers, parameters
+	// and resources, with these limits: allowedTiers may not list the tier
+	// name unattended (a Tier resource of the unattended mode with another
+	// name is not refused here), and parameters must declare namespace as
+	// required and may not declare project, location or cluster. No
+	// component reads the mark yet: a task of such a profile takes no
+	// target. Absent, none of this applies.
+	// +kubebuilder:validation:Enum=namespace
+	// +optional
+	TargetShape string `json:"targetShape,omitempty"`
 
 	// Resources is the pod resource class.
 	// +required

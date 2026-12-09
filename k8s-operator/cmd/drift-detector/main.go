@@ -38,10 +38,11 @@
 // it, but only where the PlatformAgent sets spec.harness.driftDetector.enabled;
 // absent that, it ships without running. The drift-pubsub Terraform module is a
 // precondition for the detector to work rather than a second start gate: nothing
-// fails closed on a missing subscription, so a detector enabled without one comes
-// up and retries a pull that cannot succeed for the life of the pod. It never
-// exits, so the entrypoint's short-exit ALERT cannot fire and the pod stays
-// Ready. DriftDetectorSpec.Enabled in api/v1alpha1/common_types.go owns that
+// fails closed on a missing subscription at startup, so a detector enabled
+// without one comes up and retries a pull that cannot succeed until
+// --first-pull-deadline passes, then exits with exitNoPull, which the entrypoint
+// counts towards its ALERT (#1936). The pod stays Ready throughout.
+// DriftDetectorSpec.Enabled in api/v1alpha1/common_types.go owns that
 // fact and states it in full. See docs/designs/drift-detection.md for the design
 // and deploy/shared/start-services.sh for the flags it is started with.
 package main
@@ -57,6 +58,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
 )
 
 const (
@@ -69,6 +72,22 @@ const (
 	// without the other is the likeliest reason this binary finds nothing.
 	defaultSubscriptionName = "platform-agent-drift-audit-sub"
 
+	// memoryLimitEnv carries the container's memory limit in bytes. The
+	// operator sets it through the Downward API from the agent-api-auth
+	// container's limits.memory (driftDetectorMemoryLimitEnv in
+	// platformagent_manifests.go). An explicit GOMEMLIMIT takes precedence
+	// (internal/memlimit).
+	memoryLimitEnv = "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES"
+	// memoryLimitFraction is the detector's share of that limit as its Go
+	// soft limit. The container also runs the event watcher, which takes 0.5
+	// (cmd/k8s-event-watcher/main.go), and the Python API authenticator and,
+	// in the api-proxy role, the audit-report store listener, so a quarter
+	// leaves those two the remaining quarter between them. The detector's working
+	// set is tens of megabytes (synchronous pull, at most one batch in
+	// flight), so this is a guard, not a budget it is expected to reach. #1635
+	// is where measured working sets can retune the split.
+	memoryLimitFraction = 0.25
+
 	// maxMessagesCeiling is the largest batch the Pub/Sub pull API accepts. A
 	// larger request is rejected on every pull, so rejecting it at startup
 	// turns a loop that backs off forever into one line at launch.
@@ -76,6 +95,21 @@ const (
 
 	// exitFailure is the status returned when realMain reports an error.
 	exitFailure = 1
+	// exitNoPull is the status returned when no pull succeeded within
+	// --first-pull-deadline of start (#1936). sysexits' EX_UNAVAILABLE, chosen
+	// to stay clear of 1, of Go's usage status 2, and of the 3 `a2a notify`
+	// already gives "outcome unknown". deploy/shared/start-services.sh names
+	// the same number DRIFT_EXIT_NO_PULL and counts this exit as a failed start
+	// however long the run was; tests/test_start_services_drift_lifecycle.py
+	// holds the two in step.
+	exitNoPull = 69
+
+	// defaultFirstPullDeadline is how long the detector waits for its first
+	// successful pull before exiting with exitNoPull. Long enough for a slow
+	// Pub/Sub to answer at least once; short enough that a subscription that
+	// does not exist, or a grant that is missing, raises the supervisor's
+	// ALERT within the hour (three exits, plus the backoff between them).
+	defaultFirstPullDeadline = 10 * time.Minute
 
 	// projectNumberDigits is the character set a project number is made of, and
 	// the whole of the test for one: a GCP project ID must start with a
@@ -199,6 +233,10 @@ type flags struct {
 	// here: the default is sized against the drift-pubsub module's 60 seconds,
 	// and a subscription created outside the module carries Pub/Sub's own 10.
 	batchJoinBudget time.Duration
+
+	// firstPullDeadline bounds how long the detector runs without one pull
+	// succeeding (#1936). Zero turns the bound off.
+	firstPullDeadline time.Duration
 }
 
 // parseFlags reads argv, leaving validation to realMain so that a usage error
@@ -239,6 +277,9 @@ func parseFlags(args []string) (*flags, error) {
 		"The Helm release this install was made by, as <namespace>/<name>. On the cluster --in-cluster or --kubeconfig reaches, a write by a client other than kubectl to an object in that namespace or its -profiles namespace, to a cluster-scoped RBAC or admission object named <name>-..., or to an object carrying the release's annotations, and any write to a kube-agents CRD, is marked as the install's own and sent to the daemon's digest route when the daemon advertises "+featureDriftOwnRelease+"; the daemon digests the release writes only while their principal has a Helm upgrade under way. Requires --in-cluster or --kubeconfig. Empty turns the rule off.")
 	fs.DurationVar(&f.batchJoinBudget, "batch-join-budget", defaultBatchJoinBudget,
 		"Longest one batch may spend on live-object lookups before the rest fail open. Keep it to half the subscription's ack deadline or less, leaving the rest for the batch's Ack; startup reads the real deadline and warns when it does not. Exceeding the whole deadline means Pub/Sub redelivers the batch this process is still working on.")
+
+	fs.DurationVar(&f.firstPullDeadline, "first-pull-deadline", defaultFirstPullDeadline,
+		"Longest the detector runs before its first successful pull. Past it, it exits with status "+fmt.Sprint(exitNoPull)+", which the entrypoint counts as a failed start, so a subscription that does not exist or a missing roles/pubsub.subscriber grant raises its ALERT instead of retrying silently forever. A successful pull that returns no messages counts as success. 0 turns the bound off.")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -384,8 +425,34 @@ func main() {
 			return
 		}
 		log.Printf("%s: %v", commandName, err)
-		os.Exit(exitFailure)
+		os.Exit(exitStatus(err))
 	}
+}
+
+// exitStatus maps realMain's error to the process status: exitNoPull for a
+// first-pull deadline that passed, which the entrypoint counts as a failed
+// start however long the run was, and exitFailure for everything else.
+func exitStatus(err error) int {
+	var noPull *noPullError
+	if errors.As(err, &noPull) {
+		return exitNoPull
+	}
+	return exitFailure
+}
+
+// applyMemoryLimit sets the Go runtime's soft memory limit to
+// memoryLimitFraction of the container's, when the operator has told the
+// detector what that is and nothing else has set a limit (memlimit.Apply, the
+// derivation the watcher shares). One line either way, so the startup log
+// says which limit the process is running under.
+func applyMemoryLimit() {
+	limitBytes, applied, reason := memlimit.Apply(memoryLimitEnv, memoryLimitFraction)
+	if !applied {
+		log.Printf("%s: memory limit not derived: %s", commandName, reason)
+		return
+	}
+	log.Printf("%s: Go soft memory limit set to %d bytes (%s=%s × %g)",
+		commandName, limitBytes, memoryLimitEnv, os.Getenv(memoryLimitEnv), memoryLimitFraction)
 }
 
 // realMain is separated from main so the startup path is testable: everything
@@ -395,6 +462,7 @@ func realMain(argv []string) error {
 	if err != nil {
 		return err
 	}
+	applyMemoryLimit()
 	if f.project == "" {
 		return errors.New("--project is required")
 	}
@@ -410,6 +478,9 @@ func realMain(argv []string) error {
 	// redelivery the budget exists to prevent.
 	if f.batchJoinBudget <= 0 || f.batchJoinBudget > batchJoinBudgetCeiling {
 		return fmt.Errorf("--batch-join-budget must be between 1ns and %s, got %s", batchJoinBudgetCeiling, f.batchJoinBudget)
+	}
+	if f.firstPullDeadline < 0 {
+		return fmt.Errorf("--first-pull-deadline must not be negative, got %s (0 turns it off)", f.firstPullDeadline)
 	}
 	if f.inCluster && f.kubeconfig != "" {
 		return errors.New("--in-cluster and --kubeconfig are mutually exclusive: both name the one cluster the join reads")
@@ -639,7 +710,8 @@ func realMain(argv []string) error {
 	// id or a fully qualified name, and reporting the raw flag back would hide
 	// which of the two this run resolved to.
 	sub := newSubscriber(source, filter.Handle, f.maxMessages, f.batchJoinBudget)
-	log.Printf("%s: pulling %s (max-messages=%d batch-join-budget=%s)", commandName, source.subscription, f.maxMessages, f.batchJoinBudget)
+	sub.firstPullDeadline = f.firstPullDeadline
+	log.Printf("%s: pulling %s (max-messages=%d batch-join-budget=%s first-pull-deadline=%s)", commandName, source.subscription, f.maxMessages, f.batchJoinBudget, f.firstPullDeadline)
 
 	// --batch-join-budget is validated against Pub/Sub's own maximum deadline,
 	// which no install has to use, so startup validation cannot tell whether the

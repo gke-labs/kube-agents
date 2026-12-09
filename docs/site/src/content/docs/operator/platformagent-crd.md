@@ -56,6 +56,8 @@ The operator renders the A2A stack:
 
 The operator also renders the task-signing key Secret `<agent>-a2a-task-signing-key`. Only its public half reaches the callout, and only the dispatcher will mount its seed.
 
+It writes the profile identity map to the Secret `<agent>-profile-identities`, which the credential broker and `kube-proxy` mount; a Secret by that name that the `PlatformAgent` does not own is an error.
+
 It also renders the session-signing key Secret `<agent>-a2a-session-signing-key`, a separate keypair. Its seed will sign a credential for a person's own chat turn on a session pod, naming that pod and its UID, the person, and the turn, and nothing it may reach. The credential's expiry is bounded by the task credential lifetime ceiling, `harness.tuning.profiles.maxTaskDeadlineSeconds` (six hours by default): the credential proxy refuses one that expires later. The A2A gateway mounts the seed read-only (mode 0440, readable through the pod's group). The credential proxy trusts the public half only for session pods, and only for that shape of credential, so it renders beside the session pods' audience.
 
 To rotate the session-signing key, delete the Secret. The operator does not watch the Secret, so it generates a new one on its next pass, which can take up to its resync interval. The gateway's seed volume is not optional, so a gateway pod that starts in that window, from a restart, a reschedule or a rollout, waits on the mount and is not ready until the new Secret exists. The credential proxy and its exec tier then restart with the new public half, and the gateway's mounted file updates in place.
@@ -199,7 +201,7 @@ The A2A gateway serves Prometheus counters on a metrics-only port, 9096 (contain
 
 The same port answers `/readyz`, which the gateway Deployment's readinessProbe reads every 5 seconds: 503, with the reason, until the gateway has bound its event relay, which on a fresh install waits for the provisioning Job's `TASKS` stream. The kubelet's probe comes from the node, which the policy does not govern.
 
-The gateway's egress is governed by a second policy, `<name>-a2a-gateway-egress`, which renders and goes with that one. It admits cluster DNS, the bus, the credential broker and the Kubernetes API server on their ports. It also admits TCP 443 except to private, link-local and shared addresses, for the chat platforms the gateway dials directly. Where the CNI enforces NetworkPolicy, everything else the gateway sends is denied.
+The gateway's egress is governed by a second policy, `<name>-a2a-gateway-egress`, which renders and goes with that one. It admits cluster DNS, the bus, the credential broker and the Kubernetes API server on their ports. It also admits TCP 443 except to private, link-local and shared addresses, for the chat platforms the gateway dials directly, and, on an install that runs Hindsight memory, the Hindsight API on its port. Where the CNI enforces NetworkPolicy, everything else the gateway sends is denied.
 
 ## `spec.harness`
 
@@ -446,9 +448,11 @@ next `install.sh` or `upgrade.sh` run resolves the default and provisions the th
 
 An install that has neither provisioned the ingress nor applied the module by hand has nothing for
 the detector to pull. Setting this field there anyway — which now takes a hand-edited CR or chart
-value, not the composition — gives a process that retries a failing pull for the life of the pod
-without ever reporting a change, and the pod stays Ready throughout, so an install you switched on
-by mistake looks exactly like a fleet nobody has touched.
+value, not the composition — gives a process that retries a failing pull without ever reporting a
+change. After ten minutes without a successful pull (`--first-pull-deadline`) it exits and is
+restarted, and the third such exit logs an ALERT in the `agent-api-auth` container's log. The pod
+stays Ready throughout, so short of that log line an install you switched on by mistake looks
+exactly like a fleet nobody has touched.
 
 ```yaml
 spec:
@@ -1057,7 +1061,7 @@ The credential broker is a Deployment of its own, never a container of this Pod,
 Abstracts the pod/deployment configuration. The controller synthesises a `Deployment` from these plus the workspace ConfigMaps. Available fields:
 
 - `image` — container image repository.
-- `tag` — image tag. Applies only when `image` is set without a tag or digest, falling back to `latest` there; when `image` is omitted, the operator's default platform-agent version applies instead. The credential broker's image is derived from the same repository and tag unless `CREDENTIAL_PROXY_IMAGE` (the chart's `credentialProxy.image`) pins it, and a pinned one must be at least as new as the operator. The operator reads the broker's readiness on a health listener (port 8768) that older broker images do not open, so a broker Pod running one never becomes Ready.
+- `tag` — image tag. Applies only when `image` is set without a tag or digest, falling back to `latest` there; when `image` is omitted, the operator's default platform-agent version applies instead. The credential broker's image is derived from the same repository and tag unless `CREDENTIAL_PROXY_IMAGE` (the chart's `credentialProxy.image`) pins it, and a pinned one must be at least as new as the operator. The operator reads the broker's readiness on a health listener (port 8768) that older broker images do not open, so a broker Pod running one never becomes Ready. An older broker or `kube-proxy` image also admits no `AgentProfile` worker: it reads the profile identity map from its environment, and the operator writes the map to a file.
 - `imagePullPolicy` — one of `Always`, `Never`, `IfNotPresent`. Default `IfNotPresent`.
 - `imagePullSecrets` — Secrets in the agent's namespace holding registry credentials, as
   `- name: <secret>` entries. Referenced, not created: each must exist before the pod is
@@ -1379,7 +1383,7 @@ list` leave an excluded cluster out too. The broker adds a `--filter` clause tha
   `--filter` it can't add the clause to safely, and lists nothing while it can't read the scope.
 
   Other
-  project-wide reads, such as an asset search or the instance list, aren't filtered, and every other
+  project-wide reads, such as an asset search, the instance list or the instance-template list, aren't filtered, and every other
   caller's project-wide reads stay allowed, such as the project's cluster list. Exclusion keeps the
   agents out of a cluster's API, workloads, metadata and logs, not out of every caller's view of the
   project's cluster list. These still cover an excluded
@@ -1948,7 +1952,7 @@ The operator writes observed state to the `status` subresource; [PlatformAgent f
 
 `usage.toolExecutionsTotal`, `usage.toolExecutionsBlockedTotal`, `usage.eventsIngestedTotal`, `usage.sessionsTotal`, `usage.chatSessionsTotal`, `usage.remediationsProposedTotal`,
 `usage.chatMessagesInboundTotal`, `usage.brokerFailuresTotal`, `usage.chatTurnsErroredTotal`, `usage.backgroundTasksGaveUpTotal`, `usage.negativeFeedbackTotal`, `usage.positiveFeedbackTotal`, `usage.autonomousNegativeFeedbackTotal`, `usage.autonomousPositiveFeedbackTotal`,
-`usage.lastActiveTime`, `usage.lastHumanActiveTime`, the two cluster gauges and the proposal, people and origin readings are produced by the operator, on the leader and off the reconcile path. So are the three inference totals, `usage.inputTokensTotal`, `usage.outputTokensTotal` and `usage.spendMicrosUSDTotal`. Every five
+`usage.lastActiveTime`, and `usage.lastHumanActiveTime` are produced by the operator on the leader and off the reconcile path. So are the two cluster gauges, the proposal, stockout proposal, people and origin readings, and the three inference totals (`usage.inputTokensTotal`, `usage.outputTokensTotal`, `usage.spendMicrosUSDTotal`). Every five
 minutes it reads the credential broker's, the event watcher's, the chat plugin's, LiteLLM's and the A2A gateway's metrics listeners over the pod network, folds the counter series into totals it keeps with their per-pod baseline in the
 `<name>-usage-counters` ConfigMap, so the counters stay monotonic across pod, process and operator
 restarts, and patches the status only when it is behind.
@@ -1964,19 +1968,20 @@ operator cannot reach; the CR's events name the pod. It advances on any brokered
 those a scheduled job runs -- the Controller Stall Watch cron issues some every 30 minutes by
 default -- so a recent `lastActiveTime` is not evidence that a person used the agent; `lastHumanActiveTime` is.
 
-The six proposal fields, the two people fields and the nine origin fields are readings, not totals. A reading's source is the credential broker, the A2A gateway or the chat plugin. Every 240 seconds the credential broker asks the forge (on GitHub with a read-only token of its own) for the proposals the install authored in each managed
+The six general proposal fields, the four stockout proposal fields, the two people fields and the nine origin fields are readings, not totals. A reading's source is the credential broker, the A2A gateway or the chat plugin. Every 240 seconds the credential broker asks the forge (on GitHub with a read-only token of its own) for the proposals the install authored in each managed
 repository and the human events on them. The operator projects the latest poll's values as they
 stand, outside the ConfigMap.
 
 The outcomes reading (`remediationsMergedTotal`, `remediationsOpen`, `proposalsAuthored`) and the
-details reading (the other three) each have their own miss streak. One poll that cannot read the
+details reading (the other three general proposal fields) each have their own miss streak, and the
+stockout proposals reading below keeps a third. One poll that cannot read the
 broker, or reads it without a reading, leaves that reading's fields as they were; the second in a
 row clears them to absent. The broker stops serving a reading more than an hour old. A 0 is a
 reading.
 
 A broker restart leaves the details fields (`remediationsClosedUnmergedTotal`,
-`proposalHumanTouches`, `proposalsMergedUntouched`) as they were for one operator poll, and clears
-them when a second poll in a row finds no details reading. The broker keeps what it read of each
+`proposalHumanTouches`, `proposalsMergedUntouched`) and the four stockout proposal fields as they
+were for one operator poll, and clears them when a second poll in a row finds no details reading. The broker keeps what it read of each
 proposal in memory, and after a restart it reads every proposal again within an hourly budget of
 forge calls. A small install is done within the first sweep. An install with a thousand proposals
 takes some hours, and the fields are absent in between. The outcomes fields return on the first
@@ -2019,6 +2024,20 @@ A poll that reads no body with all nine is a miss, and the second miss in a row 
 a reading, and none of the nine moves `lastActiveTime` or `lastHumanActiveTime`. A proposal the
 agent did not see itself open is not counted, so the nine usually sum to at most
 `remediationsProposedTotal`.
+
+The stockout proposals reading (`stockoutProposalsAuthored`, `stockoutProposalsOpen`,
+`stockoutProposalsMerged`, `stockoutProposalsClosed`) comes from the credential broker's
+`kubeagents_vcs_stockout_proposals` gauge for Stockout Investigator branches
+(`platform-agent/remediate-stockout-*`; scheduled `stockout-prevention` fleet-audit branches are
+excluded). Like the general proposal fields, these counts fall when a repository leaves the managed
+list.
+
+They share the `details` reading's freshness window and post-restart warming behaviour on the
+broker. They keep their own miss streak and stay absent under an older broker or served CRD without
+affecting the existing six proposal readings. `stockoutProposalsClosed` counts every closed stockout
+proposal as the forge reports it so `stockoutProposalsAuthored` equals open plus merged plus closed.
+Two polls in a row without a reading clear all four fields; a 0 is a reading, and none of the four
+moves `lastActiveTime` or `lastHumanActiveTime`.
 
 The operator also serves every counter, cluster gauge, scalar reading and time of this block (the two lists, `activeInterfaces` and `topTools`, aside), and `status.phase`, as Prometheus gauges on its own metrics port. A collector reads them without a query against the status; the series are on [Observability](/kube-agents/concepts/observability/#prometheus-metrics).
 
@@ -2078,7 +2097,7 @@ record. Under a served CRD that predates `status.usage` they accumulate in the
 applied.
 
 Under a served CRD at a previous schema, which has `status.usage` without the fields added
-later (the two cluster gauges, the proposal readings, the people readings, the origin readings, `chatMessagesInboundTotal`,
+later (the two cluster gauges, the general proposal readings, the stockout proposal readings, the people readings, the origin readings, `chatMessagesInboundTotal`,
 `toolExecutionsBlockedTotal`, `brokerFailuresTotal`, `chatTurnsErroredTotal`,
 `backgroundTasksGaveUpTotal`, `negativeFeedbackTotal`, `positiveFeedbackTotal`, the two autonomous feedback totals, `chatSessionsTotal`, the three inference totals and `lastHumanActiveTime`), the first-schema
 counters keep landing and the newer fields are probed again every five minutes until this

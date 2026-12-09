@@ -58,6 +58,15 @@ const ProfileLeaseRefusedPod = "_refused"
 // read them.
 const DispatcherSession = "dispatcher"
 
+// IsDispatcherHoldNotice is whether s, on env, is the profile dispatcher's
+// hold notice: the one non-final status a supervisor subject carries, a
+// submitted status from DispatcherSession saying the task is held queued
+// (#4362). A reader that decides a task never started, or never sent its
+// first event, reads past it: the task is still queued, not started.
+func IsDispatcherHoldNotice(env *Envelope, s StatusUpdate) bool {
+	return env != nil && !s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted
+}
+
 // DispatchSubject is where the dispatcher hands a task to one worker pod of
 // a (profile, tier) pool.
 func DispatchSubject(profile, tier, pod string) string {
@@ -158,8 +167,8 @@ type DispatchMessage struct {
 	Reason string `json:"reason,omitempty"`
 	// TaskCredential and ProxyToken are the task's own credentials (#3889,
 	// a2a/taskcred), minted for the confirmed pod. A confirm only, and only
-	// when the dispatcher has a task-signing key; without them the worker
-	// keeps its pod-level grants. TaskCredential (audience nats) is what the
+	// when the dispatcher has a task-signing key; without TaskCredential the
+	// worker runs no task. TaskCredential (audience nats) is what the
 	// worker presents on its task connection to the bus. ProxyToken
 	// (audience credential-proxy) confines the task to the cluster the
 	// dispatcher checked at admission. A task that names no cluster gets
@@ -537,6 +546,21 @@ type DispatchProfile struct {
 	QueueTimeoutSeconds   int                `json:"queueTimeoutSeconds"`
 	ActiveDeadlineSeconds int                `json:"activeDeadlineSeconds"`
 	Parameters            []ProfileParameter `json:"parameters,omitempty"`
+	// Pinned says the profile is pinned to one cluster (spec.clusterRef):
+	// the gateway sets its tasks' three target parameters from the pin
+	// whatever its card declares, so a pinned profile keeps its cluster
+	// target even when it declares project alone (#6667,
+	// docs/designs/profile-reads-with-no-cluster.md rows 3 and 4). Omitted
+	// when false, and ignored by a dispatcher from before it, which decodes
+	// the config without refusing unknown fields.
+	Pinned bool `json:"pinned,omitempty"`
+	// TargetShape is the target-shape mark of a bound profile:
+	// TargetShapeNamespace, or empty and absent on a profile with no mark.
+	// The dispatcher reads it into the line and does not act on it.
+	// ValidTargetShape says whether the mark is one this build knows; a line
+	// with another mark decodes, and Validate does not refuse it, so one such
+	// line does not hold the whole config.
+	TargetShape TargetShape `json:"targetShape,omitempty"`
 	// Scripts are the helper scripts the profile allowlists
 	// (spec.scripts, #5622). The dispatcher refuses a submission naming a
 	// script not listed here. A script-run task's path comes from here,

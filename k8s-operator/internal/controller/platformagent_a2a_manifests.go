@@ -288,11 +288,12 @@ const (
 	a2aGatewayImageEnvVar = "A2A_GATEWAY_IMAGE"
 	// The first-party next-stack images the operator renders — this one, the
 	// worker below, the auth callout (platformagent_a2a_callout.go), the
-	// capability verifier (platformagent_a2a_verifier.go) and the console
-	// server (platformagent_a2a_console.go) — are release surface:
+	// capability verifier (platformagent_a2a_verifier.go), the console
+	// server (platformagent_a2a_console.go) and the tools image the MCP
+	// server and curator run (platformagent_a2a_mcp.go) — are release surface:
 	// .github/workflows/docker-publish-ghcr.yml builds them beside the other
 	// first-party images, images.json carries them (as a2a-gateway,
-	// a2a-worker, a2a-authcallout, a2a-verifier and a2a-console), and
+	// a2a-worker, a2a-authcallout, a2a-verifier, a2a-console and a2a-tools), and
 	// hack/check-image-inventory.sh holds these names to the inventory's
 	// entries (the name, and the repository as that name under the agent
 	// image's registry). Bare names, like shellSandboxRepositoryName: the
@@ -1482,8 +1483,9 @@ const (
 // (a2aNATSExporterContainer), where it serves the bus's JetStream stream and
 // storage series in Prometheus format. Its own port, so the managed-Prometheus
 // collector is admitted to the exporter and not to the server: the exporter
-// reads the monitor port over the pod's loopback, and the monitor port keeps
-// no pod-network peer. One constant for the container port, the exporter's
+// reads the monitor port over the pod's loopback, and the monitor port's one
+// pod-network peer is the operator's own pod (buildA2ANATSNetworkPolicy). One
+// constant for the container port, the exporter's
 // -port flag, and the collector's ingress rule in buildA2ANATSNetworkPolicy;
 // the chart's PodMonitoring scrapes it by number, held to this one by
 // tests/test_chart_platform_agent_monitoring.py. 7777 is the exporter's own
@@ -3042,6 +3044,7 @@ accounts {
       { stream: "$KV.runtime-state.>", accounts: [ APP ] }
       { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
       { stream: "a2a.cap.reply.>", accounts: [ APP ] }
+      { stream: "credential.session.turnreply.>", accounts: [ APP ] }
       { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
       { stream: "chat.board", accounts: [ APP ] }
       { stream: "chat.incident", accounts: [ APP ] }
@@ -3057,6 +3060,7 @@ accounts {
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
       { stream: { account: APP, subject: "a2a.cap.verify.*" } }
+      { stream: { account: APP, subject: "credential.session.turn.*" } }
       { stream: { account: APP, subject: "chat.notify.gchat" } }
       { stream: { account: APP, subject: "chat.notify.slack" } }
       { stream: { account: APP, subject: "chat.notify.teams" } }
@@ -3096,6 +3100,7 @@ accounts {
       { stream: "a2a.dispatch.*.*.*.accept", accounts: [ TRUSTED ] }
       { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
       { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
+      { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
       { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
       { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
@@ -3121,6 +3126,7 @@ accounts {
       { stream: { account: TRUSTED, subject: "$KV.runtime-state.>" } }
       { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
       { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
+      { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
       { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
       { stream: { account: TRUSTED, subject: "chat.board" } }
       { stream: { account: TRUSTED, subject: "chat.incident" } }
@@ -3889,16 +3895,29 @@ func buildA2ASessionNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluster
 // managed-Prometheus collector's namespace and the operator's own pod (the
 // bus-stream check), nothing else.
 //
-// 8222 (monitor) gets one peer, the operator's own pod, which reads
-// config_load_time there to confirm a config reload (planA2ABusReload). It's
-// the same peer 4222 admits, and nothing else on the pod network reaches the
-// port. The kubelet's readiness probe enters from the node, which
+// 8222 (monitor) gets one peer, the operator's own pod, which reads it for
+// more than reloads:
+//   - /varz by pod IP, for config_load_time to confirm a config reload
+//     (planA2ABusReload) and for each server's running version
+//     (readA2ABusRunningVersions);
+//   - /jsz by pod IP, for the meta-group checks (checkA2ABusMeta before the
+//     provision Job, pollBusMeta after it) and the version walk's gate
+//     (readA2ABusWalkGate);
+//   - /jsz?streams=true by pod IP, for each server's stream replicas
+//     (repairBusMeta, readA2ABusWalkGate);
+//   - /jsz?streams=true&config=true by the Service name, for the bus
+//     migration, a reshape and the session cap (a2aBusStreamState).
+//
+// The deployment spec covers the port in its "Transport encryption" section.
+// It's the same peer 4222 admits, and nothing else on the pod network reaches
+// the port. The kubelet's readiness probe enters from the node, which
 // NetworkPolicy does not govern (Dataplane V2 exempts host-local traffic),
 // and the exporter sidecar (a2aNATSExporterContainer) reads it over the
 // pod's loopback. A scrape reaches the exporter's port instead, which serves
 // the derived series and nothing of the monitor's own endpoints. With no
-// operator peer (a2aOperatorNATSPeers) there is no 8222 rule, a reload can't
-// be confirmed, and the operator restarts the bus pod instead.
+// operator peer (a2aOperatorNATSPeers) there is no 8222 rule, and none of
+// those reads can reach the port; for a reload, that means the operator
+// restarts the bus pod instead of confirming it.
 //
 // 9222 (ws) gets one peer, the console server. The browser reaches the console
 // server through a port-forward and the server proxies the page's websocket to
@@ -4041,7 +4060,8 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 				// operator's own pod (below).
 				// The exporter reads 8222 over loopback, so this rule is
 				// what the scrape needs, and the collector gets nothing on
-				// 8222, whose one peer is the operator's (planA2ABusReload).
+				// 8222, whose one peer is the operator's
+				// (buildA2ANATSNetworkPolicy lists what it reads there).
 				// The operator's own pod is the other peer here: the
 				// bus-stream check reads the stream list on this port
 				// (BusStreamPoller).
@@ -7967,6 +7987,23 @@ func buildA2AGatewayDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 		env = append(env, corev1.EnvVar{Name: a2aPeopleSeenEnvVar, Value: strconv.FormatBool(false)})
 	}
 	env = append(env, a2aWarmSessionsEnv(agent)...)
+	// The Hindsight endpoint, only on an install whose memory provider is
+	// Hindsight-backed (memoryProviderIsHindsightBacked, the chart's own test
+	// for deploying Hindsight): the gateway recalls and retains per-user
+	// memory for the session route there (#6538), so session pods need no
+	// path to Hindsight. hindsight-api's NetworkPolicy already admits the
+	// gateway, and the gateway's egress policy admits hindsight-api under the
+	// same gate (buildA2AGatewayEgressPolicy). Gated, unlike the platform
+	// pod's copy, because the gateway reads the variable's presence as "this
+	// install chose Hindsight memory", and an install without it keeps the
+	// gateway's env, and its pod, as they were. The chart decides whether to
+	// deploy Hindsight from its own values (kube-agents.hindsightEnabled); a
+	// CR that names the provider while the chart deploys none leaves the
+	// gateway a URL with nothing behind it, which its recall reports as
+	// unreachable, the platform pod's behaviour on the same install.
+	if memoryProviderIsHindsightBacked(resolveMemoryProvider(agent)) {
+		env = append(env, corev1.EnvVar{Name: hindsightAPIURLEnv, Value: hindsightAPIURL(agent)})
+	}
 	env = append(env, []corev1.EnvVar{
 		// Always on (see a2aConsoleDoorEnvVar): the gateway starts
 		// on the console door when the install configures no chat

@@ -162,7 +162,7 @@ var builtinSchedulesConditionReasons = []string{
 }
 
 // builtinScheduleRows is the reconciler's table: BuiltinSchedules when a test sets it, the
-// shipped table otherwise. Off while the schedule reconciler is off (A2A_AGENT_SCHEDULES), so a
+// shipped table otherwise. Off while the schedule reconciler is off (A2A_AGENT_SCHEDULES=false), so a
 // schedule is rendered only where something will run it.
 func (r *PlatformAgentReconciler) builtinScheduleRows(agent *agentv1alpha1.PlatformAgent) []builtinSchedule {
 	if r.BuiltinSchedules != nil {

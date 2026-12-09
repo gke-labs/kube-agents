@@ -119,8 +119,8 @@ def dump_function() -> str:
 
 def gateway_collector() -> str:
     """last_bytes(), collect_gateway_log(), collect_litellm_log(),
-    collect_credential_proxy_evidence() and their constants, lifted from
-    ci-env.sh.
+    collect_credential_proxy_evidence(), the keep_credential_proxy_event_lines()
+    it calls, and their constants, lifted from ci-env.sh.
 
     The dumper calls all three collectors, and each bounds its log through
     last_bytes(), so the dump under test carries the real collectors and
@@ -136,6 +136,7 @@ def gateway_collector() -> str:
         "last_bytes",
         "collect_gateway_log",
         "collect_litellm_log",
+        "keep_credential_proxy_event_lines",
         "collect_credential_proxy_evidence",
     ):
         match = re.search(rf"^{name}\(\) \{{\n.*?^\}}$", src, re.DOTALL | re.MULTILINE)
