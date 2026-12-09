@@ -1036,6 +1036,16 @@ class TestGluedKeyOtherTokens(unittest.TestCase):
                 line = ('"' if end else "") + "Bearer ghp_" + "A" * 36 + "token" + sign + self.VALUE + end
                 self.assertNotIn(self.VALUE, AuditRedactor.redact(line))
 
+    def test_a_bearer_value_cut_by_a_glued_head_mask_is_masked_whole(self):
+        # The head mask leaves the bearer rule fewer than 12 characters; the
+        # value's start goes with the mask.
+        for token in ("sk-" + "A" * 22, "ghp_" + "A" * 36, "ya29." + "A" * 22):
+            with self.subTest(token=token[:4]):
+                line = "Authorization: Bearer Zk9-" + token + "_token=x"
+                out = AuditRedactor.redact(line)
+                self.assertNotIn("Zk9", out)
+                self.assertTrue(out.startswith("Authorization: Bearer [REDACTED_SECRET]"), out)
+
     def test_a_token_without_a_glued_credential_key_is_masked_as_before(self):
         for text in (
             "sk-" + "A" * 30 + "foo=bar",

@@ -249,6 +249,12 @@ class AuditRedactor:
     # `Authorization: Basic <b64>` header is a credential in exactly the way a
     # bearer token is. The scheme is preserved so the record still says which.
     BEARER_TOKEN_PATTERN = re.compile(r"(?i)\b(bearer|basic)\s+([a-zA-Z0-9_\-.=+/]{12,})")
+    # On a glued line, a bearer value that runs into a glued token's head mask
+    # (`Bearer Zk9-[REDACTED_SECRET]token=v`): the mask cut it short of the
+    # bearer rule's 12 characters, so its start is masked with the head.
+    BEARER_INTO_GLUED_HEAD_PATTERN = re.compile(
+        r"(?i)\b(bearer|basic)\s+[a-zA-Z0-9_\-.=+/]*" + re.escape(REDACTED_SECRET_MARKER)
+    )
     GITHUB_TOKEN_PATTERN = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}")
     OPENAI_TOKEN_PATTERN = re.compile(r"sk-[A-Za-z0-9]{20,}")
     # `sk-` keys with a hyphenated family segment -- Anthropic (`sk-ant-api03-…`)
@@ -1195,14 +1201,20 @@ class AuditRedactor:
         line just before it, as it does before the key/value rule everywhere:
         run first, the key/value rule would take only the scheme word of a
         ``token: Bearer <value>`` on the same line, and the bearer rule would
-        then find no scheme. Every other line is left to the passes in their
-        usual order.
+        then find no scheme. It runs after the head mask, so a glued key after
+        a bearer token keeps its key (the bearer value takes `=` but no other
+        sign, and would take the key with it); a bearer value the head mask
+        cut short is masked with the head instead. Every other line is left to
+        the passes in their usual order.
         """
         if not cls._has_glued_key(text):
             return text
         return "".join(
             cls._redact_kv_pairs(
-                cls.BEARER_TOKEN_PATTERN.sub(r"\1 [REDACTED_SECRET]", cls._mask_glued_token_heads(line))
+                cls.BEARER_TOKEN_PATTERN.sub(
+                    r"\1 [REDACTED_SECRET]",
+                    cls.BEARER_INTO_GLUED_HEAD_PATTERN.sub(r"\1 [REDACTED_SECRET]", cls._mask_glued_token_heads(line)),
+                )
             )
             if cls._has_glued_key(line)
             else line
