@@ -110,7 +110,10 @@ type SessionRecord struct {
 	// record that has one only over that revision (ErrRecordChanged).
 	// Never serialized.
 	rev uint64
-	Key string `json:"key"`
+	// revEpoch is the term the stored record carried at rev: the epoch of
+	// the record a write over rev replaces, checked by Put above term 0.
+	revEpoch uint64
+	Key      string `json:"key"`
 	// Epoch is the gateway term that last wrote the record
 	// (docs/designs/gateway-replicas.md, "Fencing"). Put, Create, IndexTask,
 	// DropTask and DeleteSession refuse a write from an older term. Zero
@@ -1589,7 +1592,7 @@ func (r *Registry) Get(ctx context.Context, sessionKey string) (*SessionRecord, 
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
 			return nil, fmt.Errorf("session %s: %w: %w", sessionKey, errRecordUndecodable, err)
 		}
-		rec.rev = rev
+		rec.rev, rec.revEpoch = rev, rec.Epoch
 		return &rec, nil
 	}
 }
@@ -1636,7 +1639,7 @@ func (r *Registry) Create(ctx context.Context, rec *SessionRecord) error {
 		}
 		return fmt.Errorf("session %s: %w", rec.Key, err)
 	}
-	rec.rev = rev
+	rec.rev, rec.revEpoch = rev, mine
 	r.noteWritten(kvKey(rec.Key), rev)
 	return nil
 }
@@ -1674,7 +1677,7 @@ func (r *Registry) Put(ctx context.Context, rec *SessionRecord) error {
 	}
 	key := kvKey(rec.Key)
 	stored := func(rev uint64) error {
-		rec.rev = rev
+		rec.rev, rec.revEpoch = rev, mine
 		r.noteWritten(key, rev)
 		return nil
 	}
@@ -1714,6 +1717,12 @@ func (r *Registry) Put(ctx context.Context, rec *SessionRecord) error {
 			return err
 		}
 		if rec.rev != 0 {
+			// The write replaces the record at the copy's revision, whose
+			// term the copy carries: a fence check that read a replica
+			// still behind it can't vouch for it.
+			if rec.revEpoch > mine {
+				return r.fenced(fmt.Errorf("session %s: the copy at revision %d is term %d's, past this gateway's term %d: %w", rec.Key, rec.rev, rec.revEpoch, mine, ErrFenced))
+			}
 			rev = rec.rev
 		}
 		if r.afterCheck != nil {
@@ -2019,7 +2028,7 @@ func (r *Registry) ScanSessions(ctx context.Context, cursor string, cb SessionCa
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
 			continue // a malformed record must not kill the reaper
 		}
-		rec.rev = entry.Revision()
+		rec.rev, rec.revEpoch = entry.Revision(), rec.Epoch
 		cont, err := cb(&rec)
 		if err != nil {
 			return lastVisited, false, err

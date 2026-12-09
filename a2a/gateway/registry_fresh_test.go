@@ -464,3 +464,56 @@ func TestARecordDeletedBehindTheRegistrysBackReadsAsNoneAfterOneFailure(t *testi
 		t.Fatalf("the next read = %+v %v, want none", got, err)
 	}
 }
+
+// A deposed gateway's copy read at a newer term's revision is refused as
+// fenced, though its fence check read a lagging replica that still shows its
+// own term: the check covers the epoch at the revision written over, which
+// is the copy's own.
+func TestACopyOfANewerTermsRecordIsFencedThoughTheCheckReadsBehind(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	old, lag := laggingRegistry(t, r)
+	cur := NewRegistry(r.client)
+	if _, err := old.BeginTerm(ctx); err != nil {
+		t.Fatal(err)
+	}
+	const key = "discord:g/deposed-copy"
+	if err := old.Put(ctx, &SessionRecord{Key: key, Addressee: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	kv := reportKV(t, r)
+	recBefore, err := kv.Get(ctx, kvKey(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	termBefore, err := kv.Get(ctx, termKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cur.BeginTerm(ctx); err != nil {
+		t.Fatal(err)
+	}
+	newer, _ := cur.Get(ctx, key)
+	newer.Addressee = "new leader's"
+	if err := cur.Put(ctx, newer); err != nil {
+		t.Fatal(err)
+	}
+	copyOfNewer, err := old.Get(ctx, key)
+	if err != nil || copyOfNewer.Addressee != "new leader's" {
+		t.Fatalf("the deposed gateway's read = %+v %v", copyOfNewer, err)
+	}
+	// Its fence reads now answer from before the new term.
+	lag.mu.Lock()
+	lag.prev = map[string]jetstream.KeyValueEntry{kvKey(key): recBefore, termKey: termBefore}
+	lag.lag = 1 << 20
+	lag.mu.Unlock()
+	copyOfNewer.ContextID = "deposed"
+	if err := old.Put(ctx, copyOfNewer); !errors.Is(err, ErrFenced) {
+		t.Fatalf("a deposed write over a newer term's revision = %v, want ErrFenced", err)
+	}
+	lag.lagFor(0)
+	if got, _ := cur.Get(ctx, key); got.ContextID == "deposed" {
+		t.Fatalf("stored = %+v: the deposed write landed", got)
+	}
+}
