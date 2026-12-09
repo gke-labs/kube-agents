@@ -117,7 +117,10 @@ Only run the real install after I say yes.
    <Aside type="caution">
      **Working on `main` (Developers only):** If you clone the repository from
      `main` without `--branch`, `install.sh` defaults to your local `HEAD`
-     commit SHA and requires candidate images built from that commit in GHCR. Do
+     commit SHA and requires images built from that commit in the registry the
+     install pulls from. GHCR carries releases, not `main` commits, so [build
+     the images](/kube-agents/deploy/docker-images/#local-builds) from your
+     checkout and pass `--registry-prefix` for the registry that holds them. Do
      not install an older release from a `main` checkout: manifests and CRD
      schemas on `main` evolve continuously and are incompatible with older
      release images. The installer's `verify_local_source_ref` checks revision
@@ -214,7 +217,7 @@ Every install runs the A2A stack in front of the agent: the NATS bus, its auth c
    kubectl logs deployment/platform-agent-gateway -n kubeagents-system -c hermes-bridge | grep 'hermes bridge consuming'
    ```
 
-   The first command lists `hermes-bridge` among the containers. The second prints one JSON line with `"msg":"hermes bridge consuming"`, `"profile":"platform"` and `"executor":"api"`. `"executor":"cli"` means the operator sets `A2A_BRIDGE_EXECUTOR=cli`, and the bridge runs each task as its own `hermes chat` process instead. A `PlatformAgent` that declares its own `hermes-bridge` sidecar in `spec.deployment.sidecars` keeps it, the operator adds none, and that sidecar's executor is whatever its own environment selects.
+   The first command lists `hermes-bridge` among the containers. The second prints one JSON line with `"msg":"hermes bridge consuming"`, `"profile":"platform"` and `"executor":"api"`. `api` is the only executor. A `PlatformAgent` that declares its own `hermes-bridge` sidecar in `spec.deployment.sidecars` keeps it, and the operator adds none. That sidecar needs the agent's `API_SERVER_KEY` in its environment, or it exits at start.
 
 5. **Check Slack**, if you enabled it. The A2A gateway holds Slack's Socket Mode connection, with or without Google Chat. First confirm which backend the gateway took:
 

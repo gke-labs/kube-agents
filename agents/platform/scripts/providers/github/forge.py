@@ -194,6 +194,11 @@ class GitHubForge(Forge):
     verbs = COLLABORATION_VERBS
     transport = "cli"
     cli = "gh"
+    # From gh 2.97 `gh api` refuses a body that is not JSON and holds ESC, and
+    # from 2.106 a C1 character too: exit 1 and nothing on stdout, even into a
+    # pipe. A raw read is a diff, which can hold either in a changed file. gh
+    # before 2.97 refuses the flag, so it ships with the image's gh.
+    cli_raw_read_args = ("--allow-escape-sequences",)
     error_overrides = ERROR_OVERRIDES
     acknowledges = True
     labels = True

@@ -192,6 +192,16 @@ type notifyChatPoster interface {
 // says where the value came from (homePostHint).
 var homePostChannelErrors = []string{"channel_not_found", "is_archived", "not_in_channel"}
 
+// homePostCredentialErrors are Slack's answers to a post whose token it
+// refuses, whatever the channel: the token is missing, invalid, revoked or
+// expired, its user or workspace is deactivated, its type may not call the
+// method, or it lacks the scope to post. A scheduled report that fails with
+// one is classed credential_refused (scheduledPostReason).
+var homePostCredentialErrors = []string{
+	"invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired",
+	"not_allowed_token_type", "missing_scope",
+}
+
 // errNotifyNoTextEdit is editKeyedWith's answer when the layout did not
 // land and no text edit was allowed (the text does not fit one message):
 // the message is left as it was and the caller posts the text in chunks.
@@ -489,6 +499,17 @@ type notifyJob struct {
 	// postConsole resolved it for the frame; "" when it named none. reply
 	// keeps the post under it.
 	rootTask string
+	// failed, when set, is handed the error behind a refusal just before the
+	// job is answered, so a requester in this process (postHomeReport) can
+	// read the error's type; the answer itself carries only its text.
+	failed func(error)
+}
+
+// fail hands err to the job's failed hook, when it has one.
+func (j notifyJob) fail(err error) {
+	if j.failed != nil {
+		j.failed(err)
+	}
 }
 
 // reply answers the job. When the answer says nothing was posted and the
@@ -876,6 +897,7 @@ func (n *Notifier) post(job notifyJob) {
 			n.log.Warn("notify: the home channel could not be checked; posting as it stands", "home", job.home, "err", err)
 		case refused != "":
 			n.log.Warn("notify refused", "home", job.home, "reason", refused)
+			job.fail(errHomeChannelRefused)
 			n.reply(job, n.refuse(fmt.Sprintf(notifyHomeRefused, refused)))
 			return
 		}
@@ -936,6 +958,7 @@ func (n *Notifier) post(job notifyJob) {
 			}
 			n.log.Error("notify post failed", "home", job.home, "thread", thread, "chunk", i+1, "err", err, "hint", hint)
 			if !answered {
+				job.fail(&homePosterError{err: err})
 				n.reply(job, lib.NotifyReply{Error: "post failed: " + err.Error()})
 			}
 			return

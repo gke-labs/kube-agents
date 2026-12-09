@@ -347,6 +347,12 @@ const (
 	driftDetectorSubscriptionEnv   = "DRIFT_DETECTOR_SUBSCRIPTION"
 	driftDetectorGitopsManagersEnv = "DRIFT_DETECTOR_GITOPS_MANAGERS"
 	driftDetectorOwnReleaseEnv     = "DRIFT_DETECTOR_OWN_RELEASE"
+	// driftDetectorMemoryLimitEnv tells the detector its container's memory
+	// limit in bytes, the same Downward API value the watcher reads as
+	// EVENT_WATCHER_MEMORY_LIMIT_BYTES, under the detector's own name so each
+	// binary reads one variable that is plainly its own. The detector reads it
+	// under this name (cmd/drift-detector/main.go).
+	driftDetectorMemoryLimitEnv = "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES"
 
 	// helmReleaseNameAnnotation is, with helmReleaseNamespaceAnnotation, what
 	// Helm stamps on the PlatformAgent it renders; the two name the release
@@ -393,7 +399,9 @@ const (
 	//
 	// Memory limit defaults to 2Gi. The event watcher reads whatever limit is rendered,
 	// via the Downward API (EVENT_WATCHER_MEMORY_LIMIT_BYTES), to set GOMEMLIMIT to half
-	// of it, so raising limits.memory raises the soft limit with it.
+	// of it, and the drift detector, where enabled, a quarter
+	// (DRIFT_DETECTOR_MEMORY_LIMIT_BYTES), so raising limits.memory raises both soft
+	// limits with it.
 	agentAPIAuthCPULimit              = "1"
 	agentAPIAuthMemoryLimit           = "2Gi"
 	agentAPIAuthEphemeralStorageLimit = "2Gi"
@@ -1489,6 +1497,20 @@ const defaultMemoryProvider = "multiuser_memory"
 // kubeAgentsMemoryProvider is this repo's slim wrapper around the upstream
 // `hindsight` plugin. An install opts into it; nothing defaults to it.
 const kubeAgentsMemoryProvider = "kube_agents_memory"
+
+// hindsightAPIURLEnv names the Hindsight endpoint in a container's env: the
+// platform pod's memory plugin reads it, and so does the A2A gateway, which
+// recalls and retains per-user memory for the session route.
+const hindsightAPIURLEnv = "HINDSIGHT_API_URL"
+
+// hindsightAPIURLFormat is the in-cluster hindsight-api Service URL, by
+// namespace (the chart's hindsight.yaml Service, port 8888).
+const hindsightAPIURLFormat = "http://hindsight-api.%s.svc.cluster.local:8888"
+
+// hindsightAPIURL is the agent namespace's Hindsight endpoint.
+func hindsightAPIURL(agent *agentv1alpha1.PlatformAgent) string {
+	return fmt.Sprintf(hindsightAPIURLFormat, agent.Namespace)
+}
 
 // memoryProviderNone is how the CR spells "no external memory provider — leave the
 // harness with its built-in store".
@@ -3780,8 +3802,8 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	// Kanban workers are subprocesses of this container, so their platform profile
 	// inherits it and needs no second copy.
 	envVars = append(envVars, corev1.EnvVar{
-		Name:  "HINDSIGHT_API_URL",
-		Value: fmt.Sprintf("http://hindsight-api.%s.svc.cluster.local:8888", agent.Namespace),
+		Name:  hindsightAPIURLEnv,
+		Value: hindsightAPIURL(agent),
 	})
 
 	// The effective memory provider, for the entrypoint rather than for Hermes —
@@ -4518,6 +4540,52 @@ func driftDetectorEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 	return harness.ProjectID != "" && harness.Location != "" && harness.ClusterName != ""
 }
 
+// driftDetectorRequested reports whether the CR sets driftDetector.enabled: true,
+// whether or not the operator can honour it.
+func driftDetectorRequested(agent *agentv1alpha1.PlatformAgent) bool {
+	harness := agent.Spec.Harness
+	return harness != nil && harness.DriftDetector != nil && harness.DriftDetector.Enabled != nil && *harness.DriftDetector.Enabled
+}
+
+// driftDetectorNotHonoured says why a driftDetector.enabled: true is turned off
+// by the gate above, naming the fields to fix, or "" when it is honoured or was
+// not asked for. It restates driftDetectorEnabled's rule rather than replacing
+// it, because tests/test_install_script.py holds install.sh's copy of that
+// function to its text; TestADriftDetectorTheOperatorTurnsOffIsAnEventOnTheCR
+// holds the two Go functions to the same answer on every refusal. The reconciler writes it as a Warning Event
+// (recordDriftDetectorNotHonoured, #1933): without it the field is silently
+// ignored, because start-services.sh's disabled branch is quiet on purpose.
+func driftDetectorNotHonoured(agent *agentv1alpha1.PlatformAgent) string {
+	if !driftDetectorRequested(agent) {
+		return ""
+	}
+	harness := agent.Spec.Harness
+	var problems, missing []string
+	if harness.ProjectID == "" {
+		missing = append(missing, "spec.harness.projectId")
+	}
+	if harness.Location == "" {
+		missing = append(missing, "spec.harness.location")
+	}
+	if harness.ClusterName == "" {
+		missing = append(missing, "spec.harness.clusterName")
+	}
+	// Every problem in one message, so fixing the first does not uncover a second.
+	if len(missing) > 0 {
+		problems = append(problems, fmt.Sprintf("%s must be set (the detector checks the cluster it is named "+
+			"against the one its credentials reach and exits on a mismatch)", strings.Join(missing, ", ")))
+	}
+	if isProjectNumber(harness.ProjectID) {
+		problems = append(problems, fmt.Sprintf("spec.harness.projectId %q is a project number and must be the "+
+			"project ID (audit records carry the ID, so a number matches none of them)", harness.ProjectID))
+	}
+	if len(problems) == 0 {
+		return ""
+	}
+	return "spec.harness.driftDetector.enabled is true but the drift detector is not started: " +
+		strings.Join(problems, "; ") + "."
+}
+
 // isProjectNumber reports whether a project was given as a project number rather
 // than a project ID. Mirrors looksLikeProjectNumber in cmd/drift-detector/main.go.
 func isProjectNumber(project string) bool {
@@ -4698,7 +4766,7 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 	// drift-pubsub module is off, so writing these unconditionally would put the
 	// harness triple a second time on a container that does not read it — the same
 	// three values, under different names, on every credential proxy in the fleet,
-	// for a process that is not running. All seven names are reserved in
+	// for a process that is not running. All eight names are reserved in
 	// mergeCredentialProxyEnv whether or not this branch writes them, so the CR
 	// cannot supply the ones this skips.
 	//
@@ -4714,6 +4782,17 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 			corev1.EnvVar{Name: driftDetectorSubscriptionEnv, Value: driftDetectorSubscription(agent)},
 			corev1.EnvVar{Name: driftDetectorGitopsManagersEnv, Value: driftDetectorGitopsManagers(agent)},
 			corev1.EnvVar{Name: driftDetectorOwnReleaseEnv, Value: driftDetectorOwnRelease(agent)},
+			// The container's memory limit, for the detector's Go soft limit
+			// (#1934). Through the Downward API for the reason the watcher's
+			// copy above gives: a limits.memory override moves both.
+			corev1.EnvVar{
+				Name: driftDetectorMemoryLimitEnv,
+				ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{
+					ContainerName: agentAPIAuthContainerName,
+					Resource:      containerMemoryLimitResource,
+					Divisor:       resource.MustParse("1"),
+				}},
+			},
 		)
 	}
 	envVars = append(envVars, corev1.EnvVar{Name: "CREDENTIAL_PROXY_ROLE", Value: "api-proxy"})
@@ -5065,10 +5144,10 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		// broker refuses to start without it: one audience would confer no
 		// caller role.
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_CHAT_AUDIENCE", Value: credentialProxyChatAudience},
-		// The profile workers' ServiceAccounts join the list only with a
-		// profile caller to confer the role on; the broker holds each to the
-		// profile audience by the identity map rendered below.
-		corev1.EnvVar{Name: "CREDENTIAL_PROXY_ALLOWED_CALLERS", Value: strings.Join(append([]string{allowedBrokerCallers(agent, owned)}, profiles.callers()...), ",")},
+		// No profile worker: the broker takes the profile audience's callers
+		// from the identity map's keys alone (a caller table per audience),
+		// so a binding changes the map and not this list.
+		corev1.EnvVar{Name: "CREDENTIAL_PROXY_ALLOWED_CALLERS", Value: allowedBrokerCallers(agent, owned)},
 		// The watchers' audience, in both modes: agent-api-auth always runs
 		// them.
 		corev1.EnvVar{Name: "CREDENTIAL_PROXY_WATCHER_AUDIENCE", Value: credentialProxyWatcherAudience},
@@ -5091,6 +5170,11 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 		// And the session-signing public key the session role's credential
 		// is verified against (platformagent_a2a_sessionsigningkey.go).
 		envVars = append(envVars, credentialProxySessionSigningEnv(profiles.SessionSigningPublic)...)
+		// And the revocation process that refuses a session credential once
+		// its turn has ended (credential_proxy_session_revocations.go).
+		if credentialProxySessionRevocationsEnabled(agent, profiles) {
+			envVars = append(envVars, credentialProxySessionRevocationsEnv(agent)...)
+		}
 		// The session gate holds a session credential to the same lifetime
 		// ceiling as a task credential. The profile env carries it when there
 		// are profile callers; without them, render it here, once.
@@ -5378,15 +5462,19 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		credentialProxyCuratorCallersEnvVar,
 		a2aMCPBrokerURLEnvVar,
 		a2aMCPBrokerTokenFileEnvVar,
-		// The profile role's four, by name because each is rendered only
-		// with a profile caller. One that could set the audience or the
-		// identity map would decide who holds the profile role and as which
-		// (profile, tier); one that could set the signing keys would choose
-		// whose task credentials the broker trusts, and so which cluster a
-		// profile task's calls are confined to; one that could set the
-		// lifetime would choose how long a credential lives.
+		// The profile role's variables, by name because each is rendered
+		// only with a profile caller. One that could set the audience or the
+		// identity map (or the file it is read from, which also turns the
+		// environment's map off) would decide who holds the profile role and
+		// as which (profile, tier); one that could set the signing keys would
+		// choose whose task credentials the broker trusts, and so which
+		// cluster a profile task's calls are confined to; one that could set
+		// the lifetime would choose how long a credential lives. The map's
+		// hash rolls the broker on a binding, and is reserved with it.
 		credentialProxyProfileAudienceEnvVar,
 		credentialProxyProfileIdentitiesEnvVar,
+		credentialProxyProfileIdentitiesFileEnvVar,
+		credentialProxyProfileIdentitiesSHA256EnvVar,
 		credentialProxyTaskSigningKeysEnvVar,
 		credentialProxyTaskCredentialMaxLifetimeEnvVar,
 		// The dispatcher's seed path, which no broker-side container
@@ -5398,6 +5486,17 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// reason.
 		credentialProxySessionSigningKeysEnvVar,
 		a2aSessionSigningSeedFileEnvVar,
+		// One that could set the revocation switch would start the
+		// revocation process on a broker the operator did not arm for it.
+		credentialProxySessionRevocationsEnvVar,
+		// The revocation process's bus client reads these too: one that
+		// could set the TLS server name would point its certificate check at
+		// a name the bus does not carry, and one that could set the token
+		// file would choose the bearer token it presents (the plugin env
+		// drops both for the same reason). NATS_URL and NATS_CA_FILE are
+		// already reserved through SensitiveEnvVars.
+		a2aNATSTLSServerNameEnv,
+		a2aBusTokenFileEnv,
 		// One that could set the watcher audience would decide who holds the
 		// watcher role; one that could set the subscription would point the
 		// watcher relay at any subscription the broker's credential can pull;
@@ -5487,7 +5586,7 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		"CREDENTIAL_PROXY_TIMEOUT_SECONDS",
 		"CREDENTIAL_PROXY_UNIX_SOCKET",
 		"CREDENTIAL_PROXY_WORKSPACE_ROOT",
-		// These eleven are appended by buildAgentAPIAuthSidecar after this merge
+		// These twelve are appended by buildAgentAPIAuthSidecar after this merge
 		// runs, so none is in `managed` above and none reserves its own name.
 		// Without them here a same-named entry in spec.deployment.env is kept
 		// and the operator's is appended alongside it — two entries with one
@@ -5505,7 +5604,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		driftDetectorSubscriptionEnv,
 		driftDetectorGitopsManagersEnv,
 		driftDetectorOwnReleaseEnv,
-		// Not every DRIFT_DETECTOR_* name belongs on this list, and the seven
+		driftDetectorMemoryLimitEnv,
+		// Not every DRIFT_DETECTOR_* name belongs on this list, and the eight
 		// above are not here for being drift variables. They are here because
 		// buildAgentAPIAuthSidecar appends each one after this merge, so an
 		// unreserved name would duplicate and stall the apply, as the note
@@ -5638,8 +5738,9 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 	//     thread, the thread's cards show as one plan message, and Slack shows
 	//     a session status and title on the thread.
 	//   - Harness messages: the harness's own Slack messages (the
-	//     scheduled-report wrapper, the heartbeat, restart and shutdown
-	//     notices, command and system replies) are reworded or left out.
+	//     scheduled-report wrapper, the heartbeat's tool trace, the
+	//     back-online notices, and the steer and provider-auth failure
+	//     replies) are reworded or left out.
 	//   - Finished answers: a completed card's answer posts as its first
 	//     sentence in bold with the rest in a collapsed "why" fold and a
 	//     closing question below it, in the same thread, with the same text.
@@ -5787,8 +5888,8 @@ func safeSandboxEnvOverrides(custom []corev1.EnvVar) []corev1.EnvVar {
 		// one run reads and adds no job, path, destination or credential.
 		"POST_MERGE_READS_PER_TICK": {},
 	}
-	// KAGE_SLACK_UX also gates Slack's agent-view manifest text and the
-	// default suggested prompts (`apply_slack_agent_view.py`), under the same
+	// KAGE_SLACK_UX also gates Slack's agent-view manifest text
+	// (`apply_slack_agent_view.py`), under the same
 	// bound: fixed strings in the image, chosen by the flag and nothing else.
 	var result []corev1.EnvVar
 	for _, env := range custom {

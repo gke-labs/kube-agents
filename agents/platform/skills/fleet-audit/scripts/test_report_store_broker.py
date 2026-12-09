@@ -70,6 +70,8 @@ class FakeBroker:
         # False: a broker from before run-start records (#6812), which
         # answers their route 404 `not_found` as for any route it lacks.
         self.run_starts = True
+        # Declared-intent records by (audit, key), then run id (#7950).
+        self.declared: dict = {}
         # False: a broker from before the state and report records (#5619),
         # which answers their routes 404 `not_found`.
         self.run_records = True
@@ -167,6 +169,21 @@ class FakeBroker:
                 return 204, None
         if rest == ["runs"] and method == "GET":
             return 200, sorted((store or {"runs": {}})["runs"], reverse=True)
+        if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.DECLARED_PREFIX):
+            # As the broker: an empty PUT computes the record once and answers
+            # it (a stored one as it is); a body is refused. No store needed.
+            run_id = rest[1][len(report_status.DECLARED_PREFIX):]
+            kept = self.declared.setdefault((audit, key), {})
+            if method == "GET":
+                data = kept.get(run_id)
+                return (200, data) if data is not None else (404, {"error": "not found"})
+            if method == "PUT":
+                if body:
+                    return 400, {"code": "DECLARED_INTENT_BODY_REFUSED"}
+                if run_id not in kept:
+                    kept[run_id] = {"run_id": run_id, "repo": REPO, "searched": [f"{REPO}@{'a' * 40}"],
+                                    "declarations": [], "computed_by": "broker"}
+                return 200, kept[run_id]
         if len(rest) == 2 and rest[0] == "runs" and rest[1].startswith(report_status.RUN_RECORD_PREFIXES):
             if not self.run_records:
                 return 404, {"status": "not_found"}
@@ -330,6 +347,10 @@ class TestTheHttpStore(BrokerTestCase):
             self.assertIn(report_status.TASK_CREDENTIAL_HEADER, report_status.task_credential_headers(f"{PREFIX}/a/b/latest"))
             task.write_text(targeted)
             self.assertIn(report_status.TASK_CREDENTIAL_HEADER, report_status.task_credential_headers("/v1/exec"))
+            # A repository-read credential reaches the version-control read
+            # verbs alone, so it never goes out from here.
+            task.write_text(_jwt({"nats": {"repo_read": True}}))
+            self.assertEqual({}, report_status.task_credential_headers(f"{PREFIX}/a/b/latest"))
             task.write_text("not a jwt!")
             with self.assertRaises(report_status.ReportStoreUnavailable):
                 report_status.task_credential_headers(f"{PREFIX}/a/b/latest")
@@ -515,6 +536,32 @@ class TestRunStartRecords(BrokerTestCase):
         self.assertIn("done_at", json.loads(starts["task-old"]))
         self.assertNotIn("done_at", json.loads(starts["task-new"]))
         self.assertEqual("task-new", report_status.unfinished_run_of(self.store(), AUDIT, REPO)["run_id"])
+
+
+class TestDeclaredRecords(BrokerTestCase):
+    """A run's declared-intent record (#7950) through the broker: asked for once with no body, computed there, no store needed."""
+
+    def test_the_run_asks_once_with_no_body_and_reads_the_record_back(self):
+        store = self.store()
+        answer = json.loads(store.request_declared(AUDIT, REPO, "task-1"))
+        self.assertEqual(("task-1", "broker"), (answer["run_id"], answer["computed_by"]))
+        puts = [c for c in self.broker.requests if c["method"] == "PUT"]
+        self.assertEqual([f"{PREFIX}/{AUDIT}/{KEY}/runs/declared-task-1"], [c["path"] for c in puts])
+        self.assertEqual([b""], [c["body"] for c in puts])
+        self.assertEqual(answer, json.loads(store.read_declared(AUDIT, REPO, "task-1")))
+        self.assertIsNone(store.read_declared(AUDIT, REPO, "task-2"))
+        # Asking again answers the stored record; no stream store is made.
+        self.assertEqual(answer, json.loads(store.request_declared(AUDIT, REPO, "task-1")))
+        self.assertNotIn((AUDIT, KEY), self.broker.streams)
+
+    def test_a_run_id_that_is_no_label_is_refused_before_any_request(self):
+        self.broker.requests.clear()
+        for bad in ("Task-1", "../latest", "", "a" * 64):
+            with self.subTest(run_id=bad), self.assertRaises(ValueError):
+                self.store().read_declared(AUDIT, REPO, bad)
+            with self.subTest(run_id=bad, ask=True), self.assertRaises(ValueError):
+                self.store().request_declared(AUDIT, REPO, bad)
+        self.assertEqual([], self.broker.requests)
 
 
 class TestRunRecords(BrokerTestCase):

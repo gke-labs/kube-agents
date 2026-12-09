@@ -12,8 +12,7 @@ The retargeted first wave routes every gateway task to the addressee `platform`,
 nothing answers on that subject yet - the worker adapter (W4) fast-follows, and the
 dispatcher is stage 3. The bridge is the stand-in executor: a small Go daemon on
 `a2a/lib` that consumes tasks addressed to `platform`, runs each as a turn in its
-conversation's Hermes session through the pod's API server (or, as the fallback, as a
-`hermes -p platform chat -Q --query=<prompt>` subprocess; [executors](#executors)), and publishes
+conversation's Hermes session through the pod's API server ([executors](#executors)), and publishes
 the lifecycle events with the answer as the `result` artifact and the persona's tool calls as
 `activity`. It is scaffolding with a planned demolition date:
 when the dispatcher and worker adapter land, the bridge retires. Nothing here is
@@ -24,24 +23,39 @@ protocol - the wire contract is the payload spec's, unchanged.
 **Sidecar in the platform-agent pod, rendered by the operator.** On every install the
 operator renders the bridge as a container named `hermes-bridge` beside the agent container
 (`spec.mode` is deprecated and ignored; the stack it once gated renders unconditionally). The
-bridge needs two things that only exist in that pod: the `hermes` CLI (it lives in the
-platform-agent image, so the bridge image builds FROM it and adds one static binary) and
-the persona state - `$HERMES_HOME` is the agent's data PVC, RWO, holding the platform
-profile's config, memory, and skills. A separate Deployment would need that PVC mounted
-cross-pod, which RWO only allows with same-node scheduling games. Not worth it for a
-component we intend to delete.
+bridge needs two things that only exist in that pod, both on loopback: the agent container's
+Hermes API server, which runs each turn, and its session-kv server, which holds the
+conversation routes and reads the kanban board for the bridge. Neither listens outside the
+pod, so the bridge shares it.
+
+**The image is the bridge binary on the distroless base**, the one the other Go services use:
+no shell, no interpreter and no Hermes install. It used to be the platform-agent image plus
+the binary, because the bridge ran Hermes itself: a `hermes chat` subprocess per task under
+the `cli` executor, and the agent image's Python for the card wait's read of `kanban.db`.
+Neither is left ([Executors](#executors)), so the image's `ENTRYPOINT` is the binary, at
+`/usr/local/bin/hermes-bridge` where the old image had it, and there is no entrypoint script
+or shell: a declared sidecar whose `command` runs either does not start. The script waited for the agent container to seed `config.yaml`
+and to finish converting its SQLite databases, since a second process that opened one
+mid-conversion blocked it; the bridge opens no file on the data volume now and waits for
+neither. It starts at once and retries a refused connection to either server
+([Executors](#executors)). The image sets `WORKDIR /`: the pod runs the container as the
+agent's uid, which cannot enter the base image's home directory. What that buys is a bridge
+container with nothing to run but the bridge, and an image a vulnerability scan reads as one
+Go binary. It does not narrow what the container can reach, as the next paragraph says.
 
 The rendered container is the agent container, copied: its env, `envFrom`, mounts,
-`securityContext` and pull policy (but not its resources, below), so it runs Hermes against the agent's profile
-state on the agent's PVC, as the pod's KSA (model auth via Workload Identity for free). Two
+`securityContext` and pull policy (but not its resources, below). The copy dates from the
+bridge running Hermes against the agent's profile state and is wider than the bridge needs:
+it reads the bus CA, the managed scope and the schedule destinations, and writes its scratch
+directory under `/tmp`. Two
 things are taken out. The agent's own values for the names the bridge sets for itself, and
 the agent's bus identity: `AGENT_SHARED_STATE_SETUP`, `NATS_URL`, `NATS_USER`,
 `NATS_PASSWORD`, `BRIDGE_CONCURRENCY`, `BRIDGE_EXECUTOR`, `A2A_ACTIVITY_SECRET`,
 `API_SERVER_KEY`, `BRIDGE_MEMORY_LIMIT_BYTES` and `A2A_BUS_USER`. And the `a2a-bus-token` mount, the `agent` principal's credential, which the
 bridge never holds ([Bus user and grants](#bus-user-and-grants)). Ports and probes are not
-copied. On top go the bridge's own: `AGENT_SHARED_STATE_SETUP=skip`, so the image's
-entrypoint runs its container-local init and execs the bridge as it does for the dashboard
-container; `NATS_URL` for the `<agent>-a2a-nats` Service; `NATS_USER=bridge` and
+copied. On top go the bridge's own: `AGENT_SHARED_STATE_SETUP=skip`, which the bridge
+ignores and a bridge image from before the distroless base still needs, since its entrypoint
+is the agent image's script; `NATS_URL` for the `<agent>-a2a-nats` Service; `NATS_USER=bridge` and
 `NATS_PASSWORD` from the `bridge-password` key of `<agent>-a2a-nats-creds`;
 `BRIDGE_CONCURRENCY`; and `A2A_ACTIVITY_SECRET` from the same Secret's `bridge-activity-key`,
 optional; `BRIDGE_MEMORY_LIMIT_BYTES`, the container's own `limits.memory` through the
@@ -50,13 +64,15 @@ Downward API, which the bridge turns into its Go soft memory limit (nine tenths 
 the limit it paces to is the one the cluster admitted, an Autopilot clamp to the request
 included; and `API_SERVER_KEY`, the bearer the agent's API server accepts, which the `api`
 executor needs ([Executors](#executors)). It is set rather than inherited because the agent
-container's entry can come from an AgentPlugin's env, and a blank or unresolvable one would
-quietly switch the bridge to `cli`.
+container's entry can come from an AgentPlugin's env, and the bridge refuses to start
+without it.
 
 The image is `A2A_BRIDGE_IMAGE` when that is set. Unset, and when the agent container runs
 the release `platform-agent` image by tag, it is that image's registry and tag with the last
-path segment swapped for `hermes-bridge`: the bridge is built `FROM` the platform-agent image
-of the same commit, so the two containers are one build. Otherwise - an agent image under a
+path segment swapped for `hermes-bridge`: the bridge is published beside the platform-agent
+image under the same tag, and following the agent's tag keeps the bridge and the session-kv
+endpoint it polls on one release ([Upgrade order for the card wait](#upgrade-order-for-the-card-wait)).
+Otherwise - an agent image under a
 custom repository name, which has no bridge published beside it, or one pinned by digest
 alone, which the swap cannot carry over - it is the image the other release A2A images
 resolve to, derived from the operator image the way `A2A_GATEWAY_IMAGE` and the rest are
@@ -65,12 +81,12 @@ install the value `hermesBridge.image` renders it. Four
 operator settings shape the rendered bridge. The operator reads them from its own
 environment, as it reads `A2A_INJECT_BACKEND`; no CR field carries them.
 
-| Operator env             | What it sets                                                         | Unset                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `A2A_BRIDGE_IMAGE`       | the bridge's image                                                   | derived as above                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `A2A_BRIDGE_CONCURRENCY` | the bridge's `BRIDGE_CONCURRENCY`                                    | 10, Hermes's own gateway pool (not the bridge's default of 2)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| `A2A_BRIDGE_EXECUTOR`    | the bridge's `BRIDGE_EXECUTOR`                                       | not rendered, so the bridge's shipped default decides: `api`, given the key. A value other than exactly `api` or `cli` is treated as unset, and the operator logs it once                                                                                                                                                                                                                                                                                                                                                                               |
-| `A2A_BRIDGE_RESOURCES`   | the bridge's resources, a `ResourceRequirements` in JSON, used whole | the `api`-sized defaults below, or under `cli` a copy of the agent container's. A value that isn't one `ResourceRequirements` (not JSON, an unknown field, neither requests nor limits, or content after it), or that the API server would refuse or the scheduler misread (a resource other than cpu, memory or ephemeral-storage, a negative quantity, a zero limit, a CPU quantity past what an int64 holds in millicores (a memory quantity that large is clamped by the parser), claims, or a request above its limit), is ignored and logged once |
+| Operator env             | What it sets                                                         | Unset                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ------------------------ | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `A2A_BRIDGE_IMAGE`       | the bridge's image                                                   | derived as above                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `A2A_BRIDGE_CONCURRENCY` | the bridge's `BRIDGE_CONCURRENCY`                                    | 10, Hermes's own gateway pool (not the bridge's default of 2)                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `A2A_BRIDGE_EXECUTOR`    | the bridge's `BRIDGE_EXECUTOR`                                       | not rendered, so the bridge's shipped default decides: `api`, given the key. `api` is the one value accepted. Any other, `cli` included, is treated as unset, and the operator logs it once                                                                                                                                                                                                                                                                                                 |
+| `A2A_BRIDGE_RESOURCES`   | the bridge's resources, a `ResourceRequirements` in JSON, used whole | the defaults below. A value that isn't one `ResourceRequirements` (not JSON, an unknown field, neither requests nor limits, or content after it), or that the API server would refuse or the scheduler misread (a resource other than cpu, memory or ephemeral-storage, a negative quantity, a zero limit, a CPU quantity past what an int64 holds in millicores (a memory quantity that large is clamped by the parser), claims, or a request above its limit), is ignored and logged once |
 
 The TASKS consumer reserve reads the same `A2A_BRIDGE_CONCURRENCY` the bridge is given
 ([sizing](#sizing-against-the-eval-harness)), and the `api` executor's pod-wide hook is
@@ -84,8 +100,7 @@ set to a count ([the gateway spec](../../docs/designs/spec-chatops-gateway.md)).
 The rendered default is 10, not the bridge's own 2, because 10 is what the Hermes gateway
 runs agent turns on (its `ThreadPoolExecutor(max_workers=10)`), and the rendered bridge is that
 gateway's replacement. More workers don't let two turns race on one conversation's
-history. The `api` executor runs turns in one Hermes session one at a time (`sessionTurns`), and
-the `cli` executor starts every task as a fresh one-shot session with no history to share. At the default `maxSessions`
+history. The `api` executor runs turns in one Hermes session one at a time (`sessionTurns`). At the default `maxSessions`
 of 10 the TASKS budget for 10 workers is 110, above the 64-consumer floor. An install
 whose TASKS stream was created at the floor, before the rendered default was 10, is refused by
 its provision Job with the ways out named: delete TASKS and let provisioning recreate it, lower
@@ -126,13 +141,9 @@ runs in the agent container. Measured idle it uses about 1m CPU and 5Mi
 container's resources, which doubled the agent pod's requests and could leave the agent pod
 unschedulable on a cluster sized without it.
 
-The `cli` executor doesn't fit these. It runs a one-shot `hermes chat` per task, about
-430Mi each, up to `BRIDGE_CONCURRENCY` of them. So under `cli` with no `A2A_BRIDGE_RESOURCES`
-the bridge keeps the copy of the agent container's resources it had before, and an install
-that pinned `cli` upgrades with its bridge unchanged. The operator logs that once and names
-the override. To size a `cli` bridge on purpose, set `A2A_BRIDGE_RESOURCES` with a memory
-limit of about 430Mi times the concurrency, plus headroom. A set override wins under either
-executor.
+An operator that still sets `A2A_BRIDGE_EXECUTOR=cli` renders the `api` bridge at these
+defaults. It used to render a `cli` bridge with a copy of the agent container's resources,
+for the `hermes chat` that executor ran per task. `A2A_BRIDGE_RESOURCES`, when set, still wins.
 
 **A CR-declared bridge wins.** A sidecar on `spec.deployment.sidecars` is a declared bridge
 if it is named `hermes-bridge`, if its `env` sets `BRIDGE_CONCURRENCY`, or if it runs the
@@ -145,7 +156,9 @@ opt-out is tracked in [#2623](https://github.com/gke-labs/kube-agents/issues/262
 ordinary `corev1.Container` entries, so a declared bridge's shape is CR-authored and
 reconcile leaves it alone: it has to carry its own `NATS_URL` and creds, and, for the `api`
 executor, `API_SERVER_KEY`, `A2A_ACTIVITY_SECRET` and `SESSION_KV_API_KEY` (without the last,
-every chat answer carries a note that background work's result won't be posted back). The one thing the operator adds is the
+the answer of a chat task that filed a card, or every answer without `A2A_ACTIVITY_SECRET` as well, carries a note that background work's result won't be posted back, and a
+console, MCP or A2A-door turn ends at its own text without waiting on its cards, since the
+bridge has no bearer to ask session-kv for them). The one thing the operator adds is the
 bus CA: `NATS_CA_FILE` and the bundle mount at `/etc/a2a-nats-ca`, overriding any value of the entry's own,
 since the bus requires TLS and a bridge that cannot verify it never connects. The operator reads `BRIDGE_CONCURRENCY`
 back out of the entry, to size the TASKS consumer reserve, and `BRIDGE_EXECUTOR`,
@@ -170,10 +183,10 @@ operator ignores the flag, tries to create the durable, and is refused. That hol
 rendered bridge too, whose image follows the agent's tag, and for a gateway image pinned
 older than the operator: roll the agent, bridge and gateway images with the operator.
 
-Concurrent hermes processes under one `$HERMES_HOME` is the kanban dispatcher's existing
-posture (`deploy/docker/patches/kanban_result_required.py` documents `_default_spawn`
-spawning the same kind of one-shot `hermes chat -q` process), so the bridge inherits a
-known-working concurrency story. Cap is 2, matching the platform profile's `concurrency` in the profiles spec.
+The bridge starts no Hermes process: each task is a request to the agent container's API
+server, which runs turns in one session one at a time. The bridge binary's own default is 2
+workers, matching the platform profile's `concurrency` in the profiles spec; the rendered
+bridge runs 10 (above).
 
 ## What a declared sidecar costs
 
@@ -204,21 +217,20 @@ deployment method, so it stays open as a stated trade while the bridge exists; t
 bridge's demolition removes the reason.
 
 One provenance note: the bridge image is release surface. `a2a/Dockerfile.hermes-bridge`
-builds it (`FROM` the platform-agent image plus the one static binary above), the release
-workflow publishes it as `hermes-bridge` beside the other first-party images, `FROM` the
-platform-agent image the same run pushed under the same commit tag, and `images.json`
+builds it (the static binary on the distroless base), the release
+workflow publishes it as `hermes-bridge` beside the other first-party images under the same
+commit tag, and `images.json`
 carries it with `A2A_BRIDGE_IMAGE` as its operator override, which the operator reads when
 it renders the bridge. `deploy/docker/cloudbuild-ci.yaml` builds the presubmit's own in its
 `a2a-bridge` step on every build `hack/ci-deploy.sh` makes (the release-candidate path builds
-nothing), `FROM` the
-platform-agent image that same build produced, by the tag it just pushed and never from a
-registry default; the deploy then hands it to the operator as `A2A_BRIDGE_IMAGE`, with
+nothing); the deploy then hands it to the operator as `A2A_BRIDGE_IMAGE`, with
 `A2A_BRIDGE_CONCURRENCY`, for the eval install, and leaves `A2A_BRIDGE_EXECUTOR` unset, so the
 eval runs the `api` executor a customer install runs (`docs/designs/eval-next-transport.md`,
-"The inject door on every lane"). `scripts/dev/dev_rebuild_agent.sh` builds a dev install's own,
-`FROM` the agent image it just built, and the root Makefile's `docker-build-hermes-bridge` builds a
-local one `FROM` the platform-agent image of the same `make` run. In each case the sidecar and the agent
-container it shares a pod with are one build. The static `bridge` bus user the next section
+"The inject door on every lane"). `scripts/dev/dev_rebuild_agent.sh` builds a dev install's own
+under the tag of the agent image it just built, and the root Makefile's
+`docker-build-hermes-bridge` builds a local one. None of them builds the bridge from the agent
+image any more; each still tags the two alike, which is what the operator's derivation reads.
+The static `bridge` bus user the next section
 describes is the released mechanism, not scaffolding graduation removes: the password arrives
 as sidecar env from the operator's creds Secret, and it stays a password principal for the
 reason given there.
@@ -236,7 +248,7 @@ do.
 The bridge connects as the static `bridge` user, whose grants are written for this
 program and nothing else: subscribe `a2a.tasks.platform.*.in`, publish
 `a2a.tasks.platform.*.events`, `$KV.runtime-state.>` both ways for the in-flight
-registry below, `_INBOX.bridge.>`, and the board route's two subjects below. Nothing wider - a bridge that can publish
+registry below, `_INBOX.bridge.>`, and the board and incident routes' two subjects each below. Nothing wider - a bridge that can publish
 submissions is a bridge that can impersonate the gateway.
 
 The board route is the Slack Home tab's read of this pod: the bridge subscribes `chat.board`
@@ -249,6 +261,20 @@ A request with a body is a board action instead (`lib.BoardAction`): a board-hea
 Drop, or a tap on the Home tab's autonomy dial. The
 bridge relays its known fields to session-kv's `POST /v1/board/actions` on a goroutine of its own,
 so a snapshot is not held behind it, and answers with what session-kv said, or the error.
+
+The incident route keeps a scheduled report the gateway posted against the thread it landed
+in, so a reply there is answered with it: the bridge subscribes `chat.incident`, checks the
+request names a channel this install's chat backend serves (the CR's Slack or Google Chat home
+channel, or the Slack or Google Chat home a gateway learned, read from its projected file:
+`A2A_BRIDGE_SLACK_HOME_CHANNEL`, `A2A_BRIDGE_GCHAT_HOME_CHANNEL`, `A2A_BRIDGE_SLACK_HOME_FILE`,
+`A2A_BRIDGE_GCHAT_HOME_FILE`; or a channel the operator's schedule destinations table names for
+the request's platform), stores it with session-kv's `POST /v1/incidents` under the address its own lookup reads, and
+answers under `chat.incident.reply.gateway.`. A request naming any other channel is refused.
+The bridge reads the table at `/etc/kube-agents/schedule-destinations/destinations.json`, a fixed
+path that no environment variable changes, on each request for a channel that is not the home
+channel. A table that is missing or does not parse names no channel, and neither does a value
+that fails the platform's home-channel shape check.
+It is bound on the same condition as the board route. The route stores Slack and Google Chat posts only, so the gateway doesn't ask it to keep a Teams post: a reply there has only the gateway's in-memory copy, which a gateway restart loses.
 
 Two of those grants are the capability check's: publish `a2a.cap.verify.platform` and
 subscribe `a2a.cap.reply.platform.>`. Both are single subjects rather than wildcards,
@@ -381,8 +407,20 @@ returns nothing for entries written after the upgrade.
 
 ## Executors
 
-`BRIDGE_EXECUTOR` picks how a task runs. The daemon defaults to `api`; `cli` is the
-subprocess executor the bridge started with, kept as the fallback.
+The bridge runs one executor, `api`. `BRIDGE_EXECUTOR` is unset or `api`.
+
+The bridge started with another, `cli`: a `hermes chat` subprocess per task. The daemon no
+longer offers it, because the bridge image carries no Hermes to run. `BRIDGE_EXECUTOR=cli` is
+refused at start with a usage exit and a log line that names the variable, and so is an
+environment with `BRIDGE_EXECUTOR` unset and no `API_SERVER_KEY`, which used to fall back to
+`cli`. The operator refuses `A2A_BRIDGE_EXECUTOR=cli` the same way and renders the `api`
+bridge, with a log line and a `BridgeExecutorRetired` Warning Event on the `PlatformAgent`. An operator from before that refusal still renders `BRIDGE_EXECUTOR=cli`, and this
+bridge under it exits at start, so an install that sets the variable removes it, or moves the
+operator first. A sidecar a CR declares for itself with either environment has to be given the key
+before it moves to this image. The executor's code is still in the package, where its tests
+drive the task lifecycle through it with a stub in place of Hermes, and the passages below
+that describe `cli` describe that code. It is test-only code awaiting removal: no shipped
+bridge runs it, and removing it waits on moving those tests to the `api` executor's stub.
 
 **`api`: a turn in the conversation's session.** The bridge POSTs the task's text to the
 Hermes API server in the same pod (`BRIDGE_API_URL`, default
@@ -410,9 +448,8 @@ server listens. A refused connection is retried every second for two minutes; it
 the server, so the retry cannot run a turn twice. The server ignores the session headers
 without `API_SERVER_KEY`, so the executor needs it. The rendered bridge sets it itself; a hand-declared sidecar must set it, and
 `A2A_ACTIVITY_SECRET` from the `bridge-activity-key` entry of the a2a creds Secret for the tool
-trace. With `BRIDGE_EXECUTOR` unset and no key, the bridge logs a warning and runs the `cli`
-executor, so a sidecar declared before `api` existed keeps working; `BRIDGE_EXECUTOR=api` with
-no key is refused at start.
+trace. With no key the bridge is refused at start, whether `BRIDGE_EXECUTOR` is `api` or
+unset.
 
 A kanban card the persona creates completes after the turn has answered, and the API server
 has no channel to push that completion back. So before a task's first turn the bridge records the
@@ -424,7 +461,7 @@ user and disable personal memory in group conversations) in the pod's session-kv
 `PUT /v1/sessions/{id}/route` on `BRIDGE_ROUTE_URL` (default `http://127.0.0.1:8699`) and the
 `SESSION_KV_API_KEY` (inherited from the agent container on a rendered bridge). The card's report then goes back to that conversation through the
 gateway's chat.notify route (`docs/designs/spec-chatops-gateway.md`). The PUT is best effort: the
-turn runs either way, and when it fails the answer carries a note that the result of work still
+turn runs either way, and when it fails the answer of a task that filed a card (every answer on a bridge the activity hook does not reach) carries a note that the result of work still
 running won't be posted back on its own. A refused connection is retried every second for up to two minutes, the window the
 turn's own call to the API server uses, since session-kv runs in the agent container and is not listening yet when the bridge takes a task
 queued while the pod rolled, or one taken while that container restarts; the session's origin
@@ -462,8 +499,15 @@ turn) or one thread the reply carries the newest. This is how a card filed in a 
 child's turn is answered: its row is in the child's pod's session-kv, which the pod answering the
 reply never reads, and the relay carries the report across. The relay rides a human turn on every
 route; this executor frames it on the platform route (the install's default), and a conversation
-on its own session pod (the a2a-worker) does not read it yet. Then, with no relayed part (the gateway restarted
-since the post, or the post was one it does not keep), the bridge asks session-kv for the row the poster stored
+on its own session pod (the a2a-worker) frames it the same way (`lib.FrameReport`, the frame below),
+with no lookup behind it. There the gateway does not forget the report once a turn is on the bus:
+every opening turn in the thread carries its newest report within the 14 days below, and the pod
+frames it once per context. The gateway also stores each report it keeps in its
+session-state bucket for 14 days (a thread's newest at the thread's `(chat_id, thread_id)`, a console report at
+`(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening turn in
+a thread after one carries the thread's newest report once more. A report the inject door's eval-only plant route
+planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
+the gateway does not keep, the thread's turn already carried it, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored
 (`GET /v1/incidents/by-thread`, same URL and key; this read alone, not the hook's recent-reports
 index or its Google Chat first-reply recovery): first, when the submission carries a `replyTo`
 part, by the Hermes session and `<conversation key>#<task>`, which is how the notifier keys a
@@ -494,7 +538,7 @@ Tool calls from either can land in the wrong task's trace. And when Hermes compr
 session it continues it under a new session id, which the hook reports and the trace's key does
 not match, so the trace stops for that conversation while the answers keep arriving.
 
-**`cli`: a subprocess per task.** `hermes -p <BRIDGE_PROFILE> chat -Q --query=<prompt>`, a fresh
+**`cli`: a subprocess per task (test-only code awaiting removal; no shipped bridge runs it).** `hermes -p <BRIDGE_PROFILE> chat -Q --query=<prompt>`, a fresh
 session for every task, with no memory of the thread's earlier tasks. The prompt is one
 `--query=` token, so a message that starts with `-` stays the query rather than reading as an
 option, with any NUL byte dropped, since no argument can carry one. It cannot continue a
@@ -606,6 +650,66 @@ it was, and a cancel still ends `canceled`). A failed follow-up turn names itsel
 not run at the terminal, unless the gateway restarted too. The count is best-effort: a follow-up
 whose turn had started when the bridge crashed counts as run, though its answer never arrives.
 The bridge does not steer a turn that is running: a follow-up waits for that turn to end.
+
+### Upgrade order for the card wait
+
+A console, MCP or A2A-door turn that files kanban cards holds its task open while they run,
+and the bridge polls the board for them once a second. It asks the agent container's
+session-kv server, `POST /v1/kanban/session-cards` under the session-kv bearer; it used to
+read `kanban.db` itself with the agent image's Python. So the bridge depends on the agent
+container for an endpoint, and the two can be a release apart:
+
+- **New bridge, agent container without the endpoint.** Only reachable with the bridge pinned
+  ahead of the agent: `A2A_BRIDGE_IMAGE` set to a newer release than the agent image, a custom
+  or digest-pinned agent image left behind while the operator (which the bridge then follows)
+  moves on, or a CR-declared bridge bumped alone. The first poll gets a 404, the bridge logs
+  that the agent container is older than it, and the turn ends with its own text without
+  waiting on its cards: the outcome an unreadable board has always had, without the thirty
+  failed polls. Nothing fails or restarts. Chat turns never wait on cards and are unaffected.
+- **Old bridge, new agent container.** The old bridge still reads `kanban.db` itself and never
+  calls the endpoint. Nothing changes.
+
+The card wait also needs the session-kv bearer, `SESSION_KV_API_KEY`, which the read of
+`kanban.db` did not. The rendered bridge always has it: the operator sets it on the agent
+container from the install's Secret, and the bridge's env is a copy. A CR-declared bridge
+has it only if the CR sets it. Without it the bridge treats the board as absent, and a console,
+MCP or A2A-door turn ends with its own text at once. The bridge logs that once, at error
+level, naming the variable ("the card wait is off"). A declared bridge that relied on the old
+read has to be given the key before it moves to this image.
+
+What the wait does when the session-kv server refuses a poll depends on two things: whether
+the turn filed cards, and whether the agent's API server refuses too, which is how the
+bridge's other session-kv calls tell a restarting container from a dead process (`storeDo`).
+
+- **The turn filed no cards.** It ends at once with its own text, whatever the server's state.
+  There is nothing on the board to wait for, and the read of `kanban.db` would have found
+  none and returned at once.
+- **Both refuse: the agent container is restarting**, and the cards' workers with it. For a
+  turn that filed cards the wait rides it out: refused polls are not failed polls for 16
+  minutes from the first one (`DefaultCardWaitStoreRestart`), the 905 seconds the operator's
+  startup probe allows that container to start plus a minute, and the window begins again
+  whenever the server answers. A container still refusing after it is counted like an
+  unreadable board: thirty more polls, and the turn ends with its own text.
+- **Only session-kv refuses: its process is gone and the container runs on.** Nothing is
+  restarting, so there is no window. The bridge marks the store down, as `storeDo` does, and
+  logs that once, not per turn. A turn that filed cards gets the thirty polls an unreadable
+  board gets, half a minute for the server to answer again, and then ends with its own text
+  and its cards still marked pending in the terminal (`handoff: cards`). The cards exist and
+  their workers are running; the bridge cannot read them. The old read of the file could.
+- **The server answers again mid-wait.** The failed polls are forgotten, the down mark is
+  cleared, and the wait reads the cards as if the server had never gone.
+
+A board the server cannot read (a corrupt file, a schema it does not know) is a 503 with a
+fixed text. The cause is in the agent container's log, not in the bridge's: the exception's
+text does not leave that container. A poll that finds no board, on the first poll or a later
+one, ends the wait at once and is not logged. The task's deadline, a cancel and a shutdown
+end the wait sooner in every case, as before.
+
+With the release `platform-agent` image by tag and no override, the bridge takes the agent's
+tag and the two move in one roll, so there is no window. Otherwise move the agent image first,
+or both together, and the bridge override or the operator after it; a rollback goes the other
+way. This is the reverse of the gateway's order below, and both hold when the agent image
+moves with the operator.
 
 **Upgrade order for steering.** The gateway and the bridge do not always roll together. The
 gateway's image follows the operator; the rendered bridge's image is chosen as
@@ -789,6 +893,14 @@ a status message is the bridge's own text. There are two passes:
 
 2. **Shape rules.** `answerscrub.ScrubInline` runs over the answer (the classes are listed under
    "Activity" below).
+   A credential-shaped value that a line break splits is redacted whole when each break falls
+   after a joiner (`-`, `_` or `.`) at the end of the line, across any number of lines
+   (`scrubWrappedTokens`). Each further line must be one run alone on its line, and the last may
+   end at its line's end or a closing bracket. The limit: a value folded at a fixed width, such as
+   base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
+   joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
+   token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,
+   are read as more of the value, and so is the lone word after them.
 
 The bridge sees a tool's result only through the activity door. Hermes's `post_tool_call`
 delivery carries the tool's whole result (`extra.result`). Under `cli` that comes from the
@@ -806,7 +918,8 @@ What the set does not cover:
   front of it.
 - An exact match misses a transformed copy of a tracked value: JSON-escaped (a value holding a
   quote or a backslash, shown in a JSON block), HTML- or percent-encoded, base64 wrapped across
-  lines, or split across lines.
+  lines, or split across lines anywhere but after a joiner (a value split after a joiner at each
+  line end is tracked joined, as the shape rules read it).
 - The door reads a delivery before its publish lock, so a delivery that arrives after the answer
   was published scrubs nothing. Hermes sends the hook from a background queue, which normally
   drains well before the model's next answer, but nothing orders the two.
@@ -1036,7 +1149,7 @@ The turn's steps go on a `steps` artifact as `kube-agents.step/v1` records
   same id its activity entry carries, so a renderer places each entry under its step.
   Consecutive calls of one tool within one model request share a step; a call of another tool, the
   next model request, or the task's finalize closes it and publishes it. `post_api_request` marks where one request ends and the next begins and emits the `synthesis` step (`Writing the answer`) when a request stops after work.
-- **Under `api`:** `post_api_request` (`activity_thinking.go`) builds descriptive `plan` steps from the planned tool calls (`expandPlannedToolCall` / `describePlannedTool`, grouping batch `kanban_create` calls into `Dispatching N specialist tasks on the Kanban board.`), reads the model's reasoning only for the step boundary it marks (a request that reasoned without planning a call or stopping is a `plan` step titled `Reasoning about the next step.`; none of the reasoning's text is published, on a step's `thought` or anywhere else), and emits a `synthesis` step (`Synthesizing findings into final response.` when planned titles or reasoning were seen, else `Writing the answer`) when the model stops after prior work. A `subtask` record names the card (its id, title, status and verdict) and carries none of its report, which the card's worker wrote and could repeat a value it read; the bridge's synthesis reads the report from `kanban.db`. A findings preview returns with a live channel that persists nothing (#4975). On console, MCP and A2A door origins only (`waitsForCardsInTurn`; a chat turn, whether or not its route was recorded, and the eval inject lane end at the acknowledgement, #5170, #5180), a turn that files Kanban cards holds the task open after the coordinator turn (`waitForKanbanCards`) and polls SQLite `kanban.db` (`resolveKanbanDBPath()` / `querySessionKanbanCards`, `kanban.go`) for the cards the task filed or tracks; an older card left unsettled on the same session is not waited on. As cards run and settle, it maps worker sessions (`SyncKanbanCard`, `/kanban/workspaces/<cardId>`) so worker tool call activity entries carry `worker` `card:<id> (<title>)` (or `card:<id>`), publishes `subtask` steps (`stepmsg.KindSubtask`, titled `Specialist check <end>: <shortTitle>.`, the end being `completed`, `blocked`, `failed` or `canceled`) and `progress` updates (`N/M settled`), and when multiple cards settle runs a synthesis turn (`Idempotency-Key: <taskId>/synth-<turn>`, step `Synthesizing findings across N specialist card(s).`, published only when that turn runs) to fold the card reports into the final `result` artifact. With one card, or when the synthesis turn fails, the card stands in the answer as itself: a completed card's report, a blocked card's question, and for any other end a line naming the card and its status (its error text only with `BRIDGE_DEBUG_ERROR_TEXT` on, its first line scrubbed and capped as on an activity entry). The turn's answer stays held while its cards run: if the task's deadline or a bridge shutdown ends the wait (the synthesis turn included, which ends on a shutdown and falls back to the cards' joined reports), the task completes with that answer rather than failing. A cancel while the turn's cards run stops the Hermes turn and asks session-kv to archive the session's open cards (`finalizeWaitCanceled`), whether or not the gateway's card-stop control (`A2A_CARD_STOP`) is on. The canceled terminal waits for that answer (bounded by `CardStopTimeout`, and ended at once on shutdown) and carries it: `canceled; stopped N cards…` and the `cardStop` part, or why there is no answer. The bridge also logs the answer (the cards stopped, plus any it could not stop, any still archiving at the deadline, or any stopped mid-claim that a worker may still start for). A failed read of `kanban.db` that persists for 30 polls ends the wait the same way. A card that settles after its turn has ended is not published to `TASKS` as a task of its own. Its report reaches the conversation as the agent's own `chat.notify` post. If it settles while a later turn on the same session is waiting on its own cards, that turn also folds it into its answer, so the report can arrive twice: a known limit, tracked under #4975.
+- **Under `api`:** `post_api_request` (`activity_thinking.go`) builds descriptive `plan` steps from the planned tool calls (`expandPlannedToolCall` / `describePlannedTool`, grouping batch `kanban_create` calls into `Dispatching N specialist tasks on the Kanban board.`), reads the model's reasoning only for the step boundary it marks (a request that reasoned without planning a call or stopping is a `plan` step titled `Reasoning about the next step.`; none of the reasoning's text is published, on a step's `thought` or anywhere else), and emits a `synthesis` step (`Synthesizing findings into final response.` when planned titles or reasoning were seen, else `Writing the answer`) when the model stops after prior work. A `subtask` record names the card (its id, title, status and verdict) and carries none of its report, which the card's worker wrote and could repeat a value it read; the bridge's synthesis reads the report from `kanban.db`. A findings preview returns with a live channel that persists nothing (#4975). On console, MCP and A2A door origins only (`waitsForCardsInTurn`; a chat turn, whether or not its route was recorded, and the eval inject lane end at the acknowledgement, #5170, #5180), a turn that files Kanban cards holds the task open after the coordinator turn (`waitForKanbanCards`) and polls the agent container's session-kv server (`POST /v1/kanban/session-cards`; `readSessionKanbanCards`, `kanban.go`, and the query in `agents/platform/scripts/kanban_session_cards.py`) for the cards the task filed or tracks; an older card left unsettled on the same session is not waited on. As cards run and settle, it maps worker sessions (`SyncKanbanCard`, `/kanban/workspaces/<cardId>`) so worker tool call activity entries carry `worker` `card:<id> (<title>)` (or `card:<id>`), publishes `subtask` steps (`stepmsg.KindSubtask`, titled `Specialist check <end>: <shortTitle>.`, the end being `completed`, `blocked`, `failed` or `canceled`) and `progress` updates (`N/M settled`), and when multiple cards settle runs a synthesis turn (`Idempotency-Key: <taskId>/synth-<turn>`, step `Synthesizing findings across N specialist card(s).`, published only when that turn runs) to fold the card reports into the final `result` artifact. With one card, or when the synthesis turn fails, the card stands in the answer as itself: a completed card's report, a blocked card's question, and for any other end a line naming the card and its status (its error text only with `BRIDGE_DEBUG_ERROR_TEXT` on, its first line scrubbed and capped as on an activity entry). The turn's answer stays held while its cards run: if the task's deadline or a bridge shutdown ends the wait (the synthesis turn included, which ends on a shutdown and falls back to the cards' joined reports), the task completes with that answer rather than failing. A cancel while the turn's cards run stops the Hermes turn and asks session-kv to archive the session's open cards (`finalizeWaitCanceled`), whether or not the gateway's card-stop control (`A2A_CARD_STOP`) is on. The canceled terminal waits for that answer (bounded by `CardStopTimeout`, and ended at once on shutdown) and carries it: `canceled; stopped N cards…` and the `cardStop` part, or why there is no answer. The bridge also logs the answer (the cards stopped, plus any it could not stop, any still archiving at the deadline, or any stopped mid-claim that a worker may still start for). A failed read of `kanban.db` that persists for 30 polls ends the wait the same way. A card that settles after its turn has ended is not published to `TASKS` as a task of its own. Its report reaches the conversation as the agent's own `chat.notify` post. If it settles while a later turn on the same session is waiting on its own cards, that turn also folds it into its answer, so the report can arrive twice: a known limit, tracked under #4975.
 
 A step the record refuses to encode is skipped, with one log line per task. One task publishes at most
 256 steps, counted against the trace's share as well, and past either they are dropped uncounted
@@ -1073,8 +1186,8 @@ host. With several bridge sidecars, every one must qualify; a value the operator
 `hooks.outbound` gains `a2a-bridge-activity`, posting `pre_tool_call`, `post_tool_call` and `post_api_request` to
 `http://127.0.0.1:8651/hermes/tool-events`, signed with `A2A_ACTIVITY_SECRET`, read from the
 `bridge-activity-key` entry of the a2a creds Secret. The operator puts it in the agent
-container's env; the sidecar needs it in its own. A `cli` bridge, including one that fell back
-to `cli` for want of a key, gets no entry and no key, and so does a bridge sidecar the operator
+container's env; the sidecar needs it in its own. A declared sidecar that is not an `api` bridge
+(another `BRIDGE_EXECUTOR`, or no key) gets no entry and no key, and so does a bridge sidecar the operator
 cannot see, one that leaves `BRIDGE_CONCURRENCY` unset or takes it through `envFrom`. An `api`
 bridge with the door open and no key logs a warning at start, and so does one whose door is not
 where the hook posts; either reports `tool trace off`. Every hermes

@@ -80,3 +80,89 @@ func TestACoreAgentStepLineSplitAcrossTextLinesStaysOffProgress(t *testing.T) {
 		t.Errorf("progress %q carries part of the step line", got)
 	}
 }
+
+// runCoreAgentLines runs one task through the adapter on the core-agent
+// driver, the harness printing lines, and returns its outcome and events.
+func runCoreAgentLines(t *testing.T, session, taskID string, lines []string) (runOutcome, []*lib.Envelope) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "out.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	url := startServer(t)
+	c := testClient(t, url)
+	submit(t, c, session, taskID, "why is payments-api restarting")
+	cfg := adapterConfig(url, taskID, session, stub(t, fmt.Sprintf("read first || exit 1\ncat %q\n", path)))
+	cfg.Driver = countingDriver{coreAgentDriver: newCoreAgentDriver(), onStart: func() {}}
+	out := waitOutcome(t, runAdapter(context.Background(), cfg), 30*time.Second)
+	return out, replayEvents(t, url, session, taskID)
+}
+
+// publishOrder is the task's progress text, usage and result in the order
+// they went out.
+func publishOrder(events []*lib.Envelope) string {
+	var order []string
+	for _, env := range events {
+		var upd lib.ArtifactUpdate
+		if env.Kind != lib.KindArtifactUpdate || json.Unmarshal(env.Payload, &upd) != nil {
+			continue
+		}
+		switch upd.Artifact.Name {
+		case lib.ArtifactProgress:
+			for _, p := range upd.Artifact.Parts {
+				if p.Kind == "text" {
+					order = append(order, p.Text)
+				}
+			}
+		case lib.ArtifactUsage:
+			order = append(order, "<usage>")
+		case lib.ArtifactResult:
+			order = append(order, "<result>")
+		}
+	}
+	return strings.Join(order, "|")
+}
+
+// A tail held at the turn's result goes out once, at the result and ahead of
+// what the result publishes first, its usage: the stream's end then finds
+// nothing left to publish.
+func TestAHeldTailGoesOutOnceAtTheResult(t *testing.T) {
+	line := func(v any) string { return mustJSON(t, v) }
+	out, events := runCoreAgentLines(t, "chat-coreagent-tail-once", "task-coreagent-tail-once", []string{
+		line(map[string]any{"type": "init", "session": "s-tail-once", "model": "model-default"}),
+		line(map[string]any{"type": "text", "text": "Checking the pods.\n[ne"}),
+		line(map[string]any{"type": "result", "text": "Done.", "usage": map[string]any{"input": 10, "output": 5}}),
+	})
+	if out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("state=%q err=%v", out.res.State, out.err)
+	}
+	order := publishOrder(events)
+	if n := strings.Count(order, "[ne"); n != 1 {
+		t.Errorf("the held tail went out %d times (%q), want once", n, order)
+	}
+	if !strings.Contains(order, "[ne|<usage>") {
+		t.Errorf("published in order %q, want the held tail just before the result's usage", order)
+	}
+}
+
+// A step line directly above a line held at a piece's end stays on progress
+// when the next piece shows neither ends the answer: the result keeps both
+// lines, and progress, read as a whole, does too.
+func TestAStepLineAboveAHeldLineStaysOnProgress(t *testing.T) {
+	line := func(v any) string { return mustJSON(t, v) }
+	answer := "Up.\n[next: a]\n[next: b]\nMore."
+	out, events := runCoreAgentLines(t, "chat-coreagent-step-above", "task-coreagent-step-above", []string{
+		line(map[string]any{"type": "init", "session": "s-step-above", "model": "model-default"}),
+		line(map[string]any{"type": "text", "text": "Up.\n[next: a]\n["}),
+		line(map[string]any{"type": "text", "text": "next: b]\nMore."}),
+		line(map[string]any{"type": "result", "text": answer}),
+	})
+	if out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("state=%q err=%v", out.res.State, out.err)
+	}
+	progress := strings.ReplaceAll(publishOrder(events), "|", "")
+	progress = strings.TrimSuffix(progress, "<result>")
+	if progress != answer {
+		t.Errorf("progress %q, want %q", progress, answer)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/rest"
 
@@ -125,6 +126,14 @@ const (
 	maxLongRunningPerCallerEnv  = "KUBE_PROXY_MAX_LONG_RUNNING_PER_CALLER"
 	// noCallerLimit is the per-caller flags' default: the stock binary limits no caller.
 	noCallerLimit = 0
+	// userAgentSeparator joins the default client-go User-Agent and an embedder's suffix.
+	userAgentSeparator = " "
+
+	// The fail-fast window's flag and variable: k8sapiproxy.Config.ConnectFailureTTL.
+	connectFailureTTLFlag = "connect-failure-ttl"
+	connectFailureTTLEnv  = "KUBE_PROXY_CONNECT_FAILURE_TTL"
+	// connectFailFastOff is the flag's default: the stock binary answers for no cluster.
+	connectFailFastOff time.Duration = 0
 )
 
 type unauthenticatedAuthenticator struct{}
@@ -144,6 +153,11 @@ type Options struct {
 	// ExtraCallerHeaders is k8sapiproxy.Config.ExtraCallerHeaders; a name the handler
 	// refuses stops Run with the handler's error.
 	ExtraCallerHeaders []string
+	// UserAgentSuffix is k8sapiproxy.Config.UserAgentSuffix: appended (space-separated) to
+	// the outbound User-Agent of every forwarded request and sent on the server's own
+	// upstream discovery, token-exchange and in-cluster API calls. An invalid value stops
+	// Run at startup; empty leaves outbound User-Agent headers unchanged.
+	UserAgentSuffix string
 	// AudienceCallers adds TokenReview audiences, each with the caller usernames admitted for
 	// it, to the ones the flags and the environment configure: a caller is admitted when its
 	// token verifies for a key and its username is in that key's list, and is held to its pod
@@ -154,6 +168,17 @@ type Options struct {
 	// as does a non-empty map without token-review in --auth-mode, each with an
 	// *AudienceCallersError. Empty leaves the server's audiences as the stock binary has them.
 	AudienceCallers map[string][]string
+	// ReloadableAudienceCallers adds TokenReview audiences whose admitted callers may change
+	// while the server runs: each request is checked against the set as it is then
+	// (tokenreview.CallerSet), so an embedder that reloads its callers from a file needs no
+	// restart. The audiences are fixed when the server starts, and are held to the same
+	// rules as AudienceCallers keys: one audience name each, none the server or
+	// AudienceCallers already accepts, and token-review in --auth-mode. A caller another
+	// audience admits is refused for a reloadable one on every request rather than at start,
+	// since the set can change. A nil set, including a nil *tokenreview.CallerList, stops Run
+	// with an *AudienceCallersError; an empty one admits no one, and so does one set bound to
+	// two audiences, since each audience's check finds the caller in the other's set.
+	ReloadableAudienceCallers map[string]tokenreview.CallerSet
 	// CallerLimits is k8sapiproxy.Config.CallerLimits, for an embedder that limits some
 	// callers and not others; nil leaves the limits to --max-in-flight-per-caller and
 	// --max-long-running-per-caller, which the stock binary leaves off. The flags are the
@@ -162,6 +187,14 @@ type Options struct {
 	// whatever the flag says. Its Key and its group fields are the handler's as returned;
 	// no flag sets them.
 	CallerLimits func(*k8sapiproxy.CallerIdentity) k8sapiproxy.CallerLimits
+	// Streams is k8sapiproxy.Config.Streams: the embedder keeps it, and calls its Close to
+	// end the long-running requests of a caller it revokes. Nil tracks none, as the stock
+	// binary does.
+	Streams *k8sapiproxy.Streams
+	// Collectors are the embedder's own Prometheus collectors, registered on the metrics
+	// endpoint beside the server's (k8sapiproxy.Metrics.Register). A collector the registry
+	// refuses, such as one reusing a metric name the server already exports, stops Run.
+	Collectors []prometheus.Collector
 }
 
 type proxyConfig struct {
@@ -206,6 +239,7 @@ type proxyConfig struct {
 	maxInFlight              int
 	maxInFlightPerCaller     int
 	maxLongRunningPerCaller  int
+	connectFailureTTL        time.Duration
 	jwtIssuer                string
 	jwtKeySetURL             string
 	jwtAudiences             string
@@ -266,6 +300,7 @@ func registerFlags(fs *flag.FlagSet, cfg *proxyConfig) {
 	fs.IntVar(&cfg.maxInFlight, "max-in-flight", envIntOrDefault(maxInFlightEnv, defaultMaxInFlight), "Forwarded requests in flight before kube-proxy answers 429 with Retry-After; watches and long-running subresources do not count (0 disables the cap)")
 	fs.IntVar(&cfg.maxInFlightPerCaller, maxInFlightPerCallerFlag, envIntOrDefault(maxInFlightPerCallerEnv, noCallerLimit), "Requests one caller, by username, may have in flight before kube-proxy answers its next 429 with Retry-After; checked before --max-in-flight, and watches and long-running subresources do not count (0 sets no limit)")
 	fs.IntVar(&cfg.maxLongRunningPerCaller, maxLongRunningPerCallerFlag, envIntOrDefault(maxLongRunningPerCallerEnv, noCallerLimit), "Watches and long-running subresource requests (log, exec, attach, portforward, proxy) one caller, by username, may have open before kube-proxy answers its next 429 with Retry-After (0 sets no limit)")
+	fs.DurationVar(&cfg.connectFailureTTL, connectFailureTTLFlag, envDurationOrDefault(connectFailureTTLEnv, connectFailFastOff), "How long kube-proxy answers a cluster's requests 502 without a connection attempt after two attempts, one after the other, failed to connect, before one request tries again (0s, the default, is off; a negative value is an error)")
 }
 
 func parseFlags(fs *flag.FlagSet, args []string, cfg *proxyConfig) error {
@@ -369,12 +404,16 @@ func startMetricsListener(ctx context.Context, port int, metrics *k8sapiproxy.Me
 	}()
 }
 
-func inClusterConfig(apiServer, caFile, tokenFile string) *rest.Config {
-	return &rest.Config{
+func inClusterConfig(apiServer, caFile, tokenFile, userAgentSuffix string) *rest.Config {
+	cfg := &rest.Config{
 		Host:            apiServer,
 		BearerTokenFile: tokenFile,
 		TLSClientConfig: rest.TLSClientConfig{CAFile: caFile},
 	}
+	if userAgentSuffix != "" {
+		cfg.UserAgent = rest.DefaultKubernetesUserAgent() + userAgentSeparator + userAgentSuffix
+	}
+	return cfg
 }
 
 // upstreamCAReloadError reports a changed --upstream-ca-file that could not be loaded the
@@ -412,9 +451,9 @@ func parseSessionAudienceCallers(sessionAud, sessionCallersRaw string) (map[stri
 }
 
 // AudienceCallersError is the error Run and NewHandler return when the server cannot apply
-// the embedder's Options.AudienceCallers: an entry is malformed, collides with an audience
-// or a caller the flags and the environment already configure, or --auth-mode has no
-// token-review. An embedder that fills the option from settings of its own finds it with
+// the embedder's Options.AudienceCallers or Options.ReloadableAudienceCallers: an entry is
+// malformed, collides with an audience or a caller the flags and the environment already
+// configure, or --auth-mode has no token-review. An embedder that fills the option from settings of its own finds it with
 // errors.As and names those settings to its operator.
 type AudienceCallersError struct {
 	// Reason is the error's text.
@@ -490,6 +529,34 @@ func mergeAudienceCallers(configured, embedder map[string][]string, ownAudience 
 	return merged, nil
 }
 
+// validateReloadableAudienceCallers checks the embedder's Options.ReloadableAudienceCallers
+// against configured, the audiences the environment and Options.AudienceCallers bind to
+// callers of their own, and ownAudience, --audience. Each key is one audience name the server
+// does not otherwise accept, with a set. Every error is an *AudienceCallersError.
+func validateReloadableAudienceCallers(reloadable map[string]tokenreview.CallerSet, configured map[string][]string, ownAudience string) error {
+	taken := make(map[string]string, len(configured)+1)
+	for _, aud := range splitList(ownAudience) {
+		taken[aud] = "--audience (or " + audienceEnv + ")"
+	}
+	for raw := range configured {
+		for _, aud := range splitList(raw) {
+			taken[aud] = "another audience's caller list"
+		}
+	}
+	for _, aud := range slices.Sorted(maps.Keys(reloadable)) {
+		if aud == "" || aud != strings.TrimSpace(aud) || strings.Contains(aud, listSeparator) {
+			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q is not one audience name: it is empty, padded with whitespace or holds a %q", aud, listSeparator)
+		}
+		if owner, ok := taken[aud]; ok {
+			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q is already configured by %s; an embedder's audience must be one the server does not otherwise accept", aud, owner)
+		}
+		if tokenreview.IsNilCallerSet(reloadable[aud]) {
+			return audienceCallersErrorf("Options.ReloadableAudienceCallers audience %q has no caller set", aud)
+		}
+	}
+	return nil
+}
+
 func buildHandler(
 	ctx context.Context,
 	cfg proxyConfig,
@@ -500,6 +567,9 @@ func buildHandler(
 ) (http.Handler, error) {
 	if cfg.denyStreaming && cfg.allowUpgradeSubresources {
 		return nil, errors.New("--deny-streaming cannot be combined with --allow-upgrade-subresources")
+	}
+	if err := k8sapiproxy.ValidateUserAgentSuffix(cfg.embedder.UserAgentSuffix); err != nil {
+		return nil, fmt.Errorf("invalid Options.UserAgentSuffix: %w", err)
 	}
 
 	trimAuthFlags(&cfg)
@@ -512,6 +582,10 @@ func buildHandler(
 	}
 	warnSharedClientCA(cfg.clientCert, modes, logger)
 	callerPartition, err := callerPartitionFunc(cfg, modes)
+	if err != nil {
+		return nil, err
+	}
+	connectFailureTTL, err := connectFailureTTLConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -547,7 +621,7 @@ func buildHandler(
 			if err != nil {
 				return nil, err
 			}
-			inCluster = inClusterConfig(cfg.kubeAPIServer, cfg.kubeCAFile, cfg.kubeTokenFile)
+			inCluster = inClusterConfig(cfg.kubeAPIServer, cfg.kubeCAFile, cfg.kubeTokenFile, cfg.embedder.UserAgentSuffix)
 			audienceCallers, err := parseSessionAudienceCallers(cfg.sessionAudience, cfg.sessionCallers)
 			if err != nil {
 				return nil, err
@@ -556,12 +630,16 @@ func buildHandler(
 			if err != nil {
 				return nil, err
 			}
+			if err := validateReloadableAudienceCallers(cfg.embedder.ReloadableAudienceCallers, audienceCallers, cfg.audience); err != nil {
+				return nil, err
+			}
 			reviewer, err := tokenreview.NewAuthenticator(tokenreview.Config{
-				Kubernetes:      inCluster,
-				Audience:        cfg.audience,
-				AllowedCallers:  callers,
-				AudienceCallers: audienceCallers,
-				Logger:          logger,
+				Kubernetes:                inCluster,
+				Audience:                  cfg.audience,
+				AllowedCallers:            callers,
+				AudienceCallers:           audienceCallers,
+				ReloadableAudienceCallers: cfg.embedder.ReloadableAudienceCallers,
+				Logger:                    logger,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("failed to initialize TokenReview authenticator: %w", err)
@@ -585,6 +663,9 @@ func buildHandler(
 			}
 			if len(cfg.embedder.AudienceCallers) > 0 {
 				return nil, audienceCallersErrorf("--auth-mode=none cannot be combined with Options.AudienceCallers")
+			}
+			if len(cfg.embedder.ReloadableAudienceCallers) > 0 {
+				return nil, audienceCallersErrorf("--auth-mode=none cannot be combined with Options.ReloadableAudienceCallers")
 			}
 			logger.Warn(
 				"caller authentication is disabled; isolate the listener at the network boundary",
@@ -643,7 +724,7 @@ func buildHandler(
 		defaultClusterID = k8sapiproxy.InClusterID
 	} else {
 		if inCluster == nil {
-			inCluster = inClusterConfig(cfg.kubeAPIServer, cfg.kubeCAFile, cfg.kubeTokenFile)
+			inCluster = inClusterConfig(cfg.kubeAPIServer, cfg.kubeCAFile, cfg.kubeTokenFile, cfg.embedder.UserAgentSuffix)
 		}
 		probeMetadata := strings.HasPrefix(cfg.hostClusterID, gkeClusterIDPrefix) ||
 			strings.HasPrefix(cfg.excludeHostCluster, gkeClusterIDPrefix) ||
@@ -662,6 +743,7 @@ func buildHandler(
 			WIFTokenFile:      cfg.wifTokenFile,
 			STSURL:            stsURLForUniverse(resolvedUniverse),
 			IAMCredentialsURL: iamCredentialsURL,
+			UserAgent:         cfg.embedder.UserAgentSuffix,
 		})
 
 		if scopedPoolEnabled(cfg.scopedSAPool) {
@@ -669,7 +751,7 @@ func buildHandler(
 			if err != nil {
 				return nil, fmt.Errorf("failed to load scoped service account pool: %w", err)
 			}
-			upstreamTransport, err = newScopedPoolTransport(ctx, members, gcpTokens, iamCredentialsURL, nil, inCluster, containerAPIURL)
+			upstreamTransport, err = newScopedPoolTransport(ctx, members, gcpTokens, iamCredentialsURL, nil, inCluster, containerAPIURL, cfg.embedder.UserAgentSuffix)
 			if err != nil {
 				return nil, fmt.Errorf("failed to initialize scoped upstream transport: %w", err)
 			}
@@ -679,6 +761,7 @@ func buildHandler(
 				HostClusterID:   cfg.hostClusterID,
 				TokenSource:     gcpTokens,
 				ContainerAPIURL: containerAPIURL,
+				UserAgent:       cfg.embedder.UserAgentSuffix,
 			})
 			if err != nil {
 				return nil, fmt.Errorf("failed to initialize upstream transport: %w", err)
@@ -702,6 +785,7 @@ func buildHandler(
 		Authenticator:      authn,
 		Authorize:          cfg.embedder.Authorize,
 		ExtraCallerHeaders: callerHeaders,
+		UserAgentSuffix:    cfg.embedder.UserAgentSuffix,
 		Upstream:           upstreamTransport,
 		Policy: k8sapiproxy.Policy{
 			Mode:                     mode,
@@ -709,21 +793,39 @@ func buildHandler(
 			AllowUpgradeSubresources: cfg.allowUpgradeSubresources,
 			DenyStreaming:            cfg.denyStreaming,
 		},
-		DefaultClusterID: defaultClusterID,
-		Cache:            cacheCfg,
-		CallerPartition:  callerPartition,
-		Exclusions:       k8sapiproxy.NewExclusions(cfg.scopeFile, cfg.excludeHostCluster),
-		Holds:            k8sapiproxy.NewHolds(cfg.holdFile, cfg.excludeHostCluster),
-		Logger:           logger,
-		Metrics:          metrics,
-		TracerProvider:   tp,
-		MaxInFlight:      cfg.maxInFlight,
-		CallerLimits:     callerLimits,
+		DefaultClusterID:  defaultClusterID,
+		Cache:             cacheCfg,
+		CallerPartition:   callerPartition,
+		Exclusions:        k8sapiproxy.NewExclusions(cfg.scopeFile, cfg.excludeHostCluster),
+		Holds:             k8sapiproxy.NewHolds(cfg.holdFile, cfg.excludeHostCluster),
+		Logger:            logger,
+		Metrics:           metrics,
+		TracerProvider:    tp,
+		MaxInFlight:       cfg.maxInFlight,
+		CallerLimits:      callerLimits,
+		Streams:           cfg.embedder.Streams,
+		ConnectFailureTTL: connectFailureTTL,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize k8s-api-proxy handler: %w", err)
 	}
+	for _, c := range cfg.embedder.Collectors {
+		if err := metrics.Register(c); err != nil {
+			return nil, fmt.Errorf("failed to register an embedder's metrics collector: %w", err)
+		}
+	}
 	return handler, nil
+}
+
+// connectFailureTTLConfig is the k8sapiproxy.Config.ConnectFailureTTL --connect-failure-ttl
+// asks for: the flag's value, where 0 is off and a positive duration is the window. The
+// library reads a negative value as off too; the binary refuses one, since it is more
+// likely a mistake than a way to say 0.
+func connectFailureTTLConfig(cfg proxyConfig) (time.Duration, error) {
+	if cfg.connectFailureTTL < 0 {
+		return 0, fmt.Errorf("--%s %s is negative", connectFailureTTLFlag, cfg.connectFailureTTL)
+	}
+	return cfg.connectFailureTTL, nil
 }
 
 // callerLimitsFunc is the k8sapiproxy.Config.CallerLimits the flags and the embedder ask

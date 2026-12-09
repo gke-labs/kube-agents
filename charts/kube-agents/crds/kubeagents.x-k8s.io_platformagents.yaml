@@ -1189,9 +1189,9 @@ spec:
                           type: array
                       type: object
                     browserArgs:
-                      description:
-                        BrowserArgs specifies custom command-line arguments
-                        to pass to the agent's browser (e.g. --no-sandbox).
+                      description: |-
+                        BrowserArgs specifies custom command-line arguments to pass to the agent's browser (e.g. --no-sandbox).
+                        The shipped agent image has no browser, so the field has an effect only on an image built with one.
                       items:
                         type: string
                       type: array
@@ -9396,11 +9396,12 @@ spec:
                             the opposite of EventWatcher, and the reason is a dependency rather than
                             caution: the detector reads a Pub/Sub subscription that exists only where the
                             drift-pubsub Terraform module was applied. An install without one that started
-                            the detector anyway would get a process that never exits and never reports a
-                            change — the subscription is not checked at startup, and a pull that fails
-                            because it does not exist is retried for the life of the pod. The pod stays
-                            Ready, so an install left on by accident is indistinguishable from a fleet
-                            nobody has touched.
+                            the detector anyway would get a process that never reports a change — the
+                            subscription is not checked at startup, and a pull that fails because it does
+                            not exist is retried until --first-pull-deadline (ten minutes) passes; the
+                            detector then exits and is restarted, and the third such exit logs the
+                            entrypoint's ALERT. The pod stays Ready, so an install left on by accident is
+                            otherwise indistinguishable from a fleet nobody has touched.
 
                             Setting it is necessary and not sufficient. The detector also needs
                             spec.harness.projectId, .location and .clusterName, because it verifies the
@@ -10501,6 +10502,37 @@ spec:
                                 "(has(self.restartGraceSeconds) ? self.restartGraceSeconds
                                 : 60) >= 2 * (has(self.renewSeconds) ? self.renewSeconds
                                 : 20)"
+                        runClaims:
+                          description: |-
+                            RunClaims has the A2A gateway mint run claims and session turn
+                            credentials (#4685, Track 7): on a person's profile task, who started
+                            the chain and whether the task is that person's own turn; on a
+                            person's own turn on a session pod, a claims-only credential for the
+                            broker. Off when unset or false, which renders the gateway as before.
+                            On, it is refused, with the RunClaims condition saying why, unless the
+                            gateway and broker images are the ones the operator derives or the
+                            install vouches for them.
+
+                            The gateway and the credential-proxy broker must both be at the release
+                            that ends a session turn credential with its turn, or later. Image tags
+                            can't be compared as versions, so the operator turns it on only while
+                            both images are the ones it derives from the operator's own image
+                            (OPERATOR_IMAGE, which must match the image the operator runs; mirrors
+                            included). An image override (A2A_GATEWAY_IMAGE,
+                            CREDENTIAL_PROXY_IMAGE, PLATFORM_AGENT_IMAGE or spec.deployment.image)
+                            counts only when it renders something other than the derived image.
+                            One that does, an OPERATOR_IMAGE that differs from the running image or
+                            is pinned by digest alone, or a running image the operator can't read,
+                            is refused unless the annotation
+                            kubeagents.x-k8s.io/run-claims-images-verified lists both rendered
+                            refs, comma-separated. The RunClaims condition says which applies.
+
+                            Set it once an upgrade has finished rolling out, so no older broker is
+                            still serving, and run pinned image tags: a mutable tag such as :latest
+                            can resolve to an older image on a node. The gateway restarts whenever
+                            the field or the verdict changes, including when an image change flips
+                            the verdict.
+                          type: boolean
                         sessionIdleMinutes:
                           description: |-
                             SessionIdleMinutes is how long a session pod is kept after the last
@@ -10625,8 +10657,11 @@ spec:
                             spare runs without a warm pod (status.effectiveWarmSessions) rather
                             than losing a session, and a new stream is created with room for
                             them. On the platform route, which an unset defaultRoute means, no
-                            warm pod runs and nothing is rendered for one. A change rolls the
-                            gateway on the session route.
+                            warm pod runs and nothing is rendered for one. Once the gateway keeps
+                            no pool (the platform route, 0, or a cap or TASKS with room for none),
+                            its sweep deletes the unclaimed warm pods nothing was sent to, about a
+                            minute after it takes over. A change rolls the gateway on the session
+                            route.
                           maximum: 100
                           minimum: 0
                           type: integer
@@ -11414,11 +11449,12 @@ spec:
                           default: false
                           description: |-
                             AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
-                            Where the A2A gateway serves Teams and tenantId is set, a sender of another organization in a
-                            channel or a group chat is refused. A guest account of the install's tenant is served, and an
-                            Entra object ID listed in allowedUsers admits one outside person.
-                            On the hermes backend the check is on the conversation's tenant, not each sender's, so there
-                            a member of another organization is admitted too.
+                            Where tenantId is set, on either backend, each sender's member record is read in a channel
+                            or a group chat, and a sender whose record names another tenant is refused.
+                            A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a
+                            group chat, with an older credential broker, every sender whose Entra object ID is not in
+                            allowedUsers gets no answer. A guest account of the install's tenant is served, and an Entra
+                            object ID listed in allowedUsers admits one outside person.
                             When false (default), users not listed in allowedUsers are rejected.
                           type: boolean
                         allowedUsers:
@@ -12536,17 +12572,19 @@ spec:
                         agent container reaches on its own would go away:
 
                           - DuckDuckGo web search, which the shared default config turns on for
-                            every profile, and the "browser" toolset, which only the Chat Agent
-                            disables;
+                            every profile, and the "browser" toolset on an image built with a
+                            browser (the agent image ships none, and every profile disables the
+                            toolset);
                           - github.com reached directly from the sandbox, though not the gh and
                             git wrappers, which go through the broker;
                           - nothing in cluster_agent_reconcile.py, which reads its management
                             project from GKE_PROJECT_ID (pinned in the managed .env, beside
                             RECONCILE_PROJECT pinned empty) and asks no metadata server.
 
-                        Those would not be accidental casualties. A headless browser with
-                        unrestricted egress is the exfiltration path, so the capabilities this
-                        would remove are the same ones that make the control worth having. Restore
+                        Those would not be accidental casualties. Unrestricted egress from a
+                        container that searches the web, or drives a browser on an image built
+                        with one, is the exfiltration path, so the capabilities this would
+                        remove are the same ones that make the control worth having. Restore
                         individual destinations with egressAllowlist.extraRules — noting that
                         NetworkPolicy matches addresses, never DNS names, so restoring a hosted
                         service means naming its address ranges.
@@ -13644,7 +13682,7 @@ spec:
                         NegativeFeedbackTotal, PositiveFeedbackTotal, the two autonomous
                         feedback totals and the three inference totals (InputTokensTotal,
                         OutputTokensTotal, SpendMicrosUSDTotal) alone leave it where it was,
-                        and the six proposal readings never move it.
+                        and none of the readings or TopTools move it.
                         Scheduled maintenance jobs that run brokered commands move it too --
                         the Controller Stall Watch cron runs some every 30 minutes by default
                         -- so it marks agent activity of any origin, not human or operator use
@@ -13932,6 +13970,54 @@ spec:
                         InputTokensTotal is. A model LiteLLM has no price for adds nothing here
                         while its tokens still count above. Does not move LastActiveTime. Absent
                         while the served CRD predates it.
+                      format: int64
+                      type: integer
+                    stockoutProposalsAuthored:
+                      description: |-
+                        StockoutProposalsAuthored is the forge's count now of Stockout
+                        Investigator proposals (platform-agent/remediate-stockout-* source
+                        branches; scheduled stockout-prevention fleet-audit branches are not
+                        included) this install authored in its managed repositories across open,
+                        merged and closed: kubeagents_vcs_stockout_proposals summed over state.
+                        Part of the stockout proposals reading, served by the broker alongside
+                        the details reading: absent while the details reading is warming or
+                        stale (older than an hour), against a broker that does not export the
+                        series, after two polls in a row without a reading, and while the served
+                        CRD predates the field. A 0 is a reading. Moves neither LastActiveTime
+                        nor LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsClosed:
+                      description: |-
+                        StockoutProposalsClosed is the forge's count now of this install's
+                        Stockout Investigator proposals closed without a merge as the forge
+                        reports (every closer included, so StockoutProposalsAuthored equals
+                        open plus merged plus closed, unlike RemediationsClosedUnmergedTotal
+                        which excludes install-closed proposals):
+                        kubeagents_vcs_stockout_proposals under state closed. Part of the
+                        stockout proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsMerged:
+                      description: |-
+                        StockoutProposalsMerged is the forge's count now of this install's
+                        Stockout Investigator proposals that are merged:
+                        kubeagents_vcs_stockout_proposals under state merged. Part of the
+                        stockout proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsOpen:
+                      description: |-
+                        StockoutProposalsOpen is the forge's count now of this install's
+                        Stockout Investigator proposals that are open:
+                        kubeagents_vcs_stockout_proposals under state open. Part of the stockout
+                        proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
                       format: int64
                       type: integer
                     toolExecutionsBlockedTotal:

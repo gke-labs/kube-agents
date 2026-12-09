@@ -1,0 +1,295 @@
+name: Image Vulnerability Scan
+
+# Scans each image that an install pulls for known vulnerabilities and for the
+# licenses of its packages, and reports what it finds. It is a report: its job
+# is not a required check, and the release workflow has no step for it, so it
+# stops no merge and no release.
+#
+# The job also stays green when something outside the commit fails: GitHub, a
+# registry, the scanner or its database, or code scanning. The summary then
+# says "not run", "not scanned" or "not sent to code scanning", with the
+# reason, or "Baseline: none"; the log has the reason for that one. A
+# vulnerability, a new one included, gives a warning and no red run.
+#
+# The images are the `first-party` and the `third-party` entries of
+# `images.json` at the tag of the newest release: the first-party images at
+# that tag, the third-party images at the pins that the release shipped with.
+# `scripts/image_scan.py` holds each step, and its header says what a finding,
+# the baseline and an image with no package list are.
+#
+# Each run gives:
+# - code scanning alerts for the Critical and High findings, one analysis for
+#   each image with the category `image-scan/<image>`. When an image leaves
+#   `images.json`, no later run closes the alerts of its category: delete the
+#   analyses of that category then;
+# - the job summary. `PUBLIC_OUTPUT` below says how much of a finding the
+#   summary shows, and if the results are kept as an artifact;
+# - the license part of the summary: the count of each license category for
+#   each image, and each package with a forbidden license, which also gives a
+#   warning. The license list of each image is the artifact
+#   `image-license-lists`, with each value of `PUBLIC_OUTPUT`: the license of a
+#   package in a public image is not a finding about a weakness. Licenses go to
+#   no code scanning analysis and no baseline; the header of the script says
+#   why.
+#
+# One job scans each image in turn (some minutes in total). Two jobs can pass
+# a file only as an artifact, and each person can download an artifact of a
+# public repository; with one job, the artifacts are the license lists and the
+# one that `PUBLIC_OUTPUT` asks for.
+#
+# The baseline is in code scanning: the analyses that the last scheduled or
+# manual run on the default branch uploaded, one for each image. A run reads
+# them before its own upload. The list of analyses does not name the run of an
+# analysis, so the script joins it with the list of the runs of this workflow;
+# the header of `scripts/image_scan.py` has the rule. A `release` run and a
+# run from another branch compare and do not move the baseline. A second
+# attempt of a run does not compare with the upload of its first attempt. A
+# pull request run reads no baseline and says so. If a read fails, the run
+# says that it has no baseline, or it names each image that has an older one
+# or none. The repository holds no list of accepted findings.
+#
+# `release-publish.yml` publishes the GitHub Release with the token of the
+# release App, so the `release` event starts this workflow with no step in the
+# release workflow. That run uses the workflow file and the script of the
+# tagged commit, and scans the release that was published. The daily run reads
+# the vulnerability data of that day for the newest release.
+
+on:
+  schedule:
+    - cron: "23 8 * * *" # Daily, after release-scheduler.yml's 06:17 tick
+  release:
+    types: [published]
+  workflow_dispatch:
+  # A change to the scan runs the scan, so that it is not first tried on `main`.
+  # A pull request run sends nothing to code scanning and reads no baseline.
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/image-scan.yml"
+      - "scripts/image_scan.py"
+
+# A re-push supersedes this pull request's earlier run instead of stacking a
+# second full scan behind it. Runs that are not from a pull request fall back
+# to github.run_id, which is unique, so each sits alone in its own group and
+# none is ever cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # What the summary, the log and the artifacts of a run show. Each person can
+  # read those three for a public repository. With each value, code scanning
+  # gets each Critical and High finding.
+  #   ids           The summary has a count for each image and names each new
+  #                 Critical or High finding. The full results are an artifact.
+  #   ids-with-fix  As `ids`, but the summary names a new finding only if it
+  #                 has a fix. The artifact still names each finding.
+  #   counts        The summary has a count for each image and names no
+  #                 finding. No artifact.
+  #   new-count     The summary has only the count of the new findings. No
+  #                 artifact.
+  # No value makes a finding private: each image is public. With `counts` and
+  # `new-count` the reduced files and the baseline file of a run hold a
+  # SHA-256 of each finding in place of its id; the SHA-256 has no key, so a
+  # person who runs the same scan can turn it back into the image, the id and
+  # the package.
+  # After a change of the value, delete the `image-scan-results` artifacts of
+  # the earlier runs.
+  PUBLIC_OUTPUT: new-count
+  # Dependabot does not see this pin. `trivy convert`, `--image-src` and
+  # `--platform` are the flags a new version must keep. The script reads the
+  # baseline from the SARIF form of this version: the rule id of a result is
+  # the vulnerability id, and its message starts with `Package: <name>`. The
+  # read-back line of a run on the default branch shows a version that
+  # changes that form.
+  TRIVY_VERSION: v0.76.2
+
+jobs:
+  scan:
+    name: Scan the images
+    # No secret is read here, so the guard is by convention, as in codeql.yml:
+    # a fork that syncs `main` inherits the schedule and would spend a scan of
+    # each image every day. On a pull request from a fork `github.repository`
+    # is this repository, so the guard does not skip that run.
+    if: github.repository == 'gke-labs/kube-agents'
+    runs-on: ubuntu-latest
+    # The script starts no scan after 40 minutes, a scan ends at most 40
+    # minutes after it starts, the uploads to code scanning get 5 minutes, and
+    # each read of the baseline gets one minute; this limit is above these, for
+    # a runner that hangs.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      # For the upload to code scanning, and for the read of the baseline.
+      security-events: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # If the download fails, the scan step shows each image as not scanned.
+      - name: Install trivy
+        continue-on-error: true
+        uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+
+      # Each read here is of something outside the commit (GitHub, the tag and
+      # the inventory of a release). If one fails, the step says so in the
+      # summary and the job ends green with no scan: `ok` stays unset.
+      - name: List the images of the release
+        id: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PUBLISHED_RELEASE: ${{ github.event.release.tag_name }}
+        run: |
+          set -uo pipefail
+          not_run() {
+            echo "::warning title=Image vulnerability scan::The scan did not run: $1"
+            {
+              echo "## Image vulnerability scan: not run"
+              echo
+              echo "$1"
+              echo
+              echo "No image was scanned. This is not a result with no finding."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          }
+          mkdir -p "${RUNNER_TEMP}/image-scan"
+          newest="$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName --jq .tagName)" ||
+            not_run "GitHub did not give the newest release."
+          release="${PUBLISHED_RELEASE:-${newest}}"
+          [[ "${release}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+            not_run "The tag of the release does not have the form 1.2.3."
+          git fetch --quiet --depth 1 origin "refs/tags/${release}:refs/tags/${release}" ||
+            not_run "The tag of release ${release} could not be fetched."
+          git show "refs/tags/${release}:images.json" > "${RUNNER_TEMP}/image-scan/images.json" ||
+            not_run "Release ${release} has no images.json."
+          python3 scripts/image_scan.py list --inventory "${RUNNER_TEMP}/image-scan/images.json" --release "${release}" \
+            > "${RUNNER_TEMP}/image-scan/images-to-scan.json" ||
+            not_run "The image list of release ${release} could not be made; the log of this step has the cause."
+
+          # The alerts of the repository are those of the default branch. A
+          # `release` run is at the tag, so it names the default branch and
+          # its newest commit.
+          default_branch="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)" ||
+            not_run "GitHub did not give the default branch."
+          alerts_ref="${GITHUB_REF}"
+          alerts_sha="${GITHUB_SHA}"
+          if [ "${EVENT_NAME}" = "release" ]; then
+            alerts_ref="refs/heads/${default_branch}"
+            alerts_sha="$(git ls-remote origin "${alerts_ref}" | cut -f1)" || alerts_sha=""
+          fi
+          # Only a scan of the newest release, for the default branch, changes
+          # the alerts. A pull request, a run from another branch and a patch
+          # of an older release line get the report only.
+          record=false
+          if [ "${EVENT_NAME}" != "pull_request" ] && [ "${release}" = "${newest}" ] &&
+            [ "${alerts_ref}" = "refs/heads/${default_branch}" ]; then
+            if [ -n "${alerts_sha}" ]; then
+              record=true
+            else
+              # A `release` run that could not read that commit still scans.
+              echo "::warning title=Image vulnerability scan::The findings of this run were not sent to code scanning"
+              {
+                echo "## Image vulnerability scan: not sent to code scanning"
+                echo
+                echo "The newest commit of the default branch could not be read."
+                echo "This run sent no finding to code scanning. Its report follows."
+                echo
+              } >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          fi
+          {
+            echo "ok=true"
+            echo "release=${release}"
+            echo "record=${record}"
+            echo "alerts_ref=${alerts_ref}"
+            echo "alerts_sha=${alerts_sha}"
+            echo "baseline_ref=refs/heads/${default_branch}"
+          } >> "${GITHUB_OUTPUT}"
+
+      # Before the upload of this run: after it, the newest analyses can be
+      # those of this run, and each count of new findings is then zero.
+      # GitHub is outside the commit: a read that fails gives a smaller
+      # baseline (none for the run, or an older one or none for an image) and
+      # a line in the log, and the step ends green. A pull request run has no
+      # baseline.
+      - name: Read the baseline from code scanning
+        if: steps.images.outputs.ok == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASELINE_REF: ${{ steps.images.outputs.baseline_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 scripts/image_scan.py baseline \
+            --images "${RUNNER_TEMP}/image-scan/images-to-scan.json" \
+            --repository "${GITHUB_REPOSITORY}" --ref "${BASELINE_REF}" \
+            --public-output "${PUBLIC_OUTPUT}" --event "${EVENT_NAME}" \
+            --out "${RUNNER_TEMP}/image-scan/baseline.json"
+
+      - name: Scan each image
+        if: steps.images.outputs.ok == 'true'
+        run: |
+          python3 scripts/image_scan.py scan --images "${RUNNER_TEMP}/image-scan/images-to-scan.json" \
+            --work "${RUNNER_TEMP}/image-scan" --public-output "${PUBLIC_OUTPUT}"
+
+      # The upload of a scheduled or a manual run is the baseline of the next
+      # run. The step reads each analysis back and compares it with the result
+      # of the scan.
+      - name: Send the Critical and High findings to code scanning
+        if: steps.images.outputs.ok == 'true' && steps.images.outputs.record == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALERTS_REF: ${{ steps.images.outputs.alerts_ref }}
+          ALERTS_SHA: ${{ steps.images.outputs.alerts_sha }}
+        run: |
+          python3 scripts/image_scan.py upload --work "${RUNNER_TEMP}/image-scan" \
+            --repository "${GITHUB_REPOSITORY}" --ref "${ALERTS_REF}" --sha "${ALERTS_SHA}" \
+            --public-output "${PUBLIC_OUTPUT}"
+
+      - name: Write the report
+        id: report
+        if: steps.images.outputs.ok == 'true'
+        env:
+          RELEASE: ${{ steps.images.outputs.release }}
+        run: |
+          python3 scripts/image_scan.py report \
+            --images "${RUNNER_TEMP}/image-scan/images-to-scan.json" \
+            --work "${RUNNER_TEMP}/image-scan" \
+            --release "${RELEASE}" \
+            --public-output "${PUBLIC_OUTPUT}" \
+            --baseline "${RUNNER_TEMP}/image-scan/baseline.json" \
+            --summary "${GITHUB_STEP_SUMMARY}"
+
+      # Only with the two values of PUBLIC_OUTPUT that name findings: this
+      # artifact names each finding of each image.
+      - name: Keep the full results
+        if: steps.images.outputs.ok == 'true' && (env.PUBLIC_OUTPUT == 'ids' || env.PUBLIC_OUTPUT == 'ids-with-fix')
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-scan-results
+          path: |
+            ${{ runner.temp }}/image-scan/scan/
+            ${{ runner.temp }}/image-scan/sarif/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30
+
+      # With each value of PUBLIC_OUTPUT: it names licenses, not findings.
+      - name: Keep the license lists
+        if: steps.images.outputs.ok == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-license-lists
+          path: ${{ runner.temp }}/image-scan/licenses/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 30

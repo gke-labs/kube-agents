@@ -1065,3 +1065,49 @@ func TestAClaimReleasesTheTurnsCapHold(t *testing.T) {
 		t.Fatalf("the turn's cap hold outlived its claim (%d held), so the cap counts the conversation twice", len(holds))
 	}
 }
+
+// #8101: a gateway with no pool deletes the unclaimed warm pods an earlier
+// gateway's pool left, on its sweep, rather than leaving each to wait out
+// its idle exit. The route back to platform is the case that found it, and
+// a session route with warmSessions at 0 is the same. A claimed pod, a pod
+// something was published to, and one already going are left alone, and a
+// gateway that keeps a pool leaves its own pods to its pool.
+func TestAGatewayWithNoPoolSweepsTheWarmPodsAnEarlierPoolLeft(t *testing.T) {
+	const idle, claimed, used, going = "chat-otter-widle", "chat-otter-wclaimed", "chat-otter-wused", "chat-otter-wgoing"
+	for _, tc := range []struct {
+		name  string
+		start func(t *testing.T) (*rig, *fakeSpawner)
+		swept bool
+	}{
+		{"the platform route", func(t *testing.T) (*rig, *fakeSpawner) {
+			return startRigWithSpawnerCap(t, "platform", 4, warmOn(0, 4))
+		}, true},
+		{"the platform route with a warm count left set", func(t *testing.T) (*rig, *fakeSpawner) {
+			return startRigWithSpawnerCap(t, "platform", 4, warmOn(1, 4))
+		}, true},
+		{"the session route with warmSessions 0", startReuseRig, true},
+		{"the session route keeping a pool", startWarmRig, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, spawn := tc.start(t)
+			ctx := context.Background()
+			if err := r.g.reg.ClaimWarmPod(ctx, claimed, "discord:g1/t-claimed"); err != nil {
+				t.Fatal(err)
+			}
+			publishTaskTo(t, r, used, "task-lost-claim")
+			gone := readyWarm(going)
+			gone.Gone = true
+			spawn.setWarm(readyWarm(idle), readyWarm(claimed), readyWarm(used), gone)
+			r.g.sweepOnce(ctx)
+			deleted := spawn.deleted()
+			if got := slices.Contains(deleted, idle); got != tc.swept {
+				t.Fatalf("idle warm pod deleted = %v, want %v (deleted %v)", got, tc.swept, deleted)
+			}
+			for _, kept := range []string{claimed, used, going} {
+				if slices.Contains(deleted, kept) {
+					t.Errorf("the sweep deleted %s (deleted %v)", kept, deleted)
+				}
+			}
+		})
+	}
+}

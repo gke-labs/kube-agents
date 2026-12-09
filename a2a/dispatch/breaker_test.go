@@ -321,7 +321,7 @@ func TestAStoppedTaskEndingOnItsOwnLeavesTheBreakerAsItWas(t *testing.T) {
 		"worker dies": {func(w *fakeWorker) { w.kill() }, 3600, 0, true},
 		// The defaults' order: the grace (30s) ends before the lease (90s)
 		// would, so the silence is counted when the grace ends.
-		"worker dies, grace before the lease": {func(w *fakeWorker) { w.kill() }, 2, 6, true},
+		"worker dies, grace before the lease": {func(w *fakeWorker) { w.kill() }, 3, 9, true},
 	} {
 		end := c.end
 		t.Run(name, func(t *testing.T) {
@@ -346,18 +346,23 @@ func TestAStoppedTaskEndingOnItsOwnLeavesTheBreakerAsItWas(t *testing.T) {
 			}
 			ti.pool.Set("tse", "read", "tse-1")
 			b.submit("tse", "read", lib.SubmitKindTop, "task-probe")
-			waitFor(t, 15*time.Second, "the probe running", func() bool { return probe.startedTask("task-probe") })
-			epoch := d.breakers.epoch("tse", "read")
+			var h *holding
+			var epoch int
+			waitFor(t, 15*time.Second, "the probe running", func() bool {
+				if !probe.startedTask("task-probe") {
+					return false
+				}
+				epoch = d.breakers.epoch("tse", "read")
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				h = d.active[holdKey{"tse", "read", lib.SubmitKindTop, "task-probe"}]
+				return h != nil && epoch > 0 && h.probe == epoch && h.stopc != nil
+			})
 			b.stop("tse", "task-probe")
 			waitFor(t, 5*time.Second, "the stop heard", func() bool {
 				d.mu.Lock()
 				defer d.mu.Unlock()
-				for _, h := range d.active {
-					if h.taskID == "task-probe" {
-						return h.stopRequested
-					}
-				}
-				return false
+				return h.stopRequested && len(h.stopc) == 0
 			})
 			end(probe)
 			waitFor(t, 20*time.Second, "task-probe settled", func() bool {

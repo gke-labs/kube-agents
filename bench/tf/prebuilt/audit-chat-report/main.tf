@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# The scenario driver for two cases: run one scheduled fleet audit for real.
-# bench/tasks/fleet-audit-chat-report-is-the-report reads what the chat relay
-# stored for the run's report, which is what the channel got;
-# bench/tasks/fleet-audit-scheduled-run-files-the-finding reads the report the
-# run stored on the install.
+# The scenario driver for the cases that run one scheduled fleet audit for
+# real. bench/tasks/fleet-audit-chat-report-is-the-report reads what the chat
+# relay stored for the run's report, which is what the channel got;
+# bench/tasks/fleet-audit-scheduled-run-files-the-finding (compliance-audit)
+# and the other bench/tasks/fleet-audit-scheduled-*-run-files-the-finding
+# cases (one audit job each, its `audit_job`) read the report the run stored
+# on the install.
 #
 # The run must be a full one that speaks: a silent run sends the channel
 # nothing to grade, and a run closed from a stored document reports what an

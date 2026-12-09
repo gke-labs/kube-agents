@@ -2355,16 +2355,19 @@ def make_server(
                 )
                 return
             try:
-                rendered = render_chart_archive(
-                    archive_bytes,
-                    chart_dir=chart_dir_val,
-                    values_files=values_val,
-                    release_name=release_val,
-                    namespace=ns_val,
-                    helm_bin=helm_bin,
-                    timeout_seconds=valid_timeout,
-                    tmp_root=tmp_root,
-                )
+                try:
+                    rendered = render_chart_archive(
+                        archive_bytes,
+                        chart_dir=chart_dir_val,
+                        values_files=values_val,
+                        release_name=release_val,
+                        namespace=ns_val,
+                        helm_bin=helm_bin,
+                        timeout_seconds=valid_timeout,
+                        tmp_root=tmp_root,
+                    )
+                finally:
+                    render_gate.release()
                 self._send_json(HTTPStatus.OK, {"ok": True, "rendered": rendered})
             except RenderValidationError as exc:
                 self._send_json(
@@ -2377,8 +2380,6 @@ def make_server(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
                     {"ok": False, "error": "internal render error"},
                 )
-            finally:
-                render_gate.release()
 
     class _HardenedThreadingHTTPServer(ThreadingHTTPServer):
         daemon_threads = True

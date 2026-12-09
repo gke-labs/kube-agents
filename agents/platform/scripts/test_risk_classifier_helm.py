@@ -37,6 +37,13 @@ from risk_classifier import (
 )
 from risk_classifier.helm import HELM_RENDERER_URL_ENV, _validate_renderer_url
 
+_HOLD_SERVER_TIMEOUT_SECONDS = 10.0
+_HOLD_READ_TIMEOUT_SECONDS = 5.0
+_HOLD_ENTER_TIMEOUT_SECONDS = 5.0
+_HOLD_JOIN_TIMEOUT_SECONDS = 10.0
+_HOLD_POLL_INTERVAL_SECONDS = 0.01
+_SEQUENTIAL_RENDER_COUNT = 2
+
 _FAKE_HELM_SCRIPT = """#!/usr/bin/env python3
 import os, sys, yaml
 from pathlib import Path
@@ -91,6 +98,15 @@ for vp in values_paths:
 if merged.get("sleepSeconds"):
     import time
     time.sleep(float(merged["sleepSeconds"]))
+if merged.get("holdEnteredFile"):
+    import time
+    Path(merged["holdEnteredFile"]).write_text("1", encoding="utf-8")
+    release_file = merged.get("holdReleaseFile")
+    if release_file:
+        release_path = Path(release_file)
+        deadline = time.monotonic() + 10.0
+        while not release_path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.01)
 if merged.get("bombBytes"):
     sys.stdout.write("a" * int(merged["bombBytes"]))
     sys.exit(0)
@@ -1127,46 +1143,88 @@ class HelmSecurityRegressionTests(unittest.TestCase):
                     self.assertEqual(ok_resp.status, 200)
             finally:
                 stalled.close()
-
-            # Concurrency saturation during active render returns 503.
-            slow_tar = _make_tar(
-                {
-                    "chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n",
-                    "chart/values.yaml": b"sleepSeconds: 0.8\n",
-                }
-            )
-            slow_body = json.dumps(
-                {"archive_b64": base64.b64encode(slow_tar).decode("ascii"), "chart_dir": "chart"}
-            ).encode("utf-8")
-            holder_status: list[int] = []
-
-            def _hold() -> None:
-                r = urllib.request.Request(
-                    f"http://127.0.0.1:{srv1.server_port}/v1/render",
-                    data=slow_body,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(r, timeout=5.0) as resp:
-                    holder_status.append(resp.status)
-
-            ht = threading.Thread(target=_hold, daemon=True)
-            ht.start()
-            time.sleep(0.15)
-            r2 = urllib.request.Request(
-                f"http://127.0.0.1:{srv1.server_port}/v1/render",
-                data=slow_body,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx503:
-                urllib.request.urlopen(r2, timeout=3.0)
-            self.assertEqual(ctx503.exception.code, 503)
-            ht.join(timeout=3.0)
-            self.assertEqual(holder_status, [200])
         finally:
             srv1.shutdown()
             srv1.server_close()
+
+        # Concurrency saturation during active render returns 503.
+        srv2 = hrs.make_server(
+            "127.0.0.1",
+            0,
+            helm_bin=self.fake_helm,
+            timeout_seconds=_HOLD_SERVER_TIMEOUT_SECONDS,
+            request_read_timeout_seconds=_HOLD_READ_TIMEOUT_SECONDS,
+            max_concurrent=1,
+        )
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        hold_entered_file = self.td / "hold.entered"
+        hold_release_file = self.td / "hold.release"
+        hold_tar = _make_tar(
+            {
+                "chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n",
+                "chart/values.yaml": (
+                    f"holdEnteredFile: {json.dumps(str(hold_entered_file))}\n"
+                    f"holdReleaseFile: {json.dumps(str(hold_release_file))}\n"
+                ).encode("utf-8"),
+            }
+        )
+        hold_body = json.dumps(
+            {"archive_b64": base64.b64encode(hold_tar).decode("ascii"), "chart_dir": "chart"}
+        ).encode("utf-8")
+        holder_status: list[int] = []
+
+        def _hold() -> None:
+            r = urllib.request.Request(
+                f"http://127.0.0.1:{srv2.server_port}/v1/render",
+                data=hold_body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(r, timeout=_HOLD_JOIN_TIMEOUT_SECONDS) as resp:
+                holder_status.append(resp.status)
+
+        ht = threading.Thread(target=_hold, daemon=True)
+        try:
+            ht.start()
+            try:
+                wait_deadline = time.monotonic() + _HOLD_ENTER_TIMEOUT_SECONDS
+                while not hold_entered_file.is_file() and ht.is_alive() and time.monotonic() < wait_deadline:
+                    time.sleep(_HOLD_POLL_INTERVAL_SECONDS)
+                self.assertTrue(hold_entered_file.is_file(), "holder render did not enter fake-helm before timeout")
+                r2 = urllib.request.Request(
+                    f"http://127.0.0.1:{srv2.server_port}/v1/render",
+                    data=hold_body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx503:
+                    urllib.request.urlopen(r2, timeout=_HOLD_READ_TIMEOUT_SECONDS)
+                self.assertEqual(ctx503.exception.code, 503)
+            finally:
+                hold_release_file.write_text("1", encoding="utf-8")
+            ht.join(timeout=_HOLD_JOIN_TIMEOUT_SECONDS)
+            self.assertFalse(ht.is_alive(), "holder render thread did not finish after release")
+            self.assertEqual(holder_status, [200])
+
+            # Back-to-back renders on a single-slot server succeed because the slot
+            # is released before sending the HTTP response.
+            ok_tar = _make_tar({"chart/Chart.yaml": b"apiVersion: v2\nname: app\nversion: 0.1.0\n"})
+            seq_body = json.dumps(
+                {"archive_b64": base64.b64encode(ok_tar).decode("ascii"), "chart_dir": "chart"}
+            ).encode("utf-8")
+            for _ in range(_SEQUENTIAL_RENDER_COUNT):
+                seq_req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv2.server_port}/v1/render",
+                    data=seq_body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(seq_req, timeout=_HOLD_READ_TIMEOUT_SECONDS) as seq_resp:
+                    self.assertEqual(seq_resp.status, 200)
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
 
     def test_client_url_validation_ignores_proxy_refuses_redirects_and_handles_bad_status(self) -> None:
         # Empty userinfo & embedded CR/LF/TAB rejected.

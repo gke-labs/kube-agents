@@ -17,11 +17,13 @@ import (
 // When core-agent-harness successfully loads a persona skill (load_skill or
 // load_skill_resource), it writes the skill name synchronously to the
 // per-task/per-session file named by EnvActiveSkillFile. Outbound callers in
-// the same pod (worker-adapter mcp-relay and credential_proxy_client.py for
-// gcloud) read that file on every request and append standard
-// agent-skills/1.0 (skill:<name>) attribution tokens. The file sits beside the
-// pod's task/turn credential file (outside the model's writable workdir) and is
-// cleared at start and teardown so stale attribution never leaks across tasks.
+// the same pod (worker-adapter mcp-relay, KubeProxyLoopback for kubectl, and
+// credential_proxy_client.py for gcloud) read that file on every request and
+// append standard agent-skills/1.0 (skill:<name>) attribution tokens. The file sits beside the
+// pod's task/turn credential file (on the task-token tmpfs off /scratch;
+// spoofing by same-UID tool children is possible and harmless because
+// attribution is metrics-only) and is cleared at start and teardown so stale
+// attribution never leaks across tasks.
 const (
 	// EnvActiveSkillFile names the file holding the currently active skill for
 	// the running task or session. Matches credential_proxy_client.py
@@ -62,8 +64,8 @@ func ValidActiveSkill(name string) (string, bool) {
 }
 
 // ActiveSkillPathForTokenFile places ActiveSkillFileName beside tokenFile's
-// directory (the pod's tmpfs task-token mount, outside the model's writable
-// workdir). Returns "" when tokenFile is empty.
+// directory (the pod's tmpfs task-token mount, off /scratch). Returns "" when
+// tokenFile is empty.
 func ActiveSkillPathForTokenFile(tokenFile string) string {
 	if tokenFile == "" {
 		return ""
@@ -114,7 +116,8 @@ func verifyParentNotSymlink(path string) error {
 }
 
 // WriteActiveSkill atomically writes skill to path (mode 0600) so concurrent
-// readers in mcp-relay or credential_proxy_client never observe a partial write.
+// readers in mcp-relay, KubeProxyLoopback, or credential_proxy_client never
+// observe a partial write.
 // Refuses symlinks on the parent directory and replaces any symlink at path via
 // rename.
 func WriteActiveSkill(path, skill string) error {

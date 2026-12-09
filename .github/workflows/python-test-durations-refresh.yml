@@ -1,0 +1,173 @@
+name: Refresh Python Test Durations
+
+# Re-records scripts/python_test_durations.tsv, the file python-tests.yml splits
+# the Python test sweep into shards by, and opens an issue that holds the new
+# file when the new durations move the slowest shard past the margin. It runs each week and
+# when a person starts it. Without it a person
+# refreshes the file by hand, and nothing shows when the file is stale.
+#
+# Two jobs, so that the token that can write an issue never sits beside the
+# code that reads downloaded logs:
+#
+#   record      reads the shard jobs' logs of the last green push runs on main
+#               and writes the file (`make python-test-durations-refresh`),
+#               then asks whether the change is past the margin (`make
+#               python-test-durations-compare`). It holds the workflow's own
+#               token with read scopes only, and hands the file on as an
+#               artifact.
+#   open-issue  runs only on `refresh=true`. It holds the workflow's own token
+#               with `issues: write` and runs
+#               scripts/open_python_test_durations_issue.sh, which takes the one
+#               file from a directory outside the checkout, checks it line by
+#               line, asks the same question again, and opens or rewrites one
+#               issue that holds the file, assigned to the contributor robot.
+#
+# The workflow pushes nothing and mints no App token. The assignee opens the
+# pull request, which goes through review and the merge queue like any other.
+# The Makefile's comment above the two targets, and the two scripts'
+# docstrings, have the rules and the margin.
+
+on:
+  schedule:
+    # Mondays, 07:43 UTC: the issue is there at the start of the week.
+    - cron: "43 7 * * 1"
+  # By hand, after a change that moves many files' times.
+  workflow_dispatch:
+
+# One refresh at a time: two would write the same issue.
+concurrency:
+  group: python-test-durations-refresh
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  record:
+    name: Re-record the durations
+    # A fork inherits the cron but not main's runs. The
+    # file is main's, so a dispatch from another branch has nothing to compare.
+    if: github.repository == 'gke-labs/kube-agents' && github.ref == 'refs/heads/main'
+    # The shard job's runner in python-tests.yml, so that `nproc` here is the
+    # number of workers a shard has (tests/test_open_python_test_durations_issue.py).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      # `gh run list` and `gh run view --log` on python-tests.yml's runs.
+      actions: read
+    outputs:
+      refresh: ${{ steps.compare.outputs.refresh }}
+      workers: ${{ steps.compare.outputs.workers }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner's own python3: both scripts use the standard library only.
+      #
+      # The target fails, and writes nothing, when fewer green runs with the
+      # workflow's number of shards exist than it takes the median of: the
+      # week after the shard count changes, for one. The job then fails, the
+      # issue job does not start, and the summary carries the target's
+      # last lines, which say how many runs counted.
+      - name: Re-record the durations file from main's shard logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REFRESH_LOG: ${{ runner.temp }}/python-test-durations-refresh.log
+        run: |
+          status=0
+          make python-test-durations-refresh >"$REFRESH_LOG" 2>&1 || status=$?
+          cat "$REFRESH_LOG"
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "The durations file was not re-recorded, and no issue was opened:"
+              echo '```'
+              tail -n 5 "$REFRESH_LOG"
+              echo '```'
+            } >>"$GITHUB_STEP_SUMMARY"
+            echo "::error::make python-test-durations-refresh failed; the run's summary has its last lines."
+            exit "$status"
+          fi
+
+      # No token: the comparison reads the checkout and the file alone. It
+      # predicts for this runner's cores, which are a shard job's, and hands
+      # the number on so the issue job asks about the same workers.
+      - name: Compare the split before and after
+        id: compare
+        run: |
+          workers="$(nproc)"
+          report="$(make --no-print-directory python-test-durations-compare PYTHON_TEST_CI_JOBS="$workers")"
+          printf '%s\n' "$report"
+          {
+            echo '```'
+            printf '%s\n' "$report"
+            echo '```'
+            echo "Predicted sweep seconds from the recorded medians; a job's step takes longer, because it also joins and reports the coverage, and one run can sit tens of seconds off."
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "workers=$workers" >>"$GITHUB_OUTPUT"
+          answer="$(printf '%s\n' "$report" | tail -n 1)"
+          case "$answer" in
+            refresh=true | refresh=false) echo "$answer" >>"$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::make python-test-durations-compare ended with neither refresh=true nor refresh=false."
+              exit 1
+              ;;
+          esac
+
+      - name: Hand the re-recorded file to the issue job
+        if: steps.compare.outputs.refresh == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-test-durations
+          path: scripts/python_test_durations.tsv
+          if-no-files-found: error
+          retention-days: 7
+
+  open-issue:
+    name: Open the Durations Issue
+    needs: record
+    # The guard is on this job too, not trusted to cascade through `needs`.
+    if: |
+      github.repository == 'gke-labs/kube-agents' &&
+      github.ref == 'refs/heads/main' &&
+      needs.record.outputs.refresh == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # check out the code
+      issues: write # open or rewrite the one durations issue, and assign it
+    steps:
+      # The commit the record job compared with, so the comparison here reads
+      # the file that comparison read.
+      - name: Checkout the commit the durations were compared with
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          # Nothing the script runs (the file check, the comparison) can read
+          # the token from .git/config.
+          persist-credentials: false
+
+      # Outside the checkout: an artifact unpacked into scripts/ could replace
+      # the script the next step runs, or a file it calls. The script takes
+      # one regular file of one name from this directory and nothing else.
+      - name: Download the re-recorded file
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-test-durations
+          path: ${{ runner.temp }}/python-test-durations
+
+      - name: Open or rewrite the issue
+        env:
+          # The workflow's own token, with this job's scopes: it writes issues
+          # and nothing else. The script hands it to `gh` alone.
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ARTIFACT_DIR: ${{ runner.temp }}/python-test-durations
+          # The workers the record job's comparison predicted for, so both
+          # jobs ask about one number whatever this runner has; make reads it
+          # from the environment in place of the Makefile's own number, and
+          # the script refuses a value that is not a count.
+          PYTHON_TEST_CI_JOBS: ${{ needs.record.outputs.workers }}
+        run: ./scripts/open_python_test_durations_issue.sh "$ARTIFACT_DIR"

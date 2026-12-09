@@ -145,11 +145,12 @@ _A2A_MCP = "a2aMcp"
 _A2A_PROVISION = "a2aProvision"
 _A2A_KV_COMPACT = "a2aKvCompact"
 _HERMES_BRIDGE = "hermesBridge"
-# The agent container's resources, which the operator copies onto the bridge under
-# A2A_BRIDGE_EXECUTOR=cli with no A2A_BRIDGE_RESOURCES (a2aRenderedBridgeResources). The
-# preflight counts the bridge at no less than this whenever operator.extraEnv sets either
-# variable, in any form.
-_HERMES_BRIDGE_CLI = "hermesBridgeCli"
+# The agent container's resources. The preflight counts the bridge at no less than this
+# whenever operator.extraEnv sets A2A_BRIDGE_RESOURCES, in any form: it does not
+# re-implement the operator's reader (a2aRenderedBridgeResources), so an override it cannot
+# read, such as one given by valueFrom, is counted at this stand-in rather than at the
+# default it may exceed.
+_HERMES_BRIDGE_OVERRIDE_FLOOR = "hermesBridgeOverrideFloor"
 _A2A_NATS_WORKLOAD = "platformagent-a2a-nats"
 _BRIDGE_CONTAINER = "hermes-bridge"
 # The provisioning Job's name carries a hash of the bus config it provisions, so it is
@@ -952,7 +953,7 @@ def _extract(golden: pathlib.Path) -> dict:
             _BASE: _workload_entry(agent_pod_base, pods=1),
             _DASHBOARD: _workload_entry([gateway_containers[_DASHBOARD_CONTAINER]], pods=0),
             _HERMES_BRIDGE: _workload_entry([gateway_containers[_BRIDGE_CONTAINER]], pods=0),
-            _HERMES_BRIDGE_CLI: _workload_entry([gateway_containers[_AGENT_CONTAINER]], pods=0),
+            _HERMES_BRIDGE_OVERRIDE_FLOOR: _workload_entry([gateway_containers[_AGENT_CONTAINER]], pods=0),
         },
         _SHELL_SANDBOX: _workload_entry(
             [shell_containers[_SHELL_CONTAINER]], pods=1, replicas=shell_replicas

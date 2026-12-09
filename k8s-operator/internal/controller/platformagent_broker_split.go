@@ -426,10 +426,10 @@ func projectsWatcherToken(v corev1.Volume) bool {
 const credentialBrokerPodReadComponent = "credential-proxy-pod-read" // #nosec G101 -- a label value naming the Role, not a credential
 
 // credentialBrokerPodReadName names the broker's pod-read Role and RoleBinding,
-// the same in every namespace they are rendered in. Not prefixed "kubeagents":
-// cleanupAgentRBAC's sweep of the agent namespace reaps RoleBindings with that
-// prefix bound to the broker's ServiceAccount, and also spares this name by
-// itself for an agent whose own name carries the prefix.
+// the same in every namespace they are rendered in. cleanupAgentRBAC's sweep of
+// the agent namespace reaps only this agent's kubeagents:<role>:<namespace>:<name>
+// bindings (agentRBACName), which this name never is, and it also spares this
+// name by itself.
 func credentialBrokerPodReadName(agent *agentv1alpha1.PlatformAgent) string {
 	return credentialBrokerName(agent) + "-pod-read"
 }

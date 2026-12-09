@@ -15,8 +15,10 @@
 # The deployer drops an injected variable this stack does not declare and
 # raises on a task.yaml variable it does not declare, so this file and the
 # `variables:` of each task on this stack are held together:
-# bench/tasks/fleet-audit-chat-report-is-the-report/task.yaml and
-# bench/tasks/fleet-audit-scheduled-run-files-the-finding/task.yaml.
+# bench/tasks/fleet-audit-chat-report-is-the-report/task.yaml,
+# bench/tasks/fleet-audit-scheduled-run-files-the-finding/task.yaml and the
+# other bench/tasks/fleet-audit-scheduled-*-run-files-the-finding/task.yaml
+# cases.
 
 variable "host_cluster_name" {
   type        = string

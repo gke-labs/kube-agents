@@ -2,15 +2,19 @@ import { describe, expect, it } from "vitest";
 import {
   SPEND_EMPTY_REASON,
   SPEND_NONE,
+  SPEND_OTHER_AGENTS,
+  SPEND_PLATFORM_AGENT,
+  fmtAgentSpend,
   fmtCost,
   fmtTokens,
   fmtUsage,
+  spendByAgent,
   spendOf,
   spendTile,
   taskSpend,
 } from "./derive.ts";
-import { initialState, type TaskView, type UiState } from "./model.ts";
-import { usageOf, usageParts, usageTotal } from "./protocol.ts";
+import { initialState, reduce, type AgentView, type TaskView, type UiState } from "./model.ts";
+import { parseSubject, usageOf, usageParts, usageTotal, type Envelope } from "./protocol.ts";
 
 const NOW = 1_000_000_000;
 
@@ -191,5 +195,93 @@ describe("spend totals", () => {
     );
     expect(timed.text).toBe("1m 5s");
     expect(timed.title).toBe("2 tasks reported usage: 1m 5s");
+  });
+});
+
+describe("spend by agent", () => {
+  /** Agent records keyed by session: a profile's card, and a profile worker, which answers under the profile's own name. */
+  function agents(...views: AgentView[]): UiState["agents"] {
+    return new Map(views.map((a) => [a.session, a]));
+  }
+  const card = (profile: string): AgentView => ({ session: profile, agentType: "profile", profile, status: "idle" });
+
+  it("splits the reporting tasks by the agent each was for, and the rows sum to the total", () => {
+    const state: UiState = {
+      ...withTasks(
+        task("p1", { usage: { inputTokens: 100, outputTokens: 10 } }),
+        task("f1", { addressee: "finops", usage: { inputTokens: 1000, outputTokens: 50, costUsd: 0.25 } }),
+        task("f2", { addressee: "finops", usage: { inputTokens: 500, outputTokens: 50 } }),
+        task("c1", { addressee: "cluster", usage: { costUsd: 0.5 } }),
+        task("s1", { addressee: "chat-marten-f2ae91f0", usage: { inputTokens: 40, outputTokens: 4, costUsd: 0.01 } }),
+        task("s2", { addressee: "chat-puffin-13a67f34", usage: { durationMs: 300 } }),
+        task("quiet", { addressee: "finops" }),
+      ),
+      agents: agents(card("finops"), { session: "cluster", agentType: "claude-code", profile: "cluster", status: "active" }),
+    };
+    const rows = spendByAgent(state);
+    // The platform agent, then profiles by name (one known by its card, one
+    // by a worker's record), then every other addressee in one row.
+    expect(rows.map((r) => r.agent)).toEqual([SPEND_PLATFORM_AGENT, "cluster", "finops", SPEND_OTHER_AGENTS]);
+    expect(rows.map((r) => r.spend.reported)).toEqual([1, 1, 2, 2]);
+    expect(rows[2].spend).toMatchObject({ priced: 1, counted: 2, total: { inputTokens: 1500, outputTokens: 100, costUsd: 0.25 } });
+    const all = spendOf(state);
+    expect(rows.reduce((n, r) => n + r.spend.reported, 0)).toBe(all.reported);
+    expect(rows.reduce((n, r) => n + (r.spend.total?.inputTokens ?? 0), 0)).toBe(all.total!.inputTokens);
+    expect(rows.reduce((n, r) => n + (r.spend.total?.costUsd ?? 0), 0)).toBeCloseTo(all.total!.costUsd!);
+  });
+
+  it("reads the split from the envelopes each executor publishes", () => {
+    // What is on the wire: the bridge answers for platform as profile
+    // `platform`, a profile worker under its profile's name, and a session pod
+    // under its own session name with the session persona's profile, `chat`.
+    const turns: [string, Envelope["from"], number][] = [
+      ["platform", { session: "platform-bridge", agentType: "hermes-bridge", profile: "platform" }, 100],
+      ["finops", { session: "finops", agentType: "claude-code", profile: "finops" }, 2000],
+      ["chat-marten-f2ae91f0", { session: "chat-marten-f2ae91f0", agentType: "claude-code", profile: "chat" }, 30],
+    ];
+    let state: UiState = initialState;
+    turns.forEach(([addressee, from, inputTokens], i) => {
+      const taskId = `task-${i}`;
+      const env: Envelope = {
+        protocol: "a2a-jetstream/0.4",
+        envelopeId: `env-usage-${i}`,
+        correlationId: `corr-${i}`,
+        ts: "2026-08-31T12:00:00Z",
+        kind: "artifact-update",
+        taskId,
+        contextId: "ctx",
+        from,
+        payload: { taskId, contextId: "ctx", artifact: { artifactId: "art-usage", name: "usage", parts: [{ kind: "data", data: { inputTokens } }] } },
+      };
+      state = reduce(state, { type: "envelope", env, subject: parseSubject(`a2a.tasks.${addressee}.${taskId}.events`), live: true, at: NOW });
+    });
+    expect(spendByAgent(state).map((r) => [r.agent, r.spend.total?.inputTokens])).toEqual([
+      [SPEND_PLATFORM_AGENT, 100],
+      ["finops", 2000],
+      [SPEND_OTHER_AGENTS, 30],
+    ]);
+  });
+
+  it("files a task for a profile the page has not seen with the rest, and gives a silent agent no row", () => {
+    const state = withTasks(task("x", { addressee: "finops", usage: { inputTokens: 5 } }), task("p", { addressee: "platform" }));
+    expect(spendByAgent(state).map((r) => r.agent)).toEqual([SPEND_OTHER_AGENTS]);
+    expect(spendByAgent(withTasks(task("p")))).toEqual([]);
+  });
+
+  it("puts an agent's tokens, cost and coverage on one line", () => {
+    const state: UiState = {
+      ...withTasks(
+        task("f1", { addressee: "finops", usage: { inputTokens: 1000, outputTokens: 50, costUsd: 0.25 } }),
+        task("f2", { addressee: "finops", usage: { inputTokens: 500, outputTokens: 50 } }),
+        task("p1", { usage: { durationMs: 2000 } }),
+        task("p2", { usage: { costUsd: 1 } }),
+      ),
+      agents: agents(card("finops")),
+    };
+    const [platform, finops] = spendByAgent(state);
+    expect(fmtAgentSpend(finops.spend)).toBe("1.5k in / 100 out, $0.2500 over 1 of 2 tasks (2 tasks)");
+    expect(fmtAgentSpend(platform.spend)).toBe("$1.00 over 1 of 2 tasks (2 tasks)");
+    const timed = spendByAgent(withTasks(task("p1", { usage: { durationMs: 2000 } })))[0];
+    expect(fmtAgentSpend(timed.spend)).toBe("2s (1 task)");
   });
 });

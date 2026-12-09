@@ -7,19 +7,19 @@ which `audit_report.py finish --manifest-file` cross-checks the published
 document against; the checks it runs are defined in
 governance/stockout_prevention_sop.md.
 
-**All sixteen checks are converted.** Fourteen read structures this repository's
+**All seventeen checks are converted.** Fifteen read structures this repository's
 other collectors already read with confidence — a `ComputeClass`/`Deployment`/
 `StatefulSet`/`StorageClass`/`Node` dump, a separate chunked `CapacityBuffer`
-read (`capacitybuffers.autoscaling.x-k8s.io`), the node pools (the discovery
-`clusters list` item's `nodePools`, else `gcloud container node-pools list`),
-`gcloud compute reservations list`, `gcloud compute regions describe
---format=json(quotas)`: `ccc-missing-fallbacks`, `ccc-no-ondemand-floor`,
-`ccc-large-vm-scarcity`, `ccc-priority-starvation`,
-`ccc-mixed-disk-generations`, `ccc-hyperdisk-incompatible`,
-`ccc-unbacked-manual-fallback`, `capacity-buffer-not-ready`,
-`quota-exhaustion-risk`, `single-zone-nodepool`, `reservation-mismatch-risk`,
-`dangling-compute-class`, `gpu-pool-missing-taint`,
-`nap-multifamily-node-affinity`.
+read (`capacitybuffers.autoscaling.x-k8s.io`), the cluster listing's
+`autoscaling.resourceLimits`, the node pools (the discovery `clusters list`
+item's `nodePools`, else `gcloud container node-pools list`), `gcloud compute
+reservations list`, `gcloud compute regions describe --format=json(quotas)`:
+`ccc-missing-fallbacks`, `ccc-no-ondemand-floor`, `ccc-large-vm-scarcity`,
+`ccc-priority-starvation`, `ccc-mixed-disk-generations`,
+`ccc-hyperdisk-incompatible`, `ccc-unbacked-manual-fallback`,
+`capacity-buffer-not-ready`, `quota-exhaustion-risk`, `single-zone-nodepool`,
+`reservation-mismatch-risk`, `dangling-compute-class`, `gpu-pool-missing-taint`,
+`nap-multifamily-node-affinity`, `tpu-nap-limit-unset`.
 
 The other two — `spot-scarcity-risk`, off the beta Spot capacity-advice API
 (`gcloud beta compute advice capacity-history`), and
@@ -46,25 +46,25 @@ pinned by `test_fleet_stockout.py` against captured responses:
   node-auto-provisioning side, which never gets as far as an attempt. Healthy
   ticks carry neither and write `jsonPayload.status` instead.
 
+§3.10 has four arms. `check_reservation_affinity` covers 3.10(a) and
+`check_reservation` covers 3.10(c). 3.10(b), a `ComputeClass` targeting a
+reservation that does not exist or sits in an unreachable zone, has two
+parts: `check_class_reservation_status` covers what GKE reports in the
+class's own status (`ReservationNotFound`, read from a class with node pool
+auto-creation on), and `file_reserved_classes` compares the rules of a class
+whose status does not name the reservation with the reservations of their
+owner projects. The node pool form is 3.10(d), `file_reserved_pools`. The
+pool, class and reservation shapes are pinned by `test_fleet_stockout.py`
+against responses read from throwaway clusters (GKE 1.35.8) on 2026-11-18
+and 2026-11-24.
+
 Some sub-conditions are still uncovered, and governance/stockout_prevention_sop.md
-§3 lists every one for the model to check by hand. One is uncovered for the
-reason the two checks above used to be — this repository has not exercised
-the shape anywhere, and a guess encoded as tested code looks like a fact:
-
-- **3.10(b)**, a `ComputeClass` targeting a reservation that does not exist or
-  sits in an unreachable zone. `check_reservation_affinity` covers 3.10(a) and
-  `check_reservation` covers 3.10(c); resolving a ComputeClass's named
-  reservation against the zones a cluster can actually reach is the part
-  nothing here does. The node pool form is 3.10(d), `file_reserved_pools`: its
-  pool and reservation shapes
-  are pinned by `test_fleet_stockout.py` against responses read from a
-  throwaway cluster (GKE 1.35.8) on 2026-11-18.
-
-The rest need a read this collector does not make: namespaces for 3.12(a)'s
+§3 lists every one for the model to check by hand. They need a read this
+collector does not make: namespaces for 3.12(a)'s
 namespace default, `advice capacity` for 3.8's obtainability arm, node pool
-and workload shapes for 3.3, the region's unreserved production workloads
-for 3.10(c)'s qualifier, and the cluster's default-class setting for 3.13's
-`default` class.
+and workload shapes for 3.3, PersistentVolumeClaims for 3.6's Deployment
+form, the region's unreserved production workloads for 3.10(c)'s qualifier,
+and the cluster's default-class setting for 3.13's `default` class.
 
 The ComputeClass field names and family-generation lists below (Gen 2 vs
 Gen 4/Hyperdisk-compatible in `ccc-mixed-disk-generations`, the
@@ -222,6 +222,28 @@ CONDITION_TRUE = "True"
 # pool with autoscaling off), beside the summary condition `Health` at False.
 CCC_MISCONFIGURED_SUFFIX = "Misconfigured"
 CCC_HEALTH_CONDITION = "Health"
+# §3.10(b), as read live from a throwaway cluster (GKE 1.35.8-gke.1796000) on
+# 2026-11-24: for a class with node pool auto-creation on whose rule names a
+# reservation that does not exist, a `...Misconfigured` condition is True with
+# this reason, and its message names the reservation. GKE then does not use
+# that rule. With auto-creation off and no matching node pool the reason is
+# `NapDisabledAndNoMatchingNodegroups`, and the reservation is not named.
+CCC_RESERVATION_NOT_FOUND_REASON = "ReservationNotFound"
+# The end of the two §3.10(b) Impact sentences: what the workloads of the
+# class get when GKE does not use a rule. The collector does not read
+# `spec.whenUnsatisfiable`, so the sentence gives the result for each value.
+# A class that omits the field has the default of its GKE version
+# (`ScaleUpAnyway` before 1.33, `DoNotScaleUp` from 1.33), so the sentence
+# names the default of each value too.
+CLASS_RULE_UNUSED_EFFECT = (
+    "its workloads get nodes from the rules below it. If no rule is below it, they wait if `whenUnsatisfiable` of "
+    "the class is `DoNotScaleUp`, which is the default from GKE 1.33. With `ScaleUpAnyway`, the default before "
+    "GKE 1.33, GKE can give them nodes that match no rule."
+)
+CLASS_RESERVATION_NOT_FOUND_IMPACT = (
+    "GKE reports that a reservation named by a rule of this ComputeClass does not exist or cannot be used, so GKE "
+    f"does not use that rule: {CLASS_RULE_UNUSED_EFFECT}"
+)
 CCC_CONDITION_EXCERPT = "status condition {type} is {state} ({reason}): {message}"
 CCC_CONDITION_JOINER = "; "
 # A condition message is GKE's text; this bounds what one excerpt quotes of it.
@@ -385,6 +407,128 @@ NAP_MULTIFAMILY_EXCERPT = (
     "required nodeAffinity lists multiple {label} values ({values}) on a NAP-enabled "
     "Standard cluster without selecting a ComputeClass"
 )
+# §3.17: Standard cluster with cluster-level NAP enabled where a direct TPU
+# workload lacks a sufficient NAP TPU resource limit, or an auto-creating TPU
+# ComputeClass has an explicit NAP TPU resource limit set below its slice size.
+TPU_NAP_LIMIT_UNSET = "tpu-nap-limit-unset"
+CLUSTER_LIST_FORMAT = (
+    "json(name,location,locations,status,currentMasterVersion,autopilot.enabled,"
+    "autoscaling.enableNodeAutoprovisioning,autoscaling.autoprovisioningLocations,"
+    "autoscaling.resourceLimits,addonsConfig.configConnectorConfig.enabled,"
+    "resourceLabels,nodePools)"
+)
+TPU_RESOURCE = "google.com/tpu"
+TPU_ACCELERATOR_LABEL = "cloud.google.com/gke-tpu-accelerator"
+TPU_TOPOLOGY_LABEL = "cloud.google.com/gke-tpu-topology"
+RESTART_POLICY_ALWAYS = "Always"
+# Canonical GCE TPU machine-type prefix -> GKE `cloud.google.com/gke-tpu-accelerator`
+# / NAP `autoscaling.resourceLimits[].resourceType` identifier. Live `Node`
+# labels take precedence; this map is the fallback for scaled-to-zero TPU pools.
+TPU_MACHINE_PREFIX_TO_TYPE: dict[str, str] = {
+    "ct3": "tpu-v3-device",
+    "ct3p": "tpu-v3-slice",
+    "ct4l": "tpu-v4-lite-device",
+    "ct4p": "tpu-v4-podslice",
+    "ct5l": "tpu-v5-lite-device",
+    "ct5lp": "tpu-v5-lite-podslice",
+    "ct5p": "tpu-v5p-slice",
+    "ct6e": "tpu-v6e-slice",
+    "tpu7x": "tpu7x",
+    "tpu7": "tpu7",
+}
+# Default single-host slice topology implied when a scaled-to-zero TPU node pool
+# omits `placementPolicy.tpuTopology`, keyed by `(tpu_type, chips_per_node)`.
+TPU_SINGLE_HOST_TOPOLOGIES: dict[tuple[str, int], str] = {
+    ("tpu-v4-podslice", 4): "2x2x1",
+    ("tpu-v5-lite-podslice", 1): "1x1",
+    ("tpu-v5-lite-podslice", 4): "2x2",
+    ("tpu-v5-lite-podslice", 8): "2x4",
+    ("tpu-v5-lite-device", 1): "1x1",
+    ("tpu-v5-lite-device", 4): "2x2",
+    ("tpu-v5-lite-device", 8): "2x4",
+    ("tpu-v5p-slice", 4): "2x2x1",
+    ("tpu-v6e-slice", 1): "1x1",
+    ("tpu-v6e-slice", 4): "2x2",
+    ("tpu-v6e-slice", 8): "2x4",
+    ("tpu7x", 4): "2x2x1",
+    ("tpu7", 4): "2x2x1",
+}
+TPU_MACHINE_CHIPS_RE = re.compile(r"-(\d+)t$")
+TPU_TOPOLOGY_DELIMITER = "x"
+TPU_TOPOLOGY_DIM_RE = re.compile(r"^[1-9]\d*$")
+TPU_TOPOLOGY_MIN_DIMS = 2
+TPU_MAX_SINGLE_HOST_CHIPS = 8
+TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE: dict[str, int] = {
+    # 4-chip/host families from `TPU_MACHINE_PREFIX_TO_TYPE` without entries in
+    # `TPU_SINGLE_HOST_TOPOLOGIES` (keeps scaled-to-zero default topology
+    # inference unchanged while giving multi-host classification exact ceilings).
+    "tpu-v3-device": 4,
+    "tpu-v3-slice": 4,
+    "tpu-v4-lite-device": 4,
+}
+for _tpu_type, _tpu_chips in TPU_SINGLE_HOST_TOPOLOGIES:
+    TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE[_tpu_type] = max(
+        TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE.get(_tpu_type, 0), _tpu_chips
+    )
+TPU_TAINT_VALUE = "present"
+TAINT_EFFECT_NO_SCHEDULE = "NoSchedule"
+GKE_NODE_READINESS_TAINT_PREFIX = "readiness.k8s.io/"
+TPU_ACCELERATOR_COUNT_LABEL = "cloud.google.com/gke-accelerator-count"
+NODE_INSTANCE_TYPE_LABEL = "node.kubernetes.io/instance-type"
+TPU_NAP_LIMIT_SEVERITY = "major"
+TPU_NAP_LIMIT_IMPACT = (
+    "Node Auto-Provisioning cannot create a TPU node pool for this workload or "
+    "ComputeClass because the cluster's `autoscaling.resourceLimits` omits the "
+    "requested TPU type or caps its maximum too low for the requested slice, "
+    "leaving TPU pods Pending."
+)
+TPU_NAP_AUTOPILOT_REASON = (
+    "GKE Autopilot: GKE manages TPU provisioning automatically and does not "
+    "gate TPU workloads on user-configured cluster NAP `autoscaling.resourceLimits`."
+)
+TPU_NAP_NO_NAP_REASON = (
+    "Cluster-level Node Auto-Provisioning (NAP) is disabled on this Standard cluster, "
+    "so cluster `autoscaling.resourceLimits` do not govern TPU node pool creation."
+)
+TPU_NAP_POOLS_UNREAD_REASON = (
+    "direct TPU workload(s) ({workloads}) require checking existing TPU node pools, "
+    "and the node pools were not read: {failure}"
+)
+TPU_NAP_POOLS_UNREAD_LIMITATION = (
+    f"{TPU_NAP_LIMIT_UNSET} could not verify existing TPU node pools for direct TPU "
+    "workload(s) ({workloads}): the node pools were not read"
+)
+TPU_WORKLOAD_OMITTED_EXCERPT = (
+    "requests {pod_chips} {resource} chip{pod_plural} on {tpu_type}{topology_clause} "
+    "({required_chips} chip{req_plural} required), with no matching TPU node pool, "
+    "and cluster NAP autoscaling.resourceLimits omits {tpu_type}"
+)
+TPU_WORKLOAD_MULTIHOST_OMITTED_EXCERPT = (
+    "requests {pod_chips} {resource} chip{pod_plural} on {tpu_type}{topology_clause} "
+    "({required_chips} chip{req_plural} per multi-host slice; NAP maximum must be > {required_chips}), "
+    "with no matching TPU node pool, and cluster NAP autoscaling.resourceLimits omits {tpu_type}"
+)
+TPU_WORKLOAD_CAPPED_EXCERPT = (
+    "requests {pod_chips} {resource} chip{pod_plural} on {tpu_type}{topology_clause} "
+    "({required_chips} chip{req_plural} required), with no matching TPU node pool, "
+    "and cluster NAP autoscaling.resourceLimits sets {tpu_type} maximum={limit} "
+    "(< {required_chips} chip{req_plural})"
+)
+TPU_WORKLOAD_MULTIHOST_CAPPED_EXCERPT = (
+    "requests {pod_chips} {resource} chip{pod_plural} on {tpu_type}{topology_clause} "
+    "({required_chips} chip{req_plural} per multi-host slice), with no matching TPU node pool, "
+    "and cluster NAP autoscaling.resourceLimits sets {tpu_type} maximum={limit} "
+    "(must be > {required_chips} chips for atomic multi-host scaling)"
+)
+TPU_CC_CAPPED_CLAUSE = (
+    "{tpu_type}{topology_clause} ({requirement}), but cluster NAP "
+    "autoscaling.resourceLimits explicitly caps {tpu_type} maximum={limit}"
+)
+TPU_CC_ZERO_CLAUSE = (
+    "{tpu_type}{topology_clause}, but cluster NAP "
+    "autoscaling.resourceLimits explicitly sets {tpu_type} maximum={limit}"
+)
+TPU_CC_EXCERPT_PREFIX = "nodePoolAutoCreation is enabled with TPU priority "
 # The name GKE gives the cluster-level default ComputeClass.
 CLUSTER_DEFAULT_CLASS = "default"
 # §3.14: CapacityBuffer readiness check (autoscaling.x-k8s.io/v1beta1, GKE 1.35.2+).
@@ -539,6 +683,35 @@ NO_CLUSTER_QUOTA_REASON = (
     "project {project!r} holds no cluster, so there is no region whose quota a cluster "
     "could exhaust"
 )
+# `regions describe` lists no `<FAMILY>_CPUS` metric for N4, C4, N4D, C4D and
+# the other newer families. Their limits are in Service Usage's
+# `cpus_per_vm_family` metric, which carries no usage, so §3.7's usage ratio
+# cannot be taken for them. Noted, because a region with no such metric would
+# otherwise read as a region with headroom.
+FAMILY_QUOTA_UNMEASURED_NOTE = (
+    "quota-exhaustion-risk did not measure the per-family CPU quota of {families} in {region}: "
+    + collector_run.FAMILY_QUOTA_UNMEASURED_REASON
+)
+# The DR parity pre-check's note for a pool whose failover vCPUs it could not
+# check against its family's quota in the DR region, so the region does not
+# read as matching on a quota nobody measured. In the report's `notes`, not
+# `limitations`: no `regions describe` read will ever list the metric. It
+# carries no node or vCPU count, which change run to run and would defeat
+# `manifest_delta`'s precheck on an unchanged fleet.
+DR_FAMILY_QUOTA_UNMEASURED_NOTE = (
+    "DR regional parity did not measure the per-family CPU quota of NodePool/{pool} ({machine_type}) "
+    "in {region}: " + collector_run.FAMILY_QUOTA_UNMEASURED_REASON
+)
+FAMILY_LIST_SEPARATOR = ", "
+# The families with a Service Usage per-family CPU bucket and no `regions
+# describe` metric; owned by `collector_run`, which §3.12's reader shares.
+PER_FAMILY_CPU_QUOTA_FAMILIES = collector_run.PER_FAMILY_CPU_QUOTA_FAMILIES
+# A target's non-gap collector note (`findings-document.md`, `notes`).
+NOTES_KEY = "notes"
+# The fields `pool_families_by_region` reads off a discovery listing.
+CLUSTER_LOCATION_FIELD = "location"
+POOL_CONFIG_FIELD = "config"
+POOL_MACHINE_TYPE_FIELD = "machineType"
 NOTHING_COLLECTED_ERROR = (
     "nothing collected: none of the {count} project(s) in scope yielded a target -- each failed "
     "its cluster listing, went unread past the deadline, reached none of its clusters, or has "
@@ -752,6 +925,15 @@ SHARED_CONSUMERS_REJECTED = (
 SHARED_WITH_ORGANIZATION = (
     "shareType=ORGANIZATION: any project in the organization can consume it, and the API lists no consumer projects for this share type"
 )
+# The clause that follows the idle count of a flagged shared reservation's
+# excerpt, ahead of its consumers, when a project besides the owner may
+# consume it. A node pool or ComputeClass in another project cannot find it
+# by its bare name: GKE's node pool takes
+# `--reservation=projects/<owner>/reservations/<name>` and a ComputeClass's
+# `reservations.specific[]` entry takes `name` plus `project` ("To use a shared
+# reservation from a different project, this field is required"), so the
+# excerpt names it by this reference.
+SHARED_RESERVATION_REFERENCE = "a project besides the owner may consume it as projects/{owner}/reservations/{name}"
 MISSING_RESERVATION_SEVERITY = "critical"
 MISSING_RESERVATION_IMPACT = (
     "This node pool can consume only the named reservation, and that reservation does not exist in any of the "
@@ -767,6 +949,49 @@ RESERVED_POOL_TRIAGE = "reserved-pool"
 # removes them: a cluster's pools bound to named reservations, and a project's
 # `{reservation name: zones}`.
 RESERVED_POOLS_KEY = "_reserved_pools"
+# §3.10(b), where the class status does not name the reservation. The sentence
+# of the finding, and the entry key for a cluster's ComputeClass rules that
+# consume only the reservations they name (`SPECIFIC_RESERVATION_AFFINITY`).
+# `collect_fleet` removes the key.
+CLASS_RESERVATION_MISSING_IMPACT = (
+    "A rule of this ComputeClass consumes only a named reservation, and that reservation does not exist in a zone "
+    f"that the rule can use, so GKE cannot use that rule: {CLASS_RULE_UNUSED_EFFECT}"
+)
+RESERVED_CLASSES_KEY = "_reserved_classes"
+# Whose zones one named reservation of a class rule is compared in. In order:
+# the zones of its own `reservations.specific[]` item, the rule's
+# `location.zones`, and the zones in which the cluster makes nodes for the
+# class. The words are part of the finding's excerpt.
+CLASS_ZONES_OF_RESERVATION = "its own"
+CLASS_ZONES_OF_RULE = "rule"
+CLASS_ZONES_OF_CLUSTER = "cluster"
+# The `needs_triage` marker on a §3.10(b) finding: one fix creates a
+# reservation, which is billed, and the other fix changes the reservation rule
+# of the class. The automatic sweep opens no pull request for it. Read by
+# `triage_markers` in audit_report.py, as `NEW_COMPUTE_CLASS_TRIAGE` is.
+RESERVED_CLASS_TRIAGE = "reserved-class"
+# §3.10's slug, on the lines that file the ComputeClass forms.
+RESERVATION_MISMATCH_RISK = "reservation-mismatch-risk"
+# The excerpt texts of the reservation comparisons (§3.10(b) and (d)): where
+# one named reservation was found, the zones in which a class rule's
+# reservation was compared, and one class rule.
+RESERVATION_FOUND_EXCERPT = "reservation {name}{compared}: found {where} of project {owner}"
+RESERVATION_FOUND_ONLY_IN = "only in {zones}"
+RESERVATION_FOUND_IN_NO_ZONE = "in no zone"
+RESERVATION_ZONE_JOINER = ", "
+CLASS_COMPARED_ZONES_EXCERPT = ", compared in {zones_of} zones {zones}"
+CLASS_RULE_EXCERPT = "priority {rule}: reservations.affinity={affinity}; {found}"
+RESERVATION_EXCERPT_JOINER = "; "
+# Between the Impact sentences of a class that has the forms (a) and (b).
+RESERVATION_IMPACT_JOINER = " "
+# Between the commands of a class candidate, which rests on more than one read.
+RESERVATION_COMMAND_JOINER = "; "
+# What `_record_uncompared_reservations` calls the users of a reservation that
+# it could not compare: the start of the sentence, and the noun.
+RESERVED_POOLS_SUBJECT = "these node pools consume only a named reservation"
+RESERVED_POOLS_NOUN = "node pools"
+RESERVED_CLASSES_SUBJECT = "these ComputeClasses have a rule that consumes only a named reservation"
+RESERVED_CLASSES_NOUN = "ComputeClasses"
 RESERVATION_ZONES_KEY = "_reservation_zones"
 # Internal snapshot key populated on a cluster entry only when DR parity is
 # active for a sweep, and popped by `collect_fleet` before emitting the manifest.
@@ -919,6 +1144,7 @@ IMPACT = {
     "autoscaler-out-of-resources": "Autoscaler has actively failed scale-up attempts due to physical cloud stockouts, quota exhaustion, or pod subnet IP exhaustion.",
     CAPACITY_BUFFER_CHECK: CAPACITY_BUFFER_IMPACT,
     NAP_MULTIFAMILY_NODE_AFFINITY: NAP_MULTIFAMILY_IMPACT,
+    TPU_NAP_LIMIT_UNSET: TPU_NAP_LIMIT_IMPACT,
 }
 SEVERITY = {
     "ccc-missing-fallbacks": "critical",
@@ -937,6 +1163,7 @@ SEVERITY = {
     "autoscaler-out-of-resources": "critical",
     CAPACITY_BUFFER_CHECK: CAPACITY_BUFFER_SEVERITY_CRITICAL,  # overridden to major for ReadyForProvisioning=False, partial LimitedByQuotas=True, and Provisioning=False
     NAP_MULTIFAMILY_NODE_AFFINITY: NAP_MULTIFAMILY_SEVERITY,
+    TPU_NAP_LIMIT_UNSET: TPU_NAP_LIMIT_SEVERITY,
 }
 
 
@@ -994,6 +1221,7 @@ def is_non_production(name: str, labels: dict | None = None, namespace: str = ""
 Run = collector_run.Run
 listing_fields = collector_run.listing_fields
 listed_node_pools = collector_run.listed_node_pools
+LISTING_ARGV_KEY = collector_run.LISTING_ARGV_KEY
 run_and_gate = collector_run.run_and_gate
 region_of = collector_run.region_of
 region_quotas_argv = collector_run.region_quotas_argv
@@ -1004,7 +1232,11 @@ index_region_quotas = collector_run.index_region_quotas
 machine_type_vcpus = collector_run.machine_type_vcpus
 format_quota_number = collector_run._format_quota_number
 select_cpu_quota_metric = collector_run._select_cpu_quota_metric
+cpu_family_quota_unmeasured = collector_run.cpu_family_quota_unmeasured
 select_quota_metric = collector_run._select_quota_metric
+LISTED_NODE_POOLS_KEY = collector_run.LISTED_NODE_POOLS_KEY
+FAMILY_CPU_QUOTA_SUFFIX = collector_run.FAMILY_CPU_QUOTA_SUFFIX
+REGION_QUOTA_METRIC_KEY = collector_run.REGION_QUOTA_METRIC_KEY
 # Regional GPU quota metrics reported by `gcloud compute regions describe`
 # (extends the shared table in `collector_run.GPU_QUOTA_METRICS`).
 DR_ACCELERATOR_QUOTA_METRICS = {
@@ -1343,7 +1575,7 @@ def enumerate_clusters(project: str, *, run: RunFn) -> tuple[list[dict], list[di
     # so explicit primary/DR cluster pairings are resolved with no second read.
     listing_argv = [
         "gcloud", "container", "clusters", "list", "--project", project,
-        "--format", "json(name,location,locations,status,currentMasterVersion,autopilot.enabled,autoscaling.enableNodeAutoprovisioning,autoscaling.autoprovisioningLocations,addonsConfig.configConnectorConfig.enabled,resourceLabels,nodePools)",
+        "--format", CLUSTER_LIST_FORMAT,
     ]
     result = run(listing_argv)
     if result.rc != 0:
@@ -1379,6 +1611,7 @@ def enumerate_clusters(project: str, *, run: RunFn) -> tuple[list[dict], list[di
             # The zones auto-created node pools land in -- see `cluster_zone_span`.
             "locations": c.get("locations") or [],
             "autoprovisioning_locations": (c.get("autoscaling") or {}).get("autoprovisioningLocations") or [],
+            "nap_resource_limits": (c.get("autoscaling") or {}).get("resourceLimits") or [],
             "resource_labels": c.get("resourceLabels") or {},
             # Read first by the Config Connector read after the sweep.
             kcc_health.ADDON_FIELD: kcc_health.addon_enabled(c),
@@ -1885,11 +2118,9 @@ def _reads_pool_labels(workload: dict, compute_classes_by_name: dict[str, dict])
     return cc is not None and ((cc.get("spec") or {}).get("nodePoolAutoCreation") or {}).get("enabled") is not True
 
 
-def check_compute_class_status(cc: dict) -> dict | None:
-    """SOP 3.12(b): GKE's own verdict on the class. One hit when the status
-    carries a `...Misconfigured` condition as `True` or `Health` as `False`,
-    with each such condition's reason and message as the excerpt. A class with
-    no status yet, or with no condition in that state, is not judged."""
+def _reported_class_conditions(cc: dict) -> list[tuple[str, str, str]]:
+    """`(type, reason, excerpt)` of each status condition in which GKE reports
+    the class: a `...Misconfigured` condition as `True`, or `Health` as `False`."""
     reported = []
     for condition in (cc.get("status") or {}).get("conditions") or []:
         if not isinstance(condition, dict):
@@ -1897,13 +2128,71 @@ def check_compute_class_status(cc: dict) -> dict | None:
         kind, state = condition.get("type"), condition.get("status")
         misconfigured = str(kind or "").endswith(CCC_MISCONFIGURED_SUFFIX) and state == CONDITION_TRUE
         if misconfigured or (kind == CCC_HEALTH_CONDITION and state == CONDITION_FALSE):
+            reason = condition.get("reason") or ""
             message = " ".join(str(condition.get("message") or "").split())[:CCC_CONDITION_MESSAGE_CHARS]
-            reported.append(CCC_CONDITION_EXCERPT.format(type=kind, state=state, reason=condition.get("reason") or "", message=message))
+            reported.append((kind, reason, CCC_CONDITION_EXCERPT.format(type=kind, state=state, reason=reason, message=message)))
+    return reported
+
+
+def _names_missing_reservation(kind: str, reason: str) -> bool:
+    return kind != CCC_HEALTH_CONDITION and reason == CCC_RESERVATION_NOT_FOUND_REASON
+
+
+def check_class_reservation_status(cc: dict) -> dict | None:
+    """SOP 3.10(b), from GKE's own verdict on the class: one hit when a
+    `...Misconfigured` condition is `True` with the reason
+    `ReservationNotFound`. The message names the reservation."""
+    reported = [excerpt for kind, reason, excerpt in _reported_class_conditions(cc) if _names_missing_reservation(kind, reason)]
     if not reported:
         return None
     return {
         "object": f"ComputeClass/{cc['metadata']['name']}",
         "excerpt": CCC_CONDITION_JOINER.join(reported),
+        "severity": MISSING_RESERVATION_SEVERITY,
+        "impact": CLASS_RESERVATION_NOT_FOUND_IMPACT,
+        "needs_triage": RESERVED_CLASS_TRIAGE,
+    }
+
+
+def class_reservation_hit(affinity_hit: dict | None, missing_hit: dict | None) -> dict | None:
+    """One §3.10 hit for a ComputeClass, from its affinity form (a) and its
+    missing-reservation form (b). The finding identity is (check, cluster,
+    namespace, object), so a class with the two forms gets one candidate, as
+    `check_ccc_large_vm_scarcity` files one. That candidate holds the two
+    excerpts and the two Impact sentences.
+
+    It keeps the marker of (b). So the automatic sweep opens no pull request
+    for the fix of (a) on that class while (b) is open: one identity holds one
+    marker, and a fix of (b) can create a billed reservation."""
+    if not affinity_hit or not missing_hit:
+        return affinity_hit or missing_hit
+    return {
+        **missing_hit,
+        "excerpt": RESERVATION_EXCERPT_JOINER.join([affinity_hit["excerpt"], missing_hit["excerpt"]]),
+        "impact": RESERVATION_IMPACT_JOINER.join([affinity_hit.get("impact") or IMPACT[RESERVATION_MISMATCH_RISK], missing_hit["impact"]]),
+    }
+
+
+def check_compute_class_status(cc: dict, *, reservation_filed: bool = False) -> dict | None:
+    """SOP 3.12(b): GKE's own verdict on the class. One hit when the status
+    carries a `...Misconfigured` condition as `True` or `Health` as `False`,
+    with each such condition's reason and message as the excerpt. A class with
+    no status yet, or with no condition in that state, is not judged.
+
+    `reservation_filed` says that `check_class_reservation_status` filed the
+    class's missing reservation under 3.10(b). Those conditions are then left
+    out here, and so is `Health` when no other condition says that the class
+    is misconfigured: one fault is one finding."""
+    reported = _reported_class_conditions(cc)
+    if reservation_filed:
+        reported = [c for c in reported if not _names_missing_reservation(c[0], c[1])]
+        if all(kind == CCC_HEALTH_CONDITION for kind, _, _ in reported):
+            return None
+    if not reported:
+        return None
+    return {
+        "object": f"ComputeClass/{cc['metadata']['name']}",
+        "excerpt": CCC_CONDITION_JOINER.join(excerpt for _, _, excerpt in reported),
         "needs_triage": CLASS_STATUS_TRIAGE,
     }
 
@@ -2515,6 +2804,472 @@ def check_nap_multifamily_node_affinity(workload: dict) -> dict | None:
 
 
 # --------------------------------------------------------------------------- #
+# 3.17 tpu-nap-limit-unset
+# --------------------------------------------------------------------------- #
+
+
+class TpuPoolCapability(NamedTuple):
+    """Existing non-ComputeClass TPU node-pool capability on a cluster."""
+
+    tpu_type: str
+    topology: str
+    chips_per_node: int | None
+    blocking_taints: tuple[tuple[str, str, str], ...] = ()
+
+
+def _nap_resource_limits_map(resource_limits: Sequence[dict] | None) -> dict[str, int]:
+    """Map NAP `autoscaling.resourceLimits[].resourceType` -> integer `maximum`.
+
+    GKE serialises `int64` `maximum` as a JSON string and omits it when proto3's
+    default (`0`) is set, so an entry naming `resourceType` without `maximum`
+    means `maximum == 0`. Entries with unparseable non-null `maximum` are skipped.
+    """
+    limits: dict[str, int] = {}
+    for entry in resource_limits or []:
+        if not isinstance(entry, dict):
+            continue
+        rtype = str(entry.get("resourceType") or "").strip()
+        if not rtype:
+            continue
+        raw_max = entry.get("maximum")
+        maximum = 0 if raw_max is None else _gce_int(raw_max, default=None)
+        if maximum is not None:
+            limits[rtype] = max(limits[rtype], maximum) if rtype in limits else maximum
+    return limits
+
+
+def _parse_tpu_topology_chips(topology: object) -> int | None:
+    """Multiply `x`-delimited positive dimensions of a TPU topology (`2x4` -> 8)."""
+    if not isinstance(topology, str):
+        return None
+    parts = [part.strip() for part in topology.strip().lower().split(TPU_TOPOLOGY_DELIMITER)]
+    if len(parts) < TPU_TOPOLOGY_MIN_DIMS or not all(TPU_TOPOLOGY_DIM_RE.fullmatch(p) for p in parts):
+        return None
+    chips = 1
+    for part in parts:
+        chips *= int(part)
+    return chips
+
+
+def _parse_tpu_quantity(quantity: object) -> int | None:
+    """Parse a `google.com/tpu` quantity: `0` for declared zero, positive int, or None."""
+    if quantity is None or isinstance(quantity, bool):
+        return None
+    if declares_none(quantity):
+        return 0
+    if isinstance(quantity, int):
+        return quantity if quantity > 0 else None
+    raw = str(quantity).strip()
+    if TPU_TOPOLOGY_DIM_RE.fullmatch(raw):
+        return int(raw)
+    return None
+
+
+def _container_tpu_chips(container: dict) -> int:
+    """TPU chips requested by one container (`requests` or `limits`, max of both)."""
+    resources = container.get("resources") or {}
+    chips = 0
+    for field in CONTAINER_RESOURCE_FIELDS:
+        parsed = _parse_tpu_quantity((resources.get(field) or {}).get(TPU_RESOURCE))
+        if parsed and parsed > chips:
+            chips = parsed
+    return chips
+
+
+def _pod_tpu_chips(template_spec: dict) -> int:
+    """Effective `google.com/tpu` chip request across containers and initContainers."""
+    regular_sum = sum(
+        _container_tpu_chips(container)
+        for container in (template_spec.get("containers") or [])
+        if isinstance(container, dict)
+    )
+    init_max = 0
+    for container in template_spec.get("initContainers") or []:
+        if not isinstance(container, dict):
+            continue
+        chips = _container_tpu_chips(container)
+        if container.get("restartPolicy") == RESTART_POLICY_ALWAYS:
+            regular_sum += chips
+        elif chips > init_max:
+            init_max = chips
+    return max(regular_sum, init_max)
+
+
+def _pod_single_node_label(template_spec: dict, key: str) -> str:
+    """Return a single required value for `key` from `nodeSelector` or single-term `nodeAffinity`."""
+    node_selector = template_spec.get("nodeSelector")
+    selector_val = node_selector.get(key) if isinstance(node_selector, dict) else None
+    if selector_val is not None and str(selector_val).strip():
+        return str(selector_val).strip()
+    terms = _required_node_selector_terms(template_spec)
+    if len(terms) != 1:
+        return ""
+    matched: set[str] = set()
+    for expr in terms[0].get("matchExpressions") or []:
+        if not isinstance(expr, dict) or expr.get("key") != key:
+            continue
+        if expr.get("operator") != NODE_AFFINITY_IN_OPERATOR:
+            return ""
+        values = [str(v).strip() for v in (expr.get("values") or []) if str(v).strip()]
+        if len(values) != 1:
+            return ""
+        matched.add(values[0])
+    return next(iter(matched)) if len(matched) == 1 else ""
+
+
+def _custom_tpu_blocking_taints(taints: Sequence[dict] | None) -> tuple[tuple[str, str, str], ...]:
+    """Extract standing custom `NoSchedule`/`NoExecute` taints on a TPU pool or node.
+
+    Skips GKE's default `google.com/tpu=present:NoSchedule` taint (auto-tolerated
+    by GKE's TPU admission webhook on Pods requesting `google.com/tpu`), node-state
+    and Cluster Autoscaler startup taints (`collect._is_node_state_taint`), and
+    GKE Node Readiness Controller `readiness.k8s.io/*` startup taints.
+    """
+    if not taints:
+        return ()
+    from collect import _is_node_state_taint
+    from upgrade_retrospective import BLOCKING_TAINT_EFFECTS
+
+    out: set[tuple[str, str, str]] = set()
+    for taint in taints:
+        if not isinstance(taint, dict):
+            continue
+        effect = str(taint.get("effect") or "")
+        if effect not in BLOCKING_TAINT_EFFECTS:
+            continue
+        key = str(taint.get("key") or "")
+        value = str(taint.get("value") or "")
+        if key == TPU_RESOURCE and value == TPU_TAINT_VALUE and effect == TAINT_EFFECT_NO_SCHEDULE:
+            continue
+        if _is_node_state_taint(key) or key.startswith(GKE_NODE_READINESS_TAINT_PREFIX):
+            continue
+        out.add((key, value, effect))
+    return tuple(sorted(out))
+
+
+def _machine_type_tpu_chips(machine_type: str) -> int | None:
+    """Extract per-node TPU chip count from a GCE TPU machine type (`*-<N>t`)."""
+    match = TPU_MACHINE_CHIPS_RE.search(machine_type.strip().lower())
+    return int(match.group(1)) if match else None
+
+
+def _existing_tpu_pools(
+    node_pools: Sequence[dict],
+    nodes: Sequence[dict],
+    live_node_count_by_pool: dict[str, int],
+) -> frozenset[TpuPoolCapability]:
+    """Discover existing non-ComputeClass TPU pools from live `Node` labels/taints
+    and from `nodePools[]` config (for autoscaling pools — live or scaled to zero —
+    and for live static pools whose TPU node labels have not appeared yet)."""
+    dict_pools = [pool for pool in node_pools if isinstance(pool, dict)]
+    pool_records = pool_taint_records(dict_pools) if dict_pools else {}
+    pool_chips_by_name: dict[str, int | None] = {}
+    pool_taints_by_name: dict[str, tuple[tuple[str, str, str], ...]] = {}
+    for pool in dict_pools:
+        pool_name = str(pool.get("name") or "")
+        if not pool_name:
+            continue
+        machine_type = str((pool.get("config") or {}).get("machineType") or "")
+        pool_chips_by_name[pool_name] = _machine_type_tpu_chips(machine_type)
+        pool_taints_by_name[pool_name] = _custom_tpu_blocking_taints(
+            (pool_records.get(pool_name) or {}).get("taints")
+        )
+
+    caps: set[TpuPoolCapability] = set()
+    live_tpu_pool_names: set[str] = set()
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        labels = (node.get("metadata") or {}).get("labels") or {}
+        if labels.get(COMPUTE_CLASS_LABEL):
+            continue
+        tpu_type = str(labels.get(TPU_ACCELERATOR_LABEL) or "").strip()
+        if not tpu_type:
+            continue
+        pool_name = str(labels.get(NODEPOOL_LABEL) or "")
+        if pool_name:
+            live_tpu_pool_names.add(pool_name)
+        topology = str(labels.get(TPU_TOPOLOGY_LABEL) or "").strip()
+        status = node.get("status") or {}
+        chips = (
+            _parse_tpu_quantity((status.get("capacity") or {}).get(TPU_RESOURCE))
+            or _parse_tpu_quantity((status.get("allocatable") or {}).get(TPU_RESOURCE))
+            or _parse_tpu_quantity(labels.get(TPU_ACCELERATOR_COUNT_LABEL))
+            or pool_chips_by_name.get(pool_name)
+            or _machine_type_tpu_chips(str(labels.get(NODE_INSTANCE_TYPE_LABEL) or ""))
+        )
+        node_taints = _custom_tpu_blocking_taints((node.get("spec") or {}).get("taints"))
+        merged_taints = tuple(sorted(set(node_taints) | set(pool_taints_by_name.get(pool_name, ()))))
+        caps.add(
+            TpuPoolCapability(
+                tpu_type,
+                topology,
+                chips if (chips and chips > 0) else None,
+                merged_taints,
+            )
+        )
+
+    for pool in node_pools:
+        if not isinstance(pool, dict):
+            continue
+        config = pool.get("config") or {}
+        pool_labels = config.get("labels") or {}
+        if pool_labels.get(COMPUTE_CLASS_LABEL):
+            continue
+        pool_name = str(pool.get("name") or "")
+        autoscaling_on = bool((pool.get("autoscaling") or {}).get("enabled"))
+        has_live = live_node_count_by_pool.get(pool_name, 0) > 0
+        # Do not check `initialNodeCount`: it is creation-time only and never
+        # updated when a static pool is manually resized to zero nodes.
+        if not (autoscaling_on or has_live):
+            continue
+        if pool_name and pool_name in live_tpu_pool_names and not autoscaling_on:
+            continue
+        machine_type = str(config.get("machineType") or "").strip().lower()
+        prefix = machine_type.split("-", 1)[0] if machine_type else ""
+        tpu_type = str(pool_labels.get(TPU_ACCELERATOR_LABEL) or "").strip() or TPU_MACHINE_PREFIX_TO_TYPE.get(
+            prefix, ""
+        )
+        if not tpu_type:
+            continue
+        chips = _machine_type_tpu_chips(machine_type)
+        topology = str(
+            (pool.get("placementPolicy") or {}).get("tpuTopology")
+            or pool_labels.get(TPU_TOPOLOGY_LABEL)
+            or ""
+        ).strip()
+        if not topology and chips is not None:
+            topology = TPU_SINGLE_HOST_TOPOLOGIES.get((tpu_type, chips), "")
+        caps.add(TpuPoolCapability(tpu_type, topology, chips, pool_taints_by_name.get(pool_name, ())))
+    return frozenset(caps)
+
+
+def _is_multihost_tpu_slice(tpu_type: str, topo_chips: int | None, per_node_chips: int | None) -> bool:
+    """Whether `(tpu_type, topo_chips, per_node_chips)` describes a multi-host TPU slice.
+
+    When `per_node_chips` is known (`google.com/tpu` request, `tpu.count`, or
+    node capacity), a slice is multi-host whenever `topo_chips > per_node_chips`
+    (for example v5e `2x4` = 8 chips at 4 chips/node on `ct5lp-hightpu-4t`) or
+    whenever `tpu_type` is a known TPU family whose single-host ceiling
+    (`TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE`) is below `topo_chips`. When
+    `per_node_chips` is absent, falls back to `TPU_MAX_SINGLE_HOST_CHIPS`.
+    """
+    if topo_chips is None:
+        return False
+    if per_node_chips is not None and per_node_chips > 0:
+        if topo_chips > per_node_chips:
+            return True
+        known_max = TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE.get(tpu_type)
+        return known_max is not None and topo_chips > known_max
+    max_single_host = TPU_SINGLE_HOST_MAX_CHIPS_BY_TYPE.get(tpu_type, TPU_MAX_SINGLE_HOST_CHIPS)
+    return topo_chips > max_single_host
+
+
+def _tpu_nap_limit_covers(limit: int, required_chips: int, *, is_multihost: bool) -> bool:
+    """Whether an explicit NAP TPU `maximum` satisfies a slice's chip requirement.
+
+    GKE Node Auto-Provisioning requires `maximum >= required_chips` for
+    single-host slices, and strictly `maximum > required_chips` for multi-host
+    slices so GKE can scale the slice atomically.
+    """
+    if limit <= 0:
+        return False
+    if required_chips == 0:
+        return True
+    return limit > required_chips if is_multihost else limit >= required_chips
+
+
+def _tpu_pool_matches_workload(
+    existing_pools: frozenset[TpuPoolCapability],
+    tpu_type: str,
+    topology: str,
+    pod_chips: int,
+    tolerations: Sequence[dict] = (),
+) -> bool:
+    """Whether any existing non-ComputeClass TPU pool can schedule this workload."""
+    req_topo_chips = _parse_tpu_topology_chips(topology) if topology else None
+    tolerate_fn = None
+    tol_list = list(tolerations)
+    for cap in existing_pools:
+        if cap.tpu_type != tpu_type:
+            continue
+        if cap.blocking_taints:
+            if tolerate_fn is None:
+                from upgrade_retrospective import _tolerates as tolerate_fn
+            if not all(
+                tolerate_fn(tol_list, {"key": k, "value": v, "effect": e})
+                for k, v, e in cap.blocking_taints
+            ):
+                continue
+        if topology:
+            if cap.topology == topology and (cap.chips_per_node is None or cap.chips_per_node >= pod_chips):
+                return True
+            if (
+                not cap.topology
+                and cap.chips_per_node is not None
+                and req_topo_chips == cap.chips_per_node
+                and cap.chips_per_node >= pod_chips
+            ):
+                return True
+        else:
+            pool_topo_chips = _parse_tpu_topology_chips(cap.topology) if cap.topology else None
+            is_multihost = _is_multihost_tpu_slice(cap.tpu_type, pool_topo_chips, cap.chips_per_node)
+            if not is_multihost and (cap.chips_per_node is None or cap.chips_per_node >= pod_chips):
+                return True
+    return False
+
+
+def check_tpu_nap_limit_unset_workload(
+    workload: dict,
+    nap_limits: dict[str, int],
+    *,
+    existing_tpu_pools: frozenset[TpuPoolCapability] = frozenset(),
+) -> dict | None:
+    """§3.17 Arm 1: direct TPU Deployment/StatefulSet blocked by missing or
+    insufficient cluster NAP `autoscaling.resourceLimits`.
+
+    Workloads selecting a `ComputeClass` (`cloud.google.com/compute-class`) route
+    through ComputeClass provisioning rather than direct NAP TPU generation, so
+    Arm 1 exempts them and Arm 2 evaluates auto-creating TPU ComputeClasses.
+    """
+    spec = workload.get("spec")
+    if not isinstance(spec, dict):
+        return None
+    template = spec.get("template")
+    template_spec = template.get("spec") if isinstance(template, dict) else None
+    if not isinstance(template_spec, dict):
+        template_spec = spec
+    node_selector = template_spec.get("nodeSelector")
+    if isinstance(node_selector, dict) and node_selector.get(COMPUTE_CLASS_LABEL):
+        return None
+    if _selects_compute_class_via_affinity(_required_node_selector_terms(template_spec)):
+        return None
+    pod_chips = _pod_tpu_chips(template_spec)
+    if pod_chips <= 0:
+        return None
+    tpu_type = _pod_single_node_label(template_spec, TPU_ACCELERATOR_LABEL)
+    if not tpu_type:
+        return None
+    topology = _pod_single_node_label(template_spec, TPU_TOPOLOGY_LABEL)
+    tolerations = [t for t in (template_spec.get("tolerations") or []) if isinstance(t, dict)]
+    if _tpu_pool_matches_workload(existing_tpu_pools, tpu_type, topology, pod_chips, tolerations):
+        return None
+    topo_chips = _parse_tpu_topology_chips(topology) if topology else None
+    required_chips = max(topo_chips or 0, pod_chips)
+    is_multihost = _is_multihost_tpu_slice(tpu_type, topo_chips, pod_chips)
+    limit = nap_limits.get(tpu_type)
+    if limit is not None and _tpu_nap_limit_covers(limit, required_chips, is_multihost=is_multihost):
+        return None
+
+    meta = workload.get("metadata") or {}
+    namespace = meta.get("namespace", "")
+    kind = workload.get("kind") or ""
+    name = meta.get("name") or ""
+    if not kind or not name:
+        return None
+    obj = f"{kind}/{name}"
+    topology_clause = f" (topology {topology})" if topology else ""
+    pod_plural = "" if pod_chips == 1 else "s"
+    req_plural = "" if required_chips == 1 else "s"
+    if limit is None:
+        omitted_template = TPU_WORKLOAD_MULTIHOST_OMITTED_EXCERPT if is_multihost else TPU_WORKLOAD_OMITTED_EXCERPT
+        excerpt = omitted_template.format(
+            pod_chips=pod_chips,
+            resource=TPU_RESOURCE,
+            pod_plural=pod_plural,
+            tpu_type=tpu_type,
+            topology_clause=topology_clause,
+            required_chips=required_chips,
+            req_plural=req_plural,
+        )
+    else:
+        capped_template = TPU_WORKLOAD_MULTIHOST_CAPPED_EXCERPT if is_multihost else TPU_WORKLOAD_CAPPED_EXCERPT
+        excerpt = capped_template.format(
+            pod_chips=pod_chips,
+            resource=TPU_RESOURCE,
+            pod_plural=pod_plural,
+            tpu_type=tpu_type,
+            topology_clause=topology_clause,
+            required_chips=required_chips,
+            req_plural=req_plural,
+            limit=limit,
+        )
+    return {"namespace": namespace, "object": obj, "excerpt": excerpt}
+
+
+def check_tpu_nap_limit_unset_compute_class(cc: dict, nap_limits: dict[str, int]) -> dict | None:
+    """§3.17 Arm 2: auto-creating TPU `ComputeClass` blocked by an *explicit*
+    cluster NAP TPU resource limit set to `<= 0`, `< required_chips` (single-host),
+    or `<= required_chips` (multi-host slice).
+
+    Live verification on GKE 1.36.4 confirmed that a `ComputeClass` with
+    `nodePoolAutoCreation.enabled: true` and explicit `priorities[].tpu`
+    bypasses NAP's omitted-TPU-key gate (`ResourceLimiter.GetMax` treats omitted
+    keys as unconstrained) and is only blocked when `autoscaling.resourceLimits`
+    explicitly caps that TPU type too low for the requested slice.
+    """
+    spec = cc.get("spec") or {}
+    if (spec.get("autopilot") or {}).get("enabled") is True:
+        return None
+    if (spec.get("nodePoolAutoCreation") or {}).get("enabled") is not True:
+        return None
+    blocked_clauses: list[str] = []
+    seen: set[tuple[str, str, int, bool, int]] = set()
+    for priority in spec.get("priorities") or []:
+        if not isinstance(priority, dict):
+            continue
+        tpu = priority.get("tpu")
+        if not isinstance(tpu, dict):
+            continue
+        tpu_type = str(tpu.get("type") or "").strip()
+        if not tpu_type or tpu_type not in nap_limits:
+            continue
+        limit = nap_limits[tpu_type]
+        topology = str(tpu.get("topology") or "").strip()
+        topo_chips = _parse_tpu_topology_chips(topology) if topology else None
+        raw_count = _gce_int(tpu.get("count"))
+        count = raw_count if (raw_count is not None and raw_count > 0) else 0
+        required_chips = max(topo_chips or 0, count)
+        is_multihost = _is_multihost_tpu_slice(tpu_type, topo_chips, count or None)
+        if _tpu_nap_limit_covers(limit, required_chips, is_multihost=is_multihost):
+            continue
+        key = (tpu_type, topology, required_chips, is_multihost, limit)
+        if key in seen:
+            continue
+        seen.add(key)
+        topology_clause = f" (topology {topology})" if topology else ""
+        if required_chips > 0:
+            if is_multihost:
+                requirement = f"multi-host slice of {required_chips} chips; NAP maximum must be > {required_chips}"
+            else:
+                req_plural = "" if required_chips == 1 else "s"
+                requirement = f"{required_chips} chip{req_plural} required"
+            blocked_clauses.append(
+                TPU_CC_CAPPED_CLAUSE.format(
+                    tpu_type=tpu_type,
+                    topology_clause=topology_clause,
+                    requirement=requirement,
+                    limit=limit,
+                )
+            )
+        else:
+            blocked_clauses.append(
+                TPU_CC_ZERO_CLAUSE.format(
+                    tpu_type=tpu_type,
+                    topology_clause=topology_clause,
+                    limit=limit,
+                )
+            )
+    if not blocked_clauses:
+        return None
+    name = (cc.get("metadata") or {}).get("name", "")
+    return {
+        "object": f"ComputeClass/{name}",
+        "excerpt": f"{TPU_CC_EXCERPT_PREFIX}{EXCERPT_SEPARATOR.join(blocked_clauses)}",
+    }
+
+
+# --------------------------------------------------------------------------- #
 # 3.10 reservation-mismatch-risk
 # --------------------------------------------------------------------------- #
 
@@ -2735,14 +3490,20 @@ def shared_reservation_clause(reservation: dict, scope_projects: frozenset[str] 
 
 
 def check_reservation(
-    reservation: dict, scope_projects: frozenset[str] | None = None, scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None
+    reservation: dict,
+    scope_projects: frozenset[str] | None = None,
+    scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None,
+    owner: str | None = None,
 ) -> dict | None:
     """§3.10(c): a reservation at most half used with at least
     `RESERVATION_IDLE_MIN_INSTANCES` idle. A shared one's excerpt also names
     who may consume it (`shared_reservation_clause`), split against
     `scope_projects`, the install's declared scope, when the run has one.
     `scope_numbers` is called only for a flagged reservation with a numeric
-    consumer to match; the hit then carries `NUMBERS_READ_KEY`."""
+    consumer to match; the hit then carries `NUMBERS_READ_KEY`. `owner` is
+    the project whose `reservations list` holds it: when a project besides
+    the owner may consume it, the excerpt carries the reference that
+    project uses (`SHARED_RESERVATION_REFERENCE`) after the idle count."""
     specific = reservation.get("specificReservation") or {}
     # `inUseCount` defaults to 0 rather than to "unknown": proto3 JSON omits a
     # zero int64, so the reservation nothing is consuming -- the one §3.10(c)
@@ -2762,6 +3523,12 @@ def check_reservation(
         excerpt = f"inUseCount={in_use}/{count} ({ratio * 100:.0f}% used, {count - in_use} idle)"
         wanted = _needs_scope_numbers(reservation, scope_projects)
         numbers = scope_numbers(wanted) if scope_numbers and wanted else None
+        share = reservation_share(reservation)
+        consumed_elsewhere = share is not None and (
+            share.share_type == SHARE_TYPE_ORGANIZATION or (share.share_type == SHARE_TYPE_SPECIFIC_PROJECTS and bool(share.consumers or share.rejected))
+        )
+        if owner and consumed_elsewhere:
+            excerpt += EXCERPT_SEPARATOR + SHARED_RESERVATION_REFERENCE.format(owner=owner, name=reservation.get("name", ""))
         shared = shared_reservation_clause(reservation, scope_projects, numbers)
         if shared:
             excerpt += EXCERPT_SEPARATOR + shared
@@ -2863,10 +3630,7 @@ def file_reserved_pools(entry: dict, zones_by_project: dict[str, dict[str, list[
         elif outside_owners:
             outside.append(f"{reserved['pool']} (project {', '.join(outside_owners)})")
         else:
-            where = "; ".join(
-                f"reservation {name}: found {'only in ' + ', '.join(sorted(zones)) if zones else 'in no zone'} of project {owner}"
-                for owner, name, zones in found
-            )
+            where = RESERVATION_EXCERPT_JOINER.join(_reservation_found(owner, name, zones) for owner, name, zones in found)
             entry["candidates"].append(
                 _emit(
                     slug,
@@ -2882,31 +3646,178 @@ def file_reserved_pools(entry: dict, zones_by_project: dict[str, dict[str, list[
                     },
                 )
             )
+    _record_uncompared_reservations(entry, slug, unread, outside, RESERVED_POOLS_SUBJECT, RESERVED_POOLS_NOUN)
+
+
+def _reservation_found(owner: str, name: str, zones: list[str], compared: str = "") -> str:
+    """Where one named reservation was found, for the excerpt of the two
+    reservation comparisons. `compared` names the zones of the comparison when
+    they are not in the excerpt already."""
+    where = RESERVATION_FOUND_ONLY_IN.format(zones=RESERVATION_ZONE_JOINER.join(sorted(zones))) if zones else RESERVATION_FOUND_IN_NO_ZONE
+    return RESERVATION_FOUND_EXCERPT.format(name=name, compared=compared, where=where, owner=owner)
+
+
+def _record_uncompared_reservations(entry: dict, slug: str, unread: list[str], outside: list[str], subject: str, noun: str) -> None:
+    """What the two reservation comparisons could not judge, on the entry: the
+    users of a reservation whose owner project was not read in this run
+    (`unread`), or is not a project of this run (`outside`)."""
     limitations: list[str] = []
     if unread:
         # Unevaluated, as a failed read is everywhere else here: the check
-        # recorded as run would publish these pools as compared and clean.
-        reason = (
-            f"these node pools consume only a named reservation, and the reservations of its owner "
-            f"project were not read in this run: {', '.join(unread)}"
-        )
-        entry["checks_unevaluated"] = sorted(
-            [*entry.get("checks_unevaluated", []), {"check": slug, "reason": reason}], key=lambda e: e["check"]
-        )
+        # recorded as run would publish these as compared and clean.
+        reason = f"{subject}, and the reservations of its owner project were not read in this run: {', '.join(unread)}"
+        unevaluated = entry.get("checks_unevaluated", [])
+        earlier = next((e for e in unevaluated if e["check"] == slug), None)
+        if earlier:
+            earlier["reason"] = f"{earlier['reason']}; {reason}"
+        else:
+            entry["checks_unevaluated"] = sorted([*unevaluated, {"check": slug, "reason": reason}], key=lambda e: e["check"])
         entry["commands"] = [c for c in entry["commands"] if c["check"] != slug]
         limitations.append(f"{slug} could not be judged: {reason}")
     if outside:
         limitations.append(
-            f"{slug} did not compare these node pools with the reservation they name, because its "
+            f"{slug} did not compare these {noun} with the reservation they name, because its "
             f"owner project is not a project ID of this run: {', '.join(outside)}"
         )
     if limitations:
         entry["limitations"] = "; ".join([*filter(None, [entry.get("limitations")]), *limitations])
 
 
+def reserved_class_rules(cc: dict, project: str, cluster_zones: list[str] | tuple[str, ...] = ()) -> list[dict]:
+    """The priority rules of a ComputeClass that consume only named
+    reservations (§3.10(b)): for each, its 1-based place and its reservations.
+    A reservation is `(owner project, name, zones, whose zones)`. A
+    reservation with no `project` is one of the cluster's own project. A name
+    is read as `reservation_owner` reads the value of a node pool.
+
+    The zones are those in which the rule can use the reservation. In order:
+    the `zones` of the reservation's own `specific[]` item, as
+    `_priority_zones` reads them; the rule's `location.zones`;
+    `cluster_zones`, the zones in which the cluster makes nodes for the class.
+    With none of the three, the zones are empty and each zone counts.
+
+    An item whose `name` or `project` is not text is not a reservation, and a
+    `zones` value that is not a list of text gives no zone: such a value must
+    not stop the fleet step."""
+    rules = []
+    for place, priority in enumerate((cc.get("spec") or {}).get("priorities") or [], start=1):
+        reservations = priority.get("reservations") if isinstance(priority, dict) else None
+        if not isinstance(reservations, dict) or reservations.get("affinity") != SPECIFIC_RESERVATION_AFFINITY:
+            continue
+        location = priority.get("location")
+        rule_zones = _zone_names(location.get("zones")) if isinstance(location, dict) else []
+        named = []
+        for item in reservations.get("specific") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]:
+                continue
+            if not isinstance(item.get("project") or project, str):
+                continue
+            homes = (
+                (_zone_names(item.get("zones")), CLASS_ZONES_OF_RESERVATION),
+                (rule_zones, CLASS_ZONES_OF_RULE),
+                (sorted(cluster_zones), CLASS_ZONES_OF_CLUSTER),
+            )
+            zones, zones_of = next((home for home in homes if home[0]), ([], ""))
+            named.append((*reservation_owner(item["name"], item.get("project") or project), zones, zones_of))
+        if named:
+            rules.append({"class": cc["metadata"]["name"], "rule": place, "reservations": sorted(named)})
+    return rules
+
+
+def _zone_names(value: object) -> list[str]:
+    """`value`, sorted, when it is a list of zone names; else no zone."""
+    return sorted(value) if isinstance(value, list) and all(isinstance(zone, str) for zone in value) else []
+
+
+def file_reserved_classes(entry: dict, zones_by_project: dict[str, dict[str, list[str]]], swept: frozenset[str]) -> None:
+    """§3.10(b) for one cluster entry, where GKE's status does not name the
+    reservation: a ComputeClass rule that consumes only named reservations,
+    none of which exists in a zone in which the rule can use it. Each named
+    reservation has its own zones, as `reserved_class_rules` gives them. With
+    no zone known for a reservation, one zone that holds it is enough.
+
+    Run by `collect_fleet` beside `file_reserved_pools`, with the same two
+    halves. One finding for a class, with each such rule in its excerpt. A
+    class that has a candidate of the affinity form (§3.10(a)) keeps one
+    candidate: `class_reservation_hit` joins the two."""
+    slug = RESERVATION_MISMATCH_RISK
+    unread: list[str] = []
+    outside: list[str] = []
+    missing: dict[str, list[tuple[str, list[str], str]]] = {}
+    for reserved in entry.pop(RESERVED_CLASSES_KEY, []):
+        found = [(owner, name, zones, zones_of, zones_by_project.get(owner, {}).get(name, [])) for owner, name, zones, zones_of in reserved["reservations"]]
+        if any(held and (not zones or set(held) & set(zones)) for _, _, zones, _, held in found):
+            continue
+        owners = sorted({owner for owner, _, _, _, _ in found})
+        unread_owners = [owner for owner in owners if owner in swept and owner not in zones_by_project]
+        outside_owners = [owner for owner in owners if owner not in swept]
+        target = f"ComputeClass/{reserved['class']}"
+        if unread_owners:
+            unread.append(f"{target} (project {', '.join(unread_owners)})")
+        elif outside_owners:
+            outside.append(f"{target} (project {', '.join(outside_owners)})")
+        else:
+            where = RESERVATION_EXCERPT_JOINER.join(
+                _reservation_found(
+                    owner,
+                    name,
+                    held,
+                    CLASS_COMPARED_ZONES_EXCERPT.format(zones_of=zones_of, zones=RESERVATION_ZONE_JOINER.join(zones)) if zones else "",
+                )
+                for owner, name, zones, zones_of, held in found
+            )
+            excerpt = CLASS_RULE_EXCERPT.format(rule=reserved["rule"], affinity=SPECIFIC_RESERVATION_AFFINITY, found=where)
+            missing.setdefault(reserved["class"], []).append((excerpt, owners, reserved["command"]))
+    for name, rules in missing.items():
+        owners = sorted({owner for _, rule_owners, _ in rules for owner in rule_owners})
+        hit = {
+            "object": f"ComputeClass/{name}",
+            "severity": MISSING_RESERVATION_SEVERITY,
+            "excerpt": RESERVATION_EXCERPT_JOINER.join(excerpt for excerpt, _, _ in rules),
+            "impact": CLASS_RESERVATION_MISSING_IMPACT,
+            "needs_triage": RESERVED_CLASS_TRIAGE,
+            # Both reads: the classes, then the reservations of each owner project.
+            "command": RESERVATION_COMMAND_JOINER.join([rules[0][2], *(shlex.join(reservations_argv(owner)) for owner in owners)]),
+        }
+        # The cluster step filed the affinity form of this class, if it has one.
+        earlier = next((c for c in entry["candidates"] if c["check"] == slug and c["object"] == hit["object"]), None)
+        if earlier:
+            entry["candidates"][entry["candidates"].index(earlier)] = _emit(slug, class_reservation_hit(earlier, hit))
+        else:
+            entry["candidates"].append(_emit(slug, hit))
+    _record_uncompared_reservations(entry, slug, unread, outside, RESERVED_CLASSES_SUBJECT, RESERVED_CLASSES_NOUN)
+
+
 # --------------------------------------------------------------------------- #
 # 3.7 quota-exhaustion-risk
 # --------------------------------------------------------------------------- #
+
+
+def pool_families_by_region(clusters: Sequence[dict]) -> dict[str, set[str]]:
+    """The machine families with a Service Usage per-family CPU bucket
+    (`PER_FAMILY_CPU_QUOTA_FAMILIES`) among the node pools each region's
+    clusters listed at discovery. A cluster whose listing carried no
+    `nodePools` adds nothing."""
+    by_region: dict[str, set[str]] = {}
+    for cluster in clusters:
+        pools = cluster.get(LISTED_NODE_POOLS_KEY)
+        region = region_of(str(cluster.get(CLUSTER_LOCATION_FIELD) or ""))
+        if not isinstance(pools, list) or not region:
+            continue
+        for pool in pools:
+            config = pool.get(POOL_CONFIG_FIELD) if isinstance(pool, dict) else None
+            machine_type = config.get(POOL_MACHINE_TYPE_FIELD) if isinstance(config, dict) else None
+            family = _pool_family(machine_type) if isinstance(machine_type, str) else ""
+            if family in PER_FAMILY_CPU_QUOTA_FAMILIES:
+                by_region.setdefault(region, set()).add(family)
+    return by_region
+
+
+def unmeasured_family_quotas(quotas: Sequence[dict], families: set[str]) -> list[str]:
+    """The families, upper case and sorted, whose `<FAMILY>_CPUS` metric a
+    region's `regions describe` quotas do not list."""
+    listed = {str(q.get(REGION_QUOTA_METRIC_KEY) or "") for q in quotas if isinstance(q, dict)}
+    return sorted(f.upper() for f in families if f"{f.upper()}{FAMILY_CPU_QUOTA_SUFFIX}" not in listed)
 
 
 def check_quota(quota: dict, region: str) -> dict | None:
@@ -3381,6 +4292,7 @@ def check_dr_region_capacity_gap(
     machine_types_readable: bool = True,
     quotas_readable: bool = True,
     unevaluated_out: list[dict] | None = None,
+    notes_out: list[str] | None = None,
 ) -> list[dict]:
     """Compare a primary cluster's production node pools against a DR region.
 
@@ -3393,7 +4305,11 @@ def check_dr_region_capacity_gap(
 
     When `unevaluated_out` is provided, attached accelerators whose regional
     GPU quota metric is absent from `dr_quotas` (on an offered shape) are
-    recorded there instead of silently passing.
+    recorded there instead of silently passing. When `notes_out` is provided,
+    a pool on an offered shape whose family's CPU limit is a Service Usage
+    per-family bucket `dr_quotas` lists no metric for
+    (`collector_run.cpu_family_quota_unmeasured`) is named there, so the
+    region does not read as matching on a quota nobody measured.
     """
     if _dr_cluster_excluded(primary_cluster):
         return []
@@ -3502,6 +4418,19 @@ def check_dr_region_capacity_gap(
                             }
                         )
                         flagged_metrics_by_pool.add(cpu_metric)
+                elif (
+                    notes_out is not None
+                    and not capacity_reasons
+                    and cpu_family_quota_unmeasured(family, quota_limits, preemptible=preemptible)
+                ):
+                    notes_out.append(
+                        DR_FAMILY_QUOTA_UNMEASURED_NOTE.format(
+                            pool=pool_name,
+                            machine_type=machine_type,
+                            region=target_region,
+                            metrics=f"{family.upper()}{FAMILY_CPU_QUOTA_SUFFIX}",
+                        )
+                    )
             for accel_type, gpu_needed in sorted(accelerators_needed.items()):
                 base_gpu_metric = DR_ACCELERATOR_QUOTA_METRICS.get(accel_type)
                 gpu_metric = (
@@ -3713,11 +4642,13 @@ def collect_dr_region_parity(
     gcloud calls) and live read-only evaluation via `gcloud compute
     machine-types list` and `gcloud compute regions describe`. Read failures
     and deadline expirations record an unevaluated limitation rather than
-    emitting a false positive.
+    emitting a false positive. A pool whose family's quota the region read
+    cannot show is named in `notes`, not `limitations`.
     """
     findings: list[dict] = []
     unevaluated: list[dict] = []
     limitations: list[str] = []
+    notes: list[str] = []
     pairs_evaluated: list[dict] = []
     commands_run: list[str] = []
 
@@ -3769,6 +4700,7 @@ def collect_dr_region_parity(
                 machine_types_readable=mt_ok,
                 quotas_readable=q_ok,
                 unevaluated_out=pair_unevaluated,
+                notes_out=notes,
             )
             unevaluated.extend(pair_unevaluated)
             limitations.extend(entry["reason"] for entry in pair_unevaluated)
@@ -3790,6 +4722,7 @@ def collect_dr_region_parity(
             "findings": findings,
             "unevaluated": unevaluated,
             "limitations": limitations,
+            NOTES_KEY: notes,
             "commands": commands_run,
         }
 
@@ -3931,6 +4864,7 @@ def collect_dr_region_parity(
             machine_types_readable=mt_ok,
             quotas_readable=q_ok,
             unevaluated_out=pair_unevaluated,
+            notes_out=notes,
         )
         unevaluated.extend(pair_unevaluated)
         limitations.extend(entry["reason"] for entry in pair_unevaluated)
@@ -3953,6 +4887,7 @@ def collect_dr_region_parity(
         "findings": findings,
         "unevaluated": unevaluated,
         "limitations": limitations,
+        NOTES_KEY: notes,
         "commands": commands_run,
     }
 
@@ -4616,6 +5551,8 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
     )
 
     candidates: list[dict] = []
+    # §3.10(b): the class rules that the fleet step compares with reservations.
+    reserved_classes: list[dict] = []
     commands: dict[str, dict] = {}
 
     # A claim that names no class gets the cluster's default, and most charts
@@ -4733,13 +5670,38 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
                     candidates.append(_emit(UNBACKED_MANUAL_FALLBACK, {**hit, "command": f"{class_read_command}; {pools_record['command']}"}))
         elif not autopilot and _manual_fallback_class(cc) and not _cluster_default_class(cc):
             manual_fallback_unread.append(f"ComputeClass/{cc_meta['name']}")
-        if not non_production:
-            for hit in [check_reservation_affinity(cc)]:
-                if hit:
-                    # Stamped: an unread pool list or an unread owner project
-                    # drops this slug's record (§3.10(d)).
-                    candidates.append(_emit("reservation-mismatch-risk", {**hit, "command": dump_record["command"]}))
-        for hit in [check_compute_class_status(cc)]:
+        # §3.10(a), and §3.10(b) from the class's own status; §3.10 does not
+        # flag non-production. One candidate for a class that has the two.
+        reservation_hit = None if non_production else check_class_reservation_status(cc)
+        for hit in [None if non_production else class_reservation_hit(check_reservation_affinity(cc), reservation_hit)]:
+            if hit:
+                # Stamped: an unread pool list or an unread owner project
+                # drops this slug's record (§3.10(d)).
+                candidates.append(_emit(RESERVATION_MISMATCH_RISK, {**hit, "command": dump_record["command"]}))
+        if not non_production and not reservation_hit:
+            # GKE did not name a reservation: the fleet step compares the rules
+            # with the reservations of their owner projects. A rule that names
+            # no zone gets the zones in which the cluster makes nodes for the
+            # class. These are the node locations, the auto-provisioning
+            # locations, and the locations of the node pools that carry the
+            # class label. A pool can be in a zone outside the first two. This
+            # is the widest set, as `cluster_zone_span` takes it, so a
+            # reservation that the class can use is not filed `critical`.
+            # Where the pool list was not read, the pools' zones are not
+            # known, and each zone counts.
+            node_zones = (
+                []
+                if not autopilot and not pools_readable
+                else sorted(
+                    {
+                        *(cluster.get("locations") or []),
+                        *(cluster.get("autoprovisioning_locations") or []),
+                        *(zone for pool in _class_pools(cc_meta["name"], node_pools) for zone in (pool.get("locations") or [])),
+                    }
+                )
+            )
+            reserved_classes += [{**rule, "command": dump_record["command"]} for rule in reserved_class_rules(cc, project, node_zones)]
+        for hit in [check_compute_class_status(cc, reservation_filed=bool(reservation_hit))]:
             if hit:
                 # Stamped, as the workload arms below are: a failed pool list pops
                 # this slug's record, and the class's own status does not need the pools.
@@ -4810,6 +5772,12 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
             {
                 "check": GPU_POOL_MISSING_TAINT,
                 "reason": GPU_POOL_AUTOPILOT_REASON,
+            }
+        )
+        not_applicable.append(
+            {
+                "check": TPU_NAP_LIMIT_UNSET,
+                "reason": TPU_NAP_AUTOPILOT_REASON,
             }
         )
     elif pools_readable:
@@ -4951,6 +5919,60 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
             )
         else:
             commands[UNBACKED_MANUAL_FALLBACK] = dump_record
+
+    if not autopilot:
+        if not has_nap:
+            not_applicable.append({"check": TPU_NAP_LIMIT_UNSET, "reason": TPU_NAP_NO_NAP_REASON})
+        else:
+            nap_limits = _nap_resource_limits_map(cluster.get("nap_resource_limits"))
+            listing_argv = cluster.get(LISTING_ARGV_KEY)
+            cluster_limits_command = (
+                shlex.join(listing_argv)
+                if isinstance(listing_argv, list) and listing_argv
+                else shlex.join(
+                    ["gcloud", "container", "clusters", "list", "--project", project, "--format", CLUSTER_LIST_FORMAT]
+                )
+            )
+            cc_tpu_command = f"{cluster_limits_command}{CHAIN_SEPARATOR}{class_read_command}"
+            for cc in compute_classes:
+                hit = check_tpu_nap_limit_unset_compute_class(cc, nap_limits)
+                if hit:
+                    candidates.append(_emit(TPU_NAP_LIMIT_UNSET, {**hit, "command": cc_tpu_command}))
+
+            live_nodes = [item for item in items if item.get("kind") == "Node"]
+            existing_tpu_pools = _existing_tpu_pools(
+                node_pools if pools_readable else [], live_nodes, live_node_count_by_pool
+            )
+            tpu_cmd_parts = [cluster_limits_command, dump_record["command"]]
+            if pools_readable and pools_record is not None and pools_record["command"] != cluster_limits_command:
+                tpu_cmd_parts.append(pools_record["command"])
+            tpu_limits_command = CHAIN_SEPARATOR.join(tpu_cmd_parts)
+            tpu_arm1_unread: list[str] = []
+            for workload in workloads:
+                hit = check_tpu_nap_limit_unset_workload(
+                    workload, nap_limits, existing_tpu_pools=existing_tpu_pools
+                )
+                if not hit:
+                    continue
+                if pools_readable:
+                    candidates.append(_emit(TPU_NAP_LIMIT_UNSET, {**hit, "command": tpu_limits_command}))
+                else:
+                    label = f"{hit['namespace']}/{hit['object']}" if hit.get("namespace") else hit["object"]
+                    tpu_arm1_unread.append(label)
+            if tpu_arm1_unread:
+                unread_text = OPTION_LIST_SEPARATOR.join(tpu_arm1_unread)
+                unevaluated[TPU_NAP_LIMIT_UNSET] = TPU_NAP_POOLS_UNREAD_REASON.format(
+                    workloads=unread_text, failure=pools_failure
+                )
+                limitations.append(TPU_NAP_POOLS_UNREAD_LIMITATION.format(workloads=unread_text))
+            else:
+                limits_json = json.dumps(cluster.get("nap_resource_limits") or [], sort_keys=True)
+                pools_digest = pools_record["output_sha256"] if (pools_readable and pools_record is not None) else ""
+                digest_payload = f"{limits_json}\n{dump_record['output_sha256']}\n{pools_digest}"
+                commands[TPU_NAP_LIMIT_UNSET] = _record(
+                    tpu_limits_command,
+                    Run(result.argv, 0, digest_payload, "", dump_record["duration_s"]),
+                )
 
     if span_decides:
         # §3.1 with the zone span unread: these classes vary too few
@@ -5296,6 +6318,8 @@ def collect_cluster(cluster: dict, *, run: RunFn, include_dr_snapshot: bool = Fa
     reserved_pools = [{**reserved, "command": pools_record["command"]} for pool in node_pools for reserved in [reserved_pool(pool, project)] if reserved]
     if reserved_pools:
         entry[RESERVED_POOLS_KEY] = reserved_pools
+    if reserved_classes:
+        entry[RESERVED_CLASSES_KEY] = reserved_classes
     if include_dr_snapshot:
         entry[DR_CLUSTER_SNAPSHOT_KEY] = {
             "node_pools": node_pools if pools_readable else [],
@@ -5321,12 +6345,15 @@ def collect_project(
     run: RunFn,
     scope_projects: frozenset[str] | None = None,
     scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None,
+    pool_families: dict[str, set[str]] | None = None,
 ) -> dict | None:
     """One project's own reads: its reservations and its regional quotas.
     `scope_projects` is the install's declared scope (`shared_reservation_scope`),
     which a shared reservation's consumers are split against, and
     `scope_numbers` the run's `ScopeNumberLookup` for consumers named by
-    number."""
+    number. `pool_families` (`pool_families_by_region`) names the machine
+    families each region's node pools run, so a family whose quota the
+    region's read does not list is named in `notes`."""
     res_argv = reservations_argv(project)
     reservations, res_result = run_and_gate(res_argv, run=run)
     if not cluster_regions and reservations is None and _api_disabled(res_result) and refusal_names_project(project, res_result.stderr, run=run):
@@ -5339,6 +6366,7 @@ def collect_project(
     quota_records: dict[str, dict] = {}
     quota_candidates: list[dict] = []
     failed_regions: list[str] = []
+    unmeasured_families: list[str] = []
     # Sorted so the recorded command, and the order of any limitation, is the
     # same on every run.
     for region in sorted(cluster_regions):
@@ -5348,6 +6376,15 @@ def collect_project(
             failed_regions.append(f"{region} (rc={result.rc}: {failure_detail})")
             continue
         quota_records[region] = _record(shlex.join(q_argv), result)
+        unmeasured = unmeasured_family_quotas(quotas, (pool_families or {}).get(region, set()))
+        if unmeasured:
+            unmeasured_families.append(
+                FAMILY_QUOTA_UNMEASURED_NOTE.format(
+                    families=FAMILY_LIST_SEPARATOR.join(unmeasured),
+                    region=region,
+                    metrics=FAMILY_LIST_SEPARATOR.join(f"{f}{FAMILY_CPU_QUOTA_SUFFIX}" for f in unmeasured),
+                )
+            )
         for quota in quotas:
             for hit in [check_quota(quota, region)]:
                 if hit:
@@ -5389,7 +6426,7 @@ def collect_project(
             # §3.10 does not flag non-production.
             if is_non_production(reservation.get("name", ""), reservation.get("resourceLabels")):
                 continue
-            for hit in [check_reservation(reservation, scope_projects, scope_numbers)]:
+            for hit in [check_reservation(reservation, scope_projects, scope_numbers, owner=project)]:
                 if hit:
                     if hit.pop(NUMBERS_READ_KEY, False):
                         hit["command"] = f"{shlex.join(res_argv)}{CHAIN_SEPARATOR}{PROJECT_NUMBER_READ_SHOWN}"
@@ -5421,6 +6458,11 @@ def collect_project(
         ]
     if limitations:
         entry["limitations"] = "; ".join(limitations)
+    if unmeasured_families:
+        # A note, not a limitation: `regions describe` will never list these
+        # metrics, so as a limitation it would mark every such run partial
+        # for good (`audit_report.coverage_gaps`). `finish` adopts the note.
+        entry[NOTES_KEY] = "; ".join(unmeasured_families)
     return entry
 
 
@@ -5576,7 +6618,16 @@ def collect_fleet(
         # whose only cluster is not running does not hold "no cluster".
         regions = {region_of(c["location"]) for c in (*enumerated[p][0], *enumerated[p][1]) if c.get("location")}
         try:
-            return (collect_project(p, regions, run=run, scope_projects=consumer_scope, scope_numbers=consumer_numbers),)
+            return (
+                collect_project(
+                    p,
+                    regions,
+                    run=run,
+                    scope_projects=consumer_scope,
+                    scope_numbers=consumer_numbers,
+                    pool_families=pool_families_by_region(enumerated[p][0]),
+                ),
+            )
         except Exception as exc:  # noqa: BLE001 — see crashed_project_error
             return crashed_project_error(p, exc)
 
@@ -5649,6 +6700,7 @@ def collect_fleet(
     zones_by_project = {e["project"]: e.pop(RESERVATION_ZONES_KEY) for e in project_entries if RESERVATION_ZONES_KEY in e}
     for cluster_entry in returned_clusters:
         file_reserved_pools(cluster_entry, zones_by_project, frozenset(projects))
+        file_reserved_classes(cluster_entry, zones_by_project, frozenset(projects))
     entries = returned_clusters + project_entries + failed_entries + not_running + discovery_entries
     # An unreachable cluster evaluated no check, so it leaves `scope.clusters`
     # as empty as no cluster at all; a gate-failed one stays eligible, since

@@ -10020,6 +10020,131 @@ class TestUnboundSaAutomount(unittest.TestCase):
                 )
                 self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
 
+    # GKE's fleet membership read grant: a ClusterRole `membership-reader`
+    # bound to an authenticated group. Read-only on memberships.hub.gke.io, it
+    # grants a ServiceAccount nothing the check is about, and counted it
+    # silenced the check on every fleet-registered cluster (#8413).
+    # The rule GKE writes, read on a cluster registered to a fleet (2026-12-07).
+    MEMBERSHIP_READ_RULE = [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get"]}]
+
+    def fleet_ctx(self, rules, group="system:authenticated", role_in_dump=True):
+        roles = [cluster_role("membership-reader", rules)] if role_in_dump else []
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", group)])
+        return self.ctx(roles=roles, clusterrolebindings=[binding])
+
+    def test_the_fleet_membership_read_grant_does_not_silence_the_check(self):
+        for group in ("system:authenticated", "system:serviceaccounts"):
+            with self.subTest(group=group):
+                (hit,) = collect.check_unbound_sa_automount(self.fleet_ctx(self.MEMBERSHIP_READ_RULE, group=group))
+                self.assertEqual(hit["object"], "Deployment/api")
+
+    def test_the_role_and_binding_as_gke_writes_them_do_not_silence_the_check(self):
+        """The two objects as read on a fleet-registered cluster: a label, one
+        `get` rule, and a binding to `system:serviceaccounts`."""
+        role = {
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+            "metadata": {"name": "membership-reader", "labels": {"hub.gke.io/system": "true"}},
+            "rules": [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get"]}],
+        }
+        binding = {
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+            "metadata": {"name": "membership-reader", "labels": {"hub.gke.io/system": "true"}},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "membership-reader"},
+            "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "Group", "name": "system:serviceaccounts"}],
+        }
+        ctx = self.ctx(roles=[role], clusterrolebindings=[binding])
+        (hit,) = collect.check_unbound_sa_automount(ctx)
+        self.assertEqual(hit["object"], "Deployment/api")
+
+    def test_a_finding_made_under_the_fleet_skip_says_what_it_set_aside(self):
+        """The check treats the fleet read as no grant; the finding must not
+        say "nothing is granted" and names the binding it did not count."""
+        (hit,) = collect.check_unbound_sa_automount(self.fleet_ctx(self.MEMBERSHIP_READ_RULE))
+        self.assertIn("fleet membership", hit["impact"])
+        self.assertIn("other than that read", hit["impact"])
+        self.assertIn("ClusterRoleBinding/membership-reader", hit["excerpt"])
+        self.assertEqual(hit["impact"], collect._IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ)
+
+    def test_a_finding_with_no_fleet_read_keeps_the_original_impact(self):
+        (hit,) = collect.check_unbound_sa_automount(self.ctx())
+        self.assertNotIn("impact", hit)
+        self.assertNotIn("fleet membership", hit["excerpt"])
+
+    def test_read_only_verbs_and_resource_names_within_the_rule_are_skipped(self):
+        for rule in (
+            {"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "resourceNames": ["membership"], "verbs": ["get"]},
+        ):
+            with self.subTest(rule=rule):
+                self.assertEqual(len(collect.check_unbound_sa_automount(self.fleet_ctx([rule]))), 1)
+
+    def test_only_a_clusterrolebinding_to_a_universal_group_is_set_aside(self):
+        """A RoleBinding of the role, or a binding of it to one namespace's
+        group, counts like any other grant: it is not what GKE writes, and its
+        reach is not "every ServiceAccount"."""
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        for label, kwargs in (
+            ("a binding to one namespace's group covers that namespace",
+             {"clusterrolebindings": [role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts:shop")])]}),
+            ("a RoleBinding of the ClusterRole",
+             {"rolebindings": [role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts")], ns="shop")]}),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(collect.check_unbound_sa_automount(self.ctx(roles=[role], **kwargs)), [])
+
+    def test_another_namespaces_group_grant_does_not_put_fleet_text_on_a_finding_elsewhere(self):
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts:billing")])
+        (hit,) = collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding]))
+        self.assertEqual(hit["namespace"], "shop")
+        self.assertNotIn("impact", hit)
+        self.assertNotIn("fleet membership", hit["excerpt"])
+
+    def test_the_skip_reads_the_effective_rules_of_an_aggregated_role(self):
+        # The dump carries the rules the controller filled in, not the selector.
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        role["aggregationRule"] = {"clusterRoleSelectors": [{"matchLabels": {"agg": "yes"}}]}
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts")])
+        self.assertEqual(len(collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding]))), 1)
+        role["rules"] = self.MEMBERSHIP_READ_RULE + [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+        self.assertEqual(collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding])), [])
+
+    def test_a_role_ref_of_kind_role_does_not_resolve_to_the_cluster_role_of_that_name(self):
+        # The dump holds the real ClusterRole; the binding names a Role of the
+        # same name, which is not the fleet grant and counts.
+        ctx = self.ctx(
+            roles=[cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)],
+            rolebindings=[role_binding("Role", "membership-reader", [subject("Group", "system:serviceaccounts:shop")], ns="shop")],
+        )
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
+    def test_a_membership_reader_role_with_any_wider_rule_still_counts_as_a_grant(self):
+        wider = [
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get", "update"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships", "secrets"], "verbs": ["get"]}],
+            [{"apiGroups": ["", "hub.gke.io"], "resources": ["memberships"], "verbs": ["get"]}],
+            self.MEMBERSHIP_READ_RULE + [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["*"]}],
+            self.MEMBERSHIP_READ_RULE + [{"nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": []}],
+            [],
+        ]
+        for rules in wider:
+            with self.subTest(rules=rules):
+                self.assertEqual(collect.check_unbound_sa_automount(self.fleet_ctx(rules)), [])
+
+    def test_a_membership_reader_binding_whose_role_the_dump_lacks_still_counts(self):
+        ctx = self.fleet_ctx(self.MEMBERSHIP_READ_RULE, role_in_dump=False)
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
+    def test_a_role_kind_named_membership_reader_is_not_the_fleet_grant(self):
+        ctx = self.ctx(
+            roles=[cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE, ns="shop")],
+            rolebindings=[role_binding("Role", "membership-reader", [subject("Group", "system:serviceaccounts:shop")], ns="shop")],
+        )
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
     def test_the_pod_level_override_suppresses_it(self):
         ctx = self.ctx(workloads=[self.wl(automountServiceAccountToken=False)])
         self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
@@ -17031,6 +17156,26 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
             self.assertIn("got no collector_args", collect.discover_fleet("ops-mgmt", run=lambda *a, **k: run_of(1)).error)
         collect.declared_scope.set(None, None)
         self.assertEqual(collect.discover_fleet("acme-only", run=lambda *a, **k: run_of(1)).projects, ["acme-only"])
+
+    def test_a_profile_task_runs_the_project_it_names_and_discovers_none(self):
+        # A profile worker pod says "profile-task": the compliance fan-out's child command
+        # (--project <its project> --cluster <location>/<cluster>, no scope flags) runs that project
+        # as given, and a run that names none refuses rather than reading the active gcloud
+        # project or the projects listing.
+        def nothing_listed(argv, **kwargs):
+            raise AssertionError(f"a profile task discovers no project: {argv}")
+
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "profile-task"}):
+            with mock.patch.object(collect.declared_scope, "set", wraps=collect.declared_scope.set) as handed, self.assertRaises(SystemExit):
+                with mock.patch.object(collect, "discover_fleet", side_effect=SystemExit(0)) as discovered:
+                    collect.main(["compliance-audit", "--project", "payments-prod", "--cluster", "us-central1/lane-a"])
+            handed.assert_called_once_with(None, None, None)
+            self.assertEqual("payments-prod", discovered.call_args.args[0])
+            self.assertEqual(collect.discover_fleet("payments-prod", run=nothing_listed).projects, ["payments-prod"])
+            bare = collect.discover_fleet(None, run=nothing_listed)
+            self.assertEqual(bare.projects, [])
+            self.assertIn("this is a profile task", bare.error)
+            self.assertNotIn("fleet_scope", bare.error)
 
     def test_main_hands_the_flags_to_the_resolver(self):
         # The wiring the SOP relies on: the three flags main parses reach the

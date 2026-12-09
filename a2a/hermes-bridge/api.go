@@ -54,6 +54,15 @@ const (
 	ExecutorAPI = "api"
 	// ExecutorCLI runs a task as its own `hermes chat -Q` subprocess, the
 	// original executor and Config's zero value; a fresh session per task.
+	//
+	// TEST-ONLY, AWAITING REMOVAL. No shipped bridge can run it: the bridge
+	// image holds the bridge binary and no Hermes, and cmd/hermes-bridge, the
+	// only caller of New outside tests, refuses BRIDGE_EXECUTOR=cli at start
+	// and never passes this value (TestBridgeExecutorDefault there holds
+	// that). It stays for now as the executor this package's tests drive the
+	// task lifecycle through, with a stub standing in for hermes. Removing it
+	// means moving those tests onto the API executor's stub first; do not
+	// add a caller.
 	ExecutorCLI = "cli"
 	// DefaultAPIURL is the Hermes API server's chat-completions endpoint in
 	// the pod: loopback, the port hermes's api_server binds by default.
@@ -124,6 +133,16 @@ const (
 	// may carry; the client cannot send to anything else.
 	apiURLSchemeHTTP  = "http"
 	apiURLSchemeHTTPS = "https"
+	// DefaultCardWaitStoreRestart is how long the card wait rides out a
+	// session store that refuses connections: the agent container's whole
+	// start. The operator's startup probe on that container allows 905
+	// seconds before the kubelet restarts it again (a 5 s initial delay and
+	// 90 failures at a 10 s period: agentAPIStartupProbe* in
+	// k8s-operator/internal/controller/platformagent_manifests.go), so a
+	// store refusing for longer than this, a minute past that, is not one
+	// restart. The task's deadline, a cancel and a shutdown still end the
+	// wait sooner.
+	DefaultCardWaitStoreRestart = 16 * time.Minute
 	// DefaultAPIConnectRetry and apiConnectRetryInterval pace the retry of a
 	// refused connection: the sidecar and the agent container start
 	// together, and the bridge can be consuming before hermes's API server
@@ -414,7 +433,8 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	}()
 	// Recorded before the first turn, so a card any turn files finds it;
 	// every turn of the task is the same session and conversation. Best
-	// effort: the task runs either way, and a failure is said in the answer.
+	// effort: the task runs either way, and a failure is said in the answer
+	// of a task that filed a card.
 	routeLost := false
 	routeErr := b.recordRoute(recordCtx, sessionID, run.origin)
 	<-originDone
@@ -471,6 +491,9 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	for turn := 1; ; turn++ {
 		// A follow-up's synthesis step needs work of its own (beginTurn).
 		act.beginTurn()
+		// Cards the turn before's wait left running, before the reset
+		// below forgets them (the route-lost note reads it).
+		carriedIn := carriedCards
 		if waitKanbanInTurn {
 			act.cardsFiled.Store(false)
 		}
@@ -511,7 +534,17 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			// A canceled task whose turn finished anyway won the race:
 			// completed wins, per the payload spec's cancel mapping, as on
 			// the subprocess path.
-			if routeLost {
+			// The note speaks of work still running, so it needs a card. A
+			// chat turn never clears cardsFiled, so it holds for a card any
+			// turn of this task filed. A console or A2A door turn clears it
+			// when the turn starts and when the wait settles its cards, so
+			// here it says this turn's wait left a card running; carriedIn
+			// adds one an earlier turn left running, which this wait may
+			// have given up on with cardsFiled already cleared (or settled:
+			// the note then shows, as it always did). An untraced bridge
+			// never hears a card filed (apiTraced), so it keeps the note
+			// rather than drop it where a result is lost.
+			if routeLost && (act.cardsFiled.Load() || carriedIn || !act.traced) {
 				// Above a declared step's line, which has to stay last.
 				text = chatanswer.WithNote(text, routeLostNote)
 			}
@@ -826,7 +859,8 @@ func newAPIClient() *http.Client {
 // apiExecutorValid reports whether cfg names a usable API executor: the
 // name, a URL and the key the server needs before it honours the session
 // headers. The daemon picks this executor with no key only when told to
-// (BRIDGE_EXECUTOR=api), so an empty key here is a misdeclared sidecar,
+// (BRIDGE_EXECUTOR=api; unset with no key it refuses on its own), so an
+// empty key here is a misdeclared sidecar,
 // refused at start rather than one 401 per task.
 func apiExecutorValid(cfg *Config) error {
 	if strings.TrimSpace(cfg.APIKey) == "" {

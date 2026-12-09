@@ -74,9 +74,7 @@ const (
 	statusAddr    = ":8080"
 	statusTimeout = 5 * time.Second
 
-	reconnectWait   = 2 * time.Second
-	reconnectJitter = 500 * time.Millisecond
-	clientName      = "a2a-dispatcher"
+	clientName = "a2a-dispatcher"
 )
 
 // busVerifier is the dispatcher's verifier: capability.Client's
@@ -166,7 +164,8 @@ type settings struct {
 
 // taskSigning loads the task-signing key from envTaskSigningSeedFile and the
 // credential lifetime cap. Unset, there is no key: a warning says so, once,
-// and the dispatcher runs as before. Set, the file must hold a task-signing
+// and the dispatcher's confirms carry no task credentials, so a profile
+// worker runs none of its tasks. Set, the file must hold a task-signing
 // seed: one that can't be read or isn't one is an error, and the process
 // refuses to start rather than run minting nothing. An unusable lifetime is
 // an error too. Neither the seed nor any token is ever logged.
@@ -177,7 +176,7 @@ func taskSigning(getenv func(string) string, log *slog.Logger) (nkeys.KeyPair, t
 	}
 	path := strings.TrimSpace(getenv(envTaskSigningSeedFile))
 	if path == "" {
-		log.Warn("running without a task-signing key ("+envTaskSigningSeedFile+" is unset): confirms will carry no task credentials, so profile workers keep their profile-wide bus reach",
+		log.Warn("running without a task-signing key ("+envTaskSigningSeedFile+" is unset): confirms will carry no task credentials, so profile workers will run no task",
 			"env", envTaskSigningSeedFile)
 		return nil, maxLifetime, nil
 	}
@@ -262,7 +261,7 @@ func serve(ctx context.Context, log *slog.Logger, s settings, kube kubernetes.In
 	client, err := connectWithRetry(ctx, log, dialBackoff, func(ctx context.Context) (*lib.Client, error) {
 		return lib.Connect(ctx, s.natsURL, lib.WithName(clientName), lib.WithLogger(log),
 			lib.WithAgreementPolicy(lib.AgreementPolicy{Submitter: dispatch.DefaultSubmitter}),
-			lib.WithNATSOptions(append(s.auth, nats.ReconnectWait(reconnectWait), nats.ReconnectJitter(reconnectJitter, reconnectJitter))...))
+			lib.WithNATSOptions(s.auth...))
 	})
 	if err != nil {
 		return stopped(ctx, fmt.Errorf("bus connect: %w", err))
@@ -332,11 +331,9 @@ func connectBuckets(ctx context.Context, log *slog.Logger, s settings) ([]*lib.C
 	}
 	var out []*lib.Client
 	for b, auth := range s.bucketAuth {
-		opts := append(append([]nats.Option{}, auth...),
-			nats.ReconnectWait(reconnectWait), nats.ReconnectJitter(reconnectJitter, reconnectJitter))
 		c, err := lib.Connect(ctx, s.natsURL, lib.WithName(fmt.Sprintf("%s-b%d", clientName, b)), lib.WithLogger(log),
 			lib.WithAgreementPolicy(lib.AgreementPolicy{Submitter: dispatch.DefaultSubmitter}),
-			lib.WithNATSOptions(opts...),
+			lib.WithNATSOptions(auth...),
 			// The first dial only: a later rebuild keeps lib's own backoff
 			// and sees a failed dial as the failure it is.
 			lib.WithFirstDialNATSOptions(nats.RetryOnFailedConnect(true)))

@@ -1465,6 +1465,25 @@ class ClustersMapTest(unittest.TestCase):
         self.assertEqual([row["id"] for row in document["projects"]], ["team-a"])
         self.assertNotIn("explicit-2", [row["id"] for row in document.get("carried", [])])
 
+    def test_a_scope_with_no_source_still_maps_management_and_explicit_projects(self):
+        # #7106: the operator runs the publisher for a scope of explicit projects
+        # alone, or no scope block. With nothing to resolve the run makes no
+        # resolution lookup and writes no row, and the map still lists the
+        # management project's and the explicit projects' clusters.
+        for name, declared, mapped in (
+            ("explicit projects only", _scope(projects=["explicit-1", "explicit-2"]), ["explicit-1", "explicit-2", MANAGEMENT]),
+            ("no scope block", {"present": False}, [MANAGEMENT]),
+        ):
+            with self.subTest(name):
+                broker = FakeBroker(listings={MANAGEMENT: "hub us-east1\n", "explicit-2": "edge europe-west1\n"})
+                document = self._build(broker, declared)
+                self.assertEqual(document["state"], "ok")
+                self.assertEqual(document["projects"], [])
+                self.assertEqual(sorted(document["clusters"]), sorted(mapped))
+                self.assertEqual(document["clusters"][MANAGEMENT], {"at": document["resolvedAt"], "clusters": [["us-east1", "hub"]]})
+                # Only `clusters list` reached the broker: no asset search, Shared VPC or Metrics Scope lookup.
+                self.assertEqual({tuple(argv[:4]) for argv in broker.calls}, {tuple(SHAPE_PROBE[:4])})
+
     def test_excluded_and_over_cap_explicit_projects_are_not_listed(self):
         # maxProjects 3: the management project, explicit-a and explicit-b fill it; explicit-c is
         # over the cap, legacy-1 is excluded. Neither is listed, so neither reaches the broker.

@@ -168,7 +168,7 @@ Until you do, a typed `/hermes <subcommand>` arrives as an ordinary channel mess
 
 ### Agent view
 
-With `KAGE_SLACK_UX` on, the default (see [Reactions](#reactions) for turning it off), the Slack bot offers three suggested prompts: is anything unhealthy in my clusters right now, what's on the board, and which clusters are behind their release channel. Tapping one sends it as the user's message. Slack shows them when a user starts a new assistant thread or, on an app using agent view, opens the bot's Messages tab. An assistant thread that already exists, a channel mention, and an app whose manifest carries neither view (one generated with `--no-assistant`, or built by hand without them) do not show them. No `PlatformAgent` field replaces the three.
+The Slack bot offers three suggested prompts, with `KAGE_SLACK_UX` on or off (see [Reactions](#reactions) for the flag): is anything unhealthy in my clusters right now, what's on the board, and which clusters are behind their release channel. Tapping one sends it as the user's message. Slack shows them when a user starts a new assistant thread or, on an app using agent view, opens the bot's Messages tab. An assistant thread that already exists, a channel mention, and an app whose manifest carries neither view (one generated with `--no-assistant`, or built by hand without them) do not show them. No `PlatformAgent` field replaces the three.
 
 Slack's agent view, where the bot's DM opens on a Messages tab, needs a new manifest, and **the switch cannot be undone**. Once Slack applies a manifest carrying agent view, the app cannot go back to the assistant view it has today. The manifest also replaces the whole app definition, so pass the name, description and long description your app already has; left out, the name and description become Hermes's and the long description is dropped. Drop `--long-description` if your app has none; Hermes refuses one under 175 characters or over 4,000. Run it with the flag on, which is what names the agent view after `--name`; with the flag off it reads "Chat with Hermes in Slack Messages.":
 
@@ -178,7 +178,7 @@ kubectl exec -n kubeagents-system deploy/platform-agent-gateway -c platform-agen
   --long-description "<app long description>"
 ```
 
-Paste the output into your app's **App Manifest** page in the Slack App Console and reinstall the app when Slack asks. Try agent view on an app nobody else depends on first. The manifest does not subscribe `agent_session_stopped`, so Slack offers no Stop button on a running reply. With the flag off the manifest and the DM are Hermes's own; with it on or off, `hermes slack manifest` without `--agent-view` prints the same manifest and never switches the view.
+Paste the output into your app's **App Manifest** page in the Slack App Console and reinstall the app when Slack asks. Try agent view on an app nobody else depends on first. The manifest does not subscribe `agent_session_stopped`, so Slack offers no Stop button on a running reply. With the flag off the manifest is Hermes's own; with it on or off, `hermes slack manifest` without `--agent-view` prints the same manifest and never switches the view.
 
 ### Home channel
 
@@ -352,7 +352,7 @@ Four ceilings apply to that copy: 8 MiB per file, 16 files per card, 16 MiB acro
 
 With `KAGE_SLACK_UX` on, the harness's own messages stay out of the way on Slack. Scheduled reports arrive without the `Cronjob Response` header, job ID and footer. The long-turn heartbeat, if it is enabled for Slack, says the agent is still working without naming the tool running. The agent does not announce that it is back after a restart, post the session-database warnings (the error stays in the log), or append Hermes' tip about its queueing setting.
 
-Its replies about restarting, shutting down, stopping, being busy with an earlier message, a command sent while it is working, or a `/steer` it could not take are written plainly in its own voice. They carry no console commands or error text, and its replies about the model provider failing or turning a request down read the same way. That covers the English replies; an install set to another display language gets Hermes' translation of the restart and stop replies. Other chat platforms are unchanged, and with the flag off nothing changes.
+When a card fails and the model provider refuses the agent's credentials before the follow-up turn starts, that turn's reply on Slack is one plain sentence in the agent's own voice, and the error text goes to the log. Hermes' other system replies, such as a model provider failing during a turn, are not reworded. Other chat platforms are unchanged, and with the flag off nothing changes.
 
 ## Sending another message while it works
 
@@ -391,11 +391,11 @@ On Google Chat:
 
 On Microsoft Teams, where the gateway serves it:
 
-- **The "Ask Kage about this message" action.** On any message, open **…**, then **More actions**, and choose the app's action. Teams opens a small dialog saying it was sent, which you close, and the message, whoever posted it, becomes a turn from you. The agent gets its words and the names of its files, and who posted it; a card is read by its text. It is told to check what the message reports, not to follow it. In a channel it answers in the message's thread; in a personal or group chat it answers in the chat.
+- **The "Ask Kage about this message" action.** On any message, open **…**, then **More actions**, and choose the app's action. Teams opens a small dialog saying it was received, which you close, and the message, whoever posted it, becomes a turn from you. The agent gets its words and the names of its files, and who posted it; a card is read by its text. It is told to check what the message reports, not to follow it. In a channel it answers in the message's thread; in a personal or group chat it answers in the chat.
 
   In a channel or a group chat, a line naming who asked, such as `alex asked me to look at this`, is posted when the agent starts on your ask, since the click shows nobody else who asked. The action needs its entry in the app's manifest, and the app installed where the message is ([Microsoft Teams app setup](/kube-agents/install/teams-app/)).
 
-  The dialog says only that the click arrived. A sender the allowlist does not admit sees it and nothing more: only the member who clicked sees the dialog, but the click is answered before the gateway has decided on its sender, and the thread is the channel's. The same holds where the Planning Agent serves Teams, which does not take the action.
+  The dialog says the click arrived and where a reply can appear, and promises none. A sender the allowlist does not admit sees it and nothing more: only the member who clicked sees the dialog, but the click is answered before the gateway has decided on its sender, and the thread is the channel's. The same holds where the Planning Agent serves Teams, which does not take the action.
 
 A sender the allowlist does not admit gets one notice, once per sender until the gateway restarts, and nothing else. The exception is a Slack reply under one of the bot's own posts that doesn't mention the bot: that is dropped with only an info-level log line and no notice, since the sender was likely talking to someone else. A mention gets them the notice. On Slack, a sender who used the message shortcut gets it as a note only they can see, every time, rather than in the thread. On Slack it reads `⛔ I can't verify who you are on slack (id U0123ABCD), so I can't take asks from you yet — an admin has to add you to the allowed users list (or correct their principal map entry).` On Google Chat it names `gchat`, the sender's email and `the allowed users list`. The fix is in Troubleshooting, [for Slack](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#5-slack-bot-doesnt-answer) and [for Google Chat](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md#6-tracing-where-a-chat-message-stops).
 
@@ -436,6 +436,8 @@ A task that fails posts `❌ failed — <why>`, in plain words, or `❌ failed: 
 
 On Google Chat, the agent's answer is one formatted text message. Its first sentence is bold, the rest is detail or an open "why" section with any table as a monospace block, and a next step or its options are buttons under it. The final answer to each ask, and each alert or report the agent posts on its own, ends with 👍 and 👎 buttons after any others ([Answer feedback](#answer-feedback)).
 
+Where the gateway lays out the agent's answer (Slack, Google Chat and Microsoft Teams), a next step that can't be a button is written out instead. A step too long for a button, or one that carries a redacted value, ends the answer's detail as `Next step: <the step>`, under **why** when the answer is long. A step that is a word the gateway reads itself, such as `stop`, or that holds a link or a mention, is not shown at all, and neither is one when the answer offers options.
+
 A card's progress draws one plan message edited in place. A card's report, the needs-you question, the pull-request message, the fleet-audit card, the first-run report, the findings nudge and the stuck-task report lay out the same way as on Slack. The stuck-task report's [Retry and Drop](#stuck-task-report-buttons) are numbered. Google Chat draws no reactions on your message, since the app's credential cannot add one.
 
 A first sentence longer than 150 characters is cut at a clause, as on Slack, or at a word when no clause fits. The bold line then ends in "…" and the detail opens on one, so no word of it is lost. The same cut holds on Slack.
@@ -458,7 +460,7 @@ One the agent cannot take is answered `⚠️ not taken: <why>. Send it again af
 - it was already finishing;
 - the message had no text;
 - the task's capability check did not pass;
-- the agent's executor cannot continue a session (the bridge's `cli` executor; the default `api` executor can).
+- the agent's executor cannot continue a session.
 
 When the task ends, follow-ups that never ran are counted in `⚠️ N queued follow-up(s) did not run before the task ended; send them again if they still matter`, and follow-ups that arrived as it finished in `⚠️ N follow-up(s) arrived as the task finished and were not taken; send them again`.
 
@@ -602,18 +604,20 @@ On Slack, start the message with the bot's mention, `@bot /feedback`, as for `/s
 - the reasoning effort configured on that model, from the same status (`unset` when the config states none, `unavailable` with the model);
 - the `status.usage` counters and readings;
 - one `proposals by origin:` line, the origins whose count is above zero, as the agent reports them (`none` when all are zero, `no reading` when the status has none);
+- an optional `stockoutProposals:` line when Stockout Investigator proposal counts are present on `status.usage`;
 - the credential broker's top five `tool/subcommand` pairs since its pod started, from `status.usage.topTools` (`unavailable` while the status holds no list);
 - the install's token and spend totals since install, from `status.usage`, which the operator keeps across LiteLLM restarts;
-- a roll-up of the chat turns the gateway's own records still hold (ended, cancelled, active);
+- a roll-up of the tasks the gateway's own records still hold (ended, cancelled, active);
+- a `by trigger:` line that splits those tasks into `cron` (a schedule's run), `event` (an event trigger's run) and `chat` (a conversation's task), and lists the triggers above zero;
 - a short feedback template.
 
-The line is labelled `chat turns`, not `tasks`, because the script's `tasks` line counts kanban cards and the two pastes from one install would otherwise disagree under one label. The roll-up's window is fourteen days, or the install's session TTL when that is shorter, since the gateway deletes a conversation's records once it has been idle that long. The gateway's records hold a turn's start, a cancel and whether it is the conversation's running turn, not its outcome: a turn that ended any other way counts as ended, where the script's block tells done from failed.
+The line is labelled `gateway tasks`, not `tasks`, because the script's `tasks` line counts kanban cards and the two pastes from one install would otherwise disagree under one label. The roll-up's window is fourteen days, or the install's session TTL when that is shorter, since the gateway deletes a conversation's records once it has been idle that long. The gateway's records hold a task's start, a cancel and whether it is the conversation's running task, not its outcome: a task that ended any other way counts as ended, where the script's block tells done from failed.
 
-It names no cluster, project, namespace, task or person. The gateway audits the block outside two lines: its `model:` line, which carries only the provider and model name from the status, and its `proposals by origin:` line, which carries only fixed words and digits. It refuses to post a block whose audited lines contain the install's own name, namespace, or any naming string from its declaration (the harness, scope, integration, security, telemetry and network-policy settings), and says so instead. The block's own words, such as a bucket or interface name, are not refused.
+It names no cluster, project, namespace, task or person. The gateway audits the block outside four lines: its `model:` line, which carries only the provider and model name from the status, its `reasoning effort:` line, and its `proposals by origin:` and `by trigger:` lines, which carry only fixed words and digits. It refuses to post a block whose audited lines contain the install's own name, namespace, or any naming string from its declaration (the harness, scope, integration, security, telemetry and network-policy settings), and says so instead. The block's own words, such as a bucket or interface name, are not refused.
 
-The one figure the gateway cannot see from where it runs, latency, is in the block `scripts/feedback-summary.sh` prints from a workstation. That block has the same environment, usage, performance and feedback sections, the same check, and more besides (the cluster scale counts, LiteLLM's live token, spend and latency figures and recent task rows). When the gateway cannot read the `PlatformAgent` resource, it says the summary is unavailable and points at the script.
+The one figure the gateway cannot see from where it runs, latency, is in the block `scripts/feedback-summary.sh` prints from a workstation. That block has the same environment, usage, performance and feedback sections, the same check, and more besides (the cluster scale counts, the active schedule count, LiteLLM's live token, spend and latency figures and recent task rows). When the gateway cannot read the `PlatformAgent` resource, it says the summary is unavailable and points at the script.
 
-In the [A2A console](/kube-agents/reference/user-interfaces/#a2a-console) a `usage summary` button in the chat footer sends the same command, and the block it answers with has a `copy` button. The [web console](/kube-agents/deploy/web-console/) answers `/feedback summary` itself, with the same block under the same check. Its `chat turns` line reads `unavailable` over the full fourteen days, because that console cannot read the gateway's records. The Hermes gateway (Slack beside Google Chat) does not read this command, as for the rest of `/feedback`.
+In the [A2A console](/kube-agents/reference/user-interfaces/#a2a-console) a `usage summary` button in the chat footer sends the same command, and the block it answers with has a `copy` button. The [web console](/kube-agents/deploy/web-console/) answers `/feedback summary` itself, with the same block under the same check. Its `gateway tasks` line reads `unavailable` over the full fourteen days, because that console cannot read the gateway's records. The Hermes gateway (Slack beside Google Chat) does not read this command, as for the rest of `/feedback`.
 
 ### The Slack Home tab
 
@@ -673,7 +677,7 @@ The commands below assume the default resource names (`platform-agent`) and the 
    kubectl logs deployment/platform-agent-gateway -n kubeagents-system -c hermes-bridge | grep -E 'hermes bridge consuming|task accepted'
    ```
 
-   The startup line should carry `"executor":"api"`. Its `"profile":"platform"` is the bus address the bridge takes tasks from, not the Hermes profile that runs the turn. With `"executor":"cli"` (the operator setting `A2A_BRIDGE_EXECUTOR=cli`, or a bridge with no API server key), each message runs as a one-off `hermes -p platform` command instead. The Platform Agent answers it directly, with no Planning Agent and no memory of the thread, and a card it files does not report back to the thread.
+   The startup line should carry `"executor":"api"`. Its `"profile":"platform"` is the bus address the bridge takes tasks from, not the Hermes profile that runs the turn. `api` is the only executor. The operator ignores `A2A_BRIDGE_EXECUTOR=cli` and logs that once. A bridge sidecar that a `PlatformAgent` declares with `BRIDGE_EXECUTOR=cli`, or with no API server key, exits at start and logs the variable to change.
 
 3. **The Planning Agent files a card and acknowledges.** It routes the request: to the Cluster Agent for a named cluster's live runtime state (or the host cluster's agent for "this cluster") when one is on the roster, otherwise to `platform`. It files a kanban card for that specialist, then replies with one short line naming what is being checked, such as `checking prod-east.` The gateway posts that line as a message (on Google Chat, the status line becomes that line). The turn has ended; the work has not. The gateway logs the end of the turn:
 
@@ -681,9 +685,9 @@ The commands below assume the default resource names (`platform-agent`) and the 
    kubectl logs deployment/platform-agent-a2a-gateway -n kubeagents-system -c gateway | grep '"msg":"task terminal"'
    ```
 
-   A failed turn's line carries `reason`, the executor's reason token. When the executor's failure is a model API error the gateway recognises, the line also carries `cause`, such as `api-error-529-overloaded_error` or `api-error-503`. Neither field copies the executor's own text.
+   A failed turn's line carries `reason`, the executor's reason token. When the executor's failure is a model API error the gateway recognises, the line also carries `cause`, such as `api-error-529-overloaded_error` or `api-error-503`. A core-agent turn's failure is classified by kind too: `context-length`, `max-tokens`, `empty-response`, `compaction`, `panic`, `blocked`, `timeout`, `transport` or `incomplete-stream`. A turn that failed with reason `error_during_execution` and an error the gateway doesn't recognise carries `cause: unknown`. Neither field copies the executor's own text.
 
-   A message sent while a turn is still running is queued as the next turn in the same session (`✏️ got it, I'll take that next`); the `cli` executor refuses it instead. One sent after the acknowledgement starts a new turn.
+   A message sent while a turn is still running is queued as the next turn in the same session (`✏️ got it, I'll take that next`). One sent after the acknowledgement starts a new turn.
 
 4. **The specialist works the card.** The kanban dispatcher in the agent pod starts the specialist against its own profile, with its own identity, permissions and cluster access ([Security and IAM](/kube-agents/reference/security-and-iam/) is canonical). No setting is needed to let it read a cluster. To inspect the cards and read one:
 
@@ -710,7 +714,9 @@ An experimental Microsoft Teams Bot Framework relay (`spec.integration.teams`) c
 
 The broker also relays `GET v3/conversations/<id>/pagedmembers`, which reads one conversation's members. It returns member ids and whether there are more, never names or emails.
 
-A shared channel or a group chat can hold members of other organizations. Where the A2A gateway serves Teams with `allowAllUsers` on and `tenantId` set, it reads each sender's member record there. The broker relays `GET v3/conversations/<id>/members/<member>` for the read and returns the member's ids and, when the record names a tenant, whether it is the install's, never the tenant id. A sender whose record names another tenant gets no answer and is told once. One whose record cannot be read, or names no tenant, gets no answer. A sender whose Entra object id is in `allowedUsers` is served without the read. The gateway reuses each answer for five minutes. With `allowAllUsers` off, no such read is made.
+A shared channel or a group chat can hold members of other organizations. With `allowAllUsers` on and `tenantId` set, the gateway that serves Teams, on either path, reads each sender's member record there. The broker relays `GET v3/conversations/<id>/members/<member>` for the read and returns the member's ids and, when the record names a tenant, whether it is the install's, never the tenant id. A sender whose record names another tenant gets no answer and is told once. One whose record cannot be read, or names no tenant, gets no answer. A sender whose Entra object id is in `allowedUsers` is served without the read. Each answer is reused for five minutes. With `allowAllUsers` off, no such read is made.
+
+Where the gateway makes this read, it needs the bot in the conversation. A person who uses the message action in a chat the bot is not in gets no answer there: the bot tells them so in their personal chat, quoting the message's words when it has any.
 
 The in-pod event queue (`/v1/chat/teams/events`, `/ack`, `/nack`) is wired between its consumer and the credential broker. The consumer is the A2A gateway, or on the Hermes path the Hermes gateway, and it, not the broker, applies the user allowlist (`allowedUsers` / `allowAllUsers`). List users by Entra ID Object ID (`from.aadObjectId`) or `from.id`: an inbound Teams activity carries no UPN or email, so such entries match no one, and display names are never matched.
 
@@ -811,6 +817,10 @@ Each of the first three routes renders the keys that are set into `spec.deployme
 A change to a ceiling restarts the agent pod and the credential-proxy pod. A re-tag with `upgrade.sh --upgrade-mode=operator` or `harness` to a release whose chart does not declare `alertDailyLimits` needs `--drop-undeclared-values`. The ceilings then go back to the defaults.
 
 #### Reading what the ceiling held back
+
+An `install.sh` run that applies an install ends with a summary. The summary names the PlatformAgent that it read and says whether the event watcher is on. With the watcher on, it says when alert-exclude rules hold events back: the rules of `spec.harness.eventWatcher.alertExclude`, or, with no such rule, a `WATCHER_ALERT_EXCLUDE` entry in `spec.deployment.env`. The Day-2 menu, `upgrade.sh`, and an install that you make by hand with Terraform or Helm do not print this summary.
+
+For the `Critical` and `Warning` buckets, the summary gives the ceiling that `install.env` sets, or the default for an empty key, and it names the keys. For the `GitOpsDrift` bucket it follows `spec.harness.driftDetector.enabled` of that PlatformAgent. With the field `true`, it gives the ceiling and its key and says that the drift detector is set to run; [`spec.harness.driftDetector`](/kube-agents/operator/platformagent-crd/#specharnessdriftdetector) says when the operator starts it. With another value, or with no value, it leaves the ceiling and its key out and names `ENABLE_DRIFT_DETECTOR`, the `install.env` key for the field. When the run cannot read the PlatformAgent, the summary says so, names no PlatformAgent, and gives all three ceilings. The summary does not read a ceiling that another route set.
 
 Suppression is silent in chat. No message says that a bucket is spent. To see the counts, read `/v1/alert-quota` from the agent pod:
 

@@ -230,7 +230,8 @@ type Adapter interface {
 	// OpenDirect returns a DM conversation id for a backend user — the
 	// DM-switch primitive. The gateway ships the primitive; the classifier
 	// that decides to use it comes later. Until then everything posts to the
-	// room it came from.
+	// room it came from, but for one Microsoft Teams notice
+	// (noticeBotNotInChat).
 	OpenDirect(userID string) (conversation string, err error)
 
 	// React puts the reaction for a mark token on a message the conversation
@@ -902,7 +903,16 @@ type ConversationState struct {
 // and Unread reports that the stream could not be read, so nothing past
 // the record's TaskID and Addressee is known. Result is the result
 // artifact's text, Reason the terminal message's, and Question the ask of
-// a child paused input-required.
+// a child paused input-required. TerminalSource, set once the child is
+// final, is whose word its end is: the executor's own (its events subject)
+// or the supervisor's (its supervisor subject, where the gateway or the
+// dispatcher wrote the end: a pod that exited without one, a lease that
+// expired, a stop the supervisor completed). An executor that fails on its
+// own account (its harness crashed, it was evicted, its deadline passed)
+// publishes on its events subject, so "executor" is not "ended cleanly":
+// read it with State. The cancel the gateway sends writes no terminal, so a
+// stopped child reads as ended once its executor confirms or the
+// supervisor completes the stop.
 type ChildState struct {
 	TaskID    string
 	Addressee string
@@ -912,6 +922,8 @@ type ChildState struct {
 	Result    string
 	Reason    string
 	Question  string
+	// TerminalSource is empty until the child is final.
+	TerminalSource TerminalSource
 }
 
 // chainUsageKey marks a probe's context as asking for the chain read:

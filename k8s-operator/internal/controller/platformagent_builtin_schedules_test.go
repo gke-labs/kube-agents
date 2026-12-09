@@ -54,7 +54,17 @@ type builtinRig struct {
 
 func newBuiltinRig(t *testing.T, agent *agentv1alpha1.PlatformAgent, rows []builtinSchedule, objs ...client.Object) *builtinRig {
 	t.Helper()
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append([]client.Object{agent}, objs...)...).Build()
+	// The profiles the rows run on are installed: a row whose profile isn't is not rendered
+	// (installedProfileRows), which TestABuiltinWhoseProfileIsNotInstalledIsNotRendered covers.
+	base := []client.Object{agent}
+	seen := map[string]bool{}
+	for _, row := range rows {
+		if name := row.Spec.ProfileRef.Name; name != "" && !seen[name] {
+			seen[name] = true
+			base = append(base, &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}})
+		}
+	}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(append(base, objs...)...).Build()
 	rec := record.NewFakeRecorder(16)
 	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), Recorder: rec,
 		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return rows }}
@@ -346,7 +356,7 @@ func TestTheBuiltinNameSetIsTheTables(t *testing.T) {
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("names = %v, want %v", got, want)
 	}
-	t.Setenv(AgentSchedulesEnvVar, "")
+	t.Setenv(AgentSchedulesEnvVar, "false")
 	if got := agentScheduleBuiltinNames(builtinTestAgent()); len(got) != 0 {
 		t.Fatalf("names with schedules off = %v", got)
 	}
@@ -357,7 +367,8 @@ func TestTheBuiltinNameSetIsTheTables(t *testing.T) {
 // the PlatformAgent's reconcile.
 func TestARefusedBuiltinWriteIsReportedNotFatal(t *testing.T) {
 	agent := builtinTestAgent()
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
+	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile).
 		WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if _, ok := obj.(*agentv1alpha1.AgentSchedule); ok {
 				return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("no create"))
@@ -384,7 +395,7 @@ func TestARefusedBuiltinWriteIsReportedNotFatal(t *testing.T) {
 func TestASuspendTheOperatorAppliedFollowsTheRowOnceTheOverrideGoes(t *testing.T) {
 	row := builtinTestRow("compliance-audit", nil)
 	agent := builtinTestAgent(agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit", Suspend: true})
-	g := newBuiltinRig(t, agent, nil)
+	g := newBuiltinRig(t, agent, []builtinSchedule{row})
 	g.r.BuiltinSchedules = func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }
 	g.pass(t)
 	if s, _ := g.get(t, "compliance-audit"); !s.Spec.Suspend {
@@ -422,7 +433,7 @@ func TestAHeldSquatterIsNotHammered(t *testing.T) {
 	squatter.DeletionTimestamp = &now
 	squatter.Finalizers = []string{"example.com/hold"}
 	deletes := 0
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, squatter).
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, squatter, builtinTestProfile(agent)).
 		WithInterceptorFuncs(interceptor.Funcs{Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			deletes++
 			return cl.Delete(ctx, obj, opts...)
@@ -443,7 +454,7 @@ func TestAHeldSquatterIsNotHammered(t *testing.T) {
 func TestARefusedSquatterDeleteCreatesNothingAndAConflictRequeues(t *testing.T) {
 	agent := builtinTestAgent()
 	creates := 0
-	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, userSchedule("compliance-audit")).
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, userSchedule("compliance-audit"), builtinTestProfile(agent)).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 				return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("no delete"))
@@ -465,7 +476,7 @@ func TestARefusedSquatterDeleteCreatesNothingAndAConflictRequeues(t *testing.T) 
 	owned := builtinTestAgent()
 	g := newBuiltinRig(t, owned, []builtinSchedule{builtinTestRow("compliance-audit", nil)})
 	g.pass(t)
-	conflicting := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(owned).
+	conflicting := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(owned, builtinTestProfile(owned)).
 		WithInterceptorFuncs(interceptor.Funcs{Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 			return apierrors.NewConflict(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentschedules"}, obj.GetName(), errors.New("stale"))
 		}}).Build()
@@ -536,11 +547,11 @@ func unreadableBuiltinReconciler(t *testing.T, agent *agentv1alpha1.PlatformAgen
 		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return rows }}
 }
 
-// With schedules off, which is the default, an override naming neither a
+// With schedules off (A2A_AGENT_SCHEDULES=false), an override naming neither a
 // roster job nor a shipped built-in can never apply, and is reported. One
 // naming a roster job applies in the agent pod, and isn't.
 func TestAnOverrideNamingNothingIsReportedWhileSchedulesAreOff(t *testing.T) {
-	t.Setenv(AgentSchedulesEnvVar, "")
+	t.Setenv(AgentSchedulesEnvVar, "false")
 	agent := builtinTestAgent(
 		agentv1alpha1.AgentScheduleOverride{Name: "compliance-audit", Suspend: true},
 		agentv1alpha1.AgentScheduleOverride{Name: "complaince-audit", Suspend: true},
@@ -588,7 +599,7 @@ func TestAnOverrideNamingAShippedBuiltinIsNotReportedWhileSchedulesAreOff(t *tes
 // naming nothing is still reported, from the PlatformAgent's spec alone: the
 // renderer reads and writes no schedule. A roster job's entry isn't reported.
 func TestAnOverrideNamingNothingIsReportedWhileSchedulesAreUnreadable(t *testing.T) {
-	for _, env := range []string{"", "true"} {
+	for _, env := range []string{"false", "", "true"} {
 		t.Run("A2A_AGENT_SCHEDULES="+env, func(t *testing.T) {
 			t.Setenv(AgentSchedulesEnvVar, env)
 			agent := builtinTestAgent(
@@ -762,4 +773,146 @@ func TestABuiltinWithoutTheAppliedAnnotationFollowsItsRow(t *testing.T) {
 	if s.Spec.Suspend || s.Annotations[builtinAppliedSuspendAnnotation] != "false" {
 		t.Fatalf("suspend=%v annotations=%v; want the row's suspend and the annotation back", s.Spec.Suspend, s.Annotations)
 	}
+}
+
+// A built-in renders only where the AgentProfile it runs on is installed: with the profile
+// absent (the chart's fleet-audit profile is off by default) no schedule is created, and an
+// existing one is deleted when the profile goes.
+func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
+	agent := builtinTestAgent()
+	row := builtinTestRow("compliance-audit-canary", func(r *builtinSchedule) { r.Canary = true })
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("with no %s profile, schedules %v were rendered", row.Spec.ProfileRef.Name, list.Items)
+	}
+	// Installed, it renders; removed again, the schedule goes with it.
+	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: row.Spec.ProfileRef.Name, Namespace: agent.Namespace}}
+	if err := c.Create(context.Background(), profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var sched agentv1alpha1.AgentSchedule
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: row.Name}, &sched); err != nil {
+		t.Fatalf("with the profile installed, the built-in wasn't rendered: %v", err)
+	}
+	if err := c.Delete(context.Background(), profile); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: row.Name}, &sched); !apierrors.IsNotFound(err) {
+		t.Errorf("with the profile removed, the built-in reads %v, want deleted", err)
+	}
+}
+
+// The shipped table holds the fleet-audit canaries: each a shadow run on the fleet-audit
+// profile, local delivery and dry_run=true forced, at its Hermes job's time
+// (agents/platform/cron/jobs.json).
+func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
+	want := map[string]string{
+		"compliance-audit-canary":        "20 6 * * *",
+		"fleet-consistency-drift-canary": "20 8 * * 1",
+	}
+	rows := builtinSchedules(builtinTestAgent())
+	if len(rows) != len(want) {
+		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
+	}
+	for _, row := range rows {
+		schedule, ok := want[row.Name]
+		if !ok || !row.Canary || row.RunNowOnly {
+			t.Errorf("row %+v, want one of the fleet-audit canaries, not run-now-only", row)
+			continue
+		}
+		if row.Spec.ProfileRef.Name != "fleet-audit" || row.Spec.Schedule != schedule {
+			t.Errorf("%s runs %q at %q, want fleet-audit at the Hermes job's %s", row.Name, row.Spec.ProfileRef.Name, row.Spec.Schedule, schedule)
+		}
+		spec, _ := desiredBuiltinSpec(builtinTestAgent(), row, nil)
+		if spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || spec.Parameters["dry_run"] != "true" {
+			t.Errorf("%s rendered delivery %q and dry_run %q, want local and true", row.Name, spec.Delivery.Mode, spec.Parameters["dry_run"])
+		}
+	}
+}
+
+// The drift canary's prompt names the two collector modes the split runs on, and a collector
+// path the worker image carries.
+func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
+	for _, part := range []string{"--cluster-record", "--vote-records", "=<that child's file>", "FLEET_DRIFT_RECORD", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"} {
+		if !strings.Contains(fleetDriftCanaryPrompt, part) {
+			t.Errorf("the drift canary's prompt doesn't name %q", part)
+		}
+	}
+}
+
+// An operator role that can't read AgentProfiles renders no built-in and fails nothing.
+func TestABuiltinIsNotRenderedWhenProfilesAreUnreadable(t *testing.T) {
+	agent := builtinTestAgent()
+	row := builtinTestRow("compliance-audit-canary", func(r *builtinSchedule) { r.Canary = true })
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
+		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentProfile); ok {
+				return apierrors.NewForbidden(schema.GroupResource{Group: "kubeagents.x-k8s.io", Resource: "agentprofiles"}, key.Name, errors.New("no get"))
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(),
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatalf("unreadable profiles failed the reconcile: %v", err)
+	}
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Errorf("with profiles unreadable, schedules %v were rendered", list.Items)
+	}
+}
+
+// With the role's AgentProfile read off (the controller skipped that watch), no read is made at
+// all: a cached read would start an informer that never syncs.
+func TestABuiltinIsNotRenderedAndNothingIsReadWhenProfilesAreMarkedUnreadable(t *testing.T) {
+	agent := builtinTestAgent()
+	row := builtinTestRow("compliance-audit-canary", func(r *builtinSchedule) { r.Canary = true })
+	profile := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
+	reads := 0
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, profile).
+		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*agentv1alpha1.AgentProfile); ok {
+				reads++
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}}).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), agentProfilesUnreadable: true,
+		BuiltinSchedules: func(*agentv1alpha1.PlatformAgent) []builtinSchedule { return []builtinSchedule{row} }}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 0 {
+		t.Errorf("%d AgentProfile reads with profiles marked unreadable, want none", reads)
+	}
+	var list agentv1alpha1.AgentScheduleList
+	if err := c.List(context.Background(), &list, client.InNamespace(agent.Namespace)); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 0 {
+		t.Errorf("schedules %v rendered with profiles marked unreadable", list.Items)
+	}
+}
+
+// builtinTestProfile is the fleet-audit AgentProfile builtinTestRow's rows run on, for a test
+// that builds its own client: a row renders only where its profile is installed.
+func builtinTestProfile(agent *agentv1alpha1.PlatformAgent) *agentv1alpha1.AgentProfile {
+	return &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: "fleet-audit", Namespace: agent.Namespace}}
 }

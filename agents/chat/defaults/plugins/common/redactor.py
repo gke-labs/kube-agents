@@ -292,6 +292,50 @@ class AuditRedactor:
     JWT_PATTERN = re.compile(
         r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
     )
+    # A token wrapped past a line break (#8296; the answer scrubber's rule
+    # from #8092, which the credential broker's tool-output redactor follows
+    # too). The head is a token's prefix and as much of the joiner alphabet
+    # as follows it (WRAPPED_TOKEN_HEAD_PATTERN), ending in one of
+    # WRAPPED_TOKEN_JOINERS; then a line break, the next line's indent, and the
+    # run that starts that line. The head, the break and the run become one
+    # marker when:
+    # - the run is all its line holds up to the line's end (trailing spaces or
+    #   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that
+    #   blanks and then a `:` or `=` don't follow. Anything else after the
+    #   run is the text's own next line, and keeps it: a key and its
+    #   separator, a quoted value, a sentence, a command, a URL;
+    # - and the head and the run, joined, are one of WRAPPED_TOKEN_SHAPES that
+    #   runs on into the run. So a head shorter than its shape's minimum length
+    #   still goes, a token already whole on its line keeps the next line, and
+    #   a prefix with a word after it ("ya29." then "Thanks") is not a token.
+    # A token that ends in a letter or digit before the break isn't read as
+    # wrapped, since a whole token may end there. The shapes whose alphabet
+    # holds no joiner (GitHub's classic tokens, the bare sk- key, an AWS key
+    # id) can't be read as wrapped.
+    WRAPPED_TOKEN_JOINERS = "-_."
+    WRAPPED_TOKEN_ENDS = ")]}>"
+    WRAPPED_TOKEN_SHAPES = (
+        GCP_API_KEY_PATTERN,
+        GCP_OAUTH_TOKEN_PATTERN,
+        GITHUB_PAT_PATTERN,
+        SLACK_TOKEN_PATTERN,
+        JWT_PATTERN,
+        PREFIXED_SK_TOKEN_PATTERN,
+    )
+    # The head is found by itself and the line after it is read from where
+    # the head ends, so a head with no wrap after it costs no backtracking:
+    # many heads with no line break between them are read once.
+    # Every head runs on through the whole joiner alphabet: the head finds
+    # candidates, and `_start_across` checks each shape from where its token
+    # starts, so a token glued after a prefix whose own alphabet stops short
+    # of it (`AIza-` before a JWT's `.`) is still inside the head.
+    WRAPPED_TOKEN_HEAD_PATTERN = re.compile(
+        r"(?:AIza|ya29\.|github_pat_|xox[baprs]-|eyJ|(?<![\w-])sk-(?:ant|proj|svcacct|admin)-)[A-Za-z0-9_.\-]*"
+    )
+    WRAPPED_TOKEN_REST_PATTERN = re.compile(r"\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.\-]*)")
+    # A JWT's first segment as JWT_PATTERN reads it, up to its first `.` or
+    # other character outside the segment's alphabet (`_mask_jwts`).
+    JWT_FIRST_SEGMENT_PATTERN = re.compile(r"eyJ[A-Za-z0-9_\-]*")
     # The key name may carry a prefix — `SESSION_KV_API_KEY` and
     # `ANTHROPIC_API_KEY` are the two this repository writes most often, and a
     # bare `\b` before `api_key` matches neither, because `_` is a word
@@ -313,6 +357,20 @@ class AuditRedactor:
         r"(?:\"(?P<dq>(?:[^\"\\\r\n]|\\.)*)\"|'(?P<sq>[^'\r\n]*)'"
         r"|(?P<bare>(?:[^\"'\s,}{\[\]\\]|\\(?![nrt\"/]))(?:[^\"'\s,}{\]\\]|\\(?![nrt\"/]))*))"
     )
+    # SECRET_KV_PATTERN's lazy prefix is tried at every word boundary, which
+    # on text full of boundaries and no credential word costs far more than
+    # one scan (#8467). _redact_kv_pairs finds the credential-name words
+    # first, with these, and runs SECRET_KV_PATTERN only near one:
+    # - every position a credential-name word starts at, overlapping;
+    # - the word, its boundary and the separator after it, as the pattern
+    #   reads them, with no value: reading the value here would read it
+    #   again from every word inside it, which is quadratic on a long one;
+    # - one character of the prefix's alphabet, for the walk back.
+    SECRET_KV_NAME_START_PATTERN = re.compile(r"(?i)(?=" + CREDENTIAL_NAME_WORDS + r")")
+    SECRET_KV_SEPARATOR_PATTERN = re.compile(r"(?i)" + CREDENTIAL_NAME_WORDS + r"\b[\"']?[ \t]*[:=]")
+    SECRET_KV_NAME_CHAR_PATTERN = re.compile(r"[\w.\-]")
+    SECRET_KV_PREFIX_MAX = 64
+    WORD_BOUNDARY_PATTERN = re.compile(r"\b")
     # A container env entry. Its value is a credential when its name is one,
     # but kubectl prints the two on separate lines (YAML) or as sibling fields
     # (JSON), where neither SECRET_KV_PATTERN nor a token shape sees them.
@@ -892,9 +950,141 @@ class AuditRedactor:
         return "".join(pieces)
 
     @classmethod
+    def _wrapped_rest_ends_its_line(cls, text: str, at: int) -> bool:
+        """Whether what follows a wrapped token's rest, from `at`, lets the rest be taken.
+
+        Blanks then the line's end, or closing brackets (WRAPPED_TOKEN_ENDS)
+        that blanks and then a `:` or `=` don't follow.
+        """
+        end = len(text)
+        i = at
+        while i < end and text[i] in " \t":
+            i += 1
+        if i == end or text[i] in "\r\n":
+            return True
+        if text[at] not in cls.WRAPPED_TOKEN_ENDS:
+            return False
+        i = at
+        while i < end and text[i] in cls.WRAPPED_TOKEN_ENDS:
+            i += 1
+        while i < end and text[i] in " \t":
+            i += 1
+        return i == end or text[i] not in ":="
+
+    @classmethod
+    def _wrapped_token_span(cls, text: str, head: "re.Match[str]") -> Optional[Tuple[int, int]]:
+        """Where the wrapped token in `head` starts and ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS).
+
+        The token may start after the head does: an earlier prefix glued to it
+        by a joiner (`eyJAAAA.` before a JWT, `AIza-` before a Slack token)
+        starts the head too, and fails its own shape.
+        """
+        if head.end() == head.start() or text[head.end() - 1] not in cls.WRAPPED_TOKEN_JOINERS:
+            return None
+        rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, head.end())
+        if rest is None or not cls._wrapped_rest_ends_its_line(text, rest.end()):
+            return None
+        joined = head.group(0) + rest.group(1)
+        starts = [
+            start
+            for start in (cls._start_across(shape, joined, len(head.group(0))) for shape in cls.WRAPPED_TOKEN_SHAPES)
+            if start is not None
+        ]
+        if not starts:
+            return None
+        return head.start() + min(starts), rest.end()
+
+    @classmethod
+    def _start_across(cls, shape: "re.Pattern[str]", joined: str, split: int) -> Optional[int]:
+        """Where the first match of `shape` in `joined` that runs from before `split` to past it starts, or None.
+
+        Matches are taken left to right without overlap, as `sub` takes them,
+        so a token whole before `split` is passed over and the search goes on
+        after it. Linear in `joined`: each search starts where the last match
+        ended, and JWT_PATTERN is searched as `_mask_jwts` searches it.
+        """
+        position = 0
+        while position < split:
+            match = cls._search_jwt(joined, position) if shape is cls.JWT_PATTERN else shape.search(joined, position)
+            if match is None or match.start() >= split:
+                return None
+            if match.end() > split:
+                return match.start()
+            position = max(match.end(), match.start() + 1)
+        return None
+
+    @classmethod
+    def _search_jwt(cls, text: str, position: int) -> "Optional[re.Match[str]]":
+        """JWT_PATTERN's first match in `text` from `position`, in time linear in the text (see `_mask_jwts`)."""
+        at = text.find("eyJ", position)
+        while at != -1:
+            match = cls.JWT_PATTERN.match(text, at)
+            if match is not None:
+                return match
+            at = text.find("eyJ", cls.JWT_FIRST_SEGMENT_PATTERN.match(text, at).end())
+        return None
+
+    @classmethod
+    def _redact_wrapped_tokens(cls, text: str) -> str:
+        """`text` with each wrapped token replaced whole by REDACTED_SECRET_MARKER.
+
+        Runs before the single-line token shapes, so none of them takes a
+        wrapped token's head and leaves its rest behind. A head that isn't
+        wrapped is left, and the search resumes at its end: the run after it
+        may start the next token.
+        """
+        pieces: List[str] = []
+        last = position = 0
+        while True:
+            head = cls.WRAPPED_TOKEN_HEAD_PATTERN.search(text, position)
+            if head is None:
+                break
+            span = cls._wrapped_token_span(text, head)
+            if span is None:
+                position = max(head.end(), head.start() + 1)
+                continue
+            start, end = span
+            pieces.append(text[last:start])
+            pieces.append(REDACTED_SECRET_MARKER)
+            last = position = end
+        if not pieces:
+            return text
+        pieces.append(text[last:])
+        return "".join(pieces)
+
+    @classmethod
+    def _mask_jwts(cls, text: str) -> str:
+        """`text` with each JWT_PATTERN match masked, as `JWT_PATTERN.sub` masks it, in time linear in the text (#8322).
+
+        `sub` tries every `eyJ` in turn, and each try reads the rest of its
+        run before it fails, so a long run of `eyJ-eyJ-...` with no `.` took
+        quadratic time. Here a start that fails skips the rest of its first
+        segment: every later `eyJ` in that segment reaches the same `.` with a
+        shorter first segment and the same segments after it, so it fails
+        too. The matches are the ones `sub` makes.
+        """
+        pieces: List[str] = []
+        kept_from = 0
+        at = text.find("eyJ")
+        while at != -1:
+            match = cls.JWT_PATTERN.match(text, at)
+            if match is None:
+                at = text.find("eyJ", cls.JWT_FIRST_SEGMENT_PATTERN.match(text, at).end())
+                continue
+            pieces.append(text[kept_from : match.start()])
+            pieces.append(REDACTED_SECRET_MARKER)
+            kept_from = match.end()
+            at = text.find("eyJ", kept_from)
+        if not pieces:
+            return text
+        pieces.append(text[kept_from:])
+        return "".join(pieces)
+
+    @classmethod
     def _redact_credentials(cls, text: str) -> str:
         text = cls._redact_nested_json_strings(text)
         text = cls.mask_private_keys(text)
+        text = cls._redact_wrapped_tokens(text)
         text = cls._redact_secret_blocks(text)
         text = cls._redact_json_credential_data(text)
         text = cls._redact_env_pairs(text)
@@ -906,13 +1096,50 @@ class AuditRedactor:
         text = cls.GITHUB_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
         text = cls.GITHUB_PAT_PATTERN.sub("[REDACTED_SECRET]", text)
         text = cls.SLACK_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
-        text = cls.JWT_PATTERN.sub("[REDACTED_SECRET]", text)
+        text = cls._mask_jwts(text)
         text = cls.PREFIXED_SK_TOKEN_PATTERN.sub(REDACTED_SECRET_MARKER, text)
         text = cls.OPENAI_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
         text = cls.AWS_ACCESS_KEY_ID_PATTERN.sub(REDACTED_SECRET_MARKER, text)
-        text = cls.SECRET_KV_PATTERN.sub(cls._mask_kv_value, text)
+        text = cls._redact_kv_pairs(text)
         text = cls._redact_emails(text)
         return text
+
+    @classmethod
+    def _redact_kv_pairs(cls, text: str) -> str:
+        """``SECRET_KV_PATTERN.sub(cls._mask_kv_value, text)``, the same result
+        in time near one scan of the text (#8467).
+
+        A match needs a credential-name word followed by its separator
+        (SECRET_KV_SEPARATOR_PATTERN), and starts at the leftmost word boundary
+        at most SECRET_KV_PREFIX_MAX name characters before that word. The
+        words are visited in order, and SECRET_KV_PATTERN itself is matched at
+        that boundary, so the first match found is the leftmost, and the
+        groups, and what _mask_kv_value is handed, are its own. A word whose
+        separator follows it ends in a character outside the prefix's
+        alphabet, so no later word's walk back crosses it. A position with no
+        credential-name word costs one lookahead.
+        """
+        out: List[str] = []
+        last = 0
+        for found in cls.SECRET_KV_NAME_START_PATTERN.finditer(text):
+            word = found.start()
+            if word < last or cls.SECRET_KV_SEPARATOR_PATTERN.match(text, word) is None:
+                continue
+            floor, start = max(last, word - cls.SECRET_KV_PREFIX_MAX), word
+            while start > floor and cls.SECRET_KV_NAME_CHAR_PATTERN.match(text, start - 1):
+                start -= 1
+            while start <= word and not cls.WORD_BOUNDARY_PATTERN.match(text, start):
+                start += 1
+            match = cls.SECRET_KV_PATTERN.match(text, start) if start <= word else None
+            if match is None:
+                continue
+            out.append(text[last:match.start()])
+            out.append(cls._mask_kv_value(match))
+            last = match.end()
+        if not out:
+            return text
+        out.append(text[last:])
+        return "".join(out)
 
     @classmethod
     def _redact_emails(cls, text: str) -> str:

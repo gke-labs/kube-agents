@@ -28,8 +28,8 @@ slab. cgroup v2: `memory.current` less `file`, plus `shmem`, less
 `slab_reclaimable`. cgroup v1 (what GKE Sandbox exposes): `memory.usage_in_bytes`
 less `total_cache`, plus `total_shmem`. A missing `memory.stat` subtracts nothing.
 
-The limit is `SANDBOX_MEMORY_LIMIT_BYTES`, which the operator sets from the
-container's `limits.memory` because gVisor's cgroup v1 limit can be the sandbox's
+The limit is `SANDBOX_MEMORY_LIMIT_BYTES`, which the operator (and, on session pods,
+the A2A gateway) sets from the container's `limits.memory` because gVisor's cgroup v1 limit can be the sandbox's
 virtual memory, else cgroup v2 `memory.max`, else cgroup v1
 `memory.limit_in_bytes` when it is below the machine's `MemTotal`. While either the usage or the limit
 cannot be read, the guard stops nothing, and says so when that starts.

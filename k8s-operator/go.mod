@@ -2,7 +2,7 @@ module github.com/gke-labs/kube-agents/k8s-operator
 
 go 1.27.0
 
-toolchain go1.27.3
+toolchain go1.27.4
 
 require (
 	cloud.google.com/go/compute/metadata v0.10.0

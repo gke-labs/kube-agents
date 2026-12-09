@@ -3950,6 +3950,67 @@
     </template>
 
     <script>
+      // Where the page was loaded from decides two things below: the text
+      // shown when the console does not answer, and whether an answer that is
+      // not the console's reloads the page.
+      const LOOPBACK_HOSTNAMES = ["localhost", "127.0.0.1", "[::1]"];
+
+      // Through an ingress gateway, a request to the console's own routes can
+      // be answered by the ingress gateway's login instead of the console,
+      // once the person's session there has lapsed: a redirect to the login,
+      // a 401, an HTML login page, or the console's own refusal of a login
+      // token that is no longer valid. The page then reloads, which sends the
+      // browser through the login. It reloads at most once in
+      // LOGIN_RELOAD_MIN_INTERVAL_MS, so a route that keeps answering that way
+      // shows its error and does not loop. On a loopback name none of this runs.
+      const CONSOLE_API_PREFIX = "/api/";
+      const LOGIN_RELOAD_KEY = "kubeagents.console.loginReloadAt";
+      const LOGIN_RELOAD_MIN_INTERVAL_MS = 60000;
+      const IDENTITY_TOKEN_REFUSED = "identity_token_refused";
+      const HTTP_UNAUTHORIZED = 401;
+      const HTTP_FORBIDDEN = 403;
+      const HTTP_SERVER_ERROR = 500;
+      async function answeredByTheLogin(resp) {
+        if (resp.type === "opaqueredirect" || resp.status === HTTP_UNAUTHORIZED)
+          return true;
+        const type = resp.headers.get("Content-Type") || "";
+        // An HTML error page from the ingress gateway (502, 503, 504) is not
+        // its login.
+        if (type.startsWith("text/html"))
+          return resp.status < HTTP_SERVER_ERROR;
+        if (
+          resp.status !== HTTP_FORBIDDEN ||
+          !type.startsWith("application/json")
+        )
+          return false;
+        try {
+          return (await resp.clone().json()).error === IDENTITY_TOKEN_REFUSED;
+        } catch (_) {
+          return false;
+        }
+      }
+      function reloadForLogin() {
+        const last = Number(
+          window.sessionStorage.getItem(LOGIN_RELOAD_KEY) || 0,
+        );
+        if (Date.now() - last < LOGIN_RELOAD_MIN_INTERVAL_MS) return;
+        window.sessionStorage.setItem(LOGIN_RELOAD_KEY, String(Date.now()));
+        window.location.reload();
+      }
+      if (!LOOPBACK_HOSTNAMES.includes(window.location.hostname)) {
+        const plainFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const path = typeof input === "string" ? input : "";
+          if (!path.startsWith(CONSOLE_API_PREFIX))
+            return plainFetch(input, init);
+          // The console's routes never redirect; a redirect is not followed,
+          // so a login on another origin is seen and not a failed request.
+          const resp = await plainFetch(input, { ...init, redirect: "manual" });
+          if (await answeredByTheLogin(resp)) reloadForLogin();
+          return resp;
+        };
+      }
+
       const CONSOLE_HEADER = "X-Kube-Agents-Console";
       const STATUS_POLL_MS = 15000;
       const CHANNELS_POLL_MS = 15000;
@@ -5951,7 +6012,9 @@
           : [];
         const failedContainers = (
           Array.isArray(scopeData.containers) ? scopeData.containers : []
-        ).filter((c) => c && c.id && String(c.outcome || "").toLowerCase() !== "ok");
+        ).filter(
+          (c) => c && c.id && String(c.outcome || "").toLowerCase() !== "ok",
+        );
         if (projects.length === 0 && failedContainers.length === 0) {
           const fallbackCluster =
             lastInsights && lastInsights.cluster && lastInsights.cluster.name
@@ -6440,6 +6503,18 @@
         return `Request failed (HTTP ${status}): ${data.detail || data.error || "no detail"}`;
       }
 
+      // The text shown when the console's own server did not answer. A page
+      // loaded through an ingress gateway has no port-forward to check.
+      function unreachableText() {
+        if (LOOPBACK_HOSTNAMES.includes(window.location.hostname)) {
+          return "Could not reach the web console. Is the port-forward still running? ";
+        }
+        return (
+          "Could not reach the web console. Ask the install's administrator to check " +
+          "the ingress gateway and the console's host list. "
+        );
+      }
+
       // The turn without a live status, for a console older than the stream
       // route.
       async function runTurnPlain(body) {
@@ -6457,9 +6532,7 @@
           return { error: failureText(resp.status, data) };
         } catch (err) {
           return {
-            error:
-              "Could not reach the web console. Is the port-forward still running? " +
-              err.message,
+            error: unreachableText() + err.message,
           };
         }
       }
@@ -6795,6 +6868,11 @@
           name: "gke-workload-troubleshooting",
           cat: "troubleshoot",
           desc: "Systematic pod and controller triage: CrashLoopBackOff, ImagePullBackOff, OOMKilled, probe and config failures.",
+        },
+        {
+          name: "gke-kueue-troubleshooting",
+          cat: "troubleshoot",
+          desc: "Diagnoses Kueue-managed batch and AI workloads (Job, JobSet, LWS, RayJob, Pods) from live clusters, bundles or exported logs.",
         },
         {
           name: "workload-triage-scan",

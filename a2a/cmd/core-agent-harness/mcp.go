@@ -26,7 +26,9 @@ var mcpStartBound = 60 * time.Second
 // ("" is the system temp dir); a test points it elsewhere to watch it.
 var mcpConfigParent = ""
 
-// mcpLog is where a server's elicitation notices go.
+// mcpLog is where core-agent's MCP layer sends its notices for the turn's
+// servers. With no elicitor passed, elicitation isn't advertised at all
+// (go-steer/core-agent#1606), so these are startup notices, not prompts.
 var mcpLog = func(s string) { fmt.Fprintln(os.Stderr, "core-agent-harness: mcp:", s) }
 
 // buildMCP starts the turn's MCP servers and returns their toolsets, gated,

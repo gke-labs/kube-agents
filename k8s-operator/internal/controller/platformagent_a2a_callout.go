@@ -281,9 +281,8 @@ func a2aBusTokenVolumeMount() corev1.VolumeMount {
 // wearing the `agent` identity, and one that also holds bridge-password holds
 // the union of the two grant sets -- `worker` rebuilt out of a volumeMount.
 // Reachable in an ordinary CR: spec.deployment.sidecars and .initContainers are
-// copied verbatim, the volume is in the pod under `next`, and the bridge image
-// is built FROM the platform-agent image (a2a/docs/hermes-bridge.md) so it
-// already ships the client that would read it.
+// copied verbatim, the volume is in the pod under `next`, and a sidecar on the
+// platform-agent image already ships the client that would read it.
 //
 // Stripped rather than rejected, for the reason SensitiveEnvVars gives one
 // field over: the validating webhook's chart default failurePolicy is Ignore,

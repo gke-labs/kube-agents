@@ -798,6 +798,15 @@ func (s *podSpawner) sessionPodSpec(rec *SessionRecord, taskID, primer string, o
 				tier = defaultKubectlCostTier
 			}
 			c.Env = append(c.Env, corev1.EnvVar{Name: envKubectlCostTier, Value: tier})
+			// The container's own memory limit, for the admission to charge
+			// against (#8100). Under gVisor the guard can't read it from the
+			// cgroup (its v1 limit is the sandbox's whole memory), and without
+			// it the admission held every read to a fail-closed figure below
+			// the pod's real limit. The Downward API gives the figure the pod
+			// actually runs with, an override or an Autopilot rewrite included.
+			c.Env = append(c.Env, corev1.EnvVar{Name: envSandboxMemoryLimitBytes, ValueFrom: &corev1.EnvVarSource{
+				ResourceFieldRef: &corev1.ResourceFieldSelector{ContainerName: c.Name, Resource: string(corev1.ResourceLimitsMemory)},
+			}})
 		}
 		if s.cfg.KubeProxyCAConfigMap != "" {
 			c.Env = append(c.Env, corev1.EnvVar{Name: "KUBE_PROXY_CA_FILE", Value: kubeProxyCAMountPath + "/" + kubeProxyCAFile})
@@ -929,19 +938,30 @@ func (s *podSpawner) SessionPodUID(ctx context.Context, podName string) (string,
 	return sessionPodUID(p)
 }
 
+// errSessionPodNotYet marks a session pod that may yet run: Pending, or not
+// given its UID. A pod asking for its turn's credential can be ahead of the
+// kubelet's status write.
+var errSessionPodNotYet = errors.New("the session pod is not running yet")
+
+// errSessionPodGone marks a pod that will never be a running session pod:
+// not one, being deleted, or finished.
+var errSessionPodGone = errors.New("the pod is not a live session pod")
+
 // sessionPodUID is SessionPodUID's judgement on a pod already read: the UID
 // of a session pod (the role label spawn.go stamps) that is running and not
 // being deleted, else an error.
 func sessionPodUID(p *corev1.Pod) (string, error) {
 	switch {
 	case p.Labels[labelRole] != sessionRole:
-		return "", fmt.Errorf("pod %s is not a session pod", p.Name)
+		return "", fmt.Errorf("pod %s is not a session pod: %w", p.Name, errSessionPodGone)
 	case p.DeletionTimestamp != nil:
-		return "", fmt.Errorf("pod %s is being deleted", p.Name)
+		return "", fmt.Errorf("pod %s is being deleted: %w", p.Name, errSessionPodGone)
+	case p.Status.Phase == corev1.PodPending || p.Status.Phase == "":
+		return "", fmt.Errorf("pod %s is not running yet (%q): %w", p.Name, p.Status.Phase, errSessionPodNotYet)
 	case p.Status.Phase != corev1.PodRunning:
-		return "", fmt.Errorf("pod %s is not running (%s)", p.Name, p.Status.Phase)
+		return "", fmt.Errorf("pod %s is not running (%s): %w", p.Name, p.Status.Phase, errSessionPodGone)
 	case p.UID == "":
-		return "", fmt.Errorf("pod %s has no UID", p.Name)
+		return "", fmt.Errorf("pod %s has no UID: %w", p.Name, errSessionPodNotYet)
 	}
 	return string(p.UID), nil
 }
@@ -1473,9 +1493,12 @@ func isTaskNotFound(err error) bool {
 func (g *Gateway) sweepOnce(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, sweepPassTimeout)
 	defer cancel()
-	// The untracked pass and the warm claim drop run whatever the orphan
-	// list does: each lists for itself, and an API blip there must not hold
-	// up the others.
+	// The untracked pass, the warm claim drop and, with no pool, the warm
+	// pod sweep run whatever the orphan list does: each lists for itself,
+	// and an API blip there must not hold up the others. Deferred calls run
+	// last first, so the pool-off sweep, which reads TASKS once per warm pod,
+	// runs after the other two and can't spend the pass's time before them.
+	defer g.sweepWarmPoolOff(ctx)
 	defer g.sweepUntracked(ctx)
 	defer g.sweepWarmClaims(ctx)
 	orphans, err := g.spawner.TerminalOrphans(ctx)
@@ -1754,7 +1777,7 @@ func (g *Gateway) publishSupervisorTerminal(ctx context.Context, addressee, task
 	if err != nil {
 		return err
 	}
-	return g.client.Publish(ctx, lib.TaskSupervisorSubject(addressee, taskID), env)
+	return g.client.Publish(ctx, lib.TaskSupervisorSubject(addressee, taskID), env, lib.WithResend())
 }
 
 // delegateToolFor is the session's delegate tool setting for the task a pod
