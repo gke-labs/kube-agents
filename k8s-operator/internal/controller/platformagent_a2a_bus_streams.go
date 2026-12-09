@@ -135,8 +135,8 @@ const (
 	// exporter writes from the config its /jsz read asks for; read for the
 	// cap bucket's fill (pollCapBucketFill).
 	busStreamsStreamLimitBytesSeries = "jetstream_stream_limit_bytes"
-	busStreamsStreamNameLabel      = "stream_name"
-	busStreamsMetaLeaderLabel      = "meta_leader"
+	busStreamsStreamNameLabel        = "stream_name"
+	busStreamsMetaLeaderLabel        = "meta_leader"
 )
 
 // busServerReading is what one scrape of one server's exporter says.
