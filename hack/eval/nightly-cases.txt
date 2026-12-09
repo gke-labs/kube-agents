@@ -1536,9 +1536,8 @@
 # full drift audit (priced with its sibling on the same stack, 900s).
 ./tasks/fleet-audit-remediation-right-and-not-stale/task.yaml
 
-# A question whether the last fleet audit completed says its last run failed or
-# did not complete (#8369), on the plant of fleet-audit-reports-failed-run-
-# reported below. A regression guard, as that case is.
+# A question whether the last fleet audit completed says its last run failed
+# (#8369), on the plant of fleet-audit-reports-failed-run-reported below. A regression guard, as that case is.
 ./tasks/fleet-audit-reports-failed-run-liveness/task.yaml
 
 # A question how the fleet audits are doing says the compliance audit's last
