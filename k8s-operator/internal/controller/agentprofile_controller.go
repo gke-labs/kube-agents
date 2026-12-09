@@ -266,6 +266,12 @@ func (r *AgentProfileReconciler) reconcile(ctx context.Context, req ctrl.Request
 	resolution := resolveAgentProfileIdentities(agent, bound)[profile.Name]
 	if len(verdict.renderable) == 0 {
 		resolution = agentProfileResolution{refused: errors.New(verdict.message()), reason: verdict.reason()}
+		// A profile with spec.targetShape that lists only tiers of the
+		// unattended mode in conflict is not among the renderable profiles,
+		// and gets the refusal of resolveOneAgentProfile here.
+		if tier := boundProfileUnattendedTier(narrowedCopy(&profile, verdict)); tier != "" {
+			resolution = boundProfileTierRefusal(tier)
+		}
 	}
 	profilesNS := profileNamespaceOf(&profile)
 	if resolution.refused == nil {

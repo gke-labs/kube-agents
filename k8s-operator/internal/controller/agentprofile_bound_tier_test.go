@@ -30,16 +30,16 @@ import (
 // takes no tier of the unattended mode. The CRD refuses the tier name
 // unattended for such a profile. It reads the name only, so the operator
 // refuses a Tier of that mode under another name, and the built-in name that
-// an older or edited CRD admitted.
+// an edited CRD admitted.
 
 // boundTierRefusalWords are in the refusal of a marked profile with a tier of
 // the unattended mode, so a refusal for another reason fails its case.
 const boundTierRefusalWords = "a profile with spec.targetShape takes no unattended-mode tier"
 
-// boundTierCatalog has the built-in tiers and two Tier resources: nightly, of
-// the unattended mode, and oncall, of the interactive mode.
+// boundTierCatalog has the built-in tiers and three Tier resources: nightly
+// and weekly, of the unattended mode, and oncall, of the interactive mode.
 func boundTierCatalog() tierCatalog {
-	return catalogWith(map[string]string{"nightly": tierModeUnattended, "oncall": tierModeInteractive})
+	return catalogWith(map[string]string{"nightly": tierModeUnattended, "weekly": tierModeUnattended, "oncall": tierModeInteractive})
 }
 
 // narrowedProfile is a profile as the renderers get it: narrowed to the tiers
@@ -68,7 +68,11 @@ func TestABoundProfileWithAnUnattendedModeTierIsRefused(t *testing.T) {
 	}{
 		{"a Tier of the unattended mode under another name", true, []string{"read", "nightly"}, "nightly"},
 		{"that Tier alone", true, []string{"nightly"}, "nightly"},
-		{"the built-in name, as an older CRD admits it", true, []string{"read", "unattended"}, "unattended"},
+		{"the built-in name, as an edited CRD admits it", true, []string{"read", "unattended"}, "unattended"},
+		// Two tiers of the unattended mode conflict, and neither renders
+		// (decideTiers). The profile lists them, so it is refused all the same.
+		{"two Tiers of the unattended mode, which conflict", true, []string{"read", "nightly", "weekly"}, "nightly"},
+		{"the built-in name beside a Tier of the unattended mode", true, []string{"read", "unattended", "nightly"}, "unattended"},
 		{"a Tier of the interactive mode", true, []string{"read", "oncall"}, ""},
 		{"the read tier alone", true, []string{"read"}, ""},
 		{"control: no mark, a Tier of the unattended mode", false, []string{"read", "nightly"}, ""},
@@ -153,5 +157,52 @@ func TestTheControllerRefusesABoundProfileWithAnUnattendedModeTier(t *testing.T)
 	h.reconcile(agent.Namespace, "plain")
 	if c := condition(h.profile(agent.Namespace, "plain"), agentv1alpha1.AgentProfileConditionIdentityReady); c.Status != metav1.ConditionTrue {
 		t.Errorf("control: the profile with no mark has IdentityReady = %s/%s: %s; want True", c.Status, c.Reason, c.Message)
+	}
+}
+
+// Two listed tiers of the unattended mode conflict, and neither renders. The
+// controller refuses a marked profile that lists them all the same, in each
+// pass, also when it lists no other tier. The same list with no mark renders
+// at its other tier, with the conflict in TiersRendered.
+func TestTheControllerRefusesABoundProfileWithTwoUnattendedModeTiers(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	agent := a2aTestAgent()
+	tier := func(name string) *agentv1alpha1.Tier {
+		return &agentv1alpha1.Tier{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agent.Namespace}, Spec: agentv1alpha1.TierSpec{Mode: tierModeUnattended}}
+	}
+	profile := func(name string, marked bool, tiers ...string) *agentv1alpha1.AgentProfile {
+		p := testAgentProfile(agent.Namespace, name, func(p *agentv1alpha1.AgentProfile) {
+			p.Spec.AllowedTiers = tiers
+			if marked {
+				p.Spec.TargetShape = agentv1alpha1.AgentProfileTargetShapeNamespace
+			}
+		})
+		return &p
+	}
+	h := newProfileHarness(t, agent, tier("nightly"), tier("weekly"),
+		profile("bound", true, "read", "nightly", "weekly"), profile("only", true, "nightly", "weekly"), profile("plain", false, "read", "nightly", "weekly"))
+
+	for _, name := range []string{"bound", "bound", "only"} {
+		h.reconcile(agent.Namespace, name)
+		got := h.profile(agent.Namespace, name)
+		c := condition(got, agentv1alpha1.AgentProfileConditionIdentityReady)
+		if c.Status != metav1.ConditionFalse || c.Reason != reasonAgentProfileInvalid || !strings.Contains(c.Message, boundTierRefusalWords) || !strings.Contains(c.Message, `"nightly"`) {
+			t.Errorf("%s: IdentityReady = %s/%s: %s; want False/%s with %q and the tier", name, c.Status, c.Reason, c.Message, reasonAgentProfileInvalid, boundTierRefusalWords)
+		}
+		if sa, ok := h.serviceAccount(profileNamespaceName(agent), agentProfileServiceAccountName(got, "read")); ok {
+			t.Errorf("%s: the refused profile has the ServiceAccount %s", name, sa.Name)
+		}
+	}
+	if len(h.dir.publishes) != 0 {
+		t.Errorf("a refused profile has a card: %v", h.dir.publishes)
+	}
+
+	h.reconcile(agent.Namespace, "plain")
+	plain := h.profile(agent.Namespace, "plain")
+	if c := condition(plain, agentv1alpha1.AgentProfileConditionIdentityReady); c.Status != metav1.ConditionTrue {
+		t.Errorf("control: the profile with no mark has IdentityReady = %s/%s: %s; want True", c.Status, c.Reason, c.Message)
+	}
+	if c := condition(plain, agentv1alpha1.AgentProfileConditionTiersRendered); c.Status != metav1.ConditionFalse || c.Reason != reasonTierModeConflict {
+		t.Errorf("control: the profile with no mark has TiersRendered = %s/%s: %s; want False/%s", c.Status, c.Reason, c.Message, reasonTierModeConflict)
 	}
 }

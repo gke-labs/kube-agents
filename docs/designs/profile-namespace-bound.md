@@ -177,6 +177,8 @@ The profile:
   under another name, because the rule of the CRD reads only the tier name. The operator then
   renders nothing for the profile, and its condition `IdentityReady` gives the reason. The
   other way: the operator leaves that tier out and renders the other tiers of the profile.
+  This is a line of the build: `resolveOneAgentProfile` in
+  `k8s-operator/internal/controller/agentprofile_identities.go` refuses such a profile.
 - A later field of an AgentProfile does not reach a bound profile on the day it merges. A test
   fails when the type gets a field that is neither on the closed list nor in the rules; a
   design then gives the field a line here. The other way: a list of refused fields only.
