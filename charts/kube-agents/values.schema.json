@@ -3194,91 +3194,19 @@
               "type": "string"
             },
             "persona": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "image": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "repository": {
-                      "type": "string"
-                    },
-                    "tag": {
-                      "type": ["string", "integer"]
-                    }
-                  }
-                }
-              }
+              "$ref": "#/properties/profiles/properties/helpers/properties/persona"
             },
             "harness": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "image": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "repository": {
-                      "type": "string"
-                    },
-                    "tag": {
-                      "type": ["string", "integer"]
-                    }
-                  }
-                },
-                "model": {
-                  "type": "string"
-                },
-                "maxTurns": {
-                  "type": "integer"
-                }
-              }
+              "$ref": "#/properties/profiles/properties/helpers/properties/harness"
             },
             "lifecycle": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "activeDeadlineSeconds": {
-                  "type": "integer"
-                },
-                "ttlSecondsAfterFinished": {
-                  "type": "integer"
-                }
-              }
+              "$ref": "#/properties/profiles/properties/helpers/properties/lifecycle"
             },
             "concurrency": {
               "type": "integer"
             },
             "resources": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "requests": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "cpu": {
-                      "type": ["string", "number"]
-                    },
-                    "memory": {
-                      "type": ["string", "number"]
-                    }
-                  }
-                },
-                "limits": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "cpu": {
-                      "type": ["string", "number"]
-                    },
-                    "memory": {
-                      "type": ["string", "number"]
-                    }
-                  }
-                }
-              }
+              "$ref": "#/properties/profiles/properties/helpers/properties/resources"
             }
           }
         }
