@@ -1724,8 +1724,10 @@ and the property is what conformance tests.
   randomized exponential backoff with full jitter to connection and reconnection
   attempts. A NATS or callout restart otherwise turns every client into one synchronized
   thundering herd against the callout service and the API server behind its TokenReviews.
-  Test: force a reconnect storm across N clients; assert attempt timestamps spread rather
-  than align.
+  Each dial the server refuses is a callout request too. So once a rebuild's dials have
+  been refused for 25 seconds in a row, the cap rises from 5 to 30 seconds; a shorter refusal is
+  redialed as before (#8752). Test: force a reconnect storm across N clients; assert
+  attempt timestamps spread rather than align.
 
 ## Conformance
 

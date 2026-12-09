@@ -202,7 +202,8 @@ var (
 	streamWaitWarnEvery   = 10 * time.Minute
 	// bindBackoff spaces the first bind's attempts; a test may fix it.
 	bindBackoff = fullJitterBackoff
-	// reconnectPoll paces Reconnect's wait for the rebuild to complete.
+	// reconnectPoll paces Reconnect's wait for the rebuild to complete, and
+	// how often a rebuild waiting between dials checks for Close.
 	reconnectPoll = 20 * time.Millisecond
 	// afterBind, when set, runs between a first-bind attempt succeeding and
 	// startWithRetry checking that it landed on the current connection, so a
@@ -217,17 +218,69 @@ var (
 // fullJitterBackoff returns a delay drawn uniformly from [0, min(cap,
 // base*2^(attempt-1))) - AWS-style full jitter (NR-6).
 func fullJitterBackoff(attempt int) time.Duration {
+	return jitterBackoff(attempt, backoffCap)
+}
+
+// jitterBackoff is fullJitterBackoff with the cap given.
+func jitterBackoff(attempt int, limit time.Duration) time.Duration {
 	if attempt < 1 {
 		attempt = 1
 	}
-	ceil := backoffCap
+	ceil := limit
 	if attempt-1 < 30 {
-		if d := backoffBase << (attempt - 1); d < backoffCap {
+		if d := backoffBase << (attempt - 1); d < limit {
 			ceil = d
 		}
 	}
 	return rand.N(ceil) // #nosec G404 -- backoff jitter, not a secret
 }
+
+// refusedBackoffCap caps a rebuild's redial delay once the server has
+// refused the connection's credential for refusedBackoffAfter (#8752). Each
+// refused dial is a request to the auth callout, so a refusal that lasts is
+// redialed less often.
+const refusedBackoffCap = 30 * time.Second
+
+// refusedBackoffAfter is how long a rebuild's dials must have been refused
+// in a row before refusedBackoffCap applies (refusalTimer). Until then the
+// delay is the usual one, so a refusal shorter than this, such as an auth
+// callout restarting, recovers exactly as fast as before.
+const refusedBackoffAfter = 25 * time.Second
+
+// redialDelay is the delay before a rebuild's next dial, after attempt failed
+// dials ending in err, whose dials have been refused in a row for refusedFor
+// (refusalTimer): the refused cap when the server refused the credential and
+// has been refusing for refusedBackoffAfter, the usual delay otherwise.
+func redialDelay(attempt int, err error, refusedFor time.Duration) time.Duration {
+	if errors.Is(err, nats.ErrAuthorization) && refusedFor >= refusedBackoffAfter {
+		return jitterBackoff(attempt, refusedBackoffCap)
+	}
+	return fullJitterBackoff(attempt)
+}
+
+// rebuildRedialDelay is the delay rebuild uses; a test may record it.
+var rebuildRedialDelay = redialDelay
+
+// refusalTimer times how long a rebuild's dials have been refused in a row.
+// Any other failure, or a dial that connects, ends the run, so a later
+// refusal is timed from its own first dial.
+type refusalTimer struct{ since time.Time }
+
+// observe records a dial that failed with err at now, and returns how long
+// the dials have been refused in a row: zero unless err is a refusal.
+func (r *refusalTimer) observe(err error, now time.Time) time.Duration {
+	if !errors.Is(err, nats.ErrAuthorization) {
+		r.since = time.Time{}
+		return 0
+	}
+	if r.since.IsZero() {
+		r.since = now
+	}
+	return now.Sub(r.since)
+}
+
+// reset ends the run after a dial that connects.
+func (r *refusalTimer) reset() { r.since = time.Time{} }
 
 // ReconnectDelay is the library's jittered reconnect delay option (NR-6),
 // exported for a caller that opens a raw nats.Conn beside its Client.
@@ -380,7 +433,11 @@ func Connect(ctx context.Context, url string, opts ...ClientOption) (*Client, er
 	if err != nil {
 		return nil, err
 	}
+	// Under the lock: the connection's closed handler reads c.nc, and it
+	// can run as soon as the dial returns.
+	c.mu.Lock()
 	c.nc, c.js = nc, js
+	c.mu.Unlock()
 	return c, nil
 }
 
@@ -475,17 +532,22 @@ func (c *Client) rebuild() {
 	defer c.rebuildMu.Unlock()
 	c.log.Warn("nats terminal close: rebuilding connection")
 	dialAttempt := 0
+	var refused refusalTimer
 	for {
 		if c.closing.Load() {
 			return
 		}
 		nc, js, err := c.dial()
 		if err != nil {
+			// dialAttempt runs for the whole rebuild, as before; the
+			// refusal timer only while the dials are refused in a row.
 			dialAttempt++
 			c.log.Error("nats rebuild dial failed; retrying", "err", err)
-			time.Sleep(fullJitterBackoff(dialAttempt))
+			refusedFor := refused.observe(err, time.Now())
+			c.sleepUnlessClosing(rebuildRedialDelay(dialAttempt, err, refusedFor))
 			continue
 		}
+		refused.reset()
 		c.mu.Lock()
 		if c.closing.Load() {
 			// Close won the race; do not leak the fresh connection.
@@ -510,6 +572,20 @@ func (c *Client) rebuild() {
 		// that handler saw itself as current and could not schedule (this
 		// rebuild holds the lock), so go around and dial again.
 		c.log.Warn("nats rebuild connection died mid-rebuild; dialing again")
+	}
+}
+
+// sleepUnlessClosing waits d, or less if Close is called meanwhile, so a
+// rebuild between refused dials doesn't outlive its client by up to the
+// refused cap.
+func (c *Client) sleepUnlessClosing(d time.Duration) {
+	end := time.Now().Add(d)
+	for !c.closing.Load() {
+		left := time.Until(end)
+		if left <= 0 {
+			return
+		}
+		time.Sleep(min(left, reconnectPoll))
 	}
 }
 
