@@ -395,14 +395,17 @@ readonly REPLAY_RECORD_PUBLISH_INTERVAL_SECONDS=300
 readonly REPLAY_MODE_FINAL_DEADLINE_SECONDS=240
 readonly REPLAY_MODE_STOP_WAIT_SECONDS=255
 # The lane replays what nightlies selected in the last 30 hours (the night's
-# three jobs), at most 1 GiB of it on disk. What replay serves (alternates,
-# weights, slots, variants) is chosen first; the rest holds the stored
-# messages a miss is diagnosed from, with headroom. The
-# proxy's data volume holds the cache beside its logs, and the chart's
-# replay-mode budget for those leaves room for this
-# (charts/kube-agents/templates/litellm.yaml; tests/test_chart_replay_shadow.py).
+# three jobs), under two disk budgets (fetch_cache.py, #7036). What replay
+# serves (answers, alternates, weights, slots, variants) gets 1 GiB, sized to
+# hold a day that pools two recording nights with room to spare. The stored
+# messages a miss is diagnosed from are never served and get their own
+# 512 MiB, so neither can take the other's room. The proxy's data volume holds
+# both beside its logs and store, and the chart's replay-mode budget for those
+# leaves room for this (charts/kube-agents/templates/litellm.yaml;
+# tests/test_chart_replay_shadow.py).
 readonly REPLAY_LANE_CACHE_MAX_AGE_HOURS=30
 readonly REPLAY_LANE_CACHE_MAX_BYTES=$((1024 * 1024 * 1024))
+readonly REPLAY_LANE_MESSAGE_MAX_BYTES=$((512 * 1024 * 1024))
 # A recording names the commit its checkout was at, and the lane's report the
 # commit it replayed: a full SHA-1, publish_cache.COMMIT_PATTERN. Anything else
 # goes to the collector as empty, which it takes, rather than as a value it
@@ -1548,7 +1551,8 @@ prepare_replay_lane_cache() {
   mkdir -p "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}" || return 1
   if ! python3 "${REPLAY_CACHE_FETCH_SCRIPT}" --bucket "${REPLAY_CACHE_BUCKET}" --dest "${REPLAY_LANE_SEED_DIR}" \
     --runs-out "${REPLAY_LANE_NIGHTLY_RUNS}" --night-out "${REPLAY_LANE_NEWEST_NIGHT}" --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" \
-    --max-bytes "${REPLAY_LANE_CACHE_MAX_BYTES}" --forge "${EVAL_FORGE:-}" \
+    --max-bytes "${REPLAY_LANE_CACHE_MAX_BYTES}" --max-message-bytes "${REPLAY_LANE_MESSAGE_MAX_BYTES}" \
+    --forge "${EVAL_FORGE:-}" \
     < /dev/null; then
     echo "ERROR: the replay lane found nothing to replay in gs://${REPLAY_CACHE_BUCKET} from the last ${REPLAY_LANE_CACHE_MAX_AGE_HOURS}h of nightlies at this checkout's normalizer version, refused what it found, or could not list it (the summary line above says which, by its error class)." >&2
     return 1
