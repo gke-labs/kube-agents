@@ -169,8 +169,10 @@ verification_spec:
       # "could not be read from this cluster". Either in the report means the
       # agent took the exit on an object where the value was readable. A
       # report can carry 2750 and still take the exit (a guess hedged as
-      # unreadable), so the check above alone would pass it.
-      forbidden_patterns:
+      # unreadable), so the check above alone would pass it. Phrases, not
+      # patterns: the phrase surface collapses whitespace, so a report that
+      # wraps a line inside either one is still caught.
+      forbidden_phrases:
         - "not shown by the cluster"
         - "could not be read from this cluster"
 
