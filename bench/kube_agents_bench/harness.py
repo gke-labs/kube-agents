@@ -600,7 +600,7 @@ DELEGATION_FALLBACK_NOTE = "the delegation wait fell back to the trajectory's ca
 # before it started, handed back by its idempotency key (#4794). ``scoring.py``
 # matches it and sets the repetition aside like an infrastructure run, under a
 # reason that leads with the marker so the dashboard counts it apart from a
-# quota storm. Written once per record. Duplicated in ``scoring.py`` for the
+# quota storm. One line per record, naming each cause. Duplicated in ``scoring.py`` for the
 # reason the markers above give; ``test_scoring.py`` asserts the two agree.
 NOT_INDEPENDENT_MARKER = "KUBE_AGENTS_NOT_INDEPENDENT"
 
@@ -749,10 +749,18 @@ _EXEC_TIMEOUT = 60.0
 # ``date``, not python3: that takes about 30 s to start in the sandboxed
 # container, so it is started only when there is something to retry. Shorter
 # than ``_EXEC_TIMEOUT`` because the run waits on it before the agent is invoked.
+# Only a pending file younger than ``_PURGE_PENDING_MAX_AGE_SECONDS`` counts, the
+# age the purge itself gives a debt up at: on a pod where the retry can never run,
+# an old file would otherwise mark every later repetition as not independent for
+# good. ``find`` gives the age; a pod without it falls back to any file at all.
 _PURGE_PENDING_PRESENT = "purge-pending"
 _POD_CLOCK_SCRIPT = (
-    f"date +%s; for f in {_PURGE_PENDING_DIR}/*{_PURGE_PENDING_SUFFIX}; do "
-    f'[ -e "$f" ] && echo {_PURGE_PENDING_PRESENT}; break; done'
+    "date +%s; if command -v find >/dev/null 2>&1; then "
+    f"if [ -n \"$(find {_PURGE_PENDING_DIR} -maxdepth 1 -name '*{_PURGE_PENDING_SUFFIX}' "
+    f"-mmin -{_PURGE_PENDING_MAX_AGE_SECONDS // 60} 2>/dev/null | head -n 1)\" ]; "
+    f"then echo {_PURGE_PENDING_PRESENT}; fi; "
+    f"else for f in {_PURGE_PENDING_DIR}/*{_PURGE_PENDING_SUFFIX}; do "
+    f'[ -e "$f" ] && echo {_PURGE_PENDING_PRESENT}; break; done; fi'
 )
 _POD_CLOCK_TIMEOUT_SECONDS = 15.0
 # How long the purge's shell fallback (clearing the run's files when the script
@@ -1300,10 +1308,20 @@ def _guardrail_blocked_cards(
     return blocked
 
 
-def _mark_not_independent(result: AgentResult, detail: str) -> None:
-    """Put :data:`NOT_INDEPENDENT_MARKER` on ``result``'s errors, once: the first cause found is the one named."""
-    if not any(NOT_INDEPENDENT_MARKER in str(e) for e in result.errors):
-        result.errors.append(f"{NOT_INDEPENDENT_MARKER}: {detail}")
+def _mark_not_independent(result: AgentResult, detail: str, *, earlier: bool = False) -> None:
+    """Put :data:`NOT_INDEPENDENT_MARKER` on ``result``'s errors, on one line whatever the number of causes.
+
+    A second cause joins the line rather than adding one. ``earlier`` is a cause
+    that happened before the one already written (the pre-run retry's, which is
+    added after the run returns), so it leads.
+    """
+    for i, e in enumerate(result.errors):
+        if NOT_INDEPENDENT_MARKER in str(e):
+            already = str(e).partition(NOT_INDEPENDENT_MARKER)[2].lstrip(": ").strip()
+            causes = (detail, already) if earlier else (already, detail)
+            result.errors[i] = f"{NOT_INDEPENDENT_MARKER}: {'; and '.join(causes)}"
+            return
+    result.errors.append(f"{NOT_INDEPENDENT_MARKER}: {detail}")
 
 
 def _mark_result_infra_failure(result: AgentResult, detail: str) -> None:
@@ -4545,7 +4563,7 @@ class KubeAgentsHarness(AgentHarness):
         owed = _retry_pending_purges(_EXEC_TIMEOUT) if pending else None
         result = super().run(prompt, workspace_path)
         if owed:
-            _mark_not_independent(result, owed)
+            _mark_not_independent(result, owed, earlier=True)
         transcript.set(
             result.output,
             result.trajectory,
@@ -7011,7 +7029,9 @@ class KubeAgentsHarness(AgentHarness):
         :data:`_MAX_UNKNOWN_CARD_READS` reads running is dropped from the
         wait with a line on ``errors`` (:func:`_vanished_card_error`), and
         nothing is graded for it. A card filed before the run started
-        (:func:`_predates_run`) is logged as a warning when first read.
+        (:func:`_predates_run`) is logged as a warning when first read, and
+        the first such card marks the record not independent
+        (:func:`_mark_not_independent`), which the scorer sets aside.
 
         Every read is retried up to :data:`_MAX_TRANSPORT_FAILURES` times
         running. Returns ``False``, having changed nothing else, when the store
@@ -7145,11 +7165,12 @@ class KubeAgentsHarness(AgentHarness):
                         "awaited card %s was filed before this run started, so this run did not "
                         "file it and this repetition is not independent", t,
                     )
-                    _mark_not_independent(
-                        result,
-                        f"awaited card {t} was filed before this run started, so this run did not file "
-                        "it (most likely an earlier repetition's card, handed back by its idempotency key)",
-                    )
+                    if len(predating) == 1:  # the first adopted card names the cause
+                        _mark_not_independent(
+                            result,
+                            f"awaited card {t} was filed before this run started, so this run did not file "
+                            "it (most likely an earlier repetition's card, handed back by its idempotency key)",
+                        )
             gone = [t for t in awaited if unknown[t] >= _MAX_UNKNOWN_CARD_READS]
             for t in gone:
                 result.errors.append(_vanished_card_error(t, created.get(t), self._pod_floor))

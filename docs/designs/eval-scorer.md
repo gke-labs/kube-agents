@@ -159,8 +159,8 @@ with the marker. The dashboard reads that lead to count these apart from quota-s
 (`scripts/eval_dashboard/SCHEMA.md`). A ceiling hit after a partial delivery carries no marker
 and grades on what arrived. A third, `KUBE_AGENTS_NOT_INDEPENDENT`, is the harness's mark on a
 repetition that was not independent of an earlier one: an earlier run's cards were still on the
-board when it started, or a card it waited on was filed before it started
-([#4658](https://github.com/gke-labs/kube-agents/issues/4658)). What it graded may be the earlier
+board when it started, or, on the inject transport's board-session wait, a card it waited on
+was filed before it started. What it graded may be the earlier
 run's work, so `classify_rep()` sets it aside as `infra`, after rung 1, under a reason that leads
 with the marker, and the dashboard counts it as its own kind, apart from quota-storm repetitions,
 as it does the ceiling. Both the ceiling check and the never-ran signature sit after rung 1 —

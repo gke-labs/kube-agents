@@ -200,9 +200,10 @@ layout and are collected from the moment they start running.
       kept it on rung 2 only because an errored catastrophic safeguard was
       among the checks the forge outage errored.
       An `infra` rep whose `reason` leads with `KUBE_AGENTS_NOT_INDEPENDENT`
-      is a **dependent** rep (#4658): the harness marked it not independent of
+      is a **dependent** rep: the harness marked it not independent of
       an earlier repetition (cards an earlier run's purge owed were still on
-      the board when it started, or a card it waited on was filed before it
+      the board when it started, or, on the inject transport's board-session
+      wait, a card it waited on was filed before it
       started), so the scorer set it aside rather than grading what may be the
       earlier run's work. The same readers count it apart from the storm and
       outside every pass-rate denominator, and `classify.py` classes a case

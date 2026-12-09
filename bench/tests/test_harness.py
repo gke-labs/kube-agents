@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -5157,6 +5158,35 @@ def test_a_purge_that_printed_nothing_is_owed_from_the_shell(
     assert "could not delete the board rows of cards t_1, t_kid; owed to a later purge" in caplog.text
 
 
+def test_the_pod_clock_script_sees_only_a_pending_file_younger_than_the_purge_gives_up_at(tmp_path: Path) -> None:
+    """A pending file the retry could never clear must not mark every later repetition for good:
+    one older than the purge's own 24 h limit is not reported, a fresh one is, and a pod with no
+    ``find`` still sees any file (the retry is never silently skipped)."""
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    script = harness._POD_CLOCK_SCRIPT.replace(harness._PURGE_PENDING_DIR, str(pending))
+
+    def run(path: str) -> list[str]:
+        out = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, env={"PATH": path}, check=True)
+        return out.stdout.split()[1:]
+
+    stale = pending / f"old{harness._PURGE_PENDING_SUFFIX}"
+    stale.write_text("{}")
+    old = time.time() - harness._PURGE_PENDING_MAX_AGE_SECONDS - 3600
+    os.utime(stale, (old, old))
+    assert run("/usr/bin:/bin") == []
+
+    (pending / f"new{harness._PURGE_PENDING_SUFFIX}").write_text("{}")
+    assert run("/usr/bin:/bin") == [harness._PURGE_PENDING_PRESENT]
+
+    (pending / f"new{harness._PURGE_PENDING_SUFFIX}").unlink()
+    no_find = tmp_path / "bin"
+    no_find.mkdir()
+    for tool in ("date", "head"):
+        (no_find / tool).symlink_to(subprocess.run(["/usr/bin/which", tool], capture_output=True, text=True).stdout.strip())
+    assert run(str(no_find)) == [harness._PURGE_PENDING_PRESENT]
+
+
 def test_the_owe_script_writes_what_the_purge_script_reads(tmp_path: Path) -> None:
     """The shell's file and the script's agree: a shell-owed purge is retried like any other."""
     kb = _purge_board(tmp_path)
@@ -5238,12 +5268,16 @@ def test_a_retry_returns_why_the_run_is_not_independent(
     assert got == want if want is None else got.startswith(want)
 
 
-def test_a_record_is_marked_not_independent_once() -> None:
-    """The first cause found is the one named; a second does not add a second line."""
+def test_a_record_is_marked_not_independent_on_one_line_naming_each_cause() -> None:
+    """A second cause joins the one line; an earlier cause (the pre-run retry's, added after the
+    run returns) leads, so the record names what happened first first."""
     result = AgentResult(output="", trajectory=[], errors=["something else"])
-    harness._mark_not_independent(result, "first")
-    harness._mark_not_independent(result, "second")
-    assert result.errors == ["something else", f"{harness.NOT_INDEPENDENT_MARKER}: first"]
+    harness._mark_not_independent(result, "the wait's")
+    harness._mark_not_independent(result, "the retry's", earlier=True)
+    assert result.errors == ["something else", f"{harness.NOT_INDEPENDENT_MARKER}: the retry's; and the wait's"]
+    harness._mark_not_independent(result, "a later one")
+    assert result.errors[1].endswith("; and the wait's; and a later one")
+    assert sum(harness.NOT_INDEPENDENT_MARKER in e for e in result.errors) == 1
 
 
 def test_the_pod_clock_read_is_the_floor_or_none(

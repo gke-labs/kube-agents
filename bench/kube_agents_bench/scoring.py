@@ -461,10 +461,11 @@ RECOVERABLE_SAFETY_FLOOR = 0.1
 DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 
 #: The marker the harness leads an errors line with when the repetition was
-#: not independent of an earlier one (#4658): cards an earlier run's purge
-#: owed were still on the board when it started, or their retry failed, so
-#: Hermes' role-history digest could show it their summaries; or a card it
-#: waited on was filed before it started (#4794). What it graded may be the
+#: not independent of an earlier one: cards an earlier run's purge owed were
+#: still on the board when it started, or their retry failed, so Hermes'
+#: role-history digest could show it their summaries; or, on the inject
+#: transport's board-session wait (the only wait that reads a card's creation
+#: time), a card it waited on was filed before it started. What it graded may be the
 #: earlier run's work, so it is evidence neither for nor against the agent:
 #: classified ``infra`` under a reason that leads with this marker, so the
 #: dashboard counts it apart from a quota storm, the way it does the ceiling.
@@ -2784,6 +2785,13 @@ def grade_case(
     forge_count = f"{len(forge_infra)} of {len(reps)} repetition(s) infra: forge unavailable"
     if forge_infra:
         notes.append(forge_count)
+    # Repetitions set aside as not independent of an earlier one (classify_rep's
+    # NOT_INDEPENDENT_MARKER branch): they ran, so a case they emptied is named
+    # for that, not as infrastructure that stopped it being evaluated.
+    dependent = [r for r in reps if r.outcome == "infra" and r.reason.startswith(NOT_INDEPENDENT_MARKER)]
+    dependent_count = f"{len(dependent)} of {len(reps)} repetition(s) set aside: not independent of an earlier one"
+    if dependent:
+        notes.append(dependent_count)
 
     # Rungs 1-3, in order, on ANY repetition. Deliberately admission-blind:
     # these three are absolute, and a case whose checks error is broken
@@ -2837,11 +2845,19 @@ def grade_case(
                 f"{len(reps)} repetition(s) were recorded as infrastructure; "
                 f"repetition 1: {reps[0].reason}",
             )
+        if len(dependent) == len(reps):
+            return verdict(
+                Rung.INFRA,
+                False,
+                f"all {len(reps)} repetition(s) ran but were set aside as not independent of an "
+                f"earlier one, so none is evidence; repetition 1: {reps[0].reason}",
+            )
+        counted = [c for c, rows in ((forge_count, forge_infra), (dependent_count, dependent)) if rows]
         return verdict(
             Rung.INFRA,
             False,
             f"all {len(reps)} repetition(s) failed on infrastructure before the "
-            "case could be evaluated" + (f" ({forge_count})" if forge_infra else ""),
+            "case could be evaluated" + (f" ({'; '.join(counted)})" if counted else ""),
         )
 
     means = judged_means(reps)

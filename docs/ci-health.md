@@ -736,10 +736,10 @@ are the forge-outage condition: DEGRADED under its own name, its own
 message and advice, which names the GitHub App's rate limit.
 
 A repetition graded `infra` under a reason that leads with
-`KUBE_AGENTS_NOT_INDEPENDENT` is a dependent repetition (#4658): the harness
+`KUBE_AGENTS_NOT_INDEPENDENT` is a dependent repetition: the harness
 marked it not independent of an earlier repetition, because cards an earlier
-run's purge owed were still on the board when it started or a card it waited
-on was filed before it started, so what it graded may be the earlier run's
+run's purge owed were still on the board when it started or, on the inject
+transport's board-session wait, a card it waited on was filed before it started, so what it graded may be the earlier run's
 work. It is not a storm repetition either, so the storm rule and the pass-rate
 denominators leave it out, and a case whose ungraded repetitions are all of
 this kind is classed `not-independent` on the run page (its Do is a retest).

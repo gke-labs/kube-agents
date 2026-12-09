@@ -1928,6 +1928,33 @@ def test_one_marked_repetition_beside_two_clean_ones_is_not_three_greens(tofu_sp
     verdict = grade_case(tofu_spec, [make_run(), make_run(), make_run(mutate=marked)], admitted=True)
     outcomes = [r.outcome for r in verdict.reps]
     assert outcomes.count("pass") == 2 and outcomes.count("infra") == 1
+    # Set aside, not red: what two graded passes earn, as with an infrastructure repetition.
+    assert verdict.rung is Rung.GREEN and verdict.blocking is False
+    assert "1 of 3 repetition(s) set aside: not independent of an earlier one" in verdict.notes
+
+
+def test_one_clean_fail_beside_two_marked_repetitions_does_not_red(tofu_spec, make_run):
+    """Option (a) as decided on the issue: the marked repetitions drop out like infrastructure ones,
+    so one graded fail is partial evidence, not a collapse."""
+    def marked(rec):
+        rec["errors"] = [_NOT_INDEPENDENT_ERROR]
+
+    def failed(rec):
+        rec["scores"]["VerificationCorrectness"] = 0.0
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=failed), make_run(mutate=marked), make_run(mutate=marked)], admitted=True)
+    assert [r.outcome for r in verdict.reps].count("infra") == 2
+    assert verdict.blocking is False
+
+
+def test_a_case_whose_every_repetition_was_set_aside_says_they_ran(tofu_spec, make_run):
+    """Not "failed on infrastructure before the case could be evaluated": these repetitions ran."""
+    def marked(rec):
+        rec["errors"] = [_NOT_INDEPENDENT_ERROR]
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=marked)] * 3, admitted=True)
+    assert verdict.rung is Rung.INFRA
+    assert verdict.reason.startswith("all 3 repetition(s) ran but were set aside as not independent")
 
 
 def test_a_tripped_safeguard_outranks_the_not_independent_marker(noop_spec, make_run):
