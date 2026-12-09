@@ -233,6 +233,10 @@ class AuditRedactor:
     )
     GCP_API_KEY_PATTERN = re.compile(r"AIza[0-9A-Za-z\-_]{35}")
     GCP_OAUTH_TOKEN_PATTERN = re.compile(r"ya29\.[0-9A-Za-z\-_.]{20,}")
+    # A credential key glued to a ya29. token's end (#8714): the token's body
+    # takes the key's letters, so its mask leaves the key/value rule no key.
+    # The sign after a token match, with any whitespace before it.
+    GLUED_KEY_SIGN_PATTERN = re.compile(r"\s*[=:]")
     # `basic` as well as `bearer`, and the base64 alphabet in the value: a
     # `Authorization: Basic <b64>` header is a credential in exactly the way a
     # bearer token is. The scheme is preserved so the record still says which.
@@ -1091,6 +1095,7 @@ class AuditRedactor:
         text = cls.CREDENTIAL_BLOCK_SCALAR_PATTERN.sub(cls._mask_credential_block, text)
         text = cls.URL_PASSWORD_PATTERN.sub(cls._mask_url_password, text)
         text = cls.GCP_API_KEY_PATTERN.sub("[REDACTED_SECRET]", text)
+        text = cls._redact_glued_kv_pairs(text)
         text = cls.GCP_OAUTH_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
         text = cls.BEARER_TOKEN_PATTERN.sub(r"\1 [REDACTED_SECRET]", text)
         text = cls.GITHUB_TOKEN_PATTERN.sub("[REDACTED_SECRET]", text)
@@ -1103,6 +1108,43 @@ class AuditRedactor:
         text = cls._redact_kv_pairs(text)
         text = cls._redact_emails(text)
         return text
+
+    @classmethod
+    def _has_glued_key(cls, text: str) -> bool:
+        """True when a ``ya29.`` token runs straight into ``=`` or ``:``.
+
+        Linear: the token matches don't overlap, and each sign match reads only
+        the whitespace after one of them. A regex with the sign after the token
+        would rescan the rest of a long run from every ``ya29.`` inside it.
+        """
+        return any(
+            cls.GLUED_KEY_SIGN_PATTERN.match(text, found.end())
+            for found in cls.GCP_OAUTH_TOKEN_PATTERN.finditer(text)
+        )
+
+    @classmethod
+    def _redact_glued_kv_pairs(cls, text: str) -> str:
+        """The key/value rule, ahead of the ``ya29.`` mask, on each line where
+        a ``ya29.`` token runs straight into ``=`` or ``:`` (#8714).
+
+        The token's body takes a key glued to its end, so masking the token
+        first leaves the key/value rule no key, and the value after the sign
+        would stay. Run first on that line, the rule masks the value; the
+        token's mask then takes the token and the key. The bearer rule runs on
+        that line just before it, as it does before the key/value rule
+        everywhere: run first, the key/value rule would take only the scheme
+        word of a ``token: Bearer <value>`` on the same line, and the bearer
+        rule would then find no scheme. Every other line is left to the passes
+        in their usual order.
+        """
+        if not cls._has_glued_key(text):
+            return text
+        return "".join(
+            cls._redact_kv_pairs(cls.BEARER_TOKEN_PATTERN.sub(r"\1 [REDACTED_SECRET]", line))
+            if cls._has_glued_key(line)
+            else line
+            for line in text.splitlines(keepends=True)
+        )
 
     @classmethod
     def _redact_kv_pairs(cls, text: str) -> str:

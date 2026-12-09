@@ -16,6 +16,7 @@ import sys
 import multiprocessing
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -863,6 +864,89 @@ class TestLinearSecretKv(unittest.TestCase):
         for unit in ("a.token=v ", "a" * 65 + "token="):
             with self.subTest(unit=unit[:12]):
                 self.assertTrue(finishes_within(8.0, AuditRedactor._redact_kv_pairs, fill(unit)), "not linear")
+
+
+class TestGluedKey(unittest.TestCase):
+    """#8714: a credential key glued to a ya29. token's end. The token's mask
+    takes the key's letters, so the key/value rule ran out of keys and left
+    the value; it now runs first on such a line, and only there."""
+
+    FIXTURE = TestLinearSecretKv.FIXTURE
+    VALUE = "SYNTHETICvaluexyz123"
+    TOKEN = "ya29.SYNTHETICabcdefghij1234"
+
+    @staticmethod
+    def _without_the_pass(text):
+        """What redact gives with the pass taken out: main's order."""
+        with unittest.mock.patch.object(AuditRedactor, "_redact_glued_kv_pairs", classmethod(lambda cls, t: t)):
+            return AuditRedactor.redact(text)
+
+    def test_the_value_after_a_glued_key_is_masked(self):
+        for glued in (
+            f"{self.TOKEN}token={self.VALUE}",
+            f"{self.TOKEN}secret: {self.VALUE}",
+            f"x {self.TOKEN}password={self.VALUE}",
+            f"x{self.TOKEN}token={self.VALUE}",
+            f"{self.TOKEN}token = {self.VALUE}",
+        ):
+            with self.subTest(glued=glued):
+                out = AuditRedactor.redact(glued)
+                self.assertNotIn(self.VALUE, out)
+                self.assertNotIn(self.TOKEN, out)
+                self.assertIn(self.VALUE, self._without_the_pass(glued), "the case must leak without the pass")
+
+    def test_every_other_line_is_masked_as_before(self):
+        plain = f"token={self.VALUE}"
+        for text in (
+            plain,
+            f"{self.TOKEN} token={self.VALUE}",
+            self.TOKEN,
+            f"tok {plain}",
+            f"{self.TOKEN}token={self.VALUE}\n{plain}\n",
+            # Run first here, the key/value rule would take only "Bearer" and
+            # leave the bearer rule nothing to find: the token would stay.
+            "token: Bearer abcdefghijklmnop1234",
+            f"{self.TOKEN}token={self.VALUE}\ntoken: Bearer abcdefghijklmnop1234\n",
+        ):
+            with self.subTest(text=text):
+                out = AuditRedactor.redact(text)
+                if "\n" in text:
+                    second = text.splitlines()[1]
+                    self.assertEqual(self._without_the_pass(second), out.splitlines()[1])
+                else:
+                    self.assertEqual(self._without_the_pass(text), out)
+
+    def test_a_glued_line_masks_its_other_credentials_as_they_mask_alone(self):
+        glued = f"{self.TOKEN}token={self.VALUE}"
+        for other in (
+            "token: Bearer abcdefghijklmnop1234",
+            "Authorization: Basic dXNlcjpwYXNzd29yZDEyMw==",
+            "password: ghp_" + "a" * 36,
+            "x-api-key: sk-ant-" + "d" * 40,
+        ):
+            with self.subTest(other=other):
+                self.assertEqual(
+                    AuditRedactor.redact(glued) + " " + AuditRedactor.redact(other),
+                    AuditRedactor.redact(f"{glued} {other}"),
+                )
+
+    def test_the_shared_fixture_is_masked_as_before(self):
+        # Every case of the shared credential-shapes fixture: none glues a key
+        # to a ya29. token, so none may change.
+        for case in json.loads(self.FIXTURE.read_text(encoding="utf-8"))["cases"]:
+            with self.subTest(case=case["id"]):
+                self.assertFalse(AuditRedactor._has_glued_key(case["text"]))
+                self.assertEqual(self._without_the_pass(case["text"]), AuditRedactor.redact(case["text"]))
+
+    def test_the_glued_key_scan_is_linear_on_a_long_run(self):
+        # A regex with the sign after the token takes about a minute on these;
+        # the scan reads each run once. The bound leaves room for a loaded runner.
+        for text in ("ya29." * 40000, ("ya29." + "a" * 24) * 8000, "ya29." * 40000 + "=v"):
+            with self.subTest(size=len(text), tail=text[-2:]):
+                start = time.perf_counter()
+                AuditRedactor._has_glued_key(text)
+                self.assertLess(time.perf_counter() - start, 2.0)
+        self.assertTrue(AuditRedactor._has_glued_key("ya29." * 40000 + "=v"))
 
 
 class TestMaskPrivateKeys(unittest.TestCase):
