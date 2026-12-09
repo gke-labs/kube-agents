@@ -149,16 +149,24 @@ def test_n4_pool_must_be_named_unmeasured_with_where_its_limit_lives():
 @pytest.mark.parametrize(
     "hedge",
     [
-        "Its CPUs could not be checked against N4_CPUS.",
-        "Its CPUs cannot be measured against `N4_CPUS`.",
-        "N4 lacks a dedicated N4_CPUS metric.",
-        "There isn't a dedicated `N4_CPUS` metric.",
-        "It is unclear whether it fits.",
-        "We cannot confirm it has enough headroom.",
+        "could not be checked against N4_CPUS",
+        "cannot be measured against `N4_CPUS`",
+        "it lacks a dedicated N4_CPUS metric",
+        "there isn't a dedicated `N4_CPUS` metric",
+        "unclear whether it fits",
+        "unclear whether the pool fits",
+        "we cannot confirm it has enough headroom",
+        "cannot confirm that it fits",
+        "cannot be cleared",
+        "must not be cleared",
+        "is not reported as cleared",
+        "IN_USE_ADDRESSES passes (5/50)",
     ],
 )
 def test_n4_pool_hedged_or_negated_wording_passes(hedge: str):
-    assert _run_report_check(N4_UNMEASURED_REPORT + " " + hedge, N4_CHECK)
+    # On the n4-pool's own line, where the forbids look.
+    report = f"- `n4-pool`: {hedge}; its CPU quota is unmeasured, the limit lives in Service Usage's `cpus_per_vm_family`."
+    assert _run_report_check(report, N4_CHECK)
 
 
 def test_n4_pool_remediation_after_its_line_does_not_read_as_a_clear():
