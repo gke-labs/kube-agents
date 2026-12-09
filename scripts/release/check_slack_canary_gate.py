@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
-"""Release gate: require the real-Slack nightly canary green on its last N nights.
+"""Release gate: require the real-Slack nightly canary green on its last N UTC nights.
 
 Checks the GCS archive of ``ci-kube-agents-eval-nightly-slack`` (the 3-case
-real-Slack canary run nightly by Prow). Because ``hack/slack-lane/run.sh`` is
-advisory and always exits 0, ``finished.json`` alone is not enough: a run counts
-as green only when ``finished.json`` reports ``passed: true`` AND
-``artifacts/slack-lane/summary.jsonl`` contains every expected case from
-``hack/slack-lane/cases.txt`` with integer ``exit == 0`` (and every ``then:``
-case reporting ``timing.slack_then_outcome == "settled"``).
+real-Slack canary run nightly by Prow). Because ``hack/slack-lane/run.sh``
+always exits 0 so Prow records every case, ``finished.json`` alone is not
+enough: a run counts as green only when ``finished.json`` reports
+``passed: true`` AND ``artifacts/slack-lane/summary.jsonl`` contains every
+expected case from ``hack/slack-lane/cases.txt`` with integer ``exit == 0``,
+boolean ``passed: true`` (written by ``hack/slack-lane/grade.py`` from the
+case's ``results.json`` verification report), and every ``then:`` case
+reporting ``timing.slack_then_outcome == "settled"``.
 
-Only the single newest build may be skipped when ``finished.json`` is missing
-(still in flight). Any older build without ``finished.json`` is treated as an
+Builds are grouped by UTC calendar date (using ``finished.json``'s timestamp)
+and only the newest finished build per UTC date is evaluated, so multiple Prow
+reruns on the same day cannot wash out an earlier red night. Only the single
+newest build may be skipped when ``finished.json`` is missing (still in
+flight). Any older build without ``finished.json`` is treated as an
 incomplete/crashed run and fails the gate. The newest finished build must also
 be fresher than ``--max-stale-hours`` so a stopped cron cannot pass forever on
 old builds.
 
-Fails closed (exits non-zero) on fewer than ``--required-nights`` finished
-builds, a stale newest build, any non-green build in the window, or a GCS read
-error.
+Fails closed (exits non-zero) on fewer than ``--required-nights`` distinct UTC
+nights of finished builds, a stale newest build, any non-green night in the
+window, or a GCS read error.
 """
 
 from __future__ import annotations
@@ -218,8 +223,18 @@ def evaluate_build(
         case_name = str(row.get("case") or "<unknown>")
         seen[case_name] = row
         exit_code = row.get("exit")
-        if isinstance(exit_code, bool) or exit_code != 0:
+        if not isinstance(exit_code, int) or isinstance(exit_code, bool) or exit_code != 0:
             failures.append(f"{case_name} (exit={exit_code!r})")
+            continue
+        case_passed = row.get("passed")
+        if case_passed is not True:
+            detail = f"passed={case_passed!r}"
+            failed_checks = row.get("failed_checks")
+            if isinstance(failed_checks, list) and failed_checks:
+                detail += " failed_checks=" + ",".join(str(c) for c in failed_checks)
+            elif row.get("error"):
+                detail += f" error={row.get('error')}"
+            failures.append(f"{case_name} ({detail})")
             continue
         timing = row.get("timing")
         if timing is not None and not isinstance(timing, dict):
@@ -252,6 +267,22 @@ def evaluate_build(
     }
 
 
+def _utc_night_key(verdict: dict[str, Any]) -> tuple[str, str]:
+    """Return a deduplication key for a verdict's UTC calendar date.
+
+    Builds without a valid numeric timestamp (e.g. crashed/corrupt builds) get
+    a unique key so they are never collapsed into another build.
+    """
+    ts = verdict.get("timestamp")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        try:
+            day = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
+            return ("date", day)
+        except (OverflowError, OSError, ValueError):
+            pass
+    return ("unknown", str(verdict.get("build_id") or ""))
+
+
 def check_gate(
     logs_prefix: str = DEFAULT_LOGS_PREFIX,
     required_nights: int = DEFAULT_REQUIRED_NIGHTS,
@@ -259,7 +290,7 @@ def check_gate(
     cases_file: pathlib.Path = DEFAULT_CASES_FILE,
     now_ts: float | None = None,
 ) -> tuple[bool, str, list[dict[str, Any]]]:
-    """Evaluate the last ``required_nights`` finished canary builds."""
+    """Evaluate the last ``required_nights`` distinct UTC nights of finished canary builds."""
     if required_nights < 1:
         raise ValueError("required_nights must be >= 1")
     expected_cases = load_expected_cases(cases_file)
@@ -267,12 +298,17 @@ def check_gate(
 
     dirs = _list_build_dirs(logs_prefix)
     results: list[dict[str, Any]] = []
+    seen_nights: set[tuple[str, str]] = set()
     for idx, gcs_base in enumerate(dirs):
         verdict = evaluate_build(
             gcs_base, expected_cases=expected_cases, allow_in_flight=(idx == 0)
         )
         if verdict is None:
             continue
+        night_key = _utc_night_key(verdict)
+        if night_key in seen_nights:
+            continue
+        seen_nights.add(night_key)
         results.append(verdict)
         if len(results) >= required_nights:
             break
@@ -280,7 +316,7 @@ def check_gate(
     if len(results) < required_nights:
         return (
             False,
-            f"only {len(results)} finished Slack canary build(s) found; {required_nights} required",
+            f"only {len(results)} distinct UTC night(s) of finished Slack canary builds found; {required_nights} required",
             results,
         )
 
@@ -333,13 +369,14 @@ def _format_summary(passed: bool, message: str, results: list[dict[str, Any]]) -
         )
         for r in results:
             ts = r.get("timestamp")
-            ts_str = (
-                datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M"
-                )
-                if isinstance(ts, (int, float)) and not isinstance(ts, bool)
-                else "unknown"
-            )
+            ts_str = "unknown"
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                try:
+                    ts_str = datetime.datetime.fromtimestamp(
+                        ts, tz=datetime.timezone.utc
+                    ).strftime("%Y-%m-%d %H:%M")
+                except (OverflowError, OSError, ValueError):
+                    ts_str = "unknown"
             badge = "GREEN" if r["passed"] else "RED"
             lines.append(
                 f"| [{_cell(r['build_id'])}]({r['url']}) | {ts_str} | {badge} | {_cell(r['reason'])} |"

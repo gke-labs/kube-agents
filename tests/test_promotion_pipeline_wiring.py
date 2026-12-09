@@ -161,17 +161,49 @@ class PromotionPipelineWiringTest(unittest.TestCase):
         self.assertIn("step-1-resolve-candidate", job["needs"])
         self.assertEqual(job["permissions"].get("contents"), "read")
         self.assertNotIn("continue-on-error", job)
-        runs = [step.get("run", "") for step in job["steps"]]
+        job_if = str(job.get("if", ""))
+        self.assertIn("github.repository == 'gke-labs/kube-agents'", job_if)
+        self.assertIn("needs.step-1-resolve-candidate.outputs.skip_pipeline != 'true'", job_if)
+
+        expected_step_if = "needs.step-1-resolve-candidate.outputs.skip_promotion != 'true'"
+        runs = [str(step.get("run", "")) for step in job["steps"]]
         self.assertTrue(
             any("gcloud auth login --cred-file=" in cmd for cmd in runs),
             "step-3c must activate the Prow-archive reader credential before gcloud storage reads",
         )
-        self.assertTrue(
-            any("scripts/release/check_slack_canary_gate.py" in cmd for cmd in runs),
-            "step-3c must invoke scripts/release/check_slack_canary_gate.py",
+        gate_steps = [
+            step
+            for step in job["steps"]
+            if "scripts/release/check_slack_canary_gate.py" in str(step.get("run", ""))
+        ]
+        self.assertEqual(len(gate_steps), 1, "step-3c must have exactly one Slack canary gate step")
+        gate_step = gate_steps[0]
+        self.assertEqual(
+            str(gate_step.get("if", "")).strip(),
+            expected_step_if,
+            "the Slack canary gate step must run whenever skip_promotion != 'true'",
+        )
+        gate_lines = [
+            line.strip()
+            for line in str(gate_step.get("run", "")).splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertEqual(
+            gate_lines,
+            ["python3 scripts/release/check_slack_canary_gate.py"],
+            "the Slack canary gate step must directly invoke python3 scripts/release/check_slack_canary_gate.py",
         )
         for step in job["steps"]:
-            self.assertNotEqual(step.get("continue-on-error"), True)
+            with self.subTest(step=step.get("name", step.get("uses"))):
+                self.assertNotIn("continue-on-error", step)
+                self.assertEqual(str(step.get("if", "")).strip(), expected_step_if)
+                body = str(step.get("run", ""))
+                for swallower in _EXIT_CODE_SWALLOWERS:
+                    self.assertNotIn(
+                        swallower,
+                        body,
+                        f"`{swallower}` in step-3c discards the gate's exit code",
+                    )
 
     def test_the_promotion_runs_only_after_a_green_eval(self):
         """The eval gate itself: no staging tag until the verdict job succeeds.
