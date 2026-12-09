@@ -1189,9 +1189,9 @@ func SteerNoticeOf(parts []Part) (SteerNotice, bool) {
 
 // ChildWait is the childWait data part beside a working status's text: the
 // executor's word that the task is waiting open on its delegated tasks, and
-// how many are still out (#7904). A gateway that knows it shows the wait on
-// the task's line rather than posting it; a reader that does not sees the
-// text part beside it.
+// how many are still out (#7904). A gateway that knows it doesn't post the
+// note: the delegated child's status line shows the wait. A reader that does
+// not sees the text part beside it.
 type ChildWait struct {
 	Outstanding int `json:"outstanding"`
 }

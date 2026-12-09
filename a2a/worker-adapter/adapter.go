@@ -2473,7 +2473,7 @@ func (a *adapter) publishSteerRefusal(steer, reason string) {
 
 // publishWaitingNote publishes the waiting note for n delegated tasks still
 // out, with the childWait part beside its text, so a gateway that knows the
-// part shows the wait on the task's line instead of posting it (#7904).
+// part doesn't post it: the delegated child's line shows the wait (#7904).
 func (a *adapter) publishWaitingNote(n int) {
 	ctx, cancel := context.WithTimeout(context.Background(), steerRefusalPublishTimeout)
 	defer cancel()
