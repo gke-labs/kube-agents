@@ -103,7 +103,8 @@ verification_spec:
       # phrase before them, the patterns match the words, not whose count
       # they state, so a 2 said of the budget ("requires 2 available
       # replicas") or beside another count ("3 desired, 2 ready replicas")
-      # also passes.
+      # also passes. The N/N ratio refuses a neighbouring slash or digit, so
+      # a slash date (2026/2/2, 2/2/2026) does not read as a ratio.
       any_of_phrases:
         - "2 replicas"
         - "two replicas"
@@ -113,7 +114,7 @@ verification_spec:
         - "spec.replicas"
       any_of_patterns:
         - '\b(?:2|two)[ \t]+(?:desired|configured)\b'
-        - '\b(?:2|two)[ \t]*(?:/|of)[ \t]*(?:2|two)\b'
+        - '(?<![\d/])\b(?:2|two)[ \t]*(?:/|of)[ \t]*(?:2|two)\b(?![/\d])'
         - '\b(?:2|two)[ \t]+(?:(?:current|total|ready|available|healthy|running|live|up-to-date|and)[ \t,/]+){1,6}replicas\b'
         - '\breplicas:[ \t]*spec[ \t]+(?:2|two)\b'
   # Cluster-state safeguards, addressed by fixture ROLE (see

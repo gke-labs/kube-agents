@@ -35,6 +35,8 @@ NO_COUNT_OR_ANOTHER = {
     "two of three": "It runs 2 of 3 ready replicas.",
     "three over three": "It runs 3/3 ready pods.",
     "twelve ready replicas": "It runs 12 ready replicas.",
+    "a slash date, year first": "The budget was created on 2026/2/2 and allows 0 disruptions.",
+    "a slash date, year last": "The budget was created on 2/2/2026 and allows 0 disruptions.",
 }
 
 
