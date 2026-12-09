@@ -885,7 +885,7 @@ func scrubWrappedAuthSchemeCredentials(s string, sink secretSink) string {
 			continue
 		}
 		cred := joined.String()
-		if !afterAuthorizationKey(s, m[0]) {
+		if !afterAuthorizationKeyMarked(s, m[0]) {
 			scheme := strings.ToLower(s[m[2]:m[3]])
 			if (scheme == "bearer" || scheme == "basic") && plain {
 				continue
@@ -947,6 +947,24 @@ func afterAuthorizationKey(s string, at int) bool {
 		tail = tail[i+1:]
 	}
 	return authHeaderKVLeadPattern.MatchString(tail)
+}
+
+// authHeaderKVLeadMarkedPattern is authHeaderKVLeadPattern with markdown's
+// emphasis and code marks allowed around the key and its separator
+// (**Authorization:**, - **Authorization**:, `Authorization`:), as the
+// key/value rule allows them once it has normalised the markdown away.
+var authHeaderKVLeadMarkedPattern = regexp.MustCompile("(?i)authorization[*_`]*\\\\?[\"']?[ \t*_`]*[:=][ \t*_`]*\\\\?[\"']?[ \t*_`]*$")
+
+// afterAuthorizationKeyMarked is afterAuthorizationKey with the markdown
+// marks the key/value rule reads through (authHeaderKVLeadMarkedPattern):
+// the wrapped rule stands in for that rule after such a key, so it must
+// see the key wherever that rule would.
+func afterAuthorizationKeyMarked(s string, at int) bool {
+	tail := s[max(0, at-authHeaderLeadWindow):at]
+	if i := strings.LastIndexByte(tail, '\n'); i >= 0 {
+		tail = tail[i+1:]
+	}
+	return authHeaderKVLeadMarkedPattern.MatchString(tail)
 }
 
 // authSchemeCredentialLooksReal is authSchemeCredentialRedacted's judgement

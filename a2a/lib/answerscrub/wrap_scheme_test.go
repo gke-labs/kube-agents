@@ -45,6 +45,22 @@ func TestScrubRedactsACredentialWrappedAfterASchemeWord(t *testing.T) {
 			in:   "Authorization: Bearer abc-\nd\nnext line",
 			want: "Authorization: Bearer [redacted]\nnext line",
 		},
+		// Markdown around the key, as the key's own rule reads through it.
+		{
+			name: "a bold key",
+			in:   "**Authorization:** Token synthetic-wrap-\n00-not-a-token\nnext line",
+			want: "**Authorization:** Token [redacted]\nnext line",
+		},
+		{
+			name: "a bold key in a list item, a short value",
+			in:   "- **Authorization**: Bearer abc-\nd\nnext line",
+			want: "- **Authorization**: Bearer [redacted]\nnext line",
+		},
+		{
+			name: "a code-spanned key",
+			in:   "`Authorization`: Token synthetic-wrap-\n00-not-a-token\nnext line",
+			want: "`Authorization`: Token [redacted]\nnext line",
+		},
 		{
 			name: "the last line closed by a bracket",
 			in:   "(Bearer SYNTHETIC-SCHEME-WRAP-\n00-NOT-A-TOKEN)\nok",
