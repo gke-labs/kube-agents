@@ -280,8 +280,8 @@ func TestADoorConversationGetsNoHoldNotice(t *testing.T) {
 	}
 }
 
-// A hold-notice look-alike on the events subject, which a profile's pods can
-// write for any task of the profile, is not the dispatcher's notice: the task
+// A hold-notice look-alike on the events subject, which a profile worker can
+// write for the task that it runs, is not the dispatcher's notice: the task
 // it is on has started as far as the probe is concerned (#4362).
 func TestAHoldNoticeLookAlikeOnTheEventsSubjectIsAFirstEvent(t *testing.T) {
 	r := startProfileRig(t)

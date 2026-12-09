@@ -1169,6 +1169,70 @@ def _task_credential_nats_claims() -> dict | None:
     return nats if isinstance(nats, dict) else None
 
 
+# An audit's cross-run carry (#7466): what a run leaves for the next one of its
+# stream that isn't the ledger, on profile work, where scratch is emptied after
+# every task. A scheduled run's `finish` writes it once as its own state record
+# (`state-<task>`, audit_report._save_carry), from the scratch files the run's
+# steps left; the next run's `start` reads the current record
+# (current_run_record) back into those files (audit_report._restore_carry), so
+# the steps read scratch as they do in the shell. A carry state record says
+# CARRY_RECORD_VERSION; the upgrade retrospective's own state records say
+# another version and are never read or written as carry. A missing piece
+# reads as none: a run with no carry behaves as a first run, as every run on
+# profile work did before.
+CARRY_RECORD_VERSION = "carry-1"
+CARRY_KEY = "carry"
+# The pieces: manifest_delta's scheduled digest record, and patch_readiness's
+# per-project served-order stamps (project -> {cluster: stamp}).
+CARRY_MANIFEST_DIGEST = "manifest_digest"
+CARRY_READINESS_LAST_RUN = "patch_readiness_last_run"
+
+
+def read_carry_record(store: "BrokerReportStore", stream: str, repo: str) -> tuple[str | None, dict]:
+    """(run, carry) of `stream`'s current state record: (None, {}) for none.
+
+    None of these is an error: a stream whose runs published before carry
+    records existed (current_run_record raises then, for the retrospective's
+    sake), and a record of another version (the retrospective's own) or of
+    no readable shape, all read as no carry, a first run. A store that can't
+    answer raises ReportStoreUnavailable: a writer must not take an outage
+    for an empty carry and write over the one there is.
+    """
+    try:
+        current = current_run_record(store, STATE_RECORD_PREFIX, stream, repo)
+    except ReportStoreUnavailable:
+        raise
+    except Exception:  # noqa: BLE001 -- no readable carry is a first run, never a failed one
+        return None, {}
+    if current is None:
+        return None, {}
+    run, data = current
+    try:
+        record = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return run, {}
+    if not isinstance(record, dict) or record.get("version") != CARRY_RECORD_VERSION:
+        return run, {}
+    carry = record.get(CARRY_KEY)
+    return run, carry if isinstance(carry, dict) else {}
+
+
+def read_carry(store: "BrokerReportStore", stream: str, repo: str) -> dict:
+    """The carry of `stream`'s current state record: {} for none, and for a store that can't answer."""
+    try:
+        return read_carry_record(store, stream, repo)[1]
+    except ReportStoreUnavailable:
+        return {}
+
+
+def carry_record(run: str, carry: dict) -> bytes:
+    """A carry state record's bytes. Raises ValueError over the store's cap."""
+    data = (json.dumps({"version": CARRY_RECORD_VERSION, "run_id": run, CARRY_KEY: carry}, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(data) > STATE_MAX_BYTES:
+        raise ValueError(f"the {STATE_RECORD_PREFIX}{run} record is {len(data)} bytes, over the store's {STATE_MAX_BYTES}")
+    return data
+
+
 def task_id_from_credential() -> str | None:
     """The task id (`nats.task`) of this pod's task credential, read unverified, or None.
 

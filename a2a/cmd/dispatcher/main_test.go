@@ -322,8 +322,8 @@ func TestTheTaskSigningKeyIsLoadedFromItsSeedFile(t *testing.T) {
 		t.Fatalf("unset: key %v, lifetime %v, err %v; want no key, the default and no error", kp, lifetime, err)
 	}
 	if n := strings.Count(out.String(), `"level":"WARN"`); n != 1 || !strings.Contains(out.String(), "running without a task-signing key") ||
-		!strings.Contains(out.String(), "confirms will carry no task credentials") || !strings.Contains(out.String(), "profile-wide bus reach") {
-		t.Errorf("unset: want one warning that confirms carry no task credentials, logged %s", out)
+		!strings.Contains(out.String(), "confirms will carry no task credentials") || !strings.Contains(out.String(), "profile workers will run no task") {
+		t.Errorf("unset: want one warning that confirms carry no task credentials and that workers run no task, logged %s", out)
 	}
 
 	signing, err := nkeys.CreateCluster()

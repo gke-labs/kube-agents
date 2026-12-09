@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import inspect
 import io
 import logging
 import os
@@ -259,6 +260,38 @@ check("a token split over three short lines goes whole", "abcdefghij" not in out
 out_fr = R.redact_sensitive_text(three_lines, file_read=True)
 check("the split join masks a file read as upstream does", "«redacted:" in out_fr and "abcdefghij" not in out_fr, out_fr[:DETAIL_CHARS])
 check("the split join masks other text as upstream does", "«redacted" not in out, out[:DETAIL_CHARS])
+
+# A ya29. token glued to a credential key (#8561): the image's ya29. pattern
+# would take the key's name with the token, and upstream's assignment pass,
+# which runs after it, would miss the value. Upstream's assignment pass runs
+# first on that line only; plain upstream (the function the trailer wraps)
+# gives every other line, byte for byte.
+plain_upstream = inspect.unwrap(R.redact_sensitive_text)
+GLUED_VALUE = "SYNTHETICvaluexyz123"
+for glued in (f"ya29.SYNTHETICabcdefghij1234token={GLUED_VALUE}", f"ya29.SYNTHETICabcdefghij1234secret: {GLUED_VALUE}"):
+    out = R.redact_sensitive_text(glued, force=True)
+    check(f"a value after a key glued to a ya29. token is masked: {glued[28:34]}", GLUED_VALUE not in out, out[:DETAIL_CHARS])
+plain = f"token={GLUED_VALUE}"
+check(
+    "a plain assignment is masked as plain upstream masks it",
+    R.redact_sensitive_text(plain, force=True) == plain_upstream(plain, force=True),
+    R.redact_sensitive_text(plain, force=True),
+)
+after = R.redact_sensitive_text(f"ya29.SYNTHETICabcdefghij1234token={GLUED_VALUE}\n{plain}\n", force=True)
+check(
+    "a plain assignment on the line after a glued one is masked as plain upstream masks it",
+    after.splitlines()[1] == plain_upstream(plain, force=True),
+    after[:DETAIL_CHARS],
+)
+# Upstream skips its assignment passes for code files and file reads, so this
+# step does too: those calls are upstream's, unchanged.
+for flag in ("code_file", "file_read"):
+    glued = f"ya29.SYNTHETICabcdefghij1234token={GLUED_VALUE}"
+    check(
+        f"a glued key in a {flag} call is left to upstream",
+        R.redact_sensitive_text(glued, force=True, **{flag: True}) == plain_upstream(glued, force=True, **{flag: True}),
+        R.redact_sensitive_text(glued, force=True, **{flag: True})[:DETAIL_CHARS],
+    )
 R.register_vault_redaction_value(VAULT_VALUE)
 try:
     out = R.redact_sensitive_text(f"cfg: {VAULT_VALUE}\n{WRAPPED_REST}\n")

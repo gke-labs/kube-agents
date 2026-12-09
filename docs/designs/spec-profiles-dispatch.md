@@ -344,6 +344,14 @@ paths:
   carries a `ProfileReservesShort` warning saying which and the smallest ceiling that does.
   At a ceiling of 2 there is a child reserve and no interactive one. At a ceiling of 1 there
   is neither: every task runs alone, so a parent can never start a child.
+  Amended 12/09 (#8864): past the child reserve, a child of a person's chain (any depth below a
+  human turn) takes the interactive reserve, then the shared slots, as that person's top-level
+  task does. A child below an unattended trigger's run takes only the shared slots. The
+  dispatcher tells them apart by the submission's requester: the trigger ingress writes
+  `trigger`, and every task below copies its parent's. A child the dispatcher re-adopts after a
+  restart counts as an unattended chain's until it ends. So a trigger's run and its children
+  never hold the slots people need (a user schedule's run takes its creator's tier, as before). When admission stalls over a cap, the
+  dispatcher's warning names the cap and counts the tasks holding slots by kind and side.
 - ~~Each durable counts against the TASKS consumer budget (#2077), so that formula includes
   them.~~ Amended 10/28: the durables live on `PROFILE_SUBMITS`, whose `max_consumers` is
   their allowance (64, so 16 profiles with both tiers). They take no TASKS slot.
@@ -417,7 +425,7 @@ leave open:
   UID, profile and tier as any other and then treats it as no task, the audit-report routes
   included; the kube-proxy gate refuses it for naming no cluster (#5624).
   They read a third `proxyToken` with no cluster too, a repository-read credential: `repo_read`
-  true, no permit, trigger, `interactive`, scheduled run or report run, never at `unattended`; a
+  true, no permit, trigger, `interactive` or scheduled run, never at `unattended`; a
   `requester` may come with it (#8290). The broker binds it as any other and then admits it to
   seven version-control read verbs alone (`identity`, `clone`, `issue-list`, `issue-view`,
   `proposal-list`, `proposal-view`, `branch-view`), refusing it on every other route; the worker
@@ -462,8 +470,8 @@ leave open:
   never carries either, and renewals mint nothing. A pod with no UID in the pool isn't
   offered the task. The credentials are minted on the accept, before the lease is recorded.
   If the pod's UID changed since the offer, or the mint fails, the offer is withdrawn as a
-  declined one is, and the task is offered again. With the variable unset, confirms carry neither, workers keep their
-  pod-level grants, and the dispatcher warns at startup. A file that is set but can't be read
+  declined one is, and the task is offered again. With the variable unset, confirms carry neither, a worker runs no
+  task for such a confirm (the task fails `lease-expired`), and the dispatcher warns at startup. A file that is set but can't be read
   or holds another key type stops the dispatcher at startup. The dispatcher logs a
   credential's `jti`, never the token.
 - **Script-run tasks.** A script must run in Job mode: admission refuses `script-not-allowed` where the
@@ -759,8 +767,9 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   key, its kind included, and a Job pod already holding a task is never offered another.
   A read-tier task with no permit stays on the warm pool, and a Job an earlier pass launched
   for it, while its submission (replaced under the same subject) still carried a permit,
-  goes first. Isolating the credential this way leaves the task's bus traffic where it was:
-  the Job's pod shares the bus with every other worker (#3889).
+  goes first. Isolating the credential this way does not change the task's bus traffic:
+  the Job's pod is on the same bus as every other worker, and its task connection reaches that
+  one task's subjects, as a pool pod's does (#3889).
   The dispatch config doesn't carry the Job's pod template. It carries one hash for the
   renderings of the profile's `DispatchJobTemplate`s in the profile namespace, the params the
   Job admission policy holds each Job to (`jobTemplateRef`), and `perTier: true` (#5646):

@@ -271,7 +271,10 @@ target, never empty). The verifier allows it only when the verb is in the grant'
 target is inside the grant's scope (and is that scope exactly when the grant's is a project's,
 `project/<id>`, #6667), `tier` is the grant's own tier and `profile` is the grant's
 profile, and `trigger` and each run claim equal the grant's in both directions (a claimed trigger
-the grant lacks, or a grant trigger the request omits, is refused). The verifier also reads an
+the grant lacks, or a grant trigger the request omits, is refused). A target with a
+`namespace/<n>` pair after its first pair, such as `project/P/location/L/cluster/C/namespace/N`,
+must also be the grant's scope exactly, so that a cluster's grant gives a task no namespace that
+the grant itself does not name. The verifier also reads an
 optional `childScript` request field, which the dispatcher sends only from a child submission's
 authority block. It must equal the grant's the same way, with no downgrade, so a grant binding a
 child script is refused until something writes that block key. A permit that compared a named child script says so
