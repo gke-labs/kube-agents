@@ -347,6 +347,12 @@ const (
 	driftDetectorSubscriptionEnv   = "DRIFT_DETECTOR_SUBSCRIPTION"
 	driftDetectorGitopsManagersEnv = "DRIFT_DETECTOR_GITOPS_MANAGERS"
 	driftDetectorOwnReleaseEnv     = "DRIFT_DETECTOR_OWN_RELEASE"
+	// driftDetectorMemoryLimitEnv tells the detector its container's memory
+	// limit in bytes, the same Downward API value the watcher reads as
+	// EVENT_WATCHER_MEMORY_LIMIT_BYTES, under the detector's own name so each
+	// binary reads one variable that is plainly its own. The detector reads it
+	// under this name (cmd/drift-detector/main.go).
+	driftDetectorMemoryLimitEnv = "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES"
 
 	// helmReleaseNameAnnotation is, with helmReleaseNamespaceAnnotation, what
 	// Helm stamps on the PlatformAgent it renders; the two name the release
@@ -393,7 +399,9 @@ const (
 	//
 	// Memory limit defaults to 2Gi. The event watcher reads whatever limit is rendered,
 	// via the Downward API (EVENT_WATCHER_MEMORY_LIMIT_BYTES), to set GOMEMLIMIT to half
-	// of it, so raising limits.memory raises the soft limit with it.
+	// of it, and the drift detector, where enabled, a quarter
+	// (DRIFT_DETECTOR_MEMORY_LIMIT_BYTES), so raising limits.memory raises both soft
+	// limits with it.
 	agentAPIAuthCPULimit              = "1"
 	agentAPIAuthMemoryLimit           = "2Gi"
 	agentAPIAuthEphemeralStorageLimit = "2Gi"
@@ -4758,7 +4766,7 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 	// drift-pubsub module is off, so writing these unconditionally would put the
 	// harness triple a second time on a container that does not read it — the same
 	// three values, under different names, on every credential proxy in the fleet,
-	// for a process that is not running. All seven names are reserved in
+	// for a process that is not running. All eight names are reserved in
 	// mergeCredentialProxyEnv whether or not this branch writes them, so the CR
 	// cannot supply the ones this skips.
 	//
@@ -4774,6 +4782,17 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 			corev1.EnvVar{Name: driftDetectorSubscriptionEnv, Value: driftDetectorSubscription(agent)},
 			corev1.EnvVar{Name: driftDetectorGitopsManagersEnv, Value: driftDetectorGitopsManagers(agent)},
 			corev1.EnvVar{Name: driftDetectorOwnReleaseEnv, Value: driftDetectorOwnRelease(agent)},
+			// The container's memory limit, for the detector's Go soft limit
+			// (#1934). Through the Downward API for the reason the watcher's
+			// copy above gives: a limits.memory override moves both.
+			corev1.EnvVar{
+				Name: driftDetectorMemoryLimitEnv,
+				ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{
+					ContainerName: agentAPIAuthContainerName,
+					Resource:      containerMemoryLimitResource,
+					Divisor:       resource.MustParse("1"),
+				}},
+			},
 		)
 	}
 	envVars = append(envVars, corev1.EnvVar{Name: "CREDENTIAL_PROXY_ROLE", Value: "api-proxy"})
@@ -5567,7 +5586,7 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		"CREDENTIAL_PROXY_TIMEOUT_SECONDS",
 		"CREDENTIAL_PROXY_UNIX_SOCKET",
 		"CREDENTIAL_PROXY_WORKSPACE_ROOT",
-		// These eleven are appended by buildAgentAPIAuthSidecar after this merge
+		// These twelve are appended by buildAgentAPIAuthSidecar after this merge
 		// runs, so none is in `managed` above and none reserves its own name.
 		// Without them here a same-named entry in spec.deployment.env is kept
 		// and the operator's is appended alongside it — two entries with one
@@ -5585,7 +5604,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		driftDetectorSubscriptionEnv,
 		driftDetectorGitopsManagersEnv,
 		driftDetectorOwnReleaseEnv,
-		// Not every DRIFT_DETECTOR_* name belongs on this list, and the seven
+		driftDetectorMemoryLimitEnv,
+		// Not every DRIFT_DETECTOR_* name belongs on this list, and the eight
 		// above are not here for being drift variables. They are here because
 		// buildAgentAPIAuthSidecar appends each one after this merge, so an
 		// unreserved name would duplicate and stall the apply, as the note

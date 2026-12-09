@@ -191,12 +191,13 @@ differently at each:
   being detected when nothing is wrong yet. The watcher needs no equivalent because it negotiates
   with the daemon per request rather than at startup.
 - The operator writes the `DRIFT_DETECTOR_*` environment into that sidecar and the entrypoint turns
-  it into the flags above. Three of the seven come from `spec.harness.driftDetector` — the switch,
+  all but the memory limit into the flags above; the detector reads that one itself. Three of the eight come from `spec.harness.driftDetector` — the switch,
   the subscription and the GitOps manager list; the project, location and cluster name come from
   `spec.harness` itself, because this sidecar does not get the `GKE_*` triple the agent container
   has; the release (`DRIFT_DETECTOR_OWN_RELEASE`) comes from the Helm annotations on the
-  `PlatformAgent`, and is empty when the CR carries none. Only the switch is written on every
-  reconcile. The other six appear when it is on, so that
+  `PlatformAgent`, and is empty when the CR carries none; the memory limit
+  (`DRIFT_DETECTOR_MEMORY_LIMIT_BYTES`) is the container's `limits.memory` through the Downward API.
+  Only the switch is written on every reconcile. The other seven appear when it is on, so that
   an install that will never run the detector does not carry the harness triple twice under a
   second set of names.
 - The switch is written `false` when `enabled: true` is set but `spec.harness` lacks its
@@ -204,10 +205,16 @@ differently at each:
   exit on every start. The operator then writes a `DriftDetectorNotStarted` Warning Event on the
   `PlatformAgent` naming the fields to fix (`kubectl describe platformagent <name>`), because the
   entrypoint's disabled branch is silent for the ordinary off state and cannot tell the two apart.
+- At startup the detector sets the Go runtime's soft memory limit to a quarter of
+  `DRIFT_DETECTOR_MEMORY_LIMIT_BYTES`. The event watcher takes half of the same limit, and the API
+  authenticator and the audit-report store listener share the remaining quarter. An explicit
+  `GOMEMLIMIT` takes precedence, and an absent or unparseable value leaves the runtime default, with
+  one log line saying which applied. The detector's working set is tens of megabytes, so this is a
+  guard rather than a budget.
 - `DRIFT_DETECTOR_LOG_DROPPED` is the one the operator does not write. The entrypoint reads it and
   turns it into `--log-dropped`; an install that wants it sets it under `spec.deployment.env`,
   which reaches this sidecar through `mergeCredentialProxyEnv` — a denylist, so a name the
-  operator reserves nowhere passes through. The seven above are all reserved there, because the
+  operator reserves nowhere passes through. The eight above are all reserved there, because the
   operator appends each after that merge and a duplicate would stall the apply; adding this one
   beside them for symmetry is what would quietly cut the route.
 

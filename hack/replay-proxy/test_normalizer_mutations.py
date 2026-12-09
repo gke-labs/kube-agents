@@ -46,7 +46,6 @@ MAY_MATCH = "may_match"
 
 # Case name -> the branch or pull request that closes it. Remove the entry in the fix.
 KNOWN_GAPS = {
-    "short_and_full_sha_name_different_commits": "fix/replay-norm-commit-prefix",
     # Open, no fix in flight (#5216).
     "node_leaves_its_pools_instance_group": "open",
 }
