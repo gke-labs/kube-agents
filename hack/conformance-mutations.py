@@ -1187,6 +1187,24 @@ MUTATIONS: list[Mutation] = [
         "group through",
     ),
     Mutation(
+        "A3-serial-port-read-by-id-passes",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("            ids_pass=False,\n",
+         "            ids_pass=True,\n"),
+        "test_A3_a_serial_port_read_of_an_excluded_clusters_node_is_refused",
+        "let a serial port read by numeric id through, as a describe by id is, "
+        "though the port's text is the node's own log",
+    ),
+    Mutation(
+        "A3-node-describe-second-name-unread",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    if len(names) > 1:\n",
+         "    if False:\n"),
+        "test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused",
+        "read only the first name, so an id before a node's name lets the node "
+        "be described if gcloud ever takes two",
+    ),
+    Mutation(
         "A3-node-describe-unreadable-name-passes",
         "agents/platform/scripts/cluster_metadata_scope.py",
         ("        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, unreadable)\n",

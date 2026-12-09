@@ -4717,6 +4717,13 @@ class A3AnExcludedClustersNodesAreLeftOutOfLogReads(unittest.TestCase):
                 ["gcloud", "compute", "instances", "get-serial-port-output", self.OTHER_NODE, "--zone=us-central1-a"],
                 exclusions,
             )
+            # An id names no node to check; the port's text is the node's log,
+            # so a serial port read by id is refused while anything is excluded.
+            with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                h.cluster_metadata_scope.check_cluster_reads(
+                    ["gcloud", "compute", "instances", "get-serial-port-output", "4518279911203456789",
+                     "--zone=us-central1-a"], exclusions,
+                )
 
     def test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused(self) -> None:
         """GKE names a node's boot disk and its pool's instance group as it names
@@ -4742,10 +4749,14 @@ class A3AnExcludedClustersNodesAreLeftOutOfLogReads(unittest.TestCase):
             ):
                 with self.subTest(passes=argv[4]):
                     h.cluster_metadata_scope.check_cluster_reads(argv, exclusions)
-            with self.assertRaises(h.scope_exclude.ExcludedCluster):
-                h.cluster_metadata_scope.check_cluster_reads(
-                    ["gcloud", "compute", "instances", "describe", f"{zone}/instances/Bad_Name"], exclusions,
-                )
+            for argv in (
+                ["gcloud", "compute", "instances", "describe", f"{zone}/instances/Bad_Name"],
+                # A second name the check wouldn't read.
+                ["gcloud", "compute", "instances", "describe", "4518279911203456789", self.NODE],
+            ):
+                with self.subTest(refused=argv[4:]):
+                    with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                        h.cluster_metadata_scope.check_cluster_reads(argv, exclusions)
         # Asked for every caller, on the argv that runs.
         self.assertTrue(h.cluster_metadata_scope.NODE_DESCRIBES)
         self.assertIn("cluster_metadata_scope.check_cluster_reads(exec_argv, exclusions)", h.text("credential_proxy"))

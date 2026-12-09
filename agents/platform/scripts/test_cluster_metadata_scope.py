@@ -473,6 +473,14 @@ class MetadataScopeTest(unittest.TestCase):
             check_cluster_reads(argv, self.exclusions(EXCLUDED))
         check_cluster_reads(argv, self.exclusions())
 
+    def test_a_read_naming_more_than_one_resource_is_refused_while_anything_is_excluded(self):
+        for words in (("instances", "describe"), ("instances", "get-serial-port-output")):
+            argv = ["gcloud", "compute", *words, "4518279911203456789", self.NODE]
+            with self.subTest(words=words):
+                with self.assertRaises(ExcludedCluster):
+                    check_cluster_reads(argv, self.exclusions(EXCLUDED))
+                check_cluster_reads(argv, self.exclusions())
+
     def test_an_unwalkable_describe_is_refused_while_anything_is_excluded(self):
         argv = ["gcloud", "compute", "disks", "describe", self.OTHER_NODE, "--no-such-flag"]
         with self.assertRaises(ExcludedCluster):

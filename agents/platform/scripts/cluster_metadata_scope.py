@@ -537,11 +537,15 @@ def _check_node_name(
 ) -> None:
     """Refuse a read of one Compute resource whose name starts like an excluded
     cluster's node's (its instance, boot disk or instance group, which GKE names
-    alike). A name the broker can't read as one is refused while anything is
-    excluded; a numeric id passes when `ids_pass` says so."""
+    alike). A name the broker can't read as one, or more than one name, is
+    refused while anything is excluded; a numeric id passes when `ids_pass`
+    says so."""
     pattern = exclusions.node_name_pattern()
     if not names or pattern is None:
         return
+    if len(names) > 1:
+        # Each of these reads takes one resource; the check reads one.
+        raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, unreadable)
     # gcloud also takes the resource's URL or relative resource name; its last
     # segment is the name.
     name = names[0].rstrip(_RESOURCE_SEPARATOR).rsplit(_RESOURCE_SEPARATOR, 1)[-1]
