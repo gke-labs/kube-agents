@@ -6,10 +6,10 @@ kube-agents runs the Planning Agent and every worker it delegates to in one cont
 process that does one delegated task. A card is the record of one task on the kanban board. The
 dispatcher is the part of the gateway that starts a worker for each ready card.
 
-Today the dispatcher limits work by count: at most six workers at a time, by default. No limit
-reads memory. When the accepted work needs more memory than the container's request, the node
-evicts the pod. The eviction kills every worker and loses the work in flight. This happened three
-times in four days on the development install.
+The dispatcher limits work by count: at most six workers at a time, by default. That limit does
+not read memory. When the accepted work needs more memory than the container's request, the node
+evicts the pod. The eviction kills every worker and loses the work in flight. Before the first
+change, this happened three times in four days on the development install.
 
 Safe throttling has three goals. Never crash a container. Never starve one class of work. Tell a
 requester that it is throttled, with a reason and the alternatives.
@@ -29,9 +29,9 @@ container sampler, the pressure guard that fails closed, the headroom cap on a t
 resident cap per worker, the refusal by queue age, the `capacity` block kind, the four
 `spec.harness.tuning.admission` fields, and the operator's default memory request for the agent
 container raised from 2 GiB to 4 GiB. The front door's reply for `capacity` is built too. Not
-built: the rest of Stage 1 (the cost estimate, hysteresis) and Stage 2. The first change edits no
-SOUL, prompt or SOP. The tracker entries, the measurements and the sibling changes are listed under
-References.
+built: the rest of Stage 1 (the cost estimate, hysteresis and the fault-injection cases of
+Verification, item 3) and Stage 2. The first change edits no SOUL, prompt or SOP. The tracker
+entries, the measurements and the sibling changes are listed under References.
 
 ## Goals
 
@@ -239,7 +239,7 @@ evicted the pod. The chain of sources ends at `/proc/self/status`, readable wher
 runs on Linux, so the closed state is reached by a real fault, a cgroup mounted elsewhere or a
 hardened `/proc`, and the log line names it. The setting is the way out on an install where that
 fault is permanent and accepted. The cost while closed is bounded: nothing is lost, cards wait, and
-the refusal by queue age below tells each requester after two minutes why nothing started.
+the refusal by queue age below tells each requester after ten minutes why nothing started.
 
 ### 3. The cap on one worker
 
@@ -389,6 +389,8 @@ The rest of Stage 1, each with its red-to-green case:
   mechanism that bounds a cold burst inside one tick (Failure modes, item 3).
 - Hysteresis between admit and refuse (N3), beyond the one-tick hold: a band the level has to cross
   on its way back to `ok` before the full spawn budget returns.
+- The fault-injection cases of N4 (Verification, item 3), the first change's eval cases with a model
+  in the loop. They wait on a way to grow a worker inside the container (open question 5).
 
 Stage 2:
 
@@ -413,7 +415,7 @@ the foreground run cut by the tool-call guard killed with its process tree (R9).
 ## Failure modes
 
 1. The counters cannot be read. Nothing starts; the log names the source and the cause once per
-   tick; after two minutes each waiting card is refused with a reason that says the install cannot
+   tick; after ten minutes each waiting card is refused with a reason that says the install cannot
    take it now. `failClosed: false` restores upstream's behaviour where the fault is accepted.
 2. The budget is above the resolved limit, or below the idle set. Above the limit, the kernel's OOM
    kill (at the limit) or the eviction (at the request) comes before the guard. Below the idle set,
@@ -495,7 +497,7 @@ on every pull request.
 3. Fault injection, each a nightly eval case: one worker growing without bound; a burst of three
    fleet-wide requests over a 49-cluster scope; a cost estimate wrong by 3×; counters frozen; a user
    question every minute during a saturated sweep; a pod restarted by hand mid-sweep. Pass: zero
-   restarts or evictions, refusals within two minutes with the hint, the chat question inside the
+   restarts or evictions, refusals within ten minutes with the hint, the chat question inside the
    success criteria's bands (a simple question under one minute, the acknowledgement within ten
    seconds), one report process per request. The cases
    register in `hack/eval/nightly-cases.txt` under a domain row of their own in
