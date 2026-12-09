@@ -462,8 +462,8 @@ leave open:
   never carries either, and renewals mint nothing. A pod with no UID in the pool isn't
   offered the task. The credentials are minted on the accept, before the lease is recorded.
   If the pod's UID changed since the offer, or the mint fails, the offer is withdrawn as a
-  declined one is, and the task is offered again. With the variable unset, confirms carry neither, workers keep their
-  pod-level grants, and the dispatcher warns at startup. A file that is set but can't be read
+  declined one is, and the task is offered again. With the variable unset, confirms carry neither, a worker runs no
+  task for such a confirm (the task fails `lease-expired`), and the dispatcher warns at startup. A file that is set but can't be read
   or holds another key type stops the dispatcher at startup. The dispatcher logs a
   credential's `jti`, never the token.
 - **Script-run tasks.** A script must run in Job mode: admission refuses `script-not-allowed` where the
@@ -753,8 +753,9 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   key, its kind included, and a Job pod already holding a task is never offered another.
   A read-tier task with no permit stays on the warm pool, and a Job an earlier pass launched
   for it, while its submission (replaced under the same subject) still carried a permit,
-  goes first. Isolating the credential this way leaves the task's bus traffic where it was:
-  the Job's pod shares the bus with every other worker (#3889).
+  goes first. Isolating the credential this way does not change the task's bus traffic:
+  the Job's pod is on the same bus as every other worker, and its task connection reaches that
+  one task's subjects, as a pool pod's does (#3889).
   The dispatch config doesn't carry the Job's pod template. It carries one hash for the
   renderings of the profile's `DispatchJobTemplate`s in the profile namespace, the params the
   Job admission policy holds each Job to (`jobTemplateRef`), and `perTier: true` (#5646):

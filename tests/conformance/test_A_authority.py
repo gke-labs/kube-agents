@@ -3706,9 +3706,8 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         executor narrowing is required to call it (the session through
         `executorGrants`), so one that stopped would not silently fall out of
         what is read. A profile pod's own connection (`profileWorkerGrants`,
-        through `profileGrants`) keeps its profile-wide task plane until
-        #3889's worker PR removes it; it is read too, so a task-plane publish
-        added there is caught.
+        through `profileGrants`) derives no task subject; it is read too, so
+        a task-plane publish added there is caught.
         """
         sessions = h.text("a2a_session_grants")
         body = h.go_function_body(sessions, "executorTaskGrants")
@@ -4329,6 +4328,117 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
                 f"executor, sessions included, would hold a grant on that "
                 f"addressee's in subject",
             )
+
+    def test_A3_a_profile_pods_own_connection_holds_no_task_subject(self) -> None:
+        """An AgentProfile pod's own connection derives no grant on a task subject.
+
+        A task's `…events` and `…in` belong to the task connection, which a
+        task credential opens for one task (`profileTaskGrants`). The pod
+        connection (`profileWorkerGrants`, through `profileGrants`) holds the
+        hand-off, the lease, the pod's inbox and the profile's topics.
+
+        The check is a closed list, not a search for task-plane spellings: a
+        grant can be spelled in more ways than a search names (another lib
+        helper, a new helper, a formatted string, a wildcard, a second
+        assignment). So each of the two functions must be the lines below and
+        no other line, and the pod branch of `Service.authorize` must pass the
+        grant set on unchanged. A change of one of the three changes this row
+        with it. This reads the source text. The refusals on a real server
+        are the Go tests of `a2a/authcallout`
+        (`TestOnARealServerThePodConnectionReachesNoTaskSubject`).
+        """
+        src = h.text("a2a_profile_grants")
+
+        def squeeze(text: str) -> str:
+            return re.sub(r"\s+", "", text)
+
+        def lines(name: str) -> list[str]:
+            """Each line of a function with code on it, with no comment and no white space."""
+            body = re.sub(r"//[^\n]*", "", h.go_function_body(src, name))
+            return [squeeze(line) for line in body.splitlines() if line.strip()]
+
+        self.assertEqual(
+            [
+                "funcprofileWorkerGrants(profile,tier,podstring)Grants{",
+                'g:=Grants{Subscribe:[]string{"_INBOX."+pod+".>"}}',
+                'iftier==""{',
+                "returng",
+                "}",
+                "g.Subscribe=append(g.Subscribe,lib.DispatchSubject(profile,tier,pod))",
+                "g.Publish=append(g.Publish,",
+                "lib.DispatchAcceptSubject(profile,tier,pod),",
+                "lib.DispatchLeaseSubject(profile,tier,pod),",
+                ")",
+                "returng",
+                "}",
+            ],
+            lines("profileWorkerGrants"),
+            "profileWorkerGrants is not the known function: the pod's inbox and, with a tier, the hand-off "
+            "and the lease of its own (profile, tier, pod). Another line can give the pod connection a "
+            "grant that it holds with no task credential",
+        )
+        self.assertEqual(
+            [
+                "funcprofileGrants(profile,tier,podstring,topicsTopicGrants)(Grants,error){",
+                "g:=profileWorkerGrants(profile,tier,pod)",
+                "for_,t:=rangetopics.Publish{",
+                "subject,err:=topicSubject(t)",
+                "iferr!=nil{",
+                "returnGrants{},err",
+                "}",
+                "iferr:=ownsAgentTopic(profile,t);err!=nil{",
+                "returnGrants{},err",
+                "}",
+                "g.Publish=append(g.Publish,subject)",
+                "}",
+                "iflen(topics.Publish)>0||len(topics.Subscribe)>0{",
+                "for_,stream:=rangetopicStreams{",
+                'g.Publish=append(g.Publish,"$JS.API.STREAM.INFO."+stream)',
+                "}",
+                "}",
+                "for_,t:=rangetopics.Subscribe{",
+                "subject,err:=topicSubject(t)",
+                "iferr!=nil{",
+                "returnGrants{},err",
+                "}",
+                "g.Subscribe=append(g.Subscribe,subject)",
+                "for_,stream:=rangetopicStreams{",
+                'g.Publish=append(g.Publish,"$JS.API.DIRECT.GET."+stream+"."+subject)',
+                "}",
+                "}",
+                'g.Publish=append(g.Publish,"_INBOX."+pod+".>")',
+                "returng,nil",
+                "}",
+            ],
+            lines("profileGrants"),
+            "profileGrants is not the known function: the grant set of profileWorkerGrants, the topics of "
+            "the profile (each through topicSubject), the reads of the two topic streams, and the pod's "
+            "inbox. Another line can give the pod connection a grant that it holds with no task credential",
+        )
+
+        authorize = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_callout_service"), "authorize"))
+        branch = re.search(r'if taskToken == "" \{(.*?)\n\t\t\t\}\n', authorize, re.DOTALL)
+        assert branch is not None, "authorize no longer has a pod-connection branch for a profile entry"
+        self.assertEqual(
+            [
+                "vartopicsTopicGrants",
+                "ifid.Topics!=nil{",
+                "topics=*id.Topics",
+                "}",
+                "g,err:=profileGrants(id.Profile,id.Tier,att.PodName,topics)",
+                "iferr!=nil{",
+                'returndecision{},fmt.Errorf("%snarrowsonprofile%q,but%w",att.ServiceAccount,id.Profile,err)',
+                "}",
+                "grants,user=g,att.PodName",
+                "break",
+            ],
+            [squeeze(line) for line in branch.group(1).splitlines() if line.strip()],
+            "the pod-connection branch of authorize does more than pass on what profileGrants derived",
+        )
+        self.assertIn(
+            "executorTaskGrants(profile, task, stem)", h.go_function_body(src, "profileTaskGrants"),
+            "the task connection no longer derives one task's grants; a task then has no connection for its events",
+        )
 
     def test_A3_the_events_subject_has_no_rendered_writer(self) -> None:
         """A chat session's `…events` has no writer in the rendered map at all.
