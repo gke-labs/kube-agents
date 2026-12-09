@@ -101,7 +101,7 @@ set -euo pipefail
 # pool, and in the week to 2026-09-23 its two runs that finished took 357 and
 # 401 minutes while four were killed at its own 480-minute deadline.
 #
-# The 36-unit matrix does fit, and that is measured rather than derived (51
+# The matrix does fit, and that is measured rather than derived (51
 # units since 2026-12-08; `python3 scripts/eval_rosters.py --summary`). The
 # presubmit runs it on the same pool at the same repetition count, so its
 # fan-out is the same work this lane does: three runs that reached a verdict on

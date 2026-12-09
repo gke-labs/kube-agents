@@ -655,11 +655,15 @@ with "Not a roster admission."
   the 30 s write settle, so their time adds straight onto the job. A deferred case
   (`deferred_case_rep_seconds` in the script) takes no lane: it starts once the install's own
   first-run chain is done, priced at the latest that chain ended on the measured presubmits, and
-  adds only what of its repetitions runs past phase two. Fifteen minutes of build and deploy go on top.
+  adds only what of its repetitions runs past phase two. That compares a measured chain end with
+  hinted phases, which run long, so a real run whose phases finish before the chain waits for it
+  at the join where the estimate shows nothing. Fifteen minutes of build and deploy go on top.
   Held-out seats count, because they run. Locks shared between cases are not counted, so a
-  seat with its own Terraform stack would cost more than the estimate says (the one such seat,
-  monitoring-alert-policy-read since 2026-11-02, plants a stack of a few seconds and contends
-  with no other presubmit case for the infra lock). The test fails
+  seat with its own Terraform stack would cost more than the estimate says (the two such seats:
+  monitoring-alert-policy-read since 2026-11-02 plants a stack of a few seconds and contends
+  with no other presubmit case for the infra lock; oobe-first-run-audits since 2026-12-08 takes
+  no infra lock and is deferred, its stack applying only once the install's first-run stage is
+  done). The test fails
   when the estimate passes
   `PRESUBMIT_WALL_BUDGET_MINUTES` in `scripts/eval_rosters.py`, which is 200. The hints are
   launch-order prices and run long: on 2026-10-26 the roster estimated 122 minutes, while

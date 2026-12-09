@@ -1183,8 +1183,10 @@ class DeferredUnitsTest(unittest.TestCase):
         "EVAL_DEFERRED_STAGE_WAIT_SECONDS",
         "EVAL_DEFERRED_RUN_SECONDS",
         "EVAL_DEFERRED_DONE_FILE",
+        "EVAL_DEFERRED_ABANDONED_FILE",
         "EVAL_OWN_STAGE_UNAVAILABLE",
         "EVAL_OWN_STAGE_CLEAR",
+        "EVAL_OWN_STAGE_PENDING",
         "EVAL_OWN_STAGE_UNREADABLE",
         "EVAL_OWN_STAGE_SCRIPT",
         "EVAL_PAUSE_AUDITS_POD_POLL_SECONDS",
@@ -1227,7 +1229,8 @@ class DeferredUnitsTest(unittest.TestCase):
         out = self.matrix("reliability-pdb-probe", "compliance-rbac-overgrant")
         self.assertIn("DEFERRED=\n", out.stdout)
 
-    def launcher(self, states: list[str], *, started_ago: int = 0, wait: int | None = None, owner: str = "$$") -> subprocess.CompletedProcess:
+    def launcher(self, states: list[str], *, started_ago: int = 0, wait: int | None = None, owner: str = "$$",
+                 abandoned: bool = False) -> subprocess.CompletedProcess:
         """run_deferred_units with own_stage_state answering `states` in turn (the last one
         repeats), launch_units and the not-run path stubbed to log what they were given."""
         body = "\n".join(
@@ -1239,7 +1242,11 @@ class DeferredUnitsTest(unittest.TestCase):
                 'own_stage_state() { local i; i="$(cat "${TMPDIR}/n" 2>/dev/null || echo 0)"; '
                 'echo $((i + 1)) > "${TMPDIR}/n"; [ "${i}" -lt "${#STATES[@]}" ] || i=$((${#STATES[@]} - 1)); echo "${STATES[i]}"; }',
                 "sleep() { :; }",
-                'launch_units() { echo "LAUNCH parallelism=$2"; printf "%s\\n" "$1" | sed "s/^/  QUEUED /"; }',
+                'launch_units() { echo "LAUNCH parallelism=$2 seq=${UNIT_SEQ}"; printf "%s\\n" "$1" | sed "s/^/  QUEUED /"; }',
+                'STATE_DIR="${TMPDIR}"',
+                "UNIT_SEQ=4",
+                "DEFERRED_UNIT_SEQ_BASE=40",
+                *(['touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"'] if abandoned else []),
                 'record_unit_not_run() { echo "NOT-RUN $1 rep $2: $3"; : > "${TMPDIR}/$1.rep$2.end"; }',
                 'finished_rep_count() { ls "${TMPDIR}/$1".rep*.end 2>/dev/null | wc -l | tr -d " "; }',
                 "case_repetitions() { echo 3; }",
@@ -1262,7 +1269,8 @@ class DeferredUnitsTest(unittest.TestCase):
         out = self.launcher(["pending", "unreadable", "pending", "clear"])
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("POLLS=4\n", out.stdout)
-        self.assertIn("LAUNCH parallelism=1\n", out.stdout)
+        # Numbered past the main shell's units, whose local ports derive from the same counter.
+        self.assertIn("LAUNCH parallelism=1 seq=40\n", out.stdout)
         self.assertEqual(out.stdout.count("QUEUED "), 3)
         self.assertNotIn("NOT-RUN", out.stdout)
 
@@ -1270,7 +1278,7 @@ class DeferredUnitsTest(unittest.TestCase):
         # The case's own stack still waits for the stage, as before the deferral.
         out = self.launcher(["unavailable"])
         self.assertIn("POLLS=1\n", out.stdout)
-        self.assertIn("LAUNCH parallelism=1\n", out.stdout)
+        self.assertIn("LAUNCH parallelism=1 seq=40\n", out.stdout)
 
     def test_past_the_wait_it_records_each_repetition_and_grades_the_case_once(self):
         out = self.launcher(["pending"], started_ago=100, wait=50)
@@ -1280,6 +1288,22 @@ class DeferredUnitsTest(unittest.TestCase):
             self.assertIn(f"NOT-RUN oobe-first-run-audits rep {rep}: deferred: the install's own first-run stage was still pending", out.stdout)
         self.assertEqual(out.stdout.count("GRADED oobe-first-run-audits"), 1)
         self.assertIn("still pending", out.stderr)
+
+    def test_after_the_join_gave_up_it_launches_and_records_nothing(self):
+        for states, ago, wait in ((["clear"], 0, None), (["pending"], 100, 50)):
+            with self.subTest(states=states):
+                out = self.launcher(states, started_ago=ago, wait=wait, abandoned=True)
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertNotIn("LAUNCH", out.stdout)
+                self.assertNotIn("NOT-RUN", out.stdout)
+                self.assertNotIn("GRADED", out.stdout)
+
+    def test_a_clear_read_after_the_script_is_gone_launches_nothing(self):
+        for states, ago, wait in ((["clear"], 0, None), (["pending"], 100, 50)):
+            with self.subTest(states=states):
+                out = self.launcher(states, started_ago=ago, wait=wait, owner="2147483646")
+                self.assertNotIn("LAUNCH", out.stdout)
+                self.assertNotIn("GRADED", out.stdout)
 
     def test_it_stops_when_the_script_that_started_it_is_gone(self):
         out = self.launcher(["pending"], owner="2147483646")
@@ -1341,6 +1365,36 @@ class DeferredUnitsTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("JOINED\n", out.stdout)
         self.assertIn("going on without it", out.stderr)
+
+    def test_a_join_that_gives_up_tells_the_launcher_to_stop(self):
+        with tempfile.TemporaryDirectory() as state:
+            out = run_bash(self.join_body(
+                state,
+                "EVAL_DEFERRED_STAGE_WAIT_SECONDS=1",
+                "EVAL_DEFERRED_RUN_SECONDS=1",
+                "EVAL_FANOUT_STARTED_EPOCH=$(( $(date -u +%s) - 10 ))",
+                "join_deferred_launcher",
+                '[ -e "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}" ] && echo MARKED',
+                writable=True,
+            ))
+        self.assertIn("MARKED\n", out.stdout)
+
+    def test_the_stage_wait_is_the_stacks_own_wait(self):
+        # The case gave up at the stack's own_wait before the deferral; the launcher gives up at
+        # the same point, counted from the same start.
+        tf = (REPO_ROOT / "bench" / "tf" / "prebuilt" / "oobe-first-run-audits" / "main.tf").read_text(encoding="utf-8")
+        own_wait = int(re.search(r"^\s*own_wait\s*=\s*(\d+)", tf, re.MULTILINE).group(1))
+        wait = int(lifted_constant("EVAL_DEFERRED_STAGE_WAIT_SECONDS").split("=", 1)[1])
+        self.assertEqual(wait, own_wait)
+
+    def test_the_seq_base_clears_every_main_shell_unit(self):
+        src = SCRIPT.read_text(encoding="utf-8")
+        line = re.search(r"^DEFERRED_UNIT_SEQ_BASE=.*$", src, re.MULTILINE).group(0)
+        for total in ("UNIT_TOTAL", "WRITER_TOTAL", "SCOPE_TOTAL", "UNIT_SEQ"):
+            self.assertIn(total, line)
+        # Set after the replay lane's live arm has numbered its units, before the launcher forks.
+        self.assertLess(src.index("\nrun_replay_lane_live_arm\n"), src.index(line))
+        self.assertLess(src.index(line), src.index("\nstart_deferred_launcher\n"))
 
     def test_with_no_deferred_queue_nothing_starts_or_waits(self):
         with tempfile.TemporaryDirectory() as state:
