@@ -112,21 +112,23 @@ class ProfileLogFollowTest(unittest.TestCase):
         script = (
             f"set -euo pipefail\n{_lifted(**overrides)}\n"
             f"_profile_log_follow_loop $$ {self.dir} {_NS} '{ctx}' 30s &\n"
-            f'echo "$!" > {self.root}/loop.pid\nexec sleep 60\n'
+            # Written aside and renamed: the test reads the file as soon as
+            # it exists, and a plain `>` creates it empty before the write.
+            f'echo "$!" > {self.root}/loop.pid.tmp\nmv {self.root}/loop.pid.tmp {self.root}/loop.pid\nexec sleep 60\n'
         )
+        self.loop_pid = None
         proc = subprocess.Popen(["bash", "-c", script], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(self.stop_all, proc)
-        deadline = time.monotonic() + _DEADLINE_S
-        while not (self.root / "loop.pid").exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
+        self.wait_for(lambda: (self.root / "loop.pid").exists(), "the loop's pid")
         self.loop_pid = int((self.root / "loop.pid").read_text())
         return proc
 
     def stop_all(self, proc: subprocess.Popen) -> None:
-        for pid in [self.loop_pid, *self.stream_pids()]:
+        loop = [self.loop_pid] if getattr(self, "loop_pid", None) else []
+        for pid in [*loop, *self.stream_pids()]:
             try:
                 os.kill(pid, 9)
-            except (ProcessLookupError, AttributeError):
+            except ProcessLookupError:
                 pass
         proc.kill()
         proc.wait(timeout=_DEADLINE_S)
@@ -137,8 +139,13 @@ class ProfileLogFollowTest(unittest.TestCase):
     def wait_for(self, cond, what: str) -> None:
         deadline = time.monotonic() + _DEADLINE_S
         while time.monotonic() < deadline:
-            if cond():
-                return
+            # The loop writes its files on its own schedule: one not created
+            # yet, or a pid caught mid-write, is "not yet", not a failure.
+            try:
+                if cond():
+                    return
+            except (FileNotFoundError, ValueError):
+                pass
             time.sleep(0.05)
         self.fail(f"timed out waiting for {what}")
 
