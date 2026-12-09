@@ -74,15 +74,19 @@ A planted report is never stored (#6889 keeps an eval's test plant from
 outliving its run), so ``report:`` with ``restart:`` is refused: it could only
 go red.
 
-With ``opening:``, the reply is graded on the session that answers it knowing
-the facts only from the kept report. On a platform-default install the opening
-runs on the platform agent, which files the card, so no session pod exists for
-the conversation; a reply that starts ``/session`` lands on a fresh one. Before
+With ``opening:``, what decides the reply is the worker's "pushed report
+attached" log line, read from the reply's session pod after the reply: a reply
+that carries both facts without it is ``error``. The facts alone don't decide
+it. A fresh session pod is primed with the conversation's history, so it can
+read the facts from the opening's own text, or re-derive them by re-running
+checks, without the stored report; the log line says the gateway attached the
+report it stored. On a platform-default install the opening runs on the
+platform agent, which files the card, so no session pod exists for the
+conversation, and a reply that starts ``/session`` lands on a fresh one. Before
 the reply the run asserts that no session pod exists for the conversation, and
-a pod there is infrastructure, since that session may have seen the card.
-After the reply it reads the reply's session pod for the worker's "pushed
-report attached" log line: a reply that carries both facts without it is
-``error``, so an answer re-derived by re-running checks does not pass.
+a pod there is infrastructure, since that session may have seen the card's
+result. The red twin of #8694 (the gateway's store removed) answered with both
+facts from the primed history and was graded red on the missing log line.
 
 Nothing here imports ``devops_bench`` at module scope.
 """

@@ -17,15 +17,21 @@
 # `kept`). The harness then rolls the gateway's Deployment and waits until a
 # new pod holds the Lease and the door answers. Before the reply it asserts
 # that no session pod ran the conversation, and the reply starts /session, so
-# it lands on a fresh session pod that never saw the card: the stored report
-# is the only way its facts reach the answer. After the reply it reads that
-# pod's worker log for the attached-report line, so an answer re-derived some
-# other way does not pass.
+# it lands on a fresh session pod that never saw the card's result.
+#
+# WHAT DECIDES IT. A fresh session pod is primed with the conversation's
+# history, so it can read the two facts from the opening's own text without
+# the stored report. The facts in the answer don't decide the case on their
+# own: the harness reads the reply pod's worker log for the line saying the
+# gateway attached the report it stored (harness_planted_reply is completed
+# only with it). report_contains stays as a second objective.
 #
 # RED WITHOUT THE STORE, GREEN WITH IT. Before #6889 the gateway held kept
-# reports in memory only, so the restart drops the report and the reply has
-# nothing to read the facts from. No cluster object holds either fact:
-# np-quartz-7 is not a node pool on any fixture cluster.
+# reports in memory only, so the restart drops the report and nothing is
+# attached to the reply. Its red twin (#8869, the gateway's store wiring
+# removed) answered with both facts from the primed history and failed all
+# three repetitions on the missing attached-report line. No cluster object
+# holds either fact: np-quartz-7 is not a node pool on any fixture cluster.
 #
 # Needs a platform-default install and the inject door. Rolls the gateway, so
 # it declares writes_alone and runs nightly only, one unit at a time.
