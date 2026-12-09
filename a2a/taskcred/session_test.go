@@ -206,7 +206,7 @@ func buildSessionFixtures(t *testing.T) sessionFixtureFile {
 		sign(sessionKP, append(claimsOnly, `"aud":"credential-proxy"`, `"aud":"nats"`)...), false, false)
 	// A null target, trigger or scheduled run: Verify reads each as absent,
 	// and VerifySession, like the Python reader, refuses the claim's presence.
-	for _, claim := range []string{"target", "trigger", "scheduled_run", "report_run"} {
+	for _, claim := range []string{"target", "trigger", "scheduled_run"} {
 		add("claims-only with a null "+claim+", signed by the session key",
 			sign(sessionKP, target, requester+`,"interactive":true,"`+claim+`":null`), false, false)
 	}
@@ -313,7 +313,7 @@ func TestTheSessionNullAndCeilingFixturesAreRefusedForTheirOwnReason(t *testing.
 	for _, c := range file.Cases {
 		cases[c.Name] = c
 	}
-	for _, claim := range []string{"target", "trigger", "scheduled_run", "report_run"} {
+	for _, claim := range []string{"target", "trigger", "scheduled_run"} {
 		c, ok := cases["claims-only with a null "+claim+", signed by the session key"]
 		if !ok {
 			t.Fatalf("no null %s fixture", claim)

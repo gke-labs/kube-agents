@@ -170,6 +170,30 @@ It prints the table, appends it to the job summary, and writes into `results/` a
 request counts by outcome, exit-code counts and one sample of an unclassified failure; the
 calibration timings) and one proxy log per cell and for the calibration.
 
+Each cell's row is appended to `<stem>-rows.jsonl` when the cell ends, and the JSON file is built
+from it. A sweep that stops after its first cell and before its last, when the script receives
+SIGINT or SIGTERM or because a cell could not be measured, still writes the JSON file and the
+table from the rows it has. The JSON says so under `sweep.interrupted`: a `reason`, the cell that
+was running, the last cell with a row, and how many cells were planned, have a row, and were
+dropped as unreadable lines; the table carries the same as an `Interrupted` line under its
+heading. For a signal the `reason` names the signal. For a cell that could not be measured it
+holds only the script's exit code: what went wrong is the `ERROR:` line in the script's output,
+not in the record. A line of the rows file that cannot be read, such as a row cut short, is left
+out and counted. The rows file is removed once the JSON file holds its rows, so it is left only
+by a run that was killed outright or whose JSON could not be built. The cell that was running
+when the sweep stopped has no row.
+
+A shell runs a signal's trap only once the command in the foreground returns, so the script
+bounds what it waits on outside a cell's callers, each by a constant at its top: a probe of the
+proxy's health path (`HEALTH_PROBE_TIMEOUT_SECONDS`), a metrics read (`SCRAPE_TIMEOUT_SECONDS`),
+the warm-up read (a cell's length, `SATURATION_CELL_SECONDS`), and the proxy's stop
+(`STOP_TIMEOUT_SECONDS`, and `EXIT_STOP_TIMEOUT_SECONDS` in the exit trap). A job killed before
+such a wait ends still leaves only the rows file. The job summary gets the table once at most:
+the append is marked as started before it is made, so a signal that lands on the append cannot
+add a second copy, and a signal that lands between the mark and the append leaves the table in
+its file and on stdout only. In either case the exit trap builds the table again, so stdout has
+it twice.
+
 | Column                        | What it is                                                                                                                                                                                                                                                                                                             |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | N, cap                        | callers and `--max-in-flight` of the cell                                                                                                                                                                                                                                                                              |
@@ -182,7 +206,7 @@ calibration timings) and one proxy log per cell and for the calibration.
 | of them 429 after retries     | failures whose stderr matches `TooManyRequests` or `too many requests`, which is what `kubectl` prints once client-go's retries of a `429` are spent; the rest are in the JSON by exit code                                                                                                                            |
 | cut off                       | invocations ended by their deadline 15 seconds after the cell's end, or that failed once the cell was being stopped or the proxy was gone; neither a run nor a failure                                                                                                                                                 |
 | peak RSS MiB, VmHWM MiB       | the highest `VmRSS` a sample saw, and `VmHWM` at the last reading (after the callers; for a proxy that died, up to half a second before)                                                                                                                                                                               |
-| MiB per slot                  | peak RSS less the RSS before the callers started, over the peak slots in use                                                                                                                                                                                                                                           |
+| RSS growth MiB per slot used  | peak RSS less the RSS before the callers started, over the peak slots in use, on the profile's pages (small ones on `smoke`); what the run showed, not what a slot costs, and not a figure to size the cap or the memory limit with                                                                                    |
 | proxy CPU, average cores used | the proxy's CPU time over the cell divided by the cell's length: `usage_usec` of its cgroup's `cpu.stat` in `cgroup` mode, else user plus system time from `/proc/<pid>/stat`; the window opens after the warm-up read and closes when the callers have ended; for a proxy that died outside a cgroup, the last sample |
 | whole-host CPU busy %         | the share of all CPUs' time over the same window that was not idle or waiting on I/O, from `/proc/stat`: the callers, the proxy and the kwok control plane together                                                                                                                                                    |
 | limit mode                    | `cgroup` or `none`, below                                                                                                                                                                                                                                                                                              |
@@ -208,9 +232,9 @@ row carries it.
 
 Two sweeps. The durations are estimates at about 55 seconds a cell (30 of callers, up to 15 of
 grace, about 10 to start and stop the proxy), not bounds: a proxy slow to answer its health path
-(up to 60 seconds), a cell stopped the hard way (up to 70) or a proxy slow to stop (up to 30)
-takes longer. The job adds about three minutes to create and seed the cluster and build the
-proxy.
+(60 probes of up to 5 seconds, a second apart), a warm-up read that does not return (up to a
+cell's length), a cell stopped the hard way (up to 70) or a proxy slow to stop (up to 30) takes
+longer. The job adds about three minutes to create and seed the cluster and build the proxy.
 
 | Sweep   | Caps           | N                  | Cells | Estimate           | Runs              |
 | ------- | -------------- | ------------------ | ----: | ------------------ | ----------------- |
@@ -237,6 +261,21 @@ What the sweep does not say:
 - The response cache is in the binary's default configuration, which
   [`k8s-api-proxy/README.md`](../../../k8s-api-proxy/README.md) describes.
 - Each cell's counters include the one warm-up read made before the callers start.
+- How a caller's read is classified (success, 429 after retries, other failure, cut off) is
+  checked by `tests/test_scale_lane_wiring.py`, which reads the script's `classify_read` function
+  and evaluates its branches in Python. No test runs the function in bash, nor the stop file and
+  the proxy liveness check that feed it; only the sweep does.
+- The same test reads and evaluates two more pieces: the loop the proxy's stop waits in, timed
+  for every call and held under a ceiling, and the jq program that reads the rows file, applied
+  in Python to a file with a row cut short. Everything else it holds is a wiring pin, a check of
+  the script's text and its order. For an interrupted sweep: where the record becomes owed and
+  where it stops being; the signal traps; the `--max-time` on every `curl` and the `timeout`,
+  with its length, on every `kubectl` through the proxy; the single append to the job summary;
+  that both readers of the rows file use that jq program, and how dropped lines are counted.
+  Besides those: the RSS growth column's name and the health probe's count and length, each
+  against this page. Not checked: that the record's `rows` are the readable rows, which cell
+  `last_finished_cell` names, and how long the `wait` after the proxy's SIGKILL and the cgroup
+  removal take. No test and no run has interrupted a sweep.
 - A runner is a shared machine. Compare rows within one run before comparing runs.
 
 ## Known limits
