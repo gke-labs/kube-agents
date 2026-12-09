@@ -911,7 +911,7 @@ write in one is charged whether the repetition names it or not, since nothing el
 each is allowed the pull requests its own reply names. A case that declares `scope_exclude:`
 or `scope_hold:` runs after them, in a phase of its own; running there does not mark it `exclusive_window`. A first-phase case whose
 stack creates a GKE cluster in the leased project runs last of all instead, so the Cluster Agent the install gives that cluster is
-not on the front door's roster while other cases run. A pull request that was only
+not on the front door's roster while cases outside this phase run. A pull request that was only
 commented on, labelled or closed in the window is not a write: an `updated_at` moved without a
 push is read against the head commit and noted, not counted. And the branch listing wants
 `contents: read`, which the grading mint carries since #5519; a listing GitHub refuses is a note

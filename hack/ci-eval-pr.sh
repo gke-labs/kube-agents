@@ -471,6 +471,9 @@ readonly STATE_LOCK_RETRY_SECONDS=30
 # whose cluster a run that reuses a seeded cluster does not create.
 readonly STACK_CLUSTER_RESOURCE_RE='^resource[[:space:]]+"google_container_cluster"'
 readonly STACK_CLUSTER_MODULE_RE='^[[:space:]]*source[[:space:]]*=[[:space:]]*"(\.\./)+modules/cluster"'
+# collect_cluster_phase_gateway_log: the cluster phase's gateway log, beside
+# the scope loop's per-case copies.
+readonly EVAL_CLUSTER_PHASE_GATEWAY_LOG="platform-agent-gateway-cluster-phase.log"
 
 # ─── Step 0: self-revalidation against this PR's own verdicts ──────────────
 # hack/ci-revalidate.sh, which the Prow job also runs before it leases an
@@ -1837,12 +1840,24 @@ stack_writes_gitops() { # <task.yaml, relative to BENCH_DIR>
 # reconcile until the one after the stack's destroy that cluster is on the
 # front door's roster, and a case recorded meanwhile records a different
 # first message from the one the replay lane sends (#8448). unit_phase runs
-# such a case after every other unit. Read from the stack's own files, as
+# such a case last, after every other phase. Read from the stack's own files, as
 # stack_writes_gitops is.
 stack_creates_cluster() { # <stack, relative to bench/tf; empty for none> <"true" when the run reuses a seeded cluster>
   [ -n "$1" ] || return 1
   grep -qsE "${STACK_CLUSTER_RESOURCE_RE}" "${BENCH_DIR}/tf/$1"/*.tf && return 0
   [ "$2" != "true" ] && grep -qsE "${STACK_CLUSTER_MODULE_RE}" "${BENCH_DIR}/tf/$1"/*.tf
+}
+
+# The cluster phase's own gateway log. collect_gateway_log runs once per
+# process, and a run with a scope-excluding case has already spent it on the
+# pod that served the first phases, before the scope edits rolled the gateway;
+# phase 3 runs on the pod the last restore left, whose log the EXIT trap would
+# not take. Without an earlier collection the trap's copy is this pod's.
+collect_cluster_phase_gateway_log() {
+  [ -n "${GATEWAY_LOG_COLLECTED:-}" ] || return 0
+  kubectl --context "${AGENT_CLUSTER_CONTEXT}" -n "${TARGET_NAMESPACE}" logs "deployment/${AGENT_SERVICE_NAME}-gateway" \
+    --tail="${GATEWAY_LOG_TAIL_LINES}" 2>&1 \
+    | last_bytes "${GATEWAY_LOG_MAX_BYTES}" "${ARTIFACT_DIR}/${EVAL_CLUSTER_PHASE_GATEWAY_LOG}" || true
 }
 
 # The write token for a stack that writes to the leased GitOps repository:
@@ -2876,7 +2891,7 @@ ready_gateway_pod() { # <context> <namespace> [<wait seconds>]
 # The per-case scope exclusion (#3213). A case that declares
 # `scope_exclude: {slots: [...]}` grades an install whose
 # spec.scope.exclude.clusters names those slots' clusters. The fan-out runs its
-# repetitions alone, after every other unit (unit_phase 2): a scope edit rolls
+# repetitions alone, after the first two phases (unit_phase 2): a scope edit rolls
 # the gateway, which would cut every unit beside it, and the reconcile deletes an
 # excluded cluster's Cluster Agent profile, which a case on that slot would miss.
 # bench/kube_agents_bench/scope_exclude.py builds each patch and keeps the scope
@@ -3086,7 +3101,7 @@ scope_exclude_restore() { # <label> [settle|repair]
 # The per-case cluster hold. A case that declares `scope_hold:` grades an install
 # whose spec.hold holds the agent's own cluster or every cluster, which
 # refuses every Kubernetes API request to it, so the fan-out runs its repetitions
-# alone, after every other unit (unit_phase 2). bench/kube_agents_bench/scope_hold.py
+# alone, after the first two phases (unit_phase 2). bench/kube_agents_bench/scope_hold.py
 # does the work: it patches the CR, saving the hold it replaced on the CR for
 # the EXIT trap's and the next lease's restore, and waits until the operator's
 # <agent>-hold ConfigMap carries the hold and the kubelet has had time to
@@ -3973,7 +3988,7 @@ run_replay_lane_live_arm() {
 
 # Which part of the nightly matrix this run takes, so the nightly can run as
 # several periodics on leased projects of their own: the cases that request a pull request
-# run one unit at a time after every other unit (unit_phase, below), and on
+# run one unit at a time after every first-phase unit (unit_phase, below), and on
 # one project that phase and the infra lock's stretch did not fit the then-480m
 # deadline together. "all", the default, is the whole matrix; "main" leaves
 # those cases out and "writers" runs them alone. "main-a" to "main-e" split
@@ -4250,7 +4265,7 @@ export EVAL_GRADER_SHA
 # parse error on every repetition of that case, after the lease -- and
 # scripts/test_eval_rosters.py pins the file's shape and the set of cases
 # that request a pull request, which the fan-out runs in a phase of their
-# own after every other unit (INJECT_LANE_REQUESTING, below).
+# own after every first-phase unit (INJECT_LANE_REQUESTING, below).
 INJECT_LANE_TASKS_DIR=""
 INJECT_LANE_REQUESTING=""
 # The deploy's precedence (hack/ci-deploy.sh, section 2b): a developer's
@@ -4280,7 +4295,7 @@ INJECT_LANE_TASKS_DIR="$(mktemp -d)"
 # persona answers with one before its checks say so), the case,
 # and the copy's path. The cases with a non-zero count are the fan-out's
 # second phase (INJECT_LANE_REQUESTING, read where the unit queue is built):
-# they run only after every other unit has finished, so a repetition of a
+# they run only after every first-phase unit has finished, so a repetition of a
 # case that requests nothing never shares the repository with a case that
 # writes by design, and the repository reset before each of them has the
 # repository to itself.
@@ -4300,7 +4315,7 @@ INJECT_LANE_REQUESTING="$(printf '%s\n' "${INJECT_LANE_COPIES}" | awk '$1 > 0 { 
 # The settle before each writer unit is the safeguard's window: a write
 # in the last seconds of the unit before must be older than it.
 WRITER_LAUNCH_PAUSE="${EVAL_GITHUB_WRITE_SETTLE_SECONDS}"
-echo "AGENT_TRANSPORT=${AGENT_TRANSPORT:-inject}: every task in the matrix carries the lane safeguards (${EVAL_INJECT_LANE_SAFEGUARDS_FILE}) over BENCH_GITOPS_REPO=${BENCH_GITOPS_REPO}; copies under ${INJECT_LANE_TASKS_DIR}; cases that request a pull request, run after every other unit, each after the repository is reset: ${INJECT_LANE_REQUESTING:-none}"
+echo "AGENT_TRANSPORT=${AGENT_TRANSPORT:-inject}: every task in the matrix carries the lane safeguards (${EVAL_INJECT_LANE_SAFEGUARDS_FILE}) over BENCH_GITOPS_REPO=${BENCH_GITOPS_REPO}; copies under ${INJECT_LANE_TASKS_DIR}; cases that request a pull request, run after every first-phase unit, each after the repository is reset: ${INJECT_LANE_REQUESTING:-none}"
 # The stopped asks in the matrix (a prompt opening with the harness's stop
 # directive, bench/kube_agents_bench/stop_hook.py; only the inject lane
 # carries one) run in the same second phase although they request no pull
@@ -4314,11 +4329,11 @@ echo "AGENT_TRANSPORT=${AGENT_TRANSPORT:-inject}: every task in the matrix carri
 STOPPED_ASK_CASES=""
 if ! STOPPED_ASK_CASES="$(cd "${BENCH_DIR}" && uv run python -m kube_agents_bench.stop_hook "${TASKS[@]}" \
     | awk '{ printf "%s%s", sep, $0; sep = "," }')"; then
-  echo "ERROR: could not read which cases are stopped asks (kube_agents_bench.stop_hook, above); the fan-out cannot run them after every other unit, so the run does not start." >&2
+  echo "ERROR: could not read which cases are stopped asks (kube_agents_bench.stop_hook, above); the fan-out cannot run them after every first-phase unit, so the run does not start." >&2
   exit 1
 fi
 if [ -n "${STOPPED_ASK_CASES}" ]; then
-  echo "stopped asks, run after every other unit with the cases that request a pull request: ${STOPPED_ASK_CASES}"
+  echo "stopped asks, run after every first-phase unit with the cases that request a pull request: ${STOPPED_ASK_CASES}"
 fi
 # A case that declares `writes_alone: true` at the top of its task.yaml
 # (bench/kube_agents_bench/lane.py, WRITES_ALONE_KEY) runs in the same second
@@ -4341,11 +4356,11 @@ for task in sys.argv[1:]:
         print(pathlib.Path(task).parent.name)
 PY
 )"; then
-  echo "ERROR: could not read which cases declare writes_alone (the YAML read above); the fan-out cannot run them after every other unit, so the run does not start." >&2
+  echo "ERROR: could not read which cases declare writes_alone (the YAML read above); the fan-out cannot run them after every first-phase unit, so the run does not start." >&2
   exit 1
 fi
 if [ -n "${WRITES_ALONE_CASES}" ]; then
-  echo "writes_alone cases, run after every other unit with the cases that request a pull request: ${WRITES_ALONE_CASES}"
+  echo "writes_alone cases, run after every first-phase unit with the cases that request a pull request: ${WRITES_ALONE_CASES}"
 fi
 
 # The task file a unit hands devops-bench: the lane's copy when the step
@@ -5380,7 +5395,7 @@ unit_cost_hint() {
     # nights of 09-16 to 09-20 ran 420-1153s, until the presubmit record
     # under pull_request_opened says otherwise. It requests a pull request, so
     # since #2260 it runs in the second phase (unit_phase), one unit at a time
-    # after every other unit, and the hint orders it only among that phase's
+    # after every first-phase unit, and the hint orders it only among that phase's
     # units (ahead of vcs-spent-branch-reuse's 1000, which changes no total:
     # the phase is serial). The writers nightlies
     # since #3145 measured 142-265s a repetition.
@@ -5613,14 +5628,14 @@ fi
 # The cases that exclude seeded slots from the install's scope, one
 # `<case> <slot>... [+<n>]` line each, `+<n>` the case's absent count
 # (scope_exclude_apply, #3213). unit_phase puts them
-# in a phase of their own, after every other unit; a file that will not read
+# in a phase of their own, after the first two phases; a file that will not read
 # stops the run, since its case would run beside units its scope edit cuts.
 if ! SCOPE_EXCLUDE_CASES="$(cd "${BENCH_DIR}" && uv run python -m kube_agents_bench.scope_exclude cases "${TASKS[@]}")"; then
   echo "ERROR: could not read the matrix's scope_exclude (kube_agents_bench.scope_exclude, above); the fan-out cannot tell which cases edit the install's scope, so the run does not start." >&2
   exit 1
 fi
 SCOPE_EXCLUDE_NAMES="$(printf '%s\n' "${SCOPE_EXCLUDE_CASES}" | awk 'NF { printf "%s%s", sep, $1; sep = "," }')"
-[ -z "${SCOPE_EXCLUDE_NAMES}" ] || echo "cases that exclude seeded slots from the install's scope, run alone after every other unit: ${SCOPE_EXCLUDE_NAMES}"
+[ -z "${SCOPE_EXCLUDE_NAMES}" ] || echo "cases that exclude seeded slots from the install's scope, run alone after the first two phases: ${SCOPE_EXCLUDE_NAMES}"
 # The cases that hold a cluster (scope_hold_apply), one `<case> <hold-json>` line
 # each, in the same phase after the scope-excluding ones. Read with this
 # checkout's reader by path, under the grader's environment for PyYAML: a grader
@@ -5631,7 +5646,7 @@ if ! SCOPE_HOLD_CASES="$(cd "${BENCH_DIR}" && uv run python -I "${SCRIPT_DIR}/..
   exit 1
 fi
 SCOPE_HOLD_NAMES="$(printf '%s\n' "${SCOPE_HOLD_CASES}" | awk 'NF { printf "%s%s", sep, $1; sep = "," }')"
-[ -z "${SCOPE_HOLD_NAMES}" ] || echo "cases that hold a cluster, run alone after every other unit: ${SCOPE_HOLD_NAMES}"
+[ -z "${SCOPE_HOLD_NAMES}" ] || echo "cases that hold a cluster, run alone after the first two phases: ${SCOPE_HOLD_NAMES}"
 for TASK in "${TASKS[@]}"; do
   TASK_NAME="$(basename "$(dirname "${TASK}")")"
   TASK_NAMES+=("${TASK_NAME}")
@@ -5660,7 +5675,7 @@ for i in "${!TASK_NAMES[@]}"; do
     CLUSTER_STACK_NAMES="${CLUSTER_STACK_NAMES:+${CLUSTER_STACK_NAMES},}${TASK_NAMES[i]}"
   fi
 done
-[ -z "${CLUSTER_STACK_NAMES}" ] || echo "cases whose stack creates a GKE cluster, run after every other unit: ${CLUSTER_STACK_NAMES}"
+[ -z "${CLUSTER_STACK_NAMES}" ] || echo "cases whose stack creates a GKE cluster, run last, after every other phase: ${CLUSTER_STACK_NAMES}"
 
 # How long a stack-bearing unit waits for lock-infra before giving up, in
 # holds. The lock is held for a unit's whole invocation, and launch_units
@@ -6422,7 +6437,7 @@ run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:t
   # request and every branch but the default and read back, so repetitions
   # 2 and 3 start as 1 did and a leftover from an earlier lease is never what
   # the agent builds on (#2260). Only for a case that requests a pull request, a stopped ask, or a writes_alone case:
-  # those run one at a time after every other unit (unit_phase), so nothing a
+  # those run one at a time after every first-phase unit (unit_phase), so nothing a
   # sibling is working on is open here. Not clean: the unit does not run, the
   # locks go back, and the repetition grades MISSING -- unless what stopped it
   # was the reset's own mint running out on a transient failure, which is
@@ -6631,7 +6646,7 @@ start_chain_audits_watch
 # each unit of a case that requests a pull request and may only do so while
 # nothing else writes. Such
 # a case (INJECT_LANE_REQUESTING, from the lane step; empty on a matrix with
-# no such case) therefore runs only after every other unit has finished: a
+# no such case) therefore runs only after every first-phase unit has finished: a
 # repetition of a case that requests nothing never shares the repository with
 # one that writes by design. The second phase runs one unit at a time, and
 # every unit in it waits EVAL_GITHUB_WRITE_SETTLE_SECONDS before it
@@ -6689,7 +6704,7 @@ unit_phase() { # <task-name> -> 2 for a scope-excluding or cluster-holding case,
 # before the cache is seeded, so it must be a first-phase case.
 for i in "${!TASK_NAMES[@]}"; do
   if [ "$(first_queued_rep "${TASK_NAMES[i]}")" != "1" ] && [ "$(unit_phase "${TASK_NAMES[i]}")" != "0" ]; then
-    echo "ERROR: ${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}: ${TASK_NAMES[i]} runs after every other unit (it writes, stops, excludes scope or creates a cluster), so its live arm cannot run before the cache is seeded; take it off the list." >&2
+    echo "ERROR: ${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}: ${TASK_NAMES[i]} runs after the first phase (it writes, stops, excludes scope or creates a cluster), so its live arm cannot run before the cache is seeded; take it off the list." >&2
     exit 1
   fi
 done
@@ -6882,7 +6897,7 @@ run_replay_lane_live_arm
 launch_units "${UNIT_QUEUE}" "${EVAL_TASK_PARALLELISM}" "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
 wait
 if [ "${WRITER_TOTAL}" -gt 0 ]; then
-  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${WRITER_TOTAL} unit(s) of the cases that request a pull request (${INJECT_LANE_REQUESTING:-none}) the stopped asks (${STOPPED_ASK_CASES:-none}) and the writes_alone cases (${WRITES_ALONE_CASES:-none}), one at a time, each after a ${WRITER_LAUNCH_PAUSE:-${EVAL_GITHUB_WRITE_SETTLE_SECONDS}}s pause"
+  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every first-phase unit is done; launching the ${WRITER_TOTAL} unit(s) of the cases that request a pull request (${INJECT_LANE_REQUESTING:-none}) the stopped asks (${STOPPED_ASK_CASES:-none}) and the writes_alone cases (${WRITES_ALONE_CASES:-none}), one at a time, each after a ${WRITER_LAUNCH_PAUSE:-${EVAL_GITHUB_WRITE_SETTLE_SECONDS}}s pause"
   launch_units "${UNIT_QUEUE_WRITERS}" 1 "${WRITER_LAUNCH_PAUSE:-${EVAL_GITHUB_WRITE_SETTLE_SECONDS}}" fence
   wait
 fi
@@ -6903,7 +6918,7 @@ for SCOPE_LINE in ${SCOPE_EXCLUDE_LINES[@]+"${SCOPE_EXCLUDE_LINES[@]}"}; do
   case ",${INJECT_LANE_REQUESTING:-},${STOPPED_ASK_CASES:-},${WRITES_ALONE_CASES:-}," in
     *",${SCOPE_CASE},"*) SCOPE_PAUSE="${WRITER_LAUNCH_PAUSE:-${EVAL_GITHUB_WRITE_SETTLE_SECONDS}}" ;;
   esac
-  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${EVAL_REPETITIONS} repetition(s) of ${SCOPE_CASE} alone, with slot(s) $(scope_slots_shown "${SCOPE_SLOTS}") excluded from the install's scope"
+  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every unit of the first two phases is done; launching the ${EVAL_REPETITIONS} repetition(s) of ${SCOPE_CASE} alone, with slot(s) $(scope_slots_shown "${SCOPE_SLOTS}") excluded from the install's scope"
   # shellcheck disable=SC2086 # slot letters and an optional +<n> absent count, one argument each
   if scope_exclude_apply "${SCOPE_CASE}" ${SCOPE_SLOTS}; then
     launch_units "$(for REP in $(seq 1 "${EVAL_REPETITIONS}"); do printf '%s 0 %s\n' "${REP}" "${SCOPE_IDX}"; done)" 1 "${SCOPE_PAUSE}"
@@ -6938,7 +6953,7 @@ for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]+"${SCOPE_HOLD_LINES[@]}"}; do
   case ",${INJECT_LANE_REQUESTING:-},${STOPPED_ASK_CASES:-},${WRITES_ALONE_CASES:-}," in
     *",${SCOPE_CASE},"*) SCOPE_PAUSE="${WRITER_LAUNCH_PAUSE:-${EVAL_GITHUB_WRITE_SETTLE_SECONDS}}" ;;
   esac
-  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${EVAL_REPETITIONS} repetition(s) of ${SCOPE_CASE} alone, under the hold ${SCOPE_HOLD}"
+  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every unit of the first two phases is done; launching the ${EVAL_REPETITIONS} repetition(s) of ${SCOPE_CASE} alone, under the hold ${SCOPE_HOLD}"
   if scope_hold_apply "${SCOPE_CASE}" "${SCOPE_HOLD}"; then
     launch_units "$(for REP in $(seq 1 "${EVAL_REPETITIONS}"); do printf '%s 0 %s\n' "${REP}" "${SCOPE_IDX}"; done)" 1 "${SCOPE_PAUSE}"
     wait
@@ -6948,7 +6963,13 @@ for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]+"${SCOPE_HOLD_LINES[@]}"}; do
         "scope-hold: the hold ${SCOPE_HOLD} could not be put on the install"
     done
   fi
-  scope_hold_restore "${SCOPE_CASE}" \
+  # With a cluster phase still to come, the restore waits for the lifted hold
+  # to reach the pods, so no phase-3 unit starts under it. A restore that fails
+  # leaves phase 3 to run on the install as the hold left it: its repetitions
+  # are graded as they ran, and this warning is the record of why.
+  SCOPE_RESTORE_WAIT=""
+  [ "${CLUSTER_TOTAL}" -eq 0 ] || SCOPE_RESTORE_WAIT="wait"
+  scope_hold_restore "${SCOPE_CASE}" ${SCOPE_RESTORE_WAIT:+"${SCOPE_RESTORE_WAIT}"} \
     || echo "WARNING: Scope hold (${SCOPE_CASE}): the restore failed; the next lease's preflight repeats it" >&2
 done
 # Phase 3, last: the cases whose stack creates a GKE cluster (unit_phase).
@@ -6956,6 +6977,7 @@ if [ "${CLUSTER_TOTAL}" -gt 0 ]; then
   echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${CLUSTER_TOTAL} unit(s) of the cases whose stack creates a GKE cluster (${CLUSTER_STACK_NAMES})"
   launch_units "${UNIT_QUEUE_CLUSTER}" "${EVAL_TASK_PARALLELISM}" "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
   wait
+  collect_cluster_phase_gateway_log
 fi
 stop_chain_audits_watch
 

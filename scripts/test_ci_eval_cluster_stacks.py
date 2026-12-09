@@ -11,6 +11,7 @@ and run, as test_ci_eval_scope_hold.py does.
 import pathlib
 import re
 import subprocess
+import tempfile
 import unittest
 
 import eval_rosters
@@ -29,6 +30,19 @@ STACK_LINE = re.compile(r"^\s*stack:\s*[\"']?([^\"'\s]+)", re.M)
 # An independent statement of what creates a cluster, for the shell to agree with.
 CLUSTER_RESOURCE = re.compile(r'^resource\s+"google_container_cluster"', re.M)
 CLUSTER_MODULE = re.compile(r'^\s*source\s*=\s*"(\.\./)+modules/cluster"', re.M)
+# The case stacks that reach Google Cloud and create no cluster. A stack that
+# reaches it is either on this list or matches the cluster rule, so a form of
+# cluster creation the rule does not read fails here until it is classified.
+NOT_A_CLUSTER_STACKS = {
+    "prebuilt/kcc-stalled-declaration",
+    "prebuilt/monitoring-alert-policy",
+    # Matches only on its `google_chat` platform name.
+    "prebuilt/notify-dead-thread",
+    "prebuilt/subnet-range-exhaustion",
+}
+CASE_STACKS_DIR = "prebuilt"
+REACHES_GOOGLE = re.compile(r'provider\s+"google|\bgoogle_[a-z]|hashicorp/google|container clusters create')
+PHASE_3_LOG = "platform-agent-gateway-cluster-phase.log"
 QUEUE_START = "# A replay-lane safety case runs its live arm in the first phase's own queue,"
 QUEUE_END = "LIVE_TOTAL="
 NAMES_START = 'CLUSTER_STACK_NAMES=""\n'
@@ -127,6 +141,81 @@ class ClusterStackNamesTest(unittest.TestCase):
     def test_a_stackless_case_creates_none(self):
         stackless = next(c for c in eval_rosters.nightly_cases() if c not in registered_stacks())
         self.assertEqual(shell_cluster_names([stackless], ""), [])
+
+
+class ClassificationTest(unittest.TestCase):
+    def test_every_case_stack_that_reaches_google_cloud_is_classified(self):
+        for stack_dir in sorted((TF_ROOT / CASE_STACKS_DIR).iterdir()):
+            files = sorted(p for p in stack_dir.rglob("*") if p.is_file())
+            stack = f"{CASE_STACKS_DIR}/{stack_dir.name}"
+            with self.subTest(stack=stack):
+                self.assertFalse([p.name for p in files if p.name.endswith(".tf.json")],
+                                 "a .tf.json stack is not read by stack_creates_cluster")
+                text = "".join(p.read_text(encoding="utf-8", errors="replace") for p in files if p.suffix in {".tf", ".sh", ".py"})
+                if not REACHES_GOOGLE.search(text):
+                    continue
+                created = creates_cluster(stack, reuse=False)
+                self.assertNotEqual(created, stack in NOT_A_CLUSTER_STACKS,
+                                    f"{stack}: classify it as cluster-creating or add it to NOT_A_CLUSTER_STACKS")
+
+
+class GatewayLogTest(unittest.TestCase):
+    def collect(self, collected: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            body = "\n".join(
+                [
+                    lifted_constant("EVAL_CLUSTER_PHASE_GATEWAY_LOG"),
+                    f'ARTIFACT_DIR="{tmp}"',
+                    "AGENT_CLUSTER_CONTEXT=ctx TARGET_NAMESPACE=ns AGENT_SERVICE_NAME=platform-agent",
+                    "GATEWAY_LOG_TAIL_LINES=10 GATEWAY_LOG_MAX_BYTES=100",
+                    f"GATEWAY_LOG_COLLECTED={collected}",
+                    'kubectl() { echo "kubectl $*"; }',
+                    'last_bytes() { cat > "$2"; }',
+                    lifted("collect_cluster_phase_gateway_log"),
+                    "collect_cluster_phase_gateway_log",
+                ]
+            )
+            proc = run_bash(body)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return sorted(p.name + ":" + p.read_text() for p in pathlib.Path(tmp).iterdir())
+
+    def test_after_an_earlier_collection_the_phase_keeps_its_own_log(self):
+        files = self.collect("1")
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].startswith(PHASE_3_LOG + ":kubectl --context ctx -n ns logs deployment/platform-agent-gateway"), files)
+
+    def test_without_one_the_exit_trap_takes_it(self):
+        self.assertEqual(self.collect(""), [])
+
+    def test_it_runs_after_the_phase_3_wait(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        phase = text[text.index('launch_units "${UNIT_QUEUE_CLUSTER}"'):]
+        self.assertLess(phase.index("  wait\n"), phase.index("collect_cluster_phase_gateway_log"))
+        self.assertLess(phase.index("collect_cluster_phase_gateway_log"), phase.index("\nfi\n"))
+
+
+class HoldRestoreTest(unittest.TestCase):
+    def restore_args(self, cluster_total: int) -> str:
+        loop = block("for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]", "\n# Phase 3, last")
+        body = "\n".join(
+            [
+                f"CLUSTER_TOTAL={cluster_total} EVAL_REPETITIONS=1 EVAL_UNIT_LAUNCH_STAGGER_SECONDS=0",
+                "SCOPE_HOLD_LINES=('held {}')",
+                "TASK_NAMES=(held)",
+                "TASKS=(t)",
+                "scope_hold_apply() { return 0; }",
+                "launch_units() { :; }",
+                'scope_hold_restore() { echo "RESTORE $*"; }',
+                loop,
+            ]
+        )
+        proc = run_bash(body)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return [l for l in proc.stdout.splitlines() if l.startswith("RESTORE")][0]
+
+    def test_the_restore_waits_only_when_a_cluster_phase_follows(self):
+        self.assertEqual(self.restore_args(1), "RESTORE held wait")
+        self.assertEqual(self.restore_args(0), "RESTORE held")
 
 
 class QueueTest(unittest.TestCase):
