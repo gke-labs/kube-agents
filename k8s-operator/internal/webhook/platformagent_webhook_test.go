@@ -541,6 +541,66 @@ func TestPlatformAgentValidation(t *testing.T) {
 		}
 	})
 
+	// The bus CA bundle's name and path (#3698). The pod already carries a
+	// volume under the name and the platform-agent container a mount at the
+	// path, so a CR entry on either is a Deployment the API server refuses.
+	// The bundle is public, so unlike the bus token a container mounting it
+	// by name is admitted: the reservation is on shadowing and on the path.
+	// The render drops the same entries (TestTheBusCABundleVolumeAndPathCannotBeShadowed).
+	t.Run("fails if a user-authored surface shadows the bus CA bundle", func(t *testing.T) {
+		val := &PlatformAgentCustomValidator{}
+		for _, tc := range []struct {
+			name string
+			dep  *agentv1alpha1.DeploymentSpec
+			path string
+		}{
+			{"sidecar volume shadowing the name", &agentv1alpha1.DeploymentSpec{
+				SidecarVolumes: []corev1.Volume{{Name: agentv1alpha1.A2ANATSCAVolumeName}},
+			}, "spec.deployment.sidecarVolumes[0].name"},
+			{"extra volume shadowing the name", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes: []corev1.Volume{{Name: agentv1alpha1.A2ANATSCAVolumeName}},
+			}, "spec.deployment.extraVolumes[0].name"},
+			{"extra volume mount at the path", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes:      []corev1.Volume{{Name: "my-certs"}},
+				ExtraVolumeMounts: []corev1.VolumeMount{{Name: "my-certs", MountPath: agentv1alpha1.A2ANATSCAMountPath}},
+			}, "spec.deployment.extraVolumeMounts[0].mountPath"},
+			{"extra volume mount at the path, trailing slash", &agentv1alpha1.DeploymentSpec{
+				ExtraVolumes:      []corev1.Volume{{Name: "my-certs"}},
+				ExtraVolumeMounts: []corev1.VolumeMount{{Name: "my-certs", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/"}},
+			}, "spec.deployment.extraVolumeMounts[0].mountPath"},
+			{"storage mounted at the path", &agentv1alpha1.DeploymentSpec{
+				Storages: []agentv1alpha1.StorageSpec{{Name: "ca-store", MountPath: agentv1alpha1.A2ANATSCAMountPath}},
+			}, "spec.deployment.storages[0].mountPath"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				agent := &agentv1alpha1.PlatformAgent{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "default"},
+					Spec: agentv1alpha1.PlatformAgentSpec{
+						AgentSpec: agentv1alpha1.AgentSpec{Deployment: tc.dep},
+					},
+				}
+				_, err := val.ValidateCreate(ctx, agent)
+				assertFieldError(t, err, tc.path)
+			})
+		}
+
+		t.Run("a sidecar mounting the bundle by name is admitted", func(t *testing.T) {
+			agent := &agentv1alpha1.PlatformAgent{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "default"},
+				Spec: agentv1alpha1.PlatformAgentSpec{
+					AgentSpec: agentv1alpha1.AgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{
+						Sidecars: []corev1.Container{{Name: "bridge", VolumeMounts: []corev1.VolumeMount{
+							{Name: agentv1alpha1.A2ANATSCAVolumeName, MountPath: "/opt/bus-ca", ReadOnly: true},
+						}}},
+					}},
+				},
+			}
+			if _, err := val.ValidateCreate(ctx, agent); err != nil {
+				t.Errorf("a by-name mount of the public CA bundle was refused: %v", err)
+			}
+		})
+	})
+
 	// The watchers' broker token is reserved in either mode: any container but
 	// agent-api-auth that holds it holds the broker's watcher role. The render
 	// strips it (TestNoCRSurfaceHandsAContainerTheWatcherToken); this tells the
@@ -1004,6 +1064,12 @@ func TestPlatformAgentValidateDelete(t *testing.T) {
 // the same hole again. A field added to the covered set has to be added to
 // validateReservedVolumeMounts / validateReservedVolumeName above AND to the
 // render strip, which is the half that holds under failurePolicy: Ignore.
+//
+// This is the bus-token reservation's census. The bus CA bundle's narrower
+// guard (#3698: its volume name on the two volume lists, its mount path on
+// extraVolumeMounts and storages[].mountPath) is pinned by its own webhook
+// and render tests; storages is a []StorageSpec, which this walk does not
+// match, and needs no bus-token entry for the reason ReservedVolumeNames gives.
 func TestEveryUserAuthoredMountSurfaceIsReserved(t *testing.T) {
 	covered := map[string]string{
 		"Sidecars":          "webhook: validateReservedVolumeMounts; render: a2aStripBusTokenMounts",

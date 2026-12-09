@@ -343,7 +343,7 @@ const (
 	// Both status writers carry it, updateStatusReady and
 	// updateStatusDegraded, because the strip happens at render and the render
 	// is above both of them: three refusals park the CR on Degraded after the
-	// Pod has already been written (A2AProvisionFailed,
+	// Pod has already been written (A2AProvisionFailed, A2ATLSSecretHeld,
 	// ShellSandboxKeysMissing), and ShellSandboxKeysMissing is where a bare
 	// `helm install` sits indefinitely -- the chart renders the sandbox's
 	// authorized-keys Secret only when a public key is supplied. That is the
@@ -1743,6 +1743,18 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// the dispatcher's failing doesn't undo what it did to Job mode.
 	dispatcherJobMode = a2aState.dispatcherJobMode
 	dispatcherCeiling = a2aState.dispatcherCeiling
+	// A bus TLS Secret the operator deleted to replace, held by another
+	// controller's finalizers: nothing this pass can do clears it, and as a
+	// bare error it would retry with nothing in status saying why. Park it
+	// Degraded with the Secret and its finalizers named, and come back on a
+	// timer, since a foreign Secret's finalizer going raises no watched event.
+	var tlsHeld *a2aTLSSecretHeldError
+	if goerrors.As(err, &tlsHeld) {
+		if statusErr := r.updateStatusDegraded(ctx, instance, reasonA2ATLSSecretHeld, tlsHeld.Error(), workloadRendered); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{RequeueAfter: earlyRequeue(a2aTLSSecretHeldRequeue)}, nil
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -5228,7 +5240,9 @@ func setBusProvisionedCondition(agent *agentv1alpha1.PlatformAgent, want bool, j
 // syncA2AConditions keeps the render-derived conditions true of this
 // pass on the paths that rendered the stack and then park Degraded
 // (A2AProvisionFailed, ShellSandboxKeysMissing), where updateStatusDegraded
-// is handed the CR and the refusal and nothing else. Without it an install
+// is handed the CR and the refusal and nothing else. Not A2ATLSSecretHeld:
+// that park returns from inside reconcileA2A, before the bus is reconciled,
+// so the conditions this keeps are left as the last full pass wrote them. Without it an install
 // upgraded from an operator that darkened its gateway, parked on a failing
 // Job re-run, would keep the legacy NoChatBackend condition with the gateway
 // running, and an install parked on missing sandbox keys for a day would never record
@@ -7117,8 +7131,8 @@ const (
 	// render, which returns with the workload untouched:
 	// EgressAllowlistRefused.
 	workloadNotRendered
-	// workloadRendered is the two refusals below the render:
-	// A2AProvisionFailed, ShellSandboxKeysMissing.
+	// workloadRendered is the three refusals below the render:
+	// A2AProvisionFailed, A2ATLSSecretHeld, ShellSandboxKeysMissing.
 	workloadRendered
 )
 

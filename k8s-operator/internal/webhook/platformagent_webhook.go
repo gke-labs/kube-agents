@@ -297,6 +297,16 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 		// platform-agent-dashboard, so a reserved name here reaches a second
 		// container without the CR ever mentioning one.
 		allErrs = append(allErrs, validateReservedVolumeMounts(platformAgent.Spec.Deployment.ExtraVolumeMounts, depPath.Child("extraVolumeMounts"))...)
+		allErrs = append(allErrs, validateReservedMountPaths(platformAgent.Spec.Deployment.ExtraVolumeMounts, depPath.Child("extraVolumeMounts"))...)
+		// storages[].mountPath renders a mount into the same container.
+		for i, st := range platformAgent.Spec.Deployment.Storages {
+			if agentv1alpha1.IsA2ANATSCAMountPath(st.MountPath) {
+				allErrs = append(allErrs, field.Forbidden(
+					depPath.Child("storages").Index(i).Child("mountPath"),
+					fmt.Sprintf(reservedCAMountPathFmt, st.MountPath),
+				))
+			}
+		}
 
 		// 2e. Validate ImagePullSecrets name a Secret, each of them exactly once.
 		// Neither shape is caught anywhere below: corev1.LocalObjectReference
@@ -583,14 +593,42 @@ func validateReservedVolumeMounts(mounts []corev1.VolumeMount, path *field.Path)
 // those names. Two volumes with one name is a Deployment server-side apply
 // rejects outright, so this is a wedged-reconcile guard as much as a credential
 // one.
+//
+// The bus CA bundle's name is reserved here and only here: the bundle is
+// public, so a container mounting it by name is admitted, but a second volume
+// under the name is the same refused Deployment (#3698).
 func validateReservedVolumeName(name string, path *field.Path) field.ErrorList {
 	_, reserved := agentv1alpha1.ReservedVolumeNames[name]
-	if !reserved && !agentv1alpha1.IsForgeCredentialVolumeName(name) {
+	if !reserved && name != agentv1alpha1.A2ANATSCAVolumeName && !agentv1alpha1.IsForgeCredentialVolumeName(name) {
 		return nil
 	}
 	return field.ErrorList{field.Forbidden(
 		path, fmt.Sprintf("volume name %q is reserved by the operator", name),
 	)}
+}
+
+// reservedCAMountPathFmt is the refusal for a user mount at the bus CA
+// bundle's path, on extraVolumeMounts or storages.
+const reservedCAMountPathFmt = "mount path %q is where the operator mounts the A2A bus CA bundle in the platform-agent container"
+
+// validateReservedMountPaths refuses a spec.deployment.extraVolumeMounts entry
+// at the bus CA bundle's mount path (storages[].mountPath is checked beside
+// its caller). The render appends that list to the platform-agent container,
+// which already mounts the bundle there, and two mounts at one path in one
+// container is a Deployment the API server refuses (#3698). Sidecars and init
+// containers are not checked: the operator adds the bundle to a sidecar only
+// when it has no mount of that name or path, and never to an init container.
+func validateReservedMountPaths(mounts []corev1.VolumeMount, path *field.Path) field.ErrorList {
+	var errs field.ErrorList
+	for i, m := range mounts {
+		if agentv1alpha1.IsA2ANATSCAMountPath(m.MountPath) {
+			errs = append(errs, field.Forbidden(
+				path.Index(i).Child("mountPath"),
+				fmt.Sprintf(reservedCAMountPathFmt, m.MountPath),
+			))
+		}
+	}
+	return errs
 }
 
 func validateForgeCredentialSource(vol corev1.Volume, integration *agentv1alpha1.PlatformAgentIntegrationSpec, path *field.Path) field.ErrorList {

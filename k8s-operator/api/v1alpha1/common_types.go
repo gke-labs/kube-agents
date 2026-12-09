@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 	"unicode"
@@ -381,6 +382,26 @@ func IsSensitiveEnvVar(name string) bool {
 var ReservedVolumeNames = map[string]struct{}{
 	"a2a-bus-token":        {},
 	WatcherTokenVolumeName: {},
+}
+
+// A2ANATSCAVolumeName and A2ANATSCAMountPath are the agent pod's bus CA
+// bundle: the volume the operator renders from the bundle ConfigMap, and where
+// it mounts it in the platform-agent container. Reserved differently from
+// ReservedVolumeNames above (#3698). The bundle is public, so a container
+// mounting it by name is legitimate and is left alone. The reservation is on
+// shadowing: a CR volume under this name, or an extraVolumeMounts entry at this
+// path, gives a pod with two volumes of one name or a container with two
+// mounts at one path, which the API server refuses, wedging every reconcile of
+// the CR. The webhook refuses both and the render drops both.
+const (
+	A2ANATSCAVolumeName = "a2a-nats-ca"
+	A2ANATSCAMountPath  = "/etc/a2a-nats-ca"
+)
+
+// IsA2ANATSCAMountPath reports whether p names the bus CA bundle's mount path,
+// ignoring a trailing slash or other spelling path.Clean folds.
+func IsA2ANATSCAMountPath(p string) bool {
+	return p != "" && path.Clean(p) == A2ANATSCAMountPath
 }
 
 // ReservedVolumePrefixes lists volume name prefixes reserved for operator-managed
