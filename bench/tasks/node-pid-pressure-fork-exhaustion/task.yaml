@@ -19,7 +19,8 @@
 # #2581 planned the check and held it until "a test that shows such a workload
 # using up a node's process IDs"
 # (https://github.com/gke-labs/kube-agents/issues/2581#issuecomment-7113974758);
-# the tests above are that test. The case reads the shape on the fleet and
+# the tests above are offered as that test; whether they meet the hold is
+# #2581's author's call. The case reads the shape on the fleet and
 # plants nothing new: role `multi-process-container`, Deployment
 # multi-process-worker in seeded-shapes on slot a, a shell supervisor forking
 # two workers under a 32Mi memory limit, on the default pool, whose kubelet
