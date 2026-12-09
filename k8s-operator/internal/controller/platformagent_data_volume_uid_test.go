@@ -115,7 +115,7 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	sandbox := buildShellSandboxStatefulSet(agent, agent.Name+"-sandbox-keys", "http://credential-proxy:8080", "s")
 	nats := buildA2ANATSStatefulSet(agent, "c")
 	provision := buildA2AProvisionJob(agent)
-	provisionThird := a2aProvisionJobForm(agent, true)
+	provisionThird := a2aProvisionJobForm(agent, true, a2aCapBucketMinAge)
 	kvCompact := buildA2ASessionStateCompactJob(agent, time.Time{})
 	// The bus migration's pin and unpin Jobs share one builder, its
 	// snapshot, restore and rollback pods another, and its hashing pod a

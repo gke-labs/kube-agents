@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"time"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
@@ -64,4 +65,20 @@ func a2aCapBucketAge(agent *agentv1alpha1.PlatformAgent, profiles []agentv1alpha
 		}
 	}
 	return bound, driver
+}
+
+// a2aCapBucketAgeFor is a2aCapBucketAge over agent's bound profiles, listed
+// as the bus reconcile lists them, for the places that name the provision
+// Job outside that pass. The same inputs give the same age, and so the same
+// Job name.
+func (r *PlatformAgentReconciler) a2aCapBucketAgeFor(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (time.Duration, error) {
+	var profiles []agentv1alpha1.AgentProfile
+	if !r.agentProfilesUnreadable {
+		var err error
+		if profiles, err = boundAgentProfiles(ctx, r.Client, agent, r.tiersUnreadable); err != nil {
+			return 0, err
+		}
+	}
+	age, _ := a2aCapBucketAge(agent, profiles)
+	return age, nil
 }

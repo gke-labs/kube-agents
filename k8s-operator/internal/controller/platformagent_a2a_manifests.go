@@ -4505,17 +4505,57 @@ $NATS stream info TOPICS-JOURNAL >/dev/null 2>&1 || $NATS stream add TOPICS-JOUR
 # bucket growth eats the file store's headroom and stalls every JetStream
 # write.
 #
-# The cap bucket has no TTL and nothing deletes from it, so it fills — at a ~180-byte
-# entry that is order 1.5M tasks. KV is discard=new, so the bucket REFUSES
-# the write rather than evicting: the gateway cannot mint, and a gateway
-# that cannot mint refuses the turn. That is the fail-closed direction, and
-# it is the reason there is no TTL here — an entry that expired under a
-# running task would refuse that task mid-flight instead. Reclaiming is a
-# "nats kv del cap" against a finished task's key; no tooling ships for it
-# and the runbook says so.
+# Nothing deletes from the cap bucket, so without an age it fills — at a
+# ~180-byte entry that is order 1.5M tasks. KV is discard=new, so a full
+# bucket REFUSES the write rather than evicting: the gateway cannot mint,
+# and a gateway that cannot mint refuses the turn. So its entries age out
+# after ${` + a2aCapBucketMaxAgeEnv + `} seconds, the operator's bound on the longest
+# any of them can still be resolved (a2aCapBucketAge, #8910): at least 7
+# days, longer when a profile's queue timeout needs it. An entry that
+# expired under a running task would refuse that task mid-flight, which is
+# why the age is that bound and never less.
 $NATS kv info runtime-state >/dev/null 2>&1 || $NATS kv add runtime-state --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456
 $NATS kv info session-state >/dev/null 2>&1 || $NATS kv add session-state --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456
-$NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --ttl=` + strconv.Itoa(int(a2aCapBucketMinAge.Hours())) + `h
+case "${` + a2aCapBucketMaxAgeEnv + `:-}" in
+  ''|0*|*[!0-9]*) echo "` + a2aCapBucketMaxAgeEnv + `=\"${` + a2aCapBucketMaxAgeEnv + `:-}\" is not a whole number of seconds; refusing to provision the cap bucket" >&2; exit 1 ;;
+esac
+if [ "${#` + a2aCapBucketMaxAgeEnv + `}" -gt 9 ] || [ "${` + a2aCapBucketMaxAgeEnv + `}" -lt ` + strconv.Itoa(int(a2aCapBucketMinAge/time.Second)) + ` ]; then
+  echo "` + a2aCapBucketMaxAgeEnv + `=${` + a2aCapBucketMaxAgeEnv + `} is outside ` + strconv.Itoa(int(a2aCapBucketMinAge/time.Second)) + `s to 999999999s; refusing to provision the cap bucket" >&2
+  exit 1
+fi
+$NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --ttl="${` + a2aCapBucketMaxAgeEnv + `}s"
+# An existing cap bucket keeps every limit it was created with but its age,
+# which is raised to the bound when the bound is longer, or when the bucket
+# has none (0: created before #8910, or put back by an older operator's bus
+# restore). It is never lowered: a lower max_age drops every older entry at
+# once, the in-flight ones with them. The edit changes max_age alone, and
+# the config read back afterwards must match the one read before in every
+# other field and carry the new age, or the run fails. This principal holds
+# STREAM.UPDATE on KV_cap for this edit only (see the provision identity).
+cap_cfg() { # the bucket's config with max_age and the server's metadata cut out, then its max_age
+  cap_info="$($NATS stream info KV_` + a2aCapBucket + ` --json | tr -d ' \t\r\n')"
+  cap_info_cfg="$(printf '%s' "${cap_info}" | sed -e 's/,"created":.*//' -e 's/"metadata":{[^}]*}//')"
+  cap_info_age="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_age":[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
+  cap_info_cfg="$(printf '%s' "${cap_info_cfg}" | sed 's/"max_age":[0-9]*//')"
+  if [ -z "${cap_info_age}" ] || [ "${cap_info_cfg#\{\"config\":}" = "${cap_info_cfg}" ]; then
+    echo "could not read the config off the KV_` + a2aCapBucket + ` stream; refusing to report this install as provisioned" >&2
+    exit 1
+  fi
+}
+cap_cfg
+cap_want_ns=$((` + a2aCapBucketMaxAgeEnv + ` * 1000000000))
+if [ "${cap_info_age}" = "0" ] || [ "${cap_want_ns}" -gt "${cap_info_age}" ]; then
+  cap_before="${cap_info_cfg}"
+  echo "raising the cap bucket's max age from ${cap_info_age}ns to ${` + a2aCapBucketMaxAgeEnv + `}s (0 is none)"
+  $NATS stream edit KV_` + a2aCapBucket + ` --max-age="${` + a2aCapBucketMaxAgeEnv + `}s" -f >/dev/null
+  cap_cfg
+  if [ "${cap_info_age}" != "${cap_want_ns}" ] || [ "${cap_info_cfg}" != "${cap_before}" ]; then
+    echo "the KV_` + a2aCapBucket + ` stream read back after its max age edit does not match: max_age ${cap_info_age}ns, want ${cap_want_ns}ns" >&2
+    echo "  before: ${cap_before}" >&2
+    echo "  after:  ${cap_info_cfg}" >&2
+    exit 1
+  fi
+fi
 
 # feedback: the 👍 and 👎 ratings chat users gave the gateway's answers, each with
 # the exchange it rated (a2a/gateway/feedback.go). User content, so the max
@@ -4942,14 +4982,16 @@ fi
 // existing install is a manual `nats stream edit` — stage 1 accepts that and
 // says it here rather than implying the digest-rename re-provisions.
 func buildA2AProvisionJob(agent *agentv1alpha1.PlatformAgent) *batchv1.Job {
-	return a2aProvisionJobForm(agent, false)
+	return a2aProvisionJobForm(agent, false, a2aCapBucketMinAge)
 }
 
 // a2aProvisionJobForm is buildA2AProvisionJob with the relay durable's
-// third filter when profileForm is set (#5301). The script is part of the
-// Job's digested name, so the filter's arrival is a new Job and a fresh run,
-// and the durable add updates the existing durable to three filters.
-func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool) *batchv1.Job {
+// third filter when profileForm is set (#5301), and capAge the cap bucket's
+// age (a2aCapBucketAge, #8910). The script and its env are part of the Job's
+// digested name, so the filter's arrival or a new age is a new Job and a
+// fresh run, and the durable add updates the existing durable to three
+// filters.
+func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool, capAge time.Duration) *batchv1.Job {
 	script := a2aProvisionScriptForm(agent, profileForm)
 
 	job := &batchv1.Job{
@@ -5060,6 +5102,16 @@ func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool) *
 							// three (a2aStreamReplicas).
 							Name:  a2aStreamReplicasEnv,
 							Value: strconv.Itoa(a2aStreamReplicas(agent)),
+						}, {
+							// The cap bucket's age in seconds
+							// (a2aCapBucketAge): what the script creates
+							// the bucket with and raises an existing one
+							// to. An env var rather than script text, so a
+							// change of bound is a new Job name and a run,
+							// and a profile change that leaves it at the
+							// floor is neither.
+							Name:  a2aCapBucketMaxAgeEnv,
+							Value: strconv.FormatInt(int64(capAge/time.Second), 10),
 						}},
 						VolumeMounts: []corev1.VolumeMount{
 							{Name: "tmp", MountPath: a2aProvisionWritablePath},
@@ -6315,6 +6367,10 @@ func a2aStreamReplicas(agent *agentv1alpha1.PlatformAgent) int {
 
 // a2aStreamReplicasEnv carries a2aStreamReplicas into the provision script.
 const a2aStreamReplicasEnv = "STREAM_REPLICAS"
+
+// a2aCapBucketMaxAgeEnv carries the cap bucket's age, in seconds, to the
+// provision Job (a2aCapBucketAge).
+const a2aCapBucketMaxAgeEnv = "CAP_BUCKET_MAX_AGE_SECONDS"
 
 const (
 	// a2aNATSLameDuckSeconds is lame_duck_duration: how long a stopping
@@ -8655,6 +8711,9 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 			return state, fmt.Errorf("failed to list AgentProfiles: %w", err)
 		}
 	}
+	// Every bound profile, as a2aCapBucketAgeFor reads them, so the
+	// provision Job built below has the name the supervisor form looks for.
+	capAge, _ := a2aCapBucketAge(agent, profiles)
 	// A profile's identities are ServiceAccounts in the profile namespace,
 	// so without that namespace (marked as the chart's) there are none to
 	// render: whoever made a namespace of that name must not get them. A
@@ -9019,7 +9078,7 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 	// spec-digested name; a changed render — script or pod spec — is a new
 	// name and a fresh run. The superseded generation is swept below rather
 	// than left to its TTL, for the reason the sweep's own comment gives.
-	job := a2aProvisionJobForm(agent, profileSupervisorFilter)
+	job := a2aProvisionJobForm(agent, profileSupervisorFilter, capAge)
 	state.jobName = job.Name
 	if err := ctrl.SetControllerReference(agent, job, r.Scheme); err != nil {
 		return state, err

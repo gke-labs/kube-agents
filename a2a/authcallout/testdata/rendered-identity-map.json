@@ -1,5 +1,5 @@
 {
-  "version": "4d0cf2f543f4d3a5",
+  "version": "8b63562cd21d537f",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -44,6 +44,7 @@
           "$JS.API.STREAM.INFO.DISPATCH_STOPS",
           "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
           "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+          "$JS.API.STREAM.UPDATE.KV_cap",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
           "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",

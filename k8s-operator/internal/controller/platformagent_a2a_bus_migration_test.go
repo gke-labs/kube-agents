@@ -1413,6 +1413,11 @@ func TestTheStreamPoliciesAreTheProvisionScripts(t *testing.T) {
 		if s == "" {
 			return 0
 		}
+		// The cap bucket's age comes from the Job's env; its floor is the
+		// policy's, and the restore keeps a wider live one (#8910).
+		if s == "${"+a2aCapBucketMaxAgeEnv+"}s" {
+			return a2aCapBucketMinAge
+		}
 		d, err := time.ParseDuration(s)
 		if err != nil {
 			t.Fatalf("duration %q: %v", s, err)

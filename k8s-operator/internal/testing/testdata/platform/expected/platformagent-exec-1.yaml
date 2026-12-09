@@ -3694,7 +3694,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "09d387defd404a16",
+      "version": "7e65eec59a34057b",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3739,6 +3739,7 @@ data:
               "$JS.API.STREAM.INFO.DISPATCH_STOPS",
               "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
+              "$JS.API.STREAM.UPDATE.KV_cap",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3966,7 +3967,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 09d387defd404a16
+    kubeagents.x-k8s.io/a2a-authmap-version: 7e65eec59a34057b
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller

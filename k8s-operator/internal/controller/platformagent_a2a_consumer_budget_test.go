@@ -1268,6 +1268,12 @@ func readStubCalls(t *testing.T, path string) string {
 // is no longer what ships.
 func stageProvisionScript(t *testing.T, dir, script string) string {
 	t.Helper()
+	// The Job always sets the cap bucket's age; a test that does not is
+	// given the floor, and one that sets it (empty included) keeps its own.
+	if strings.Count(script, "\nset -euo pipefail\n") != 1 {
+		t.Fatalf("expected exactly one set -euo pipefail line in the provision script; this test would otherwise run a script it did not finish adapting")
+	}
+	script = strings.Replace(script, "\nset -euo pipefail\n", "\nset -euo pipefail\n: \"${"+a2aCapBucketMaxAgeEnv+"="+strconv.Itoa(int(a2aCapBucketMinAge/time.Second))+"}\"\n", 1)
 	const tokenRead = `BUS_TOKEN="$(cat /var/run/secrets/a2a-bus/token)"`
 	if strings.Count(script, tokenRead) != 1 {
 		t.Fatalf("expected exactly one %q in the provision script, found %d; this test would otherwise run a script it did not finish adapting",
@@ -1345,6 +1351,13 @@ func stubNatsAnswering(t *testing.T, dir, liveJSON, topicsStateJSON, submitsJSON
 		liveJSON = fmt.Sprintf(`{"max_bytes":%d,"state":{"bytes":0},`, a2aTasksMaxBytes) + strings.TrimPrefix(strings.TrimSpace(liveJSON), "{")
 	}
 	journalJSON := fmt.Sprintf(`{"config":{"name":"TOPICS-JOURNAL","max_bytes":%d},"state":{"messages":0,"bytes":0}}`, a2aTopicsJournalMaxBytes)
+	// The cap bucket as this render creates it, unless the test wrote its
+	// own: an age at the floor, so the raise (#8910) has nothing to do.
+	if _, err := os.Stat(filepath.Join(streams, "KV_cap.json")); os.IsNotExist(err) {
+		if err := os.WriteFile(filepath.Join(streams, "KV_cap.json"), []byte(capBucketInfoJSON(a2aCapBucketMinAge)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	log := filepath.Join(dir, "nats-calls.log")
 	stub := fmt.Sprintf(`#!/bin/sh
 echo "$*" >> %q
@@ -1353,9 +1366,21 @@ stream=""
 for a in "$@"; do
   case "$a" in
     --json) json=1 ;;
-    TASKS|TOPICS-STATE|DIRECTORY|TOPICS-JOURNAL|PROFILE_SUBMITS) stream="$a" ;;
+    TASKS|TOPICS-STATE|DIRECTORY|TOPICS-JOURNAL|PROFILE_SUBMITS|KV_cap) stream="$a" ;;
   esac
 done
+# An edit of the cap bucket's age lands in its answer, as the server's would;
+# CAP_EDIT_ALSO is a sed expression a test applies alongside, to stand in for
+# a client that changed more than it was asked to.
+case " $* " in *" stream edit KV_cap "*)
+  for a in "$@"; do
+    case "$a" in
+      --max-age=*s) age="${a#--max-age=}"; age="${age%%s}" ;;
+    esac
+  done
+  sed -i -e "s/\"max_age\":[0-9]*/\"max_age\":${age}000000000/" ${CAP_EDIT_ALSO:+-e "$CAP_EDIT_ALSO"} %q/KV_cap.json
+  exit 0 ;;
+esac
 if [ "$json" = "1" ]; then
   if [ -n "$stream" ] && [ -f %q/"$stream".json ]; then cat %q/"$stream".json; exit 0; fi
   if [ "$stream" = "TOPICS-STATE" ]; then
@@ -1378,7 +1403,7 @@ JSON
   exit 0
 fi
 exit 0
-`, log, streams, streams, topicsStateJSON, submitsJSON, journalJSON, liveJSON)
+`, log, streams, streams, streams, topicsStateJSON, submitsJSON, journalJSON, liveJSON)
 	if err := os.WriteFile(filepath.Join(bin, "nats"), []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1423,4 +1448,10 @@ func TestTheSeedFixtureCarriesTheLimitsTheScriptRenders(t *testing.T) {
 				rendered, add)
 		}
 	}
+}
+
+// capBucketInfoJSON is `nats stream info KV_cap --json` for the bucket this
+// render creates, with maxAge as its age (0 is none).
+func capBucketInfoJSON(maxAge time.Duration) string {
+	return fmt.Sprintf(`{"config":{"name":"KV_cap","subjects":["$KV.cap.>"],"retention":"limits","max_consumers":-1,"max_msgs":-1,"max_bytes":268435456,"max_age":%d,"max_msgs_per_subject":1,"max_msg_size":-1,"discard":"new","storage":"file","num_replicas":1,"duplicate_window":120000000000,"allow_direct":true,"deny_delete":true,"allow_rollup_hdrs":true,"metadata":{"_nats.req.level":"0","_nats.ver":"2.11.17"}},"created":"2026-12-01T00:00:00Z","state":{"messages":3,"bytes":540}}`, int64(maxAge))
 }
