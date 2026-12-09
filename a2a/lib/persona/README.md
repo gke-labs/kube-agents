@@ -32,15 +32,20 @@ Nothing cluster-specific is stamped into the image.
 
 `answer.opensWith` is an optional answer contract, from one to eight
 lines the persona's final answer may open with (#8767). The profile worker
-takes the answer's first non-empty line, trimmed and with `*`, `_`, `"` and
-`“` dropped from its start, and refuses the answer when that line starts
-with none of them (case-sensitive). The task then fails as a reply that was
+takes the answer's first non-empty line and trims it, including a leading
+byte-order mark or zero-width character. It drops `*`, `_`, `"` and `“` from
+the line's start, and `*` and `_` from the rest, so "**Yes**: …" reads as
+"Yes: …". It refuses the answer when that line starts with none of the
+openings (case-sensitive). An opening therefore can't hold `*` or `_`, or
+start with a quote mark. A refused answer fails the task as a reply that was
 the model's reasoning, with the `hermes-unstructured-reasoning` token and
-notice, and none of the text is published. The worker never trims an answer
-down to a matching line, because a model's working can quote the same lines.
-The check reads the opening only: an answer that opens as declared and
-carries working after it passes. A turn that delegates isn't checked, and
-neither is a persona without the key. Every harness gets the same check.
+notice. None of the text is published, and a failed turn's text that doesn't
+open as declared isn't attached as partial output either. The worker never
+trims an answer down to a matching line, because a model's working can quote
+the same lines. The check reads the opening only: an answer that opens as
+declared and carries working after it passes. A turn that delegates isn't
+checked, and neither is a persona without the key. Every harness gets the
+same check.
 
 A persona holds no image references, no credentials and no secrets. Every
 MCP server is a server on the credential broker's MCP relay, which

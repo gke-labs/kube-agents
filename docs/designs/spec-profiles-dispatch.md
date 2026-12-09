@@ -53,7 +53,8 @@ The persona is built into the profile's `persona.image` and mounted read-only at
 
 ```
 persona.yaml            apiVersion, name, description, model hint,
-                        declared task parameters, tool allowlist, harness hints
+                        declared task parameters, tool allowlist, harness hints,
+                        an optional answer contract (answer.opensWith)
 instructions.md         the profile's instructions; plain markdown, AGENTS.md-compatible
 skills/<name>/SKILL.md  one directory per skill, Agent Skills format
                         (frontmatter name + description, body, optional scripts/)
