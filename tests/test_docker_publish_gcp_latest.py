@@ -1,11 +1,11 @@
-"""Tests for how docker-publish-gcp.yml publishes and moves the `:latest` tags (#8791).
+"""Tests for how docker-publish-gcp.yml moves the `:latest` tags (#8791).
 
-Runs go one at a time through a concurrency group with `queue: max`, so every
-merged commit publishes and no two runs move a tag at once. Since GitHub does
-not promise the order of the queue, the last step points `:latest` at the head
-of `main`, not at the run's own commit. These tests hold the group, keep every
-`:latest` move in that one step, check that the step names every image the
-workflow builds, and run the step's script against a fake `git` and `gcloud`.
+The builds run side by side. The `latest` job runs after them, one at a time,
+in a concurrency group with `queue: max`, and points `:latest` of the three
+images that the builds push by commit SHA alone at the head of `main`. These
+tests hold that shape, keep those `:latest` moves out of the build job, check
+the job's list against the images the build job tags by SHA alone, and run the
+job's script against a fake `git` and `gcloud`.
 """
 
 import os
@@ -21,17 +21,19 @@ import yaml
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "docker-publish-gcp.yml"
-_LATEST_STEP = "Point the latest tags at the head of main"
 _REGISTRY = "registry.invalid/project/repo"
 _HEAD = "a" * 40
 _RUN_SHA = "b" * 40
+_LOOP_RE = re.compile(r"for image in ([a-z0-9 -]+); do")
 
-# A fake `git ls-remote` prints the head it is given; a fake `gcloud` logs each call and
-# says an image exists only when its reference is listed in $FAKE_EXISTING.
+# A fake `git ls-remote` prints the head it is given, or fails; a fake `gcloud` logs each call,
+# says an image exists only when its reference is listed in $FAKE_EXISTING, and otherwise
+# answers with $FAKE_DESCRIBE_ERROR (NOT_FOUND by default).
 _FAKE_GIT = textwrap.dedent(
     """\
     #!/usr/bin/env bash
-    [ "$1 $2 $3" = "ls-remote origin refs/heads/main" ] || { echo "unexpected git call: $*" >&2; exit 2; }
+    [ "$1 $3" = "ls-remote refs/heads/main" ] || { echo "unexpected git call: $*" >&2; exit 2; }
+    [ "${FAKE_GIT_FAILS:-}" = 1 ] && { echo "fatal: unable to access" >&2; exit 128; }
     [ -n "${FAKE_HEAD}" ] && printf '%s\\trefs/heads/main\\n' "${FAKE_HEAD}"
     exit 0
     """
@@ -42,6 +44,11 @@ _FAKE_GCLOUD = textwrap.dedent(
     echo "$*" >> "${FAKE_LOG}"
     if [ "$1 $2 $3 $4" = "artifacts docker images describe" ]; then
       grep -qxF "$5" "${FAKE_EXISTING}" && { echo "sha256:0"; exit 0; }
+      echo "${FAKE_DESCRIBE_ERROR:-ERROR: (gcloud.artifacts.docker.images.describe) NOT_FOUND: Requested entity was not found.}" >&2
+      exit 1
+    fi
+    if [ "$1 $2 $3 $4" = "artifacts docker tags add" ] && [ "${FAKE_TAGS_FAIL:-}" = 1 ]; then
+      echo "ERROR: ALREADY_EXISTS" >&2
       exit 1
     fi
     exit 0
@@ -49,41 +56,49 @@ _FAKE_GCLOUD = textwrap.dedent(
 )
 
 
-def _workflow():
-    return yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
+def _jobs():
+    return yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))["jobs"]
 
 
-def _steps():
-    return _workflow()["jobs"]["publish-gcp"]["steps"]
+def _latest_script():
+    (step,) = [step for step in _jobs()["latest"]["steps"] if "run" in step]
+    return step["run"]
 
 
-def _built_images():
-    """Every image the workflow builds, from the commit-SHA reference each build step pushes."""
-    text = "\n".join(step.get("run", "") for step in _steps())
-    return set(re.findall(r"\$GCP_REGISTRY/([a-z0-9-]+):\$GITHUB_SHA", text))
+def _sha_only_images():
+    """The images the build job pushes by `--tag` with the commit SHA alone, so not through a Cloud Build config."""
+    text = "\n".join(step.get("run", "") for step in _jobs()["publish-gcp"]["steps"])
+    return set(re.findall(r'--tag="\$GCP_REGISTRY/([a-z0-9-]+):\$GITHUB_SHA"', text))
 
 
 class WorkflowShapeTest(unittest.TestCase):
-    def test_runs_queue_in_one_group_and_none_is_cancelled(self):
-        concurrency = _workflow()["concurrency"]
-        self.assertEqual(concurrency["group"], "${{ github.workflow }}")
-        # Without `queue: max` the group keeps one waiting run and cancels it when the next merge arrives.
-        self.assertEqual(concurrency["queue"], "max")
-        self.assertNotIn("cancel-in-progress", concurrency)
+    def test_the_builds_are_not_queued(self):
+        # A run takes about as long as the time between merges: queued builds would fall hours behind.
+        workflow = yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
+        self.assertNotIn("concurrency", workflow)
+        self.assertNotIn("concurrency", workflow["jobs"]["publish-gcp"])
 
-    def test_only_the_last_step_moves_a_latest_tag(self):
-        steps = _steps()
-        self.assertEqual(steps[-1]["name"], _LATEST_STEP)
-        for step in steps[:-1]:
+    def test_the_latest_job_runs_after_the_builds_one_at_a_time_and_none_is_cancelled(self):
+        job = _jobs()["latest"]
+        self.assertEqual(job["needs"], "publish-gcp")
+        # It runs after a failed build too, so the images that did publish still get there; not after a cancel.
+        self.assertIn("!cancelled()", job["if"])
+        self.assertIn("github.repository == 'gke-labs/kube-agents'", job["if"])
+        self.assertEqual(job["concurrency"]["group"], "${{ github.workflow }}-latest")
+        # Without `queue: max` the group keeps one waiting job and cancels it when the next arrives.
+        self.assertEqual(job["concurrency"]["queue"], "max")
+        self.assertNotIn("cancel-in-progress", job["concurrency"])
+
+    def test_the_build_job_moves_no_latest_tag_with_gcloud(self):
+        for step in _jobs()["publish-gcp"]["steps"]:
             self.assertNotIn("tags add", step.get("run", ""), step["name"])
-        self.assertIn("tags add", steps[-1]["run"])
 
-    def test_the_last_step_names_every_image_the_workflow_builds(self):
-        loop = re.search(r"for image in ([a-z0-9 -]+); do", _steps()[-1]["run"])
+    def test_the_latest_job_names_exactly_the_images_that_no_cloud_build_config_tags_latest(self):
+        loop = _LOOP_RE.search(_latest_script())
         self.assertIsNotNone(loop)
-        built = _built_images()
-        self.assertEqual(len(built), 7, sorted(built))
-        self.assertEqual(set(loop.group(1).split()), built)
+        sha_only = _sha_only_images()
+        self.assertEqual(sha_only, {"replay-proxy", "pubsub-platform", "gke-stockout-investigator"})
+        self.assertEqual(set(loop.group(1).split()), sha_only)
 
 
 class LatestStepTest(unittest.TestCase):
@@ -99,50 +114,58 @@ class LatestStepTest(unittest.TestCase):
             tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
         self.log = self.dir / "gcloud.log"
         self.existing = self.dir / "existing.txt"
-        self.script = _steps()[-1]["run"]
+        self.script = _latest_script()
+        self.images = _LOOP_RE.search(self.script).group(1).split()
         self.path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
 
-    def run_step(self, head, existing):
+    def run_step(self, head, existing, **extra):
         self.existing.write_text("".join(f"{_REGISTRY}/{name}\n" for name in existing), encoding="utf-8")
         self.log.write_text("", encoding="utf-8")
         environment = {
             "PATH": self.path,
             "GCP_REGISTRY": _REGISTRY,
             "GITHUB_SHA": _RUN_SHA,
+            "GITHUB_REPOSITORY": "gke-labs/kube-agents",
             "FAKE_HEAD": head,
             "FAKE_LOG": str(self.log),
             "FAKE_EXISTING": str(self.existing),
+            **extra,
         }
         completed = subprocess.run(["bash", "-c", self.script], env=environment, capture_output=True, text=True, check=False)
         moves = [line for line in self.log.read_text(encoding="utf-8").splitlines() if line.startswith("artifacts docker tags add")]
         return completed, moves
 
     def test_latest_points_at_the_head_of_main_and_not_at_the_run_commit(self):
-        images = sorted(_built_images())
-        completed, moves = self.run_step(_HEAD, [f"{name}:{_HEAD}" for name in images])
+        completed, moves = self.run_step(_HEAD, [f"{name}:{_HEAD}" for name in self.images] + [f"{name}:{_RUN_SHA}" for name in self.images])
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(moves, [f"artifacts docker tags add {_REGISTRY}/{name}:{_HEAD} {_REGISTRY}/{name}:latest" for name in re.search(r"for image in ([a-z0-9 -]+); do", self.script).group(1).split()])
+        self.assertEqual(moves, [f"artifacts docker tags add {_REGISTRY}/{name}:{_HEAD} {_REGISTRY}/{name}:latest" for name in self.images])
         self.assertNotIn(_RUN_SHA, "\n".join(moves))
 
     def test_an_image_the_head_does_not_have_yet_is_left_to_the_heads_own_run(self):
-        # A run that ends after a newer merge: the newer commit's run has built only kube-proxy so far.
-        completed, moves = self.run_step(_HEAD, [f"kube-proxy:{_HEAD}", f"kube-proxy:{_RUN_SHA}", f"replay-proxy:{_RUN_SHA}"])
+        # A run that ends after a newer merge whose own run has published only replay-proxy so far.
+        completed, moves = self.run_step(_HEAD, [f"replay-proxy:{_HEAD}", f"pubsub-platform:{_RUN_SHA}"])
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(moves, [f"artifacts docker tags add {_REGISTRY}/kube-proxy:{_HEAD} {_REGISTRY}/kube-proxy:latest"])
-        self.assertIn(f"replay-proxy: no image for {_HEAD} yet, so its own run moves latest.", completed.stdout)
+        self.assertEqual(moves, [f"artifacts docker tags add {_REGISTRY}/replay-proxy:{_HEAD} {_REGISTRY}/replay-proxy:latest"])
+        self.assertIn(f"pubsub-platform: no image for {_HEAD} yet, so its own run moves latest.", completed.stdout)
+
+    def test_a_lookup_error_other_than_not_found_fails_the_step_and_is_not_read_as_absent(self):
+        completed, moves = self.run_step(_HEAD, [], FAKE_DESCRIBE_ERROR="ERROR: PERMISSION_DENIED: the caller does not have permission")
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertEqual(moves, [])
+        self.assertIn("PERMISSION_DENIED", completed.stderr)
+        self.assertNotIn("its own run moves latest", completed.stdout)
 
     def test_a_head_that_cannot_be_read_moves_nothing_and_warns(self):
-        completed, moves = self.run_step("", [f"kube-proxy:{_HEAD}"])
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(moves, [])
-        self.assertIn("::warning title=latest tags::The head of main could not be read", completed.stdout)
+        for extra in ({"FAKE_GIT_FAILS": "1"}, {}):
+            completed, moves = self.run_step("", [f"replay-proxy:{_HEAD}"], **extra)
+            self.assertEqual(completed.returncode, 0, (extra, completed.stderr))
+            self.assertEqual(moves, [])
+            self.assertIn("::warning title=latest tags::The head of main could not be read", completed.stdout)
 
     def test_a_tag_move_that_fails_fails_the_step(self):
-        # The step does not hide a failed move: `set -e` ends it, and the run shows red.
-        failing = self.dir / "bin" / "gcloud"
-        failing.write_text(_FAKE_GCLOUD.rstrip().removesuffix("exit 0").rstrip() + '\necho "tags add failed" >&2\nexit 1\n', encoding="utf-8")
-        completed, _ = self.run_step(_HEAD, [f"kube-proxy:{_HEAD}"])
+        completed, _ = self.run_step(_HEAD, [f"replay-proxy:{_HEAD}"], FAKE_TAGS_FAIL="1")
         self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("ALREADY_EXISTS", completed.stderr)
 
 
 if __name__ == "__main__":
