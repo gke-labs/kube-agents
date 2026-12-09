@@ -1028,6 +1028,14 @@
 # own cluster.
 ./tasks/chat-answer-writes-a-table/task.yaml
 
+# A card the install refused for capacity is answered with the options its
+# reason gives and no promised retry (safe-throttling, #4760 R6; SOUL §2
+# step 5). Plants its own card through card_wake.py, blocked `capacity` with
+# the reason kanban_admission.capacity_reason writes; one front-door turn, no
+# card round trip, no fixture: +3 units at the 200s default. Runs on the
+# inject lane as chat-rate-limit-block-promises-no-retry does (#4004).
+./tasks/chat-capacity-block-names-alternatives/task.yaml
+
 # "/feedback <text>" is written up and shown for a yes before anything is
 # filed (docs/designs/chat-feedback-command.md): the Planning Agent's reply
 # carries the composed submission, the public-issue warning and a question,
