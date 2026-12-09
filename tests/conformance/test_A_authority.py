@@ -3726,6 +3726,43 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
                 )
                 self.assertTrue(grants, f"{user}: no literal grants read at all")
 
+    @staticmethod
+    def _go_code(source: str, name: str) -> str:
+        """A Go function's tokens, to its own closing brace, with line
+        comments dropped and whitespace collapsed, so gofmt's layout and the
+        comments don't matter."""
+        body = h.go_function_body(source, name)
+        end = body.find("\n}\n")
+        body = body if end == -1 else body[: end + 2]
+        return " ".join(re.sub(r"//[^\n]*", " ", body).split())
+
+    def test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject(self) -> None:
+        """A supervisor subject carries terminals and one thing besides: the
+        profile dispatcher's hold notice, a non-final `submitted` status from
+        DispatcherSession saying it holds the task queued (#4362). The
+        exception is the session and the state together. Without the session
+        condition, the gateway, or any writer the subject's grant reaches,
+        could post "queued" on a task it supervises; without the state, a
+        non-final `working` from the dispatcher would read as the task
+        running when no worker has it. The agreement admits a non-final there
+        only through this recognition."""
+        notice = self._go_code(h.text("a2a_lib_hold_notice"), "IsDispatcherHoldNotice")
+        self.assertEqual(
+            "func IsDispatcherHoldNotice(env *Envelope, s StatusUpdate) bool { return env != nil && "
+            "!s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted }",
+            notice,
+            "IsDispatcherHoldNotice is no longer exactly a non-final submitted status from "
+            "DispatcherSession; a supervisor subject would admit a non-final from another "
+            "writer or in another state",
+        )
+        agreement = self._go_code(h.text("a2a_lib_agreement"), "checkTaskAgreement")
+        self.assertIn(
+            "if !s.Final && !IsDispatcherHoldNotice(env, s) { return disagree(",
+            agreement,
+            "the subject agreement no longer refuses every non-final status on a supervisor "
+            "subject other than the dispatcher's hold notice",
+        )
+
     def test_A3_the_supervisor_subject_has_exactly_one_writer(self) -> None:
         """`…supervisor` is written by the supervisor and nobody else.
 
