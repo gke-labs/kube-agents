@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import json
 import re
+import string
 from typing import Any
 
 import cluster_metadata_scope
@@ -114,7 +115,13 @@ FILTER_TOKEN = re.compile(
     r"|(?P<minus>-)(?=[A-Za-z_(])"
     r"|(?P<word>[^\s()=:<>!~\"']+))"
 )
-FILTER_ESCAPE = "\\"
+# The only characters a filter may hold: letters, digits, space, and the
+# operators and punctuation of `key op value` terms (`*` for a value glob). No
+# quote and no backslash, which gcloud reads as an escape inside and outside
+# quotes: a filter is held to what this reader and gcloud read the same way.
+# No shipped call site passes a filter to these reads (ShippedCallSitesTest).
+# check_filter_characters applies it to the caller's filter.
+FILTER_CHARS = frozenset(string.ascii_letters + string.digits + " ._-:=~(),<>!*")
 FILTER_JOINS = frozenset({"AND", "OR"})
 FILTER_NOT = "NOT"
 
@@ -192,11 +199,7 @@ def _format(spec: str) -> tuple[str, list[str] | None]:
 def _filter_keys(text: str) -> list[str]:
     """Every key a filter tests, or the refusal for a filter whose shape isn't
     terms of `key op value` joined by AND, OR or nothing, in parentheses or not.
-    A bare word, which gcloud matches against every field, is refused, and so
-    is any backslash: gcloud reads it as an escape inside and outside quotes,
-    so a reader that doesn't could end a quote where gcloud doesn't."""
-    if FILTER_ESCAPE in text:
-        raise _refusal()
+    A bare word, which gcloud matches against every field, is refused."""
     tokens: list[tuple[str, str]] = []
     position = 0
     while position < len(text):
@@ -248,6 +251,19 @@ def _filter_keys(text: str) -> list[str]:
     if expect_term or depth:
         raise _refusal()
     return keys
+
+
+def check_filter_characters(argv: list[str]) -> None:
+    """Raise MetadataRefusal (RULE_NODE_METADATA_FORMAT) for a cluster or
+    node-pool read whose --filter holds a character outside FILTER_CHARS. The
+    route runs it on the caller's argv, before the broker adds its own scope
+    clause (cluster_metadata_scope), whose quoted names this set leaves out."""
+    read = _metadata_read(argv)
+    if read is None:
+        return
+    _, flags = read
+    if FILTER_FLAG in flags and not set(flags[FILTER_FLAG]) <= FILTER_CHARS:
+        raise _refusal()
 
 
 def check_argv(argv: list[str]) -> None:

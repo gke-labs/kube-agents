@@ -947,6 +947,15 @@ class ExecNodeMetadataTest(unittest.TestCase):
                 )
                 self.assertEqual(403, status, body)
                 self.assertEqual(container_metadata.RULE_NODE_METADATA_FORMAT, body["rule"])
+        # A filter with a quote or backslash, as the caller wrote it.
+        for role in self.ROLES:
+            with self.subTest(role=role, filter="quoted"):
+                status, body = self.exec_as(
+                    role, ["gcloud", "container", "clusters", "list", "--format=json",
+                           "--filter=name:(a\\') OR nodeConfig.metadata.k:v OR name:(\"'b\\\"\")"]
+                )
+                self.assertEqual(403, status, body)
+                self.assertEqual(container_metadata.RULE_NODE_METADATA_FORMAT, body["rule"])
 
     def test_stderr_carrying_the_answer_is_withheld(self):
         self.gcloud_that(f"printf '%s' 'ERROR: gcloud crashed: {self.VALUE}' >&2; exit 1")

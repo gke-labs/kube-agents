@@ -216,7 +216,7 @@ The broker runs these reads as JSON with its own projection, whatever format was
 
 Every format key must be a plain dotted name, with `[]` or `[<n>]` indexes. A JSON format runs as asked and is redacted. A YAML format, and a describe's default output, run as the same JSON. A `value`, `table` or `csv` format, and every filter, sort and flatten key, passes only when each key is one the shipped skills and scripts use, none of which holds node metadata: `name`, `status`, `location`, `currentMasterVersion`, `nodePools[].version` and the like.
 
-Any other key is refused with a pointer to `--format=json`, as are a filter word with no key, a filter with a backslash, any other format, and a bare `value`, `table` or `csv`. A list's default table passes. Output the broker can't parse, or that a cap or timeout cut, is withheld, as is stderr other than gcloud's error lines or its `Listed 0 items.` line.
+Any other key is refused with a pointer to `--format=json`, as are a filter word with no key, any other format, and a bare `value`, `table` or `csv`. A filter may hold only letters, digits, spaces and `. _ - : = ~ ( ) , < > ! *`, so a quote, a backslash or an index is refused. A list's default table passes. Output the broker can't parse, or that a cap or timeout cut, is withheld, as is stderr other than gcloud's error lines or its `Listed 0 items.` line.
 
 The same Logging clause keeps GKE audit entries only for cluster and node-pool deletes, node-pool resizes, and node-pool upgrade completions and rollbacks.
 

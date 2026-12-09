@@ -4965,6 +4965,7 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
         ):
             with self.subTest(extra=extra):
                 with self.assertRaises(h.instance_metadata.MetadataRefusal) as caught:
+                    cm.check_filter_characters(self.DESCRIBE + extra)
                     cm.check_argv(self.DESCRIBE + extra)
                 self.assertEqual(cm.RULE_NODE_METADATA_FORMAT, caught.exception.rule)
                 # The refusal says how to get the data, in one turn.
@@ -5053,6 +5054,12 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
         confined = source.index("confined = task_confinement.confine(argv, kubeconfig_context, principal.task_target)", forced)
         self.assertLess(forced, confined)
         self.assertEqual(1, source.count("container_metadata.forced_json("))
+        # A caller's filter is held to the filter characters before the scope
+        # clause, with its quoted names, is added to it.
+        characters = source.index("            container_metadata.check_filter_characters(argv)\n")
+        scoped = source.index("argv = cluster_metadata_scope.scoped_listing_argv(argv, exclusions)")
+        self.assertLess(characters, scoped)
+        self.assertNotIn("principal.role", source[characters - 300:characters])
         # The gke relay redacts for every caller: no role test in its branch.
         mcp = source.index("            and container_metadata.mcp_tool(server_name, message) is not None\n")
         redacted = source.index("node_redacted = container_metadata.redact_mcp_reply(reply_body)", mcp)

@@ -20262,6 +20262,15 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        # A GKE cluster or node-pool read's --filter, as the caller wrote it,
+        # holds only the characters this broker and gcloud read alike, for
+        # every caller (container_metadata.check_filter_characters). It runs
+        # before the scope clause below is added to the filter.
+        try:
+            container_metadata.check_filter_characters(argv)
+        except instance_metadata.MetadataRefusal as exc:
+            self._refuse_instance_metadata(exc, request_id, audit, count)
+            return
         # A `logging read` filter gets the clause that drops the install's
         # excluded clusters' entries, for every caller, before confinement and
         # policy read it, so each judges the command that will run

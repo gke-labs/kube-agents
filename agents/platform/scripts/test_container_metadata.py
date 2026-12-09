@@ -122,6 +122,13 @@ class CheckArgvTest(unittest.TestCase):
             with self.subTest(fmt=fmt):
                 self.assertEqual(RULE_NODE_METADATA_FORMAT, refused(LIST + [f"--format={fmt}"]))
 
+    def test_a_quoted_or_indexed_filter_is_refused(self):
+        # Outside FILTER_CHARS: use --format=json and filter the JSON instead.
+        for text in ('name="a b"', "name='a'", "nodePools[].version:1.33*"):
+            with self.subTest(text=text):
+                with self.assertRaises(instance_metadata.MetadataRefusal):
+                    container_metadata.check_filter_characters(DESCRIBE + [f"--filter={text}"])
+
     def test_a_filter_on_keys_that_miss_metadata_passes(self):
         for text in (
             "name=foo",
@@ -130,10 +137,8 @@ class CheckArgvTest(unittest.TestCase):
             "NOT status=STOPPING",
             "-status=STOPPING",
             "(name=a OR name=b) AND location:us-*",
-            'name="a b"',
             "currentMasterVersion>=1.30",
             "name:(a b c)",
-            "nodePools[].version:1.33*",
             "resourceLabels:prod",
         ):
             with self.subTest(text=text):
@@ -218,6 +223,20 @@ class ShippedCallSitesTest(unittest.TestCase):
     reads passes check_argv, so a call site with a key off ALLOWED_KEYS fails
     here and the key is added on purpose."""
 
+
+    def test_every_shipped_filter_is_held_to_the_filter_characters(self):
+        filters = [value for *_, flag, value in shipped_call_sites() if flag == "--filter"]
+        for value in filters:
+            with self.subTest(value=value):
+                self.assertLessEqual(set(value), container_metadata.FILTER_CHARS)
+        # A quote, a backslash or any other character gcloud's filter grammar
+        # gives a meaning to is refused, wherever it sits.
+        for character in "\"'\\`$^[]{};|&#%@?/+\t\n":
+            with self.subTest(character=character):
+                self.assertNotIn(character, container_metadata.FILTER_CHARS)
+                with self.assertRaises(instance_metadata.MetadataRefusal):
+                    container_metadata.check_filter_characters(DESCRIBE + [f"--filter=name=a{character}b"])
+        check_argv(DESCRIBE + ["--filter=name:prod* AND status=RUNNING"])
     def test_every_shipped_call_site_passes(self):
         sites = shipped_call_sites()
         # A scan that finds nothing proves nothing.

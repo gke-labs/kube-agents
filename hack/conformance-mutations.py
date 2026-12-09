@@ -5584,12 +5584,20 @@ Mutation(
         "relay a gke error status's body unread",
     ),
     Mutation(
-        'A3-node-metadata-filter-escape-read',
+        'A3-node-metadata-filter-charset-unchecked',
         'agents/platform/scripts/container_metadata.py',
-        ('    if FILTER_ESCAPE in text:\n        raise _refusal()\n',
+        ('    if FILTER_FLAG in flags and not set(flags[FILTER_FLAG]) <= FILTER_CHARS:\n        raise _refusal()\n',
          ''),
         'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
-        'read a filter with a backslash, which gcloud unescapes where this reader may not',
+        'read a filter with a quote or backslash, which gcloud unescapes where this reader may not',
+    ),
+    Mutation(
+        'A3-node-metadata-filter-characters-unasked',
+        'agents/platform/scripts/credential_proxy.py',
+        ('            container_metadata.check_filter_characters(argv)\n',
+         '            pass\n'),
+        'test_A3_the_routes_ask_the_node_metadata_rules_for_every_caller',
+        "run a caller's filter with a quote or backslash",
     ),
     Mutation(
         'A3-node-metadata-repeated-key-read',
