@@ -2845,7 +2845,7 @@ def grade_case(
                 f"{len(reps)} repetition(s) were recorded as infrastructure; "
                 f"repetition 1: {reps[0].reason}",
             )
-        if len(dependent) == len(reps):
+        if reps and len(dependent) == len(reps):
             return verdict(
                 Rung.INFRA,
                 False,

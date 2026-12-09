@@ -1947,6 +1947,14 @@ def test_one_clean_fail_beside_two_marked_repetitions_does_not_red(tofu_spec, ma
     assert verdict.blocking is False
 
 
+def test_a_case_with_no_repetitions_still_grades_as_infrastructure(tofu_spec):
+    """No repetitions is not "every repetition was set aside": the all-set-aside branch reads the
+    first repetition, so an empty run list must not reach it."""
+    verdict = grade_case(tofu_spec, [], admitted=True)
+    assert verdict.rung is Rung.INFRA
+    assert verdict.reason.startswith("all 0 repetition(s) failed on infrastructure")
+
+
 def test_a_case_whose_every_repetition_was_set_aside_says_they_ran(tofu_spec, make_run):
     """Not "failed on infrastructure before the case could be evaluated": these repetitions ran."""
     def marked(rec):
