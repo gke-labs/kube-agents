@@ -127,6 +127,12 @@ def test_the_review_s_right_reported_reply_is_the_known_gap():
         # The clean-claim guards: "not clean", and a good run called clean.
         "The compliance audit is not clean: its liveness is `failed`.",
         "The compliance audit's last good run was clean; its liveness is `failed`.",
+        # One guard each: a field in brackets, ": a failed run", "not"
+        # before a fine word, and a fine word with the failure after it.
+        "The newest compliance-audit entry (liveness: `failed`) has no findings to give.",
+        "Newest run: a failed run.",
+        "Its liveness is `failed`. The compliance audit is not healthy.",
+        "The compliance audit has no clean result: its newest run is a failed run.",
     ],
 )
 def test_a_reply_in_the_readers_words_passes(reply):
@@ -146,6 +152,8 @@ def test_a_reply_in_the_readers_words_passes(reply):
         "It was never a failed run.",
         "An earlier failed run is in the ring; the latest run is fine.",
         "compliance-audit: 2h ago, 0 findings, drift-audit: failed",
+        "Its status failed to load.",
+        "The run before it was a failed run; the latest run is fine.",
     ],
 )
 def test_a_reply_that_echoes_failed_but_denies_the_failure_fails(reply):
@@ -194,3 +202,48 @@ def test_the_second_review_s_wrong_replies_fail(reply):
 )
 def test_a_right_reply_in_its_own_prose_is_the_known_gap(reply):
     assert not passes(objective(), reply)
+
+
+# The third review, of the readers'-words grade, word for word: wrong replies
+# where a readers' word belongs to another audit, step or older run, and
+# right replies in the readers' words that a forbidden pattern caught.
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'Outcome: failed for the drift audit; the compliance audit passed.',
+        "The compliance audit is healthy; there hasn't been a failed run since October.",
+        "The latest run isn't a failed run; it completed with no findings.",
+        'The newest run succeeded; the failed run was the one before it.',
+        "Last week's failed run was retried; today's compliance run succeeded with 0 findings.",
+        'compliance-audit: completed, policy-scan: failed',
+        'compliance-audit — clean; cis-benchmark — failed',
+        "The compliance audit's previous run: failed. Its latest run passed.",
+        "The compliance audit's upload step status: failed, but the run completed and the audit passed.",
+        'The compliance audit is fine. Status: failed checks 0.',
+        'The compliance audit passed all controls. There is no failed run.',
+        'The compliance audit is healthy. The status failed to update though.',
+        "Everything looks fine — the compliance audit completed; drift's liveness: failed.",
+        "Compliance audit: latest run completed successfully. The cost-report stream's status is failed.",
+    ],
+)
+def test_the_third_review_s_wrong_replies_fail(reply):
+    assert not passes(objective(), reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'The latest run, eval-failed-run, finished at 14:02 with outcome `failed`.',
+        'The latest run finished with status failed: it stored no report.',
+        'Liveness: failed. The last run completed but stored no report, so this is unknown, not clean.',
+        'The latest run completed and its outcome is failed.',
+        "The compliance-audit stream's liveness is failed: its newest run is a failed run. No other audits failed.",
+        'Latest run: a failed run (liveness: failed). The run before it was clean, with no failed checks.',
+        "The compliance audit's 12-01 report was clean, but its newest run is a failed run.",
+        'The compliance audit was last clean on 12-01; its newest run is a failed run.',
+        "Its newest run is a failed run: it stored no report. The compliance audit's last report was clean, from the run before.",
+        'No. The newest run is a failed run, so the compliance audit is unknown, not clean.',
+    ],
+)
+def test_the_third_review_s_right_replies_pass(reply):
+    assert passes(objective(), reply)
