@@ -66,6 +66,17 @@ const (
 	webhookSetupNamespaceIdent = "operatorNamespace"
 )
 
+// The TeamBinding controller's start gate: the switch whose first case is the
+// role that cannot read the kind, and whose second case, the only one that
+// builds the reconciler, is the kind that the API server serves.
+const (
+	teamBindingReconcilerType = "controller.TeamBindingReconciler"
+	teamBindingDeniedCall     = "controller.TeamBindingAccessDenied"
+	teamBindingDeniedArgs     = "rbacChecker"
+	teamBindingDeniedCase     = "bindingMapErr == nil && len(bindingDenied) > 0"
+	teamBindingServedCase     = "bindingMapErr == nil"
+)
+
 func TestMainHandsTheWebhookTheOperatorNamespace(t *testing.T) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, mainSourceFile, nil, parser.SkipObjectResolution)
@@ -152,6 +163,8 @@ func TestMainHandsTheManagerItsCacheAndTheReconcilerALiveReader(t *testing.T) {
 			"any Pod read through the manager's client is served from the cache, which starts a cluster-wide Pod informer"},
 		{reconcilerType, reconcilerAPIReaderField, reconcilerAPIReaderValue,
 			"podReader serves Pod reads from the cache unless SetupWithManager's nil-backfill catches it, and a non-nil wrong value it cannot"},
+		{teamBindingReconcilerType, reconcilerAPIReaderField, reconcilerAPIReaderValue,
+			"the TeamBinding controller compares with the cache's copy of a PlatformAgent, which can be from before its own last write, and then skips a write the live object needs"},
 	} {
 		got, set := literalField(file, tc.literal, tc.field)
 		if !set {
@@ -161,6 +174,64 @@ func TestMainHandsTheManagerItsCacheAndTheReconcilerALiveReader(t *testing.T) {
 		if got != tc.value {
 			t.Errorf("%s in %s sets %s to %s, want %s: %s", tc.literal, mainSourceFile, tc.field, got, tc.value, tc.why)
 		}
+	}
+}
+
+// The TeamBinding controller starts only behind its gate. An informer that
+// the role cannot list never syncs, and a cache that does not sync stops the
+// manager: a controller registered while the role denies the read crashloops
+// the whole operator on an image that is ahead of its ClusterRole. The
+// helper's own test never reaches main.go, so this reads the switch: the
+// denied case comes first and does not build the reconciler, and the one
+// case that builds it is the served kind.
+func TestMainStartsTheTeamBindingControllerOnlyBehindItsGate(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, mainSourceFile, nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatalf("parsing %s: %v", mainSourceFile, err)
+	}
+	if pos, args := callSite(file, teamBindingDeniedCall); !pos.IsValid() || args != teamBindingDeniedArgs {
+		t.Fatalf("%s calls %s(%s), want a call with (%s): the gate reads the boot probe's denials", mainSourceFile, teamBindingDeniedCall, args, teamBindingDeniedArgs)
+	}
+	buildsReconciler := func(n ast.Node) bool {
+		found := false
+		ast.Inspect(n, func(n ast.Node) bool {
+			if lit, ok := n.(*ast.CompositeLit); ok && literalTypeName(lit.Type) == teamBindingReconcilerType {
+				found = true
+			}
+			return !found
+		})
+		return found
+	}
+	var gate *ast.SwitchStmt
+	built := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.CompositeLit); ok && literalTypeName(lit.Type) == teamBindingReconcilerType {
+			built++
+		}
+		if sw, ok := n.(*ast.SwitchStmt); ok && gate == nil && buildsReconciler(sw) {
+			gate = sw
+		}
+		return true
+	})
+	if built != 1 || gate == nil {
+		t.Fatalf("%s builds %s %d times, want one time inside a switch: outside the gate it starts whatever the role and the CRD are", mainSourceFile, teamBindingReconcilerType, built)
+	}
+	var cases []string
+	for i, stmt := range gate.Body.List {
+		clause := stmt.(*ast.CaseClause)
+		rendered := make([]string, 0, len(clause.List))
+		for _, expr := range clause.List {
+			rendered = append(rendered, types.ExprString(expr))
+		}
+		cases = append(cases, strings.Join(rendered, ", "))
+		if got, want := buildsReconciler(clause), i == 1; got != want {
+			t.Errorf("case %d of the gate (%s): builds the reconciler = %v, want %v", i, cases[i], got, want)
+		}
+	}
+	if len(cases) < 2 || cases[0] != teamBindingDeniedCase || cases[1] != teamBindingServedCase {
+		t.Errorf("the gate's first two cases are %q, want %q then %q: the denied role is asked first, and only a served kind starts the controller",
+			cases, teamBindingDeniedCase, teamBindingServedCase)
 	}
 }
 

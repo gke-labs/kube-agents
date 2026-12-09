@@ -4486,21 +4486,40 @@ class A4DelegationAttenuates(unittest.TestCase):
         publisher's Role (buildScopePublisherRole), rendered only while its
         Job may run, and the dispatcher roles; no golden carries either.
         """
-        def reaches_tiers(rule: dict) -> set[str]:
-            """The tier resources a rule reaches, wildcards included."""
+        self._assert_only_the_operator_reaches(
+            "tiers", {"tiers": {"get", "list", "watch"}, "tiers/status": {"get", "update", "patch"}})
+
+    def test_A4_the_operator_only_reads_teambindings(self) -> None:
+        """A binding gives a team its namespaces: whoever writes one sets that bound.
+
+        The operator is no writer of a TeamBinding (#3009): it reads the
+        bindings and reports a refused one on the PlatformAgent. So the same
+        three points hold as for tiers, with the operator's verbs on
+        `teambindings` being get, list and watch, and no verb on a
+        subresource of the kind. The roles read, and the ones not covered,
+        are those of the tiers test above.
+        """
+        self._assert_only_the_operator_reaches("teambindings", {"teambindings": {"get", "list", "watch"}})
+
+    def _assert_only_the_operator_reaches(self, plural: str, want: dict[str, set[str]]) -> None:
+        """No product role reaches the resource `plural`, the operator's RBAC
+        has exactly `want` on it, and no role that reaches it aggregates into
+        a default role."""
+        def reaches_kind(rule: dict) -> set[str]:
+            """The resources of `plural` a rule reaches, wildcards included."""
             groups = set(rule.get("apiGroups") or [])
             if not groups & {"kubeagents.x-k8s.io", "*"}:
                 return set()
             out = set()
             for resource in rule.get("resources") or []:
                 if resource == "*":
-                    out |= {"tiers", "tiers/status"}
-                elif resource == "tiers" or resource.startswith("tiers/"):
+                    out |= {plural, f"{plural}/status"}
+                elif resource == plural or resource.startswith(f"{plural}/"):
                     out.add(resource)
                 elif resource.startswith("*/"):
                     # RBAC matches `*/<sub>` against that subresource of every
                     # resource in the group: `*/finalizers` is tiers/finalizers.
-                    out.add("tiers/" + resource[2:])
+                    out.add(f"{plural}/" + resource[2:])
             return out
 
         def rules_of(where: str, role: dict) -> list:
@@ -4557,13 +4576,12 @@ class A4DelegationAttenuates(unittest.TestCase):
             for rule in rules_of(f"{name}: {role['metadata']['name']}", role):
                 checked += 1
                 with self.subTest(source=name, role=role["metadata"]["name"], rule=rule):
-                    self.assertFalse(reaches_tiers(rule), "a product role reaches tiers")
+                    self.assertFalse(reaches_kind(rule), f"a product role reaches {plural}")
         self.assertGreater(checked, 0, "no product role was read; the goldens or the chart moved")
 
         # Each delivery path read whole: the chart's operator-rbac.yaml carries
         # the leader-election Role beside the ClusterRole, so the kustomize
         # side reads both of the files config/rbac/kustomization.yaml ships.
-        want = {"tiers": {"get", "list", "watch"}, "tiers/status": {"get", "update", "patch"}}
         for source, documents in (("kustomize", h.yaml_documents("operator_clusterrole")
                                    + h.yaml_documents("operator_leader_election_role")),
                                   ("chart_operator_rbac", h.helm_documents("chart_operator_rbac"))):
@@ -4571,13 +4589,13 @@ class A4DelegationAttenuates(unittest.TestCase):
             for kind in ("Role", "ClusterRole"):
                 for role in h.objects_of_kind(documents, kind):
                     for rule in rules_of(source, role):
-                        for resource in reaches_tiers(rule):
+                        for resource in reaches_kind(rule):
                             got.setdefault(resource, set()).update(rule.get("verbs") or [])
             with self.subTest(source=source):
-                self.assertEqual(got, want, f"{source}: the operator's verbs on tiers")
+                self.assertEqual(got, want, f"{source}: the operator's verbs on {plural}")
 
         # A document carrying an aggregate-to label is parsed and its rules put
-        # through reaches_tiers: a wildcard resource never spells `tiers`, so a
+        # through reaches_kind: a wildcard resource never spells `tiers`, so a
         # text search for the word passes the role that matters most.
         aggregating = re.compile(r"rbac\.authorization\.k8s\.io/aggregate-to-(admin|edit|view)")
         roots = [h.REPO_ROOT / "charts/kube-agents/templates", h.REPO_ROOT / "k8s-operator/config"]
@@ -4595,8 +4613,8 @@ class A4DelegationAttenuates(unittest.TestCase):
                                 for rule in rules_of(where, role):
                                     with self.subTest(path=where, rule=rule):
                                         self.assertFalse(
-                                            reaches_tiers(rule),
-                                            "a role reaching tiers aggregates into admin, edit or view",
+                                            reaches_kind(rule),
+                                            f"a role reaching {plural} aggregates into admin, edit or view",
                                         )
         self.assertGreater(scanned, 0)
 

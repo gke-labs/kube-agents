@@ -260,6 +260,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "`status: True`, `Reason: StorageClassCannotExpand`. The message names each blocked claim, its current request, the size asked for, and why the class cannot expand it. Not `Degraded`: the agent runs on the smaller volume. Written on whichever status the pass ends on, `Ready` or `Degraded`, and removed once the claims can grow or the size no longer asks for more. After an operator restart it is left as it stands until the next pass reads the claims. Set `allowVolumeExpansion: true` on the class to clear it. The agent's claim, when it is below that size and will not grow (its class cannot expand it, or this PlatformAgent does not control it), also gets one `DataVolumeUndersized` Warning Event per state.",
 	},
 	{
+		Type:    teamBindingsConditionType,
+		Written: "While the operator refuses a `TeamBinding` of the PlatformAgent's namespace",
+		Meaning: "`status: False`, `Reason: BindingsRefused`. The message names the bindings that the operator refuses, up to 100 of them with a count of the rest, and the cause: the binding lists the PlatformAgent's own namespace as a namespace of a team. Not `Degraded`: `Ready` is unaffected. Remove that namespace from the binding; the condition is removed once no binding is refused. An operator that starts with the `TeamBinding` CRD absent, or with a role that can't read bindings, reads none and leaves a condition from before as it was. The operator writes nothing to a `TeamBinding`.",
+	},
+	{
 		Type:    externalModelEgressConditionType,
 		Written: "Only while the resolved Google Cloud universe domain is not `googleapis.com` and `status.inference.provider` is an external SaaS provider (any provider other than `openai_compatible`, `vertex_ai`, `hosted_vllm`, `vllm`, `ollama`, or `custom`)",
 		Meaning: "`status: True`, `Reason: ExternalSaaSProviderInCustomUniverse`. Prompts, cluster telemetry excerpts, and tool results leave the sovereign or partner universe boundary to reach the external model provider. Not `Degraded`: `Ready` is unaffected, since an operator may authorize external model egress deliberately. Switch LiteLLM to an in-universe endpoint (`openai_compatible` or `vertex_ai` with `platformAgent.harness.universeDomain` set on the chart) to clear it.",

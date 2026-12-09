@@ -477,6 +477,27 @@ func main() {
 		os.Exit(1)
 	}
 
+	// The TeamBinding reconciler, gated as the Tier one is: one look at
+	// startup. With the CRD or the role absent it does not run, it writes no
+	// condition, and a restart is what starts it.
+	bindingGVK := agentv1alpha1.GroupVersion.WithKind("TeamBinding")
+	_, bindingMapErr := mgr.GetRESTMapper().RESTMapping(bindingGVK.GroupKind(), bindingGVK.Version)
+	bindingDenied := controller.TeamBindingAccessDenied(rbacChecker)
+	switch {
+	case bindingMapErr == nil && len(bindingDenied) > 0:
+		setupLog.Error(nil, "The operator's role cannot read TeamBindings; skipping the TeamBinding controller. Restart the operator after applying the current ClusterRole.", "denied", bindingDenied)
+	case bindingMapErr == nil:
+		if err := (&controller.TeamBindingReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), APIReader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to create controller", "controller", "teambinding")
+			os.Exit(1)
+		}
+	case meta.IsNoMatchError(bindingMapErr):
+		setupLog.Info("TeamBinding CRD is not installed on cluster; skipping the TeamBinding controller. Restart the operator after installing the CRD to enable it.")
+	default:
+		setupLog.Error(bindingMapErr, "Failed to discover the TeamBinding kind")
+		os.Exit(1)
+	}
+
 	// The AgentSchedule reconciler (#5617), on unless A2A_AGENT_SCHEDULES is
 	// "false", and gated as the Tier one is: a missing CRD or
 	// a role that can't read schedules skips it rather than crashlooping. It

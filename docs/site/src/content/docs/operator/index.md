@@ -31,7 +31,7 @@ Custom resources in the `kubeagents.x-k8s.io/v1alpha1` API group:
 - **`AgentProfile`** — declares one kind of A2A agent pod; the operator renders its ServiceAccount, bus identity and agent card. See [AgentProfile CRD](/kube-agents/operator/agentprofile-crd/).
 - **`Tier`** — names what a task may do at a tier. The operator renders every `Tier` into the tiers file the capability verifier, the gateway and the auth callout load, and an `AgentProfile` lists the tiers it runs at in `allowedTiers`; the PlatformAgent's `spec.tiers.membership` maps people to them. See [Tier CRD](/kube-agents/operator/tier-crd/).
 - **`AgentSchedule`** — runs a prompt, or a built-in schedule's helper script, on an `AgentProfile` on a cron schedule, each run an `Unattended` task. On by default (`operator.agentSchedules.enabled`); the one built-in schedule, the compliance-audit canary, renders only where the fleet-audit profile is enabled, and a user schedule doesn't fire yet. See [AgentSchedule CRD](/kube-agents/operator/agentschedule-crd/).
-- **`TeamBinding`** — lists the people of a team, and the team's namespaces on its clusters. Nothing reads it yet. See [TeamBinding CRD](/kube-agents/operator/teambinding-crd/).
+- **`TeamBinding`** — lists the people of a team, and the team's namespaces on its clusters. The operator reads it and reports a binding that it refuses; no task uses it yet. See [TeamBinding CRD](/kube-agents/operator/teambinding-crd/).
 
 The controller reconciles a `PlatformAgent` into:
 

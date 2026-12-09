@@ -136,6 +136,7 @@ rules:
     resources:
       - agentplugins
       - agentschedules
+      - teambindings
       - tiers
     verbs:
       - get
