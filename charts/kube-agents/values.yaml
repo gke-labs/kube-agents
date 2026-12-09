@@ -724,8 +724,8 @@ litellm:
   # a pseudonymised identifier is one the agent can no longer act on.
   redaction:
     # Unset (the default) is on; false turns it off. Left unset here so the
-    # chart can tell the default from an explicit true, which keeps the
-    # pre-#8467 IP default (see ip.action below).
+    # chart can tell the default from an explicit true: an explicit true with
+    # ip.action unset keeps IP pseudonymisation as before (see ip.action).
     # enabled: true
     # IPv4 and IPv6 literals. Unset action is "off" when enabled is unset and
     # "pseudonym" when enabled is set true explicitly; an explicit action

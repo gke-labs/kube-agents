@@ -290,7 +290,7 @@ On a hand-driven Terraform apply, set `extra_helm_values` in `terraform.tfvars` 
 
 ### Hiding IP addresses from the model provider
 
-The gateway redacts credentials and e-mail addresses (other than service-account principals) in every request it sends the model provider, by default. IP addresses are left alone, because an address the model can't read is one the agent can't act on. Unset means off, but an install that sets `LITELLM_REDACTION_ENABLED=true` explicitly keeps IP pseudonymisation unless it sets an action. To hide them too, set an IP action in `install.env` and re-run `upgrade.sh`:
+The gateway redacts credentials and e-mail addresses (other than service-account principals) in every request it sends the model provider, by default. IP addresses are left alone, because an address the model can't read is one the agent can't act on. With no IP action set, an install that sets `LITELLM_REDACTION_ENABLED=true` explicitly keeps IP pseudonymisation as before; only the default, the value left empty, leaves IPs alone. An explicit IP action always wins. To hide them too, set an IP action in `install.env` and re-run `upgrade.sh`:
 
 ```bash
 # pseudonym: each address becomes a stable [ip:<12 hex>] token. mask: each becomes [REDACTED_IP].
