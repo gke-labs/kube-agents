@@ -5090,6 +5090,25 @@ def check_drift_audit_ingress(project_id: str) -> CheckResult:
         passed = False
         _drift(details, findings, finding_id, observed, repair)
 
+    def read_policy(cmd: List[str], what: str) -> Tuple[Optional[dict], bool]:
+        """(policy, read) for a resource the list just showed. Unlike a list,
+        a failed or empty answer here is not absence: the resource exists, so
+        anything but a JSON object is the grants unverified."""
+        rc, out, err = run_cmd(cmd)
+        if rc != 0:
+            reason = _unread_reason(err) or (err or "").strip()[:DRIFT_INGRESS_ERR_EXCERPT] or NO_OUTPUT_REASON
+            warnings.append(Unread(f"Could not read {what} in {project_id}: {reason}"))
+            return None, False
+        try:
+            parsed = json.loads(out or "null")
+        except ValueError as exc:
+            warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no JSON ({exc})"))
+            return None, False
+        if not isinstance(parsed, dict):
+            warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no policy"))
+            return None, False
+        return parsed, True
+
     def members_of(policy: object, role: str) -> set:
         return {
             member
@@ -5142,7 +5161,7 @@ def check_drift_audit_ingress(project_id: str) -> CheckResult:
     # already names the repair, which makes the grants too.
     topic_grants_checked = topics_checked and not topic_present
     if topic_present:
-        policy, topic_grants_checked = read(
+        policy, topic_grants_checked = read_policy(
             ["gcloud", "pubsub", "topics", "get-iam-policy", topic_path, "--format=json"], f"topic {DRIFT_INGRESS_TOPIC}'s IAM policy"
         )
         if topic_grants_checked:
@@ -5173,7 +5192,7 @@ def check_drift_audit_ingress(project_id: str) -> CheckResult:
 
     detector_checked = subs_checked and not sub_ok
     if sub_ok:
-        policy, detector_checked = read(
+        policy, detector_checked = read_policy(
             ["gcloud", "pubsub", "subscriptions", "get-iam-policy", sub_path, "--format=json"], f"subscription {DRIFT_INGRESS_SUBSCRIPTION}'s IAM policy"
         )
         if detector_checked:

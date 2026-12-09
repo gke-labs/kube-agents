@@ -7634,6 +7634,28 @@ class DriftAuditIngressTest(unittest.TestCase):
         self.assertIn("the topic's publish grants", unchecked)
         self.assertIn("the detector's grants", unchecked)
 
+    def test_a_policy_read_that_fails_otherwise_is_unverified_not_missing(self):
+        """The resource was just listed, so a policy read that fails for another
+        reason, or answers nothing, is the grants unverified, never all missing."""
+        for label, errors in (
+            ("invalid argument", {"get-iam-policy": "ERROR: (gcloud.pubsub.topics.get-iam-policy) INVALID_ARGUMENT: bad request"}),
+            ("not found", {"get-iam-policy": "ERROR: (gcloud.pubsub.topics.get-iam-policy) NOT_FOUND: Resource not found"}),
+        ):
+            with self.subTest(label):
+                result = self.check(errors=errors)
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(result.findings, [])
+                self.assertIn("the detector's grants", result.message.split("verified;")[-1])
+        for out in ("", "null"):
+            with self.subTest(empty=out):
+                base = self.answers()
+                def run(cmd, *args, **kwargs):
+                    return (0, out, "") if "get-iam-policy" in cmd else base(cmd, *args, **kwargs)
+                with mock.patch.object(checker, "run_cmd", side_effect=run):
+                    result = checker.check_drift_audit_ingress(self.PROJECT)
+                self.assertTrue(result.passed, result.details)
+                self.assertEqual(result.findings, [])
+
     def test_every_read_refused_is_not_checked(self):
         result = self.check(refuse=("pubsub", "logging"))
         self.assertEqual((result.passed, result.read, result.message), (True, False, "Not checked"))
