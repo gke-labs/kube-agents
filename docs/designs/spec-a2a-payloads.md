@@ -837,7 +837,10 @@ from what the client or the parent task asked. They never ride the authority blo
 builds the verifier's resource from them (`project/<p>/location/<l>/cluster/<c>`) and passes each
 to the worker as `PROFILE_TASK_<NAME>`, or to a script-run task's script as `KA_PARAM_<NAME>`
 (`spec-profiles-dispatch.md`, #5622), whose name may be at most 32 characters. The verifier refuses a target outside the grant's scope,
-and that check is what makes these message fields authoritative.
+and that check is what makes these message fields authoritative. A target with a `namespace/<n>`
+pair after its first pair, such as `project/<p>/location/<l>/cluster/<c>/namespace/<n>`, needs a
+grant with exactly that scope: a grant of the cluster does not admit it, so a task gets a namespace
+only when its grant names it. The dispatcher builds no such target today.
 
 The same object may carry `"changeRequested": true`: the requester asked for a change (a pull
 request) rather than an answer. Only the gateway may set it (it alone can publish a submission),

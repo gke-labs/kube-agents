@@ -860,6 +860,56 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         )
 
 
+class A3ANamespaceAskRunsOnlyUnderItsOwnGrant(unittest.TestCase):
+    """A3: an ask that names a namespace runs only under a grant with that scope (#3009).
+
+    A cluster's scope contains the scope of each namespace of that cluster
+    (`Scope.Contains` is a segment prefix rule), so the scope rule alone lets a
+    cluster grant admit an ask with the namespace segment
+    (docs/designs/profile-namespace-bound.md, "Release order and rollback").
+    The verifier admits profile.run on such a scope under a grant with exactly
+    that scope alone.
+    """
+
+    _code = A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn._code
+
+    def test_A3_a_scope_names_a_namespace_in_a_pair_after_its_first(self) -> None:
+        source = h.text("a2a_capability_entry")
+        self.assertEqual(
+            self._code(source, "(s Scope) HasNamespace"),
+            'func (s Scope) HasNamespace() bool { segs := strings.Split(string(s), "/") '
+            "for i := scopePairLen; i+1 < len(segs); i += scopePairLen { "
+            "if segs[i] == scopeNamespaceKind { return true } } return false }",
+            "Scope.HasNamespace no longer means a namespace pair after the first pair, so the rule "
+            "that reads it either misses an ask with a namespace or catches the install's own scope",
+        )
+        for constant in ('\tscopeNamespaceKind = "namespace"\n', "\tscopePairLen = 2\n"):
+            self.assertIn(
+                constant,
+                source,
+                "a constant that Scope.HasNamespace reads changed, so it looks for another kind "
+                "or at other segments",
+            )
+
+    def test_A3_profile_run_on_a_namespace_scope_needs_a_grant_of_that_scope(self) -> None:
+        code = self._code(h.text("a2a_capability_verb"), "PermitsProfileScript")
+        rule = code.find("if r.HasNamespace() && r != e.Scope { return false, refuse(")
+        self.assertNotEqual(
+            -1,
+            rule,
+            "PermitsProfileScript no longer refuses a scope with a namespace under a grant with "
+            "another scope, so a namespace can be minted under a cluster's grant",
+        )
+        downgrade = code.find("if claims.none() && !e.runClaims().none()")
+        self.assertNotEqual(-1, downgrade, "the downgrade permit of PermitsProfileScript changed its form")
+        self.assertLess(
+            rule,
+            downgrade,
+            "the namespace rule runs after the downgrade permit, which admits an ask with no run "
+            "claims under a cluster's grant that binds some",
+        )
+
+
 class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     """A3: a profile worker's cluster and project come from its signed task credential.
 

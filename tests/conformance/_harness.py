@@ -538,7 +538,9 @@ SOURCES: dict[str, Source] = {
          "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget("),
     ),
     # The capability verifier's profile.run answer and the scope kinds it
-    # reads: under a project's grant, that project's own scope alone (#6667).
+    # reads: under a project's grant, that project's own scope alone (#6667);
+    # a scope with a namespace below another resource, under a grant with
+    # exactly that scope alone (#3009).
     "a2a_capability_verb": Source(
         "a2a/capability/verb.go",
         ("func PermitsProfile(", "func PermitsProfileScript(", "func Permits("),
@@ -556,7 +558,7 @@ SOURCES: dict[str, Source] = {
     ),
     "a2a_capability_entry": Source(
         "a2a/capability/entry.go",
-        ("func (s Scope) IsProject() bool", "func (s Scope) Contains("),
+        ("func (s Scope) IsProject() bool", "func (s Scope) HasNamespace() bool", "func (s Scope) Contains("),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate
