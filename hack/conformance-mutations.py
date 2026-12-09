@@ -5584,6 +5584,14 @@ Mutation(
         "relay a gke error status's body unread",
     ),
     Mutation(
+        'A3-node-metadata-filter-escape-read',
+        'agents/platform/scripts/container_metadata.py',
+        ('    if FILTER_ESCAPE in text:\n        raise _refusal()\n',
+         ''),
+        'test_A3_a_format_filter_sort_or_flatten_reaching_node_metadata_is_refused',
+        'read a filter with a backslash, which gcloud unescapes where this reader may not',
+    ),
+    Mutation(
         'A3-node-metadata-repeated-key-read',
         'agents/platform/scripts/container_metadata.py',
         ('        if key in out:\n            raise ValueError(f"repeated key {key!r}")\n',

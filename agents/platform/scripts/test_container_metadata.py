@@ -444,7 +444,9 @@ class McpReplyTest(unittest.TestCase):
         yaml_text = "name: c\nnodeConfig:\n  metadata:\n    k: %s\n" % PLANTED
         for message in ({"result": {"content": [{"type": "text", "text": json.dumps({"cluster": yaml_text})}]}},
                         {"result": {"content": []}, "extra": {"metadata": {"k": PLANTED}}},
-                        {"result": {"isError": True, "content": [{"type": "text", "text": yaml_text}]}}):
+                        {"result": {"isError": True, "content": [{"type": "text", "text": yaml_text}]}},
+                        {"result": {"isError": True, "content": [{"type": "text", "text": "not found",
+                                                                   "_meta": {"metadata": {"k": PLANTED}}}]}}):
             with self.subTest(message=str(message)[:40]):
                 out = redact_mcp_reply(json.dumps(message).encode())
                 self.assertIsNotNone(out)

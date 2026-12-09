@@ -114,6 +114,7 @@ FILTER_TOKEN = re.compile(
     r"|(?P<minus>-)(?=[A-Za-z_(])"
     r"|(?P<word>[^\s()=:<>!~\"']+))"
 )
+FILTER_ESCAPE = "\\"
 FILTER_JOINS = frozenset({"AND", "OR"})
 FILTER_NOT = "NOT"
 
@@ -191,7 +192,11 @@ def _format(spec: str) -> tuple[str, list[str] | None]:
 def _filter_keys(text: str) -> list[str]:
     """Every key a filter tests, or the refusal for a filter whose shape isn't
     terms of `key op value` joined by AND, OR or nothing, in parentheses or not.
-    A bare word, which gcloud matches against every field, is refused."""
+    A bare word, which gcloud matches against every field, is refused, and so
+    is any backslash: gcloud reads it as an escape inside and outside quotes,
+    so a reader that doesn't could end a quote where gcloud doesn't."""
+    if FILTER_ESCAPE in text:
+        raise _refusal()
     tokens: list[tuple[str, str]] = []
     position = 0
     while position < len(text):
@@ -523,6 +528,11 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
                     content[index], total = dict(MCP_WITHHELD_ENTRY), total + 1
                     continue
                 return None
+            # The entry's other fields (annotations, _meta) are walked first,
+            # whatever its text turns out to be.
+            for field in [name for name in entry if name not in ("type", "text")]:
+                entry[field], count = redact_tree(entry[field])
+                total += count
             try:
                 document = json.loads(entry["text"], object_pairs_hook=_unique_keys)
             except ValueError:
@@ -535,10 +545,6 @@ def redact_mcp_reply(body: bytes) -> tuple[bytes, int] | None:
             redacted, count = redact_tree(document)
             if count:
                 entry["text"] = json.dumps(redacted, separators=(",", ":"), ensure_ascii=False)
-                total += count
-            # The entry's other fields (annotations, _meta) are walked too.
-            for field in [name for name in entry if name not in ("type", "text")]:
-                entry[field], count = redact_tree(entry[field])
                 total += count
     # structuredContent, and any other result field, is walked whole.
     for field in [name for name in result if name != MCP_CONTENT]:

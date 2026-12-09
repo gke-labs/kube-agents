@@ -4959,6 +4959,9 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
             # A listed key's words with an index out of place: not a plain key.
             ["--format=value(nodePools[][].name)"],
             ["--sort-by=nodePo[]ols[].name"],
+            # gcloud reads a backslash as an escape outside quotes too.
+            ["--filter=name:(a\\') OR nodeConfig.metadata.k:v OR name:(\"'b\\\"\")"],
+            ["--filter=name:a\\b"],
         ):
             with self.subTest(extra=extra):
                 with self.assertRaises(h.instance_metadata.MetadataRefusal) as caught:
@@ -5000,6 +5003,7 @@ class A3ClusterReadsReturnNoNodeMetadataValues(unittest.TestCase):
         # in a text entry's other fields, or beside the result.
         quoted = json.dumps(self.CLUSTER)
         for message in ({"result": {"content": []}, "extra": self.CLUSTER},
+                        {"result": {"isError": True, "content": [{"type": "text", "text": "not found", "_meta": self.CLUSTER}]}},
                         {"result": {"structuredContent": {"cluster": "nodeConfig:\n  metadata:\n    k: " + self.VALUE}}}):
             with self.subTest(quoted=str(message)[:40]):
                 out = cm.redact_mcp_reply(json.dumps(message).encode())
