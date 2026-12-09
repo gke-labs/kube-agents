@@ -155,12 +155,12 @@ func TestTheRenderedOperatorReachesTheDirectoryAndNothingElse(t *testing.T) {
 		}
 	}
 
-	// And the profile pod from the same render: its own events and its own
-	// tier's dispatch replies, never the directory or another pod's or
-	// tier's dispatch subjects.
+	// And the profile pod from the same render, on its pod connection: its
+	// own tier's dispatch replies, never a task subject, the directory or
+	// another pod's or tier's dispatch subjects.
 	pod, podViolations := h.connectAs(t, renderedAuditorPod, tokenRenderedAuditor)
 	checkPublish(t, pod, podViolations, map[string]bool{
-		lib.TaskEventsSubject(cardProfile, "t"):                                                    false,
+		lib.TaskEventsSubject(cardProfile, "t"):                                                    true,
 		lib.DispatchAcceptSubject(cardProfile, "read", renderedAuditorPod):                         false,
 		lib.DispatchLeaseSubject(cardProfile, "read", renderedAuditorPod):                          false,
 		lib.DispatchLeaseSubject(cardProfile, "unattended", renderedAuditorPod):                    true,

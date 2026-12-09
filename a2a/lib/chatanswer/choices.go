@@ -40,6 +40,15 @@ const (
 	clauseMask = '\x00'
 	// buttonTextMax is the presenter's BUTTON_TEXT_MAX.
 	buttonTextMax = 75
+	// heldStepTailMax is the longest tail heldStepTail holds, in bytes. A
+	// step line the presenter takes has a label of at most buttonTextMax runes,
+	// so this leaves room for a longer one that still comes off as a step, and
+	// it bounds the rescan of a line that never closes: the caller joins the
+	// tail to each new piece and scans it again, so an unbounded tail made a run
+	// of small deltas cost time quadratic in the line's length. A longer open
+	// line goes out as text, and if it later closes as a step line, progress
+	// shows it in two parts; a label that long is no button anyway (nextStep).
+	heldStepTailMax = 1024
 	// optionsMin and optionsMax are slack_moments' OPTIONS_MIN and
 	// OPTIONS_MAX (BUTTONS_PER_ROW).
 	optionsMin = 2
@@ -696,30 +705,63 @@ const stepLineOpen = "[next:"
 // heldStepTail is text cut before its last line when that line, trimmed on
 // the left, is or may still become a step line: a prefix of "[next:", a line
 // that opens with it and whose brackets are still open (bracketsOpen), or a
-// whole step line with any blank
-// lines after it. A harness
-// that streams prose in deltas can split a step line across two of them, and
-// each piece stripped on its own (visibleText) would let both halves
-// through; and a whole one is the answer's step only if nothing follows it,
-// which the next piece decides. The caller holds tail and puts it in front of
-// the next piece. Any other text comes back whole, with an empty tail.
+// whole step line with any blank lines after it. A harness that streams prose
+// in deltas can split a step line across two of them, and each piece stripped
+// on its own (visibleText) would let both halves through; and a whole one is
+// the answer's step only if nothing follows it, which the next piece decides.
+// The cut moves back over any step lines directly above that line
+// (stepLinesAbove), and the tail never grows past heldStepTailMax: an open
+// line longer than that isn't held at all. The caller holds tail and puts it
+// in front of the next piece. Any other text comes back whole, with an empty
+// tail.
 func heldStepTail(text string) (string, string) {
 	// A whole step line counts with any blank lines after it, which a delta
 	// can end on as well; an open one is open only while its line is.
 	body := strings.TrimRightFunc(text, isPySpace)
 	cut := strings.LastIndexByte(body, '\n') + 1
-	if body[cut:] != "" && stepShaped(body[cut:]) {
+	if len(text)-cut <= heldStepTailMax && body[cut:] != "" && stepShaped(body[cut:]) {
+		cut = stepLinesAbove(text, cut)
 		return text[:cut], text[cut:]
 	}
 	cut = strings.LastIndexByte(text, '\n') + 1
+	if len(text)-cut > heldStepTailMax {
+		return text, ""
+	}
 	last := strings.ToLower(strings.TrimLeftFunc(text[cut:], isPySpace))
 	if last == "" {
 		return text, ""
 	}
 	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && bracketsOpen(last)) {
+		cut = stepLinesAbove(text, cut)
 		return text[:cut], text[cut:]
 	}
 	return text, ""
+}
+
+// stepLinesAbove moves cut, the start of a held line, back over any whole
+// step lines and blank lines directly above it, so they're held with it.
+// Left in the head, a step line at its end comes off when the head is
+// published (visibleText), and it's lost from progress if the held line
+// then turns out not to end the answer. Blank lines move with it only when
+// a step line is above them, and the walk stops before the tail would pass
+// heldStepTailMax, so a long run of step lines isn't rescanned whole on
+// every piece.
+func stepLinesAbove(text string, cut int) int {
+	for at := cut; at > 0; {
+		start := strings.LastIndexByte(text[:at-1], '\n') + 1
+		if len(text)-start > heldStepTailMax {
+			return cut
+		}
+		line := text[start : at-1]
+		switch {
+		case stepShaped(line):
+			cut = start
+		case strings.TrimFunc(line, isPySpace) != "":
+			return cut
+		}
+		at = start
+	}
+	return cut
 }
 
 // bracketsOpen is whether line, read left to right, has its first "[" still

@@ -18,6 +18,8 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -1516,7 +1518,8 @@ func (s *fakeSpawner) SessionPodUID(_ context.Context, podName string) (string, 
 	}
 	uid, ok := s.uids[podName]
 	if !ok {
-		return "", fmt.Errorf("pods %q not found", podName)
+		// As the API answers: final, never a pod still starting.
+		return "", apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, podName)
 	}
 	return uid, nil
 }
