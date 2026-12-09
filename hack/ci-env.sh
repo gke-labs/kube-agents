@@ -68,7 +68,8 @@ readonly GATEWAY_LOG_MAX_BYTES=$((8 * 1024 * 1024))
 # collect_credential_proxy_evidence keeps two artifacts of every eval run,
 # green ones included: the broker's log tail (envoy-credential-proxy.log, the
 # name the failure dump always used) and one scrape of its Prometheus
-# listener (credential-proxy-metrics.prom). The log used to be taken by the
+# listener (credential-proxy-metrics.prom). It also hands that tail to
+# keep_credential_proxy_event_lines, which has an artifact of its own. The log used to be taken by the
 # failure dump alone, so a green run kept no record of the broker's admission
 # queue, and nothing in the job read the listener (the chart's PodMonitoring
 # and the operator's usage poller do, on an install that has them): the queue
@@ -112,6 +113,16 @@ readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX=200
 readonly CREDENTIAL_PROXY_RATE_LIMIT_BOUND_SECONDS=60
 readonly CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS=300
 readonly CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES=$((64 * 1024 * 1024))
+# The broker lines a run keeps whole, from each read of its log
+# (keep_credential_proxy_event_lines below says how): the artifact, the JSON
+# field that names a line's event and the one event kept, as the broker writes
+# them (PROFILE_WRITE_EVENT_FIELD and PROFILE_VCS_WRITE_EVENT in
+# agents/platform/scripts/credential_proxy.py), and the most lines the
+# artifact takes.
+readonly CREDENTIAL_PROXY_EVENT_LINES_ARTIFACT="credential-proxy-event-lines.jsonl"
+readonly CREDENTIAL_PROXY_EVENT_FIELD="event_type"
+readonly CREDENTIAL_PROXY_KEPT_EVENT="profile_vcs_write"
+readonly CREDENTIAL_PROXY_EVENT_LINES_MAX=5000
 
 # ─── LiteLLM log capture ─────────────────────────────────────────────────────
 # collect_litellm_log keeps the inference gateway's log as an artifact of
@@ -229,6 +240,51 @@ readonly A2A_DIAG_LOG_MAX_BYTES=$((4 * 1024 * 1024))
 # into hundreds of files. The operator renders under a dozen pods and the
 # gateway caps sessions at A2A_MAX_SESSIONS, so a healthy install is well under.
 readonly A2A_DIAG_MAX_PODS=40
+# AgentProfile workers run in their own namespace, the release namespace plus
+# this suffix (charts/kube-agents/templates/profiles-namespace.yaml; named
+# apart from hack/ci-deploy.sh's PROFILES_NAMESPACE_SUFFIX because ci-deploy.sh
+# sources this file and both are readonly). Every worker pod there carries the
+# profile's name under this label (lib.ProfileNameLabel), pool pod and Job pod
+# alike. A Job's pod is gone as soon as its task settles: the dispatcher
+# deletes the Job then (endJob, a2a/dispatch/job.go), and the Job's TTL
+# (jobTTL, a2a/dispatch/kubejobs.go) is only the fallback. So the exit dump
+# below finds the pool pods and little else, and the eval's lifetime watch
+# streams each worker pod's log while it runs instead (A2A_DIAG_PROFILE_FOLLOW_
+# below, _profile_log_follow_loop). The dump writes each pod's log to
+# a2a-profile-<profile>-<pod>.log, under the component logs' line and byte
+# caps, and the listing to a2a-profile-pods.txt. Neither is scrubbed, as no
+# component log here is. The shipped worker logs its lifecycle, refusals and
+# errors, not model turns or command output; a profile's own image logs what
+# it logs.
+readonly A2A_DIAG_PROFILES_NAMESPACE_SUFFIX="-profiles"
+readonly A2A_DIAG_PROFILE_LABEL="kubeagents.x-k8s.io/agentprofile"
+readonly A2A_DIAG_PROFILE_PODS_JSONPATH='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.kubeagents\.x-k8s\.io/agentprofile}{"\t"}{.status.containerStatuses[*].restartCount}{"\n"}{end}'
+# Its own bound, apart from A2A_DIAG_MAX_PODS: at exit the namespace holds a
+# pool pod per profile and tier, and a Job pod only for a task still running.
+readonly A2A_DIAG_MAX_PROFILE_PODS=20
+# The stream: every POLL seconds the watch lists the profiles namespace and
+# starts `kubectl logs -f` for each worker pod past Pending that it has not
+# followed yet, so a Job's log is kept up to its container's exit though the
+# pod is deleted right after. A pod that starts and is deleted inside one poll
+# is missed. Bounds: at most MAX_LIVE streams at once (a new pod waits for the
+# next poll), MAX_FOLLOWED pods over the eval, STREAM_BYTES read per
+# container (kubectl's --limit-bytes applies to each container's request), and
+# KEEP_BYTES of each pod's kept at the snapshot, as
+# profile-watch-<profile>-<pod>.log, with the list of followed pods in
+# profile-watch-pods.txt; a stream that reached its cap is marked there, since
+# its end is missing. A stream that ended with under RETRY_BELOW_BYTES written
+# (an error line) is started again on a later poll, up to TRIES starts; a
+# retry appends to the log, after a marker line. No stream has a request
+# timeout (it would cut a long task's log); each is a named pid of the loop,
+# killed with it.
+readonly A2A_DIAG_PROFILE_FOLLOW_POLL_SECONDS=5
+readonly A2A_DIAG_PROFILE_FOLLOW_JSONPATH='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.kubeagents\.x-k8s\.io/agentprofile}{"\t"}{.status.phase}{"\n"}{end}'
+readonly A2A_DIAG_PROFILE_FOLLOW_MAX_LIVE=30
+readonly A2A_DIAG_PROFILE_FOLLOW_MAX_FOLLOWED=100
+readonly A2A_DIAG_PROFILE_FOLLOW_STREAM_BYTES=$((2 * 1024 * 1024))
+readonly A2A_DIAG_PROFILE_FOLLOW_RETRY_BELOW_BYTES=1024
+readonly A2A_DIAG_PROFILE_FOLLOW_TRIES=3
+readonly A2A_DIAG_PROFILE_FOLLOW_KEEP_BYTES=$((1024 * 1024))
 # Each bus server's own view, read from its monitoring port inside its pod:
 # /jsz carries the JetStream meta cluster, and on its leader every peer with
 # current and offline, the state a stream placement counts (a create refused
@@ -600,6 +656,71 @@ collect_litellm_log() {
     | last_bytes "${LITELLM_LOG_MAX_BYTES}" "${log}" || true
 }
 
+# ─── Credential-proxy event lines (kept whole, from every read of the log) ───
+# keep_credential_proxy_event_lines <broker log file> adds, to the job's
+# CREDENTIAL_PROXY_EVENT_LINES_ARTIFACT, each line of that file whose
+# CREDENTIAL_PROXY_EVENT_FIELD is CREDENTIAL_PROXY_KEPT_EVENT and that the
+# artifact does not hold yet, as the broker wrote it. The log artifact is the
+# end of the log, cut twice, and kubectl serves the container's current log
+# file only, so the lines of a case that ran early are in neither by the time
+# the trap reads. The read each repetition makes as it finishes
+# (extract_rep_forge_rate_limits) is earlier, and that read and the trap's
+# both feed this. The artifact holds what a read still held, so no artifact,
+# or no line for a write, does not show that no write occurred: a repetition
+# with no run directory makes no read, a read that timed out stops the job's
+# later ones, and a line the log rotated away before any read reached it is
+# in none (a repetition's `covered`, in its rate-limit file, says whether its
+# own read reached back past its start). A line more than one read saw is
+# kept once: units run in parallel against one broker, so the artifact is
+# read and appended under a lock on it. It is only ever appended to, so a
+# caller that reuses an artifact directory keeps the earlier run's lines. The
+# broker sanitises and caps every field of the kept event
+# (profile_write_record), and these are lines the log artifact already keeps
+# when they fall in its tail, in the same directory. A line the caller's read
+# cut in two is not JSON and is left out, and a last line of the artifact that
+# a stopped writer left cut is closed before the next one. Says how many
+# lines it added, when it found any new; at CREDENTIAL_PROXY_EVENT_LINES_MAX
+# lines it adds none and says how many of this read's it left out. Never
+# fails the caller.
+keep_credential_proxy_event_lines() {
+  local source="$1"
+  [ -n "${source}" ] && [ -f "${source}" ] || return 0
+  local artifact_dir="${ARTIFACTS:-/tmp/artifacts}"
+  python3 -c '
+import fcntl, json, os, sys
+source, out, field, event, cap = sys.argv[1:6]
+found = []
+with open(source, encoding="utf-8", errors="replace") as handle:
+    for line in handle:
+        if event not in line:
+            continue
+        line = line.rstrip("\n")
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get(field) == event:
+            found.append(line)
+if not found:
+    sys.exit(0)
+os.makedirs(os.path.dirname(out), exist_ok=True)
+with open(out, "a+", encoding="utf-8", errors="replace") as handle:
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    handle.seek(0)
+    text = handle.read()
+    kept = set(text.split("\n"))
+    new = [line for line in dict.fromkeys(found) if line not in kept]
+    added = new[:max(int(cap) - text.count("\n"), 0)]
+    if added:
+        handle.write(("\n" if text and not text.endswith("\n") else "") + "".join(line + "\n" for line in added))
+if new:
+    print("credential-proxy event lines: added=%d left_out_of_this_read=%d" % (len(added), len(new) - len(added)))
+' "${source}" "${artifact_dir}/${CREDENTIAL_PROXY_EVENT_LINES_ARTIFACT}" "${CREDENTIAL_PROXY_EVENT_FIELD}" \
+    "${CREDENTIAL_PROXY_KEPT_EVENT}" "${CREDENTIAL_PROXY_EVENT_LINES_MAX}" \
+    || echo "note: no credential-proxy event lines kept from this read" >&2
+  return 0
+}
+
 # ─── Credential-proxy evidence (runs on PASS as well as on failure) ──────────
 # The CREDENTIAL_PROXY_ constants above say what and why. Same contract as
 # collect_gateway_log: every command ends in `|| true`, so `$?` is left for
@@ -631,6 +752,9 @@ collect_credential_proxy_evidence() {
   "${kctl[@]}" logs "${CREDENTIAL_PROXY_DEPLOYMENT}" -c "${CREDENTIAL_PROXY_CONTAINER}" -n "${ns}" \
     --tail="${CREDENTIAL_PROXY_LOG_TAIL_LINES}" 2>&1 \
     | last_bytes "${CREDENTIAL_PROXY_LOG_MAX_BYTES}" "${log}" || true
+  # The kept event's lines since the last repetition's read, which this tail
+  # still holds.
+  keep_credential_proxy_event_lines "${log}"
   local bound=(timeout --foreground "${CREDENTIAL_PROXY_SCRAPE_BOUND_SECONDS}")
   command -v timeout >/dev/null 2>&1 || bound=()
   local scrape_status=0
@@ -652,8 +776,10 @@ collect_credential_proxy_evidence() {
 # repetition's window (CREDENTIAL_PROXY_RATE_LIMIT_FILE). The grader's
 # forge-infrastructure carve-out reads the refusal from the trajectory and the
 # reply, both written inside the agent's sandbox; the broker's log is written
-# outside it, so a matching line there corroborates them. It is a time-window
-# match: units run in parallel against one broker, so a refusal in the window
+# outside it, so the carve-out also needs a matching line here
+# (_credential_proxy_recorded_the_rate_limit_on in
+# bench/kube_agents_bench/scoring.py). It is a time-window match: units run
+# in parallel against one broker, so a refusal in the window
 # may be another case's. Each entry carries the repositories the refused mint
 # named, when the helper output the broker kept still holds them (it keeps the
 # last FORGE_HELPER_LOG_DETAIL_CHARS), so an empty list means "not known", not
@@ -668,7 +794,9 @@ collect_credential_proxy_evidence() {
 # run_one_unit), while the window is still in the broker's current log and
 # outside the grading lock. Only the matching lines' timestamps, helper action
 # and repository names are written, never a slice of the log or any message
-# text: the broker's log is an artifact-leak surface. The read starts
+# text: the broker's log is an artifact-leak surface. (The same read feeds the
+# job's event-line artifact, outside the run directory:
+# keep_credential_proxy_event_lines above.) The read starts
 # CREDENTIAL_PROXY_RATE_LIMIT_LOOKBACK_SECONDS before the window, so
 # `covered` can say whether the log reaches back past its start (false after
 # a broker restart or a log rotation inside the window); `log_truncated` says
@@ -677,7 +805,8 @@ collect_credential_proxy_evidence() {
 # job's later reads (the unreachable marker in CREDENTIAL_PROXY_RATE_LIMIT_SKIP_FILE,
 # when the caller sets it). No file, an unparsable one, or `collected: false`
 # means no corroboration. Each extract prints one summary line (counts only) for
-# the repetition's log, so a run's artifacts show it ran. The file is replaced atomically (os.replace swaps a
+# the repetition's log, so a run's artifacts show it ran (the event-line keep
+# adds a line of its own when it finds new lines). The file is replaced atomically (os.replace swaps a
 # link at its name rather than writing through it). Never fails the caller.
 extract_rep_forge_rate_limits() {
   local run_dir="$1" start_ms="$2" end_ms="$3"
@@ -761,6 +890,11 @@ print("credential-proxy rate-limit extract: collected=%s refusals=%d covered=%s"
     "${CREDENTIAL_PROXY_RATE_LIMIT_MARKER}" "${CREDENTIAL_PROXY_RATE_LIMIT_MAX}" \
     "${CREDENTIAL_PROXY_RATE_LIMIT_MAX_BYTES}" \
     || { rm -f "${out}.tmp" 2>/dev/null; echo "note: no credential-proxy rate-limit extract for ${run_dir}" >&2; }
+  # The same read feeds the job's event-line artifact: it is earlier than the
+  # trap's, so it can hold a line the trap's tail has lost. Whatever the read's
+  # status: the keep takes whole JSON lines of its one event and nothing else,
+  # so what a read that failed part-way did return is still worth keeping.
+  keep_credential_proxy_event_lines "${logs}"
   rm -f "${logs}"
   return 0
 }
@@ -1541,6 +1675,80 @@ _agent_pod_watch_loop() {
   done
 }
 
+# Streams the log of each AgentProfile worker pod in `ns` into `dir`, one file
+# per pod, until TERM or until `parent` is gone (the A2A_DIAG_PROFILE_FOLLOW_
+# constants say what and why). `ctx` is the kube context, or empty. The
+# listing carries the watch's request timeout; the streams carry none. Every
+# stream is a pid in `followers`, and the trap and the loop's own end kill
+# exactly those, never a bare `wait` or a name match: a stream outlives its
+# pod's container only until the apiserver ends it, and a stuck one must not
+# hold the snapshot.
+_profile_log_follow_loop() {
+  local parent="$1" dir="$2" ns="$3" ctx="$4" timeout="$5"
+  local ctx_args=()
+  [ -z "${ctx}" ] || ctx_args=(--context "${ctx}")
+  # Never errexit here: a failed write (a full /tmp) must not end the loop
+  # before it kills its streams.
+  set +e
+  local followers=() live=() pause="" line pod rest profile phase base pid followed=0 tries
+  trap 'kill ${followers[@]+"${followers[@]}"} ${pause} 2>/dev/null; exit 0' TERM
+  : > "${dir}/followed.txt"
+  while kill -0 "${parent}" 2>/dev/null; do
+    while IFS= read -r line; do
+      [[ "${line}" == *$'\t'* ]] || continue
+      pod="${line%%$'\t'*}"
+      rest="${line#*$'\t'}"
+      profile="${rest%%$'\t'*}"
+      phase="${rest#*$'\t'}"
+      [ -n "${pod}" ] || continue
+      case "${phase}" in Running|Succeeded|Failed) ;; *) continue ;; esac
+      base="profile-watch-${profile//[^A-Za-z0-9._-]/_}-${pod//[^A-Za-z0-9._-]/_}"
+      if [ -e "${dir}/${base}.log" ]; then
+        # Followed already. A stream that ended at once (a blip, or a container
+        # not yet serving logs) left only an error line: retry it a bounded
+        # number of times. One that ran, or is running, is left alone. A short
+        # Job's whole log can be that small too, and its pod still listed while
+        # it terminates, so a retry appends: a retry that finds the pod gone
+        # must not replace the log it has.
+        pid=$(cat "${dir}/${base}.pid" 2>/dev/null)
+        tries=$(cat "${dir}/${base}.tries" 2>/dev/null || echo 1)
+        if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then continue; fi
+        (( $(wc -c < "${dir}/${base}.log" 2>/dev/null || echo 0) < A2A_DIAG_PROFILE_FOLLOW_RETRY_BELOW_BYTES )) || continue
+        (( tries < A2A_DIAG_PROFILE_FOLLOW_TRIES )) || continue
+      elif (( followed >= A2A_DIAG_PROFILE_FOLLOW_MAX_FOLLOWED )); then
+        grep -q '^truncated' "${dir}/followed.txt" 2>/dev/null \
+          || echo "truncated: followed the first ${A2A_DIAG_PROFILE_FOLLOW_MAX_FOLLOWED} pods" >> "${dir}/followed.txt"
+        continue
+      fi
+      live=()
+      for pid in ${followers[@]+"${followers[@]}"}; do
+        kill -0 "${pid}" 2>/dev/null && live+=("${pid}")
+      done
+      (( ${#live[@]} < A2A_DIAG_PROFILE_FOLLOW_MAX_LIVE )) || break
+      # Counted only once a stream starts: a retry the live cap held back
+      # keeps its tries.
+      if [ ! -e "${dir}/${base}.tries" ]; then
+        followed=$((followed + 1))
+        printf '%s\t%s\n' "${pod}" "${profile}" >> "${dir}/followed.txt"
+        echo 1 > "${dir}/${base}.tries"
+      else
+        echo $((tries + 1)) > "${dir}/${base}.tries"
+        echo "--- retry $((tries + 1)) of ${A2A_DIAG_PROFILE_FOLLOW_TRIES}: the stream above ended early ---" >> "${dir}/${base}.log"
+      fi
+      kubectl ${ctx_args[@]+"${ctx_args[@]}"} logs -f "pod/${pod}" -n "${ns}" --all-containers --prefix \
+        --ignore-errors --limit-bytes="${A2A_DIAG_PROFILE_FOLLOW_STREAM_BYTES}" >> "${dir}/${base}.log" 2>&1 &
+      followers+=("$!")
+      echo "$!" > "${dir}/${base}.pid"
+    done < <(kubectl --request-timeout="${timeout}" ${ctx_args[@]+"${ctx_args[@]}"} get pods -n "${ns}" \
+      -l "${A2A_DIAG_PROFILE_LABEL}" -o jsonpath="${A2A_DIAG_PROFILE_FOLLOW_JSONPATH}" 2>/dev/null || true)
+    sleep "${A2A_DIAG_PROFILE_FOLLOW_POLL_SECONDS}" &
+    pause=$!
+    wait "${pause}" || true
+    pause=""
+  done
+  kill ${followers[@]+"${followers[@]}"} 2>/dev/null || true
+}
+
 # Starts the pod and event watches the AGENT_DIAG_ header describes, pinned to
 # AGENT_CLUSTER_CONTEXT. Call once the context is known; a second call is a
 # no-op. `disown` for the reason the Boskos heartbeat gives in ci-eval-pr.sh:
@@ -1568,6 +1776,12 @@ start_agent_pod_watch() {
     >/dev/null 2>&1 &
   AGENT_DIAG_WATCH_PIDS="${AGENT_DIAG_WATCH_PIDS} $!"
   disown "$!" 2>/dev/null || true
+  mkdir -p "${AGENT_DIAG_WATCH_DIR}/profile-logs" 2>/dev/null || true
+  _profile_log_follow_loop "$$" "${AGENT_DIAG_WATCH_DIR}/profile-logs" "${ns}${A2A_DIAG_PROFILES_NAMESPACE_SUFFIX}" \
+    "${AGENT_CLUSTER_CONTEXT:-}" "${AGENT_DIAG_REQUEST_TIMEOUT}" \
+    >/dev/null 2>&1 &
+  AGENT_DIAG_WATCH_PIDS="${AGENT_DIAG_WATCH_PIDS} $!"
+  disown "$!" 2>/dev/null || true
   return 0
 }
 
@@ -1585,6 +1799,18 @@ _stop_agent_pod_watch() {
     > "${artifact_dir}/agent-pods-watch.txt" 2>/dev/null || true
   tail -c "${AGENT_DIAG_LOG_MAX_BYTES}" "${AGENT_DIAG_WATCH_DIR}/events" \
     > "${artifact_dir}/agent-events-watch.txt" 2>/dev/null || true
+  local follow="${AGENT_DIAG_WATCH_DIR}/profile-logs" log
+  if [ -d "${follow}" ]; then
+    cp "${follow}/followed.txt" "${artifact_dir}/profile-watch-pods.txt" 2>/dev/null || true
+    for log in "${follow}"/profile-watch-*.log; do
+      [ -e "${log}" ] || continue
+      tail -c "${A2A_DIAG_PROFILE_FOLLOW_KEEP_BYTES}" "${log}" \
+        > "${artifact_dir}/${log##*/}" 2>/dev/null || true
+      (( $(wc -c < "${log}" 2>/dev/null || echo 0) < A2A_DIAG_PROFILE_FOLLOW_STREAM_BYTES )) \
+        || echo "cut: ${log##*/} is at least the per-container stream cap; its end may be missing" \
+          >> "${artifact_dir}/profile-watch-pods.txt" 2>/dev/null || true
+    done
+  fi
 }
 
 # ─── Agent Pod Diagnostics (runs on PASS as well as on failure) ───────────────
@@ -1714,6 +1940,48 @@ collect_a2a_component_logs() {
     "${kctl[@]}" get pods -n "${ns}" -l "${A2A_DIAG_COMPONENT_LABEL}=${A2A_DIAG_NATS_COMPONENT}" \
       -o jsonpath="${A2A_DIAG_NATS_IMAGES_JSONPATH}" > "${artifact_dir}/${prefix}a2a-nats-images.txt" 2>&1 || true
   fi
+  collect_a2a_profile_logs "${artifact_dir}" "${prefix}" "${ns}${A2A_DIAG_PROFILES_NAMESPACE_SUFFIX}" "${kctl[@]}"
+  return 0
+}
+
+# collect_a2a_profile_logs keeps the log of every AgentProfile worker pod still
+# in the profiles namespace (the A2A_DIAG_PROFILE_ constants above say which
+# and why), previous instance included for a restarted container. Same
+# contract as collect_a2a_component_logs: every command ends in `|| true`, and
+# a namespace with no worker pods, or none at all, gains only the listing.
+collect_a2a_profile_logs() {
+  local artifact_dir="$1" prefix="$2" ns="$3"
+  shift 3
+  local kctl=("$@")
+  local listing="${artifact_dir}/${prefix}a2a-profile-pods.txt"
+  "${kctl[@]}" get pods -n "${ns}" -l "${A2A_DIAG_PROFILE_LABEL}" \
+    -o jsonpath="${A2A_DIAG_PROFILE_PODS_JSONPATH}" > "${listing}" 2>&1 || true
+
+  local line rest pod profile restarts base read_pods=0
+  while IFS= read -r line; do
+    [[ "${line}" == *$'\t'* ]] || continue
+    pod="${line%%$'\t'*}"
+    rest="${line#*$'\t'}"
+    profile="${rest%%$'\t'*}"
+    restarts="${rest#*$'\t'}"
+    [ -n "${pod}" ] || continue
+    if (( read_pods >= A2A_DIAG_MAX_PROFILE_PODS )); then
+      echo "truncated: read the first ${A2A_DIAG_MAX_PROFILE_PODS} pods" >> "${listing}" || true
+      break
+    fi
+    read_pods=$((read_pods + 1))
+    base="a2a-profile-${profile//[^A-Za-z0-9._-]/_}-${pod//[^A-Za-z0-9._-]/_}"
+    "${kctl[@]}" logs "pod/${pod}" -n "${ns}" --all-containers --prefix --ignore-errors \
+      --tail="${A2A_DIAG_LOG_TAIL_LINES}" 2>&1 \
+      | last_bytes "${A2A_DIAG_LOG_MAX_BYTES}" "${artifact_dir}/${prefix}${base}.log" || true
+    case "${restarts}" in
+      *[1-9]*)
+        "${kctl[@]}" logs "pod/${pod}" -n "${ns}" --all-containers --prefix --ignore-errors \
+          --previous --tail="${A2A_DIAG_LOG_TAIL_LINES}" 2>&1 \
+          | last_bytes "${A2A_DIAG_LOG_MAX_BYTES}" "${artifact_dir}/${prefix}${base}-previous.log" || true
+        ;;
+    esac
+  done < <(cat "${listing}" 2>/dev/null || true)
   return 0
 }
 
@@ -1804,3 +2072,21 @@ dump_prow_artifacts_on_failure() {
     collect_bench_results
   fi
 }
+
+# ─── The fleet-audit lane (#7832) ─────────────────────────────────────────────
+# The scheduled-audit canaries (hack/eval/fleet-audit-lane-cases.txt) need an
+# install with the fleet-audit profile and the cluster profile's `unattended`
+# tier, and no lane renders that by default. They ride the nightly's main-c
+# shard, which hack/ci-eval-pr.sh and hack/ci-deploy.sh both read from here:
+# EVAL_FLEET_AUDIT_LANE turns on for EVAL_TIER=nightly with
+# EVAL_NIGHTLY_PART=main-c and is off everywhere else. A value the
+# environment already sets wins (a held twin forces it).
+readonly FLEET_AUDIT_LANE_PART="main-c"
+if [ -z "${EVAL_FLEET_AUDIT_LANE:-}" ]; then
+  if [ "${EVAL_TIER:-}" = "nightly" ] && [ "${EVAL_NIGHTLY_PART:-}" = "${FLEET_AUDIT_LANE_PART}" ]; then
+    EVAL_FLEET_AUDIT_LANE="true"
+  else
+    EVAL_FLEET_AUDIT_LANE="false"
+  fi
+fi
+export EVAL_FLEET_AUDIT_LANE

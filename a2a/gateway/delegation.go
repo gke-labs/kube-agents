@@ -565,13 +565,17 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 			// under it. A child can read for its parent, never write.
 			tier = capability.TierRead
 		}
+		// A profile parent's child has no author of its own, and is routed
+		// for none.
+		var routed routeAuthors
 		if !profileParent {
-			authors, unknown, _ := delegateAuthors(rec, *parent.Requester)
+			authors, unknown, approximate := delegateAuthors(rec, *parent.Requester)
 			if tier, err = g.tierFor(authors, unknown); err != nil {
 				return nil, refuseEntry(ruleDelegationTarget, refusalNotice(noticeDelegationRefusedFor, err))
 			}
+			routed = routeAuthors{Authors: authors, Unknown: unknown, Approximate: approximate}
 		}
-		if route, err = g.profileRouteWith(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked); err != nil {
+		if route, err = g.profileRouteWith(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked, routed); err != nil {
 			return nil, refuseEntry(ruleDelegationTarget, refusalNotice(noticeDelegationRefusedFor, err))
 		}
 		if profileParent && parent.belowSchedule() {
@@ -586,7 +590,7 @@ func (g *Gateway) delegateEntryCheck(rec *SessionRecord, parent TaskRef, profile
 			// too, as a trigger submitted there directly is held to
 			// (profileRouteFor's checkPinnedTiers at unattended).
 			// resolveProfile already succeeded for this address above.
-			_, target, rerr := resolveProfile(g.profiles, addressee, e.Parameters)
+			_, target, rerr := resolveProfile(g.profiles, addressee, e.Parameters, routed)
 			if rerr == nil {
 				rerr = g.checkPinnedTiers(route.Profile, target, capability.TierUnattended)
 			}

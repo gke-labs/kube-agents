@@ -64,11 +64,15 @@ mcp.yaml                MCP servers the persona needs, by reference to brokered 
 A thin **adapter** per harness runs at task start, in the worker, and writes that harness's
 own configuration into a **per-task configuration directory outside the task's workspace**, so
 the agent, which can write its working directory, can't change the configuration it runs
-under (the Claude Code adapter in `a2a/lib/persona/claudecode` does this). Claude Code and Antigravity get the first
+under. Claude Code and Antigravity get the first
 two adapters. An adapter only maps: anything a harness can't express is dropped with a
 warning, never a hard failure, so no persona can depend on one harness's feature. Task
 parameters (for example the target cluster) reach the agent as a preamble the dispatcher
 renders into the first message, so the persona stays static and harness-neutral.
+
+> The paragraph above is the design of 2026-10-22. On `main` at `9261bd2d5` the one adapter is
+> core-agent's (`a2a/lib/persona/coreagent`), and the worker makes no per-task configuration
+> directory: #7709 made core-agent the harness, and #8272 removed the Claude Code adapter.
 
 Each profile's own skills are baked into its persona image. Shared skill packs mount as
 plugins (#1726), so fixing a shared skill doesn't mean rebuilding every persona. A small
@@ -340,6 +344,14 @@ paths:
   carries a `ProfileReservesShort` warning saying which and the smallest ceiling that does.
   At a ceiling of 2 there is a child reserve and no interactive one. At a ceiling of 1 there
   is neither: every task runs alone, so a parent can never start a child.
+  Amended 12/09 (#8864): past the child reserve, a child of a person's chain (any depth below a
+  human turn) takes the interactive reserve, then the shared slots, as that person's top-level
+  task does. A child below an unattended trigger's run takes only the shared slots. The
+  dispatcher tells them apart by the submission's requester: the trigger ingress writes
+  `trigger`, and every task below copies its parent's. A child the dispatcher re-adopts after a
+  restart counts as an unattended chain's until it ends. So a trigger's run and its children
+  never hold the slots people need (a user schedule's run takes its creator's tier, as before). When admission stalls over a cap, the
+  dispatcher's warning names the cap and counts the tasks holding slots by kind and side.
 - ~~Each durable counts against the TASKS consumer budget (#2077), so that formula includes
   them.~~ Amended 10/28: the durables live on `PROFILE_SUBMITS`, whose `max_consumers` is
   their allowance (64, so 16 profiles with both tiers). They take no TASKS slot.
@@ -413,7 +425,7 @@ leave open:
   UID, profile and tier as any other and then treats it as no task, the audit-report routes
   included; the kube-proxy gate refuses it for naming no cluster (#5624).
   They read a third `proxyToken` with no cluster too, a repository-read credential: `repo_read`
-  true, no permit, trigger, `interactive`, scheduled run or report run, never at `unattended`; a
+  true, no permit, trigger, `interactive` or scheduled run, never at `unattended`; a
   `requester` may come with it (#8290). The broker binds it as any other and then admits it to
   seven version-control read verbs alone (`identity`, `clone`, `issue-list`, `issue-view`,
   `proposal-list`, `proposal-view`, `branch-view`), refusing it on every other route; the worker
@@ -458,8 +470,8 @@ leave open:
   never carries either, and renewals mint nothing. A pod with no UID in the pool isn't
   offered the task. The credentials are minted on the accept, before the lease is recorded.
   If the pod's UID changed since the offer, or the mint fails, the offer is withdrawn as a
-  declined one is, and the task is offered again. With the variable unset, confirms carry neither, workers keep their
-  pod-level grants, and the dispatcher warns at startup. A file that is set but can't be read
+  declined one is, and the task is offered again. With the variable unset, confirms carry neither, a worker runs no
+  task for such a confirm (the task fails `lease-expired`), and the dispatcher warns at startup. A file that is set but can't be read
   or holds another key type stops the dispatcher at startup. The dispatcher logs a
   credential's `jti`, never the token.
 - **Script-run tasks.** A script must run in Job mode: admission refuses `script-not-allowed` where the
@@ -717,7 +729,14 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   grace is never shorter than a renewal and two ticks, so one silent since before the stop is
   always past the count's threshold when it ends). The
   state is in memory, and the dispatcher's health lists open and half-open breakers. A held
-  task isn't told it is held yet (#4362). The breaker guards the tier's runner: at an
+  task's requester is to be told it is queued (#4362), by the dispatcher's hold notice on
+  the task's `…supervisor` subject: a non-final `submitted` status from `DispatcherSession`,
+  the one non-final status a supervisor subject carries (payload spec 22). The dispatcher
+  sends it once per hold, and a restart may repeat it; readers tolerate a repeat, and the
+  gateway shows it on a chat or console turn's status line once per task (a gateway restart
+  may show a repeat once more), never in a door conversation or for a batch's child. Readers take a stream holding only the notice as a
+  task that hasn't started, so the gateway's never-started release is unchanged. The
+  readers ship first; until the dispatcher's sender ships after them, no notice is sent. The breaker guards the tier's runner: at an
   unattended tier that is Job mode, and at any other tier the warm pool. A permit-carrying
   task's own Job at a pool's tier (#5646) stays clear of that breaker: it doesn't wait on it,
   is never its probe, and its finish or lost worker neither opens nor closes it.
@@ -742,8 +761,9 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   key, its kind included, and a Job pod already holding a task is never offered another.
   A read-tier task with no permit stays on the warm pool, and a Job an earlier pass launched
   for it, while its submission (replaced under the same subject) still carried a permit,
-  goes first. Isolating the credential this way leaves the task's bus traffic where it was:
-  the Job's pod shares the bus with every other worker (#3889).
+  goes first. Isolating the credential this way does not change the task's bus traffic:
+  the Job's pod is on the same bus as every other worker, and its task connection reaches that
+  one task's subjects, as a pool pod's does (#3889).
   The dispatch config doesn't carry the Job's pod template. It carries one hash for the
   renderings of the profile's `DispatchJobTemplate`s in the profile namespace, the params the
   Job admission policy holds each Job to (`jobTemplateRef`), and `perTier: true` (#5646):

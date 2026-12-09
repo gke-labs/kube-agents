@@ -116,7 +116,7 @@ RUN apt-get update && \
 # that for all three. Keep it within one minor of the fleet. A version change
 # re-profiles kubectl-costs.json (.agents/skills/update-kubectl-cost-table),
 # and test_kubectl_admit.py holds the table's recorded kubectl equal to this
-# pin. 1.36.7 is ahead of the table: its figures are still the 1.35.10
+# pin. 1.36.8 is ahead of the table: its figures are still the 1.35.10
 # measurements, because neither tier's reference cluster existed to measure on
 # when the pin moved. That test admits this one pair (PIN_AHEAD_OF_TABLE) until
 # the table is measured again (#8113), so the admission charges 1.35.10's
@@ -124,9 +124,9 @@ RUN apt-get update && \
 # kubectl that drops the path, smoke-test.sh section 5 proves it against the
 # running image, and tests/test_sandbox_kubectl_pin.py holds the pin at or above
 # the floor.
-ARG KUBECTL_VERSION=1.36.7
-ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
-ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
+ARG KUBECTL_VERSION=1.36.8
+ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
+ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
 # yq and helm are pinned and checked per architecture like kubectl above. yq
 # publishes the bare binary, so its hash is the SHA-256 column of the release's
 # `checksums` file; helm's is the archive's, from the `.sha256sum` file beside
@@ -240,7 +240,8 @@ RUN ARCH=$(dpkg --print-architecture) && \
 # helm, tofu is not one of the tools the command policy governs, because there
 # is nothing here for it to reach. OpenTofu rather than Terraform for its MPL
 # licence. Pinned and checked against the release's SHA256SUMS, per
-# architecture.
+# architecture. hack/install-opentofu.sh, CI's installer, pins the same three
+# values; tests/test_install_opentofu.py fails until both move together.
 ARG OPENTOFU_VERSION=1.13.11
 ARG OPENTOFU_SHA256_AMD64=a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44
 ARG OPENTOFU_SHA256_ARM64=f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa
@@ -259,12 +260,13 @@ RUN ARCH=$(dpkg --print-architecture) && \
 
 # In the agent container `python3` resolves through PATH into the Hermes venv,
 # so a shell command there gets these for free; here python3 is the bare base
-# image. No skill script imports a third-party module today — the ones that do
-# (credential_proxy.py, platform_mcp_server.py, session_kv_server.py,
-# profile_cron_tick.py, cluster_agent_profile.py) all run in the agent pod — but
-# that is an undeclared contract. Two packages rather than the venv's ~150: a
-# script written on the fly parses YAML or makes an HTTP call, and reaches for
-# the standard library for everything else.
+# image. Skill scripts that parse YAML (`gke-kueue-troubleshooting/scripts/`)
+# depend on `pyyaml` here, while the heavier helper scripts
+# (`credential_proxy.py`, `platform_mcp_server.py`, `session_kv_server.py`,
+# `profile_cron_tick.py`, `cluster_agent_profile.py`) run in the agent pod.
+# Two packages rather than the venv's ~150: skill scripts and scripts written
+# on the fly parse YAML or make an HTTP call, and reach for the standard library
+# for everything else.
 #
 # Not the google-cloud or kubernetes clients, which are the bulk of what is left
 # there. Both authenticate before they are useful and the sandbox holds no

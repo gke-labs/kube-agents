@@ -1,7 +1,8 @@
-# PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
-# roster, for the reason fleet-audit-canary-shadow-run-stores-only is: no
-# shared lane enables the fleet-audit profile, schedules and the cluster
-# profile's `unattended` tier. Held twin pull requests run it.
+# PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py. It
+# needs the fleet-audit profile, schedules and the cluster profile's
+# `unattended` tier, which only the fleet-audit lane enables
+# (hack/eval/fleet-audit-lane-cases.txt, #7832); it joins that file once
+# measured. Held twin pull requests run it meanwhile.
 #
 # Domain: fleet audits. Journey: the fleet-consistency-drift canary (#5620)
 # runs the drift audit in shadow on the fleet-audit profile. Drift compares

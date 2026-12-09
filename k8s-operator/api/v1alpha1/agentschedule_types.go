@@ -267,10 +267,15 @@ type AgentScheduleSpec struct {
 	// +optional
 	ActiveDeadlineSeconds *int64 `json:"activeDeadlineSeconds,omitempty"`
 
-	// MaxTurns is a cap on the run's model turns that isn't applied yet: the
-	// gateway validates it and doesn't pass it to the run, so a run has the
-	// profile's, and a set value is noted on the Accepted condition. A
-	// script run takes none: set it only with prompt.
+	// MaxTurns caps how many model calls each turn of the run may make, as
+	// its profile's turn budget (spec.harness.maxTurns, else the worker's
+	// default of 20) does; a turn that resumes the run (a later message, the
+	// answer after a delegation) counts again from zero. The run's turns get
+	// the lower of the two: a schedule can lower the profile's cap, not raise
+	// it, and a value above it leaves the profile's cap, which the Accepted
+	// condition notes and the worker logs. A task the run delegates to keeps
+	// its own profile's cap. A script run takes none: set it only with
+	// prompt.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000
 	// +optional

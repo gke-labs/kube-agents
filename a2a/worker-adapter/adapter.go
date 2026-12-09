@@ -49,6 +49,15 @@ const (
 const (
 	activityFileNameMaxBytes = 80
 	activityFileNameClipMark = "…"
+
+	// consumerOpTimeout bounds one JetStream consumer API request. jetstream's
+	// wrapContextWithoutDeadline applies its five-second default only when the
+	// caller's context has no deadline, so a task or test context with a longer
+	// deadline would otherwise let a lost reply wait out the whole task.
+	consumerOpTimeout = 5 * time.Second
+	// consumerOpAttempts bounds how many times a consumer create, delete or
+	// initial fetch is tried across transient connection drops.
+	consumerOpAttempts = 3
 )
 
 var (
@@ -67,6 +76,10 @@ var (
 	// (kubectl get, git status). Any other program's next word could be data, so
 	// its title is the program alone.
 	verbCLIs = map[string]bool{"kubectl": true, "gcloud": true, "git": true, "helm": true, "gh": true, "terraform": true, "docker": true, "kustomize": true}
+
+	// errConsumerConnDropped marks a consumer API request or fetch aborted
+	// because the raw bus connection disconnected or reconnected mid-call.
+	errConsumerConnDropped = errors.New("the bus connection dropped or reconnected while the consumer operation was in flight")
 )
 
 // Config is the adapter's contract with its pod: everything here arrives as
@@ -100,12 +113,13 @@ type Config struct {
 	// rather than trusting either, because a mismatch is silent: the
 	// connection succeeds and every reply goes to an inbox the grants do not
 	// cover. A profile pod (ProfileExecutor) has no Session; its pod name
-	// names its consumers and inbox, and its profile is the addressee.
+	// names its inbox, its pod name and its task name a task connection's
+	// consumers and inbox (TaskStem), and its profile is the addressee.
 	PodName string
 
 	// ProfileExecutor marks a pod the dispatcher spawned for an AgentProfile
 	// (lib.EnvProfileExecutor): it publishes as Profile, with Session empty,
-	// and names its consumers for PodName. Required under a bus token for
+	// and names its consumers for PodName and the task (TaskStem). Required under a bus token for
 	// that shape, because without it an empty Session is refused as the
 	// session pod that lost its name.
 	ProfileExecutor bool
@@ -266,8 +280,9 @@ type Config struct {
 
 	// ActiveSkillFile is the per-task (profile worker) or per-session (session
 	// pod) file where core-agent-harness synchronously records the most
-	// recently loaded persona skill so mcp-relay and credential_proxy_client
-	// can attach standard agent-skills attribution (activeskill.go). Sits
+	// recently loaded persona skill so mcp-relay, KubeProxyLoopback, and
+	// credential_proxy_client can attach standard agent-skills attribution
+	// (activeskill.go). Sits
 	// beside TaskTokenFile or TurnCredentialFile on the task-token tmpfs off
 	// /scratch (same-UID tool children can read/write it, which is harmless
 	// because attribution is metrics-only); empty disables active-skill
@@ -293,6 +308,12 @@ type Config struct {
 	// are also written as files when its wait settles (#8359): one per
 	// child, named in the delivery turn. Empty writes none.
 	DelegationResultDir string
+
+	// VerbatimResults is the allowlist of collector commands whose record a
+	// delegated child returns as its command printed it (verbatimresult.go).
+	// A profile worker sets it on a child task's Config only; nil returns
+	// every result as the model wrote it.
+	VerbatimResults *VerbatimResults
 
 	// TaskStem names the consumers of a profile worker's task connection
 	// (lib.TaskConsumerStem), which the callout grants instead of the pod's.
@@ -328,9 +349,10 @@ func (c Config) Addressee() string {
 
 // consumerStem names this process's consumers on TASKS. A session pod's is its
 // session, which is also its pod name and its addressee. A profile pod's is
-// its pod name, not its profile: every pod of one AgentProfile shares the
-// addressee, and two of them running at once must not share consumer names
-// (the callout's profile narrowing grants exactly <pod>-<role>). Without a pod
+// its pod name and its task (TaskStem, lib.TaskConsumerStem), not its
+// profile: every pod of one AgentProfile shares the addressee, and two of
+// them running at once must not share consumer names (the callout's profile
+// narrowing grants exactly <pod>_<task>-<role>, on the task connection). Without a pod
 // name, which is the by-hand static-credential path, it is the addressee.
 func (c Config) consumerStem() string {
 	if c.TaskStem != "" {
@@ -508,13 +530,16 @@ const steerEchoCap = 200
 
 // adapter is one task's run state.
 type adapter struct {
-	cfg  Config
-	log  *slog.Logger
-	c    *lib.Client
-	nc   *nats.Conn
-	js   jetstream.JetStream
-	from lib.Party
-	exec *lib.TaskExecution
+	cfg Config
+	// credFetcher fetches a due turn's credential (turnCredentialFetcherFor);
+	// nil is the bus's.
+	credFetcher turnCredentialFetcher
+	log         *slog.Logger
+	c           *lib.Client
+	nc          *nats.Conn
+	js          jetstream.JetStream
+	from        lib.Party
+	exec        *lib.TaskExecution
 	// Identifiers bound from the originating message (assertions 14/15);
 	// the TaskExecution carries them too, but hand-built artifact and
 	// status payloads need them directly.
@@ -540,6 +565,10 @@ type adapter struct {
 	// tools writes the task's per-tool log lines (Config.ToolLines), or is
 	// nil and writes none.
 	tools *toolLog
+	// verbatim follows a child task's allowlisted collector calls and
+	// returns the record its command printed (Config.VerbatimResults,
+	// verbatimresult.go). Nil-safe, and nil outside a child task.
+	verbatim *verbatimCapture
 	// askKind is the mark.ask token for the task's prompt (lib/askkind),
 	// carried on every progress line as the hermes-bridge carries it, so the
 	// gateway's reaction follows a profile task as it follows a platform one
@@ -565,6 +594,16 @@ type adapter struct {
 	// goes in front of the next piece, or out on its own at the turn's next
 	// tool call or result, or the stream's end (flushProgressTail).
 	progressTail string
+	// reportFramed is the key (framedReports.key) of the pushed report this
+	// task framed into its opening prompt, "" when it framed none, handed
+	// to the session loop on the outcome.
+	reportFramed string
+	// harnessResult is whether the harness wrote a result that didn't fail
+	// for any turn of this task. A turn the adapter ended first (a
+	// delegation, a cancel) wrote none, and one whose only result failed
+	// committed nothing: a harness that keeps only completed turns
+	// (completedTurnsOnly) never kept it, nor the report framed into it.
+	harnessResult bool
 
 	// delegateWidth is how many children one delegate call from this turn
 	// may ask for, as the gateway advertised it on the submission's
@@ -685,6 +724,11 @@ type busConns struct {
 	js jetstream.JetStream
 }
 
+// rawConnTestOptions go on the raw connection after its own. Only tests set
+// them, to shorten nats.go's reconnect wait so that an outage longer than
+// its default budget takes a second rather than two minutes.
+var rawConnTestOptions []nats.Option
+
 // dialBus opens the pod's two bus connections with its credential.
 func dialBus(ctx context.Context, cfg Config) (*busConns, func(), error) {
 	return dialBusWith(ctx, cfg, nil)
@@ -754,7 +798,8 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 	if err != nil {
 		return nil, nil, fmt.Errorf("connect (lib): %w", err)
 	}
-	// The raw connection takes the library's dial timeout, as the lib client
+	// The raw connection takes the library's dial timeout, jittered
+	// reconnect delay, and unlimited reconnect attempts, as the lib client
 	// above does. nats.go gives the TCP dial that long, then the TLS and
 	// CONNECT handshake that long again, on every reconnect, and under the
 	// auth callout that handshake holds the server's TokenReview round
@@ -767,13 +812,43 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 	// own authorization.timeout still caps the callout's share of the
 	// handshake (spec-nats-deployment.md); what the longer value buys is
 	// the dial, TLS and scheduling share of an attempt on a loaded host.
-	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout))
-	// A profile worker's pod lives for days and takes task after task on
-	// this connection, so it rides out a bus outage of any length rather
-	// than closing after nats.go's default sixty attempts.
-	if cfg.ProfileExecutor {
-		rawOpts = append(rawOpts, nats.MaxReconnects(-1))
-	}
+	// closing is set when the pod closes the connection itself, so its own
+	// shutdown isn't logged as a loss: LastError keeps the last transient
+	// error, a permission violation for one, until a reconnect clears it.
+	var closing atomic.Bool
+	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1),
+		// nats.go also closes a connection for good when a server refuses it
+		// twice in a row with the same authentication error, whatever
+		// MaxReconnects says. A bus that restarts ahead of the auth callout
+		// that admits its clients does exactly that for a while, so a full
+		// bus restart would still end the pod (gke-labs#7090). The library
+		// connection rebuilds itself after such a close (lib.Client's
+		// rebuild); this one keeps trying instead. A pod the bus keeps
+		// refusing while it is up is the gateway's idle reap's to remove, as
+		// any idle pod is.
+		nats.IgnoreAuthErrorAbort(),
+		// The library connection logs its own drops; these say the same for
+		// this one, which carries the session's JetStream work.
+		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			if err != nil {
+				log.Warn("the bus connection dropped; reconnecting", "conn", "raw", "err", err)
+			}
+		}),
+		nats.ReconnectHandler(func(nc *nats.Conn) {
+			log.Info("the bus connection is back", "conn", "raw", "url", nc.ConnectedUrlRedacted())
+		}),
+		// A close that isn't the pod's own ends the task watcher
+		// (errBusClosed), and the pod exits.
+		nats.ClosedHandler(func(nc *nats.Conn) {
+			if closing.Load() {
+				return
+			}
+			if err := nc.LastError(); err != nil {
+				log.Error("the bus connection closed and will not reconnect", "conn", "raw", "err", err)
+			}
+		}),
+	)
+	rawOpts = append(rawOpts, rawConnTestOptions...)
 	nc, err := nats.Connect(cfg.NATSURL, append(rawOpts, lib.TLSOptions()...)...)
 	if err != nil {
 		c.Close()
@@ -786,6 +861,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 		return nil, nil, fmt.Errorf("jetstream: %w", err)
 	}
 	return &busConns{c: c, nc: nc, js: js}, func() {
+		closing.Store(true)
 		nc.Close()
 		c.Close()
 	}, nil
@@ -803,6 +879,7 @@ func newTaskAdapter(cfg Config, b *busConns) *adapter {
 		from:     lib.Party{Session: cfg.Addressee(), AgentType: string(cfg.driver().Harness()), Profile: cfg.Profile},
 		appended: map[string]bool{},
 		tools:    newToolLog(cfg.Logger, cfg.TaskID, cfg.ToolLines),
+		verbatim: newVerbatimCapture(cfg.VerbatimResults),
 	}
 }
 
@@ -817,6 +894,10 @@ type turnPlan struct {
 	// instead, is why it can't run: the task is rejected and nothing runs.
 	script        *scriptRun
 	scriptRefusal string
+	// framed is the pushed reports already in the harness session this run
+	// resumes (runSessionLoop); nil, as on a pod's first run or a profile
+	// task, is none.
+	framed *framedReports
 }
 
 // turnOutcome is one task's run, as the session loop needs it: the terminal
@@ -835,6 +916,14 @@ type turnOutcome struct {
 	turnCommitted bool
 	// task is the task this outcome is for, set by the session loop.
 	task string
+	// reportFramed is the key of the pushed report the run framed into its
+	// opening prompt, "" for none: the session loop notes it as in the
+	// session once the harness reported one (framedReports).
+	reportFramed string
+	// harnessResult is adapter.harnessResult: whether the harness wrote a
+	// result for any of the task's turns. The session loop notes a framed
+	// report for a harness that keeps only completed turns only then.
+	harnessResult bool
 	// podBroken is a turn refused after working and before its harness ran,
 	// for a reason in the pod's own state (the per-turn socket, the user
 	// settings file, the listener, the harness binary), or a later process
@@ -847,7 +936,7 @@ type turnOutcome struct {
 func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq uint64, plan turnPlan) turnOutcome {
 	// Removed after the run however it ends, a panic included: a later turn
 	// or a wake never sees this one's credential.
-	defer a.beginTurnCredential(origin)()
+	defer a.beginTurnCredential(ctx, origin)()
 	var out turnOutcome
 	if perr := taskguard.Guard(a.log, "task", []any{"task", a.cfg.TaskID}, func() {
 		out = a.run(ctx, origin, originSeq, plan)
@@ -899,7 +988,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		return done(Result{Abandoned: true}, nil)
 	}
 	if !skipSubmitted {
-		if err := exec.PublishStatus(ctx, lib.StateSubmitted, false); err != nil {
+		if err := a.publishStatusAcked(ctx, lib.StateSubmitted); err != nil {
 			return done(Result{}, fmt.Errorf("publish submitted: %w", err))
 		}
 	}
@@ -946,8 +1035,9 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		return done(Result{State: state}, err)
 	}
 	// The kind is the ask's words, as the bridge reads them: the message's
-	// own text, before any primer.
+	// own text, before any report or primer.
 	a.askKind = askkind.Kind(prompt)
+	prompt = a.withPushedReport(origin, prompt, plan.framed)
 	prompt = withPrimer(plan.primer, prompt)
 
 	// The live in-subject consumer opens positioned just after the
@@ -972,7 +1062,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	if a.abandoned() {
 		return done(Result{Abandoned: true}, nil)
 	}
-	if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+	if err := a.publishStatusAcked(ctx, lib.StateWorking); err != nil {
 		return done(Result{State: lib.StateFailed}, fmt.Errorf("publish working: %w", err))
 	}
 
@@ -1139,7 +1229,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	res, err := a.supervise(ctx, proc, steerCh, cancelCh, delegateCh, respawn)
 	// A later process that couldn't be prepared or started is the pod's
 	// fault, as it is before the first process: the pod ends (podBroken).
-	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused}
+	return turnOutcome{res: res, err: err, launched: true, harnessSession: a.harnessSession, turnCommitted: a.turnCommitted, podBroken: a.respawnRefused, reportFramed: a.reportFramed, harnessResult: a.harnessResult}
 }
 
 // respawner is a one-turn-per-process driver's next process: prepare runs
@@ -1544,6 +1634,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					switch ev.Kind {
 					case EventToolResult:
 						a.tools.ended(ev)
+						a.verbatim.ended(ev)
 						// A tool step's result is in. Its content, when the
 						// driver carries one, feeds the seen-values set for the
 						// answer's scrub and is never published. And the call
@@ -1604,9 +1695,16 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						a.flushProgressTail(ctx)
 						a.seam(seamActivity, ev.Tool)
 						a.tools.started(ev)
+						a.verbatim.started(ev)
 						a.cfg.Trajectory.Record(a.taskID, ev.Tool, ev.Input, nil, time.Now())
 						a.publishActivity(ctx, ev)
 					case EventResult:
+						// A failed result commits nothing on a harness that
+						// keeps only completed turns, so only one that didn't
+						// fail counts as kept (#8584).
+						if !ev.Failed {
+							a.harnessResult = true
+						}
 						a.flushProgressTail(ctx)
 						// What the turn cost goes out first, whatever the turn
 						// decided: a delegating turn, a steered one and an errored
@@ -2078,7 +2176,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
 	case sawResult && resultErr == "":
-		return a.completeWith(resultText)
+		// A child that ran an allowlisted collector command returns the
+		// record that command printed, at the head of its result.
+		return a.completeWith(a.verbatim.compose(resultText))
 	case sawResult:
 		state := lib.StateFailed
 		// The token is the driver's: a reason word, but a driver may
@@ -2458,6 +2558,17 @@ func (a *adapter) publishWorkingNote(text string) {
 	}
 }
 
+// publishStatusAcked builds a non-final status-update envelope once and
+// publishes it through publishAcked, so an ack lost to a dropped connection
+// is answered by a resend of the same envelope rather than failing the turn.
+func (a *adapter) publishStatusAcked(ctx context.Context, state lib.TaskState) error {
+	env, err := a.exec.StatusEnvelope(state, false)
+	if err != nil {
+		return err
+	}
+	return a.publishAcked(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
+}
+
 // publishWorking publishes one non-final status-update in state working
 // carrying text: never the thing that moves the task, and never final.
 func (a *adapter) publishWorking(ctx context.Context, text string) error {
@@ -2655,14 +2766,126 @@ func unstructuredReasoningReason(harnessSession string) string {
 // threshold has reaped it, is not an error.
 func (a *adapter) sessionConsumer(ctx context.Context, role, filter string, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
 	name := lib.SessionConsumerName(a.cfg.consumerStem(), role)
-	// A reused session and a warm profile worker run task after task under
-	// one stem (a profile worker's is the pod's until its confirms carry a
-	// task credential), so the previous task's consumer goes first rather
-	// than lending this one its delivery state.
+	// A reused session runs task after task under one stem, so the previous
+	// task's consumer goes first rather than lending this one its delivery
+	// state. A profile worker's stem is its task's (TaskStem): the delete
+	// removes whatever stands under that task's names.
 	if a.cfg.SessionReuse || a.cfg.ProfileExecutor {
-		_ = a.js.DeleteConsumer(ctx, lib.TasksStream, name)
+		_ = deleteConsumer(ctx, a.nc, a.js, name)
 	}
-	return a.js.CreateOrUpdateConsumer(ctx, lib.TasksStream, sessionConsumerConfig(name, filter, cfg))
+	cons, _, err := createConsumer(ctx, a.nc, a.js, sessionConsumerConfig(name, filter, cfg))
+	return cons, err
+}
+
+// runConsumerOp runs fn under a per-call timeout (consumerOpTimeout) after
+// waiting for nc to be connected, and cancels the call's context as soon as
+// nc disconnects or reconnects after the call begins. reconnects is nc's
+// reconnect count when fn began.
+func runConsumerOp[T any](ctx context.Context, nc *nats.Conn, fn func(context.Context) (T, error)) (res T, reconnects uint64, err error) {
+	opCtx, cancel := context.WithTimeout(ctx, consumerOpTimeout)
+	defer cancel()
+	if nc == nil {
+		res, err = fn(opCtx)
+		return res, 0, err
+	}
+	if werr := awaitBus(opCtx, func() bool { return nc.IsConnected() || nc.IsClosed() }); werr != nil {
+		if ctx.Err() == nil && !nc.IsClosed() {
+			werr = fmt.Errorf("%w: %w", errConsumerConnDropped, werr)
+		}
+		return res, 0, werr
+	}
+	if nc.IsClosed() {
+		res, err = fn(opCtx)
+		return res, 0, err
+	}
+	reconnects = nc.Stats().Reconnects
+	var lost atomic.Bool
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		if awaitBus(opCtx, func() bool {
+			return !nc.IsConnected() || nc.Stats().Reconnects != reconnects
+		}) == nil {
+			if !nc.IsClosed() {
+				lost.Store(true)
+			}
+			cancel()
+		}
+	}()
+	res, err = fn(opCtx)
+	cancel()
+	<-watched
+	if err != nil && lost.Load() && ctx.Err() == nil && !nc.IsClosed() {
+		err = fmt.Errorf("%w: %w", errConsumerConnDropped, err)
+	}
+	return res, reconnects, err
+}
+
+// isTransientConsumerErr reports whether err is a transient connection or
+// request failure that should be retried once the connection is back.
+func isTransientConsumerErr(err error) bool {
+	if err == nil || errors.Is(err, nats.ErrConnectionClosed) {
+		return false
+	}
+	return errors.Is(err, errConsumerConnDropped) ||
+		errors.Is(err, nats.ErrDisconnected) ||
+		errors.Is(err, nats.ErrConnectionReconnecting) ||
+		errors.Is(err, nats.ErrTimeout) ||
+		errors.Is(err, nats.ErrNoResponders) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+// deleteConsumer deletes name from TASKS, bounding each attempt by
+// consumerOpTimeout and retrying across a connection drop or reconnect.
+func deleteConsumer(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, name string) error {
+	var lastErr error
+	for attempt := range consumerOpAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(resendConnPoll):
+			}
+		}
+		_, _, err := runConsumerOp(ctx, nc, func(opCtx context.Context) (struct{}, error) {
+			return struct{}{}, js.DeleteConsumer(opCtx, lib.TasksStream, name)
+		})
+		if err == nil || errors.Is(err, jetstream.ErrConsumerNotFound) {
+			return nil
+		}
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
+			return err
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+// createConsumer creates or updates cfg on TASKS, bounding each attempt by
+// consumerOpTimeout and retrying across a connection drop or reconnect. It
+// returns the consumer and nc's reconnect count when the create began.
+func createConsumer(ctx context.Context, nc *nats.Conn, js jetstream.JetStream, cfg jetstream.ConsumerConfig) (jetstream.Consumer, uint64, error) {
+	var lastErr error
+	for attempt := range consumerOpAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, 0, ctx.Err()
+			case <-time.After(resendConnPoll):
+			}
+		}
+		cons, reconnects, err := runConsumerOp(ctx, nc, func(opCtx context.Context) (jetstream.Consumer, error) {
+			return js.CreateOrUpdateConsumer(opCtx, lib.TasksStream, cfg)
+		})
+		if err == nil {
+			return cons, reconnects, nil
+		}
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
+			return nil, 0, err
+		}
+		lastErr = err
+	}
+	return nil, 0, lastErr
 }
 
 // sessionConsumerConfig completes a session consumer's config: the exact name
@@ -2700,57 +2923,97 @@ func sessionConsumerConfig(name, filter string, cfg jetstream.ConsumerConfig) je
 func (a *adapter) priorEvents(ctx context.Context) (*lib.Task, error) {
 	subject := lib.TaskEventsSubject(a.cfg.Addressee(), a.cfg.TaskID)
 	name := lib.SessionConsumerName(a.cfg.consumerStem(), lib.SessionConsumerEvents)
-	cons, err := a.sessionConsumer(ctx, lib.SessionConsumerEvents, subject, jetstream.ConsumerConfig{
-		DeliverPolicy: jetstream.DeliverAllPolicy,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("events consumer on %s: %w", subject, err)
-	}
 	// Best effort: the inactivity threshold reaps it anyway, and a delete
 	// that fails must not fail the task.
-	defer func() { _ = a.js.DeleteConsumer(ctx, lib.TasksStream, name) }()
+	defer func() { _ = deleteConsumer(ctx, a.nc, a.js, name) }()
 
-	// FetchNoWait drains what the stream holds now and stops. A task still
-	// emitting is not a case here: this runs before the adapter has published
-	// anything, so whatever is present belongs to a predecessor.
+	var lastErr error
+	for attempt := range consumerOpAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(resendConnPoll):
+			}
+			// On a retry after a mid-batch disconnect, drop the previous
+			// attempt's AckNonePolicy consumer even on a one-task pod so
+			// CreateOrUpdateConsumer does not rebind to an advanced cursor.
+			_ = deleteConsumer(ctx, a.nc, a.js, name)
+		}
+		cons, err := a.sessionConsumer(ctx, lib.SessionConsumerEvents, subject, jetstream.ConsumerConfig{
+			DeliverPolicy: jetstream.DeliverAllPolicy,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("events consumer on %s: %w", subject, err)
+		}
+		events, err := a.fetchPriorEvents(ctx, cons, subject)
+		if err == nil {
+			if len(events) == 0 {
+				return nil, nil
+			}
+			task, ferr := lib.FoldTask(a.cfg.TaskID, events)
+			if ferr != nil {
+				return nil, fmt.Errorf("folding prior events for %s: %w", a.cfg.TaskID, ferr)
+			}
+			return task, nil
+		}
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+// fetchPriorEvents drains what the stream holds now on cons with FetchNoWait,
+// aborting the batch wait if a.nc disconnects or reconnects mid-fetch.
+func (a *adapter) fetchPriorEvents(ctx context.Context, cons jetstream.Consumer, subject string) ([]*lib.Envelope, error) {
 	var events []*lib.Envelope
 	for {
-		batch, err := cons.FetchNoWait(originFetchBatch)
-		if err != nil {
-			return nil, fmt.Errorf("events fetch on %s: %w", subject, err)
-		}
-		n := 0
-		for msg := range batch.Messages() {
-			n++
-			env, perr := lib.ParseEnvelope(msg.Data())
-			switch {
-			case perr != nil:
-				a.log.Error("respawn check skipping unparseable event", "subject", subject, "err", perr)
-			case env.Kind != lib.KindStatusUpdate && env.Kind != lib.KindArtifactUpdate:
-				a.log.Error("respawn check skipping non-event kind", "subject", subject, "kind", env.Kind)
-			case env.TaskID != a.cfg.TaskID:
-				a.log.Error("respawn check skipping event for another task", "subject", subject, "taskId", env.TaskID)
-			case env.To != nil && env.To.Session != a.cfg.Addressee():
-				a.log.Error("respawn check skipping to/addressee mismatch", "subject", subject, "to", env.To.Session)
-			default:
-				events = append(events, env)
+		n, _, err := runConsumerOp(ctx, a.nc, func(opCtx context.Context) (int, error) {
+			batch, err := cons.FetchNoWait(originFetchBatch)
+			if err != nil {
+				return 0, fmt.Errorf("events fetch on %s: %w", subject, err)
 			}
-		}
-		if err := batch.Error(); err != nil {
-			return nil, fmt.Errorf("events batch on %s: %w", subject, err)
+			count := 0
+			msgs := batch.Messages()
+			for msgs != nil {
+				select {
+				case <-opCtx.Done():
+					return 0, fmt.Errorf("events batch on %s: %w", subject, opCtx.Err())
+				case msg, ok := <-msgs:
+					if !ok {
+						msgs = nil
+						continue
+					}
+					count++
+					env, perr := lib.ParseEnvelope(msg.Data())
+					switch {
+					case perr != nil:
+						a.log.Error("respawn check skipping unparseable event", "subject", subject, "err", perr)
+					case env.Kind != lib.KindStatusUpdate && env.Kind != lib.KindArtifactUpdate:
+						a.log.Error("respawn check skipping non-event kind", "subject", subject, "kind", env.Kind)
+					case env.TaskID != a.cfg.TaskID:
+						a.log.Error("respawn check skipping event for another task", "subject", subject, "taskId", env.TaskID)
+					case env.To != nil && env.To.Session != a.cfg.Addressee():
+						a.log.Error("respawn check skipping to/addressee mismatch", "subject", subject, "to", env.To.Session)
+					default:
+						events = append(events, env)
+					}
+				}
+			}
+			if err := batch.Error(); err != nil {
+				return 0, fmt.Errorf("events batch on %s: %w", subject, err)
+			}
+			return count, nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		if n < originFetchBatch {
-			break
+			return events, nil
 		}
 	}
-	if len(events) == 0 {
-		return nil, nil
-	}
-	task, err := lib.FoldTask(a.cfg.TaskID, events)
-	if err != nil {
-		return nil, fmt.Errorf("folding prior events for %s: %w", a.cfg.TaskID, err)
-	}
-	return task, nil
 }
 
 // fetchOrigin reads the task's originating kind:message envelope off the
@@ -2956,14 +3219,6 @@ func (a *adapter) consumeIn(ctx context.Context, startSeq uint64, originEnvelope
 	// The first consumer is created synchronously: a task whose in subject
 	// cannot be opened at all has not started, and the caller needs that as
 	// an error rather than as a goroutine that fails later.
-	cons, err := a.sessionConsumer(ctx, lib.SessionConsumerIn, subject, jetstream.ConsumerConfig{
-		DeliverPolicy: jetstream.DeliverByStartSequencePolicy,
-		OptStartSeq:   nextSeq,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("in consumer: %w", err)
-	}
-
 	superCtx, stopSuper := context.WithCancel(ctx)
 	// Buffered by one: the error handler must never block the nats.go
 	// callback it runs on, and only the first terminal error of a given
@@ -2986,7 +3241,36 @@ func (a *adapter) consumeIn(ctx context.Context, startSeq uint64, originEnvelope
 		a.log.Warn("in consumer reported a non-terminal error", "task", a.cfg.TaskID, "err", cErr)
 	}
 
-	cc, err := cons.Consume(handler, jetstream.ConsumeErrHandler(errHandler))
+	var cons jetstream.Consumer
+	var cc jetstream.ConsumeContext
+	var err error
+	for attempt := range consumerOpAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				stopSuper()
+				return nil, fmt.Errorf("in consumer: %w", ctx.Err())
+			case <-time.After(resendConnPoll):
+			}
+			_ = deleteConsumer(ctx, a.nc, a.js, lib.SessionConsumerName(a.cfg.consumerStem(), lib.SessionConsumerIn))
+		}
+		cons, err = a.sessionConsumer(ctx, lib.SessionConsumerIn, subject, jetstream.ConsumerConfig{
+			DeliverPolicy: jetstream.DeliverByStartSequencePolicy,
+			OptStartSeq:   nextSeq,
+		})
+		if err != nil {
+			stopSuper()
+			return nil, fmt.Errorf("in consumer: %w", err)
+		}
+		cc, err = cons.Consume(handler, jetstream.ConsumeErrHandler(errHandler))
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil || !isTransientConsumerErr(err) {
+			stopSuper()
+			return nil, fmt.Errorf("consume in subject: %w", err)
+		}
+	}
 	if err != nil {
 		stopSuper()
 		return nil, fmt.Errorf("consume in subject: %w", err)
@@ -3179,6 +3463,57 @@ func promptFromOrigin(origin *lib.Envelope) string {
 		return ""
 	}
 	return textFromParts(m.Parts)
+}
+
+// withPushedReport puts the report a reply is under ahead of the reply,
+// framed as untrusted data (lib.FrameReport), when the submission carries
+// one: the gateway attaches a pushedReport part to a human turn under a
+// report its notify route posted into the conversation, on every route.
+// The hermes-bridge frames the same part the same way (attachPushedReport);
+// this executor has no session-kv lookup to fall back on, so a turn without
+// the part, or with one the gateway would not have written
+// (lib.PushedReportOf: no text, text past lib.PushedReportTextCap, a bad
+// task id, or a second part), runs on the person's words alone, and the
+// malformed part is logged. The cap is the part's own: a longer report
+// never reaches the model, since PushedReportOf refuses it.
+//
+// The opening prompt only, as on the bridge: a steer is a correction to a
+// turn that already has the report, and the gateway attaches the part to a
+// submission alone, never to a steer. Not limited to session pods: the
+// gateway writes the part on human turns alone, so a profile task does not
+// carry one, and a part that did reach one would be framed as untrusted all
+// the same.
+//
+// The gateway attaches a session-routed thread's report to every opening
+// turn there, and a reused pod's harness resumes the session that already
+// holds the report it framed before: the one framed there last (framed: the
+// reports framed into the session this run resumes) is not framed again, and
+// the turn runs on the person's words. A reply under an earlier report, after
+// another was framed, is framed again, so the model knows which report it
+// answers. A fresh pod has none, so its first turn frames it.
+func (a *adapter) withPushedReport(origin *lib.Envelope, prompt string, framed *framedReports) string {
+	var m lib.Message
+	if err := json.Unmarshal(origin.Payload, &m); err != nil {
+		return prompt
+	}
+	report, found, err := lib.PushedReportOf(m.Parts)
+	if err != nil {
+		a.log.Warn("pushedReport part ignored; the turn runs without the report it answers", "task", a.taskID, "err", err)
+		return prompt
+	}
+	if !found {
+		return prompt
+	}
+	key := framedReportKey(report)
+	if framed.latest(key) {
+		a.log.Debug("pushed report already in the resumed session; not framed again",
+			"task", a.taskID, "reportTask", report.TaskID, "bytes", len(report.Text))
+		return prompt
+	}
+	a.reportFramed = key
+	a.log.Info("pushed report attached from the gateway's relay",
+		"task", a.taskID, "reportTask", report.TaskID, "bytes", len(report.Text))
+	return lib.FrameReport(report.Text, prompt)
 }
 
 func textFromParts(parts []lib.Part) string {

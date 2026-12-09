@@ -85,8 +85,13 @@ ROSTER_WRITE = re.compile(r'trigger_job|"cron", *"(?:pause|resume)"')
 # fails the test below until it is listed here. infra_lock_exempt's comment
 # in the script names their stacks and is kept by hand.
 ROSTER_WRITERS = (
+    "fleet-audit-scheduled-cost-run-files-the-finding",
     "fleet-audit-scheduled-drift-run-files-the-finding",
+    "fleet-audit-scheduled-networking-run-files-the-finding",
+    "fleet-audit-scheduled-obtainability-run-files-the-finding",
+    "fleet-audit-scheduled-patch-run-files-the-finding",
     "fleet-audit-scheduled-run-files-the-finding",
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
     "fleet-audit-unchanged-manifest-skips-synthesis",
     "oobe-first-run-audits",
 )
