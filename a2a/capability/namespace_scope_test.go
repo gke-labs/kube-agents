@@ -11,9 +11,10 @@ import (
 
 // The namespace bound (#3009), against the verifier of today. The design is
 // docs/designs/profile-namespace-bound.md. Its section "Release order and
-// rollback" has a table of states, and each test here has the name of one
-// state. No test here needs code of release B: the grant of release B is a
-// fixture.
+// rollback" has a table of states, and each test here but the last has the
+// name of one state. Those tests need no code of release B: the grant of
+// release B is a fixture. The last test holds the one rule that release B
+// adds to this verifier ("Done when" 6 of the design).
 
 // boundGrantFixture is the grant of a bound task, as the gateway of release B
 // writes it to the `cap` bucket. The namespace is the last segment of its
@@ -36,6 +37,9 @@ const (
 	// outsideScopeRule is the part of the refusal that names the scope rule of
 	// Permits.
 	outsideScopeRule = "outside the capability's scope"
+	// exactGrantRule is the part of the refusal that names the rule of
+	// PermitsProfile for an ask with the namespace segment.
+	exactGrantRule = "under a grant with exactly that scope alone"
 	// dispatcherCaller is the caller of each ask here. It is the delegate that
 	// the gateway of today names on a profile grant (profileGrantDelegate in
 	// a2a/gateway/profiles.go). A fixture with another delegate fails the
@@ -152,5 +156,36 @@ func TestTheCapabilityVerifierIsBelowB(t *testing.T) {
 				t.Fatalf("got %+v, want a refusal that names %q", got, tc.refuse)
 			}
 		})
+	}
+}
+
+// "A capability verifier of B refuses an ask with the namespace segment under
+// a cluster grant" (the design, "Done when" 6). A cluster grant is a prefix
+// of each namespace scope of that cluster, so the scope rule of Permits admits
+// the ask. A dispatcher of release B that asks with the namespace segment
+// would then mint a namespace that no grant names. PermitsProfile admits such
+// an ask only under a grant with exactly that scope.
+//
+// The assertion on the reason catches a refusal that comes from another rule.
+// The first control catches a cluster grant that the verifier refuses for
+// each target. The second control catches a rule that refuses the ask also
+// under its own grant, which stops each bound task.
+func TestACapabilityVerifierOfBRefusesTheNamespaceAskUnderAClusterGrant(t *testing.T) {
+	boundGrant := loadBoundGrant(t)
+	clusterGrant := boundGrant
+	clusterGrant.Scope = boundClusterScope
+
+	got := askProfileRunUnder(t, clusterGrant, boundNamespaceScope)
+	if got.Allowed || !strings.Contains(got.Reason, exactGrantRule) {
+		t.Fatalf("the ask for the namespace scope under the cluster grant = %+v, want a refusal that names %q", got, exactGrantRule)
+	}
+
+	// Control: the cluster grant admits its own cluster scope, as today.
+	if got := askProfileRunUnder(t, clusterGrant, boundClusterScope); !got.Allowed {
+		t.Fatalf("control: the ask for the cluster scope under the cluster grant = %+v, want it admitted", got)
+	}
+	// Control: the grant with exactly the namespace scope admits the ask.
+	if got := askProfileRunUnder(t, boundGrant, boundNamespaceScope); !got.Allowed {
+		t.Fatalf("control: the ask for the namespace scope under its own grant = %+v, want it admitted", got)
 	}
 }

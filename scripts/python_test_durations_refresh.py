@@ -2,7 +2,7 @@
 """Re-record the durations file the Python test sweep is split by, from CI's logs.
 
     python3 scripts/python_test_durations_refresh.py record <durations-file> <runs> <shards>
-    python3 scripts/python_test_durations_refresh.py compare <git-ref> <durations-file> <shards>   (files on stdin)
+    python3 scripts/python_test_durations_refresh.py compare <git-ref> <durations-file> <shards> <workers>   (files on stdin)
 
 `make python-test-durations-refresh` and `make python-test-durations-compare`
 run the two. scripts/python_test_shards.py holds the rules both apply; this
@@ -24,14 +24,18 @@ newest first, to find `<runs>` that count, and fails when none does. It stops
 at the first run that does not count after one that did: the runs older than
 that one are from before the workflow had that many shards.
 
-A job's log comes from `gh run view --job <id> --log`. The REST endpoint
-`actions/jobs/<id>/logs` answered with no content when this was written
-(2026-12-07). An empty log, or one with no file's block in it, fails the
-script and leaves the durations file as it was.
+A job's log comes from `gh run view --job <id> --log`, the same command that
+lists the run's jobs. An empty log, or one with no file's block in it, fails
+the script and leaves the durations file as it was.
 
 `compare` prints what that script's `compare` prints, for the durations file
-`<git-ref>` holds against `<durations-file>`: each shard's predicted seconds
-under both, then `refresh=true` or `refresh=false`.
+`<git-ref>` holds against `<durations-file>`: each shard's predicted wall
+seconds on `<workers>` workers under both, then `refresh=true` or
+`refresh=false`. That is the sweep alone: a shard job's step also joins and
+reports the coverage. A file with no entry on either side is an error, and
+so is a `<workers>` past the other script's MAX_WORKERS. The ref reaches git
+after `--end-of-options`: git refuses a ref that starts with `-`, and it
+never acts as an option.
 """
 
 from __future__ import annotations
@@ -67,9 +71,12 @@ GIT = "git"
 CALL_TIMEOUT_SECONDS = 300
 #: The durations file's path in the repository, for `git show <ref>:<path>`.
 DURATIONS_REPO_PATH = "scripts/python_test_durations.tsv"
+#: What follows this is a revision to git, never an option (git 2.24 and later).
+END_OF_OPTIONS = "--end-of-options"
 USAGE = (
     "usage: python_test_durations_refresh.py record <durations-file> <runs> <shards>\n"
-    "       python_test_durations_refresh.py compare <git-ref> <durations-file> <shards>   (files on stdin)"
+    "       python_test_durations_refresh.py compare <git-ref> <durations-file> <shards> <workers>"
+    "   (files on stdin)"
 )
 RECORD = "record"
 COMPARE = "compare"
@@ -166,7 +173,7 @@ def record(durations: Path, runs: int, shards: int, repository: str) -> None:
     rules.write_durations(durations, download(runs, shards, repository))
 
 
-def compare(ref: str, durations: Path, shards: int, files: list[str]) -> str:
+def compare(ref: str, durations: Path, shards: int, workers: int, files: list[str]) -> str:
     """The other script's `compare` report, for the file `ref` holds against `durations`."""
     if not files:
         # No file gives every shard no seconds, and that reads as no refresh.
@@ -175,23 +182,33 @@ def compare(ref: str, durations: Path, shards: int, files: list[str]) -> str:
         # `read_durations` takes a missing file as an empty record, which
         # here would be an answer about nothing.
         raise RefreshError(f"no durations file at {durations}")
-    current = rules.parse_durations(call(GIT, "-C", str(rules.REPO_ROOT), "show", f"{ref}:{DURATIONS_REPO_PATH}"))
-    return rules.compare_report(*rules.compare(files, current, rules.read_durations(durations), shards))
+    shown = call(GIT, "-C", str(rules.REPO_ROOT), "show", END_OF_OPTIONS, f"{ref}:{DURATIONS_REPO_PATH}")
+    current, refreshed = rules.parse_durations(shown), rules.read_durations(durations)
+    # A file with no entry weighs every test file alike, and the answer is `refresh=false`.
+    if not current:
+        raise RefreshError(f"no entry in {DURATIONS_REPO_PATH} at {ref}")
+    if not refreshed:
+        raise RefreshError(f"no entry in the durations file at {durations}")
+    return rules.compare_report(*rules.compare(files, current, refreshed, shards, workers), workers)
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 4 or argv[0] not in (RECORD, COMPARE) or not COUNT_RE.fullmatch(argv[3]):
+    recording = len(argv) == 4 and argv[0] == RECORD and all(COUNT_RE.fullmatch(word) for word in argv[2:4])
+    comparing = (
+        len(argv) == 5
+        and argv[0] == COMPARE
+        and all(COUNT_RE.fullmatch(word) for word in argv[3:5])
+        and int(argv[4]) <= rules.MAX_WORKERS
+    )
+    if not recording and not comparing:
         print(USAGE, file=sys.stderr)
         return EXIT_USAGE
     try:
-        if argv[0] == RECORD:
-            if not COUNT_RE.fullmatch(argv[2]):
-                print(USAGE, file=sys.stderr)
-                return EXIT_USAGE
+        if recording:
             repository = os.environ.get(REPOSITORY_ENV) or DEFAULT_REPOSITORY
             record(Path(argv[1]), int(argv[2]), int(argv[3]), repository)
         else:
-            print(compare(argv[1], Path(argv[2]), int(argv[3]), sys.stdin.read().split()))
+            print(compare(argv[1], Path(argv[2]), int(argv[3]), int(argv[4]), sys.stdin.read().split()))
     except (RefreshError, ValueError, KeyError) as error:
         print(f"python_test_durations_refresh.py: {error}", file=sys.stderr)
         return EXIT_FAILED

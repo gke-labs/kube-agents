@@ -12,8 +12,14 @@ name: Bus nats-server Version Tests
 #     append, on a real server;
 #   - the rendered nats.conf forming a cluster over verified routes, and its
 #     retry when the seed route port is taken;
-#   - bustest's own cluster check, and a restart keeping the server's address
-#     and streams;
+#   - bustest's own cluster check, a restart keeping the server's address and
+#     streams, and, in each module, a check that the server the tests reach
+#     is the named binary at its version (#8660);
+#   - Kill sending SIGKILL and no graceful stop: version-independent (a fake
+#     server), run here because the #7104 shape needs an abrupt loss;
+#   - the bus version walk's gate reading three real servers' /varz and
+#     /jsz (#8445). That one has no embedded form: it skips unless the
+#     binary is set, so this workflow is the only place it runs.
 #   - in a2a, through its copy of bustest (#8505): an ephemeral consumer
 #     create with one of three servers killed (the #7104 shape, which can hang
 #     on any version before 2.14.8 without lib's bounded retry), a server
@@ -25,7 +31,9 @@ name: Bus nats-server Version Tests
 # its digest, read through mirror.gcr.io (Docker Hub's anonymous limit is per
 # runner IP, #7033), and cached by digest so most runs fetch nothing.
 #
-# Each test runs three times (-count=3): #8057's race showed in about half
+# tests/test_bus_version_workflow_run_names.py fails when a name in either
+# step's -run list matches no test, since go test runs nothing for it and
+# passes. Each test runs three times (-count=3): #8057's race showed in about half
 # the runs, so one pass proves little.
 #
 # The pin row is the one meant to be a required check, once it has run green
@@ -46,6 +54,10 @@ on:
       - "k8s-operator/internal/bustest/**"
       - "k8s-operator/internal/busmigrate/**"
       - "k8s-operator/internal/controller/platformagent_a2a_*nats*"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
       - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
       - "k8s-operator/go.mod"
       - "k8s-operator/go.sum"
@@ -54,6 +66,7 @@ on:
       - "a2a/gateway/people*.go"
       - "a2a/gateway/gateway.go"
       - "a2a/gateway/gateway_test.go"
+      - "a2a/gateway/console_test.go"
       - "a2a/go.mod"
       - "a2a/go.sum"
       - "hack/nats-server-bin.sh"
@@ -95,6 +108,10 @@ jobs:
               - "k8s-operator/internal/bustest/**"
               - "k8s-operator/internal/busmigrate/**"
               - "k8s-operator/internal/controller/platformagent_a2a_*nats*"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
               - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
               - "k8s-operator/go.mod"
               - "k8s-operator/go.sum"
@@ -103,6 +120,7 @@ jobs:
               - "a2a/gateway/people*.go"
               - "a2a/gateway/gateway.go"
               - "a2a/gateway/gateway_test.go"
+              - "a2a/gateway/console_test.go"
               - "a2a/go.mod"
               - "a2a/go.sum"
               - "hack/nats-server-bin.sh"
@@ -200,8 +218,13 @@ jobs:
       - name: Run the operator's bus tests
         if: env.RUN == 'true'
         working-directory: k8s-operator
+        env:
+          # Set here, not with the binary above, so a step that stops
+          # exporting the binary fails the real-server-only test instead of
+          # letting it skip while the job stays green (#8614).
+          A2A_BUS_REAL_SERVER_REQUIRED: "1"
         run: |
-          go test -count=3 -run '^(TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken)$' \
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion)$' \
             ./internal/bustest/ ./internal/busmigrate/ ./internal/controller/
 
       # Runs after a red operator step too, so one run shows both modules, but
@@ -210,8 +233,8 @@ jobs:
         if: env.RUN == 'true' && !cancelled() && steps.fetch.outcome == 'success'
         working-directory: a2a
         run: |
-          go test -count=3 -run '^(TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait|TestAssertion19_SurvivesServerRestart|TestAssertion20_ReconnectNoGapDedupHolds|TestHeldStopHandsBackAtOnceAcrossAClusterRoute|TestThePeopleMapFollowsTheBucketAcrossAServerRestart)$' \
-            ./lib/ ./gateway/
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait|TestAssertion19_SurvivesServerRestart|TestAssertion20_ReconnectNoGapDedupHolds|TestHeldStopHandsBackAtOnceAcrossAClusterRoute|TestThePeopleMapFollowsTheBucketAcrossAServerRestart)$' \
+            ./internal/bustest/ ./lib/ ./gateway/
 
       - name: Nothing the bus tests cover changed
         if: env.RUN != 'true'

@@ -1220,6 +1220,7 @@ func TestA2AReleaseImagesFollowTheAgentImage(t *testing.T) {
 		"worker":  {a2aWorkerImageEnvVar, a2aWorkerImage, "a2a-worker"},
 		"callout": {a2aCalloutImageEnvVar, a2aCalloutImage, "a2a-authcallout"},
 		"console": {a2aConsoleImageEnvVar, a2aConsoleImage, "a2a-console"},
+		"tools":   {a2aToolsImageEnvVar, a2aToolsImage, "a2a-tools"},
 	}
 	for label, r := range resolvers {
 		t.Run(label, func(t *testing.T) {
@@ -1283,7 +1284,7 @@ func TestA2AReleaseImagesFollowTheAgentImage(t *testing.T) {
 // TestNoPublicRegistryWhenMirrored states for the agent Deployment.
 func TestNextRenderFollowsTheAgentImageMirror(t *testing.T) {
 	const mirror = "mirror.corp.internal:5000/kube-agents"
-	for _, v := range []string{a2aGatewayImageEnvVar, a2aWorkerImageEnvVar, a2aCalloutImageEnvVar, a2aConsoleImageEnvVar, operatorImageEnvVar} {
+	for _, v := range []string{a2aGatewayImageEnvVar, a2aWorkerImageEnvVar, a2aCalloutImageEnvVar, a2aConsoleImageEnvVar, a2aToolsImageEnvVar, operatorImageEnvVar} {
 		t.Setenv(v, "")
 	}
 	t.Setenv(platformAgentImageEnvVar, mirror+"/platform-agent:0.3.0")
@@ -1308,6 +1309,14 @@ func TestNextRenderFollowsTheAgentImageMirror(t *testing.T) {
 	console := buildA2AConsoleDeployment(agent).Spec.Template.Spec.Containers[0]
 	if console.Image != mirror+"/a2a-console:0.3.0" {
 		t.Errorf("console image %q does not follow the agent image's mirror", console.Image)
+	}
+	mcp := buildA2AMCPDeployment(agent).Spec.Template.Spec.Containers[0]
+	if mcp.Image != mirror+"/a2a-tools:0.3.0" {
+		t.Errorf("MCP server image %q does not follow the agent image's mirror", mcp.Image)
+	}
+	curator := buildA2ACuratorDeployment(agent).Spec.Template.Spec.Containers[0]
+	if curator.Image != mirror+"/a2a-tools:0.3.0" {
+		t.Errorf("curator image %q does not follow the agent image's mirror", curator.Image)
 	}
 }
 
@@ -2127,8 +2136,8 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// traversable is enough.
 		{render: "console", builder: "buildA2AConsoleDeployment", container: "console", spec: console.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
-		// The MCP server runs from the console image, so the same base and
-		// the same reasoning: it reads its token and credential files by
+		// Dockerfile.tools, the MCP server's image, ends on the same base,
+		// so the same reasoning: it reads its token and credential files by
 		// absolute path and writes nothing.
 		{render: "mcp", builder: "buildA2AMCPDeployment", container: "mcp", spec: mcp.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
@@ -2137,7 +2146,7 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// nothing, so traversable is enough; the render sets WorkingDir "/".
 		{render: "teams-inbound", builder: "buildA2ATeamsInboundDeployment", container: teamsInboundContainer, spec: teamsInbound.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
-		// The OKF memory curator runs from the console image too, writing only
+		// The OKF memory curator runs from the tools image too, writing only
 		// to its mounted /var/lib/curator emptyDir by absolute path.
 		{render: "curator", builder: "buildA2ACuratorDeployment", container: a2aCuratorContainer, spec: curator.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
@@ -4019,6 +4028,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// status queries, read only.
 		"a2a.trigger.*.submit", "a2a.trigger.*.status", "a2a.trigger.*.stop",
 		"chat.incident.reply.gateway.>",
+		// Session pods' asks for their turn's credential (#7878), read only.
+		"credential.session.turn.*",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -4053,6 +4064,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"chat.incident",
 		// A session turn's end, core NATS; the gateway is its one writer.
 		"credential.session.turnend",
+		// The answer to a session pod's ask for its turn's credential, in
+		// the turn-credential reply namespace; the gateway is its one writer.
+		"credential.session.turnreply.>",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -5226,6 +5240,12 @@ func grantNamespaceAllowed(g string) bool {
 	if g == a2aSessionTurnEndSubject {
 		return true
 	}
+	// A session pod's ask for its turn's credential and the gateway's answer
+	// (#7878), each admitted as one exact subject for the same reason: the
+	// gateway's two grants, and nothing else under credential. is a grant.
+	if g == a2aSessionTurnCredentialAskWildcard || g == a2aSessionTurnCredentialReplyWildcard {
+		return true
+	}
 	first, _, _ := strings.Cut(g, ".")
 	return slices.Contains([]string{"a2a", "agents", "$JS", "$KV", "_INBOX"}, first)
 }
@@ -5260,6 +5280,14 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		// grow one: a sibling backend, a sibling verb, a suffix under a
 		// door subject, and the namespace wildcard.
 		{"chat.gchat.>", false},
+		// credential.* admits the three exact credential subjects alone.
+		{"credential.session.turnend", true},
+		{"credential.session.turn.*", true},
+		{"credential.session.turnreply.>", true},
+		{"credential.>", false},
+		{"credential.session.>", false},
+		{"credential.session.turn.>", false},
+		{"credential.session.turnreply.*", false},
 		{"chat.discord.*.in", false},
 		{"chat.console.*.status", false},
 		{"chat.console.*.in.x", false},
