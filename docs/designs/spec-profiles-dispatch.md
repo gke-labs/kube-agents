@@ -349,8 +349,8 @@ paths:
   task does. A child below an unattended trigger's run takes only the shared slots. The
   dispatcher tells them apart by the submission's requester: the trigger ingress writes
   `trigger`, and every task below copies its parent's. A child the dispatcher re-adopts after a
-  restart counts as an unattended chain's until it ends. So unattended work, its children
-  included, never holds the slots people need. When admission stalls over a cap, the
+  restart counts as an unattended chain's until it ends. So a trigger's run and its children
+  never hold the slots people need (a user schedule's run takes its creator's tier, as before). When admission stalls over a cap, the
   dispatcher's warning names the cap and counts the tasks holding slots by kind and side.
 - ~~Each durable counts against the TASKS consumer budget (#2077), so that formula includes
   them.~~ Amended 10/28: the durables live on `PROFILE_SUBMITS`, whose `max_consumers` is

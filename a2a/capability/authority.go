@@ -18,15 +18,8 @@ type authorityGrants struct {
 }
 
 type authorityBlock struct {
-	Grants    *authorityGrants    `json:"grants"`
-	Via       *Via                `json:"via"`
-	Requester *authorityRequester `json:"requester"`
-}
-
-// authorityRequester is the part of the block's requester read here: the
-// backend it came in through.
-type authorityRequester struct {
-	Backend string `json:"backend"`
+	Grants *authorityGrants `json:"grants"`
+	Via    *Via             `json:"via"`
 }
 
 // TriggerRequesterBackend is the requester backend of a task an unattended
@@ -44,7 +37,13 @@ func RequesterBackendFromAuthority(raw json.RawMessage) (string, error) {
 	if len(raw) == 0 {
 		return "", nil
 	}
-	var block authorityBlock
+	// A block of its own, so a requester this can't read never fails the
+	// other readers (RefFromAuthority, ViaFromAuthority) of the same block.
+	var block struct {
+		Requester *struct {
+			Backend string `json:"backend"`
+		} `json:"requester"`
+	}
 	if err := json.Unmarshal(raw, &block); err != nil {
 		return "", err
 	}

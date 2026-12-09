@@ -2,6 +2,8 @@ package dispatch
 
 import (
 	"encoding/json"
+	"fmt"
+	"math/rand"
 	"testing"
 	"time"
 
@@ -77,6 +79,63 @@ func TestTheOverCapReportNamesTheCapAndTheHolders(t *testing.T) {
 		if held[k] != v {
 			t.Errorf("held %v, want %v", held, want)
 			break
+		}
+	}
+}
+
+// Any order of reservations and releases, at every ceiling and reserve split
+// the config allows: the total never passes the ceiling, and unattended work
+// (top-level, and a trigger's chain's children past the child reserve) never
+// reaches into the interactive reserve.
+func TestTheReserveInvariantsHoldUnderAnyOrder(t *testing.T) {
+	type shape struct {
+		tier, kind      string
+		unattendedChain bool
+	}
+	shapes := []shape{
+		{"read", lib.SubmitKindTop, false},
+		{"unattended", lib.SubmitKindTop, false},
+		{"read", lib.SubmitKindChild, false},
+		{"read", lib.SubmitKindChild, true},
+	}
+	rnd := rand.New(rand.NewSource(8864))
+	for ceiling := 1; ceiling <= 8; ceiling++ {
+		for childRes := 0; childRes < ceiling; childRes++ {
+			for interRes := 0; childRes+interRes <= ceiling-1; interRes++ {
+				snap := capsSnapshot(ceiling)
+				snap.ChildReserve, snap.InteractiveReserve = childRes, interRes
+				p, _ := profileOf(snap, "chat")
+				d := bareDispatcher()
+				var held []*holding
+				for step := 0; step < 400; step++ {
+					if len(held) > 0 && rnd.Intn(3) == 0 {
+						i := rnd.Intn(len(held))
+						d.release(held[i], false)
+						held = append(held[:i], held[i+1:]...)
+					} else {
+						s := shapes[rnd.Intn(len(shapes))]
+						if h, _ := d.reserve(snap, p, s.tier, s.kind, fmt.Sprintf("t-%d", step), false, s.unattendedChain); h != nil {
+							held = append(held, h)
+						}
+					}
+					var unattendedTop, unattendedChildren int
+					for _, h := range d.active {
+						switch {
+						case h.kind == lib.SubmitKindChild && h.unattendedChain:
+							unattendedChildren++
+						case h.kind != lib.SubmitKindChild && h.unattended:
+							unattendedTop++
+						}
+					}
+					if len(d.active) > ceiling {
+						t.Fatalf("ceiling %d (child %d, interactive %d): %d held", ceiling, childRes, interRes, len(d.active))
+					}
+					if unattendedTop+max(0, unattendedChildren-childRes) > ceiling-childRes-interRes {
+						t.Fatalf("ceiling %d (child %d, interactive %d): unattended work reached a reserve: %d top, %d children",
+							ceiling, childRes, interRes, unattendedTop, unattendedChildren)
+					}
+				}
+			}
 		}
 	}
 }

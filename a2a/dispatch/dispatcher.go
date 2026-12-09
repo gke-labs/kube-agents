@@ -1083,7 +1083,7 @@ const capHeld = "already held here"
 //     slots (#8864). An interactive top-level task takes the interactive
 //     reserve first, then the shared slots; unattended top-level work only
 //     the shared slots. So parents never hold the slots their children
-//     need, and unattended work, its children included, never holds the
+//     need, and a trigger's run, its children included, never holds the
 //     slots people need. Counting the reserves, an unattended chain's
 //     children are placed in the child reserve first, since they have no
 //     other reserve to fall back on.

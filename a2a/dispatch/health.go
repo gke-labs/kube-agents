@@ -89,7 +89,7 @@ const (
 )
 
 // overCapReport is, for the over-cap stalled durables, the cap each one's
-// waiting submissions were last refused by (reserve's names: profile
+// oldest waiting submission was last refused by (reserve's names: profile
 // concurrency, install ceiling, or the free slots reserved for other kinds),
 // and the tasks holding slots, counted by kind and side.
 func (d *Dispatcher) overCapReport(durables []string) (map[string]string, map[string]int) {
@@ -100,9 +100,13 @@ func (d *Dispatcher) overCapReport(durables []string) (map[string]string, map[st
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	caps := map[string]string{}
+	oldest := map[string]time.Time{}
 	for _, w := range d.waiting {
-		if stalled[w.durable] && w.why != "" && w.why != ReasonNoWorker && w.why != waitHandOffFailed && w.why != waitBreaker {
-			caps[w.durable] = w.why
+		if !stalled[w.durable] || w.why == "" || w.why == ReasonNoWorker || w.why == waitHandOffFailed || w.why == waitBreaker {
+			continue
+		}
+		if at, seen := oldest[w.durable]; !seen || w.queued.Before(at) {
+			oldest[w.durable], caps[w.durable] = w.queued, w.why
 		}
 	}
 	held := map[string]int{}
@@ -218,9 +222,9 @@ func (d *Dispatcher) logHealth() {
 		// Which cap holds each, and what holds the slots: the operator reads
 		// whether one chain is holding them while it works, or something is
 		// stuck. Nothing here detects a cycle, so the line doesn't claim one.
-		caps, held := d.overCapReport(overCap)
-		d.log.Warn("admission stalled: submissions waiting over a cap with no admission; the tasks holding the slots must end first",
-			"durables", overCap, "caps", caps, "holding", held, "stallAfter", d.cfg.StallAfter)
+		caps, holders := d.overCapReport(overCap)
+		d.log.Warn("admission stalled: submissions waiting over a cap with no admission; they wait until the tasks holding the slots end, at the latest at their parents' deadlines",
+			"durables", overCap, "caps", caps, "holding", holders, "stallAfter", d.cfg.StallAfter)
 	}
 	if len(noWorker) > 0 {
 		d.log.Warn("admission stalled: no ready worker took a submission; check the pool's pods",
