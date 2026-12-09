@@ -542,7 +542,7 @@ e2e-tests: ## Run the live E2E promotion test suite against the target GKE clust
 # python-tests.yml runs: a run with another number is not read, and
 # tests/test_python_test_durations_refresh.py holds it to the workflow's
 # matrix. python-test-durations-refresh.yml runs both targets each week, and
-# when a person starts it, and opens an issue that holds the file on `refresh=true`.
+# when a person starts it, and opens an issue that names the file's artifact on `refresh=true`.
 # PYTHON_TEST_CI_JOBS is what PYTHON_TEST_JOBS comes to in a shard job:
 # python-tests.yml does not set it, so it is `nproc` on the job's runner, which
 # has four cores. The value here is for a person's machine;
