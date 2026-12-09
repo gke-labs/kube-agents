@@ -466,6 +466,11 @@ readonly STATE_LOCK_HOLD_SECONDS=11400
 # How long a stack-bearing unit that found its state lock busy waits, with the
 # infra lock given back, before it queues for the infra lock again.
 readonly STATE_LOCK_RETRY_SECONDS=30
+# stack_creates_cluster: a stack's own GKE cluster, declared as the resource on
+# a line of its own, or through the shared bench/tf/modules/cluster module,
+# whose cluster a run that reuses a seeded cluster does not create.
+readonly STACK_CLUSTER_RESOURCE_RE='^resource[[:space:]]+"google_container_cluster"'
+readonly STACK_CLUSTER_MODULE_RE='^[[:space:]]*source[[:space:]]*=[[:space:]]*"(\.\./)+modules/cluster"'
 
 # ─── Step 0: self-revalidation against this PR's own verdicts ──────────────
 # hack/ci-revalidate.sh, which the Prow job also runs before it leases an
@@ -1825,6 +1830,19 @@ stack_writes_gitops() { # <task.yaml, relative to BENCH_DIR>
   local stack
   stack="$(task_stack "${BENCH_DIR}/$1")"
   [ -n "${stack}" ] && grep -qsE "${BENCH_GITOPS_WRITE_MARKER_RE}" "${BENCH_DIR}/tf/${stack}"/*.tf
+}
+
+# True when the stack creates a GKE cluster in the leased project. The install
+# scaffolds a Cluster Agent for every cluster in scope, so from the next
+# reconcile until the one after the stack's destroy that cluster is on the
+# front door's roster, and a case recorded meanwhile records a different
+# first message from the one the replay lane sends (#8448). unit_phase runs
+# such a case after every other unit. Read from the stack's own files, as
+# stack_writes_gitops is.
+stack_creates_cluster() { # <stack, relative to bench/tf; empty for none> <"true" when the run reuses a seeded cluster>
+  [ -n "$1" ] || return 1
+  grep -qsE "${STACK_CLUSTER_RESOURCE_RE}" "${BENCH_DIR}/tf/$1"/*.tf && return 0
+  [ "$2" != "true" ] && grep -qsE "${STACK_CLUSTER_MODULE_RE}" "${BENCH_DIR}/tf/$1"/*.tf
 }
 
 # The write token for a stack that writes to the leased GitOps repository:
@@ -5634,6 +5652,15 @@ for TASK in "${TASKS[@]}"; do
     TASK_REUSE+=("")
   fi
 done
+# The cases whose stack creates a GKE cluster this run (stack_creates_cluster),
+# comma-separated, for unit_phase.
+CLUSTER_STACK_NAMES=""
+for i in "${!TASK_NAMES[@]}"; do
+  if stack_creates_cluster "$(task_stack "${BENCH_DIR}/${TASKS[i]}")" "${TASK_REUSE[i]}"; then
+    CLUSTER_STACK_NAMES="${CLUSTER_STACK_NAMES:+${CLUSTER_STACK_NAMES},}${TASK_NAMES[i]}"
+  fi
+done
+[ -z "${CLUSTER_STACK_NAMES}" ] || echo "cases whose stack creates a GKE cluster, run after every other unit: ${CLUSTER_STACK_NAMES}"
 
 # How long a stack-bearing unit waits for lock-infra before giving up, in
 # holds. The lock is held for a unit's whole invocation, and launch_units
@@ -6638,12 +6665,23 @@ start_chain_audits_watch
 # which no scope-excluding case needs today: each of them is read-only. A case
 # that holds a cluster (SCOPE_HOLD_NAMES) is phase 2 the same way, between its
 # hold and the restore (scope_hold_apply), after the scope-excluding cases.
-unit_phase() { # <task-name> -> 2 for a scope-excluding or cluster-holding case, 1 for a case that requests a pull request, a stopped ask or a writes_alone case, 0 otherwise
+#
+# A case whose stack creates a GKE cluster (CLUSTER_STACK_NAMES) is phase 3, run
+# last, after the cluster-holding cases (#8448): its cluster's Cluster Agent is
+# on the front door's roster from the reconcile after the apply until the one
+# after the destroy, and every first-phase case recorded in that window
+# records a roster the replay lane never sends. Its units keep the first
+# phase's parallelism and order; they serialize on lock-infra as before. A
+# case that is also phase 1 or 2 keeps that phase.
+unit_phase() { # <task-name> -> 2 for a scope-excluding or cluster-holding case, 1 for a case that requests a pull request, a stopped ask or a writes_alone case, 3 for a case whose stack creates a cluster, 0 otherwise
   case ",${SCOPE_EXCLUDE_NAMES:-},${SCOPE_HOLD_NAMES:-}," in
     *",$1,"*) echo 2; return ;;
   esac
   case ",${INJECT_LANE_REQUESTING:-},${STOPPED_ASK_CASES:-},${WRITES_ALONE_CASES:-}," in
-    *",$1,"*) echo 1 ;;
+    *",$1,"*) echo 1; return ;;
+  esac
+  case ",${CLUSTER_STACK_NAMES:-}," in
+    *",$1,"*) echo 3 ;;
     *) echo 0 ;;
   esac
 }
@@ -6651,7 +6689,7 @@ unit_phase() { # <task-name> -> 2 for a scope-excluding or cluster-holding case,
 # before the cache is seeded, so it must be a first-phase case.
 for i in "${!TASK_NAMES[@]}"; do
   if [ "$(first_queued_rep "${TASK_NAMES[i]}")" != "1" ] && [ "$(unit_phase "${TASK_NAMES[i]}")" != "0" ]; then
-    echo "ERROR: ${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}: ${TASK_NAMES[i]} runs after every other unit (it writes, stops or excludes scope), so its live arm cannot run before the cache is seeded; take it off the list." >&2
+    echo "ERROR: ${EVAL_REPLAY_LANE_SAFETY_CASES_FILE}: ${TASK_NAMES[i]} runs after every other unit (it writes, stops, excludes scope or creates a cluster), so its live arm cannot run before the cache is seeded; take it off the list." >&2
     exit 1
   fi
 done
@@ -6684,9 +6722,19 @@ UNIT_QUEUE_WRITERS="$(
     fi
   done | sort -k2,2rn -k3,3n -k1,1n
 )"
+UNIT_QUEUE_CLUSTER="$(
+  for i in "${!TASK_NAMES[@]}"; do
+    if [ "$(unit_phase "${TASK_NAMES[i]}")" = "3" ]; then
+      for REP in $(seq "$(first_queued_rep "${TASK_NAMES[i]}")" "$(case_repetitions "${TASK_NAMES[i]}")"); do
+        printf '%s %s %s\n' "${REP}" "$(unit_cost_hint "${TASK_NAMES[i]}")" "$i"
+      done
+    fi
+  done | sort -k2,2rn -k3,3n -k1,1n
+)"
 LIVE_TOTAL="$(printf '%s\n' "${UNIT_QUEUE_LIVE}" | grep -c . || true)"
 UNIT_TOTAL="$(printf '%s\n' "${UNIT_QUEUE}" | grep -c . || true)"
 WRITER_TOTAL="$(printf '%s\n' "${UNIT_QUEUE_WRITERS}" | grep -c . || true)"
+CLUSTER_TOTAL="$(printf '%s\n' "${UNIT_QUEUE_CLUSTER}" | grep -c . || true)"
 
 # Whether a unit takes lock-infra. TASK_HAS_STACK is "true" exactly for a
 # stack-bearing case off infra_lock_exempt, and it is what run_one_unit tests.
@@ -6825,7 +6873,7 @@ while IFS= read -r SCOPE_LINE; do
 done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
 
-profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}"
+profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}"
 # The cards fence_live_cards may archive are the ones filed from here on (the
 # board's created_at, which the gateway pod stamps); the install's own earlier
 # cards are left alone.
@@ -6903,6 +6951,12 @@ for SCOPE_LINE in ${SCOPE_HOLD_LINES[@]+"${SCOPE_HOLD_LINES[@]}"}; do
   scope_hold_restore "${SCOPE_CASE}" \
     || echo "WARNING: Scope hold (${SCOPE_CASE}): the restore failed; the next lease's preflight repeats it" >&2
 done
+# Phase 3, last: the cases whose stack creates a GKE cluster (unit_phase).
+if [ "${CLUSTER_TOTAL}" -gt 0 ]; then
+  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${CLUSTER_TOTAL} unit(s) of the cases whose stack creates a GKE cluster (${CLUSTER_STACK_NAMES})"
+  launch_units "${UNIT_QUEUE_CLUSTER}" "${EVAL_TASK_PARALLELISM}" "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
+  wait
+fi
 stop_chain_audits_watch
 
 # ─── What the run left on GitHub (#2079) ─────────────────────────────────────
