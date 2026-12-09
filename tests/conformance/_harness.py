@@ -654,11 +654,18 @@ SOURCES: dict[str, Source] = {
     ),
     # The credentials that the two verifiers share: signed with fixed test
     # keys, each with the clock that it was signed for. The A3 row of the
-    # task gate reads the valid one and two refused ones; the row of the
+    # task gate reads the valid one and five refused ones; the row of the
     # exec handler reads the valid one.
     "task_credential_fixtures": Source(
         "a2a/taskcred/testdata/credential_proxy_fixtures.json",
-        ('"name": "valid"', '"name": "tampered after signing"', '"name": "signed by an untrusted key, naming it"'),
+        (
+            '"name": "valid"',
+            '"name": "tampered after signing"',
+            '"name": "signed by an untrusted key, naming it"',
+            '"name": "the nats audience"',
+            '"name": "expiry past the ceiling plus skew from now"',
+            '"name": "a span past the ceiling, with exp-now inside it"',
+        ),
     ),
     "operator_metrics_peer": Source(
         "k8s-operator/internal/controller/platformagent_manifests.go",

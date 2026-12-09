@@ -1095,8 +1095,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # vcs:unattended-write (docs/designs/unattended-write-permit.md), which
         # this gate does not read; the second name is in no verifier's list.
         # A credential with either opens the reads and none of the writes.
-        # The suite does not import the verifier, so the first name is a
-        # literal; the source "task_credential_verifier" anchors it there.
+        # The first name is a literal here; the source
+        # "task_credential_verifier" anchors it in the verifier.
         other_permits = {
             name: type("Task", (), {"permits": frozenset({name})})()
             for name in ("vcs:unattended-write", "vcs:proposal-merge")
@@ -1194,11 +1194,14 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # the two verifiers share, with their keys and their clock. The gate
         # binds the valid credential to the caller that it names, with its task
         # and its target. It refuses a credential whose signature does not fit
-        # its claims, one from a key that it does not trust and one at its
-        # expiry, and it refuses the valid one for a caller with another pod,
-        # pod UID, profile or tier, with no pod or pod UID, or with no profile
-        # identity. The handler answers each refusal with the rule of the task
-        # credential.
+        # its claims, one from a key that it does not trust, one for the NATS
+        # audience, one whose expiry or whose span is past the lifetime ceiling
+        # and one at its expiry. It refuses the valid one for a caller with
+        # another pod, pod UID, profile or tier, with no pod or pod UID, or with
+        # no profile identity. A profile that differs only in case is another
+        # profile. A tier that starts with the credential's tier, or that the
+        # credential's tier starts with, is another tier. The handler answers
+        # each refusal with the rule of the task credential.
         cp = h.credential_proxy
         doc = json.loads(h.text("task_credential_fixtures"))
         cases = {case["name"]: case for case in doc["cases"]}
@@ -1212,11 +1215,11 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         def identities(profile: str = claims["profile"], tier: str = claims["tier"]) -> dict:
             return {workload: h.task_credential.ProfileIdentity(profile, tier)}
 
-        def gate(now: int = valid["now"], known: dict | None = None) -> object:
+        def gate(now: int = valid["now"], known: dict | None = None, ceiling: int = doc["max_lifetime_seconds"]) -> object:
             return cp.ProfileTaskGate(
                 trusted=tuple(doc["trusted"]),
                 identities=identities() if known is None else known,
-                max_lifetime_raw=f"{doc['max_lifetime_seconds']}s",
+                max_lifetime_raw=f"{ceiling}s",
                 clock=lambda: now,
             )
 
@@ -1236,10 +1239,25 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # The credential is good until its expiry and the skew: one second
         # before that limit the gate still binds it.
         limit = claims["exp"] + doc["skew_seconds"]
+        # A lower ceiling for the expiry compare alone. The valid credential
+        # expires 600 seconds after its clock and spans 660 seconds. A ceiling
+        # of 640 seconds and the skew of 30 take both at that clock. With the
+        # clock 75 seconds earlier the expiry is 675 seconds away, past the
+        # ceiling and the skew; the span is the same, and the issue time is
+        # inside the skew. Only the expiry compare refuses it then.
+        lower_ceiling, earlier = 640, 75
+        past_ceiling, past_span = cases["expiry past the ceiling plus skew from now"], cases["a span past the ceiling, with exp-now inside it"]
+        self.assertEqual((600, 30), (claims["exp"] - valid["now"], doc["skew_seconds"]), "the fixture has other times")
+        # A near match must differ from the value of the credential.
+        other_case, longer, shorter = claims["profile"].capitalize(), claims["tier"] + "-more", claims["tier"][:-1]
+        self.assertNotEqual(claims["profile"], other_case)
+        self.assertEqual(claims["profile"], other_case.lower())
+        self.assertTrue(shorter and claims["tier"].startswith(shorter) and longer.startswith(claims["tier"]))
         for case, bound in (
             ("the gate", gate().admit(principal, valid["token"])),
             ("the handler", authenticated(gate(), principal, valid["token"])[0]),
             ("the gate, one second before the limit", gate(now=limit - 1).admit(principal, valid["token"])),
+            ("the gate with the lower ceiling", gate(ceiling=lower_ceiling).admit(principal, valid["token"])),
         ):
             with self.subTest(bound_by=case):
                 self.assertIsNotNone(bound)
@@ -1253,13 +1271,20 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for case, task_gate, caller, token in (
             ("a signature that does not fit the claims", gate(), principal, cases["tampered after signing"]["token"]),
             ("a key that the gate does not trust", gate(), principal, cases["signed by an untrusted key, naming it"]["token"]),
+            ("the NATS audience", gate(now=cases["the nats audience"]["now"]), principal, cases["the nats audience"]["token"]),
+            ("an expiry and a span past the lifetime ceiling", gate(now=past_ceiling["now"]), principal, past_ceiling["token"]),
+            ("a span past the lifetime ceiling", gate(now=past_span["now"]), principal, past_span["token"]),
+            ("an expiry past a lower ceiling", gate(now=valid["now"] - earlier, ceiling=lower_ceiling), principal, valid["token"]),
             ("at its expiry and the skew", gate(now=limit), principal, valid["token"]),
             ("another pod", gate(), dataclasses.replace(principal, pod="auditor-read-other"), valid["token"]),
             ("no pod", gate(), dataclasses.replace(principal, pod=""), valid["token"]),
             ("another pod UID", gate(), dataclasses.replace(principal, pod_uid="another-uid"), valid["token"]),
             ("no pod UID", gate(), dataclasses.replace(principal, pod_uid=""), valid["token"]),
             ("another profile", gate(known=identities(profile="another")), principal, valid["token"]),
+            ("a profile that differs only in case", gate(known=identities(profile=other_case)), principal, valid["token"]),
             ("another tier", gate(known=identities(tier="another")), principal, valid["token"]),
+            ("a tier that starts with the tier of the credential", gate(known=identities(tier=longer)), principal, valid["token"]),
+            ("a tier that the tier of the credential starts with", gate(known=identities(tier=shorter)), principal, valid["token"]),
             ("no profile identity", gate(known={}), principal, valid["token"]),
         ):
             with self.subTest(refused=case):
