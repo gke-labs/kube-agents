@@ -935,14 +935,10 @@ func TestAChildPostsNothingOnlyWhileItsProfileParentWaitsOnIt(t *testing.T) {
 		{"ended, not yet handled", TaskRef{ID: "p-unread", Addressee: "cluster", Tier: "read", endedUnread: true}, true, false},
 		{"relay retired its index", TaskRef{ID: "p-gone", Addressee: "cluster", Tier: "read"}, false, false},
 		{"session parent", TaskRef{ID: "p-session", Addressee: "platform"}, true, false},
-		{"withdrew the batch", TaskRef{ID: "p-withdrew", Addressee: "cluster", Tier: "read", DelegationEnd: "withdrawn"}, true, false},
 	}
 	for _, tc := range cases {
 		rec := &SessionRecord{Key: "discord:20/" + tc.parent.ID, ContextID: "ctx-" + tc.parent.ID}
 		child := TaskRef{ID: tc.parent.ID + "-child", Addressee: "prod-east", Tier: "read", Role: taskRoleChild, ParentTaskID: tc.parent.ID}
-		if tc.parent.DelegationEnd != "" {
-			child.BatchIndex = 1
-		}
 		rec.Tasks = []TaskRef{tc.parent, child}
 		if tc.indexed {
 			if err := r.g.reg.IndexTask(ctx, tc.parent.ID, rec.Key); err != nil {

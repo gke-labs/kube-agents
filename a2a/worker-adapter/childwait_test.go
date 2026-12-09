@@ -205,8 +205,8 @@ func waitWorkingNote(t *testing.T, url, addressee, taskID, want string) {
 			}
 			if s.Status.State == lib.StateWorking && s.Status.Message != nil && joinParts(s.Status.Message.Parts) == want {
 				// The note carries the childWait part beside its text, so a
-				// gateway that knows it shows the wait on the task's line
-				// rather than posting it (#7904).
+				// gateway that knows it doesn't post it: the delegated child's
+				// line shows the wait (#7904).
 				if w, ok := lib.ChildWaitOf(s.Status.Message.Parts); !ok || w.Outstanding < 1 {
 					t.Fatalf("the working note %q carries no childWait part", want)
 				}

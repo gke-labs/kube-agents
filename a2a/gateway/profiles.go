@@ -858,13 +858,6 @@ func (g *Gateway) profileParentWaitsOn(ctx context.Context, rec *SessionRecord, 
 	if !ok || parent.Tier == "" || parent.endedUnread || parent.Canceled || parent.TerminalObserved {
 		return false
 	}
-	// A batch the parent withdrew had each entry's end sent then
-	// (endWithdrawnProfileBatch), and profileBatchChildEnded sends it no
-	// more: a child of that batch that completes now reaches no parent, so
-	// its answer posts.
-	if ref.BatchIndex > 0 && parent.DelegationEnd != "" {
-		return false
-	}
 	return !g.parentEnded(ctx, parent.ID)
 }
 
