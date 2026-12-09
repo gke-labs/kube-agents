@@ -2752,6 +2752,94 @@ Mutation(
         "had before the toggles were split",
     ),
     Mutation(
+        "C1-web-console-default-admits-the-namespace",
+        "charts/kube-agents/templates/web-console.yaml",
+        ("  {{- else }}\n  ingress: []\n",
+         "  {{- else }}\n  ingress:\n    - from:\n        - podSelector: {}\n"),
+        "test_C1_the_web_console_admits_no_pod_and_lists_no_host_without_the_gateway_setting",
+        "let the pods beside the console reach it on every install, so an "
+        "in-namespace proxy works without the setting -- every agent pod then "
+        "reaches the console that holds the agent's API key",
+    ),
+    Mutation(
+        "C1-web-console-default-lists-a-host",
+        "charts/kube-agents/templates/web-console.yaml",
+        ('            {{- if $gateway }}\n            - name: GATEWAY_HOSTS\n'
+         '              value: {{ join "," $gateway.hosts | quote }}\n',
+         '            - name: GATEWAY_HOSTS\n'
+         '              value: {{ join "," (($gateway | default dict).hosts | default (list "console.internal")) | quote }}\n'
+         '            {{- if $gateway }}\n'),
+        "test_C1_the_web_console_admits_no_pod_and_lists_no_host_without_the_gateway_setting",
+        "give the host list a default name so the block is shorter to write -- "
+        "the binary then answers that name on installs that never set the block",
+    ),
+    Mutation(
+        "C1-web-console-gateway-admits-the-whole-namespace",
+        "charts/kube-agents/templates/web-console.yaml",
+        ('              kubernetes.io/metadata.name: {{ .namespace | quote }}\n'
+         '          podSelector:\n            matchLabels:\n'
+         '              kubeagents.x-k8s.io/console-ingress: "true"\n',
+         '              kubernetes.io/metadata.name: {{ .namespace | quote }}\n'),
+        "test_C1_the_web_console_gateway_setting_admits_exactly_the_peers_and_hosts_set",
+        "drop the pod label from the peer, since naming the namespace already "
+        "says where the ingress gateway is -- every pod in that namespace is "
+        "then the ingress gateway",
+    ),
+    Mutation(
+        "C1-web-console-gateway-admits-every-port",
+        "charts/kube-agents/templates/web-console.yaml",
+        ("      ports:\n        - protocol: TCP\n          port: 8080\n  {{- else }}\n",
+         "  {{- else }}\n"),
+        "test_C1_the_web_console_gateway_setting_admits_exactly_the_peers_and_hosts_set",
+        "leave the port off the rule, since the console listens on one -- the "
+        "rule then admits the peers to any port the pod ever opens",
+    ),
+    Mutation(
+        "C1-web-console-host-check-not-applied",
+        "a2a/cmd/web-console/main.go",
+        ("\t\tif !loopbackHosts[hostOnly(r.Host)] {\n", '\t\tif r.Host == "" {\n'),
+        "test_C1_the_web_console_binary_answers_loopback_hosts_alone_with_no_host_listed",
+        "refuse only a request with no Host, since the NetworkPolicy already "
+        "keeps pods out -- a rebinding page in the operator's browser then "
+        "reaches the forwarded port under its own name",
+    ),
+    Mutation(
+        "C1-web-console-route-outside-the-host-check",
+        "a2a/cmd/web-console/main.go",
+        ('\tmux.Handle("GET /api/status", s.requireLocalHost(http.HandlerFunc(s.handleStatus)))\n',
+         '\tmux.Handle("GET /api/status", http.HandlerFunc(s.handleStatus))\n'),
+        "test_C1_the_web_console_binary_answers_loopback_hosts_alone_with_no_host_listed",
+        "register the status route bare so a monitoring probe can read it by "
+        "pod IP -- a route then answers any Host, on any install",
+    ),
+    Mutation(
+        "C1-web-console-listed-host-served-on-loopback",
+        "a2a/cmd/web-console/gateway.go",
+        ("\t\tif fromLoopback {\n", "\t\tif false {\n"),
+        "test_C1_the_web_console_binary_answers_each_address_on_its_own_kind_of_connection",
+        "answer a listed host on a port-forward too, so an operator can test "
+        "the ingress gateway's name locally -- a sidecar or proxy that passes "
+        "traffic on from loopback then skips nothing the rule was for",
+    ),
+    Mutation(
+        "C1-web-console-loopback-name-served-off-loopback",
+        "a2a/cmd/web-console/gateway.go",
+        ("\t\tif !fromLoopback {\n", "\t\tif false {\n"),
+        "test_C1_the_web_console_binary_answers_each_address_on_its_own_kind_of_connection",
+        "serve a loopback name from any peer, as with no host listed -- an "
+        "ingress gateway that rewrites the authority to localhost, or an "
+        "admitted pod that sends it, then gets in unlogged",
+    ),
+    Mutation(
+        "C1-web-console-loopback-peer-is-all-of-127",
+        "a2a/cmd/web-console/gateway.go",
+        ("\t\treturn v4.String() == loopbackPeerV4\n", "\t\treturn v4.IsLoopback()\n"),
+        "test_C1_the_web_console_binary_answers_each_address_on_its_own_kind_of_connection",
+        "use the standard library's loopback test for the peer -- 127.0.0.6, "
+        "where an Istio sidecar passes ingress gateway traffic on from, then "
+        "reads as a port-forward",
+    ),
+    Mutation(
         "C1-default-shell-sandbox-runtime-class-empty",
         "charts/kube-agents/values.yaml",
         (
@@ -2824,6 +2912,15 @@ Mutation(
         "pass the MCP relay's reply through untouched because the upstream is "
         "Google's -- a document a tool returns can still quote a token, and "
         "the profile worker's model reads it",
+    ),
+    Mutation(
+        "C1-broker-mcp-reply-in-a-content-coding-relayed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            upstream.body\n            and upstream.content_coding\n            and principal is not None\n",
+         "            upstream.body\n            and False\n            and principal is not None\n"),
+        "test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_in_a_content_coding",
+        "answer a profile caller's reply with a body in a content coding as a "
+        "reply with no coding, where the relay asks for none and decodes none",
     ),
     Mutation(
         "C1-broker-json-escape-boundary-dropped",
@@ -3748,6 +3845,35 @@ Mutation(
         "parameters, which the parent's model writes",
     ),
     Mutation(
+        "A3-hold-notice-any-session",
+        "a2a/lib/dispatch.go",
+        ("\treturn env != nil && !s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted\n",
+         "\treturn env != nil && !s.Final && s.Status.State == StateSubmitted\n"),
+        "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
+        "drop the hold notice's session condition, so the gateway or any "
+        "writer a supervisor subject's grant reaches could post a non-final "
+        "\"queued\" there",
+    ),
+    Mutation(
+        "A3-hold-notice-any-state",
+        "a2a/lib/dispatch.go",
+        ("\treturn env != nil && !s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted\n",
+         "\treturn env != nil && !s.Final && env.From.Session == DispatcherSession\n"),
+        "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
+        "admit any non-final state from the dispatcher on a supervisor "
+        "subject, so a working status would read as the task running with "
+        "no worker",
+    ),
+    Mutation(
+        "A3-hold-notice-agreement-admits-any-non-final",
+        "a2a/lib/agreement.go",
+        ("\t\tif !s.Final && !IsDispatcherHoldNotice(env, s) {\n",
+         "\t\tif !s.Final && env == nil {\n"),
+        "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
+        "let the subject agreement admit every non-final status on a "
+        "supervisor subject, not only the dispatcher's hold notice",
+    ),
+    Mutation(
         "A3-run-claims-a2a-door-listed",
         "a2a/gateway/run_claims.go",
         ("\tcase discordBackend, slackBackend, gchatBackend, teamsBackend, injectBackend:",
@@ -4072,6 +4198,42 @@ Mutation(
         "test_A3_profile_run_under_a_project_grant_admits_that_scope_alone",
         "admit any scope a project grant contains, so a card that gained "
         "location and cluster mints a cluster credential under the project's grant",
+    ),
+    Mutation(
+        "A3-namespace-scope-reads-the-last-pair-only",
+        "a2a/capability/entry.go",
+        ("\t\tif segs[i] == scopeNamespaceKind {",
+         "\t\tif segs[i] == scopeNamespaceKind && i+scopePairLen == len(segs) {"),
+        "test_A3_a_scope_names_a_namespace_in_a_pair_after_its_first",
+        "read a namespace only in the last pair of a scope, so an ask for a "
+        "resource below a namespace is admitted under a cluster's grant",
+    ),
+    Mutation(
+        "A3-namespace-scope-kind-is-another-word",
+        "a2a/capability/entry.go",
+        ('\tscopeNamespaceKind = "namespace"', '\tscopeNamespaceKind = "ns"'),
+        "test_A3_a_scope_names_a_namespace_in_a_pair_after_its_first",
+        "look for another kind word, so no ask of a bound task counts as an "
+        "ask with a namespace",
+    ),
+    Mutation(
+        "A3-profile-run-on-a-namespace-scope-under-a-cluster-grant",
+        "a2a/capability/verb.go",
+        ("\tif r.HasNamespace() && r != e.Scope {", "\tif r.HasNamespace() && !e.Scope.Contains(r) {"),
+        "test_A3_profile_run_on_a_namespace_scope_needs_a_grant_of_that_scope",
+        "admit a scope with a namespace under each grant that contains it, so a "
+        "dispatcher that asks with the namespace mints it under a cluster's grant",
+    ),
+    Mutation(
+        "A3-profile-run-on-a-namespace-scope-after-the-downgrade",
+        "a2a/capability/verb.go",
+        ("\tif r.HasNamespace() && r != e.Scope {",
+         "\tif claims.none() && !e.runClaims().none() && e.ScheduledRun == nil {\n\t\treturn false, nil\n\t}\n"
+         "\tif r.HasNamespace() && r != e.Scope {"),
+        "test_A3_profile_run_on_a_namespace_scope_needs_a_grant_of_that_scope",
+        "answer the downgrade with an early return ahead of the namespace rule. "
+        "The rule still reads right, and an ask with no run claims gets a "
+        "namespace under a cluster's grant that binds some",
     ),
     Mutation(
         "A3-dispatch-takes-a-cluster-for-a-project-shaped-profile",
@@ -4981,6 +5143,92 @@ Mutation(
         "helpful-looking change that lets a worker adapter finalise itself "
         "after a harness crash. An executor can then declare itself dead as "
         "infrastructure",
+    ),
+    Mutation(
+        "A3-session-reads-every-turn-credential-answer",
+        "a2a/authcallout/session.go",
+        ('\tg.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")',
+         '\tg.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyWildcard)'),
+        "test_A3_a_turn_credential_answer_reaches_its_own_pod_and_no_static_reader",
+        "derive a session every pod's turn-credential answers, the shortcut that "
+        "saves spelling the pod. Any session pod can then read another pod's "
+        "credential",
+    ),
+    Mutation(
+        "A3-session-asks-turn-credential-in-any-pods-name",
+        "a2a/authcallout/session.go",
+        ("\tg.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))",
+         "\tg.Publish = append(g.Publish, lib.SessionTurnCredentialAskWildcard)"),
+        "test_A3_a_turn_credential_ask_has_one_writer_and_its_answer_has_one",
+        "derive a session the ask on every pod's subject. A pod can then have the "
+        "gateway mint a credential bound to another pod",
+    ),
+    Mutation(
+        "A3-web-reads-turn-credential-answers",
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('      { stream: "credential.session.turnreply.>", accounts: [ APP ] }\n',
+         '      { stream: "credential.session.turnreply.>", accounts: [ APP, CONSOLE ] }\n'),
+        "test_A3_a_turn_credential_answer_reaches_its_own_pod_and_no_static_reader",
+        "export the answers to the console account too, the change that looks "
+        "like it lets the console show a turn's credential state. Its readers "
+        "could then be granted the credential itself",
+    ),
+    Mutation(
+        "A3-gateway-mints-turn-credential-for-any-pod",
+        "a2a/gateway/session_credential_fetch.go",
+        ("\tif sessionTurnCredentialPod(rec, pod) != pod {",
+         "\tif false && sessionTurnCredentialPod(rec, pod) != pod {"),
+        "test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn",
+        "drop the locked pod check, since the bus binds the ask to the pod and a "
+        "plain read checks it first. Whenever that read fails or the record changes "
+        "before the lock, a pod naming another conversation's task id is then "
+        "minted that turn's credential",
+    ),
+    Mutation(
+        "A3-gateway-mints-turn-credential-for-ended-turn",
+        "a2a/gateway/session_credential_fetch.go",
+        ("rec.ActiveTask.TaskID != ask.Task || rec.ActiveTask.Detached ||", "false ||"),
+        "test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn",
+        "read only the turn's own marks for whether it ended, since the relay sets "
+        "them. A late ask on a turn a stop detached, or one the relay moved past, "
+        "is then minted a credential no turn end will revoke",
+    ),
+    Mutation(
+        "A3-session-publishes-turn-credential-answers",
+        "a2a/authcallout/session.go",
+        ("\tg.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))",
+         "\tg.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod), lib.SessionTurnCredentialReplyWildcard)"),
+        "test_A3_a_turn_credential_ask_has_one_writer_and_its_answer_has_one",
+        "grant the answer namespace beside the ask in one append, the tidy-up that "
+        "keeps the pair together. Any session pod can then forge another pod's "
+        "credential answer",
+    ),
+    Mutation(
+        "A3-gateway-mints-turn-credential-twice",
+        "a2a/gateway/session_credential_fetch.go",
+        ("\tcase rec.Tasks[i].SessionCredential != nil:",
+         "\tcase false && rec.Tasks[i].SessionCredential != nil:"),
+        "test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn",
+        "let a re-ask mint again, the shortcut for a worker that lost its file. Every "
+        "ask then mints a fresh credential, and only the last is recorded for "
+        "revocation",
+    ),
+    Mutation(
+        "A3-gateway-answers-turn-credential-anywhere",
+        "a2a/gateway/session_credential_fetch.go",
+        (" || !lib.ValidSessionTurnCredentialReplySubject(pod, m.Reply)", ""),
+        "test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn",
+        "answer whatever reply subject the ask names, as a plain request/reply would. "
+        "A pod can then point the answer at a subject another principal reads",
+    ),
+    Mutation(
+        "A3-gateway-answers-unrecorded-turn-credential",
+        "a2a/gateway/session_credential_fetch.go",
+        ('\t\treturn refusedAskForNow("the credential could not be recorded")',
+         "\t\treturn lib.SessionTurnCredentialAnswer{Token: c.Token}"),
+        "test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn",
+        "hand the pod its credential even when the record write fails, so a KV blip "
+        "doesn't cost the turn. No turn end then revokes it",
     ),
     Mutation(
         "A3-bridge-writes-stop-records",

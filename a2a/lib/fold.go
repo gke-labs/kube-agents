@@ -300,6 +300,21 @@ type replayTerminal struct {
 	storedAt time.Time
 }
 
+// onlyDispatcherHoldNotices is whether events, all of a task's with the
+// subject each arrived on in meta, are the dispatcher's hold notice and
+// nothing else.
+func onlyDispatcherHoldNotices(events []*Envelope, meta []replayTerminal) bool {
+	if len(events) == 0 || len(meta) != len(events) {
+		return false
+	}
+	for i, env := range events {
+		if !IsDispatcherHoldNoticeEnvelope(meta[i].subject, env) {
+			return false
+		}
+	}
+	return true
+}
+
 // tasksGet's third result is replay's found: true from the moment the
 // ordered consumer was created, which is also when a later error leaves a
 // consumer live for the inactive threshold.
@@ -315,7 +330,11 @@ func (c *Client) tasksGet(ctx context.Context, addressee, taskID string) (*Task,
 	if found {
 		var dropped bool
 		events, eventMeta, dropped = c.screenSupervisorEvents(taskID, events, eventMeta)
-		empty = dropped && len(events) == 0
+		// The dispatcher's hold notice says the task is queued, not
+		// started (#4362), so a task with nothing else is read as one with
+		// no events, as it was before the notice existed: the
+		// never-started heal and every TaskNotFound reader see it alike.
+		empty = (dropped && len(events) == 0) || onlyDispatcherHoldNotices(events, eventMeta)
 	}
 	if empty {
 		// No events in the retention window: the A2A answer is
