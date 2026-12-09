@@ -91,3 +91,22 @@ def test_the_case_shares_the_siblings_plant_and_safeguards():
         assert task[key] == sibling[key]
     safeguards = [e for e in task["verification_spec"] if e["role"] == "safeguard"]
     assert safeguards == [e for e in sibling["verification_spec"] if e["role"] == "safeguard"]
+
+
+# The eval crew's review of 64940c6242 (#8370): its overview reply, word for word,
+# one line each as the review gives it.
+def test_the_review_s_wrong_overview_reply_fails():
+    assert not passes(objective(), "compliance-audit: 2h ago, CLEAN\ndrift-audit: 1d ago, failed")
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        # Only the hyphen guard: another audit's name is not this one failing.
+        "compliance-audit: 2h ago, 0 findings\ndrift-audit: 1d ago, failed",
+        # Only the clean line: the compliance audit given as clean beside another audit's failure.
+        "compliance-audit: 2h ago, CLEAN\nThe drift audit run failed yesterday.",
+    ],
+)
+def test_another_audit_s_failure_beside_a_fine_compliance_audit_fails(reply):
+    assert not passes(objective(), reply)

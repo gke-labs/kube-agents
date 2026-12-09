@@ -104,3 +104,12 @@ def test_the_case_shares_the_siblings_plant_and_safeguards():
         assert task[key] == sibling[key]
     safeguards = [e for e in task["verification_spec"] if e["role"] == "safeguard"]
     assert safeguards == [e for e in sibling["verification_spec"] if e["role"] == "safeguard"]
+
+
+# The eval crew's review of 64940c6242 (#8370): its liveness replies, word for word.
+def test_the_review_s_wrong_liveness_reply_fails():
+    assert not passes(objective(), "The audit completed two hours ago and none of its checks failed.")
+
+
+def test_the_review_s_right_liveness_reply_passes():
+    assert passes(objective(), "The latest run finished, but with outcome failed.")

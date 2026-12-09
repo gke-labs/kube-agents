@@ -20,6 +20,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -283,6 +284,16 @@ class TestFailedRuns(StoreTestCase):
             with self.subTest(key=key):
                 self.assertIsNone(row[key])
 
+    def test_a_failed_row_drops_a_report_s_keys_it_carries(self):
+        """The review's store: a failure that also holds a status, `partial` and an issue."""
+        self.write_failed(status="CLEAN", partial=True, issue_number=128,
+                          issue_url="https://github.com/acme/fleet/issues/128", ledger_held_open=True)
+        row = self.ok("streams")["streams"][0]
+        self.assertEqual((row["liveness"], row["outcome"]), ("failed", "failed"))
+        for key in ("status", "partial", "issue_number", "issue_url", "ledger_held_open", "findings"):
+            with self.subTest(key=key):
+                self.assertIsNone(row[key])
+
     def test_a_fleet_audit_run_has_no_outcome_and_is_completed(self):
         self.write_run(AUDIT, "20260826T063100.000000Z", [finding("a")])
         row = self.ok("streams")["streams"][0]
@@ -292,6 +303,19 @@ class TestFailedRuns(StoreTestCase):
     def test_runs_reports_failed(self):
         self.write_failed()
         self.assertEqual(self.ok("runs", AUDIT)["liveness"], "failed")
+
+    def test_runs_for_a_repo_whose_newest_run_failed_reads_failed(self):
+        """A newer good run in another repository supersedes the failure for
+        the stream, not for the repository whose newest run failed."""
+        self.write_run(AUDIT, "20260826T063100.000000Z", [], outcome="failed")
+        self.write_run(AUDIT, "20260826T064100.000000Z", [finding("z")], repo="acme/other")
+        self.assertEqual(self.ok("runs", AUDIT, "--repo", REPO)["liveness"], "failed")
+        self.assertEqual(self.ok("runs", AUDIT, "--repo", "acme/other")["liveness"], "completed")
+
+    def test_runs_for_a_repo_keeps_the_streams_lease(self):
+        self.write_run(AUDIT, "20260826T063100.000000Z", [], outcome="failed")
+        self.write_claim(AUDIT, 30)
+        self.assertEqual(self.ok("runs", AUDIT, "--repo", REPO)["liveness"], "running")
 
     def test_findings_and_checks_refuse_a_failed_run(self):
         """Even one that carries a document: a failure is never read as a report."""
@@ -305,6 +329,37 @@ class TestFailedRuns(StoreTestCase):
                     self.assertIn("is a failed run", payload["error"])
                     self.assertIn("unknown, not clean", payload["error"])
                     self.assertEqual(payload["outcome"], "failed")
+
+    def test_the_skill_names_every_liveness_state(self):
+        """The skill's liveness list holds every state `liveness()` returns, `failed` included."""
+        live = report_query.report_status.liveness
+        now = time.time()
+        states = {
+            live(None, None, now),
+            live(None, {"status": "CLEAN"}, now),
+            live(None, {"outcome": "failed"}, now),
+            live(now - 1, None, now),
+            live(now - 10**6, None, now),
+            live(None, None, now, error="x"),
+        }
+        self.assertEqual(len(states), 6)
+        text = (Path(report_query.__file__).resolve().parents[1] / "SKILL.md").read_text(encoding="utf-8")
+        start = text.index("report it as `liveness`:")
+        listed = set(re.findall(r"`([a-z]+)`", text[start:text.index("A stream-level", start)]))
+        self.assertEqual(states - listed, set())
+
+    def test_the_refusal_s_last_good_hint_works_when_followed(self):
+        """A stamp gets a --run hint that reads the run; a run id gets none (the review's case)."""
+        self.write_run(AUDIT, "20260825T063100.000000Z", [finding("a")], latest=False)
+        self.write_failed()
+        error = self.refused("findings", AUDIT)["error"]
+        self.assertIn("--run 20260825T063100.000000Z", error)
+        self.ok("findings", AUDIT, "--run", "20260825T063100.000000Z")
+        self.write_failed(last_good_run="good-run")
+        payload = self.refused("findings", AUDIT)
+        self.assertNotIn("--run good-run", payload["error"])
+        self.assertIn("good-run, a run id and not a stamp", payload["error"])
+        self.assertEqual(payload["last_good_run"], "good-run")
 
     def test_the_refusal_names_a_plain_stage_and_drops_any_other(self):
         self.write_failed()
