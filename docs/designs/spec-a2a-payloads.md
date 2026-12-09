@@ -385,6 +385,8 @@ starting it.
 | `a2a.trigger.{source}.submit`                 | Added 11/14 (#5617). An unattended trigger's request for one task (`lib.TriggerSubmit`), core request/reply, the trigger to the elected gateway. `{source}` is the trigger's source (`schedule` today), bound to its ServiceAccount by the callout, so the gateway reads the source off the token, not the payload. The gateway mints the task's unattended grant with the trigger bound and answers on the reply subject below.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `a2a.trigger.{source}.status`                 | The trigger's question about one task the gateway started for it (`lib.TriggerStatus`), core request/reply, the trigger to the elected gateway, answered on the reply subject below with `lib.TriggerStatusReply`: the task's state, the bare token of its end reason, `delivery` (how the run's report was delivered), and `deliveryReason`, sent only beside a `delivery` of `post_failed` or `post_unknown`: one of the fixed `lib.ScheduleReport*` reason tokens, never the chat platform's error text.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `a2a.trigger.reply.{source}.{id}`             | Added 11/14 (#5617). The gateway's answer (`lib.TriggerSubmitReply`: a task ID or a refusal), gateway to the one source that asked. A namespace of its own, not the caller's `_INBOX`, for the reason `a2a.cap.reply` is: a grant to publish into callers' inboxes would reach where they read their JetStream replies. A submission naming any other reply subject is dropped unanswered.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `credential.session.turn.{pod}`               | Added 12/5 (#7878). A session pod's ask for the credential its turn's submission couldn't carry (`lib.SessionTurnCredentialAsk`), core request/reply, the pod to the elected gateway. `{pod}` is the asking pod, and the callout grants each pod its own subject alone. Outside `a2a.*`, beyond every `a2a.>` grant.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `credential.session.turnreply.{pod}.{id}`     | Added 12/5 (#7878). The gateway's answer (`lib.SessionTurnCredentialAnswer`: the credential, or a refusal that may be marked `retry`), gateway to the one pod that asked. A namespace of its own, not the pod's `_INBOX`, and outside `a2a.*`: the answer carries a credential.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `a2a.agents.{profile}`                        | `agent-card` when a profile is created, `agent-closed` tombstone on delete - published by the profile's owner (the operator once profiles are CRs), not by workers. Chat sessions are not discoverable services and publish no card.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `agents.hb.{agentType}.{owner}.{session}`     | Core-NATS heartbeat every 15 s, Synadia-compatible shape, outside the stream. `owner` is the owning scope/account name - a single fixed value until the multi-scope split is exercised.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
@@ -987,19 +989,33 @@ thread. The gateway mints it behind `A2A_MINT_RUN_CLAIMS` (off by default): a cl
 credential (`requester` and `interactive`, no target, permit, trigger, scheduled run or report run) signed with
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
-requester's tier at turn start, and the session pod and the UID the API server gives it at that
+requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
 moment. It expires at the turn's deadline (`A2A_TASK_DEADLINE_SECONDS`) plus the verifiers' clock
 skew, capped at the credential lifetime ceiling (`A2A_TASK_CREDENTIAL_MAX_LIFETIME`, which the
 operator renders on the gateway beside the seed). It goes only on a person's own turn: no role
 (never a child or a wake), no `via`, not below a scheduled run, from a door a person speaks through
 (Discord, Slack, Google Chat, Teams, inject; never the console or the A2A doors) with a verified
-requester, on an install whose session pods have the cluster view, and only to a session pod that
-is running when the turn is submitted (a reused pod, or a warm pod the turn claimed; the gateway reads
-the pod and mints nothing for one that isn't in the Running phase or is being deleted). A
-conversation's first turn on a pod spawned for it gets none, since that pod has no UID until after
-the submission is on the bus, and neither does any turn when pod reuse is off; such a turn can't
-write a schedule. A seed that can't be read, a pod UID that can't be fetched, or any
-other failure mints nothing and is logged; the turn runs without the part. The token is never
+requester, on an install whose session pods have the cluster view, and it is minted against a
+running session pod. At submission that is a reused pod, or a warm pod the turn claimed; the gateway
+reads the pod and mints nothing for one that isn't in the Running phase or is being deleted. A
+conversation's first turn on a pod spawned for it has no UID to bind when its submission goes on
+the bus, so it carries `{"sessionTurnCredentialDue": {}}` instead (#7878), and so does any turn
+when pod reuse is off. Once the pod runs, its worker asks for the turn's credential on
+`credential.session.turn.<pod>` and reads the answer on `credential.session.turnreply.<pod>.<id>`.
+The gateway mints it with the same code, against the pod that asked, once per turn: only for a
+turn its conversation runs on that pod, that carried the marker and has no credential yet, and that
+is still the conversation's active turn (not detached by a stop, terminal or canceled). Its expiry
+counts from the turn's start, not the ask. It records the credential on the turn before it
+answers, so the turn's end revokes it; a record that can't be written answers no token. Both
+subjects are outside `a2a.*`, beyond every `a2a.>` grant. The callout grants each session pod its
+own ask and answer subjects alone, and only the gateway reads asks and writes answers. The worker
+waits at most ten seconds, asking again every two. A refusal that leaves the turn due says so (`retry`), and the
+worker asks again within the window: any failed read of the task index or the conversation, a
+record write that failed, and any failed read of the pod but one saying it will never run (gone,
+forbidden, being deleted, finished or not a session pod), including a pod not yet Running.
+Any other refusal, no answer or an error runs the turn without a credential, as before. An older gateway sends no marker, so a newer worker never
+asks; an older worker ignores it. At submission, a seed that can't be read, a pod UID that can't be fetched,
+or any other failure mints nothing and is logged; the turn runs without the part. The token is never
 logged or posted; the mint is logged by its `jti`. A turn that qualifies has its entry marked
 `interactive`, whether or not the mint succeeded, so a steer from anyone but its requester is refused (rule `steer-not-requester`,
 [spec-chatops-gateway.md](spec-chatops-gateway.md)). The session worker writes the token,
@@ -1011,8 +1027,8 @@ mode never switches on for a session task. That variable is withheld from every 
 
 Every task removes any file already there before it starts, and the worker removes the task's file
 when the task ends, however it ends. A warm or restarted worker removes a file left there before
-it waits. A task without the part runs with no file, and its harness isn't told the variable, so
-it runs exactly as before. Today's broker client sends a credential with no target only on the
+it waits. A task with neither the part nor a fetched credential runs with no file, and its harness
+isn't told the variable, so it runs exactly as before. Today's broker client sends a credential with no target only on the
 audit-report routes, or on the version-control read verbs when it claims `repo_read`. So it sends
 none of these yet; the route that reads one will make it.
 
@@ -1024,7 +1040,8 @@ none of these yet; the route that reads one will make it.
   one without a credential.
 - The worker never reads the claims and never logs the token; the broker verifies whatever is sent.
 
-When a turn whose submission carried the part ends, however it ends, the gateway publishes
+When a turn that has a session turn credential ends, whether its submission carried it or it was
+fetched, and however it ends, the gateway publishes
 `{"jti", "exp"}` for its credential on `credential.session.turnend` (core NATS, outside `a2a.*`;
 the gateway is its one writer, `lib.SessionTurnEnd`). The credential broker's revocation process
 (`a2a session-revocations`, run in the broker container when it verifies session credentials) is

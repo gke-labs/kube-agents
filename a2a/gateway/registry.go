@@ -498,12 +498,21 @@ type TaskRef struct {
 	// before it existed, and on every task while the mint is off.
 	Interactive bool `json:"interactive,omitempty"`
 	// SessionCredential is the jti and expiry of the session turn credential
-	// this task's submission carried (sessionTurnCredential), kept until its
+	// this task's submission carried (sessionTurnCredential), or its pod
+	// fetched on a due turn (handleSessionCredentialAsk), kept until its
 	// end is published (publishSessionTurnEnd), which clears it. Nil on every
 	// other task, on a turn whose mint failed, and on entries written before
 	// it existed; an older gateway drops it when it rewrites the record, and
 	// that turn's credential then lasts until it expires.
 	SessionCredential *SessionCredentialRef `json:"sessionCredential,omitempty"`
+	// SessionCredentialDue marks a qualifying turn whose session pod was
+	// started after its submission, so it carried the due marker rather than
+	// a credential (#7878). The gateway mints that turn's credential once,
+	// when its pod asks (handleSessionCredentialAsk), and clears the mark.
+	// False on every other task and on entries written before it existed; an
+	// older gateway drops it when it rewrites the record, and the pod's ask
+	// is then refused: the turn runs without a credential, as before.
+	SessionCredentialDue bool `json:"sessionCredentialDue,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the
@@ -1311,6 +1320,10 @@ type Registry struct {
 	// beforePut, when set, runs at the start of each Put, and an error it
 	// returns is Put's (tests: a record write that fails).
 	beforePut func(*SessionRecord) error
+	// beforeRead, when set, runs at the start of each Get and
+	// SessionForTask, and an error it returns is theirs (tests: a record or
+	// task index read that fails). what is "get" or "task".
+	beforeRead func(what string) error
 	// onFenced, when set, runs each time a write is refused because a newer
 	// term has started; SetOnFenced says which refusals don't run it.
 	onFenced atomic.Pointer[func()]
@@ -1527,6 +1540,11 @@ func (r *Registry) kv(ctx context.Context) (jetstream.KeyValue, error) {
 
 // Get returns the record for a session key, or nil if none exists.
 func (r *Registry) Get(ctx context.Context, sessionKey string) (*SessionRecord, error) {
+	if r.beforeRead != nil {
+		if err := r.beforeRead("get"); err != nil {
+			return nil, err
+		}
+	}
 	kv, err := r.kv(ctx)
 	if err != nil {
 		return nil, err
@@ -1749,6 +1767,11 @@ func (r *Registry) DeleteSession(ctx context.Context, sessionKey string) error {
 
 // SessionForTask resolves the task index, or "" if the task is unknown.
 func (r *Registry) SessionForTask(ctx context.Context, taskID string) (string, error) {
+	if r.beforeRead != nil {
+		if err := r.beforeRead("task"); err != nil {
+			return "", err
+		}
+	}
 	kv, err := r.kv(ctx)
 	if err != nil {
 		return "", err

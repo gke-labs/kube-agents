@@ -404,6 +404,20 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
         ("credentialProxyA2AChatAudienceEnvVar: true,",),
     ),
+    # The rendered nats.conf's cross-account wiring: the exports and imports
+    # that carry each subject between TRUSTED, APP and CONSOLE (#7878's
+    # turn-credential pair among them).
+    "a2a_nats_conf_accounts": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('{ stream: "a2a.cap.reply.>", accounts: [ APP ] }',),
+    ),
+    # The gateway's answer to a session pod's turn-credential ask (#7878):
+    # whose turn it mints for, how often, and that the record precedes the
+    # answer.
+    "a2a_gateway_session_credential_ask": Source(
+        "a2a/gateway/session_credential_fetch.go",
+        ("func (g *Gateway) handleSessionCredentialAsk", "func (g *Gateway) startSessionCredentialAsks"),
+    ),
     # The exec tier's Secret-backed volumes: every one is dropped by source
     # except the two it keeps by name.
     "exec_tier_volumes_go": Source(
