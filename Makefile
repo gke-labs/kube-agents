@@ -313,10 +313,12 @@ PYTHON_TEST_SHARDS_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_shar
 # CI runs the required job as five shards on five runners and joins their
 # coverage after (python-tests.yml). The script packs the files into n shards,
 # longest first, each into the shard with the least time so far, so the shards
-# take about the same time and each file is in exactly one. Five is where, at
-# the time of writing, the longest single file becomes the slowest shard's
-# whole sweep; a sixth shard gains nothing until that file is shorter. The
-# default, 1/1, is the whole sweep.
+# take about the same time and each file is in exactly one. On 2026-12-09 the
+# recorded durations predict about 370 s for each of five shards, and the
+# longest single file takes about 290 s, so that file does not yet set a
+# shard's time: six shards are predicted at about 310 s each and seven at
+# that file's length, each for one more runner. The default, 1/1, is the
+# whole sweep.
 PYTHON_TEST_SHARD ?= 1/1
 # Kept out of the environment of the tests the sweep runs, or a test that
 # drives the Makefile itself (tests/test_python_test_sweep.py) would shard its
