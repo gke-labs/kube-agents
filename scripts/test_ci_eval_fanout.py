@@ -1232,7 +1232,7 @@ class DeferredUnitsTest(unittest.TestCase):
 
     def launcher(self, states: list[str], *, started_ago: int = 0, wait: int | None = None, owner: str = "$$",
                  abandoned: bool = False, cancelled: bool = False,
-                 abandon_after_first: bool = False) -> subprocess.CompletedProcess:
+                 abandon_after_first: bool = False, stop_in_pause: bool = False) -> subprocess.CompletedProcess:
         """run_deferred_units with own_stage_state answering `states` in turn (the last one
         repeats), launch_units and the not-run path stubbed to log what they were given."""
         body = "\n".join(
@@ -1245,7 +1245,9 @@ class DeferredUnitsTest(unittest.TestCase):
                 'own_stage_state() { local i; i="$(cat "${TMPDIR}/n" 2>/dev/null || echo 0)"; '
                 'echo $((i + 1)) > "${TMPDIR}/n"; [ "${i}" -lt "${#STATES[@]}" ] || i=$((${#STATES[@]} - 1)); echo "${STATES[i]}"; }',
                 "sleep() { :; }",
-                'launch_units() { echo "LAUNCH parallelism=$2 seq=${UNIT_SEQ} env=${IN_DEFERRED_LAUNCHER:-}"; '
+                ('minter_budget_pause() { echo "PAUSE $1"; touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"; }'
+                 if stop_in_pause else 'minter_budget_pause() { echo "PAUSE $1"; }'),
+                'launch_units() { echo "LAUNCH parallelism=$2 pause=$3 seq=${UNIT_SEQ} env=${IN_DEFERRED_LAUNCHER:-}"; '
                 'printf "%s\\n" "$1" | sed "s/^/  QUEUED /"; '
                 + ('touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"; ' if abandon_after_first else "") + '}',
                 'STATE_DIR="${TMPDIR}"',
@@ -1277,7 +1279,9 @@ class DeferredUnitsTest(unittest.TestCase):
         self.assertIn("POLLS=4\n", out.stdout)
         # Numbered past the main shell's units, whose local ports derive from the same counter, one
         # repetition per launch, each marked as the launcher's.
-        self.assertEqual(out.stdout.count("LAUNCH parallelism=1 seq=40 env=1\n"), 3)
+        # The launcher pauses before its last check, so launch_units gets no pause of its own.
+        self.assertEqual(out.stdout.count("LAUNCH parallelism=1 pause=0 seq=40 env=1\n"), 3)
+        self.assertEqual(out.stdout.count("PAUSE oobe-first-run-audits rep "), 3)
         self.assertEqual(out.stdout.count("QUEUED "), 3)
         self.assertNotIn("NOT-RUN", out.stdout)
 
@@ -1309,6 +1313,12 @@ class DeferredUnitsTest(unittest.TestCase):
         out = self.launcher(["clear"], abandon_after_first=True)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.count("LAUNCH "), 1)
+
+    def test_a_stop_during_the_minter_pause_starts_nothing(self):
+        out = self.launcher(["clear"], stop_in_pause=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("PAUSE oobe-first-run-audits rep 1", out.stdout)
+        self.assertNotIn("LAUNCH", out.stdout)
 
     def test_a_cancelled_run_launches_and_records_nothing(self):
         for states, ago, wait in ((["clear"], 0, None), (["pending"], 100, 50)):

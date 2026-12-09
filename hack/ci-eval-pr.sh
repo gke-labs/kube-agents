@@ -2956,9 +2956,15 @@ run_deferred_units() { # <owner pid>
   while IFS= read -r line; do
     [ -z "${line}" ] || lines+=("${line}")
   done <<<"${UNIT_QUEUE_DEFERRED}"
+  # The minter budget pause and the stagger happen here, before the last check, and launch_units
+  # gets no pause of its own: a stop that lands during either pause still starts nothing.
   for line in "${lines[@]}"; do
     deferred_launcher_may_go "${owner}" || break
-    launch_units "${line}" 1 "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
+    read -r REP _COST IDX <<<"${line}"
+    minter_budget_pause "${TASK_NAMES[IDX]} rep ${REP}"
+    sleep "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
+    deferred_launcher_may_go "${owner}" || break
+    launch_units "${line}" 1 0
     wait
   done
 }
@@ -5407,7 +5413,7 @@ unit_cost_hint() {
     # lane yet.
     consistency-boot-disk-pool-outlier | consistency-kubelet-config-pool-outlier) echo 600 ;;
     # On the blocking roster since 2026-11-02 (#4095), the presubmit's one
-    # stack case: its tofu stack plants one alert policy, about 2s to apply
+    # case whose stack takes the infra lock: its tofu stack plants one alert policy, about 2s to apply
     # and 1s to destroy, so the unit is the agent turn. Measured on the
     # main-b nightlies 2026-10-27 to 11-02: median 201s, 43-974s over 21
     # repetitions (243s, 66-448s over the 15 on the newer agent model). Priced at
