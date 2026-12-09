@@ -394,7 +394,7 @@ _before the define, above:_ `{{- define "kube-agents.nonEmptyStringMap" -}}`
 Filters a string map to keys carrying a non-null, non-empty string value, fails
 when an entry is a non-string (such as a nested map created by unescaped dots in
 helm --set), and renders the result as YAML (or empty string when nothing
-survives). Shared by platform-agent-ksa.yaml, platform-agent-cr.yaml, and
+survives). Shared by the platform agent's service-account template, platform-agent-cr.yaml, and
 litellm.yaml so layered values files that clear an inherited annotation key with
 null or "" keep ServiceAccount ownership and rendered annotations consistent.
 ```
