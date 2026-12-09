@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -483,6 +484,15 @@ func (p *UsageCounterPoller) expireNewerFieldsRecordForTest(agent *agentv1alpha1
 	}
 }
 
+// newerFieldPrunedAtForTest returns the timestamp recorded for one newer-field
+// pruning record on agent, and whether a record is held.
+func (p *UsageCounterPoller) newerFieldPrunedAtForTest(agent *agentv1alpha1.PlatformAgent, field string) (time.Time, bool) {
+	p.r.prunedNewerFieldsMu.Lock()
+	defer p.r.prunedNewerFieldsMu.Unlock()
+	ts, ok := p.r.prunedNewerFields[usagePollKey(agent)][field]
+	return ts, ok
+}
+
 // usageTestReadingsNulls is the six reading fields as merge-patch deletions,
 // what a CRD without them strips from a stored status.
 const usageTestReadingsNulls = `"remediationsMergedTotal":null,"remediationsOpen":null,"proposalsAuthored":null,"remediationsClosedUnmergedTotal":null,"proposalHumanTouches":null,"proposalsMergedUntouched":null`
@@ -493,6 +503,9 @@ const usageTestPeopleNulls = `"peopleSeen7d":null,"peopleSeen30d":null`
 // usageTestOriginsNulls is the nine origin readings as merge-patch deletions.
 const usageTestOriginsNulls = `"proposalsFromChat":null,"proposalsFromConsole":null,"proposalsFromApi":null,"proposalsFromEvent":null,"proposalsFromDrift":null,"proposalsFromAudit":null,"proposalsFromScheduled":null,"proposalsFromIssue":null,"proposalsFromOther":null`
 
+// usageTestStockoutNulls is the four stockout proposal readings as merge-patch deletions.
+const usageTestStockoutNulls = `"stockoutProposalsAuthored":null,"stockoutProposalsOpen":null,"stockoutProposalsMerged":null,"stockoutProposalsClosed":null`
+
 // usageTestInferenceNulls is the three inference totals as merge-patch
 // deletions.
 const usageTestInferenceNulls = `"inputTokensTotal":null,"outputTokensTotal":null,"spendMicrosUSDTotal":null`
@@ -500,15 +513,16 @@ const usageTestInferenceNulls = `"inputTokensTotal":null,"outputTokensTotal":nul
 // usageHarness is a poller over a fake client, with the writes it makes
 // counted.
 type usageHarness struct {
-	t        *testing.T
-	cl       client.Client
-	r        *PlatformAgentReconciler
-	p        *UsageCounterPoller
-	stub     *stubUsageSource
-	recorder *record.FakeRecorder
-	clock    time.Time
-	patches  int
-	cmWrites int
+	t         *testing.T
+	cl        client.Client
+	r         *PlatformAgentReconciler
+	p         *UsageCounterPoller
+	stub      *stubUsageSource
+	recorder  *record.FakeRecorder
+	clock     time.Time
+	patches   int
+	lastPatch []byte
+	cmWrites  int
 	// cmUpdateErr, when set, is what the Update interceptor returns for a
 	// ConfigMap write, standing in for an API server that rejects it.
 	cmUpdateErr error
@@ -551,6 +565,8 @@ type usageHarness struct {
 	pruningTopTools bool
 	// pruningOrigins is a CRD serving all but the nine origin readings.
 	pruningOrigins bool
+	// pruningStockout is a CRD serving all but the four stockout proposal readings.
+	pruningStockout bool
 	// pruningInference is a CRD serving all but the three inference totals.
 	pruningInference bool
 	// pruningStorage makes the fake behave like a served CRD from before
@@ -564,13 +580,20 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 	funcs := interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 			h.patches++
+			if _, ok := obj.(*agentv1alpha1.PlatformAgent); ok {
+				data, dataErr := patch.Data(obj)
+				if dataErr != nil {
+					h.t.Fatalf("serializing status patch: %v", dataErr)
+				}
+				h.lastPatch = data
+			}
 			err := c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
 			// A pruning CRD drops the fields from what is stored as well as from
 			// the echo, so the store is stripped with a second patch the poller
 			// never sees, and the echo the poller reads is stripped the same way.
 			pa, isAgent := obj.(*agentv1alpha1.PlatformAgent)
-			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningInference) {
-				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestInferenceNulls + `}}}`
+			if err == nil && isAgent && (h.pruning || h.pruningGauges || h.pruningReadings || h.pruningChat || h.pruningBlocked || h.pruningFailures || h.pruningHuman || h.pruningErrored || h.pruningBackground || h.pruningFeedback || h.pruningPositive || h.pruningAutonomous || h.pruningChatSessions || h.pruningPeople || h.pruningTopTools || h.pruningOrigins || h.pruningStockout || h.pruningInference) {
+				strip := `{"status":{"usage":{"clustersRegistered":null,"clustersMonitored":null,` + usageTestReadingsNulls + `,"chatMessagesInboundTotal":null,"toolExecutionsBlockedTotal":null,"brokerFailuresTotal":null,"lastHumanActiveTime":null,"chatTurnsErroredTotal":null,"backgroundTasksGaveUpTotal":null,"negativeFeedbackTotal":null,"positiveFeedbackTotal":null,"autonomousNegativeFeedbackTotal":null,"autonomousPositiveFeedbackTotal":null,"chatSessionsTotal":null,"topTools":null,` + usageTestPeopleNulls + `,` + usageTestOriginsNulls + `,` + usageTestStockoutNulls + `,` + usageTestInferenceNulls + `}}}`
 				if h.pruningReadings {
 					strip = `{"status":{"usage":{` + usageTestReadingsNulls + `}}}`
 				}
@@ -612,6 +635,9 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 				}
 				if h.pruningOrigins {
 					strip = `{"status":{"usage":{` + usageTestOriginsNulls + `}}}`
+				}
+				if h.pruningStockout {
+					strip = `{"status":{"usage":{` + usageTestStockoutNulls + `}}}`
 				}
 				if h.pruningInference {
 					strip = `{"status":{"usage":{` + usageTestInferenceNulls + `}}}`
@@ -677,6 +703,11 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 			}
 			if isAgent && (h.pruningGauges || h.pruningOrigins) {
 				for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingOrigins) {
+					*usageReadingStatusField(&pa.Status.Usage, spec.field) = nil
+				}
+			}
+			if isAgent && (h.pruningGauges || h.pruningStockout) {
+				for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingStockoutProposals) {
 					*usageReadingStatusField(&pa.Status.Usage, spec.field) = nil
 				}
 			}
@@ -4348,7 +4379,7 @@ func TestUsagePoller_EachTargetAsksForItsListenersReadings(t *testing.T) {
 		gatewayAddr(): nil,
 		chatAddr():    {usageReadingOrigins},
 		a2aAddr():     {usageReadingPeople},
-		brokerAddr():  {usageReadingOutcomes, usageReadingDetails, usageReadingTopTools},
+		brokerAddr():  {usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals, usageReadingTopTools},
 	}
 	got := map[string][]usageReadingKind{}
 	for _, target := range targets {
@@ -5391,5 +5422,284 @@ func TestUsagePoller_SlackConnectedTransitionsAndClearing(t *testing.T) {
 	conflictPoller := &UsageCounterPoller{r: &PlatformAgentReconciler{Client: conflictClient}}
 	if err := conflictPoller.projectSlackConnected(context.Background(), conflictAgent, ptr.To(false), true); err != nil {
 		t.Fatalf("projectSlackConnected returned error on 409 Conflict: %v, want nil", err)
+	}
+}
+
+func usageTestStockout(open, merged, closed int64) map[string]int64 {
+	return map[string]int64{
+		usageExportStockoutProposalsAuthored: open + merged + closed,
+		usageExportStockoutProposalsOpen:     open,
+		usageExportStockoutProposalsMerged:   merged,
+		usageExportStockoutProposalsClosed:   closed,
+	}
+}
+
+func usageCheckStockout(t *testing.T, status agentv1alpha1.AgentUsageStatus, want map[string]int64, label string) {
+	t.Helper()
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingStockoutProposals) {
+		expected := int64(-1)
+		if want != nil {
+			expected = want[spec.field]
+		}
+		if got := usageReadingValue(status, spec.field); got != expected {
+			t.Errorf("%s: %s = %d, want %d", label, spec.field, got, expected)
+		}
+	}
+}
+
+// The broker's stockout proposal readings land as four pointer fields, zero
+// included, never move lastActiveTime or lastHumanActiveTime, clear on two
+// consecutive misses independently of details, and fall when a repository
+// leaves the managed list.
+func TestUsagePoller_StockoutProposalReadingsLandClearAndFallIndependently(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	h := newUsageHarness(t, usageTestAgent(created), usageDefaultObjects(created)...)
+	h.stub.set(gatewayAddr(), 0, nil)
+	h.stub.set(brokerAddr(), 0, ptr.To(200.0))
+
+	combined := map[string]int64{}
+	maps.Copy(combined, usageTestReadings(1))
+	maps.Copy(combined, usageTestStockout(1, 3, 0))
+	h.stub.setReadings(brokerAddr(), combined, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+	h.poll(5)
+	status := h.status()
+	usageCheckStockout(t, status, usageTestStockout(1, 3, 0), "first reading")
+	if status.LastActiveTime != nil || status.LastHumanActiveTime != nil {
+		t.Fatalf("stockout readings moved a time: lastActiveTime %v, lastHumanActiveTime %v", status.LastActiveTime, status.LastHumanActiveTime)
+	}
+
+	// Falling reading is projected as it stands (e.g., all zeros).
+	combinedZero := map[string]int64{}
+	maps.Copy(combinedZero, usageTestReadings(1))
+	maps.Copy(combinedZero, usageTestStockout(0, 0, 0))
+	h.stub.setReadings(brokerAddr(), combinedZero, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+	h.poll(10)
+	usageCheckStockout(t, h.status(), usageTestStockout(0, 0, 0), "all-zero reading")
+
+	// Missing stockoutProposals while details remains present: held on 1st miss, cleared on 2nd, leaving details intact.
+	h.stub.setReadings(brokerAddr(), usageTestReadings(2), usageReadingOutcomes, usageReadingDetails)
+	h.poll(15)
+	usageCheckStockout(t, h.status(), usageTestStockout(0, 0, 0), "one miss holds reading")
+	h.poll(20)
+	status = h.status()
+	usageCheckStockout(t, status, nil, "two misses clear reading")
+	if got := usageReadingValue(status, usageExportRemediationsClosedUnmerged); got != usageTestReadings(2)[usageExportRemediationsClosedUnmerged] {
+		t.Errorf("details reading cleared by stockout miss: remediationsClosedUnmergedTotal = %d", got)
+	}
+}
+
+// Stockout proposal readings carry their own pruning record so a served CRD
+// that predates them holds only those four fields back without disturbing the
+// existing proposal or people readings.
+func TestUsagePoller_StockoutProposalReadingsHaveTheirOwnPruningRecord(t *testing.T) {
+	created := usageClock(0).Add(-time.Hour)
+	agent := usageTestAgent(created)
+	h := newUsageHarness(t, agent, usageDefaultObjects(created)...)
+	h.pruningStockout = true
+	h.stub.set(gatewayAddr(), 0, nil)
+	h.stub.set(brokerAddr(), 0, ptr.To(200.0))
+
+	combined := map[string]int64{}
+	maps.Copy(combined, usageTestReadings(1))
+	maps.Copy(combined, usageTestStockout(1, 2, 1))
+	h.stub.setReadings(brokerAddr(), combined, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+	h.poll(5)
+	status := h.status()
+	usageCheckStockout(t, status, nil, "under a CRD without stockout fields")
+	if !h.p.newerFieldPruned(agent, usageNewerFieldStockoutProposals) || h.p.newerFieldPruned(agent, usageNewerFieldReadings) || h.p.newerFieldPruned(agent, usageNewerFieldOrigins) {
+		t.Fatal("stockout pruning was not recorded against usageNewerFieldStockoutProposals alone")
+	}
+	if h.r.usageStatusPruned(agent) {
+		t.Fatal("stockout pruning was recorded as full status.usage pruning")
+	}
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingOutcomes, usageReadingDetails) {
+		if got, want := usageReadingValue(status, spec.field), usageTestReadings(1)[spec.field]; got != want {
+			t.Errorf("existing reading %s = %d under a CRD without stockout fields, want %d", spec.field, got, want)
+		}
+	}
+
+	patches := h.patches
+	h.poll(7)
+	if h.patches != patches {
+		t.Fatal("a poll with only pruned stockout fields behind re-patched while their record was fresh")
+	}
+
+	stored := &agentv1alpha1.PlatformAgent{}
+	if err := h.cl.Get(context.Background(), client.ObjectKeyFromObject(agent), stored); err != nil {
+		t.Fatalf("reading agent: %v", err)
+	}
+	held := h.r.heldUsageFields(stored)
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingStockoutProposals) {
+		if !held[spec.field] {
+			t.Errorf("held fields %v, want %s held", held, spec.field)
+		}
+	}
+	if held[usageExportRemediationsMerged] || held[usageExportRemediationsClosedUnmerged] {
+		t.Fatalf("held fields %v, want existing proposal readings published", held)
+	}
+
+	// While stockout fields remain pruned, updates to existing proposal readings
+	// continue landing without losing isolation.
+	updated := map[string]int64{}
+	maps.Copy(updated, usageTestReadings(2))
+	maps.Copy(updated, usageTestStockout(1, 2, 1))
+	h.stub.setReadings(brokerAddr(), updated, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+	h.poll(9)
+	status = h.status()
+	usageCheckStockout(t, status, nil, "while CRD still prunes stockout fields")
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingOutcomes, usageReadingDetails) {
+		if got, want := usageReadingValue(status, spec.field), usageTestReadings(2)[spec.field]; got != want {
+			t.Errorf("existing reading %s = %d after update under stockout-pruning CRD, want %d", spec.field, got, want)
+		}
+	}
+
+	// Once the served CRD is upgraded and the pruning record expires, all four
+	// stockout fields land and the pruning/held state clears.
+	h.pruningStockout = false
+	h.p.expireNewerFieldsRecordForTest(agent)
+	h.poll(11)
+	status = h.status()
+	usageCheckStockout(t, status, usageTestStockout(1, 2, 1), "after CRD upgrade")
+	if h.p.newerFieldPruned(agent, usageNewerFieldStockoutProposals) {
+		t.Fatal("usageNewerFieldStockoutProposals pruning record stayed set after CRD upgrade")
+	}
+	stored = &agentv1alpha1.PlatformAgent{}
+	if err := h.cl.Get(context.Background(), client.ObjectKeyFromObject(agent), stored); err != nil {
+		t.Fatalf("reading agent after CRD upgrade: %v", err)
+	}
+	held = h.r.heldUsageFields(stored)
+	for _, spec := range usageReadingKindsOf(usageReadingSpecs, usageReadingStockoutProposals) {
+		if held[spec.field] {
+			t.Errorf("held fields %v after CRD upgrade, want %s released", held, spec.field)
+		}
+	}
+}
+
+// While a reading record is pruned and fresh, a patch driven by an unrelated
+// counter moving must neither carry that record's fields nor advance its
+// pruning timestamp — otherwise steady counter traffic keeps re-stamping the
+// record and prevents reprobing once the CRD is upgraded.
+func TestUsagePoller_PrunedReadingRecordIsNotCarriedOrRefreshedByUnrelatedCounterPatch(t *testing.T) {
+	cases := []struct {
+		name        string
+		record      string
+		kinds       []usageReadingKind
+		setPruning  func(*usageHarness, bool)
+		wantEntries map[string]int64
+	}{
+		{
+			name:        "proposal readings",
+			record:      usageNewerFieldReadings,
+			kinds:       []usageReadingKind{usageReadingOutcomes, usageReadingDetails},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningReadings = v },
+			wantEntries: usageTestReadings(1),
+		},
+		{
+			name:        "people readings",
+			record:      usageNewerFieldPeople,
+			kinds:       []usageReadingKind{usageReadingPeople},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningPeople = v },
+			wantEntries: map[string]int64{usageExportPeopleSeen7d: 3, usageExportPeopleSeen30d: 11},
+		},
+		{
+			name:        "origin readings",
+			record:      usageNewerFieldOrigins,
+			kinds:       []usageReadingKind{usageReadingOrigins},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningOrigins = v },
+			wantEntries: usageTestOrigins(7),
+		},
+		{
+			name:        "stockout proposal readings",
+			record:      usageNewerFieldStockoutProposals,
+			kinds:       []usageReadingKind{usageReadingStockoutProposals},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningStockout = v },
+			wantEntries: usageTestStockout(1, 2, 1),
+		},
+	}
+
+	patchUsageFields := func(t *testing.T, raw []byte) map[string]any {
+		t.Helper()
+		var body struct {
+			Status struct {
+				Usage map[string]any `json:"usage"`
+			} `json:"status"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatalf("parsing status patch %s: %v", string(raw), err)
+		}
+		return body.Status.Usage
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			created := usageClock(0).Add(-time.Hour)
+			agent := usagePeopleTestAgent(created, false)
+			h := newUsageHarness(t, agent, usagePeopleObjects(created)...)
+			tc.setPruning(h, true)
+			h.stub.set(gatewayAddr(), 0, nil)
+			h.stub.set(brokerAddr(), 0, ptr.To(200.0))
+			combined := map[string]int64{}
+			maps.Copy(combined, usageTestReadings(1))
+			maps.Copy(combined, usageTestStockout(1, 2, 1))
+			h.stub.setReadings(brokerAddr(), combined, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+			h.setPeople(3, 11)
+			h.stub.set(chatAddr(), 0, ptr.To(1.0))
+			h.stub.setReadings(chatAddr(), usageTestOrigins(7), usageReadingOrigins)
+
+			// Initial poll at t=5m stamps the pruned record.
+			h.poll(5)
+			recordedAt, ok := h.p.newerFieldPrunedAtForTest(agent, tc.record)
+			if !ok || !recordedAt.Equal(usageClock(5)) {
+				t.Fatalf("after initial poll: pruned=%v at %v, want true at %v", ok, recordedAt, usageClock(5))
+			}
+
+			prunedSpecs := usageReadingKindsOf(usageReadingSpecs, tc.kinds...)
+
+			// Unrelated counter traffic while the record is fresh (including at
+			// usageStatusReprobeInterval-1m) must patch the moving counter without
+			// carrying the pruned record's fields or advancing its timestamp.
+			for _, step := range []struct {
+				minute int
+				events int64
+			}{
+				{minute: 7, events: 4},
+				{minute: 9, events: 9},
+			} {
+				beforePatches := h.patches
+				h.stub.set(gatewayAddr(), step.events, nil)
+				h.poll(step.minute)
+				if h.patches != beforePatches+1 {
+					t.Fatalf("minute %d: patches = %d, want %d (unrelated counter moved)", step.minute, h.patches, beforePatches+1)
+				}
+				if got := h.status().EventsIngestedTotal; got != step.events {
+					t.Fatalf("minute %d: eventsIngestedTotal = %d, want %d", step.minute, got, step.events)
+				}
+				patchedUsage := patchUsageFields(t, h.lastPatch)
+				for _, spec := range prunedSpecs {
+					if _, present := patchedUsage[spec.field]; present {
+						t.Errorf("minute %d: unrelated counter patch carried pruned field %q: %s", step.minute, spec.field, string(h.lastPatch))
+					}
+				}
+				gotAt, stillPruned := h.p.newerFieldPrunedAtForTest(agent, tc.record)
+				if !stillPruned || !gotAt.Equal(usageClock(5)) {
+					t.Fatalf("minute %d: pruning record timestamp = %v (held=%v), want unchanged %v", step.minute, gotAt, stillPruned, usageClock(5))
+				}
+			}
+
+			// At t=10m (exactly usageStatusReprobeInterval after t=5m), the un-refreshed
+			// record expires on its own without manual expiry, so an upgraded CRD lands
+			// the readings and clears the pruning record.
+			tc.setPruning(h, false)
+			h.poll(10)
+			status := h.status()
+			for _, spec := range prunedSpecs {
+				if got, want := usageReadingValue(status, spec.field), tc.wantEntries[spec.field]; got != want {
+					t.Errorf("at reprobe boundary after CRD upgrade: %s = %d, want %d", spec.field, got, want)
+				}
+			}
+			if gotAt, stillPruned := h.p.newerFieldPrunedAtForTest(agent, tc.record); stillPruned {
+				t.Fatalf("after CRD upgrade reprobe: pruning record %s still held at %v, want cleared", tc.record, gotAt)
+			}
+		})
 	}
 }

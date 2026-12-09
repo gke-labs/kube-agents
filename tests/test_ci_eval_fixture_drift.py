@@ -17,6 +17,7 @@ import pathlib
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -179,6 +180,117 @@ class ScanLeaseFixturesTest(unittest.TestCase):
                 self.assertEqual(1, json.loads(self.report.read_text())["schema_version"])
 
 
+# A stand-in for hack/fleet_reconcile.py under SCRIPT_DIR: fleet_tree names
+# one fixed tree and records the rev it was asked for.
+_RECONCILE_STUB = """\
+import os
+def fleet_tree(rev):
+    with open(os.environ["TREE_REV"], "w") as fh:
+        fh.write(rev)
+    return "a" * 64
+"""
+_LEASED = "kube-agents-evals-7"
+
+
+class StampLeaseFleetTest(unittest.TestCase):
+    """stamp_lease_fleet reads the leased project's applied.json and writes the
+    stamp bench-gate reads (kube_agents_bench.fleet_stamp), never failing the job."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = pathlib.Path(tmp.name)
+        hack = self.tmp / "hack"
+        hack.mkdir()
+        (hack / "fleet_reconcile.py").write_text(_RECONCILE_STUB)
+        (self.tmp / "bench").symlink_to(_CI_EVAL_PR.parents[1] / "bench", target_is_directory=True)
+        self.applied = self.tmp / "artifacts" / "fleet-applied-lease.json"
+        self.stamp = self.tmp / "artifacts" / "fleet-tree-lease.json"
+        self.applied.parent.mkdir()
+        self.object_name = self.tmp / "object"
+        self.rev = self.tmp / "rev"
+
+    def _stamp(self, marker, grader_dir="", base_sha=""):
+        gcloud = (
+            f'gcloud() {{ printf %s "$3" > {shlex.quote(str(self.object_name))}; printf %s {shlex.quote(marker)}; }}'
+            if marker is not None
+            else "gcloud() { return 1; }"
+        )
+        script = "\n".join(
+            [
+                "set -euo pipefail",
+                _lift(r"^readonly EVAL_LEASE_FLEET_APPLIED_SUFFIX=.*$", "EVAL_LEASE_FLEET_APPLIED_SUFFIX"),
+                _lift(r"^readonly EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS=.*$", "EVAL_LEASE_FLEET_READ_TIMEOUT_SECONDS"),
+                gcloud,
+                # The bound runs the stubbed gcloud, as the real timeout runs the real one.
+                'timeout() { shift; "$@"; }',
+                _lift(r"^stamp_lease_fleet\(\) \{.*?^\}", "stamp_lease_fleet", re.DOTALL | re.MULTILINE),
+                'stamp_lease_fleet "${APPLIED}" "${STAMP}"',
+                'echo "exported=${EVAL_LEASE_FLEET_FILE}"',
+                'echo "survived"',
+            ]
+        )
+        env = get_isolated_test_env(
+            overrides={
+                "SCRIPT_DIR": str(self.tmp / "hack"),
+                "PROJECT_ID": _LEASED,
+                "APPLIED": str(self.applied),
+                "STAMP": str(self.stamp),
+                "TREE_REV": str(self.rev),
+                "GRADER_BENCH_DIR": grader_dir,
+                "PULL_BASE_SHA": base_sha,
+            }
+        )
+        proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env, check=False)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("survived", proc.stdout, "the stamp never stops the job")
+        self.assertIn(f"exported={self.stamp}", proc.stdout, "bench-gate is pointed at the stamp whatever happened")
+        return proc
+
+    def test_a_marker_on_the_graded_tree_is_stamped_and_logged(self):
+        marker = json.dumps({"schema_version": 1, "project": _LEASED, "commit": "c" * 40, "fleet_tree": "a" * 64,
+                             "finished_at": "2026-11-11T05:05:00Z", "build": "2120329482173681664"})
+        proc = self._stamp(marker)
+        self.assertEqual(f"gs://{_LEASED}-tf-state/seeded-fleet/applied.json", self.object_name.read_text())
+        self.assertEqual(marker, self.applied.read_text(), "the marker is kept as an artifact")
+        stamp = json.loads(self.stamp.read_text())
+        self.assertEqual(("applied.json", "a" * 64, True), (stamp["source"], stamp["fleet_tree"], stamp["matches_graded"]))
+        self.assertEqual("HEAD", self.rev.read_text(), "outside a pinned grader the run grades against HEAD")
+        self.assertIn(f"Leased project {_LEASED}: fleet tree aaaaaaaaaaaa", proc.stdout)
+
+    def test_a_pinned_grader_compares_against_the_base_commit(self):
+        marker = json.dumps({"schema_version": 1, "project": _LEASED, "commit": "c" * 40, "fleet_tree": "b" * 64})
+        self._stamp(marker, grader_dir=str(self.tmp / "bench"), base_sha="d" * 40)
+        self.assertEqual("d" * 40, self.rev.read_text())
+        self.assertIs(False, json.loads(self.stamp.read_text())["matches_graded"])
+
+    def test_an_unreadable_marker_is_an_unknown_stamp(self):
+        proc = self._stamp(None)
+        self.assertFalse(self.applied.exists(), "no partial copy is left behind")
+        stamp = json.loads(self.stamp.read_text())
+        self.assertEqual("unknown", stamp["source"])
+        self.assertIn("fleet tree unknown", proc.stdout)
+
+    def test_the_marker_location_and_schema_are_the_reconcilers(self):
+        # Copies of hack/fleet_reconcile.py's constants: a moved or re-versioned
+        # marker would otherwise turn every stamp `unknown` with every suite green.
+        hack = str(_CI_EVAL_PR.parent)
+        sys.path.insert(0, hack)
+        self.addCleanup(sys.path.remove, hack)
+        import fleet_reconcile
+
+        stamp_module = (_CI_EVAL_PR.parents[1] / "bench" / "kube_agents_bench" / "fleet_stamp.py").read_text(encoding="utf-8")
+        stamp_version = int(re.search(r"^APPLIED_SCHEMA_VERSION = ([0-9]+)$", stamp_module, re.M).group(1))
+        suffix = re.search(r'^readonly EVAL_LEASE_FLEET_APPLIED_SUFFIX="(.*)"$', _text(), re.M).group(1)
+        self.assertEqual(fleet_reconcile.APPLIED_OBJECT_TEMPLATE.format(project=_LEASED), f"gs://{_LEASED}{suffix}")
+        self.assertEqual(fleet_reconcile.APPLIED_SCHEMA_VERSION, stamp_version)
+
+    def test_a_stamp_that_cannot_be_written_warns_and_goes_on(self):
+        proc = self._stamp("{}", grader_dir=str(self.tmp / "no-bench"))
+        self.assertFalse(self.stamp.exists())
+        self.assertIn("could not be stamped", proc.stderr)
+
+
 class MatchStepTest(unittest.TestCase):
     """The top-level step that hands the matrix to kube_agents_bench.fixture_drift,
     lifted out of the script with `uv` and `git` stubbed."""
@@ -277,6 +389,13 @@ class OrderTest(unittest.TestCase):
         self.assertLess(scan, state)
         self.assertLess(state, mapping)
         self.assertLess(mapping, fan_out)
+
+    def test_the_fleet_stamp_follows_the_scan_and_precedes_the_fan_out(self):
+        text = _text()
+        scan = text.index('scan_lease_fixtures "${EVAL_LEASE_FIXTURE_REPORT_PATH}"')
+        stamp = text.index('stamp_lease_fleet "${EVAL_LEASE_FLEET_APPLIED_PATH}"')
+        self.assertLess(scan, stamp)
+        self.assertLess(stamp, text.index('launch_units "${UNIT_QUEUE}"'))
 
     def test_the_scan_runs_once_the_preflight_has_minted_the_grading_token(self):
         # The note read uses the grading token the preflight mints, far below

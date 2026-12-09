@@ -710,7 +710,21 @@ deny-all ingress NetworkPolicy. `enabled` defaults to `false`;
 `install.sh --enable-web-console` turns it on, and the render fails if it is set
 without `platformAgent.enabled`. The Service type is not configurable,
 because the console holds the agent's API key and has no login of its own:
-`kubectl port-forward` is the only way in. When `litellm.enabled`, the chart
+by default `kubectl port-forward` is the only way in. `webConsole.gateway` is
+the one other way: it opens the console to an ingress gateway the install runs.
+The block takes `hosts` (the names the console answers through the ingress
+gateway, four at most), `ingressFrom` (the namespaces the ingress gateway's
+pods run in, four at most) and `gatewayAuthenticates: true`, all required, and
+an optional `identityToken`. With it the NetworkPolicy admits pods in the named
+namespaces that carry the label `kubeagents.x-k8s.io/console-ingress: "true"`
+on port 8080, the Deployment carries the hosts as `GATEWAY_HOSTS` and the
+`identityToken` block as `GATEWAY_IDENTITY_TOKEN`, its strategy is `Recreate`,
+and its readiness probe reads `/healthz/gateway`. The render refuses a loopback
+name or an IP address in `hosts` and the release's own namespace in
+`ingressFrom`. Unset, the render is the port-forward-only one. The ingress
+gateway must sign every person in; the Web console page linked below opens its
+section on the setting with what the ingress gateway owes. When
+`litellm.enabled`, the chart
 also renders a headless Service, `<release>-web-console-litellm-peers`, that
 selects the LiteLLM pods so the console can read each replica's token and spend
 counters. `webConsole.agentIdentity.gcpServiceAccount` and `.roles` record the
@@ -1398,8 +1412,9 @@ These knobs need context beyond the chart:
   without the composition applies the module itself. The chart does not check,
   and neither does
   the detector: enabled without a subscription to read, it comes up and retries
-  a pull that cannot succeed for the life of the pod, never exits, and leaves
-  the pod Ready. That is why it defaults to off.
+  a pull that cannot succeed for ten minutes, then exits and is restarted, with
+  an ALERT in the container log after the third exit, and the pod stays Ready
+  throughout. That is why it defaults to off.
 - `harness.stallWatch` tunes the controller stall watch with
   `excludeNamespaces`, `minStallAgeMinutes` and `kinds`. The default `{}`
   renders no block, and the watch keeps its own defaults. The operator delivers
@@ -1535,6 +1550,27 @@ while either is missing, loosened or exempts anyone but the operator itself, so 
 Kubernetes 1.29 every user schedule reads `Accepted=False`
 (`CreatorPolicyMissing`).
 
+Another, `kube-agents-operator-rbac`, is generated from
+`k8s-operator/config/admission/operator-rbac-policy.yaml`. It holds the
+operator's own RBAC writes to the objects it manages. The operator's
+ServiceAccount may create, update and delete Roles, RoleBindings, ClusterRoles
+and ClusterRoleBindings only when the object carries its
+`app.kubernetes.io/managed-by: platformagent-controller` label. It may update or
+delete one only if it was already the operator's: a `kubeagents:` name, or that
+label (or, for a delete, a legacy `kubeagents-` ClusterRoleBinding with the agent's
+labels). A binding it writes may refer only to its own role of the same name (a Role,
+or a `kubeagents:` ClusterRole) or to `system:auth-delegator`, and may name
+ServiceAccounts only. A ClusterRole it writes may not aggregate, or carry a
+label but the operator's own with the value it sets; on update, a label it
+already had with the same value also passes, unless it's an `aggregate-to-`
+label. Everything it writes has a
+name it renders: `kubeagents:` for cluster-scoped objects, and for a Role or
+RoleBinding that or the agent's name with an A2A component suffix. The operator holds no
+write access to admission policies, so it can't change this one. On Kubernetes
+1.29, or with `admissionPolicy.enabled=false`, the chart renders no policy and
+its notes warn that only the API server's escalation check bounds the
+operator's RBAC writes.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
@@ -1556,7 +1592,8 @@ Helm refuses the second install on ownership rather than duplicating them. The
 first release's gateway pod policy also holds the second release's gateway,
 since it derives the install's name from the requester, but the second release's
 operator does not get `A2A_GATEWAY_POD_POLICY`, so features gated on it stay off
-there.
+there. The first release's `kube-agents-operator-rbac` names the first release's
+operator only, so the second release's operator's RBAC writes go unchecked.
 
 ### Quota preflight
 
@@ -1949,6 +1986,16 @@ helm uninstall kube-agents -n kubeagents-system
 ```
 
 ## Notes
+
+- **The release record has a size budget.** Helm stores each revision of the
+  release in a Secret, and Kubernetes refuses one over 1 MiB, so an upgrade
+  whose record passes that fails and leaves the release on its previous
+  revision. `make chart-release-size` computes the record offline, as
+  Helm stores it, with the two default-off settings that render the most turned on, and CI fails it
+  above a threshold that leaves room for an install's own values. This README
+  and `examples/` are left out of the packaged chart (`.helmignore`) for the
+  same reason, so `helm show readme` on the published chart prints nothing;
+  read them here.
 
 - **Admission webhooks are off by default** (`operator.webhooks.enabled=false`)
   and the chart renders the full wiring when you turn them on: the webhook

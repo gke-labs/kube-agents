@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -10,6 +11,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
 func profileIdentitiesTestSecret(t *testing.T, cl client.Client, agent client.Object) *corev1.Secret {
@@ -158,5 +162,40 @@ func TestAFailedProfileIdentitySecretWriteKeepsBothProxiesOnTheOldMap(t *testing
 	}
 	if got := string(profileIdentitiesTestSecret(t, cl, agent).Data[profileIdentitiesKey]); got != written {
 		t.Errorf("the unowned Secret was written: %q", got)
+	}
+}
+
+// A failed profile read writes nothing. The map it would write is the empty
+// one, which the broker takes as a narrowing, so one transient list error
+// would drop every bound profile's worker until the next good pass.
+func TestAFailedProfileReadLeavesTheIdentitySecretAlone(t *testing.T) {
+	ctx := context.Background()
+	agent := a2aTestAgent()
+	profile := testAgentProfile(agent.Namespace, "auditor")
+	r, cl, req := a2aGateTestReconciler(t, agent, profileNamespaceObject(agent), &profile)
+	for i := range 3 {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("Reconcile %d: %v", i+1, err)
+		}
+	}
+	written := string(profileIdentitiesTestSecret(t, cl, agent).Data[profileIdentitiesKey])
+	if written == "" || written == "{}" {
+		t.Fatalf("bound: the Secret holds %q, want the auditor's identity", written)
+	}
+
+	failing := interceptor.NewClient(cl.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*agentv1alpha1.AgentProfileList); ok {
+				return errors.New("injected AgentProfile list failure")
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	failed := &PlatformAgentReconciler{Client: failing, Scheme: r.Scheme}
+	if _, err := failed.Reconcile(ctx, req); err == nil {
+		t.Fatal("Reconcile with a failing AgentProfile list returned no error")
+	}
+	if got := string(profileIdentitiesTestSecret(t, cl, agent).Data[profileIdentitiesKey]); got != written {
+		t.Errorf("after a failed read the Secret holds %q, want still %q", got, written)
 	}
 }
