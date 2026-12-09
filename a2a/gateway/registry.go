@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -247,9 +248,18 @@ type TriggerRun struct {
 	// Trigger is the trigger the grant was minted with, which a pending
 	// run's publish writes into authority.trigger rather than rebuilding it
 	// from the retry: a retry may name another script, and the verifier
-	// refuses an authority that doesn't equal its grant. Nil on runs
-	// recorded before the field existed, which publish from the retry.
+	// refuses an authority that doesn't equal its grant. Nil on a user
+	// schedule's run, which binds no trigger, and on runs recorded before
+	// the field existed, which have no Request either and are not
+	// published again.
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
+	// Request is what the first submission asked for, and the route its
+	// grant was minted for, pinned like Trigger: a pending run is published
+	// again with them, so the task, and the record that holds its children
+	// to a scope, are the grant's whatever the retry carries. Dropped once
+	// the run is published, whose retry is answered with its task. Nil on
+	// runs recorded before the field existed, which are not published again.
+	Request *TriggerRunRequest `json:"request,omitempty"`
 	// Published says the run's submission is on the bus.
 	Published bool `json:"published,omitempty"`
 	// Tier, Creator, ScheduledRun and RunClaims are a user schedule's run's
@@ -262,6 +272,40 @@ type TriggerRun struct {
 	Creator      *TaskRequester      `json:"creator,omitempty"`
 	ScheduledRun string              `json:"scheduledRun,omitempty"`
 	RunClaims    *AuthorityRunClaims `json:"runClaims,omitempty"`
+}
+
+// TriggerRunRequest is a trigger run's first submission's request and the
+// route its grant was minted for (TriggerRun.Request).
+type TriggerRunRequest struct {
+	// Profile and Scope are the route the grant was minted for.
+	Profile string `json:"profile"`
+	Scope   string `json:"scope"`
+	// The rest is the submission's request, as it named it.
+	Prompt                string            `json:"prompt,omitempty"`
+	Skills                []string          `json:"skills,omitempty"`
+	Parameters            map[string]string `json:"parameters,omitempty"`
+	ActiveDeadlineSeconds int64             `json:"activeDeadlineSeconds,omitempty"`
+	MaxTurns              int32             `json:"maxTurns,omitempty"`
+	Stream                string            `json:"stream,omitempty"`
+}
+
+// triggerRunRequest pins s's request and the route its grant is minted for.
+func triggerRunRequest(s lib.TriggerSubmit, route *profileRoute) *TriggerRunRequest {
+	return &TriggerRunRequest{
+		Profile: route.Profile, Scope: string(route.Scope),
+		Prompt: s.Prompt, Skills: slices.Clone(s.Skills), Parameters: maps.Clone(s.Parameters),
+		ActiveDeadlineSeconds: s.ActiveDeadlineSeconds, MaxTurns: s.MaxTurns,
+		Stream: s.Trigger.Stream,
+	}
+}
+
+// apply returns s asking for the pinned request in place of its own. The
+// origin is not replaced: a retry from another origin is refused.
+func (r *TriggerRunRequest) apply(s lib.TriggerSubmit) lib.TriggerSubmit {
+	s.Prompt, s.Skills, s.Parameters = r.Prompt, slices.Clone(r.Skills), maps.Clone(r.Parameters)
+	s.ActiveDeadlineSeconds, s.MaxTurns = r.ActiveDeadlineSeconds, r.MaxTurns
+	s.Trigger.Stream = r.Stream
+	return s
 }
 
 // idleSince is when the conversation went quiet: its last user message, or,
