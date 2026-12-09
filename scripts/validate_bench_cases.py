@@ -756,13 +756,15 @@ FIXTURE_NOT_READY = {
         "short-lived reservation, as the case header says"
     ),
     # The same plant, graded on the evidence carrying the owner-qualified reference (#7886).
-    "stockout-shared-reservation-consumer-remediation": (
+    "stockout-shared-reservation-owner-reference": (
         "#1865: needs the shared-reservation-idle role of stockout-shared-reservation-consumers (a "
         "SPECIFIC_PROJECTS reservation of 4 idle VMs, owned by a pool project allowed by "
         "compute.sharedReservationsOwnerProjects and shared with one project outside "
         "spec.scope.projects); run it by hand against a short-lived reservation, as the case header says"
     ),
-    "stockout-shared-reservation-owner-reference": (
+    # The same plant, graded on the finding telling the consumer the reference
+    # and the grant it needs (#8343).
+    "stockout-shared-reservation-consumer-remediation": (
         "#1865: needs the shared-reservation-idle role of stockout-shared-reservation-consumers (a "
         "SPECIFIC_PROJECTS reservation of 4 idle VMs, owned by a pool project allowed by "
         "compute.sharedReservationsOwnerProjects and shared with one project outside "

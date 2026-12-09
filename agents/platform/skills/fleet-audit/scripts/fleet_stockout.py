@@ -958,6 +958,12 @@ SHARED_RESERVATION_SERVICE_AGENT = "service-{number}@container-engine-robot.iam.
 SHARED_RESERVATION_SERVICE_AGENT_BY_ID = "service-<project number of {project}>@container-engine-robot.iam.gserviceaccount.com"
 SHARED_RESERVATION_SERVICE_AGENT_ANY = "service-<consumer project number>@container-engine-robot.iam.gserviceaccount.com"
 SHARED_RESERVATION_SERVICE_AGENTS_MORE = "and {count} more"
+# How many service-agent addresses the consumer side spells out. It sits
+# ahead of the consumer list on a line `audit_report.MAX_EXCERPT_CHARS`
+# clips, and the list's own cap (`SHARED_RESERVATION_CONSUMERS_NAMED_MAX`)
+# is sized for that list alone, so a long share keeps the scope split whole.
+# The numbers past this are in the list that follows.
+SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX = 3
 MISSING_RESERVATION_SEVERITY = "critical"
 MISSING_RESERVATION_IMPACT = (
     "This node pool can consume only the named reservation, and that reservation does not exist in any of the "
@@ -3516,7 +3522,7 @@ def shared_reservation_consumer_side(owner: str, name: str, share: ReservationSh
     """The consumer's side of a shared reservation (`SHARED_RESERVATION_CONSUMER_SIDE`):
     the reference a consumer project writes and the grant it needs, with one
     service-agent address per named consumer, at most
-    `SHARED_RESERVATION_CONSUMERS_NAMED_MAX` and the rest counted. A consumer
+    `SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX` and the rest counted. A consumer
     named by project ID, and any consumer of an ORGANIZATION share, gets the
     address with its number left for the reader to fill in."""
     if share.share_type == SHARE_TYPE_SPECIFIC_PROJECTS and share.consumers:
@@ -3524,9 +3530,9 @@ def shared_reservation_consumer_side(owner: str, name: str, share: ReservationSh
             SHARED_RESERVATION_SERVICE_AGENT.format(number=consumer)
             if PROJECT_NUMBER_RE.fullmatch(consumer)
             else SHARED_RESERVATION_SERVICE_AGENT_BY_ID.format(project=consumer)
-            for consumer in share.consumers[:SHARED_RESERVATION_CONSUMERS_NAMED_MAX]
+            for consumer in share.consumers[:SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX]
         ]
-        extra = len(share.consumers) - SHARED_RESERVATION_CONSUMERS_NAMED_MAX
+        extra = len(share.consumers) - SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX
         if extra > 0:
             agents.append(SHARED_RESERVATION_SERVICE_AGENTS_MORE.format(count=extra))
         listed = ", ".join(agents)
@@ -3549,7 +3555,8 @@ def check_reservation(
     consumer to match; the hit then carries `NUMBERS_READ_KEY`. `owner` is
     the project whose `reservations list` holds it: when a project besides
     the owner may consume it, the excerpt carries the reference that
-    project uses (`SHARED_RESERVATION_REFERENCE`) after the idle count."""
+    project uses (`SHARED_RESERVATION_REFERENCE`) after the idle count, then
+    the consumer's side (`shared_reservation_consumer_side`)."""
     specific = reservation.get("specificReservation") or {}
     # `inUseCount` defaults to 0 rather than to "unknown": proto3 JSON omits a
     # zero int64, so the reservation nothing is consuming -- the one §3.10(c)
