@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sys
 import multiprocessing
-import time
 import unittest
 from pathlib import Path
 
@@ -910,7 +909,8 @@ class LinearJwtRuleTests(unittest.TestCase):
         "eyJ-" * 50 + ".eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2Q",
     )
     # Near the credential broker's 4 MiB output cap.
-    RUNS = ("eyJ-" * (1024 * 1024), "eyJAAAAAAAAAA." * (300 * 1024), "xeyJ" * (1024 * 1024))
+    # Each fails to match: a run that matched at its start would return at once.
+    RUNS = ("eyJ-" * (1024 * 1024), "eyJAAAAAAAAAA." + "eyJ-" * (1024 * 1024), "xeyJ" * (1024 * 1024))
 
     def rule(self):
         return dict(k8s_rules._CREDENTIAL_VALUE_PATTERNS)["JWT bearer token"]

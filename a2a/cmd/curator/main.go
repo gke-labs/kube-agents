@@ -746,7 +746,8 @@ func runIndex(args []string) error {
 	var allRecords []memory.Record
 	for _, r := range records {
 		if normRole == memory.RoleManaged {
-			if len(memory.ValidateRecord(r)) == 0 {
+			// A held project record is kept so the sync deletes its shared copy.
+			if len(memory.ValidateRecord(r)) == 0 || memory.HeldProjectRecord(r) {
 				allRecords = append(allRecords, r)
 			}
 		} else if strings.TrimSpace(r.Meta.ID) != "" && strings.TrimSpace(r.Meta.Title) != "" {
@@ -847,11 +848,8 @@ func runIndex(args []string) error {
 		return writeReceipt("hindsight", *bank, "", upserted, deleted)
 	}
 
-	localIDs := make([]string, 0, len(normalized))
-	for _, r := range normalized {
-		localIDs = append(localIDs, r.Meta.ID)
-	}
-	return writeReceipt("okf-local", "", "", localIDs, []string{})
+	// The ids a sync would retain: a project record is never reported indexed.
+	return writeReceipt("okf-local", "", "", memory.SharedUpsertIDs(normalized), []string{})
 }
 
 func runDream(args []string) error {

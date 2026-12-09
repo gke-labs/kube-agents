@@ -1100,7 +1100,10 @@ type PlatformAgentReconciler struct {
 // carries the copy for the profile namespace, and the chart renders the same rules as a Role
 // in the release namespace and in the profile namespace. A PlatformAgent in any other
 // namespace needs that Role and a RoleBinding there. The writers:
-// ensureKubeProxyTLSSecret creates and renews the kube-proxy TLS Secret on every install; the
+// ensureKubeProxyTLSSecret creates and renews the kube-proxy TLS Secret on every install;
+// ensureProfileIdentitiesSecret creates and rewrites the profile identity map's Secret on every
+// install; ensureCredentialProxyControlSecret creates the broker's control Secret under
+// `sizingProfile: auto`; the
 // mode-next A2A stack creates, repairs, patches and deletes the NATS credentials, config, TLS,
 // callout-key, inject-token, door-token and MCP-access Secrets it generates; and
 // reconcileInferenceKeys creates and repairs the inference gateway caller-key Secrets and their

@@ -455,6 +455,23 @@ class RefusalTest(RoutesTestCase):
         CredentialProxyHandler.profile_gate = _StandInGate("auditor", trigger)
         self.assert_refused(self.request("PUT", f"{STREAM}/runs/{RUN}", token="t"), credential_proxy.RULE_REPORT_TRIGGER_STREAM)
 
+    def test_a_canarys_envelope_is_stored_under_its_own_stream_never_its_audits(self):
+        # #8623: a canary of AUDIT runs on AUDIT-canary, and its envelope's
+        # audit_id is AUDIT. The stream a write lands on is the path's, held
+        # to the verified trigger's stream; the body's audit_id is never read,
+        # so a canary can't overwrite its audit's latest or ring.
+        canary = f"{AUDIT}-canary"
+        trigger = task_credential.TaskTrigger(name=f"schedule/{canary}", origin="builtin", stream=canary)
+        CredentialProxyHandler.profile_gate = _StandInGate("auditor", trigger)
+        body = json.dumps({"audit_id": AUDIT, "shadow": True, "shadow_stream": canary}).encode("utf-8")
+        for method, path in (("PUT", f"{STREAM}/runs/{RUN}"), ("PUT", f"{STREAM}/latest"), ("DELETE", f"{STREAM}/latest")):
+            with self.subTest(base=(method, path)):
+                self.assert_refused(self.request(method, path, token="t", body=body if method == "PUT" else None),
+                                    credential_proxy.RULE_REPORT_TRIGGER_STREAM)
+        path = f"/v1/audit-reports/{canary}/{GITOPS_KEY}/runs/{RUN}"
+        self.assert_relayed("PUT", path, self.request("PUT", path, token="t", body=body), body)
+        self.assertEqual([f"builtin-schedule:{canary}:task-1"], self.store.seen[-1]["writer"])
+
     def test_a_user_or_unknown_origin(self):
         # The verifier admits only builtin today (task_credential.TRIGGER_ORIGINS);
         # this is the route's own check, should it ever admit another.
