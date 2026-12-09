@@ -283,7 +283,7 @@ const (
 	// scheduled reports have no store of their own.
 	noChatPlatformMessageFormat = "Neither Google Chat nor Slack is enabled, so the agent's proactive posts -- " +
 		"alerts, drift reports, scheduled reports -- have no chat to go to. Its audit findings %s; alerts are still triaged " +
-		"on the board, and other scheduled reports are not delivered. Ask the agent for the audits in the console's chat pane, " +
+		"on the board, and other scheduled reports are not delivered. Ask the agent for the audits in the web console, if it is enabled, " +
 		"or read the volume with kubectl exec. Enable spec.integration.slack or spec.integration.googleChat " +
 		"(SLACK_* or GOOGLE_CHAT_* in install.env) to deliver them in chat."
 	noChatPlatformWithRepo = "stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests)"

@@ -33,7 +33,7 @@ Each PlatformAgent runs as four Pods (`<name>-kube-proxy` runs two replicas). Th
 
 The operator also renders the A2A stack ([Architecture → Deployment topology](/kube-agents/overview/architecture/#deployment-topology)). The session pods are the only ones that run an agent; the rest hold the one bus identity each needs and no forge or cloud credential:
 
-- **`<name>-a2a-nats-0`**: the NATS JetStream bus, with the TLS websocket listener the console server proxies to. It holds the certificate its listeners serve and nothing of the agent's.
+- **`<name>-a2a-nats-0`**: the NATS JetStream bus. It holds the certificate its listeners serve and nothing of the agent's.
 - **`<name>-a2a-callout`** (two replicas): the auth callout that authenticates every bus client, resolving a projected ServiceAccount token to its principal's grants with a Kubernetes `TokenReview`. It holds the issuer keys in `<name>-a2a-callout-keys`.
 - **`<name>-a2a-verifier`** (two replicas): the capability verifier, the only principal that may read the `cap` bucket; a task submitted while no verifier is ready is refused.
 - **`<name>-a2a-gateway`**: the chat backend and the console door. It holds the Slack tokens when it holds Slack, and reaches Google Chat and Microsoft Teams through the broker with the `kubeagents-credential-proxy-a2a-chat` audience described below. On every install it also holds a `kubeagents-credential-proxy-a2a-reports` token, which it presents to the broker to read finished audit reports.

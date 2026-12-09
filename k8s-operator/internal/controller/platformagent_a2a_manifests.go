@@ -493,8 +493,7 @@ const (
 	// changes nothing, and a backend taken away (the discord-bot Secret
 	// deleted, its key removed, Chat or Slack disabled) leaves a
 	// console-only gateway rather than a crash loop. So every next install
-	// runs a gateway, and the console's chat pane and the MCP server always
-	// have one behind them.
+	// runs a gateway, and the MCP server always has one behind it.
 	a2aConsoleDoorEnvVar = "A2A_CONSOLE_DOOR"
 
 	// The one caller the door admits and the principal it stands for. The
