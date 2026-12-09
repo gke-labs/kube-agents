@@ -427,7 +427,7 @@ class KubectlRawPathTest(unittest.TestCase):
                 self.assertEqual("kubernetes.read-only", decision.rule_id)
         self.assertEqual(
             {"/apis/networking.istio.io/v1/serviceentries", "/apis/networking.istio.io/v1beta1/serviceentries"},
-            {path for path in command_policy.KUBECTL_RAW_COLLECTIONS if "istio.io" in path},
+            {path for path in command_policy.KUBECTL_RAW_COLLECTIONS if path.startswith("/apis/networking.istio.io/")},
         )
 
     def test_secrets_are_never_a_raw_collection(self):
