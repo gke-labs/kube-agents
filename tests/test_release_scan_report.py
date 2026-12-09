@@ -1148,12 +1148,29 @@ class ReportTest(unittest.TestCase):
             ["--min-severity", "SEVERE"],
             ["--fix", "maybe"],
             ["--format", "yaml"],
+            ["--severity", ""],
+            ["--package", ","],
+            ["--cve", " , "],
         ]
         for extra in refused:
             with self.subTest(extra=extra), self.assertRaises(SystemExit) as raised:
                 call_main([*BASE_ARGS, *extra], world.run, world.fetch)
             self.assertEqual(raised.exception.code, 2)
         self.assertEqual(world.commands, [])
+
+    def test_an_empty_image_list_is_refused_before_any_read(self):
+        world = self.world()
+        argv = [*BASE_ARGS, "--image", ","]
+        with self.assertRaises(SystemExit) as raised:
+            call_main(argv, world.run, world.fetch)
+        self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(world.commands, [])
+
+    def test_an_image_named_twice_is_read_and_counted_once(self):
+        _, once, _ = run_main(self.world())
+        _, twice, _ = run_main(self.world(), images=("alpha", "alpha"))
+        self.assertEqual(twice, once)
+        self.assertEqual(table_rows(twice)["TOTAL"], table_rows(once)["TOTAL"])
 
     def test_csv_has_one_row_per_finding_and_an_empty_cell_for_no_score(self):
         _, out, _ = run_main(self.world(), "--format", "csv")
@@ -1635,6 +1652,18 @@ class MalformedInputTest(unittest.TestCase):
         def finding_without_image(data):
             del data["findings"][0]["image"]
 
+        def finding_without_score(data):
+            del data["findings"][0]["cvss"]
+
+        def score_as_list(data):
+            data["findings"][0]["cvss"] = [7.5]
+
+        def score_as_text(data):
+            data["findings"][0]["cvss"] = "7.5"
+
+        def score_as_truth(data):
+            data["findings"][0]["cvss"] = True
+
         def platforms_as_text(data):
             data["findings"][0]["platforms"] = "linux/amd64"
 
@@ -1654,6 +1683,11 @@ class MalformedInputTest(unittest.TestCase):
             "'maybe' is not yes or no": unknown_fix,
             "'image'": finding_without_image,
             "platforms of a finding are not names": platforms_as_text,
+            "'cvss'": finding_without_score,
+            # Three wrong types with one message; each key is a part of it.
+            "the cvss of a finding is not a number": score_as_list,
+            "cvss of a finding is not a number": score_as_text,
+            "of a finding is not a number": score_as_truth,
             "is not a report this script wrote": image_as_text,
             "images is not a list": images_as_object,
         }

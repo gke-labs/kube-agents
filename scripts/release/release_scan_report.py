@@ -661,7 +661,13 @@ def _check_report(data):
                     isinstance(platform, str) for platform in finding[field]
                 ):
                     raise ValueError("the platforms of a finding are not names")
-            elif field != FIELD_CVSS and not isinstance(finding[field], str):
+            elif field == FIELD_CVSS:
+                if finding[field] is not None and (
+                    isinstance(finding[field], bool)
+                    or not isinstance(finding[field], (int, float))
+                ):
+                    raise ValueError(f"the {field} of a finding is not a number")
+            elif not isinstance(finding[field], str):
                 raise ValueError(f"the {field} of a finding is not a string")
         if finding[FIELD_SEVERITY] not in SEVERITIES:
             raise ValueError(f"{finding[FIELD_SEVERITY]!r} is not a severity")
@@ -901,7 +907,9 @@ def render_csv(findings):
 def _list_argument(choices=None, normalise=str):
     def parse(value):
         items = [normalise(item.strip()) for item in value.split(LIST_SEPARATOR)]
-        items = [item for item in items if item]
+        items = list(dict.fromkeys(item for item in items if item))
+        if not items:
+            raise argparse.ArgumentTypeError("must name at least one value")
         for item in items:
             if choices and item not in choices:
                 raise argparse.ArgumentTypeError(
