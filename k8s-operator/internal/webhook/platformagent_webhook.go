@@ -19,6 +19,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -297,16 +298,9 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 		// platform-agent-dashboard, so a reserved name here reaches a second
 		// container without the CR ever mentioning one.
 		allErrs = append(allErrs, validateReservedVolumeMounts(platformAgent.Spec.Deployment.ExtraVolumeMounts, depPath.Child("extraVolumeMounts"))...)
-		allErrs = append(allErrs, validateReservedMountPaths(platformAgent.Spec.Deployment.ExtraVolumeMounts, depPath.Child("extraVolumeMounts"))...)
-		// storages[].mountPath renders a mount into the same container.
-		for i, st := range platformAgent.Spec.Deployment.Storages {
-			if agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
-				allErrs = append(allErrs, field.Forbidden(
-					depPath.Child("storages").Index(i).Child("mountPath"),
-					fmt.Sprintf(reservedCAMountPathFmt, st.MountPath),
-				))
-			}
-		}
+		caPathErrs, caPathWarnings := validateReservedMountPaths(oldObj, platformAgent.Spec.Deployment, depPath)
+		allErrs = append(allErrs, caPathErrs...)
+		warnings = append(warnings, caPathWarnings...)
 
 		// 2e. Validate ImagePullSecrets name a Secret, each of them exactly once.
 		// Neither shape is caught anywhere below: corev1.LocalObjectReference
@@ -612,24 +606,61 @@ func validateReservedVolumeName(name string, path *field.Path) field.ErrorList {
 const reservedCAMountPathFmt = "mount path %q is at, under or above " + agentv1alpha1.A2ANATSCAMountPath +
 	", where the operator mounts the A2A bus CA bundle in the platform-agent container; a mount there collides with the bundle, replaces part of it, or hides it"
 
+// reservedCAMountPathKeptFmt is the warning an update gets for a mount under or
+// above the bus CA bundle's path that the stored object already carried.
+const reservedCAMountPathKeptFmt = "%s: mount path %q is under or above " + agentv1alpha1.A2ANATSCAMountPath +
+	", where the operator mounts the A2A bus CA bundle; it was admitted before such mounts were refused, so this update is admitted, " +
+	"but the operator leaves the mount out of the Pod (VolumesDropped names it). Remove it, or move it, to clear this warning"
+
 // validateReservedMountPaths refuses a spec.deployment.extraVolumeMounts entry
-// at, under or above the bus CA bundle's mount path (storages[].mountPath is
-// checked beside its caller). The render appends that list to the platform-agent container,
-// which already mounts the bundle there, and two mounts at one path in one
-// container is a Deployment the API server refuses (#3698). Sidecars and init
-// containers are not checked: the operator adds the bundle to a sidecar only
-// when it has no mount of that name or path, and never to an init container.
-func validateReservedMountPaths(mounts []corev1.VolumeMount, path *field.Path) field.ErrorList {
-	var errs field.ErrorList
-	for i, m := range mounts {
-		if agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
-			errs = append(errs, field.Forbidden(
-				path.Index(i).Child("mountPath"),
-				fmt.Sprintf(reservedCAMountPathFmt, m.MountPath),
-			))
+// or storages[].mountPath at, under or above the bus CA bundle's mount path.
+// Both render into the platform-agent container, which already mounts the
+// bundle there (#3698): two mounts at one path is a Deployment the API server
+// refuses, and a mount under or above it replaces or hides the bundle.
+// Sidecars and init containers are not checked: the operator adds the bundle
+// to a sidecar only when it has no mount of that name or path, and never to an
+// init container.
+//
+// One ratchet, for an update. A mount under or above the path rendered
+// beside the bundle before this was refused, so a stored object can carry one
+// that applied. An update that keeps a mount the stored object already had at
+// that path is admitted with a warning rather than refused, so a CR that
+// carried one is not frozen until its author finds it; the render drops it
+// either way. A mount at the path itself never ratchets: it gave a Deployment
+// the API server refused, so no stored object carries one that applied.
+func validateReservedMountPaths(oldObj *agentv1alpha1.PlatformAgent, dep *agentv1alpha1.DeploymentSpec, depPath *field.Path) (field.ErrorList, admission.Warnings) {
+	stored := map[string]bool{}
+	if oldObj != nil && oldObj.Spec.Deployment != nil {
+		for _, m := range oldObj.Spec.Deployment.ExtraVolumeMounts {
+			if agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
+				stored[path.Clean(m.MountPath)] = true
+			}
+		}
+		for _, st := range oldObj.Spec.Deployment.Storages {
+			if agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
+				stored[path.Clean(st.MountPath)] = true
+			}
 		}
 	}
-	return errs
+	var errs field.ErrorList
+	var warnings admission.Warnings
+	check := func(at *field.Path, p string) {
+		if !agentv1alpha1.A2ANATSCAMountPathOverlaps(p) {
+			return
+		}
+		if !agentv1alpha1.IsA2ANATSCAMountPath(p) && stored[path.Clean(p)] {
+			warnings = append(warnings, fmt.Sprintf(reservedCAMountPathKeptFmt, at.String(), p))
+			return
+		}
+		errs = append(errs, field.Forbidden(at, fmt.Sprintf(reservedCAMountPathFmt, p)))
+	}
+	for i, m := range dep.ExtraVolumeMounts {
+		check(depPath.Child("extraVolumeMounts").Index(i).Child("mountPath"), m.MountPath)
+	}
+	for i, st := range dep.Storages {
+		check(depPath.Child("storages").Index(i).Child("mountPath"), st.MountPath)
+	}
+	return errs, warnings
 }
 
 func validateForgeCredentialSource(vol corev1.Volume, integration *agentv1alpha1.PlatformAgentIntegrationSpec, path *field.Path) field.ErrorList {

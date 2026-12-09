@@ -612,6 +612,61 @@ func TestPlatformAgentValidation(t *testing.T) {
 			}
 		})
 
+		// An update ratchets a mount under or above the path that the stored
+		// object already carried: such a mount rendered before it was
+		// refused, so a CR can carry one that applied, and refusing every
+		// later update would freeze that CR. A mount at the path itself gave
+		// a Deployment the API server refused, so it never ratchets.
+		t.Run("an update keeps a mount under or above the path that the stored object had, with a warning", func(t *testing.T) {
+			withMounts := func(mounts []corev1.VolumeMount, storages []agentv1alpha1.StorageSpec) *agentv1alpha1.PlatformAgent {
+				return &agentv1alpha1.PlatformAgent{
+					ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "default"},
+					Spec: agentv1alpha1.PlatformAgentSpec{
+						AgentSpec: agentv1alpha1.AgentSpec{Deployment: &agentv1alpha1.DeploymentSpec{
+							ExtraVolumes:      []corev1.Volume{{Name: "my-etc"}},
+							ExtraVolumeMounts: mounts,
+							Storages:          storages,
+						}},
+					},
+				}
+			}
+			above := []corev1.VolumeMount{{Name: "my-etc", MountPath: "/etc"}}
+			under := []agentv1alpha1.StorageSpec{{Name: "ca-extra", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/extra"}}
+			exact := []corev1.VolumeMount{{Name: "my-etc", MountPath: agentv1alpha1.A2ANATSCAMountPath}}
+
+			for _, tc := range []struct {
+				name     string
+				old, new *agentv1alpha1.PlatformAgent
+				path     string // a refusal's field; empty means admitted with a warning
+			}{
+				{"kept mount above the path", withMounts(above, nil), withMounts(above, nil), ""},
+				{"kept storage under the path", withMounts(nil, under), withMounts(nil, under), ""},
+				{"a mount above the path added by the update", withMounts(nil, nil), withMounts(above, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+				{"a kept mount at the path itself", withMounts(exact, nil), withMounts(exact, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					tc.new.Labels = map[string]string{"touched": "yes"}
+					warnings, err := val.ValidateUpdate(ctx, tc.old, tc.new)
+					if tc.path != "" {
+						assertFieldError(t, err, tc.path)
+						return
+					}
+					if err != nil {
+						t.Fatalf("an update keeping a mount the stored object had was refused: %v", err)
+					}
+					var warned bool
+					for _, w := range warnings {
+						if strings.Contains(w, agentv1alpha1.A2ANATSCAMountPath) && strings.Contains(w, "VolumesDropped") {
+							warned = true
+						}
+					}
+					if !warned {
+						t.Errorf("the kept mount was admitted without a warning naming the CA path and VolumesDropped: %q", warnings)
+					}
+				})
+			}
+		})
+
 		t.Run("a sidecar mounting the bundle by name is admitted", func(t *testing.T) {
 			agent := &agentv1alpha1.PlatformAgent{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-agent", Namespace: "default"},
