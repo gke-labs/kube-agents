@@ -1192,8 +1192,17 @@ func SteerNoticeOf(parts []Part) (SteerNotice, bool) {
 // how many are still out (#7904). A gateway that knows it doesn't post the
 // note: the delegated child's status line shows the wait. A reader that does
 // not sees the text part beside it.
+//
+// Closed is the executor's word that the task has stopped waiting: its
+// delegated tasks' results were delivered, or its deadline reserve delivered
+// without some, so a later child result is one it drops. Round is the
+// delegation round that wait was on (omitted for round one, as
+// ChildResult.Round is). A closed part goes on a status with no text, so a
+// reader that doesn't know it has nothing to post.
 type ChildWait struct {
-	Outstanding int `json:"outstanding"`
+	Outstanding int  `json:"outstanding"`
+	Closed      bool `json:"closed,omitempty"`
+	Round       int  `json:"round,omitempty"`
 }
 
 const childWaitKey = "childWait"
@@ -1208,7 +1217,7 @@ func ChildWaitPart(w ChildWait) (Part, error) {
 }
 
 // ChildWaitOf finds the child-wait part among parts. A data part that is not
-// one, or one with no task outstanding, is skipped.
+// one, or one that is neither closed nor has a task outstanding, is skipped.
 func ChildWaitOf(parts []Part) (ChildWait, bool) {
 	for _, p := range parts {
 		if p.Kind != "data" || len(p.Data) == 0 {
@@ -1223,7 +1232,7 @@ func ChildWaitOf(parts []Part) (ChildWait, bool) {
 			continue
 		}
 		var w ChildWait
-		if json.Unmarshal(raw, &w) != nil || w.Outstanding < 1 {
+		if json.Unmarshal(raw, &w) != nil || (w.Outstanding < 1 && !w.Closed) || w.Round < 0 {
 			continue
 		}
 		return w, true

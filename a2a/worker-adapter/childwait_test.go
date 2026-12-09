@@ -218,6 +218,33 @@ func waitWorkingNote(t *testing.T, url, addressee, taskID, want string) {
 	t.Fatalf("no working note %q", want)
 }
 
+// waitClosedParts is every closed childWait part on the task's statuses, in
+// order. Each must ride a working status with no text, so a gateway that
+// doesn't know the part has nothing to post.
+func waitClosedParts(t *testing.T, url, addressee, taskID string) []lib.ChildWait {
+	t.Helper()
+	var out []lib.ChildWait
+	for _, env := range replayEvents(t, url, addressee, taskID) {
+		if env.Kind != lib.KindStatusUpdate {
+			continue
+		}
+		s := statusOf(t, env)
+		if s.Status.Message == nil {
+			continue
+		}
+		w, ok := lib.ChildWaitOf(s.Status.Message.Parts)
+		if !ok || !w.Closed {
+			continue
+		}
+		if s.Final || s.Status.State != lib.StateWorking || joinParts(s.Status.Message.Parts) != "" {
+			t.Errorf("the wait-closed part rode a %s status (final %v) with text %q, want working with none",
+				s.Status.State, s.Final, joinParts(s.Status.Message.Parts))
+		}
+		out = append(out, w)
+	}
+	return out
+}
+
 // finalStatuses is every final status on the task, in order.
 func finalStatuses(t *testing.T, url, addressee, taskID string) []lib.StatusUpdate {
 	t.Helper()
@@ -311,6 +338,10 @@ func TestAProfileTaskThatDelegatesStaysOpenAndGetsItsResultAsOneTurn(t *testing.
 	}
 	if f := finalStatuses(t, url, addressee, taskID); len(f) != 1 || f[0].Status.State != lib.StateCompleted {
 		t.Errorf("finals = %+v, want one completed", f)
+	}
+	// The delivery closed the wait, and the gateway was told (#7904).
+	if w := waitClosedParts(t, url, addressee, taskID); len(w) != 1 || w[0].Round != 0 {
+		t.Errorf("wait-closed parts = %+v, want one for round one", w)
 	}
 }
 
@@ -482,6 +513,11 @@ func TestTheDeadlineReserveDeliversWhatArrivedAndNamesTheRest(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("the reserve's delivery lacks %q:\n%s", want, got)
 		}
+	}
+	// The reserve closed the wait with entry 2 still out, and the gateway
+	// was told, so entry 2's late answer posts to the room (#7904).
+	if w := waitClosedParts(t, url, addressee, taskID); len(w) != 1 || w[0].Round != 0 {
+		t.Errorf("wait-closed parts = %+v, want one for round one", w)
 	}
 }
 

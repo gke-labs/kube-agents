@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/nats-io/nuid"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -689,7 +690,7 @@ func TestARestoredProfileParentGetsItsRollingLineBack(t *testing.T) {
 	r := startProfileRig(t)
 	rec := &SessionRecord{Key: "discord:15/15", ContextID: "ctx-15", Tasks: []TaskRef{
 		{ID: "task-parent", Addressee: "cluster", Tier: "read", CorrelationID: "corr-p", StatusMsgID: "line-1",
-			LineNote: "(delegated to cluster)",
+			LineNote:    "(delegated to cluster)",
 			Attribution: json.RawMessage(`{"requester":{"backend":"discord","subject":"hmac:00"}}`)},
 		{ID: "task-child", Addressee: "prod-east", Role: taskRoleChild, ParentTaskID: "task-parent"},
 	}}
@@ -924,21 +925,25 @@ func TestAChildPostsNothingOnlyWhileItsProfileParentWaitsOnIt(t *testing.T) {
 	r := startProfileRig(t)
 	ctx := context.Background()
 	cases := []struct {
-		name    string
-		parent  TaskRef
-		indexed bool
-		want    bool
+		name       string
+		parent     TaskRef
+		childRound int
+		indexed    bool
+		want       bool
 	}{
-		{"waiting profile parent", TaskRef{ID: "p-wait", Addressee: "cluster", Tier: "read"}, true, true},
-		{"stopped", TaskRef{ID: "p-stop", Addressee: "cluster", Tier: "read", Canceled: true}, true, false},
-		{"ended", TaskRef{ID: "p-end", Addressee: "cluster", Tier: "read", TerminalObserved: true}, true, false},
-		{"ended, not yet handled", TaskRef{ID: "p-unread", Addressee: "cluster", Tier: "read", endedUnread: true}, true, false},
-		{"relay retired its index", TaskRef{ID: "p-gone", Addressee: "cluster", Tier: "read"}, false, false},
-		{"session parent", TaskRef{ID: "p-session", Addressee: "platform"}, true, false},
+		{"waiting profile parent", TaskRef{ID: "p-wait", Addressee: "cluster", Tier: "read"}, 0, true, true},
+		{"stopped", TaskRef{ID: "p-stop", Addressee: "cluster", Tier: "read", Canceled: true}, 0, true, false},
+		{"ended", TaskRef{ID: "p-end", Addressee: "cluster", Tier: "read", TerminalObserved: true}, 0, true, false},
+		{"ended, not yet handled", TaskRef{ID: "p-unread", Addressee: "cluster", Tier: "read", endedUnread: true}, 0, true, false},
+		{"relay retired its index", TaskRef{ID: "p-gone", Addressee: "cluster", Tier: "read"}, 0, false, false},
+		{"session parent", TaskRef{ID: "p-session", Addressee: "platform"}, 0, true, false},
+		{"its wait on the child's round closed", TaskRef{ID: "p-closed", Addressee: "cluster", Tier: "read", WaitClosedRound: 1}, 0, true, false},
+		{"a later round's wait closed", TaskRef{ID: "p-closed-2", Addressee: "cluster", Tier: "read", WaitClosedRound: 2}, 0, true, false},
+		{"only an earlier round's wait closed", TaskRef{ID: "p-round-2", Addressee: "cluster", Tier: "read", WaitClosedRound: 1, DelegationRound: 2}, 2, true, true},
 	}
 	for _, tc := range cases {
 		rec := &SessionRecord{Key: "discord:20/" + tc.parent.ID, ContextID: "ctx-" + tc.parent.ID}
-		child := TaskRef{ID: tc.parent.ID + "-child", Addressee: "prod-east", Tier: "read", Role: taskRoleChild, ParentTaskID: tc.parent.ID}
+		child := TaskRef{ID: tc.parent.ID + "-child", Addressee: "prod-east", Tier: "read", Role: taskRoleChild, ParentTaskID: tc.parent.ID, BatchRound: tc.childRound}
 		rec.Tasks = []TaskRef{tc.parent, child}
 		if tc.indexed {
 			if err := r.g.reg.IndexTask(ctx, tc.parent.ID, rec.Key); err != nil {
@@ -960,13 +965,24 @@ func TestAChildPostsNothingOnlyWhileItsProfileParentWaitsOnIt(t *testing.T) {
 // it (lib.ChildWait, #7904).
 func publishChildWait(t *testing.T, r *rig, origin *lib.Envelope, addressee string, outstanding int) {
 	t.Helper()
-	part, err := lib.ChildWaitPart(lib.ChildWait{Outstanding: outstanding})
+	publishChildWaitPart(t, r, origin, addressee, lib.ChildWait{Outstanding: outstanding}, "waiting on 1 delegated task")
+}
+
+// publishChildWaitPart publishes a working status carrying w, beside text
+// when there is any: a closed wait goes with none, as the worker sends it.
+func publishChildWaitPart(t *testing.T, r *rig, origin *lib.Envelope, addressee string, w lib.ChildWait, text string) {
+	t.Helper()
+	part, err := lib.ChildWaitPart(w)
 	if err != nil {
 		t.Fatal(err)
 	}
+	parts := []lib.Part{part}
+	if text != "" {
+		parts = []lib.Part{{Kind: "text", Text: text}, part}
+	}
 	payload, _ := json.Marshal(lib.StatusUpdate{TaskID: origin.TaskID, ContextID: origin.ContextID,
-		Status: lib.TaskStatus{State: lib.StateWorking, Message: &lib.Message{Role: "agent", MessageID: "msg-wait-" + origin.TaskID,
-			Parts: []lib.Part{{Kind: "text", Text: "waiting on 1 delegated task"}, part}}}})
+		Status: lib.TaskStatus{State: lib.StateWorking, Message: &lib.Message{Role: "agent", MessageID: "msg-wait-" + nuid.Next(),
+			Parts: parts}}})
 	env, err := lib.NewStatusUpdateEnvelope(lib.Party{Session: addressee, AgentType: "test-executor"},
 		origin.TaskID, origin.ContextID, origin.CorrelationID, payload)
 	if err != nil {
@@ -1064,6 +1080,40 @@ func TestAChildsAnswerPostsWhenItsWaitingProfileParentIsNotSentIt(t *testing.T) 
 		}
 		return false
 	})
+}
+
+// TestAChildThatEndsAfterItsParentsWaitClosedStillPosts: the reviewers'
+// case. A profile parent's deadline reserve delivers without its child, so
+// its executor closes the wait (lib.ChildWait.Closed) and will drop the
+// child's result. The child then completes, before the parent's own end:
+// the room is shown its answer, as before #7904, and the closed status
+// itself posts nothing.
+func TestAChildThatEndsAfterItsParentsWaitClosedStillPosts(t *testing.T) {
+	t.Parallel()
+	r := startProfileRig(t)
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Delegates: true})
+	conv := "discord:30/closed"
+	_, child, origin := delegatingProfileTurn(t, r, conv)
+	publishChildWait(t, r, origin, "chat", 1)
+	publishChildWaitPart(t, r, origin, "chat", lib.ChildWait{Closed: true}, "")
+	waitForRecord(t, r, conv, "the parent's closed wait", func(rec *SessionRecord) bool {
+		ref, _ := rec.TaskRefFor(origin.TaskID)
+		return ref.WaitClosedRound == 1
+	})
+	completeTask(t, child, "CHILD-ANSWER: 3 namespaces")
+	waitFor(t, "the late child's answer in the room", func() bool {
+		for _, p := range postsFor(r, conv) {
+			if strings.Contains(p, "CHILD-ANSWER") {
+				return true
+			}
+		}
+		return false
+	})
+	for _, p := range postsFor(r, conv) {
+		if strings.HasPrefix(p, "ℹ️") {
+			t.Errorf("a status note was posted: %q", p)
+		}
+	}
 }
 
 // TestAWaitingProfileParentsFailedChildStillShowsItsNotice: only a completed

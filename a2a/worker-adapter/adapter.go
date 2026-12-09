@@ -1507,6 +1507,10 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			reserve.Stop()
 			reserveC = nil
 		}
+		// From here a child's result is dropped (no open wait), so the
+		// gateway is told: it posts a later child's answer to the room
+		// instead of leaving it to this task (#7904).
+		a.publishWaitClosed(wait.round)
 		log.Info("delegated tasks' wait settled", "task", a.taskID, "why", why,
 			"results", len(wait.got), "asked", len(wait.asked), "refused", wait.refusal != nil)
 		// A steer already taken for the next process (respawn mode) runs
@@ -2484,6 +2488,31 @@ func (a *adapter) publishWaitingNote(n int) {
 	if err := a.publishWorkingParts(ctx, parts); err != nil {
 		a.log.Warn("waiting note publish failed", "task", a.taskID, "err", err)
 	}
+}
+
+// publishWaitClosed tells the gateway the task has stopped waiting on its
+// delegated tasks' round: the childWait part, closed, on a working status
+// with no text, so a gateway that doesn't know the part posts nothing.
+func (a *adapter) publishWaitClosed(round int) {
+	p, err := lib.ChildWaitPart(lib.ChildWait{Closed: true, Round: wireWaitRound(round)})
+	if err != nil {
+		a.log.Warn("wait-closed part not built", "task", a.taskID, "err", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), steerRefusalPublishTimeout)
+	defer cancel()
+	if err := a.publishWorkingParts(ctx, []lib.Part{p}); err != nil {
+		a.log.Warn("wait-closed publish failed; a later child answer is left to this task", "task", a.taskID, "err", err)
+	}
+}
+
+// wireWaitRound is a wait's round as the closed part carries it: omitted
+// for round one, as a child result's is.
+func wireWaitRound(r int) int {
+	if r <= 1 {
+		return 0
+	}
+	return r
 }
 
 // publishWorking publishes one non-final status-update in state working

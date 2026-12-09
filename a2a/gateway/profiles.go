@@ -859,12 +859,17 @@ func (g *Gateway) profileParentListens(ctx context.Context, parent *TaskRef, chi
 // is a profile task still waiting open on it: the parent deliverChildResult
 // would hand the child's end to. Unlike profileParentListens it logs nothing
 // and records nothing on the parent, so the relay can ask before it posts.
+// A parent whose executor said it closed the wait on the child's round
+// (WaitClosedRound) drops the child's end, so it isn't waiting.
 func (g *Gateway) profileParentWaitsOn(ctx context.Context, rec *SessionRecord, ref TaskRef) bool {
 	if ref.Role != taskRoleChild || ref.ParentTaskID == "" {
 		return false
 	}
 	parent, ok := rec.TaskRefFor(ref.ParentTaskID)
 	if !ok || parent.Tier == "" || parent.endedUnread || parent.Canceled || parent.TerminalObserved {
+		return false
+	}
+	if parent.WaitClosedRound > 0 && roundOf(ref.BatchRound) <= parent.WaitClosedRound {
 		return false
 	}
 	return !g.parentEnded(ctx, parent.ID)

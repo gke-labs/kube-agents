@@ -1027,7 +1027,13 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 		if s.Status.Message != nil {
 			if n, ok := lib.SteerNoticeOf(s.Status.Message.Parts); ok {
 				g.applySteerNotice(rec, rs, taskID, n)
-			} else if _, ok := lib.ChildWaitOf(s.Status.Message.Parts); ok {
+			} else if w, ok := lib.ChildWaitOf(s.Status.Message.Parts); ok && w.Closed {
+				// The task stopped waiting on that round: a child of it that
+				// ends later is one it drops, so its answer posts to the room
+				// (profileParentWaitsOn). The status has no text to post.
+				rec.markWaitClosed(taskID, roundOf(w.Round))
+				g.log.Info("profile task closed its wait on its delegated tasks", "taskId", taskID, "round", roundOf(w.Round))
+			} else if ok {
 				// A task waiting open on its delegated tasks is not posted
 				// (#7904): the wait shows on the status line of the task it
 				// waits on, the child's, which holds the conversation and reads

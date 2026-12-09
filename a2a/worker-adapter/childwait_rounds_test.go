@@ -326,6 +326,11 @@ func TestASecondRoundsWaitIsDeliveredByTheReserve(t *testing.T) {
 	if out.err != nil || out.res.State != lib.StateCompleted {
 		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
 	}
+	// Each round's wait closed once, and says which round (#7904).
+	w := waitClosedParts(t, url, addressee, taskID)
+	if len(w) != 2 || w[0].Round != 0 || w[1].Round != 2 {
+		t.Errorf("wait-closed parts = %+v, want round one's, then round two's", w)
+	}
 }
 
 // With its rounds used and the last round's delivery held for the turn's

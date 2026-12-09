@@ -1070,20 +1070,28 @@ func TestChildWaitRoundTripsAndSkipsWhatIsNotOne(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, ok := ChildWaitOf([]Part{{Kind: "text", Text: "waiting on 2 delegated tasks"}, part})
-	if !ok || got.Outstanding != 2 {
-		t.Fatalf("ChildWaitOf = %+v, %v; want outstanding 2", got, ok)
+	if !ok || got.Outstanding != 2 || got.Closed {
+		t.Fatalf("ChildWaitOf = %+v, %v; want outstanding 2, open", got, ok)
+	}
+	closed, err := ChildWaitPart(ChildWait{Closed: true, Round: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ChildWaitOf([]Part{closed}); !ok || !got.Closed || got.Round != 2 || got.Outstanding != 0 {
+		t.Fatalf("ChildWaitOf(closed) = %+v, %v; want closed, round 2", got, ok)
 	}
 	steer, err := SteerNoticePart(SteerNotice{Steer: SteerQueued, EnvelopeID: "e1"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for name, parts := range map[string][]Part{
-		"no parts":       nil,
-		"text only":      {{Kind: "text", Text: "waiting on 1 delegated task"}},
-		"a steer notice": {steer},
-		"none out":       {{Kind: "data", Data: []byte(`{"childWait":{"outstanding":0}}`)}},
-		"not an object":  {{Kind: "data", Data: []byte(`[1]`)}},
-		"wrong type":     {{Kind: "data", Data: []byte(`{"childWait":{"outstanding":"2"}}`)}},
+		"no parts":          nil,
+		"text only":         {{Kind: "text", Text: "waiting on 1 delegated task"}},
+		"a steer notice":    {steer},
+		"none out":          {{Kind: "data", Data: []byte(`{"childWait":{"outstanding":0}}`)}},
+		"not an object":     {{Kind: "data", Data: []byte(`[1]`)}},
+		"wrong type":        {{Kind: "data", Data: []byte(`{"childWait":{"outstanding":"2"}}`)}},
+		"closed, bad round": {{Kind: "data", Data: []byte(`{"childWait":{"closed":true,"round":-1}}`)}},
 	} {
 		if w, ok := ChildWaitOf(parts); ok {
 			t.Errorf("%s: read as a child wait: %+v", name, w)

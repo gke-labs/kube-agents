@@ -814,7 +814,12 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   waiting, so a child completing in that window is handed to a parent that won't answer with it.
   The same holds for a parent that fails, is stopped or times out after its child completed:
   the conversation sees the parent's notice, not the child's answer. A child whose result
-  couldn't be handed to its parent (the publish failed) posts its answer instead. Only the
+  couldn't be handed to its parent (the publish failed) posts its answer instead, except a batch
+  child, whose end the gateway sends the parent again later (the heal). The parent's executor
+  says when it stops waiting on a round (its children's results were delivered, or its
+  deadline reserve delivered without some), and from then a child of that round that completes
+  posts its answer, since the parent would drop it. A result already on its way to the parent
+  when the wait closes is still dropped: a narrow window the gateway can't see. Only the
   child's result is left to the parent; a turn answer the child posts before its result still
   posts. While a profile task waits on its children, its waiting note isn't posted: the child's status
   line, "(delegated to <profile>)", shows the wait (#7904).
