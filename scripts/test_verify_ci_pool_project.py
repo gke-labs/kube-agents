@@ -551,7 +551,7 @@ class GkeAndCmekTest(unittest.TestCase):
             | checker.FORGE_FINDINGS
             | {checker.FINDING_CONFIG_MANAGEMENT_API, checker.FINDING_FLEET_RECONCILER_GKEHUB}
             | {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"}
-            | {"apis/cloudquotas.googleapis.com", "iam/fleet-reconciler/missing/roles/cloudquotas.admin"},
+            | {"apis/cloudquotas.googleapis.com"},
         )
         # The reconciler's two backfill roles: only the reconcile uses them (its
         # requirements backfill, and serviceUsageAdmin for the stack's Cloud
@@ -4593,14 +4593,14 @@ class IamGrantsTest(unittest.TestCase):
         (named,) = [d for d in result.details if "seeded-fleet reconciler" in d]
         self.assertIn("cannot create the calendar-mode advice role", named)
         self.assertNotIn("enable a required API", named)
-        self.assertNotIn("Cloud Quotas", named)
+        self.assertNotIn("T2D quota", named)
 
     def test_a_missing_backfill_role_does_not_say_the_fleet_apply_fails(self):
         """The two roles the reconciler holds for its requirements backfill:
         without them the backfill cannot enable an API or create the
-        calendar-mode role, and the stack's only use, the Cloud Quotas enable,
-        fails only where that API is off, so the message names that and not a
-        failed re-apply."""
+        calendar-mode role, and the stack cannot set the surge-quota fixture's
+        T2D quota, so the message names those and not a failed re-apply of the
+        whole stack."""
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
                 _ok(self._wi_policy("kube-agents-evals-3")),
@@ -4614,7 +4614,7 @@ class IamGrantsTest(unittest.TestCase):
         named = [d for d in result.details if "seeded-fleet reconciler" in d]
         self.assertEqual(len(named), 1, result.details)
         self.assertIn("requirements backfill cannot", named[0])
-        self.assertIn("Cloud Quotas enable fails where that API is off", named[0])
+        self.assertIn("cannot set the surge-quota fixture's T2D quota", named[0])
         self.assertIn("calendar-mode advice role", named[0])
         self.assertNotIn("re-apply of bench/tf/fleet fails", named[0])
         self.assertEqual(
@@ -5588,7 +5588,7 @@ FLEET_RESOURCE_ROLES = {
     "google_container_cluster": {"roles/container.admin", "roles/compute.viewer", "roles/iam.serviceAccountUser"},
     "google_container_node_pool": {"roles/container.admin", "roles/compute.viewer", "roles/iam.serviceAccountUser"},
     # The surge-quota-pool fixture's T2D_CPUS preference (defects-b.tf).
-    "google_cloud_quotas_quota_preference": {"roles/cloudquotas.admin"},
+    "google_cloud_quotas_quota_preference": {"roles/serviceusage.serviceUsageAdmin"},
     "google_compute_disk": {"roles/compute.storageAdmin"},
     "google_compute_firewall": {"roles/compute.securityAdmin", "roles/compute.viewer"},
     "google_compute_instance": {"roles/compute.instanceAdmin.v1", "roles/compute.viewer"},

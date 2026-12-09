@@ -1885,8 +1885,8 @@ check on such a cluster, while a presubmit run still passes the lease;
 lacks the one permission only a nightly-only case exercises; and
 `iam/fleet-reconciler/missing/roles/iam.roleAdmin` and
 `…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile uses; and
-`apis/cloudquotas.googleapis.com` and `…/roles/cloudquotas.admin`, which only the
-surge-quota fixture's apply uses),
+`apis/cloudquotas.googleapis.com`, which only the surge-quota fixture's apply
+uses),
 `health.py` splits the firing findings once,
 into the incident's `passes_leases` and `reds_runs` with the projects one of
 the latter is on under `reds_runs_projects` (the `pool_state` block carries the

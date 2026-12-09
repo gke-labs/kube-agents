@@ -619,8 +619,8 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, 
 # GSA's calendar-mode advice role and enabling a required API. Like
 # the gkehub grant, only the reconcile uses them, so a leased run passes
 # without them. The fleet's re-apply needs iam.roleAdmin for nothing, and
-# serviceUsageAdmin only for the surge-quota fixture's Cloud Quotas enable
-# (bench/tf/fleet/defects-b.tf); its billing-project calls need
+# serviceUsageAdmin only for the surge-quota fixture's Cloud Quotas enable and
+# quota preference (bench/tf/fleet/defects-b.tf); its billing-project calls need
 # serviceusage.services.use, which serviceUsageConsumer grants.
 FLEET_RECONCILER_ROLE_ADMIN = "roles/iam.roleAdmin"
 FLEET_RECONCILER_SERVICE_USAGE_ADMIN = "roles/serviceusage.serviceUsageAdmin"
@@ -633,19 +633,18 @@ def _sentence_case(text: str) -> str:
 # What each backfill role's absence stops, worded per role for the message.
 FLEET_RECONCILER_BACKFILL_EFFECTS = {
     FLEET_RECONCILER_SERVICE_USAGE_ADMIN: (
-        "its requirements backfill cannot enable a required API here, and the fleet's own "
-        "Cloud Quotas enable fails where that API is off"
+        "its requirements backfill cannot enable a required API here, and the fleet's "
+        "re-apply cannot set the surge-quota fixture's T2D quota"
     ),
     FLEET_RECONCILER_ROLE_ADMIN: "its requirements backfill cannot create the calendar-mode advice role here",
 }
 FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
 # The surge-quota fixture's quota preference (bench/tf/fleet/defects-b.tf)
-# needs the Cloud Quotas API and the reconciler's quota role, and only the
-# reconcile uses them, as with Config Sync above.
+# needs the Cloud Quotas API, and only the reconcile uses it, as with Config
+# Sync above.
 FINDING_CLOUD_QUOTAS_API = "apis/cloudquotas.googleapis.com"
-FINDING_FLEET_RECONCILER_CLOUDQUOTAS = FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role="roles/cloudquotas.admin")
-LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CLOUD_QUOTAS_API, FINDING_FLEET_RECONCILER_CLOUDQUOTAS}
+LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CLOUD_QUOTAS_API}
 
 # ─── The eval nightlies' Gemini Developer API key ────────────────────────────
 # scripts/provision_ci_pool_gemini_key.sh mints the key and keeps its string as
@@ -1272,18 +1271,16 @@ FLEET_RECONCILER_ROLES = {
     "roles/compute.storageAdmin",
     "roles/compute.viewer",
     "roles/container.admin",
-    # cloudquotas.admin: the stack lowers T2D_CPUS in the fleet's region for
-    # surge-quota-pool (`surge_quota_t2d`, defects-b.tf): cloudquotas.quotas.get
-    # and .update, and nothing wider.
-    "roles/cloudquotas.admin",
     # gkehub.editor: the stack registers seeded-a to the fleet and turns on Config
     # Sync for it (config-sync.tf): gkehub.memberships.* and gkehub.features.*.
     "roles/gkehub.editor",
     # iam.roleAdmin and serviceusage.serviceUsageAdmin
     # (FLEET_RECONCILER_BACKFILL_ROLES): the reconcile's requirements backfill
     # creates the platform GSA's calendar-mode advice role and enables a
-    # REQUIRED_APIS entry a registered project lacks, and serviceUsageAdmin
-    # also covers the stack's Cloud Quotas enable (defects-b.tf);
+    # REQUIRED_APIS entry a registered project lacks. serviceUsageAdmin also
+    # covers the stack's Cloud Quotas enable and its T2D_CPUS preference for
+    # surge-quota-pool (defects-b.tf): it carries cloudquotas.quotas.get and
+    # .update, which the preference's create, patch and get need;
     # projectIamAdmin binds, and does neither.
     "roles/iam.roleAdmin",
     "roles/iam.serviceAccountAdmin",

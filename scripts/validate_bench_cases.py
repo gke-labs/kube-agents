@@ -559,9 +559,9 @@ FIXTURE_NOT_READY = {
     # t2d-standard-2 node against the stack's own T2D_CPUS quota of 3 in the
     # fleet's region (fixture rule 2's one exception). Parked until the
     # postsubmit fleet reconcile has applied it across the pool projects (the
-    # reconciler's quota role is granted there before the merge; the stack
-    # enables the Cloud Quotas API itself); a follow-up then gives the case its
-    # suite line.
+    # reconciler sets the quota with serviceUsageAdmin, which it already
+    # holds, and the stack enables the Cloud Quotas API itself); a follow-up
+    # then gives the case its suite line.
     "upgrade-surge-bluegreen-gce-quota-exhaustion": (
         "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in the fleet's region) "
         "applied to every pool project by the postsubmit fleet reconcile"
