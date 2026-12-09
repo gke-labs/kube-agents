@@ -78,7 +78,7 @@ type ProfileWorkerConfig struct {
 	TaskTokenFile string
 	// ResetPaths are the writable directories the harness can reach that
 	// outlive a task on a warm pod (its working directory, $HOME, /tmp, the
-	// config root, the token directory). Their contents are removed after
+	// config root, the token directory, /dev/shm). Their contents are removed after
 	// every task, before the outcome is reported, so one task's files never
 	// reach the next. The operator names them (lib.EnvProfileResetPaths);
 	// the worker never guesses, so it can't empty a directory it wasn't
