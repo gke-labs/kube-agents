@@ -347,6 +347,12 @@ const (
 	driftDetectorSubscriptionEnv   = "DRIFT_DETECTOR_SUBSCRIPTION"
 	driftDetectorGitopsManagersEnv = "DRIFT_DETECTOR_GITOPS_MANAGERS"
 	driftDetectorOwnReleaseEnv     = "DRIFT_DETECTOR_OWN_RELEASE"
+	// driftDetectorMemoryLimitEnv tells the detector its container's memory
+	// limit in bytes, the same Downward API value the watcher reads as
+	// EVENT_WATCHER_MEMORY_LIMIT_BYTES, under the detector's own name so each
+	// binary reads one variable that is plainly its own. The detector reads it
+	// under this name (cmd/drift-detector/main.go).
+	driftDetectorMemoryLimitEnv = "DRIFT_DETECTOR_MEMORY_LIMIT_BYTES"
 
 	// helmReleaseNameAnnotation is, with helmReleaseNamespaceAnnotation, what
 	// Helm stamps on the PlatformAgent it renders; the two name the release
@@ -393,7 +399,9 @@ const (
 	//
 	// Memory limit defaults to 2Gi. The event watcher reads whatever limit is rendered,
 	// via the Downward API (EVENT_WATCHER_MEMORY_LIMIT_BYTES), to set GOMEMLIMIT to half
-	// of it, so raising limits.memory raises the soft limit with it.
+	// of it, and the drift detector, where enabled, a quarter
+	// (DRIFT_DETECTOR_MEMORY_LIMIT_BYTES), so raising limits.memory raises both soft
+	// limits with it.
 	agentAPIAuthCPULimit              = "1"
 	agentAPIAuthMemoryLimit           = "2Gi"
 	agentAPIAuthEphemeralStorageLimit = "2Gi"
@@ -4533,6 +4541,52 @@ func driftDetectorEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 	return harness.ProjectID != "" && harness.Location != "" && harness.ClusterName != ""
 }
 
+// driftDetectorRequested reports whether the CR sets driftDetector.enabled: true,
+// whether or not the operator can honour it.
+func driftDetectorRequested(agent *agentv1alpha1.PlatformAgent) bool {
+	harness := agent.Spec.Harness
+	return harness != nil && harness.DriftDetector != nil && harness.DriftDetector.Enabled != nil && *harness.DriftDetector.Enabled
+}
+
+// driftDetectorNotHonoured says why a driftDetector.enabled: true is turned off
+// by the gate above, naming the fields to fix, or "" when it is honoured or was
+// not asked for. It restates driftDetectorEnabled's rule rather than replacing
+// it, because tests/test_install_script.py holds install.sh's copy of that
+// function to its text; TestADriftDetectorTheOperatorTurnsOffIsAnEventOnTheCR
+// holds the two Go functions to the same answer on every refusal. The reconciler writes it as a Warning Event
+// (recordDriftDetectorNotHonoured, #1933): without it the field is silently
+// ignored, because start-services.sh's disabled branch is quiet on purpose.
+func driftDetectorNotHonoured(agent *agentv1alpha1.PlatformAgent) string {
+	if !driftDetectorRequested(agent) {
+		return ""
+	}
+	harness := agent.Spec.Harness
+	var problems, missing []string
+	if harness.ProjectID == "" {
+		missing = append(missing, "spec.harness.projectId")
+	}
+	if harness.Location == "" {
+		missing = append(missing, "spec.harness.location")
+	}
+	if harness.ClusterName == "" {
+		missing = append(missing, "spec.harness.clusterName")
+	}
+	// Every problem in one message, so fixing the first does not uncover a second.
+	if len(missing) > 0 {
+		problems = append(problems, fmt.Sprintf("%s must be set (the detector checks the cluster it is named "+
+			"against the one its credentials reach and exits on a mismatch)", strings.Join(missing, ", ")))
+	}
+	if isProjectNumber(harness.ProjectID) {
+		problems = append(problems, fmt.Sprintf("spec.harness.projectId %q is a project number and must be the "+
+			"project ID (audit records carry the ID, so a number matches none of them)", harness.ProjectID))
+	}
+	if len(problems) == 0 {
+		return ""
+	}
+	return "spec.harness.driftDetector.enabled is true but the drift detector is not started: " +
+		strings.Join(problems, "; ") + "."
+}
+
 // isProjectNumber reports whether a project was given as a project number rather
 // than a project ID. Mirrors looksLikeProjectNumber in cmd/drift-detector/main.go.
 func isProjectNumber(project string) bool {
@@ -4713,7 +4767,7 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 	// drift-pubsub module is off, so writing these unconditionally would put the
 	// harness triple a second time on a container that does not read it — the same
 	// three values, under different names, on every credential proxy in the fleet,
-	// for a process that is not running. All seven names are reserved in
+	// for a process that is not running. All eight names are reserved in
 	// mergeCredentialProxyEnv whether or not this branch writes them, so the CR
 	// cannot supply the ones this skips.
 	//
@@ -4729,6 +4783,17 @@ func buildAgentAPIAuthSidecar(agent *agentv1alpha1.PlatformAgent, homeDir string
 			corev1.EnvVar{Name: driftDetectorSubscriptionEnv, Value: driftDetectorSubscription(agent)},
 			corev1.EnvVar{Name: driftDetectorGitopsManagersEnv, Value: driftDetectorGitopsManagers(agent)},
 			corev1.EnvVar{Name: driftDetectorOwnReleaseEnv, Value: driftDetectorOwnRelease(agent)},
+			// The container's memory limit, for the detector's Go soft limit
+			// (#1934). Through the Downward API for the reason the watcher's
+			// copy above gives: a limits.memory override moves both.
+			corev1.EnvVar{
+				Name: driftDetectorMemoryLimitEnv,
+				ValueFrom: &corev1.EnvVarSource{ResourceFieldRef: &corev1.ResourceFieldSelector{
+					ContainerName: agentAPIAuthContainerName,
+					Resource:      containerMemoryLimitResource,
+					Divisor:       resource.MustParse("1"),
+				}},
+			},
 		)
 	}
 	envVars = append(envVars, corev1.EnvVar{Name: "CREDENTIAL_PROXY_ROLE", Value: "api-proxy"})
@@ -5522,7 +5587,7 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		"CREDENTIAL_PROXY_TIMEOUT_SECONDS",
 		"CREDENTIAL_PROXY_UNIX_SOCKET",
 		"CREDENTIAL_PROXY_WORKSPACE_ROOT",
-		// These eleven are appended by buildAgentAPIAuthSidecar after this merge
+		// These twelve are appended by buildAgentAPIAuthSidecar after this merge
 		// runs, so none is in `managed` above and none reserves its own name.
 		// Without them here a same-named entry in spec.deployment.env is kept
 		// and the operator's is appended alongside it — two entries with one
@@ -5540,7 +5605,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		driftDetectorSubscriptionEnv,
 		driftDetectorGitopsManagersEnv,
 		driftDetectorOwnReleaseEnv,
-		// Not every DRIFT_DETECTOR_* name belongs on this list, and the seven
+		driftDetectorMemoryLimitEnv,
+		// Not every DRIFT_DETECTOR_* name belongs on this list, and the eight
 		// above are not here for being drift variables. They are here because
 		// buildAgentAPIAuthSidecar appends each one after this merge, so an
 		// unreserved name would duplicate and stall the apply, as the note

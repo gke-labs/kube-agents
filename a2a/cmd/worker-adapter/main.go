@@ -262,6 +262,16 @@ func run() int {
 		// collectors read (#8359), on the scratch mount the worker empties
 		// after every task.
 		cfg.DelegationResultDir = envOrDefault(workeradapter.EnvDelegationResultDir, workeradapter.DefaultDelegationResultDir)
+		// The collector commands whose record a child returns verbatim: the
+		// image's allowlist, beside the collector scripts. One that is there
+		// but fails its check stops the worker, like a persona that fails
+		// its: a missing one is none.
+		verbatim, err := workeradapter.LoadImageVerbatimResults(envOrDefault(workeradapter.EnvVerbatimResultsFile, workeradapter.DefaultVerbatimResultsFile))
+		if err != nil {
+			log.Error("profile worker failed", "err", err)
+			return 1
+		}
+		cfg.VerbatimResults = verbatim
 		requireIntegrity, err := workeradapter.ParsePersonaIntegrity(os.Getenv(lib.EnvPersonaIntegrity))
 		if err != nil {
 			log.Error("profile worker failed", "err", err)

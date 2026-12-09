@@ -3581,14 +3581,18 @@ credential by the repository's role in the broker's ConfigMap:
 | ----------------------------------------- | --------------------------------------------------------------------------------- |
 | managed                                   | The forge's managed credential, made current as `clone` makes it current.         |
 | context                                   | `read_credential(repo)`, never the write token, with `credential.helper` cleared. |
-| project, for the curator or the planner   | `read_credential(repo)`, as for context. Every other caller is refused.           |
+| project, for the curator                  | `read_credential(repo)`, as for context. Every other caller is refused.           |
 | unregistered, or the lists cannot be read | None, with `credential.helper` cleared.                                           |
 
 A `project_repos` list the broker can't read answers `snapshot` with a 503
 (`REPOSITORY_LISTS_UNAVAILABLE`) before the table is consulted, rather than the
 credential-less clone, because the broker can't tell whether the repository
 is one only the planner may read. A ConfigMap with no `project_repos` key is an
-empty list, not an unreadable one. Nothing writes the key yet.
+empty list, not an unreadable one. Nothing writes the key yet. `clone` reads
+the role again to choose its credential and fails closed the same way: an
+unreadable list is a 503, and a repository on no list is refused. A project
+repository's `PATH_NOT_FOUND` and `SNAPSHOT_TOO_LARGE` refusals carry
+`"role": "project"`, so the curator indexes none of them.
 
 The clear goes into the same per-invocation config layer as the credential. An
 empty `credential.helper` there resets every helper git read before it,
@@ -3636,8 +3640,9 @@ The write gate does not consult the context role, so a context repository stays 
 by every `/v1/vcs` verb but `capabilities` and `snapshot`, and by the refresh
 route. A repository under `project_repos` is never managed, whatever else lists
 it, so the write gate refuses it too. Only the install's named planner profile
-(`clone`, `snapshot`) and the curator (`snapshot`) read it, on the read-only
-credential. The read-only credential is minted under the request's own memory
+(`clone`; the profile role reaches no `snapshot`) and the curator (`snapshot`)
+read it, on the read-only credential. The proposal-readings sweep leaves it
+out too. The read-only credential is minted under the request's own memory
 reservation.
 
 **A base with more history than the bundle ceiling needs an admin.** The

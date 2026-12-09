@@ -416,7 +416,10 @@ there until the first release that is the newest GA version. The candidate repos
 A push to `main` also builds `platform-agent`, `credential-proxy`, `kube-proxy`, `replay-proxy`,
 `agent-sandbox`, `pubsub-platform` and `gke-stockout-investigator` with Cloud Build into an Artifact
 Registry repository of its own (`docker-publish-gcp.yml`); `k8s-operator` and the A2A images are
-not built by that workflow.
+not built by that workflow. Its `latest` job, which runs one at a time (`queue: max`), points the
+`latest` tag of `replay-proxy`, `pubsub-platform` and `gke-stockout-investigator` there at the head
+of `main`, whatever order the runs end in; the other four get `latest` from their Cloud Build
+config, as a build cache.
 
 The repository variable `ADDITIONAL_RELEASE_REGISTRY_PREFIX` names a second registry the release
 is published to (`release_registry_prefixes`). Set, the promotion tags every image in GHCR first

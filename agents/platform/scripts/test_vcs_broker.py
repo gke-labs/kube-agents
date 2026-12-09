@@ -4538,6 +4538,26 @@ class SnapshotTest(unittest.TestCase):
             self.configs(),
         )
 
+    def test_a_project_repositorys_snapshot_refusals_carry_its_role(self):
+        # The curator refuses whatever the broker labels `project`. A refusal
+        # made once the role is known (a path not found, over the ceiling)
+        # must carry the label too, or the curator reads it as an empty or
+        # oversized managed repository. A managed one's refusals are as before.
+        for role in ("project", "managed"):
+            forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+            broker = self.make_broker(forge, repository_role=lambda forge, repo, role=role: role)
+            with self.subTest(role=role, refusal="PATH_NOT_FOUND"), self.assertRaises(WorkspaceError) as caught:
+                broker.snapshot({"repository": self.REPOSITORY, "paths": ["no-such-path"]})
+            self.assertEqual((400, "PATH_NOT_FOUND"), (caught.exception.status, caught.exception.fields.get("code")))
+            self.assertEqual(role == "project", caught.exception.fields.get("role") == "project")
+            broker.max_snapshot_bytes = 1
+            with self.subTest(role=role, refusal="SNAPSHOT_TOO_LARGE"), self.assertRaises(WorkspaceError) as caught:
+                broker.snapshot({"repository": self.REPOSITORY})
+            self.assertEqual((413, "SNAPSHOT_TOO_LARGE"), (caught.exception.status, caught.exception.fields.get("code")))
+            self.assertEqual(role == "project", caught.exception.fields.get("role") == "project")
+            if role == "managed":
+                self.assertNotIn("role", caught.exception.fields)
+
     def test_a_project_repositorys_clone_rides_the_read_credential_never_the_managed_one(self):
         forge = ContextReadingForge(
             self.forges, self.refreshed, read_config=(("http.extraheader", "AUTHORIZATION: basic eA=="),)
@@ -4555,15 +4575,36 @@ class SnapshotTest(unittest.TestCase):
     def test_a_managed_repositorys_clone_still_rides_the_managed_credential(self):
         forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
         forge.credential.config = (("credential.helper", "!managed"),)
-        for role_of in (lambda forge, repo: "managed", lambda forge, repo: (_ for _ in ()).throw(RuntimeError("lists"))):
-            with self.subTest(role_of=role_of):
+        broker = self.make_broker(forge, repository_role=lambda forge, repo: "managed")
+        broker.clone({"repository": self.REPOSITORY})
+        self.assertEqual(["acme/infra"], self.refreshed)
+        self.assertEqual([], forge.read_ensured)
+
+    def test_a_clone_whose_role_cannot_be_read_again_never_reaches_the_managed_credential(self):
+        # The HTTP layer admits on its own read of the lists; the broker reads
+        # them again to choose a credential. A project repository admitted
+        # there must not fall through to the write credential when this read
+        # fails, or when the repository has since left every list.
+        forge = ContextReadingForge(self.forges, self.refreshed, read_config=(("http.extraheader", "x"),))
+        forge.credential.config = (("credential.helper", "!managed"),)
+        cases = (
+            (lambda forge, repo: (_ for _ in ()).throw(RuntimeError("lists")), 503, "REPOSITORY_LISTS_UNAVAILABLE"),
+            (lambda forge, repo: "unregistered", 403, "REPOSITORY_NOT_MANAGED"),
+            (lambda forge, repo: "context", 403, "REPOSITORY_NOT_MANAGED"),
+        )
+        for role_of, status, code in cases:
+            with self.subTest(code=code, status=status):
                 self.calls.clear()
                 self.refreshed.clear()
                 forge.read_ensured.clear()
                 broker = self.make_broker(forge, repository_role=role_of)
-                broker.clone({"repository": self.REPOSITORY})
-                self.assertEqual(["acme/infra"], self.refreshed)
+                with self.assertRaises(WorkspaceError) as caught:
+                    broker.clone({"repository": self.REPOSITORY})
+                self.assertEqual(status, caught.exception.status)
+                self.assertEqual(code, caught.exception.fields.get("code"))
+                self.assertEqual([], self.refreshed)
                 self.assertEqual([], forge.read_ensured)
+                self.assertEqual([], self.calls)
 
     def test_a_read_credential_that_clears_the_helper_itself_is_not_given_a_second_clear(self):
         config = (("http.extraheader", "x"), self.HELPER_CLEARED)
@@ -5290,7 +5331,11 @@ class DecisionMemoryBrokerPublishTest(unittest.TestCase):
         self.assertEqual(broker._git_runner, executor.execute_vcs_git)
         broker.registry.hosts["local.test"] = self.forge
 
-        cloned = broker.clone({"repository": self.REPOSITORY})
+        # `clone` reads the repository's role again and fails closed when the
+        # lists can't be read; this test has no cluster, so the repository is
+        # registered as managed here.
+        with mock.patch.object(credential_proxy, "repository_role", return_value="managed"):
+            cloned = broker.clone({"repository": self.REPOSITORY})
         work_ok = Path(self.tmp.name) / "exec-ok"
         bundle_path = Path(self.tmp.name) / "exec-ok.bundle"
         bundle_path.write_bytes(base64.b64decode(cloned["bundleBase64"]))
