@@ -692,10 +692,10 @@ Layout:
   The addressee token in the task subjects (payload spec 0.4) is what makes these grants
   expressible - executor-granularity at connect time, with per-task scoping still the parked
   tightening (9/9): the authority work landed the capability envelope, which scopes the
-  task's AUTHORITY per task without narrowing the subject grants. Narrowing those is staged
-  under #3889: its first PR adds a profile worker's task connection, granted one task's
-  subjects on a dispatcher-signed task credential, and the worker PR removes the pod
-  connection's profile-wide task reach. **Amended 10/1:** "deny by default" holds per side,
+  task's AUTHORITY per task without narrowing the subject grants. For a profile worker
+  those are narrowed under #3889: its task connection is granted one task's
+  subjects on a dispatcher-signed task credential, and its pod
+  connection holds no grant on a task subject. **Amended 10/1:** "deny by default" holds per side,
   and only while that side has entries in it. An empty allow list is nats-server's spelling
   of _unrestricted_, not of _nothing_ (`buildPermissionsFromJwt` builds a side's permission
   object only when that side's allow or deny list is non-empty, and the two sides are
@@ -1096,7 +1096,10 @@ operator has one for itself, keyed on the manager's own ServiceAccount: publish 
 profile gets one narrowed entry, `narrowing: "profile"`, carrying the profile's name and topic
 grants and no subjects. The callout derives that profile pod's task subjects from the
 profile, and its consumer names and inbox from the attested pod name (see the subagent
-profiles spec for why a static entry cannot work there). **Amended 11/2:** the map is cut
+profiles spec for why a static entry cannot work there). **Amended 12/7 (#3889):** the pod's
+own connection derives no task subject. The callout derives the task subjects on a task
+connection only, for the one task that its credential names, with consumer names and an inbox
+from the pod name and the task. **Amended 11/2:** the map is cut
 into numbered ConfigMaps, `<agent>-a2a-authmap-0` through `-<n-1>`, each under a byte budget
 that keeps it below the API server's 1 MiB object limit (the single object crossed it near
 640 bound profiles); every shard carries the whole map's version and `shard`/`shards`

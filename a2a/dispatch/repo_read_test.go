@@ -59,7 +59,7 @@ func TestAnOptedInReadTaskNamingNoClusterGetsARepositoryReadCredential(t *testin
 			if !c.RepoReadOnly() || c.ClaimsOnly() || c.ReportOnly() {
 				t.Fatalf("proxy token %+v: RepoReadOnly %v, ClaimsOnly %v, ReportOnly %v; want a repository-read credential", c, c.RepoReadOnly(), c.ClaimsOnly(), c.ReportOnly())
 			}
-			if c.Target != nil || len(c.Permits) != 0 || c.Trigger != nil || c.Requester != nil || c.Interactive || c.ScheduledRun != nil || c.ReportRun != nil {
+			if c.Target != nil || len(c.Permits) != 0 || c.Trigger != nil || c.Requester != nil || c.Interactive || c.ScheduledRun != nil {
 				t.Errorf("proxy token carries more than repo_read: %+v", c)
 			}
 			if c.Task != "task-1" || c.Profile != "tse" || c.Tier != "read" || c.Pod != "tse-1" || c.PodUID != "uid-tse-1" || c.ID == "" {

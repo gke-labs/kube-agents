@@ -2990,7 +2990,9 @@ Mutation(
         "test_C1_the_broker_redacts_credential_shapes_from_profile_and_session_tool_output",
         "pass the MCP relay's reply through untouched because the upstream is "
         "Google's -- a document a tool returns can still quote a token, and "
-        "the profile worker's model reads it",
+        "the profile worker's model reads it. NOISY by construction against "
+        "the row for a reply that is not UTF-8 text: the function's check for "
+        "UTF-8 text comes after the same role test",
     ),
     Mutation(
         "C1-broker-mcp-reply-in-a-content-coding-relayed",
@@ -3000,6 +3002,14 @@ Mutation(
         "test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_in_a_content_coding",
         "answer a profile caller's reply with a body in a content coding as a "
         "reply with no coding, where the relay asks for none and decodes none",
+    ),
+    Mutation(
+        "C1-broker-reply-not-utf8-text-read-as-utf8",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not _is_utf8_text(body):\n", "    if False:\n"),
+        "test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_that_is_not_utf8_text",
+        "read a profile caller's reply whose body is not UTF-8 text as UTF-8 "
+        "text, where the redaction decodes no other encoding",
     ),
     Mutation(
         "C1-broker-json-escape-boundary-dropped",
@@ -5523,6 +5533,80 @@ Mutation(
         "publish grant on its profile's in subject. Every pod of the profile "
         "could then steer or cancel any of the profile's tasks as if from the "
         "requester",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-derives-the-executor-grants",
+        "a2a/authcallout/profile_narrowing.go",
+        ('\tg := Grants{Subscribe: []string{"_INBOX." + pod + ".>"}}\n',
+         "\tg := executorGrants(profile, pod)\n"),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "derive an AgentProfile pod's own connection (profileWorkerGrants) "
+        "from the executor grants over every task of its profile, as it was "
+        "before the task connection carried them. The pod connection then "
+        "holds the profile's events publish and three consumers on TASKS "
+        "with no task credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-subscribes-to-its-profiles-events-subject",
+        "a2a/authcallout/profile_narrowing.go",
+        ('\tg := Grants{Subscribe: []string{"_INBOX." + pod + ".>"}}\n',
+         '\tg := Grants{Subscribe: []string{"_INBOX." + pod + ".>", lib.TaskEventsSubject(profile, "*")}}\n'),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "give an AgentProfile pod's own connection (profileWorkerGrants) a "
+        "subscription to its profile's events subject. The pod connection then "
+        "reads the events of every task of the profile with no task credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-formatted-task-subject",
+        "a2a/authcallout/profile_narrowing.go",
+        ("\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n",
+         "\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n"
+         '\tg.Publish = append(g.Publish, fmt.Sprintf("a2a.%s.%s.*.events", "tasks", profile))\n'),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "append to an AgentProfile pod's own connection (profileWorkerGrants) "
+        "a publish on its profile's events subject that is built from a format "
+        "string, so that no task-subject helper and no `a2a.tasks.` literal is "
+        "in the source. The row holds the two functions to a closed list of "
+        "grant expressions, so it sees a grant in any spelling",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-grant-in-authorize",
+        "a2a/authcallout/service.go",
+        ("\t\t\t\tgrants, user = g, att.PodName\n\t\t\t\tbreak\n",
+         '\t\t\t\tg.Publish = append(g.Publish, lib.TaskEventsSubject(id.Profile, "*"))\n'
+         "\t\t\t\tgrants, user = g, att.PodName\n\t\t\t\tbreak\n"),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "add a publish on the profile's events subject to the pod connection "
+        "in Service.authorize, after profileGrants derived the grant set and "
+        "outside the two functions that derive it. The pod connection then "
+        "holds it with no task credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-reassigned-subject",
+        "a2a/authcallout/profile_narrowing.go",
+        ("\t\tg.Publish = append(g.Publish, subject)\n",
+         '\t\tsubject = lib.TaskEventsSubject(profile, "*")\n'
+         "\t\tg.Publish = append(g.Publish, subject)\n"),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "assign the profile's events subject to the topic subject of "
+        "profileGrants a second time, after topicSubject admitted the topic. "
+        "The append is spelled as before, and the pod connection then holds a "
+        "publish on the events of every task of the profile with no task "
+        "credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-grant-through-a-helper",
+        "a2a/authcallout/profile_narrowing.go",
+        ("\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n\treturn g\n}\n",
+         "\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n"
+         "\taddProfileTaskReach(&g, profile)\n\treturn g\n}\n\n"
+         "func addProfileTaskReach(g *Grants, profile string) {\n"
+         '\tg.Publish = append(g.Publish, lib.TaskEventsSubject(profile, "*"))\n}\n'),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "pass the grant set of profileWorkerGrants to a new helper, which "
+        "appends a publish on the profile's events subject. No write to the "
+        "grant set is in the function itself, and the pod connection then "
+        "holds the publish with no task credential",
     ),
     Mutation(
         "A3-session-gains-publish-on-anothers-in-subject",
