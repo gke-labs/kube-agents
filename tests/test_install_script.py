@@ -3266,7 +3266,9 @@ run_menu_system "."
         self.assertLess(main.index("  local otel_scope_set=false"), set_scope)
         self.assertLess(set_scope, settle)
         self.assertLess(settle, rollouts)
-        self.assertEqual(source.count("settle_managed_otel_discovery "), 1)
+        self.assertEqual(
+            source.count('settle_managed_otel_discovery "$namespace" "$expected_ctx"'), 1
+        )
         self.assertEqual(source.count("otel_scope_set=true"), 1)
 
     def test_otel_settle_gives_up_on_a_collector_that_never_appears(self):
