@@ -1049,14 +1049,19 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 	return false
 }
 
-// applyHoldNotice shows the dispatcher's hold notice to the room as its own
-// words, once per task for this gateway process: a dispatcher that restarts
-// mid-hold may send it again, and the room has already been told. The mark
-// is in memory, so a repeat after a gateway restart is posted once more. It is said only while the task
-// is still submitted, since one that trails the task's start is stale. A
-// door conversation doesn't get it, for the reasons busyNoticeBackend gives:
-// its caller reads every post of a task as output. Nor does a child of a
-// batch, which would put one line per held child in the room.
+// applyHoldNotice puts the dispatcher's hold notice, in its own words, on
+// the task's status line, as showBusy puts the gateway's busy notice there:
+// an edit of the line while it is still submitted, which
+// relayState.busyShown then keeps the relay's own submitted render from
+// replacing, and a post only for a turn with no line to edit. The task's
+// start replaces it as it replaces the placeholder. It is shown once per
+// task for this gateway process: a dispatcher that restarts mid-hold may
+// send it again, and the room has already been told. The mark is in memory,
+// so a repeat after a gateway restart is shown once more. One that trails
+// the task's start is stale and isn't shown. A door conversation doesn't get
+// it, for the reasons busyNoticeBackend gives: its caller reads a line edit
+// as the task working and every post as output. Nor does a child of a batch,
+// or a task that isn't the turn's own, whose line the room isn't watching.
 func (g *Gateway) applyHoldNotice(rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate) {
 	if rs.holdNoticeShown || !lineStillSubmitted(rs) || isDoorSession(rec.Key) || s.Status.Message == nil {
 		return
@@ -1064,12 +1069,28 @@ func (g *Gateway) applyHoldNotice(rec *SessionRecord, rs *relayState, taskID str
 	if ref, ok := rec.TaskRefFor(taskID); ok && rec.fanOutChild(ref) {
 		return
 	}
+	active := rec.ActiveTask
+	if active == nil || active.TaskID != taskID || active.LineClosed {
+		return
+	}
 	note := joinTextParts(s.Status.Message.Parts)
 	if note == "" {
 		return
 	}
 	rs.holdNoticeShown = true
-	g.post(rec.Key, "ℹ️ "+note)
+	line := withLineNote("⏳ "+note, active.LineNote)
+	if active.StatusMsgID == "" {
+		g.post(rec.Key, line)
+		return
+	}
+	stop := taskID
+	if active.Detached {
+		stop = ""
+	}
+	if g.editLine(rec.Key, active.StatusMsgID, line, stop) {
+		rs.lastLine = line
+		rs.busyShown = true
+	}
 }
 
 func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *relayState, subject, taskID string, a lib.ArtifactUpdate, render bool) {

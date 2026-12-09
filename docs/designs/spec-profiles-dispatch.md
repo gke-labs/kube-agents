@@ -721,9 +721,8 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   the task's `…supervisor` subject: a non-final `submitted` status from `DispatcherSession`,
   the one non-final status a supervisor subject carries (payload spec 22). The dispatcher
   sends it once per hold, and a restart may repeat it; readers tolerate a repeat, and the
-  gateway posts it to a chat or console conversation once per task (a gateway restart may
-  post a repeat once more), never to a door
-  conversation or for a batch's child. Readers take a stream holding only the notice as a
+  gateway shows it on a chat or console turn's status line once per task (a gateway restart
+  may show a repeat once more), never in a door conversation or for a batch's child. Readers take a stream holding only the notice as a
   task that hasn't started, so the gateway's never-started release is unchanged. The
   readers ship first; until the dispatcher's sender ships after them, no notice is sent. The breaker guards the tier's runner: at an
   unattended tier that is Job mode, and at any other tier the warm pool. A permit-carrying

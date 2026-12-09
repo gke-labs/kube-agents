@@ -59,6 +59,74 @@ func publishRaw(t *testing.T, url, subject string, env *lib.Envelope) {
 	}
 }
 
+// shownTexts is everything the rig's adapter showed: its posts and its edits.
+func shownTexts(r *rig) []string {
+	return append(r.adapter.postTexts(), r.adapter.editTexts()...)
+}
+
+// relayOne hands env, read on subject at seq, to the relay for conv.
+func relayOne(r *cutoffRig, conv, subject string, env *lib.Envelope, seq uint64) {
+	r.g.relayBatch(conv, []relayItem{{env: env, subject: subject,
+		d: &stampedDelivery{fakeDelivery: fakeDelivery{env: env, subj: subject, seq: seq}, at: time.Now()}}})
+}
+
+// executorStatus is the executor's own non-final status for taskID, with no
+// message.
+func executorStatus(t *testing.T, taskID string, state lib.TaskState) *lib.Envelope {
+	t.Helper()
+	payload, err := json.Marshal(lib.StatusUpdate{TaskID: taskID, ContextID: "ctx-" + taskID, Status: lib.TaskStatus{State: state}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := lib.NewStatusUpdateEnvelope(lib.Party{Session: cutoffProfileAddressee}, taskID, "ctx-"+taskID, "corr-"+taskID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+// The hold notice goes on the turn's status line, as the busy notice does
+// (chat UX: one live line, updated in place), not in a message of its own.
+// The executor's own submitted render doesn't replace it; the task's start
+// does (#4362).
+func TestTheHoldNoticeGoesOnTheStatusLine(t *testing.T) {
+	t.Parallel()
+	r := startCutoffRig(t, time.Now().Add(-time.Minute))
+	conv := "discord:hold/line"
+	rec := cutoffRecord(conv, cutoffProfileAddressee, cutoffProfileTask, true)
+	rec.ActiveTask.StatusMsgID = "line-held"
+	r.putRecord(t, rec)
+	supervisor := lib.ProfileSupervisorSubject(cutoffProfileAddressee, cutoffProfileTask)
+	events := lib.TaskEventsSubject(cutoffProfileAddressee, cutoffProfileTask)
+	last := func() string {
+		edits := r.adapter.editsOf("line-held")
+		if len(edits) == 0 {
+			return ""
+		}
+		return edits[len(edits)-1]
+	}
+
+	relayOne(r, conv, supervisor, holdNotice(t, cutoffProfileTask), 841)
+	waitFor(t, "the notice on the line", func() bool { return last() == "⏳ "+holdNoticeText })
+	for _, p := range r.adapter.postTexts() {
+		if strings.Contains(p, holdNoticeText) {
+			t.Fatalf("the hold notice was posted beside the line: %q", p)
+		}
+	}
+
+	relayOne(r, conv, events, executorStatus(t, cutoffProfileTask, lib.StateSubmitted), 842)
+	time.Sleep(300 * time.Millisecond)
+	if got := last(); got != "⏳ "+holdNoticeText {
+		t.Fatalf("the executor's submitted render replaced the notice: %q", got)
+	}
+
+	relayOne(r, conv, events, executorStatus(t, cutoffProfileTask, lib.StateWorking), 843)
+	waitFor(t, "the start replacing the notice", func() bool {
+		got := last()
+		return got != "" && !strings.Contains(got, holdNoticeText)
+	})
+}
+
 // The dispatcher's hold notice is shown to the room once: a second copy of
 // it (a dispatcher that restarted mid-hold) isn't posted again (#4362).
 func TestTheDispatchersHoldNoticeIsPostedOnce(t *testing.T) {
@@ -80,7 +148,7 @@ func TestTheDispatchersHoldNoticeIsPostedOnce(t *testing.T) {
 	for _, p := range r.adapter.postTexts() {
 		if strings.Contains(p, holdNoticeText) {
 			n++
-			if p != "ℹ️ "+holdNoticeText {
+			if p != "⏳ "+holdNoticeText {
 				t.Errorf("the hold notice posted as %q, want it as its own words", p)
 			}
 		}
@@ -182,9 +250,9 @@ func TestAHoldNoticeAfterTheTaskStartedIsNotPosted(t *testing.T) {
 	r.g.relayBatch(conv, []relayItem{{env: notice, subject: supervisor,
 		d: &stampedDelivery{fakeDelivery: fakeDelivery{env: notice, subj: supervisor, seq: 812}, at: time.Now()}}})
 	time.Sleep(300 * time.Millisecond)
-	for _, p := range r.adapter.postTexts() {
+	for _, p := range shownTexts(r.rig) {
 		if strings.Contains(p, holdNoticeText) {
-			t.Fatalf("a hold notice after the task started was posted: %q", p)
+			t.Fatalf("a hold notice after the task started was shown: %q", p)
 		}
 	}
 }
@@ -203,7 +271,7 @@ func TestADoorConversationGetsNoHoldNotice(t *testing.T) {
 			r.g.relayBatch(conv, []relayItem{{env: notice, subject: supervisor,
 				d: &stampedDelivery{fakeDelivery: fakeDelivery{env: notice, subj: supervisor, seq: 821}, at: time.Now()}}})
 			time.Sleep(300 * time.Millisecond)
-			for _, p := range r.adapter.postTexts() {
+			for _, p := range shownTexts(r.rig) {
 				if strings.Contains(p, holdNoticeText) {
 					t.Fatalf("the door conversation got the hold notice: %q", p)
 				}
@@ -248,9 +316,29 @@ func TestAFanOutChildPostsNoHoldNotice(t *testing.T) {
 	r.g.relayBatch(conv, []relayItem{{env: notice, subject: supervisor,
 		d: &stampedDelivery{fakeDelivery: fakeDelivery{env: notice, subj: supervisor, seq: 831}, at: time.Now()}}})
 	time.Sleep(300 * time.Millisecond)
-	for _, p := range r.adapter.postTexts() {
+	for _, p := range shownTexts(r.rig) {
 		if strings.Contains(p, holdNoticeText) {
-			t.Fatalf("a fan-out child posted the hold notice: %q", p)
+			t.Fatalf("a fan-out child showed the hold notice: %q", p)
+		}
+	}
+}
+
+// A hold notice for a task that isn't the turn's own active task shows
+// nowhere: the line the room is watching belongs to another task, and the
+// notice must not overwrite it (#4362).
+func TestAHoldNoticeForATaskThatIsNotTheActiveOneShowsNowhere(t *testing.T) {
+	t.Parallel()
+	r := startCutoffRig(t, time.Now().Add(-time.Minute))
+	conv := "discord:hold/other"
+	rec := cutoffRecord(conv, cutoffProfileAddressee, cutoffProfileTask, true)
+	rec.ActiveTask = &ActiveTask{TaskID: "task-current", CorrelationID: "corr-task-current", SubmittedAt: time.Now(), StatusMsgID: "line-current"}
+	rec.Tasks = append(rec.Tasks, TaskRef{ID: "task-current", Addressee: cutoffProfileAddressee, CorrelationID: "corr-task-current", StartedAt: time.Now()})
+	r.putRecord(t, rec)
+	relayOne(r, conv, lib.ProfileSupervisorSubject(cutoffProfileAddressee, cutoffProfileTask), holdNotice(t, cutoffProfileTask), 851)
+	time.Sleep(300 * time.Millisecond)
+	for _, p := range shownTexts(r.rig) {
+		if strings.Contains(p, holdNoticeText) {
+			t.Fatalf("a hold notice for a task that isn't the active one was shown: %q", p)
 		}
 	}
 }
