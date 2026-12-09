@@ -4141,6 +4141,10 @@ OTLP_SOURCE_JSONPATH='{.items[*].status.telemetry.otlpEndpointSource}'
 # record the collector.
 MANAGED_OTEL_COLLECTOR_TIMEOUT_SECS=300
 OTEL_DISCOVERY_SETTLE_TIMEOUT_SECS=180
+# How long an empty read of that status is retried before the step gives up:
+# one failed kubectl call, or an operator that has probed but not yet written
+# status, should not skip the restart.
+OTLP_SOURCE_READ_TIMEOUT_SECS=90
 
 # Number of projects listed in the interactive project picker. Accounts with
 # more projects than this can still type an ID that the list does not show.
@@ -6868,11 +6872,18 @@ settle_managed_otel_discovery() {
   done
 
   local otlp_source=""
-  otlp_source="$(platform_agent_otlp_source "$namespace" "$context")"
+  deadline=$((SECONDS + OTLP_SOURCE_READ_TIMEOUT_SECS))
+  while :; do
+    otlp_source="$(platform_agent_otlp_source "$namespace" "$context")"
+    if [ -n "$otlp_source" ] || [ "$SECONDS" -ge "$deadline" ]; then
+      break
+    fi
+    sleep "$DEPLOYMENT_POLL_INTERVAL_SECS"
+  done
   if [ -z "$otlp_source" ]; then
-    # A failed read, or an agent whose status the operator has not written
-    # yet. Either may hide a cached "no collector"; neither is evidence enough
-    # to restart the operator.
+    # Reads that kept failing, or an agent whose status the operator never
+    # wrote. Either may hide a cached "no collector"; neither is evidence
+    # enough to restart the operator.
     print_warning "Could not read the PlatformAgent's telemetry status; if the agent is running without a collector, ${later}."
     return 0
   fi

@@ -3228,11 +3228,33 @@ run_menu_system "."
 
     def test_otel_settle_says_so_when_the_status_cannot_be_read(self):
         """An empty read is not "nothing to pick up": no restart, but a warning."""
-        proc = self._run_otel_settle("", "")
+        proc = self._run_otel_settle("", "", prelude="OTLP_SOURCE_READ_TIMEOUT_SECS=0\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("RC=0", proc.stdout)
         self.assertNotIn("rollout restart", proc.stdout)
         self.assertIn("Could not read the PlatformAgent's telemetry status", proc.stdout + proc.stderr)
+
+    def test_otel_settle_retries_an_empty_status_read_before_giving_up(self):
+        """One failed read must not skip the restart: the second read here
+        answers None, and the operator is restarted on it."""
+        stub = (
+            'echo "$*" >> @COUNTER@\n'
+            'case "$*" in\n'
+            '  "get platformagent"*)\n'
+            '    if grep -q "^rollout restart" @COUNTER@; then echo Discovered\n'
+            '    elif [ "$(grep -c "^get platformagent" @COUNTER@)" -ge 2 ]; then echo None; fi ;;\n'
+            'esac\n'
+            'exit 0'
+        )
+        proc = self._run_with_kubectl_stub(
+            "KUBE_AGENTS_OPERATOR_DEPLOYMENT=kube-agents-controller-manager\n"
+            'rc=0; settle_managed_otel_discovery ns my-ctx || rc=$?; echo "RC=$rc"; cat @COUNTER@',
+            stub,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn("rollout restart deployment/kube-agents-controller-manager", proc.stdout)
+        self.assertNotIn("Could not read", proc.stdout + proc.stderr)
 
     def test_otel_settle_does_not_take_a_failed_read_for_a_settled_agent(self):
         """After the restart an empty status is a read that failed, so the wait
