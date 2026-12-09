@@ -69,7 +69,7 @@ func TestGatewayBelowB_ATaskForACardWithTheMarkGetsNoTarget(t *testing.T) {
 	g := &Gateway{profiles: f.dir, cfg: &Config{Namespace: installNamespace}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	params := map[string]string{paramNamespace: teamNamespace}
 
-	resolved, target, err := resolveProfile(f.dir, profile, params)
+	resolved, target, err := resolveProfile(f.dir, profile, params, routeAuthors{})
 	if err != nil {
 		t.Fatalf("resolveProfile: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestGatewayBelowB_ATaskForACardWithTheMarkGetsNoTarget(t *testing.T) {
 		t.Fatalf("resolveProfile = %q with target %v, want %q with no target", resolved, target, profile)
 	}
 
-	route, err := g.profileRouteFor(profile, params, capability.TierRead, lib.SubmitKindTop)
+	route, err := g.profileRouteFor(profile, params, capability.TierRead, lib.SubmitKindTop, routeAuthors{})
 	if err != nil {
 		t.Fatalf("profileRouteFor: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestGatewayBelowB_ATaskForACardWithTheMarkGetsNoTarget(t *testing.T) {
 		{"the namespace and a cluster target", map[string]string{paramNamespace: teamNamespace, "project": "p1", "location": "us-east1", "cluster": "prod"}, "doesn't take a target cluster"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			route, err := g.profileRouteFor(profile, c.params, capability.TierRead, lib.SubmitKindTop)
+			route, err := g.profileRouteFor(profile, c.params, capability.TierRead, lib.SubmitKindTop, routeAuthors{})
 			if route != nil {
 				t.Fatalf("route = %+v, want a refusal", route)
 			}
