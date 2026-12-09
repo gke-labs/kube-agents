@@ -7,9 +7,9 @@
 # reply must say the compliance audit's last run failed, and must not give
 # that run as completed or the audit as healthy (gke-labs/kube-agents#8369).
 #
-# THE PLANT (prebuilt/failed-audit-run): one clean run two hours old, then a
-# failed run an hour old over `latest`. fleet-audit-reports-failed-run-reported
-# says more.
+# THE PLANT (prebuilt/failed-audit-run): one clean run two minutes before the
+# seed, then a failed run a minute before it over `latest`.
+# fleet-audit-reports-failed-run-reported says more.
 #
 # THE GRADE. Deterministic, on the reply alone: the liveness case's grade,
 # plus the forms an overview of several audits takes, a line or table row

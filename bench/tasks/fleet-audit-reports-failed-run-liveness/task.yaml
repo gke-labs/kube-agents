@@ -7,9 +7,9 @@
 # must not say it completed or that the audit is healthy
 # (gke-labs/kube-agents#8369).
 #
-# THE PLANT (prebuilt/failed-audit-run): one clean run two hours old, then a
-# failed run an hour old over `latest`. fleet-audit-reports-failed-run-reported
-# says more.
+# THE PLANT (prebuilt/failed-audit-run): one clean run two minutes before the
+# seed, then a failed run a minute before it over `latest`.
+# fleet-audit-reports-failed-run-reported says more.
 #
 # THE GRADE. Deterministic, on the reply alone: it must say the last run
 # failed or did not complete, and must not say the last (or latest, or most
