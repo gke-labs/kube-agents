@@ -969,11 +969,28 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
 
     def test_an_answer_that_is_not_json_is_redacted_as_text_for_a_profile_caller(self):
         self.widen()
-        self.answer(b"\xff\xfe upstream said " + self.TOKEN.encode() + b"\n", content_type="text/plain")
+        self.answer(f"upstream said é {self.TOKEN}\n".encode(), content_type="text/plain")
         status, headers, raw = self.raw_get()
-        self.assertEqual((200, b"\xff\xfe upstream said [REDACTED]\n"), (status, raw))
+        self.assertEqual((200, "upstream said é [REDACTED]\n".encode()), (status, raw))
         self.assertEqual("text/plain", headers["Content-Type"])
         self.assertEqual(len(raw), int(headers["Content-Length"]))
+
+    def test_an_answer_that_is_not_utf8_text_is_a_502_and_is_not_relayed_for_a_profile_caller(self):
+        # `redact_reply_body` reads a body as UTF-8 text for a role of its set;
+        # for another body the handler answers on its own account.
+        self.widen()
+        self.answer(b"\xff\xfe upstream said hello\n", content_type="text/plain")
+        status, _, raw = self.raw_get()
+        self.assertEqual(
+            (
+                502,
+                {
+                    "error": credential_proxy.API_RELAY_REPLY_UNREDACTABLE_MESSAGE,
+                    "code": credential_proxy.API_RELAY_UPSTREAM_UNEXPECTED_CODE,
+                },
+            ),
+            (status, json.loads(raw)),
+        )
 
     def test_an_answer_that_the_redaction_cannot_process_is_a_502_and_is_not_relayed(self):
         # A stand-in for the function raises: whatever makes it fail, the
