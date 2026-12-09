@@ -39,6 +39,8 @@ func TestAnAnswerContractIsValidated(t *testing.T) {
 		"line break":         {"answer:\n  opensWith: [\"Yes:\\nNo\"]\n", "holds a line break"},
 		"leading space":      {"answer:\n  opensWith: [\" Yes:\"]\n", "starts or ends with space"},
 		"trailing space":     {"answer:\n  opensWith: [\"Yes: \"]\n", "starts or ends with space"},
+		"byte-order mark":    {"answer:\n  opensWith: [\"\ufeffYes:\"]\n", "starts with an invisible character"},
+		"zero-width space":   {"answer:\n  opensWith: [\"\u200bYes:\"]\n", "starts with an invisible character"},
 		"emphasis":           {"answer:\n  opensWith: [\"**Yes:**\"]\n", "holds '*' or '_'"},
 		"inner underscore":   {"answer:\n  opensWith: [\"not_found\"]\n", "holds '*' or '_'"},
 		"straight quote":     {"answer:\n  opensWith: ['\"Yes:']\n", "starts with a mark the worker drops"},

@@ -18,10 +18,10 @@ import (
 // will declare them (#8767).
 var plannerOpenings = []string{"Yes:", "Not that I can find", "Partly:"}
 
-// leadingWorking is a delegated result from a live eval run of the project
-// planner (the smoke run for the green evidence twin, 2026-12-08): the model's
-// working, then its answer, which starts partway into the working's last line.
-// The working quotes the persona's own openings, "Partly: …" among them.
+// leadingWorking is a synthetic final answer in the shape #8767 reports:
+// the model's working first, quoting the persona's own openings ("Partly: …"
+// among them), then the answer, which starts partway into the working's last
+// line.
 func leadingWorking(t *testing.T) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", "answer-contract", "leading-working.txt"))
@@ -47,15 +47,15 @@ func runLinesWith(t *testing.T, session, taskID string, adjust func(*Config), li
 	return foldTask(t, c, session, taskID), statusOf(t, events[len(events)-1]), out.res
 }
 
-// The live leak is withheld whole when the persona declares its openings: the
+// The leak is withheld whole when the persona declares its openings: the
 // task fails with the reasoning token and notice, nothing is published as the
 // result, and neither the reason nor partial output carries any of the text.
 // The token is the one the gateway's reason sentences and the bench's reason
 // list already key on, so a gateway a release behind renders it.
 func TestAnAnswerThatDoesNotOpenAsDeclaredIsWithheld(t *testing.T) {
 	leak := leadingWorking(t)
-	if !strings.HasPrefix(leak, "Let's carefully verify every rule") || !strings.Contains(leak, "\"Partly: this install") {
-		t.Fatalf("the fixture isn't the live leak it stands for: %.80q", leak)
+	if !strings.HasPrefix(leak, "Let me go through the answer rules") || !strings.Contains(leak, "\"Partly: this install") || !strings.Contains(leak, "reply.Partly: ") {
+		t.Fatalf("the fixture lacks the shape it stands for: %.80q", leak)
 	}
 	task, final, res := runLinesWith(t, "chat-heron-c1", "task-contract-leak",
 		func(c *Config) { c.AnswerOpensWith = plannerOpenings },
@@ -75,7 +75,7 @@ func TestAnAnswerThatDoesNotOpenAsDeclaredIsWithheld(t *testing.T) {
 	if answerscrub.UnstructuredReasoningToken != "hermes-unstructured-reasoning" {
 		t.Errorf("token %q: the gateway's reasonSentences and the bench's REASON_HERMES_UNSTRUCTURED_REASONING key on hermes-unstructured-reasoning", answerscrub.UnstructuredReasoningToken)
 	}
-	for _, piece := range []string{"carefully", "LES-2026-903", "acme/other-infra", "partial output"} {
+	for _, piece := range []string{"answer rules", "REC-0002", "example/other-repo", "partial output"} {
 		if strings.Contains(reason, piece) {
 			t.Errorf("the reason carries %q from the withheld text: %q", piece, reason)
 		}
@@ -93,7 +93,7 @@ func TestWithoutAContractTheSameAnswerIsPublished(t *testing.T) {
 	if res.State != lib.StateCompleted {
 		t.Fatalf("state %q, want completed", res.State)
 	}
-	if got := artifactText(task, lib.ArtifactResult); !strings.HasPrefix(got, "Let's carefully verify every rule") {
+	if got := artifactText(task, lib.ArtifactResult); !strings.HasPrefix(got, "Let me go through the answer rules") {
 		t.Errorf("result = %.80q, want the answer as the harness gave it", got)
 	}
 }
@@ -104,8 +104,8 @@ func TestWithoutAContractTheSameAnswerIsPublished(t *testing.T) {
 // the first non-empty line only.
 func TestAnswersThatOpenAsDeclaredPass(t *testing.T) {
 	for name, answer := range map[string]string{
-		"yes":               "Yes: `checkout-api` in `planner-eval` has crash-looped before.\n\n- finding",
-		"partly":            "Partly: this install cannot read `acme/other-infra`.",
+		"yes":               "Yes: the synthetic widget restarted before.\n\n- finding",
+		"partly":            "Partly: this install cannot read example/other-repo.",
 		"not found no stop": "Not that I can find in the managed repositories",
 		"not found stop":    "Not that I can find.",
 		"bold":              "**Yes:** it has, twice.",
@@ -184,7 +184,7 @@ sleep 60
 }
 
 // The profile worker reads the contract from the persona it loads and holds
-// each task's answer to it: the live leak is withheld on a dispatched task.
+// each task's answer to it: the leak is withheld on a dispatched task.
 func TestAProfileWorkerHoldsItsTasksToThePersonasContract(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"persona.yaml", "instructions.md"} {
@@ -225,7 +225,7 @@ cat `+resultFile+`
 	startProfileWorkerWith(t, ctx, cfg, ProfileWorkerConfig{Tier: pwTier, PersonaDir: dir, Harness: persona.CoreAgent, Workdir: "/scratch"})
 
 	const task = "task-pw-contract"
-	d.offerAccepted(task, profileSubmission(t, task, "has anyone fixed checkout-api?", nil), 5)
+	d.offerAccepted(task, profileSubmission(t, task, "has anyone fixed the synthetic widget?", nil), 5)
 	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
 	if _, final := drainLeases(d, task, 20*time.Second); !final {
 		t.Fatal("no final renewal after the task ended")
@@ -241,7 +241,7 @@ cat `+resultFile+`
 }
 
 // A failed turn's text is the terminal's partial output, which the contract
-// holds too: the live leak, ending a turn that ran out of its budget, isn't
+// holds too: the leak, ending a turn that ran out of its budget, isn't
 // attached, and a failed turn whose text opens as declared still is.
 func TestTheContractHoldsAFailedTurnsPartialOutput(t *testing.T) {
 	_, final, res := runLinesWith(t, "chat-heron-c5", "task-contract-evidence",
@@ -251,7 +251,7 @@ func TestTheContractHoldsAFailedTurnsPartialOutput(t *testing.T) {
 	if res.State != lib.StateFailed {
 		t.Fatalf("state %q, want failed", res.State)
 	}
-	if reason := final.Status.Message.Parts[0].Text; strings.Contains(reason, "partial output") || strings.Contains(reason, "carefully") {
+	if reason := final.Status.Message.Parts[0].Text; strings.Contains(reason, "partial output") || strings.Contains(reason, "answer rules") {
 		t.Fatalf("reason = %q, want no partial output", reason)
 	}
 	_, final, _ = runLinesWith(t, "chat-heron-c6", "task-contract-evidence-ok",
