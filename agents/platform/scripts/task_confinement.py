@@ -182,7 +182,6 @@ GCLOUD_IDENTITY_FLAGS = frozenset({
 GCLOUD_ORG_SCOPE_FLAGS = frozenset({"--organization", "--folder", "--billing-account"})
 # A quota consumer selector: projects/<id>, folders/<id> or organizations/<id>.
 GCLOUD_QUOTA_CONSUMER_FLAG = "--consumer"
-GCLOUD_PROJECT_RESOURCE_PREFIX = "projects/"
 
 # The location and cluster flags a gcloud read may carry. Each value must be
 # the target's.
@@ -759,8 +758,10 @@ def _confine_gcloud(argv: list[str], kubeconfig_context: str | None, target: Clu
     # A quota consumer is a project, a folder or an organization. Only a project
     # consumer can be the task's, and that one is checked below as every
     # embedded `projects/<id>` is; the other two are scopes above a project.
+    # The policy's own pattern, so a longer path behind the project is refused
+    # here too.
     for name, value in flags:
-        if name == GCLOUD_QUOTA_CONSUMER_FLAG and not (value or "").startswith(GCLOUD_PROJECT_RESOURCE_PREFIX):
+        if name == GCLOUD_QUOTA_CONSUMER_FLAG and not command_policy.QUOTA_PROJECT_CONSUMER_RE.match(value or ""):
             raise ConfinementRefusal(
                 f"{name} must name a project (projects/<id>); a folder or organization consumer is a scope "
                 "above a project, and a profile task reaches only its own project"

@@ -1907,6 +1907,13 @@ class GcloudReadOnlyTest(unittest.TestCase):
             ("a second consumer behind the project one", [*base, "--service=compute.googleapis.com",
                                                           "--consumer=projects/p", "--consumer", "folders/123"],
              "gcp.quota-consumer-project", "--consumer"),
+            ("a dot segment", [*base, "--service=compute.googleapis.com", "--consumer=projects/.."],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("an escaped slash", [*base, "--service=compute.googleapis.com", "--consumer=projects/p%2Ffolders%2F1"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("the flag ahead of the command", ["gcloud", "--consumer=folders/1", *base[1:],
+                                               "--service=compute.googleapis.com"],
+             "gcp.quota-consumer-project", "--consumer"),
             ("another service", [*base, "--service=storage.googleapis.com", "--consumer=projects/p"],
              "gcp.quota-service-required", "--service"),
             ("no service", [*base, "--consumer=projects/p"],
@@ -1920,7 +1927,8 @@ class GcloudReadOnlyTest(unittest.TestCase):
                 self.assertFalse(decision.allowed, argv)
                 self.assertEqual(decision.rule_id, rule, argv)
                 self.assertEqual(decision.offending_flag, flag, argv)
-        for consumer in ("projects/my-project-123", "projects/example.com:my-project", "projects/123456789012"):
+        for consumer in ("projects/my-project-123", "projects/example.com:my-project", "projects/123456789012",
+                         "projects/<project>"):
             with self.subTest(consumer=consumer):
                 self.assertTrue(evaluate([*base, "--service=compute.googleapis.com", f"--consumer={consumer}"]).allowed)
 

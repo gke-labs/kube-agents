@@ -258,10 +258,15 @@ class GcloudConfinementTest(unittest.TestCase):
         # or organization through it.
         for verb in (["alpha", "services", "quota", "list", "--service=compute.googleapis.com"],
                      ["container", "clusters", "list"]):
-            for consumer in (["--consumer=folders/9"], ["--consumer", "organizations/123"], ["--consumer="]):
+            for consumer in (["--consumer=folders/9"], ["--consumer", "organizations/123"], ["--consumer="],
+                             ["--consumer=projects/proj-a/../folders/9"]):
                 argv = ["gcloud", *verb, *consumer]
                 with self.subTest(argv=argv):
                     self.assertIn("--consumer must name a project", self.refused(argv))
+        # Ahead of the command words, too.
+        self.assertIn("--consumer must name a project",
+                      self.refused(["gcloud", "--consumer=folders/9", "alpha", "services", "quota", "list",
+                                    "--service=compute.googleapis.com"]))
 
     def test_project_less_reads_are_named_as_such(self):
         # The allowlist refuses these too; the explicit lists are what tell

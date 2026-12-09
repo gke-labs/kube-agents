@@ -802,10 +802,11 @@ _QUOTA_LIST_VERB = ("alpha", "services", "quota", "list")
 _QUOTA_SERVICE_FLAG = "--service"
 _QUOTA_CONSUMER_FLAG = "--consumer"
 QUOTA_LIST_ALLOWED_SERVICES: frozenset[str] = frozenset({"compute.googleapis.com"})
-# A project consumer: `projects/` and one path segment, the project. Not the id's own syntax:
-# the proxy's quota hint gives `projects/<project>` when it has no id to fill in, and gcloud
-# itself refuses an id that isn't one. A folder, an organization or a longer path is refused.
-_QUOTA_PROJECT_CONSUMER_RE = re.compile(r"projects/[^/\s]+\Z")
+# A project consumer: `projects/` and one project id, in the characters a project id takes
+# (plain, domain-scoped `example.com:p`, or numeric), or the `<project>` placeholder the
+# proxy's quota hint gives when it has no id to fill in (gcloud refuses it as an id). A
+# folder, an organization, a longer path, a dot segment or an escaped character is refused.
+QUOTA_PROJECT_CONSUMER_RE = re.compile(r"projects/(?:<project>|[a-z0-9](?:[a-z0-9.:-]*[a-z0-9])?)\Z")
 _QUOTA_SERVICE_RULE = "gcp.quota-service-required"
 _QUOTA_CONSUMER_RULE = "gcp.quota-consumer-project"
 
@@ -2463,7 +2464,7 @@ def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) 
                     offending_flag=_QUOTA_SERVICE_FLAG,
                 )
             consumer = _gcloud_single_flag_value(argv, _QUOTA_CONSUMER_FLAG)
-            if consumer is None or not _QUOTA_PROJECT_CONSUMER_RE.match(consumer):
+            if consumer is None or not QUOTA_PROJECT_CONSUMER_RE.match(consumer):
                 return Decision(
                     allowed=False,
                     rule_id=_QUOTA_CONSUMER_RULE,
