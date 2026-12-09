@@ -212,6 +212,11 @@ type Config struct {
 	// session-kv store, before a route, origin or pushed-report request
 	// fails (storeDo); zero is DefaultAPIConnectRetry.
 	APIConnectRetry time.Duration
+	// APIRunCapRetry is how long a turn the API server refused at its
+	// concurrent-run cap is retried before the task ends hermes-rate-limited
+	// (sendTurn); the task's deadline, a cancel and a shutdown end it sooner.
+	// Zero is DefaultAPIRunCapRetry.
+	APIRunCapRetry time.Duration
 	// ActivitySecret signs the API executor's hook deliveries: the pod's
 	// managed config carries one hooks.outbound entry for the whole
 	// gateway with secret_env A2A_ACTIVITY_SECRET, and the door attributes
@@ -321,6 +326,9 @@ func (c *Config) defaults() {
 	}
 	if c.APIConnectRetry <= 0 {
 		c.APIConnectRetry = DefaultAPIConnectRetry
+	}
+	if c.APIRunCapRetry <= 0 {
+		c.APIRunCapRetry = DefaultAPIRunCapRetry
 	}
 	if c.CardWaitStoreRestart <= 0 {
 		c.CardWaitStoreRestart = DefaultCardWaitStoreRestart

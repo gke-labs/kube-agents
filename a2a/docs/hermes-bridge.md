@@ -463,6 +463,16 @@ without `API_SERVER_KEY`, so the executor needs it. The rendered bridge sets it 
 trace. With no key the bridge is refused at start, whether `BRIDGE_EXECUTOR` is `api` or
 unset.
 
+A 429 that names no failure reason (`X-Hermes-Failure-Reason`) is the API server's refusal at
+its concurrent-run cap, `gateway.api_server.max_concurrent_runs`, which it answers before a turn
+starts. The bridge sends that turn again for up to five minutes (`DefaultAPIRunCapRetry` in
+`api.go`): the first wait is a second, each wait doubles up to ten seconds, and no wait is shorter
+than the `Retry-After` the server sends. Every attempt carries the turn's `Idempotency-Key`; the
+server checks the cap before it reads the key, so a refused attempt leaves nothing stored under
+it. While it waits, the task is `working` and holds its worker. A cancel or a shutdown ends the
+wait. A wait that would pass the window or the task's deadline is not started, and the task ends
+`hermes-rate-limited`. A 429 that names a failure reason is not retried.
+
 A kanban card the persona creates completes after the turn has answered, and the API server
 has no channel to push that completion back. So before a task's first turn the bridge records the
 conversation its session answers (the platform, the gateway's conversation key from the task's
@@ -833,7 +843,7 @@ failures name themselves in the status message:
 
 | Reason                          | When                                                                                                                                                                                                 | Eval harness class |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| `hermes-rate-limited`           | the server answered 429 (its concurrent-run cap), or `X-Hermes-Failure-Reason` names the provider's rate limit or billing                                                                            | infrastructure     |
+| `hermes-rate-limited`           | a 429 (the concurrent-run cap) that outlasted its retry, or `X-Hermes-Failure-Reason` names the provider's rate limit or billing                                                                     | infrastructure     |
 | `hermes-api-unreachable`        | no response: still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed                                                                    | infrastructure     |
 | `hermes-api-refused`            | any other 4xx answer: the server refused the request before running a turn                                                                                                                           | infrastructure     |
 | `session-busy`                  | the deadline passed while the task waited for the session's previous turn; no request was sent                                                                                                       | infrastructure     |

@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,9 +114,10 @@ const (
 	// already running its cap of concurrent turns
 	// (gateway.api_server.max_concurrent_runs), before the turn starts. It
 	// maps to the reason token of the CLI's EX_TEMPFAIL exit, so the eval
-	// harness classes it as infrastructure. A provider's own rate limit is
-	// not this: the turn runs and fails, and is read from
-	// apiFailureReasonHeader.
+	// harness classes it as infrastructure. sendTurn retries that refusal
+	// first; a 429 the retry did not outlast, or one that names a failure
+	// reason, ends the task. A provider's own rate limit is not this: the
+	// turn runs and fails, and is read from apiFailureReasonHeader.
 	apiRateLimitedStatus = http.StatusTooManyRequests
 	// apiFailureReasonHeader names the failure_reason Hermes classified a
 	// failed turn under; the image's api_failure_reason_header patch adds it
@@ -153,6 +156,24 @@ const (
 	DefaultAPIConnectRetry  = 2 * time.Minute
 	apiConnectRetryInterval = time.Second
 	kanbanStartGraceSeconds = 2
+	// DefaultAPIRunCapRetry, apiRunCapFirstWait and apiRunCapMaxWait pace the
+	// retry of a turn the server refused at its concurrent-run cap
+	// (apiRunCapRefused). The server answers that refusal before the turn
+	// starts, so retrying it cannot run a turn twice. The first wait is a
+	// second, and each wait doubles up to the maximum, never shorter than the
+	// refusal's Retry-After. A slot frees when a running turn ends. A
+	// restart's event replay fills the cap with triage turns, which the
+	// session server waits on for 300 s (TRIAGE_CHAT_TIMEOUT_S in
+	// agents/platform/scripts/session_kv_server.py); the window is as long.
+	DefaultAPIRunCapRetry = 5 * time.Minute
+	apiRunCapFirstWait    = time.Second
+	apiRunCapMaxWait      = 10 * time.Second
+	// apiRetryAfterHeader carries the seconds the server asks a client to
+	// wait before it sends a refused request again; the run cap's 429 asks
+	// for 1. apiRetryAfterMaxSeconds is the most seconds a time.Duration
+	// holds, so a larger value reads as that rather than overflowing.
+	apiRetryAfterHeader     = "Retry-After"
+	apiRetryAfterMaxSeconds = math.MaxInt64 / int64(time.Second)
 )
 
 // errWaitingForTurn is the error a task whose context ended while it waited
@@ -656,7 +677,7 @@ func (b *Bridge) apiTurn(run *taskRun, taskCtx context.Context, sessionID, promp
 		run.mu.Unlock()
 	}
 
-	resp, connectedAt, err := b.sendAPI(taskCtx, req, body)
+	resp, connectedAt, err := b.sendTurn(run, taskCtx, req, body, turn)
 	if err != nil {
 		b.finalizeAPIError(run, taskCtx, err, turn)
 		b.stopCanceledTurn(run, sessionID, err)
@@ -669,7 +690,8 @@ func (b *Bridge) apiTurn(run *taskRun, taskCtx context.Context, sessionID, promp
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(b.responseCap)+1))
 	// The turn's wall time: from the connection the server answered on to
 	// the end of the body, before any lock below adds to it, and without
-	// the refused dials sendAPI retried first.
+	// the refused dials sendAPI retried first or the run-cap refusals
+	// sendTurn waited out.
 	took := time.Since(connectedAt)
 	if err != nil && taskCtx.Err() != nil {
 		b.finalizeAPIError(run, taskCtx, err, turn)
@@ -796,6 +818,89 @@ func (b *Bridge) sendAPI(ctx context.Context, req *http.Request, body []byte) (*
 		req = req.Clone(ctx)
 		req.Body = io.NopCloser(bytes.NewReader(body))
 	}
+}
+
+// sendTurn is sendAPI for a turn's request, retrying a refusal at the
+// server's concurrent-run cap (apiRunCapRefused) for up to
+// Config.APIRunCapRetry, inside the task's deadline. The wait before each
+// retry starts at apiRunCapFirstWait and doubles up to apiRunCapMaxWait,
+// never shorter than the refusal's Retry-After. Every attempt sends the same
+// Idempotency-Key: the server checks its cap before its replay guard reads
+// the key, so a refused attempt stores nothing under it. A wait that would
+// end past the window or the deadline is not started, and the last refusal
+// is returned for apiTurn to end the task hermes-rate-limited. A cancel or a
+// shutdown that ends a wait returns the context's error.
+func (b *Bridge) sendTurn(run *taskRun, taskCtx context.Context, req *http.Request, body []byte, turn int) (*http.Response, time.Time, error) {
+	taskID := run.origin.TaskID
+	var first, giveUp time.Time
+	wait := apiRunCapFirstWait
+	for refusals := 0; ; refusals++ {
+		resp, connectedAt, err := b.sendAPI(taskCtx, req, body)
+		if err != nil || !apiRunCapRefused(resp) {
+			if err == nil && refusals > 0 {
+				b.cfg.Logger.Info("the API server admitted the turn after refusing it at its concurrent-run cap",
+					"task", taskID, "turn", turn, "refusals", refusals, "waited", time.Since(first).Round(time.Millisecond))
+			}
+			return resp, connectedAt, err
+		}
+		// Read now and kept: the refusal is the turn's answer if the retry
+		// stops, and its connection is free for the next attempt.
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, apiBodyTailBytes))
+		resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		now := time.Now()
+		if refusals == 0 {
+			first = now
+			giveUp = now.Add(b.cfg.APIRunCapRetry)
+			if deadline, ok := taskCtx.Deadline(); ok && deadline.Before(giveUp) {
+				giveUp = deadline
+			}
+		}
+		pause := max(wait, apiRetryAfter(resp.Header))
+		if !now.Add(pause).Before(giveUp) {
+			b.cfg.Logger.Warn("the API server still refuses the turn at its concurrent-run cap, and the next wait would pass the retry window or the task deadline; not retrying",
+				"task", taskID, "turn", turn, "refusals", refusals+1, "waited", now.Sub(first).Round(time.Millisecond), "next_wait", pause)
+			return resp, connectedAt, nil
+		}
+		if refusals == 0 {
+			b.cfg.Logger.Warn("the API server refused the turn at its concurrent-run cap; retrying it",
+				"task", taskID, "turn", turn, "retry_for", giveUp.Sub(now).Round(time.Second))
+		}
+		select {
+		case <-taskCtx.Done():
+		case <-time.After(pause):
+		}
+		// Read after the wait whichever case ended it, since both can be
+		// ready at once.
+		if err := taskCtx.Err(); errors.Is(err, context.DeadlineExceeded) {
+			// The deadline won a race with a wait that ends just before
+			// it: the refusal is still the answer.
+			return resp, connectedAt, nil
+		} else if err != nil {
+			return nil, time.Time{}, err
+		}
+		wait = min(wait*2, apiRunCapMaxWait)
+		req = req.Clone(taskCtx)
+		req.Body = io.NopCloser(bytes.NewReader(body))
+	}
+}
+
+// apiRunCapRefused reports whether resp is the server's refusal at its
+// concurrent-run cap: a 429 that names no failure reason, answered before a
+// turn started. A 429 that names one is final.
+func apiRunCapRefused(resp *http.Response) bool {
+	return resp.StatusCode == apiRateLimitedStatus && resp.Header.Get(apiFailureReasonHeader) == ""
+}
+
+// apiRetryAfter is the wait a refusal's Retry-After asks for, in the
+// delay-seconds form the server sends; 0 when the header is absent or in
+// another form, which leaves the backoff alone to pace the retry.
+func apiRetryAfter(h http.Header) time.Duration {
+	secs, err := strconv.ParseInt(strings.TrimSpace(h.Get(apiRetryAfterHeader)), 10, 64)
+	if err != nil || secs < 0 {
+		return 0
+	}
+	return time.Duration(min(secs, apiRetryAfterMaxSeconds)) * time.Second
 }
 
 // finalizeTurnNotSent ends a task whose next follow-up found it canceled,

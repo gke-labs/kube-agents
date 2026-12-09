@@ -446,10 +446,6 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 		handle func(w http.ResponseWriter, r *http.Request, c apiCall)
 		want   string
 	}{
-		{"run cap", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = io.WriteString(w, `{"error":{"message":"Too many concurrent runs (max 10)"}}`)
-		}, "reason: hermes-rate-limited - HTTP 429; session: a2a-ctx-fail; body tail: "},
 		{"turn failed with text", func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
 			w.Header().Set("X-Hermes-Completed", "false")
 			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"The provider rate-limited me."},"finish_reason":"error"}],`+
@@ -501,6 +497,154 @@ func TestAPI_FailuresAreNamed(t *testing.T) {
 				t.Fatalf("reason = %q, want prefix %q", reason, tc.want)
 			}
 		})
+	}
+}
+
+// refuseAtRunCap answers as the API server does while it runs its cap of
+// concurrent turns: 429 with the cap's error envelope, before any turn
+// starts, and retryAfter as the Retry-After it asks for ("" sends none).
+func refuseAtRunCap(w http.ResponseWriter, retryAfter string) {
+	if retryAfter != "" {
+		w.Header().Set("Retry-After", retryAfter)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = io.WriteString(w, `{"error":{"message":"Too many concurrent runs (max 10)","type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
+}
+
+// A turn the server refused at its concurrent-run cap (a 429 that names no
+// failure reason) never started, so the bridge sends it again, with the same
+// Idempotency-Key, until the cap admits it or the retry runs out, and never
+// sooner than the server's Retry-After asks. A 429 that names a failure
+// reason, or a Retry-After that passes the task's deadline, ends the task at
+// once.
+func TestAPI_RunCapRefusalIsRetried(t *testing.T) {
+	const rateLimited = "reason: hermes-rate-limited - HTTP 429; session: a2a-ctx-runcap; body tail: "
+	cases := []struct {
+		name   string
+		answer func(attempt int, w http.ResponseWriter, c apiCall)
+		mutate func(*Config)
+		state  lib.TaskState
+		// reason is the terminal's prefix, checked on a failed task.
+		reason   string
+		requests int
+		// minGap is the least time between the first two requests.
+		minGap time.Duration
+		// within bounds the time from submission to terminal; zero is none.
+		within time.Duration
+	}{
+		{name: "refused twice then admitted", answer: func(n int, w http.ResponseWriter, c apiCall) {
+			if n <= 2 {
+				refuseAtRunCap(w, "1")
+				return
+			}
+			writeCompletion(w, c.sessionID, "answered once a slot freed")
+		}, state: lib.StateCompleted, requests: 3},
+		{name: "refused past the retry window", answer: func(_ int, w http.ResponseWriter, _ apiCall) {
+			refuseAtRunCap(w, "1")
+		}, mutate: func(cfg *Config) {
+			// Attempts at 0 s and 1 s; the next wait, 2 s, would pass it.
+			cfg.APIRunCapRetry = 2500 * time.Millisecond
+		}, state: lib.StateFailed, reason: rateLimited, requests: 2},
+		{name: "refused with a failure reason", answer: func(_ int, w http.ResponseWriter, _ apiCall) {
+			w.Header().Set(apiFailureReasonHeader, "rate_limit")
+			refuseAtRunCap(w, "1")
+		}, state: lib.StateFailed, reason: rateLimited, requests: 1},
+		{name: "Retry-After longer than the backoff", answer: func(n int, w http.ResponseWriter, c apiCall) {
+			if n == 1 {
+				refuseAtRunCap(w, "2")
+				return
+			}
+			writeCompletion(w, c.sessionID, "answered after the server's wait")
+		}, state: lib.StateCompleted, requests: 2, minGap: 2 * time.Second},
+		{name: "Retry-After past the deadline", answer: func(_ int, w http.ResponseWriter, _ apiCall) {
+			refuseAtRunCap(w, "60")
+		}, mutate: func(cfg *Config) {
+			cfg.TaskDeadline = 5 * time.Second
+		}, state: lib.StateFailed, reason: rateLimited, requests: 1, within: 3 * time.Second},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, url := startServer(t)
+			var mu sync.Mutex
+			var at []time.Time
+			stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+				mu.Lock()
+				at = append(at, time.Now())
+				n := len(at)
+				mu.Unlock()
+				tc.answer(n, w, c)
+			})
+			startAPIBridge(t, url, stub, tc.mutate)
+			c := gatewayClient(t, url)
+			taskID := fmt.Sprintf("task-runcap-%d", i)
+			start := time.Now()
+			submitIn(t, c, taskID, "ctx-runcap", "run when a slot frees")
+			task := waitTerminal(t, c, taskID)
+			took := time.Since(start)
+			if task.State != tc.state {
+				t.Fatalf("state = %s (%v), want %s", task.State, task.FinalMessage, tc.state)
+			}
+			if tc.state == lib.StateFailed {
+				if reason := terminalReason(t, task); !strings.HasPrefix(reason, tc.reason) {
+					t.Fatalf("reason = %q, want prefix %q", reason, tc.reason)
+				}
+			}
+			calls := stub.seen()
+			if len(calls) != tc.requests {
+				t.Fatalf("requests = %d, want %d", len(calls), tc.requests)
+			}
+			for j, call := range calls {
+				if call.idempotency != taskID {
+					t.Errorf("request %d Idempotency-Key = %q, want the turn's key %q on every attempt", j, call.idempotency, taskID)
+				}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.minGap > 0 {
+				if gap := at[1].Sub(at[0]); gap < tc.minGap {
+					t.Fatalf("second request %s after the first, want at least %s", gap, tc.minGap)
+				}
+			}
+			if tc.within > 0 && took > tc.within {
+				t.Fatalf("terminal after %s, want within %s: a wait past the deadline is not started", took, tc.within)
+			}
+		})
+	}
+}
+
+// A cancel during the wait between two attempts ends the wait: the task ends
+// canceled, and no further request is sent.
+func TestAPI_CancelDuringARunCapWaitEndsIt(t *testing.T) {
+	_, url := startServer(t)
+	refused := make(chan struct{}, 1)
+	stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
+		// A wait inside the window and the deadline, and longer than the
+		// terminal wait below, so only the cancel can end it in time.
+		refuseAtRunCap(w, "30")
+		select {
+		case refused <- struct{}{}:
+		default:
+		}
+	})
+	startAPIBridge(t, url, stub, func(cfg *Config) {
+		cfg.APIRunCapRetry = time.Minute
+		cfg.TaskDeadline = 2 * time.Minute
+	})
+	c := gatewayClient(t, url)
+	origin := submitIn(t, c, "task-runcap-cancel", "ctx-runcap-cancel", "wait for a slot")
+	select {
+	case <-refused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request never reached the server")
+	}
+	publishCancel(t, c, origin)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCanceled || terminalReason(t, task) != "reason: canceled-by-request" {
+		t.Fatalf("state = %s reason = %q, want canceled-by-request", task.State, terminalReason(t, task))
+	}
+	if n := len(stub.seen()); n != 1 {
+		t.Fatalf("requests = %d, want 1: the cancel ended the wait before the next attempt", n)
 	}
 }
 

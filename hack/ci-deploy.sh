@@ -671,8 +671,10 @@ readonly BRIDGE_EXECUTOR_EXPECTED="api"
 # never approaches it, so the bound below catches a typo, not a sizing. Under
 # the api executor each worker's turn also counts against the pod's Hermes API
 # server cap, gateway.api_server.max_concurrent_runs (10 by default at the
-# pinned hermes-agent tag), which kanban card-completion wakes share; a turn
-# refused there ends `hermes-rate-limited`, infrastructure, not graded.
+# pinned hermes-agent tag), which kanban card-completion wakes share; the
+# bridge retries a turn refused there for up to five minutes
+# (DefaultAPIRunCapRetry in a2a/hermes-bridge/api.go), and one still refused
+# ends `hermes-rate-limited`, infrastructure, not graded.
 readonly EVAL_TASK_PARALLELISM_DEFAULT=4
 readonly BRIDGE_QUEUE_CAPACITY=1024
 # The TASKS consumer budget's terms, as the operator sizes it
