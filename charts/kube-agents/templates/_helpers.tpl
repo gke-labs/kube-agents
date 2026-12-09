@@ -1,3 +1,4 @@
+{{/* Developer notes for the defines in this file are in ../docs/helpers.md, keyed by define name: the comments were moved there so the chart Helm stores per release stays small (#8800). */}}
 {{/* doc: docs/helpers.md#kube-agentschart */}}
 {{- define "kube-agents.chart" -}}
 {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
@@ -2268,7 +2269,7 @@ true
   {{- /* */ -}}
   {{- $agentReplicas := include "kube-agents.replicaCount" (((.Values.platformAgent.deployment | default dict).availability | default dict).replicas) | int64 -}}
   {{- /* */ -}}
-  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" "a2aKvCompact" -}}
+  {{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aGateway" "a2aProvision" "a2aKvCompact" -}}
     {{- if not (hasKey $op $key) -}}
       {{- fail (printf "quota preflight: footprint.yaml has no operatorRendered.%s entry, so the A2A stack cannot be counted. Reinstall from an intact chart, or set quotaPreflight.enabled=false to skip the check." $key) -}}
     {{- end -}}

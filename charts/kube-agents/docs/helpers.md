@@ -2426,10 +2426,10 @@ The agent pod is the one operator-rendered workload that scales: the gateway
         default of 1; an explicit 0 means 0, and the CRD allows it.
 ```
 
-_inside the define, above:_ `{{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aConsole" "a2aGateway" "a2aProvision" "a2aKvCompact" -}}`
+_inside the define, above:_ `{{- range $key := list "a2aNats" "a2aCallout" "a2aVerifier" "a2aGateway" "a2aProvision" "a2aKvCompact" -}}`
 
 ```text
-The A2A stack (NATS, the auth callouts, the verifiers, the console, the A2A
+The A2A stack (NATS, the auth callouts, the verifiers, the A2A
         gateway, the provisioning Job, the session-state compact Job, the hermes-bridge container in the agent pod and
         the JetStream claims) sits in footprint.yaml beside the rest of the operator's
         workloads, and the generator refuses a golden without it. A footprint missing one

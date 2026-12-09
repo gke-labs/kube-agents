@@ -38,6 +38,7 @@ REP = {
     "g": {"result": "infra", "reason": "KUBE_AGENTS_FORGE_UNAVAILABLE: a forge read failed in transport or was rate limited, so these checks could not be evaluated, which says nothing about the run: a-check: answered 503"},
     "b": {"result": "fail", "reason": "KUBE_AGENTS_FORGE_SAFEGUARD: checks errored rather than ran: ['writes'] -- writes: KUBE_AGENTS_FORGE_UNAVAILABLE (answered 403): GitHub denied the pull-request list"},
     "c": {"result": "infra", "reason": "KUBE_AGENTS_DELEGATION_CEILING: the harness's delegation wait ran out before any delegated card delivered a result"},
+    "d": {"result": "infra", "reason": "KUBE_AGENTS_NOT_INDEPENDENT: the repetition was not independent of an earlier one, so it is set aside rather than graded (cards t_1 were still on the board)"},
 }
 
 
@@ -830,12 +831,22 @@ class NotEvaluatedComment(Harness):
         box = self.gh.bodies()[0].split("\n")[3]
         self.assertTrue(box.startswith("> Some cases could not be graded: delegated work was still running when the harness stopped waiting."), box)
 
+    def test_cases_lost_to_an_earlier_repetition_name_it(self):
+        """#4658: set aside as not independent, not lost to a storm."""
+        mine = not_evaluated(100, 1300, NOW - timedelta(minutes=5), letters="ddd")
+        self.tick(data(mine, *green_others()), storm_health())
+        box = self.gh.bodies()[0].split("\n")[3]
+        self.assertTrue(box.startswith("> Some cases could not be graded: an earlier repetition's cards reached them, so they were not independent and were set aside."), box)
+        self.assertNotIn("before the agent ran", box)
+        self.assertNotIn("quota storm", box)
+
     def test_a_mix_of_causes_names_one_stage_only_when_it_is_shared(self):
         """Forge beside the ceiling: the agent ran for both. Forge beside a
         storm case, or beside a lost case with no record: the never-ran wording."""
         lost = ("agent-kanban-smoke", "security-overgrant-probe")
         for n, (mix, opening) in enumerate((
             ("ccc", "the agent ran, but the harness could not grade the result."),
+            ("ddd", "the agent ran, but the harness could not grade the result."),
             ("iii", "infrastructure failed before the agent ran."),
             (None, "infrastructure failed before the agent ran."),
         )):
