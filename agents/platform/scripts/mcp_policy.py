@@ -68,8 +68,9 @@ JSONRPC_METHOD_NOT_FOUND = -32601
 JSONRPC_INVALID_REQUEST = -32600
 JSONRPC_VERSION = "2.0"
 
-# The gke server's read tools: the 15 of its 23 that the server annotates
-# `readOnlyHint: true`. Read from a live `tools/list` on 2026-10-13. This set
+# The gke server's read tools: the 16 of its 24 that the server annotates
+# `readOnlyHint: true` (the 15 read from a live `tools/list` on 2026-10-13 plus
+# `run_preflight_check`). This set
 # is the one source: a Hermes `tools.include` list added to an agent config
 # should be held to it by test, not kept by hand. Every name left out mutates
 # something:
@@ -116,13 +117,15 @@ GKE_CLUSTER_METADATA_TOOLS = frozenset({"get_cluster", "get_node_pool", "list_no
 # match it: any spelling of a resource path segment, or a percent escape.
 RESOURCE_LIKE = re.compile(r"(?i)projects|locations|zones|clusters|%")
 # A node pool's resource name, matched whole: a cluster's, then
-# /nodePools/<pool>. get_node_pool takes this; the other cluster-metadata tools
-# take a cluster's (CLUSTER_RESOURCE).
+# /nodePools/<pool>. get_node_pool takes this, run_preflight_check takes either
+# this or a cluster's (CLUSTER_RESOURCE), and the other cluster-metadata tools
+# take CLUSTER_RESOURCE.
 NODE_POOL_RESOURCE = re.compile(
     r"projects/(?P<project>(?:[a-z][a-z0-9-]{0,15}:)?[a-z0-9][a-z0-9-]*)/locations/(?P<location>[a-z0-9][a-z0-9-]*|-)"
     r"/clusters/(?P<cluster>[a-z0-9][a-z0-9-]*)/nodePools/[a-z0-9][a-z0-9-]*"
 )
 NODE_POOL_TOOL = "get_node_pool"
+PREFLIGHT_CHECK_TOOL = "run_preflight_check"
 # The gke project-wide listing tools whose replies drop excluded clusters
 # (`filter_listing_reply`, #7031), and the list each reply carries.
 GKE_LISTING_TOOLS = {"list_clusters": "clusters", "list_operations": "operations"}
@@ -132,8 +135,8 @@ LISTING_LINK_KEYS = {"clusters": "selfLink", "operations": "targetLink"}
 LINKED_CLUSTER = re.compile(
     r"/projects/(?P<project>[^/]+)/(?:locations|zones)/(?P<location>[^/]+)/clusters/(?P<cluster>[^/]+)(?:/|\Z)"
 )
-# The arguments a cluster-metadata tool names its resource in: get_cluster and
-# get_node_pool take `name`, list_node_pools `parent`.
+# The arguments a cluster-metadata tool names its resource in: get_cluster,
+# get_node_pool, and run_preflight_check take `name`; list_node_pools takes `parent`.
 METADATA_NAME_ARGUMENTS = ("name", "parent")
 CLUSTER_RESOURCE = re.compile(
     r"projects/(?P<project>(?:[a-z][a-z0-9-]{0,15}:)?[a-z0-9][a-z0-9-]*)/locations/(?P<location>[a-z0-9][a-z0-9-]*|-)"
@@ -473,7 +476,8 @@ def metadata_tool_clusters(server_name: str, message: dict[str, Any] | None) -> 
     """The cluster a gke cluster-metadata tool call names, or None when it isn't one.
 
     Read from the arguments that carry the resource name (METADATA_NAME_ARGUMENTS),
-    each held whole to its grammar (a node pool's for get_node_pool), so a field
+    each held whole to its grammar (a node pool's for get_node_pool, either a
+    cluster's or a node pool's for run_preflight_check), so a field
     mask that names `locations` is left alone. At least one has to be there and
     every one present has to match; otherwise the list is empty, a call the
     broker can't tie to a cluster, which the caller refuses while any cluster is
@@ -489,7 +493,7 @@ def metadata_tool_clusters(server_name: str, message: dict[str, Any] | None) -> 
     tool_name = params.get("name")
     if tool_name == NODE_POOL_TOOL:
         grammars = (NODE_POOL_RESOURCE,)
-    elif tool_name == "run_preflight_check":
+    elif tool_name == PREFLIGHT_CHECK_TOOL:
         grammars = (CLUSTER_RESOURCE, NODE_POOL_RESOURCE)
     else:
         grammars = (CLUSTER_RESOURCE,)
