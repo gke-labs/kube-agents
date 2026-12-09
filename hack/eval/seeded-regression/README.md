@@ -11,15 +11,31 @@ its hash is in [`pass-criteria.lock`](pass-criteria.lock).
 
 ```bash
 hack/eval/seeded-regression/run_test_a.sh --dry-run \
-  --runner-identity <account> --cache-reader <account>
+  --runner-identity <your account> --shadow-bucket <scratch bucket> --project <pool project>
 ```
 
 Drop `--dry-run` to run it. The run needs:
 
-- a pod on the Prow build cluster that can reach the in-cluster Boskos server;
-- the replay-lane job's Secret mounts and tools;
+- a pod on `build-kube-agents`, which reaches the in-cluster Boskos server and has the replay-lane
+  job's Secret mounts and tools;
+- `gcloud` in that pod logged in as `--runner-identity`, your own account, with
+  `auth/impersonate_service_account` unset. That account also reads `gs://kube-agents-replay-cache`
+  (`roles/storage.objectViewer`), writes the `--shadow-bucket` scratch bucket, and holds the
+  Cloud Build, Artifact Registry and host-cluster rights on the `--project` pool project;
 - this branch checked out clean;
-- a start at least 90 minutes before the fetch deadline, 2026-12-10T00:00Z.
+- a start that leaves the 4-hour run budget before the nightlies at 00:00Z, so between 00:00Z and
+  20:00Z, and at least 90 minutes before the fetch deadline.
+
+The script refuses `eval-baseline-recorder` and any other service account as the runner, the shared
+`kube-agents-replay-shadow` bucket, a gcloud account other than the runner, and any impersonation or
+token override.
+
+`--project` leases that one pool project. `boskosctl acquire` takes a type only, so the script
+calls Boskos's `/acquirebystate` with the project's name through `hack/boskos_pool.py`, the call
+`hack/fleet_reconcile.py` already uses. If the project is busy, it asks again every 30 seconds, at
+most 20 times, then gives up with nothing leased. Each try moves only the named project and only
+when it is free, so the script never takes and hands back another project. The heartbeat and the
+release still use `boskosctl`.
 
 The script calls the lane's own scripts in the Prow job's order: `ci-teardown`,
 `ci-connection-test`, `ci-deploy`, then `ci-eval-pr` with `EVAL_REPLAY_LANE=true`,
@@ -52,25 +68,44 @@ Run its tests with `python3 -m pytest hack/eval/seeded-regression`.
 - The agent pods (`platform-agent-*`) are snapshotted before and after `ci-eval-pr.sh`. A changed
   uid, restart count or image makes the run invalid.
 
-## Open questions
+## Who runs it, and where
 
-1. Which identity reads `gs://kube-agents-replay-cache`, and from where? One option is
-   `eval-baseline-recorder` from `build-kube-agents`/`test-pods`, which is also the only identity
-   that writes the default shadow bucket's `replay-lane/` folder. The other is Hang's VM account.
-   `ci-eval-pr.sh` fetches as gcloud's active account, so the script refuses a cache reader that
-   is not the runner.
-2. Does Talha's lease grant that access?
-3. Where should it run? Only the build cluster reaches Boskos and the Secret mounts.
-4. The review's pass-rule odds (96%, 81%, 51% and 7%) don't reproduce exactly. Enumerating the rule
-   as written gives 94.2%, 76.3%, 52.5% and 5.2%. The Fisher values, the floor and the fail-rule
-   power all match. `test_grade_test_a.py` records the computed values.
+Hang answered the three questions in the review:
+
+- **(a) Which identity reads the cache:** the runner's own account, not `eval-baseline-recorder`,
+  which is the replay cache's only writer and runs only code from `main`. The account needs
+  `roles/storage.objectViewer` on `gs://kube-agents-replay-cache` (Hang grants it), a scratch bucket
+  it can write (`--shadow-bucket`), and deploy rights on the leased pool project.
+- **(b) Does the lease grant access:** no. Boskos has no IAM, so a lease gives nothing on the
+  buckets or the project.
+- **(c) Where it runs:** a pod on `build-kube-agents`, the only place with the model key, bench
+  token and ledger keys mounted and the in-cluster Boskos address. `gcloud` there is logged in as
+  the runner, with no impersonation.
+
+The review also settled two things before a run:
+
+- The runner may hold deploy rights on only some pool projects, so `--project` names the one to
+  lease.
+- The run holds that project for about three hours and must not still be running at 00:00Z,
+  when the nightlies start. The script refuses a start within its 4-hour budget of 00:00Z: about
+  3 hours of lease, deploy and both arms, plus an hour for a slow build, a retry, the teardown and
+  the release.
+
+## Open question
+
+The review's pass-rule odds (96%, 81%, 51% and 7%) don't reproduce exactly. Enumerating the rule as
+written gives 94.2%, 76.3%, 52.5% and 5.2%. The Fisher values, the floor and the fail-rule power all
+match. `test_grade_test_a.py` records the computed values.
 
 ## The deadline and the fallback
 
 At the normalizer prefix `b730fa2094819d12`, the fetch takes every record in the 30-hour window.
 From 2026-12-10T00:00Z, the 12-10 night publishes records from a newer commit at the same prefix,
-so the script refuses to run past then. After that, re-cut the branch: cherry-pick the three branch
-commits onto the newest recording night's commit. `fetch_cache.py --print-commit` names that
-commit. Then update `RECORDING_COMMIT`, `EXPECTED_NORMALIZER_VERSION` and the deadline in
-`run_test_a.sh`, and `RECORDING_COMMIT` in `grade_test_a.py`. The criteria file and its hash stay
-the same.
+so the script refuses to run past then. The deadline is the 00:00Z after the recording night, which
+the script takes as the first 00:00Z after the recording commit's committer time: the nightly runs
+`main`'s head at 00:00Z. `--recording-night YYYY-MM-DD` overrides it. A commit that headed `main`
+for more than one night gets an earlier deadline than it needs, which only refuses sooner. After the
+deadline, re-cut the branch: cherry-pick the three branch commits onto the newest recording night's
+commit. `fetch_cache.py --print-commit` names that commit. Then update `RECORDING_COMMIT` and
+`EXPECTED_NORMALIZER_VERSION` in `run_test_a.sh`, and `RECORDING_COMMIT` in `grade_test_a.py`; the
+deadline follows from the commit. The criteria file and its hash stay the same.

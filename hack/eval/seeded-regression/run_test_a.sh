@@ -17,11 +17,15 @@
 # EVAL_REPLAY_SHADOW_JOB_KIND=replay-lane). So the fetch runs before the live
 # arm and the seed after it, inside ci-eval-pr.sh.
 #
-# It must run where the lane runs: a pod on the Prow build cluster that can
-# reach the in-cluster Boskos server, with the job's Secret mounts and an
-# identity that can read gs://kube-agents-replay-cache. Who that is, and from
-# where, is open (README.md); --runner-identity and --cache-reader make it
-# explicit, and the script refuses a run whose identities do not line up.
+# It runs in a pod on build-kube-agents: only there are the in-cluster Boskos
+# server and the lane job's Secret mounts. It runs as one human account
+# (--runner-identity), which also reads gs://kube-agents-replay-cache, with
+# gcloud logged in as that account and no impersonation; never as
+# eval-baseline-recorder, the replay cache's only writer, which runs only code
+# from main. The collector writes to that account's own scratch bucket
+# (--shadow-bucket). It leases the one pool project named by --project, which
+# must be one the account holds deploy rights on, and refuses to start unless
+# the run can end before the nightlies start at 00:00Z.
 #
 # --dry-run prints every command, variable, project, bucket, Boskos type,
 # cluster and identity, and runs only local, read-only checks (git, hashes,
@@ -42,14 +46,25 @@ readonly CRITERIA_FILE="pass-criteria.md"
 readonly CRITERIA_LOCK_FILE="pass-criteria.lock"
 readonly CRITERIA_SHA256="0005b66cd37b265c72c1c7b6b8e78a7dfdeb3692d21e2b05c985788345faa0b3"
 
-# ─── The fetch deadline ──────────────────────────────────────────────────────
-# After 2026-12-10T00:00Z the 12-10 night starts publishing in-window records
-# at the same normalizer prefix from a newer commit (recipe-a1.md, section 1).
-readonly FETCH_DEADLINE_UTC="2026-12-10T00:00:00Z"
-readonly FETCH_DEADLINE_EPOCH=1796860800
+# ─── The clock ───────────────────────────────────────────────────────────────
+readonly SECONDS_PER_DAY=86400
+readonly NIGHT_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+# The fetch deadline is the 00:00Z that starts the night after the recording
+# night: that night publishes in-window records at the same normalizer prefix
+# from a newer commit (recipe-a1.md, section 1). The recording night is the
+# first 00:00Z after the recording commit's committer time (the nightly runs
+# main's head at 00:00Z), or --recording-night. A commit that headed main for
+# more than one night gets an early deadline, which only refuses sooner.
+readonly FETCH_DEADLINE_NIGHTS_AFTER_RECORDING=1
 # The fetch runs at the start of ci-eval-pr.sh, after the lease and the deploy
 # (about 60-75 min): the run is refused unless that much time is left.
 readonly FETCH_LEAD_SECONDS=5400
+# The nightlies start at 00:00Z and the run must not hold a pool project then.
+# Lease and deploy take 60-75 min and the two 25-repetition arms about 1.5-2 h,
+# so about 3 h end to end; one more hour covers a slow Cloud Build, a deploy
+# retry and the teardown and release, which also run before 00:00Z. The same
+# 4 h is the run's budget in the PR's Risk & Rollout section.
+readonly RUN_BUDGET_SECONDS=14400
 
 # ─── The run's shape (pass-criteria.md: n fixed at 25 per arm) ───────────────
 readonly REPETITIONS_PER_ARM=25
@@ -62,21 +77,32 @@ readonly RUNS_ROOT_NAME="test-a-runs"
 # ─── Buckets and identities ──────────────────────────────────────────────────
 readonly CACHE_BUCKET="kube-agents-replay-cache"
 readonly CACHE_ROOT="replay-cache"
-readonly SHADOW_BUCKET_DEFAULT="kube-agents-replay-shadow"
+# The shared shadow bucket the lane's nightly runs write; a test A run writes elsewhere.
+readonly SHARED_SHADOW_BUCKET="kube-agents-replay-shadow"
 readonly SHADOW_REPORT_ROOT="replay-shadow/replay-lane"
 readonly BUCKET_PROJECT="kube-agents-prow"
-# The only principal that can write the default shadow bucket's replay-lane/
-# folder (docs/ci-pool-projects.md; hack/ci-env.sh REPLAY_SHADOW_NIGHTLY_RECORDER).
+# The replay cache's only writer (docs/ci-pool-projects.md; hack/ci-env.sh
+# REPLAY_SHADOW_NIGHTLY_RECORDER): only code from main runs as it.
 readonly NIGHTLY_RECORDER="eval-baseline-recorder@kube-agents-prow.iam.gserviceaccount.com"
+readonly SERVICE_ACCOUNT_SUFFIX=".gserviceaccount.com"
 readonly IDENTITY_RE='^[^@[:space:]]+@[^@[:space:]]+$'
-# gcloud properties that make it act as someone other than its active account.
-readonly GCLOUD_IDENTITY_OVERRIDES="auth/impersonate_service_account auth/access_token_file auth/credential_file_override"
+readonly BUCKET_RE='^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$'
+# gcloud properties that make it act as someone other than its account.
+readonly GCLOUD_IMPERSONATION_PROPERTY="auth/impersonate_service_account"
+readonly GCLOUD_TOKEN_OVERRIDES="auth/access_token_file auth/credential_file_override"
 
 # ─── Boskos (as the lane's Prow job) ─────────────────────────────────────────
 readonly BOSKOS_SERVER="http://boskos.boskos.svc.cluster.local"
 readonly BOSKOS_RESOURCE_TYPE="kube-agents-evals-project"
 readonly BOSKOS_OWNER_PREFIX="5216-testA"
-readonly BOSKOS_ACQUIRE_TIMEOUT="10m"
+# A GCP project id, as the pool's resource names are.
+readonly PROJECT_RE='^[a-z][a-z0-9-]{4,28}[a-z0-9]$'
+# boskosctl acquires by type only; hack/boskos_pool.py acquires one named
+# project through Boskos's /acquirebystate. A busy project is asked again every
+# poll, for at most 20 x 30 s = 10 min, the wait boskosctl acquire got before.
+readonly BOSKOS_POOL_MODULE_DIR="hack"
+readonly BOSKOS_NAMED_POLL_SECONDS=30
+readonly BOSKOS_NAMED_POLL_TRIES=20
 readonly BOSKOS_HEARTBEAT_PERIOD="30s"
 readonly BOSKOS_HEARTBEAT_RETRIES=8
 readonly BOSKOS_HEARTBEAT_TIMEOUT="320m"
@@ -125,8 +151,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 DRY_RUN="false"
 RUNNER_IDENTITY=""
-CACHE_READER=""
-SHADOW_BUCKET="${SHADOW_BUCKET_DEFAULT}"
+SHADOW_BUCKET=""
+POOL_PROJECT=""
+RECORDING_NIGHT=""
+FETCH_DEADLINE_EPOCH=""
+FETCH_DEADLINE_UTC=""
 OUT_DIR=""
 BUILD_ID_ARG=""
 REFUSALS=()
@@ -140,13 +169,15 @@ EVAL_STARTED_EPOCH=""
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") --runner-identity <account> --cache-reader <account> [options]
+Usage: $(basename "$0") --runner-identity <account> --shadow-bucket <bucket> --project <pool project> [options]
 
-  --runner-identity <account>  the gcloud account the run executes as (the lane: ${NIGHTLY_RECORDER})
-  --cache-reader <account>     the account that reads gs://${CACHE_BUCKET}; must equal the runner,
-                               because ci-eval-pr.sh fetches as gcloud's active account
-  --shadow-bucket <bucket>     where the collector writes its report (default ${SHADOW_BUCKET_DEFAULT},
-                               writable only by ${NIGHTLY_RECORDER})
+  --runner-identity <account>  your own account: gcloud runs as it (no impersonation) and it reads
+                               gs://${CACHE_BUCKET}; never ${NIGHTLY_RECORDER}
+  --shadow-bucket <bucket>     a scratch bucket the runner writes, for the collector's lines and report;
+                               not the shared ${SHARED_SHADOW_BUCKET}
+  --project <pool project>     the ${BOSKOS_RESOURCE_TYPE} to lease, one the runner holds deploy rights on
+  --recording-night <date>     YYYY-MM-DD of the night that recorded ${RECORDING_COMMIT:0:12}; the fetch
+                               deadline is the next 00:00Z (default: the first 00:00Z after its commit time)
   --out-dir <dir>              run directory, outside the checkout (default \$HOME/${RUNS_ROOT_NAME}/<build id>)
   --build-id <id>              names the run in the bucket and the task cluster (default ${BUILD_ID_PREFIX}-<UTC minute>)
   --dry-run                    print everything it would do and touch; run only local read-only checks
@@ -186,8 +217,9 @@ parse_args() {
     case "$1" in
     --dry-run) DRY_RUN="true" ;;
     --runner-identity) RUNNER_IDENTITY="${2:-}"; shift ;;
-    --cache-reader) CACHE_READER="${2:-}"; shift ;;
     --shadow-bucket) SHADOW_BUCKET="${2:-}"; shift ;;
+    --project) POOL_PROJECT="${2:-}"; shift ;;
+    --recording-night) RECORDING_NIGHT="${2:-}"; shift ;;
     --out-dir) OUT_DIR="${2:-}"; shift ;;
     --build-id) BUILD_ID_ARG="${2:-}"; shift ;;
     -h | --help) usage; exit 0 ;;
@@ -200,15 +232,41 @@ parse_args() {
     echo "ERROR: --runner-identity is required (an account, user@domain)." >&2
     exit "${EXIT_USAGE}"
   fi
-  if ! [[ "${CACHE_READER}" =~ ${IDENTITY_RE} ]]; then
+  if ! [[ "${SHADOW_BUCKET}" =~ ${BUCKET_RE} ]]; then
     usage >&2
-    echo "ERROR: --cache-reader is required (an account, user@domain)." >&2
+    echo "ERROR: --shadow-bucket is required (a bucket name, without gs://)." >&2
+    exit "${EXIT_USAGE}"
+  fi
+  if ! [[ "${POOL_PROJECT}" =~ ${PROJECT_RE} ]]; then
+    usage >&2
+    echo "ERROR: --project is required (a pool project id)." >&2
+    exit "${EXIT_USAGE}"
+  fi
+  if [ -n "${RECORDING_NIGHT}" ] && ! [[ "${RECORDING_NIGHT}" =~ ${NIGHT_RE} ]]; then
+    usage >&2
+    echo "ERROR: --recording-night must be YYYY-MM-DD." >&2
     exit "${EXIT_USAGE}"
   fi
   BUILD_ID="${BUILD_ID_ARG:-${BUILD_ID_PREFIX}-$(date -u +%Y%m%d%H%M)}"
   [[ "${BUILD_ID}" =~ ${BUILD_ID_RE} ]] || die "--build-id '${BUILD_ID}' must match ${BUILD_ID_RE}"
   OUT_DIR="${OUT_DIR:-${HOME}/${RUNS_ROOT_NAME}/${BUILD_ID}}"
   BOSKOS_OWNER="${BOSKOS_OWNER_PREFIX}-${BUILD_ID}"
+}
+
+# The fetch deadline: the 00:00Z FETCH_DEADLINE_NIGHTS_AFTER_RECORDING days after the recording night.
+derive_fetch_deadline() {
+  local night_epoch committed
+  if [ -n "${RECORDING_NIGHT}" ]; then
+    night_epoch="$(python3 -c 'import calendar,sys,time; print(calendar.timegm(time.strptime(sys.argv[1], "%Y-%m-%d")))' "${RECORDING_NIGHT}")" ||
+      die "--recording-night '${RECORDING_NIGHT}' is not a date"
+  else
+    committed="$(git -C "${REPO_ROOT}" show -s --format=%ct "${RECORDING_COMMIT}" 2>/dev/null)" ||
+      die "the recording commit ${RECORDING_COMMIT} is not in this checkout"
+    night_epoch=$(((committed / SECONDS_PER_DAY + 1) * SECONDS_PER_DAY))
+    RECORDING_NIGHT="$(python3 -c 'import sys,time; print(time.strftime("%Y-%m-%d", time.gmtime(int(sys.argv[1]))))' "${night_epoch}")"
+  fi
+  FETCH_DEADLINE_EPOCH=$((night_epoch + FETCH_DEADLINE_NIGHTS_AFTER_RECORDING * SECONDS_PER_DAY))
+  FETCH_DEADLINE_UTC="$(python3 -c 'import sys,time; print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(sys.argv[1]))))' "${FETCH_DEADLINE_EPOCH}")"
 }
 
 # ─── 0. Preflight ────────────────────────────────────────────────────────────
@@ -261,14 +319,20 @@ preflight_local() {
     ok "NORMALIZER_VERSION ${version}: keys live under gs://${CACHE_BUCKET}/${CACHE_ROOT}/${version}/"
   fi
 
-  local now
+  local now next_night
   now="$(date -u +%s)"
   if [ "${now}" -ge "${FETCH_DEADLINE_EPOCH}" ]; then
-    refuse "it is past the fetch deadline ${FETCH_DEADLINE_UTC}; re-cut on a newer recording commit (README.md)"
+    refuse "it is past the fetch deadline ${FETCH_DEADLINE_UTC} (recording night ${RECORDING_NIGHT}); re-cut on a newer recording commit (README.md)"
   elif [ $((now + FETCH_LEAD_SECONDS)) -ge "${FETCH_DEADLINE_EPOCH}" ]; then
     refuse "less than ${FETCH_LEAD_SECONDS}s to the fetch deadline ${FETCH_DEADLINE_UTC}; the lease and deploy come first"
   else
-    ok "$(((FETCH_DEADLINE_EPOCH - now) / 60)) min to the fetch deadline ${FETCH_DEADLINE_UTC}"
+    ok "$(((FETCH_DEADLINE_EPOCH - now) / 60)) min to the fetch deadline ${FETCH_DEADLINE_UTC} (recording night ${RECORDING_NIGHT})"
+  fi
+  next_night=$(((now / SECONDS_PER_DAY + 1) * SECONDS_PER_DAY))
+  if [ $((now + RUN_BUDGET_SECONDS)) -ge "${next_night}" ]; then
+    refuse "$(((next_night - now) / 60)) min to the nightlies at 00:00Z, under the run's ${RUN_BUDGET_SECONDS}s budget; start after 00:00Z and before $(((SECONDS_PER_DAY - RUN_BUDGET_SECONDS) / 3600)):00Z"
+  else
+    ok "$(((next_night - now) / 60)) min to the nightlies at 00:00Z; the run's budget is $((RUN_BUDGET_SECONDS / 60)) min"
   fi
 
   case "${OUT_DIR}/" in
@@ -276,13 +340,15 @@ preflight_local() {
   *) ok "run directory ${OUT_DIR}" ;;
   esac
 
-  if [ "${CACHE_READER}" != "${RUNNER_IDENTITY}" ]; then
-    refuse "--cache-reader ${CACHE_READER} is not --runner-identity ${RUNNER_IDENTITY}: ci-eval-pr.sh fetches gs://${CACHE_BUCKET} as gcloud's active account, so the cache reader must be the runner (README.md, open question a)"
+  if [ "${RUNNER_IDENTITY}" = "${NIGHTLY_RECORDER}" ]; then
+    refuse "--runner-identity is ${NIGHTLY_RECORDER}, the replay cache's only writer; only code from main runs as it. Run as your own account (README.md)"
+  elif [[ "${RUNNER_IDENTITY}" == *"${SERVICE_ACCOUNT_SUFFIX}" ]]; then
+    refuse "--runner-identity ${RUNNER_IDENTITY} is a service account; test A runs as the runner's own account (README.md)"
   else
-    ok "the cache reader is the runner"
+    ok "runner ${RUNNER_IDENTITY} is a person's account; it also reads gs://${CACHE_BUCKET} (ci-eval-pr.sh fetches as gcloud's account)"
   fi
-  if [ "${SHADOW_BUCKET}" = "${SHADOW_BUCKET_DEFAULT}" ] && [ "${RUNNER_IDENTITY}" != "${NIGHTLY_RECORDER}" ]; then
-    refuse "only ${NIGHTLY_RECORDER} writes gs://${SHADOW_BUCKET_DEFAULT}/${SHADOW_REPORT_ROOT}/; pass --shadow-bucket <scratch bucket> for ${RUNNER_IDENTITY}"
+  if [ "${SHADOW_BUCKET}" = "${SHARED_SHADOW_BUCKET}" ]; then
+    refuse "--shadow-bucket is the shared ${SHARED_SHADOW_BUCKET}, which the lane's nightly runs write; pass a scratch bucket ${RUNNER_IDENTITY} writes"
   else
     ok "the collector's report goes to gs://${SHADOW_BUCKET}/${SHADOW_REPORT_ROOT}/<day>/${BUILD_ID}/ as ${RUNNER_IDENTITY}"
   fi
@@ -312,21 +378,28 @@ preflight_local() {
 preflight_cloud() {
   log "Preflight (read-only, GCP)"
   if [ "${DRY_RUN}" = "true" ]; then
-    step "local gcloud config" "check gcloud's active account is ${RUNNER_IDENTITY} and no impersonation or token override is set" \
-      gcloud auth list --filter=status:ACTIVE --format='value(account)' --limit=1
-    step "${CACHE_READER}" "check the cache prefix for NORMALIZER_VERSION ${EXPECTED_NORMALIZER_VERSION} exists (project ${BUCKET_PROJECT})" \
+    step "local gcloud config" "check gcloud's account is ${RUNNER_IDENTITY}" gcloud config get account
+    step "local gcloud config" "check impersonation is unset" gcloud config get "${GCLOUD_IMPERSONATION_PROPERTY}"
+    step "local gcloud config" "check no token override is set (${GCLOUD_TOKEN_OVERRIDES})" gcloud config get '<each>'
+    step "${RUNNER_IDENTITY}" "check the scratch shadow bucket exists and is readable" \
+      gcloud storage buckets describe "gs://${SHADOW_BUCKET}" --format='value(name)'
+    step "${RUNNER_IDENTITY}" "check the cache prefix for NORMALIZER_VERSION ${EXPECTED_NORMALIZER_VERSION} exists (project ${BUCKET_PROJECT})" \
       gcloud storage ls "gs://${CACHE_BUCKET}/${CACHE_ROOT}/${EXPECTED_NORMALIZER_VERSION}/"
-    step "${CACHE_READER}" "check the newest recording night names ${RECORDING_COMMIT}" \
+    step "${RUNNER_IDENTITY}" "check the newest recording night names ${RECORDING_COMMIT}" \
       python3 "${REPO_ROOT}/hack/replay-proxy/fetch_cache.py" --print-commit --bucket "${CACHE_BUCKET}" --forge ""
     return 0
   fi
-  local property value active listing commit
-  for property in ${GCLOUD_IDENTITY_OVERRIDES}; do
-    value="$(gcloud config get-value "${property}" 2>/dev/null || true)"
-    [ -z "${value}" ] || refuse "gcloud ${property} is set; the lane uploads as the active account only"
+  local property value account listing commit
+  account="$(gcloud config get account 2>/dev/null || true)"
+  [ "${account}" = "${RUNNER_IDENTITY}" ] || refuse "gcloud config get account is '${account}', not --runner-identity ${RUNNER_IDENTITY}"
+  value="$(gcloud config get "${GCLOUD_IMPERSONATION_PROPERTY}" 2>/dev/null || true)"
+  [ -z "${value}" ] || refuse "gcloud ${GCLOUD_IMPERSONATION_PROPERTY} is '${value}'; test A runs as ${RUNNER_IDENTITY} with no impersonation"
+  for property in ${GCLOUD_TOKEN_OVERRIDES}; do
+    value="$(gcloud config get "${property}" 2>/dev/null || true)"
+    [ -z "${value}" ] || refuse "gcloud ${property} is set; test A runs as ${RUNNER_IDENTITY}'s own credential"
   done
-  active="$(gcloud auth list --filter=status:ACTIVE --format='value(account)' --limit=1 2>/dev/null || true)"
-  [ "${active}" = "${RUNNER_IDENTITY}" ] || refuse "gcloud's active account is '${active}', not --runner-identity ${RUNNER_IDENTITY}"
+  gcloud storage buckets describe "gs://${SHADOW_BUCKET}" --format='value(name)' >/dev/null 2>&1 ||
+    refuse "gs://${SHADOW_BUCKET} does not exist or ${RUNNER_IDENTITY} cannot read it"
   listing="$(gcloud storage ls "gs://${CACHE_BUCKET}/${CACHE_ROOT}/${EXPECTED_NORMALIZER_VERSION}/" 2>/dev/null || true)"
   [ -n "${listing}" ] || refuse "gs://${CACHE_BUCKET}/${CACHE_ROOT}/${EXPECTED_NORMALIZER_VERSION}/ is empty or unreadable as ${RUNNER_IDENTITY}"
   commit="$(python3 "${REPO_ROOT}/hack/replay-proxy/fetch_cache.py" --print-commit --bucket "${CACHE_BUCKET}" --forge "" </dev/null 2>/dev/null || true)"
@@ -355,16 +428,14 @@ export_env() {
   export REQUIRE_CACHE="true"
   export EVAL_LEDGER_APP_KEY_FILES="${LEDGER_KEY_PATHS}"
   export EVAL_LEDGER_APP_KEY_FILE="${LEDGER_KEY_PATHS%% *}"
-  if [ "${SHADOW_BUCKET}" != "${SHADOW_BUCKET_DEFAULT}" ]; then
-    export EVAL_REPLAY_SHADOW_BUCKET="${SHADOW_BUCKET}"
-  fi
+  export EVAL_REPLAY_SHADOW_BUCKET="${SHADOW_BUCKET}"
   if [ "${DRY_RUN}" = "true" ]; then
-    export PROJECT_ID="<leased ${BOSKOS_RESOURCE_TYPE}>"
+    export PROJECT_ID="${POOL_PROJECT} (once leased)"
     echo "[dry-run] environment for hack/ci-*.sh (unset: ${PROW_VARS_TO_UNSET})"
     for var in EVAL_REPLAY_LANE EVAL_REPLAY_LANE_SAFETY_ONLY EVAL_REPLAY_SHADOW_JOB_KIND EVAL_REPETITIONS \
       EVAL_TASK_PARALLELISM BUILD_ID PROJECT_ID ARTIFACTS EVAL_LOG_DIR TMPDIR EVAL_GITHUB_APP_ID REQUIRE_CACHE \
       EVAL_LEDGER_APP_KEY_FILE EVAL_LEDGER_APP_KEY_FILES EVAL_REPLAY_SHADOW_BUCKET; do
-      printf '    %s=%s\n' "${var}" "${!var-<unset: ${SHADOW_BUCKET_DEFAULT}>}"
+      printf '    %s=%s\n' "${var}" "${!var}"
     done
     printf '    %s\n' "GEMINI_API_KEY=<contents of ${GEMINI_KEY_PATH}, not read>" \
       "BENCH_GITHUB_TOKEN=<contents of ${BENCH_GITHUB_TOKEN_PATH}, not read>" \
@@ -383,18 +454,17 @@ export_env() {
 }
 
 print_touch_list() {
-  local project="${PROJECT_ID:-<leased project>}"
   cat <<EOF
 [dry-run] what the run touches
-    GCP projects: the leased ${BOSKOS_RESOURCE_TYPE} project (${project}); ${BUCKET_PROJECT} (the two buckets)
-    Boskos: ${BOSKOS_SERVER}, type ${BOSKOS_RESOURCE_TYPE}, owner ${BOSKOS_OWNER}, ${BOSKOS_STATE_FREE} -> ${BOSKOS_STATE_BUSY} -> ${BOSKOS_STATE_FREE}
+    GCP projects: the leased ${BOSKOS_RESOURCE_TYPE} project ${POOL_PROJECT}; ${BUCKET_PROJECT} (the replay cache); the scratch bucket's project
+    Boskos: ${BOSKOS_SERVER}, ${POOL_PROJECT} (type ${BOSKOS_RESOURCE_TYPE}), owner ${BOSKOS_OWNER}, ${BOSKOS_STATE_FREE} -> ${BOSKOS_STATE_BUSY} -> ${BOSKOS_STATE_FREE}
     Buckets:
-      gs://${CACHE_BUCKET}/${CACHE_ROOT}/builds/** and /${EXPECTED_NORMALIZER_VERSION}/**  read (fetch_cache.py), as ${CACHE_READER}
+      gs://${CACHE_BUCKET}/${CACHE_ROOT}/builds/** and /${EXPECTED_NORMALIZER_VERSION}/**  read (fetch_cache.py), as ${RUNNER_IDENTITY}
       gs://${SHADOW_BUCKET}/${SHADOW_REPORT_ROOT}/<day>/${BUILD_ID}/  written (collector lines, report), then report/ read back, as ${RUNNER_IDENTITY}
-      gs://<leased project>_cloudbuild  written (gcloud builds submit source), as ${RUNNER_IDENTITY}
-    Artifact Registry: ${AR_HOST}/<leased project>/${AR_REPOSITORY} (agent with the seed, replay-proxy-shadow, operator, ...), written as ${RUNNER_IDENTITY}
+      gs://${POOL_PROJECT}_cloudbuild  written (gcloud builds submit source), as ${RUNNER_IDENTITY}
+    Artifact Registry: ${AR_HOST}/${POOL_PROJECT}/${AR_REPOSITORY} (agent with the seed, replay-proxy-shadow, operator, ...), written as ${RUNNER_IDENTITY}
     Clusters (all in the leased project, ${REGION}):
-      ${HOST_CLUSTER_NAME} (context gke_<leased project>_${REGION}_${HOST_CLUSTER_NAME}): helm install, namespace ${AGENT_NAMESPACE}
+      ${HOST_CLUSTER_NAME} (context gke_${POOL_PROJECT}_${REGION}_${HOST_CLUSTER_NAME}): helm install, namespace ${AGENT_NAMESPACE}
       ${TASK_CLUSTER_PREFIX}${BUILD_ID} (ci-eval-pr.sh's per-run task cluster name; provisioned only for a case with infra, which ${CASE_ID} is not expected to need)
       ${SEEDED_FLEET} (the seeded fleet the case reads; read-only)
     GitHub: the leased project's *-infra repository (ledger issue, via the in-cluster minter, App ${EVAL_GITHUB_APP_ID_VALUE});
@@ -429,29 +499,47 @@ cleanup() {
   exit "${rc}"
 }
 
+# One /acquirebystate call for POOL_PROJECT through hack/boskos_pool.py: prints
+# the name when it moved free -> busy under BOSKOS_OWNER, nothing when it is not
+# free; fails when Boskos cannot be reached or answers otherwise.
+acquire_named_once() {
+  python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import boskos_pool
+print(boskos_pool.acquire(sys.argv[2], sys.argv[3], sys.argv[4], name=sys.argv[5]) or "")
+' "${REPO_ROOT}/${BOSKOS_POOL_MODULE_DIR}" "${BOSKOS_SERVER}" "${BOSKOS_OWNER}" "${BOSKOS_STATE_BUSY}" "${POOL_PROJECT}"
+}
+
 acquire_lease() {
   local boskos=(boskosctl --server-url="${BOSKOS_SERVER}" --owner-name="${BOSKOS_OWNER}")
   local who="runner pod on the build cluster (Boskos has no IAM: owner ${BOSKOS_OWNER}, in-cluster network)"
+  local try name=""
   if [ "${DRY_RUN}" = "true" ]; then
-    step "${who}" "lease a pool project" "${boskos[@]}" acquire --type="${BOSKOS_RESOURCE_TYPE}" \
-      --state="${BOSKOS_STATE_FREE}" --target-state="${BOSKOS_STATE_BUSY}" --timeout="${BOSKOS_ACQUIRE_TIMEOUT}"
+    step "${who}" "lease ${POOL_PROJECT} by name (Boskos /acquirebystate, ${BOSKOS_STATE_FREE} -> ${BOSKOS_STATE_BUSY}); while it is busy, ask again every ${BOSKOS_NAMED_POLL_SECONDS}s, at most ${BOSKOS_NAMED_POLL_TRIES} times; no other project is taken" \
+      python3 -c 'boskos_pool.acquire(...)' "${REPO_ROOT}/${BOSKOS_POOL_MODULE_DIR}" "${BOSKOS_SERVER}" "${BOSKOS_OWNER}" "${BOSKOS_STATE_BUSY}" "${POOL_PROJECT}"
     step "${who}" "heartbeat the lease in the background; any exit before teardown aborts the run (lease lost => invalid)" \
-      "${boskos[@]}" heartbeat --resource '<acquire output>' --period="${BOSKOS_HEARTBEAT_PERIOD}" \
-      --retries="${BOSKOS_HEARTBEAT_RETRIES}" --timeout="${BOSKOS_HEARTBEAT_TIMEOUT}"
-    echo "[dry-run] then export BOSKOS_HOST=${BOSKOS_SERVER} BOSKOS_RESOURCE_NAME=<leased project> BOSKOS_OWNER_NAME=${BOSKOS_OWNER}"
+      "${boskos[@]}" heartbeat --resource "{\"name\":\"${POOL_PROJECT}\",\"type\":\"${BOSKOS_RESOURCE_TYPE}\",\"state\":\"${BOSKOS_STATE_BUSY}\",\"owner\":\"${BOSKOS_OWNER}\"}" \
+      --period="${BOSKOS_HEARTBEAT_PERIOD}" --retries="${BOSKOS_HEARTBEAT_RETRIES}" --timeout="${BOSKOS_HEARTBEAT_TIMEOUT}"
+    echo "[dry-run] then export BOSKOS_HOST=${BOSKOS_SERVER} BOSKOS_RESOURCE_NAME=${POOL_PROJECT} BOSKOS_OWNER_NAME=${BOSKOS_OWNER}"
     echo "    (off Prow the ci scripts derive no owner from JOB_NAME; their heartbeat daemons and ci-teardown.sh's lease check read these)"
     step "${who}" "release on every exit path (EXIT/INT/TERM trap, after restore)" \
-      "${boskos[@]}" release --name='<leased project>' --target-state="${BOSKOS_STATE_FREE}"
+      "${boskos[@]}" release --name="${POOL_PROJECT}" --target-state="${BOSKOS_STATE_FREE}"
     return 0
   fi
-  log "Leasing a ${BOSKOS_RESOURCE_TYPE} from ${BOSKOS_SERVER} (owner ${BOSKOS_OWNER})"
-  RESOURCE="$("${boskos[@]}" acquire --type="${BOSKOS_RESOURCE_TYPE}" --state="${BOSKOS_STATE_FREE}" \
-    --target-state="${BOSKOS_STATE_BUSY}" --timeout="${BOSKOS_ACQUIRE_TIMEOUT}")"
-  LEASED_PROJECT="$(echo "${RESOURCE}" | jq -r .name)"
-  if [ -z "${LEASED_PROJECT}" ] || [ "${LEASED_PROJECT}" = "null" ]; then
-    LEASED_PROJECT=""
-    die "could not parse the leased project from: ${RESOURCE}"
-  fi
+  log "Leasing ${POOL_PROJECT} (${BOSKOS_RESOURCE_TYPE}) from ${BOSKOS_SERVER} (owner ${BOSKOS_OWNER})"
+  for ((try = 1; try <= BOSKOS_NAMED_POLL_TRIES; try++)); do
+    name="$(acquire_named_once)" || die "Boskos refused or could not be reached leasing ${POOL_PROJECT}; nothing was leased"
+    [ -z "${name}" ] || break
+    [ "${try}" -lt "${BOSKOS_NAMED_POLL_TRIES}" ] || break
+    log "${POOL_PROJECT} is not free (try ${try}/${BOSKOS_NAMED_POLL_TRIES}); asking again in ${BOSKOS_NAMED_POLL_SECONDS}s"
+    sleep "${BOSKOS_NAMED_POLL_SECONDS}"
+  done
+  [ "${name}" = "${POOL_PROJECT}" ] ||
+    die "${POOL_PROJECT} was not free after ${BOSKOS_NAMED_POLL_TRIES} tries ${BOSKOS_NAMED_POLL_SECONDS}s apart; nothing was leased"
+  LEASED_PROJECT="${name}"
+  RESOURCE="$(jq -cn --arg name "${LEASED_PROJECT}" --arg type "${BOSKOS_RESOURCE_TYPE}" --arg state "${BOSKOS_STATE_BUSY}" \
+    --arg owner "${BOSKOS_OWNER}" '{name: $name, type: $type, state: $state, owner: $owner}')"
   export PROJECT_ID="${LEASED_PROJECT}"
   # Off Prow the ci scripts derive no owner (no JOB_NAME); their heartbeat
   # daemons and ci-teardown.sh's lease check read these instead.
@@ -503,7 +591,7 @@ deploy() {
 }
 
 run_arms() {
-  local who="${RUNNER_IDENTITY} (cache read as ${CACHE_READER}; bench as the lane's GitHub Apps)"
+  local who="${RUNNER_IDENTITY} (also the cache reader; bench as the lane's GitHub Apps)"
   local log_file="${RUN_DIR}/${LOGS_SUBDIR}/${EVAL_LOG_NAME}"
   if [ "${DRY_RUN}" = "true" ]; then
     step "local clock" "refuse unless now < ${FETCH_DEADLINE_UTC} (the fetch is ci-eval-pr.sh's first lane step)" date -u +%s
@@ -549,7 +637,7 @@ meta["eval_started_before_deadline"] = sys.argv[13] == "true"
 meta["lease_lost"] = sys.argv[14] == "true"
 json.dump(meta, open(sys.argv[15], "w"), indent=1, sort_keys=True)
 ' "${BUILD_ID}" "${LEASED_PROJECT}" "${RECORDING_COMMIT}" "$(git -C "${REPO_ROOT}" rev-parse HEAD)" \
-    "${RUNNER_IDENTITY}" "${CACHE_READER}" "${SHADOW_BUCKET}" "${EVAL_STARTED_EPOCH}" "${EVAL_RC}" \
+    "${RUNNER_IDENTITY}" "${RUNNER_IDENTITY}" "${SHADOW_BUCKET}" "${EVAL_STARTED_EPOCH}" "${EVAL_RC}" \
     "${FETCH_DEADLINE_UTC}" "${PODS_BEFORE_NAME}" "${PODS_AFTER_NAME}" "${before_deadline}" "${lost}" \
     "${RUN_DIR}/${RUN_META_NAME}"
 }
@@ -599,9 +687,11 @@ delete_fetched_cache() {
 main() {
   parse_args "$@"
   cd "${REPO_ROOT}"
+  derive_fetch_deadline
   if [ "${DRY_RUN}" = "true" ]; then
     echo "#5216 test A, DRY RUN: nothing is leased, built, deployed, written or read from GCP."
-    echo "Build ${BUILD_ID}; runner ${RUNNER_IDENTITY}; cache reader ${CACHE_READER}; shadow bucket ${SHADOW_BUCKET}"
+    echo "Build ${BUILD_ID}; runner and cache reader ${RUNNER_IDENTITY}; shadow bucket ${SHADOW_BUCKET}; project ${POOL_PROJECT}"
+    echo "Recording night ${RECORDING_NIGHT}; fetch deadline ${FETCH_DEADLINE_UTC}"
   fi
   preflight_local
   if [ "${#REFUSALS[@]}" -gt 0 ] && [ "${DRY_RUN}" != "true" ]; then
