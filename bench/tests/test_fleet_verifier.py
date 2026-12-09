@@ -2730,10 +2730,15 @@ def test_the_surge_quota_preference_bills_the_fleet_project_after_enabling_its_a
     assert block, alias.group(1)
     for setting in (r"project\s*=\s*var\.project_id", r"billing_project\s*=\s*var\.project_id", r"user_project_override\s*=\s*true"):
         assert re.search(rf"^\s*{setting}\s*$", block.group(0), re.M), (setting, block.group(0))
-    service = re.search(r'resource "google_project_service" "(\w+)" \{([^}]*)\}', body)
-    assert service and re.search(r'^\s*service\s*=\s*"cloudquotas\.googleapis\.com"\s*$', service.group(2), re.M), (
-        "the stack does not enable the Cloud Quotas API"
+    service = next(
+        (
+            m
+            for m in re.finditer(r'resource "google_project_service" "(\w+)" \{([^}]*)\}', body)
+            if re.search(r'^\s*service\s*=\s*"cloudquotas\.googleapis\.com"\s*$', m.group(2), re.M)
+        ),
+        None,
     )
+    assert service, "the stack does not enable the Cloud Quotas API"
     assert re.search(r"^\s*project\s*=\s*var\.project_id\s*$", service.group(2), re.M), service.group(2)
     depends = re.search(r"^\s*depends_on\s*=\s*\[([^\]]*)\]", pref, re.M)
     assert depends and f"google_project_service.{service.group(1)}" in [d.strip() for d in depends.group(1).split(",")], pref

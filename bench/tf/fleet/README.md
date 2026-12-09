@@ -211,8 +211,6 @@ lists per region (128 in us-central1 on the dev project it was read on):
       --project=<project> --service=compute.googleapis.com \
       --quota-id=T2D-CPUS-per-project-region --preferred-value=<limit>
 
-(with the preference's own name in place of this stack's where it was adopted under another).
-
 A project holds one preference per quota and region, so an apply fails with a 400 ("Quota
 Preference with dimension '{}' already exist") when the project already has a T2D preference in
 the region: one this stack made, from a state that no longer holds it, or one someone requested
@@ -223,6 +221,9 @@ edit of `name` to the existing one plus the import was seen to plan an in-place 
 
     tofu import google_cloud_quotas_quota_preference.surge_quota_t2d \
       projects/<project>/locations/global/quotaPreferences/compute_googleapis_com-T2D-CPUS-per-project-region_<region>
+
+An adopted preference keeps its own name: use it in place of this stack's in the restore command
+above.
 
 Another fixture that requires specific recovery is `stalled-controller` (`inventory-api` on
 `seeded-a`). The defect is a missing ConfigMap (`inventory-flags`) resolved at container

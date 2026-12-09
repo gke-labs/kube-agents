@@ -622,7 +622,22 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, 
 # serviceUsageAdmin only for the surge-quota fixture's Cloud Quotas enable
 # (bench/tf/fleet/defects-b.tf); its billing-project calls need
 # serviceusage.services.use, which serviceUsageConsumer grants.
-FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
+FLEET_RECONCILER_ROLE_ADMIN = "roles/iam.roleAdmin"
+FLEET_RECONCILER_SERVICE_USAGE_ADMIN = "roles/serviceusage.serviceUsageAdmin"
+FLEET_RECONCILER_BACKFILL_ROLES = frozenset({FLEET_RECONCILER_ROLE_ADMIN, FLEET_RECONCILER_SERVICE_USAGE_ADMIN})
+def _sentence_case(text: str) -> str:
+    """Upper-case the first letter only (str.capitalize lowers the rest)."""
+    return text[:1].upper() + text[1:]
+
+
+# What each backfill role's absence stops, worded per role for the message.
+FLEET_RECONCILER_BACKFILL_EFFECTS = {
+    FLEET_RECONCILER_SERVICE_USAGE_ADMIN: (
+        "its requirements backfill cannot enable a required API here, and the fleet's own "
+        "Cloud Quotas enable fails where that API is off"
+    ),
+    FLEET_RECONCILER_ROLE_ADMIN: "its requirements backfill cannot create the calendar-mode advice role here",
+}
 FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
 # The surge-quota fixture's quota preference (bench/tf/fleet/defects-b.tf)
@@ -2112,8 +2127,7 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                     f"The seeded-fleet reconciler ({FLEET_RECONCILER_MEMBER.split(':', 1)[1]}) is missing "
                     f"{len(reconciler_missing)} role(s) on {project_id}: {', '.join(sorted(reconciler_missing))}. "
                     + (
-                        "Its requirements backfill cannot enable a required API or create the calendar-mode advice role here, "
-                        "and without serviceUsageAdmin the fleet's own Cloud Quotas enable fails where that API is off; "
+                        _sentence_case("; ".join(FLEET_RECONCILER_BACKFILL_EFFECTS[role] for role in sorted(reconciler_missing))) + "; "
                         if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ROLES
                         else "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
                     )

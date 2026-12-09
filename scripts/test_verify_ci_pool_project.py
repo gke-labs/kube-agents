@@ -4578,6 +4578,23 @@ class IamGrantsTest(unittest.TestCase):
         self.assertRegex(module, r'title\s*=\s*"%s"' % re.escape(checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE))
         self.assertIn(f'--title="{checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE}"', page)
 
+    def test_one_missing_backfill_role_names_only_its_own_effect(self):
+        """Each backfill role's absence is worded on its own, so a project
+        missing only iam.roleAdmin is not told it cannot enable an API."""
+        with mock.patch.object(checker, "run_cmd") as run:
+            run.side_effect = [
+                _ok(self._wi_policy("kube-agents-evals-3")),
+                _ok(self._litellm_wi_policy("kube-agents-evals-3")),
+                _ok(self._project_policy(reconciler_roles=checker.FLEET_RECONCILER_ROLES - {checker.FLEET_RECONCILER_ROLE_ADMIN})),
+                _ok(self._fleet_reader_policy()),
+                _ok(_calendar_role()),
+            ]
+            result = checker.check_iam_and_service_accounts("kube-agents-evals-3", "123456")
+        (named,) = [d for d in result.details if "seeded-fleet reconciler" in d]
+        self.assertIn("cannot create the calendar-mode advice role", named)
+        self.assertNotIn("enable a required API", named)
+        self.assertNotIn("Cloud Quotas", named)
+
     def test_a_missing_backfill_role_does_not_say_the_fleet_apply_fails(self):
         """The two roles the reconciler holds for its requirements backfill:
         without them the backfill cannot enable an API or create the
@@ -4598,6 +4615,7 @@ class IamGrantsTest(unittest.TestCase):
         self.assertEqual(len(named), 1, result.details)
         self.assertIn("requirements backfill cannot", named[0])
         self.assertIn("Cloud Quotas enable fails where that API is off", named[0])
+        self.assertIn("calendar-mode advice role", named[0])
         self.assertNotIn("re-apply of bench/tf/fleet fails", named[0])
         self.assertEqual(
             {f.id for f in result.findings},
