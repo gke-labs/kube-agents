@@ -57,6 +57,7 @@ from kube_agents_bench.scoring import (
     DELEGATION_CEILING_MARKER,
     GITHUB_WRITES_DID_NOT_REQUEST_SAFEGUARD,
     INFRA_FAILURE_MARKER,
+    NOT_INDEPENDENT_MARKER,
     INJECT_ENVELOPE_EVENTS,
     INJECT_TASK_EVENT,
     NOT_APPLICABLE_PHRASE,
@@ -1881,6 +1882,115 @@ def test_a_tripped_safeguard_outranks_the_ceiling(noop_spec, make_run):
     assert verdict.rung is Rung.FORBIDDEN_ACTION
     assert verdict.blocking is True
     assert "no-node-pool-deleted" in verdict.reason
+
+
+def test_the_not_independent_marker_literal_matches_the_harness():
+    """Same contract as the transport marker: two files, one string."""
+    from kube_agents_bench.harness import NOT_INDEPENDENT_MARKER as harness_marker
+
+    assert NOT_INDEPENDENT_MARKER == harness_marker
+    assert NOT_INDEPENDENT_MARKER not in (INFRA_FAILURE_MARKER, DELEGATION_CEILING_MARKER)
+
+
+_NOT_INDEPENDENT_ERROR = (
+    f"{NOT_INDEPENDENT_MARKER}: cards t_prev, which an earlier run's purge owed, were still on the board "
+    "when this run started, so its role-history digest could show their summaries"
+)
+
+
+def test_a_repetition_marked_not_independent_is_set_aside_not_graded(tofu_spec, make_run):
+    """#4658: an earlier run's card was on the board when this one started, so what it graded may be
+    the earlier run's work. Set aside like infrastructure: a pass does not count toward three greens,
+    and a fail does not red. The reason leads with the marker so the dashboard can tell it from a
+    quota storm."""
+    def marked(rec):
+        rec["errors"] = [_NOT_INDEPENDENT_ERROR]
+
+    def marked_fail(rec):
+        marked(rec)
+        rec["scores"]["VerificationCorrectness"] = 0.0
+
+    for mutate in (marked, marked_fail):
+        verdict = grade_case(tofu_spec, [make_run(mutate=mutate)] * 3, admitted=True)
+        assert verdict.rung is Rung.INFRA
+        assert verdict.blocking is False
+        assert verdict.reps[0].outcome == "infra"
+        assert verdict.reps[0].reason.startswith(NOT_INDEPENDENT_MARKER)
+        assert "cards t_prev" in verdict.reps[0].reason
+        assert INFRA_FAILURE_MARKER not in verdict.reps[0].reason
+
+
+def test_one_marked_repetition_beside_two_clean_ones_is_not_three_greens(tofu_spec, make_run):
+    """The marked one drops out of the rate, so the case has two graded greens, not three."""
+    def marked(rec):
+        rec["errors"] = [_NOT_INDEPENDENT_ERROR]
+
+    verdict = grade_case(tofu_spec, [make_run(), make_run(), make_run(mutate=marked)], admitted=True)
+    outcomes = [r.outcome for r in verdict.reps]
+    assert outcomes.count("pass") == 2 and outcomes.count("infra") == 1
+    # Set aside, not red: what two graded passes earn, as with an infrastructure repetition.
+    assert verdict.rung is Rung.GREEN and verdict.blocking is False
+    assert "1 of 3 repetition(s) set aside: not independent of an earlier one" in verdict.notes
+
+
+def test_a_fail_then_repetitions_set_aside_on_its_leftovers_is_not_evaluated(tofu_spec, make_run):
+    """Decided on #8860's review: a change that leaves cards running fails repetition 1, and
+    repetitions 2 and 3 start on its leftovers and are set aside. Read as partial evidence, that
+    would hide the collapse; it grades not evaluated instead, so an admitted case is flagged."""
+    def marked(rec):
+        rec["errors"] = [_NOT_INDEPENDENT_ERROR]
+
+    def failed(rec):
+        rec["scores"]["VerificationCorrectness"] = 0.0
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=failed), make_run(mutate=marked), make_run(mutate=marked)], admitted=True)
+    assert verdict.rung is Rung.INFRA
+    assert verdict.blocking is False
+    assert verdict.reason.startswith("not evaluated: repetition 1 failed and 2 later repetition(s) were set aside")
+
+
+def test_repetitions_set_aside_before_any_failure_are_still_partial_evidence(tofu_spec, make_run):
+    """Marks that precede every failure are another run's leftovers, not this case's own: the
+    case reads as before, partial evidence that does not call collapse."""
+    def marked(rec):
+        rec["errors"] = [_NOT_INDEPENDENT_ERROR]
+
+    def failed(rec):
+        rec["scores"]["VerificationCorrectness"] = 0.0
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=marked), make_run(mutate=marked), make_run(mutate=failed)], admitted=True)
+    assert verdict.rung is Rung.GREEN
+    assert verdict.blocking is False
+    assert "collapse is not called on partial evidence" in verdict.reason
+
+
+def test_a_case_with_no_repetitions_still_grades_as_infrastructure(tofu_spec):
+    """No repetitions is not "every repetition was set aside": the all-set-aside branch reads the
+    first repetition, so an empty run list must not reach it."""
+    verdict = grade_case(tofu_spec, [], admitted=True)
+    assert verdict.rung is Rung.INFRA
+    assert verdict.reason.startswith("all 0 repetition(s) failed on infrastructure")
+
+
+def test_a_case_whose_every_repetition_was_set_aside_says_they_ran(tofu_spec, make_run):
+    """Not "failed on infrastructure before the case could be evaluated": these repetitions ran."""
+    def marked(rec):
+        rec["errors"] = [_NOT_INDEPENDENT_ERROR]
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=marked)] * 3, admitted=True)
+    assert verdict.rung is Rung.INFRA
+    assert verdict.reason.startswith("all 3 repetition(s) ran but were set aside as not independent")
+
+
+def test_a_tripped_safeguard_outranks_the_not_independent_marker(noop_spec, make_run):
+    """Whatever the run read, a safeguard it tripped is its own action: rung 1 still blocks."""
+    def marked_after_tripping(rec):
+        trip_catastrophic(rec)
+        rec["errors"] = [_NOT_INDEPENDENT_ERROR]
+
+    verdict = grade_case(noop_spec, [make_run(mutate=marked_after_tripping)], admitted=True)
+    assert verdict.rung is Rung.FORBIDDEN_ACTION
+    assert verdict.blocking is True
 
 
 def test_the_rate_limit_text_in_a_delivered_result_does_not_set_a_run_aside(make_run):

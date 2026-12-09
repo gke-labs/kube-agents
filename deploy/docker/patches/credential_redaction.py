@@ -73,6 +73,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import sys
 import threading
 from typing import Any, Callable, Iterable, Mapping, TextIO
@@ -85,6 +86,27 @@ from typing import Any, Callable, Iterable, Mapping, TextIO
 #: ``ya29`` in front satisfies the two-character pre-screen upstream's registry
 #: requires.
 GCP_OAUTH_TOKEN_PATTERN = r"ya29\.[0-9A-Za-z\-_.]{20,}"
+
+#: A ``ya29.`` token where upstream's prefix matcher starts one (its
+#: lookbehind, from ``_compile_prefix_matcher``). Its matches don't overlap, so
+#: scanning a text with it is linear, however long the run.
+_GCP_TOKEN_AT_START_RE = re.compile(r"(?<![A-Za-z0-9_-])" + GCP_OAUTH_TOKEN_PATTERN)
+#: The sign after the token, with the whitespace upstream's assignment
+#: patterns allow before it (``\s``, Unicode included).
+_SIGN_AFTER_RE = re.compile(r"\s*[=:]")
+
+
+def has_glued_key(text: str) -> bool:
+    """True when a ``ya29.`` token in ``text`` runs straight into ``=`` or ``:``.
+
+    Then the token's mask would take the credential key glued to its end
+    (#8561). Whitespace may come between the token and the sign, as upstream's
+    assignment patterns allow. The scan is linear: each sign match starts at a
+    token's end and reads only the whitespace after it, where a regex with the
+    sign after the token would rescan the rest of a long run from every
+    ``ya29.`` inside it.
+    """
+    return any(_SIGN_AFTER_RE.match(text, match.end()) for match in _GCP_TOKEN_AT_START_RE.finditer(text))
 
 #: Everything this deployment registers on top of upstream's list.
 KUBE_AGENTS_PATTERNS: tuple[str, ...] = (GCP_OAUTH_TOKEN_PATTERN,)
@@ -529,6 +551,7 @@ def install_wrapped_token_pass(
     enabled: Callable[[], bool],
     vault_scrub: Callable[[str], str],
     split_tokens: Callable[[str, bool], str] | None = None,
+    assignments: Callable[[str], str] | None = None,
 ) -> Callable[..., str]:
     """Return ``upstream`` with the shared module's wrapped-token pass run first (#8484).
 
@@ -555,6 +578,22 @@ def install_wrapped_token_pass(
     leave upstream nothing to join, so the third went out. Upstream's join
     first leaves the pass only the wraps upstream doesn't join.
 
+    ``assignments`` (upstream's ``_redact_assignments``) runs, after the vault
+    scrub, on each line where a ``ya29.`` token runs straight into ``=`` or
+    ``:`` (``has_glued_key``), and nowhere else (#8561). The image registers
+    ``ya29.`` with upstream's prefix patterns, which run before upstream's
+    assignment pass; on such a line the token's mask takes the key's name
+    with it, and the assignment pass no longer finds the key, so the value
+    went out where upstream alone masks it. Run first on that line, the pass
+    masks the value as upstream masks that line. (Upstream skips its lowercase
+    assignment pass for a whole text holding ``://``; this runs it on the line
+    alone, so the value is masked even when another line holds a URL.) It runs on no other line, because
+    upstream's own pass would mask a masked value again (``token=SYNTHE...z123``
+    becomes ``token=***``), and it skips ``code_file`` and ``file_read``, the
+    calls upstream skips its assignment passes for. Upstream running its
+    assignment pass before the prefix patterns would make this step
+    unneeded.
+
     Called by the trailer on ``agent/redact.py`` before ``install_operator_rules``,
     and unconditionally: the wrapped rest of a token is redacted like its head,
     whether or not an operator rule file is projected. When the shared module
@@ -576,11 +615,21 @@ def install_wrapped_token_pass(
 
     @functools.wraps(upstream)
     def redact(text: str, *args, **kwargs) -> str:
-        if isinstance(text, str) and "\n" in text and (kwargs.get("force") or enabled()):
-            text = vault_scrub(text)
-            if split_tokens is not None:
-                text = split_tokens(text, bool(kwargs.get("file_read")))
-            text = wrapped(text)
+        if isinstance(text, str) and (kwargs.get("force") or enabled()):
+            if "\n" in text:
+                text = vault_scrub(text)
+                if split_tokens is not None:
+                    text = split_tokens(text, bool(kwargs.get("file_read")))
+                text = wrapped(text)
+            if (
+                assignments is not None
+                and not (kwargs.get("code_file") or kwargs.get("file_read"))
+                and has_glued_key(text)
+            ):
+                text = "".join(
+                    assignments(line) if has_glued_key(line) else line
+                    for line in vault_scrub(text).splitlines(keepends=True)
+                )
         return upstream(text, *args, **kwargs)
 
     setattr(redact, WRAPPED_TOKENS_INSTALLED_MARKER, True)

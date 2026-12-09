@@ -63,7 +63,7 @@ func renderedFixtureAuthUsers(t *testing.T) []string {
 // lost a static user would shrink the set the refusal tests iterate, silently.
 func TestTheRenderedStaticUsersIncludeEveryPrincipalWithAnAppInbox(t *testing.T) {
 	got := renderedFixtureAuthUsers(t)
-	for _, want := range []string{"gateway", "web", "console", "bridge", "seed"} {
+	for _, want := range []string{"gateway", "web", "bridge", "seed"} {
 		if !slices.Contains(got, want) {
 			t.Errorf("auth_users %v has no %q; the refusal tests would not cover it", got, want)
 		}

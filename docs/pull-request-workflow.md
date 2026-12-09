@@ -392,7 +392,9 @@ names the source the flagged line was reached from; the after run reports none. 
 code-scanning tab on the merged head is still the final check.
 
 **Image vulnerability scan.** [`image-scan.yml`](../.github/workflows/image-scan.yml) scans the
-images that an install pulls for known vulnerabilities, at the pins of the newest release. It is a
+images that an install pulls for known vulnerabilities and for the licenses of their packages, at the
+pins of the newest release. The license part counts each license category for each image, names each
+package with a forbidden license, and keeps the license list of each image as an artifact. It is a
 report, and it stops no merge and no release: its job is not a required check, and the release
 workflow has no step for it. Its job also stays green when a registry, the scanner or code scanning
 fails: the job summary then says what was not scanned. It runs on a pull request only when the pull

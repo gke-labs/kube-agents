@@ -283,7 +283,7 @@ const (
 	// scheduled reports have no store of their own.
 	noChatPlatformMessageFormat = "Neither Google Chat nor Slack is enabled, so the agent's proactive posts -- " +
 		"alerts, drift reports, scheduled reports -- have no chat to go to. Its audit findings %s; alerts are still triaged " +
-		"on the board, and other scheduled reports are not delivered. Ask the agent for the audits in the console's chat pane, " +
+		"on the board, and other scheduled reports are not delivered. Ask the agent for the audits in the web console, if it is enabled, " +
 		"or read the volume with kubectl exec. Enable spec.integration.slack or spec.integration.googleChat " +
 		"(SLACK_* or GOOGLE_CHAT_* in install.env) to deliver them in chat."
 	noChatPlatformWithRepo = "stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests)"
@@ -558,6 +558,10 @@ type PlatformAgentReconciler struct {
 	// busWalkProgress is the bus version walk's memory per PlatformAgent UID
 	// (*a2aBusWalkProgress): the hop it is on and its passing reads.
 	busWalkProgress sync.Map
+	// busServersSeen is each PlatformAgent's bus pods (UID, start time,
+	// image, phase, restart count) at the last read of their /varz, so a
+	// steady bus is read again only when a pod changes (a2aBusPodsChanged).
+	busServersSeen sync.Map
 	// busWalkMigrationNoted records, per CR and recorded hop, that the Event
 	// saying a busReplicas change waits for the walk has gone.
 	busWalkMigrationNoted sync.Map
@@ -612,7 +616,8 @@ type PlatformAgentReconciler struct {
 	// status.usage field -- the cluster gauges as one (usageNewerFieldGauges),
 	// the proposal readings as one (usageNewerFieldReadings), the two people
 	// readings as one (usageNewerFieldPeople), the nine origin readings as one
-	// (usageNewerFieldOrigins), the three inference totals as one
+	// (usageNewerFieldOrigins), the four stockout proposal readings as one
+	// (usageNewerFieldStockoutProposals), the three inference totals as one
 	// (usageNewerFieldInference), lastHumanActiveTime, and each other
 	// counter after the first schema by its name -- the last poll in which the usage counters poller wrote the field
 	// and it came back absent: a served CRD at a previous schema, which has
@@ -1169,6 +1174,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	// The pass's profile-namespace failures, for the ProfileNamespaceReady
+	// condition the status writers set (profile_namespace_condition.go).
+	ctx = withProfileNamespaceFailures(ctx)
 	// A bus migration's Jobs and pods are not watched, so while one runs
 	// every return polls it (busMigrationRequeue), whichever branch it takes;
 	// a clean requeue and an error keep their own retry.
@@ -1308,7 +1316,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
 		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
-		exitWrite(a2aConsoleCondition, r.syncA2AConsole(ctx, instance))
+		exitWrite(a2aConsoleCondition, r.clearRetiredA2AConsoleCondition(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
 		// Last, so it outlives every status writer of its pass
 		// (TestDispatcherJobModeOutlivesTheStatusWritersOfItsPass).
@@ -4317,14 +4325,10 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	if err := r.reconcileLiteLLMNetworkPolicy(ctx, guardrailAgent, netpolProf); err != nil {
 		errs = append(errs, err)
 	}
-	// The A2A console requires NetworkPolicy enforcement. A refused pass never
-	// reaches reconcileA2A, so a console left running on an install recorded
-	// as enforcing none is removed here too, before the A2AConsole condition
-	// says it isn't run. Its bus login goes on the next full pass.
-	if a2aConsoleRefused(agent) {
-		if err := r.removeA2AConsole(ctx, agent); err != nil {
-			errs = append(errs, err)
-		}
+	// A refused pass never reaches reconcileA2A, so the retired A2A console
+	// an older release ran is removed here too (removeRetiredA2AConsole).
+	if err := r.removeRetiredA2AConsole(ctx, agent); err != nil {
+		errs = append(errs, err)
 	}
 	return goerrors.Join(errs...)
 }
@@ -5781,6 +5785,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// one status write, not a write per pass (#1392).
 	hostPathDroppedMsg := hostPathDroppedMessage(agent, workloadRollIncomplete)
 	hostPathDroppedUnchanged := hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg)
+	// A full pass: no failure means a clean one, so the condition goes.
+	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
+	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
 
 	// The replica cap, the same class: present while the spec asks for more
 	// gateway replicas than the render runs, absent otherwise, and compared on
@@ -5922,6 +5929,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		noChatPlatformUnchanged &&
 		sandboxPinnedUnchanged &&
 		hostPathDroppedUnchanged &&
+		profileNamespaceUnchanged &&
 		replicasLimitedUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
@@ -6009,6 +6017,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setNoChatPlatformCondition(agent, noChatPlatformMsgNow, now)
 	setShellSandboxImagePinnedCondition(agent, sandboxPinnedMsg, now)
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now)
+	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
@@ -7244,14 +7253,19 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	if rendered != brokerNotReconciled {
 		execReady = r.readCredentialProxyExecReady(ctx, agent)
 	}
-	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) {
+	// A park reached few of the profile-namespace sites, so it writes a
+	// failure it hit and never clears one.
+	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
+	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) {
 		return nil
 	}
 
 	// If the cached agent missed the status condition due to watch event lag,
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
-		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady)
+		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false)
 	}) {
 		return nil
 	}
@@ -7276,6 +7290,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
+	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /

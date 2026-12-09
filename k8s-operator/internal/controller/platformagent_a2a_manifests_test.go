@@ -186,6 +186,12 @@ func TestBuildA2ANATSConfig(t *testing.T) {
 	// `Contains(conf, "sys")` matches `system_account`, so the obvious form of
 	// this check cannot fail.
 	for _, id := range staticIdentities(agent) {
+		if consoleLoginWithheld(agent, id) {
+			if confLine("user: " + id.user) {
+				t.Errorf("the retired console's login %q has a user block in nats.conf", id.user)
+			}
+			continue
+		}
 		if !confLine("user: " + id.user) {
 			t.Errorf("static principal %q has no user block in nats.conf", id.user)
 		}
@@ -263,10 +269,10 @@ func TestSystemUsersAckGrantsAreScopedPerStream(t *testing.T) {
 		// JetStream at all.
 		a2aSessionRevocationsUser: nil,
 		"seed":                    nil,
-		"web":             nil,
-		"console":         nil,
-		a2aConsoleMCPUser: nil,
-		"sys":             nil,
+		"web":                     nil,
+		"console":                 nil,
+		a2aConsoleMCPUser:         nil,
+		"sys":                     nil,
 	}
 
 	for _, id := range a2aIdentities(agent) {
@@ -541,35 +547,15 @@ func TestHandleDeletionReapsOnlyTheLabeledJetStreamPVC(t *testing.T) {
 	})
 }
 
-// The web read surface: a websocket listener on TLS from the bus's serving
-// pair (#3651; TestTheRenderedWebsocketListenerServesTLS runs it), a ClusterIP
-// port for it, and a `web` user that can watch everything and say nothing —
-// subscribe on a2a.>, the JetStream read API, its own inbox, and no publish
-// reach beyond those. The read-only web rail is the consumer; kubectl
-// port-forward is the demo transport, which is why ClusterIP is enough.
-func TestBuildA2ANATSConfigWebsocketAndWebUser(t *testing.T) {
+// The web read surface: a `web` user that can watch everything and say
+// nothing - subscribe on a2a.>, the JetStream read API, its own inbox, and no
+// publish reach beyond those. The bus has no websocket listener: the retired
+// A2A console's server was its only client (#8701).
+func TestBuildA2ANATSConfigWebUser(t *testing.T) {
 	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 
-	if !strings.Contains(conf, "websocket {") {
-		t.Fatal("nats.conf has no websocket block")
-	}
-	// Slice the websocket block so a tls block elsewhere (the client
-	// listener's) cannot stand in for its own.
-	ws := conf[strings.Index(conf, "websocket {"):]
-	ws = ws[:strings.Index(ws, "\n}\n")]
-	if strings.Contains(ws, "no_tls") {
-		t.Error("websocket block still sets no_tls")
-	}
-	for _, line := range []string{
-		`cert_file: "` + a2aNATSTLSMountDir + "/" + a2aNATSTLSCertKey + `"`,
-		`key_file: "` + a2aNATSTLSMountDir + "/" + a2aNATSTLSKeyKey + `"`,
-	} {
-		if !strings.Contains(ws, line) {
-			t.Errorf("websocket block has no %s; it must serve the bus's serving pair", line)
-		}
-	}
-	if !strings.Contains(conf, "port: 9222") {
-		t.Error("websocket listener is not on 9222")
+	if strings.Contains(conf, "websocket {") {
+		t.Error("nats.conf renders a websocket listener")
 	}
 
 	// Slice out the web user's entry so the assertions below cannot pass off
@@ -652,115 +638,12 @@ func TestBuildA2ANATSConfigWebsocketAndWebUser(t *testing.T) {
 	}
 }
 
-// The console user is the web read surface plus two narrow publishes: the
-// inbound chat subjects the gateway's console adapter subscribes, .in for a
-// typed message and .confirm for a confirm. Pinned EXACTLY for the same
-// reason web's list is - the reach lives in request bodies and wildcards,
-// and a blocklist cannot see either.
-func TestBuildA2ANATSConfigConsoleUser(t *testing.T) {
-	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
-
-	start := strings.Index(conf, "user: console\n")
-	if start < 0 {
-		t.Fatal("nats.conf has no console user")
-	}
-	rest := conf[start:]
-	if next := strings.Index(rest[1:], "user: "); next >= 0 {
-		rest = rest[:next+1]
-	}
-	if !strings.Contains(rest, "pw-console") {
-		t.Error("console's password does not come from the creds Secret")
-	}
-
-	pub := rest[strings.Index(rest, "publish"):strings.Index(rest, "subscribe")]
-	// The deny list follows the allow list in the block (#4173): pinned on
-	// its own below, so the allow list here is the allow list alone.
-	pubDeny := ""
-	if i := strings.Index(pub, "deny"); i >= 0 {
-		pub, pubDeny = pub[:i], pub[i:]
-	}
-	if got := quotedLines(pubDeny); !reflect.DeepEqual(got, a2aTasksFixedDurableDenyPublish()) {
-		t.Errorf("publish deny-list changed.\n got: %q\nwant: %q", got, a2aTasksFixedDurableDenyPublish())
-	}
-	sub := rest[strings.Index(rest, "subscribe"):]
-	subDeny := ""
-	if i := strings.Index(sub, "deny"); i >= 0 {
-		sub, subDeny = sub[:i], sub[i:]
-	}
-	quoted := func(block string) []string {
-		var out []string
-		for _, line := range strings.Split(block, "\n") {
-			line = strings.TrimSuffix(strings.TrimSpace(line), ",")
-			if strings.HasPrefix(line, `"`) {
-				out = append(out, strings.Trim(line, `"`))
-			}
-		}
-		return out
-	}
-	got, gotSub, gotSubDeny := quoted(pub), quoted(sub), quoted(subDeny)
-	want := []string{
-		"$JS.API.INFO",
-		"$JS.API.STREAM.INFO.TASKS",
-		"$JS.API.STREAM.INFO.DIRECTORY",
-		"$JS.API.STREAM.INFO.TOPICS-STATE",
-		"$JS.API.STREAM.INFO.TOPICS-JOURNAL",
-		"$JS.API.CONSUMER.CREATE.TASKS.>",
-		"$JS.API.CONSUMER.CREATE.DIRECTORY.>",
-		"$JS.API.CONSUMER.CREATE.TOPICS-STATE.>",
-		"$JS.API.CONSUMER.CREATE.TOPICS-JOURNAL.>",
-		"$JS.API.CONSUMER.INFO.TASKS.*",
-		"$JS.API.CONSUMER.INFO.DIRECTORY.*",
-		"$JS.API.CONSUMER.INFO.TOPICS-STATE.*",
-		"$JS.API.CONSUMER.INFO.TOPICS-JOURNAL.*",
-		"$JS.API.CONSUMER.MSG.NEXT.TASKS.*",
-		"$JS.API.CONSUMER.MSG.NEXT.DIRECTORY.*",
-		"$JS.API.CONSUMER.MSG.NEXT.TOPICS-STATE.*",
-		"$JS.API.CONSUMER.MSG.NEXT.TOPICS-JOURNAL.*",
-		"$JS.API.DIRECT.GET.PROFILE_SUBMITS.>",
-		"chat.console.*.in",
-		"chat.console.*.confirm",
-		"_INBOX.console.>",
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("console publish allow-list changed.\n got: %q\nwant: %q", got, want)
-	}
-	wantSub := []string{"a2a.>", "chat.console.*.out", "_INBOX.console.>"}
-	if !reflect.DeepEqual(gotSub, wantSub) {
-		t.Errorf("console subscribe allow-list changed.\n got: %q\nwant: %q", gotSub, wantSub)
-	}
-	// web's subtractions: `a2a.>` covers the verifier's queue group, dispatch offers and the stop records.
-	if want := []string{"a2a.cap.>", "a2a.dispatch.>", "a2a.stop.>"}; !reflect.DeepEqual(gotSubDeny, want) {
-		t.Errorf("console subscribe deny-list = %q, want %q", gotSubDeny, want)
-	}
-	// No verb on any KV_* stream, STREAM.INFO included: its subjects_filter
-	// body lists every key. Nor the KV data plane.
-	for _, gone := range []string{"$KV.", "KV_", "$JS.ACK.", "$JS.FC.", "$JS.API.>", "a2a.tasks"} {
-		if strings.Contains(pub, gone) {
-			t.Errorf("console publish list contains %q", gone)
-		}
-	}
-
-	// The other half of the door: the gateway can hear the inbound and
-	// confirm subjects and answer on the outbound one.
-	gw := conf[strings.Index(conf, "user: gateway"):]
-	gw = gw[:strings.Index(gw[1:], "user: ")+1]
-	if !strings.Contains(gw, `"chat.console.*.out"`) {
-		t.Error("gateway cannot publish console notices")
-	}
-	if !strings.Contains(gw, `"chat.console.*.in"`) {
-		t.Error("gateway cannot subscribe the console inbound subject")
-	}
-	if !strings.Contains(gw, `"chat.console.*.confirm"`) {
-		t.Error("gateway cannot subscribe the console confirm subject")
-	}
-}
-
-// console-mcp, the console MCP server's user, is console less the confirm
-// door: the same read surface, the frame publish on chat.console.*.in, the
-// answers on chat.console.*.out, its own inbox, and nothing on
-// chat.console.*.confirm either way. A model drives that server, and a
-// confirm is the one way a task is granted the permit to make a change.
-// Pinned EXACTLY, for console's reason.
+// console-mcp, the MCP server's user: the browser read surface, the frame
+// publish on chat.console.*.in, the answers on chat.console.*.out, its own
+// inbox, and nothing on chat.console.*.confirm either way. A model drives that
+// server, and a confirm is the one way a task is granted the permit to make a
+// change. Pinned EXACTLY, for web's reason: the reach lives in request bodies
+// and wildcards, and a blocklist cannot see either.
 func TestBuildA2ANATSConfigConsoleMCPUser(t *testing.T) {
 	conf := string(buildA2ANATSConfigSecret(a2aTestAgent(), a2aTestCreds(), a2aTestCalloutKeys(t), nil).Data["nats.conf"])
 
@@ -774,9 +657,6 @@ func TestBuildA2ANATSConfigConsoleMCPUser(t *testing.T) {
 	}
 	if !strings.Contains(rest, `password: "pw-console-mcp"`) {
 		t.Error("console-mcp's password does not come from its own creds Secret key")
-	}
-	if strings.Contains(rest, "pw-console\"") {
-		t.Error("console-mcp renders the console's password")
 	}
 
 	want := []string{
@@ -808,37 +688,18 @@ func TestBuildA2ANATSConfigConsoleMCPUser(t *testing.T) {
 	if got := a2aGrantSubjects(t, conf, a2aConsoleMCPUser, "subscribe"); !reflect.DeepEqual(got, wantSub) {
 		t.Errorf("console-mcp subscribe allow-list changed.\n got: %q\nwant: %q", got, wantSub)
 	}
-	// Its deny lists are console's, so neither can be narrowed without the
-	// other.
+	// Its deny lists are web's, the other browser-held read surface, so
+	// neither can be narrowed without the other.
 	for _, section := range []string{"publish", "subscribe"} {
-		want, _ := a2aGrantDenials(t, conf, "console", section)
+		want, _ := a2aGrantDenials(t, conf, "web", section)
 		if got, _ := a2aGrantDenials(t, conf, a2aConsoleMCPUser, section); !reflect.DeepEqual(got, want) {
-			t.Errorf("console-mcp %s deny-list = %q, want console's %q", section, got, want)
-		}
-	}
-
-	// Against console's own render, so the two cannot drift apart except by
-	// the confirm door and the inbox prefix.
-	strip := func(grants []string, drop ...string) []string {
-		var out []string
-		for _, g := range grants {
-			if !slices.Contains(drop, g) {
-				out = append(out, g)
-			}
-		}
-		return out
-	}
-	for _, section := range []string{"publish", "subscribe"} {
-		console := strip(a2aGrantSubjects(t, conf, "console", section), a2aConsoleConfirmSubject, "_INBOX.console.>")
-		mcp := strip(a2aGrantSubjects(t, conf, a2aConsoleMCPUser, section), "_INBOX.console-mcp.>")
-		if !reflect.DeepEqual(console, mcp) {
-			t.Errorf("console-mcp %s is not console's less the confirm door:\n console: %q\n     mcp: %q", section, console, mcp)
+			t.Errorf("console-mcp %s deny-list = %q, want web's %q", section, got, want)
 		}
 	}
 	// No publish on the confirm door, the stop record or the dispatch
 	// subjects, by any pattern that reaches them, and no subscribe on the
 	// confirm door. (Its subscribe on a2a.> reads the stop and dispatch
-	// records, as console's and web's do.)
+	// records, as web's does.)
 	for _, c := range []struct {
 		section string
 		probes  []string
@@ -856,14 +717,14 @@ func TestBuildA2ANATSConfigConsoleMCPUser(t *testing.T) {
 	}
 }
 
-func TestBuildA2ANATSServiceExposesWebsocket(t *testing.T) {
+func TestBuildA2ANATSServiceExposesTheClientPort(t *testing.T) {
 	svc := buildA2ANATSService(a2aTestAgent())
 	ports := map[string]int32{}
 	for _, p := range svc.Spec.Ports {
 		ports[p.Name] = p.Port
 	}
-	if ports["client"] != 4222 || ports["websocket"] != 9222 {
-		t.Errorf("service ports = %v, want client 4222 and websocket 9222", ports)
+	if ports["client"] != 4222 || ports["monitor"] != 8222 || len(ports) != 2 {
+		t.Errorf("service ports = %v, want client 4222 and monitor 8222 alone", ports)
 	}
 }
 
@@ -879,16 +740,6 @@ func TestBuildA2ANATSStatefulSetRollsOnConfigChange(t *testing.T) {
 	annB := b.Spec.Template.Annotations["kubeagents.x-k8s.io/a2a-config-hash"]
 	if annA == "" || annA == annB {
 		t.Errorf("config hash annotation missing or inert: %q vs %q", annA, annB)
-	}
-
-	var ws *corev1.ContainerPort
-	for i, p := range a.Spec.Template.Spec.Containers[0].Ports {
-		if p.Name == "websocket" {
-			ws = &a.Spec.Template.Spec.Containers[0].Ports[i]
-		}
-	}
-	if ws == nil || ws.ContainerPort != 9222 {
-		t.Errorf("nats container does not expose websocket 9222: %+v", a.Spec.Template.Spec.Containers[0].Ports)
 	}
 }
 
@@ -1122,13 +973,14 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 		t.Errorf("policy types = %v, want ingress only", np.Spec.PolicyTypes)
 	}
 
-	// 4222 for bus clients, 9222 for the console server, the exporter's
-	// port for the metrics collector (TestTheBusFenceAdmitsTheCollector
-	// OnTheExporterPortAlone has the third), and 6222 between the servers of
-	// the default three-server bus (TestTheBusFenceAdmitsRoutes
-	// FromItsOwnServersOnly has the fourth).
-	if len(np.Spec.Ingress) != 4 {
-		t.Fatalf("expected exactly four ingress rules (4222 for bus clients, 9222 for the console server, %d for the metrics collector, 6222 for routes), got %d: %+v",
+	// 4222 for bus clients, the exporter's port for the metrics collector
+	// (TestTheBusFenceAdmitsTheCollectorOnTheExporterPortAlone has the
+	// second), and 6222 between the servers of the default three-server bus
+	// (TestTheBusFenceAdmitsRoutesFromItsOwnServersOnly has the third). No
+	// 9222: the bus has no websocket listener since the A2A console went
+	// (#8701).
+	if len(np.Spec.Ingress) != 3 {
+		t.Fatalf("expected exactly three ingress rules (4222 for bus clients, %d for the metrics collector, 6222 for routes), got %d: %+v",
 			a2aNATSMetricsPort, len(np.Spec.Ingress), np.Spec.Ingress)
 	}
 	rule := np.Spec.Ingress[0]
@@ -1188,16 +1040,12 @@ func TestBuildA2ANATSNetworkPolicy(t *testing.T) {
 		}
 	}
 
-	// 9222 has exactly one pod-network peer, the console server. Anything
-	// wider makes the websocket an in-cluster door, which it is not.
-	ws := np.Spec.Ingress[1]
-	if len(ws.Ports) != 1 || ws.Ports[0].Port.IntVal != 9222 || *ws.Ports[0].Protocol != corev1.ProtocolTCP {
-		t.Errorf("second ingress rule is not exactly TCP 9222: %+v", ws.Ports)
-	}
-	if len(ws.From) != 1 || ws.From[0].IPBlock != nil || ws.From[0].NamespaceSelector != nil ||
-		ws.From[0].PodSelector == nil ||
-		!reflect.DeepEqual(ws.From[0].PodSelector.MatchLabels, map[string]string{"app": "test-agent-a2a-console"}) {
-		t.Errorf("9222 peers = %+v, want exactly the same-namespace pod selector app=test-agent-a2a-console", ws.From)
+	for _, r := range np.Spec.Ingress {
+		for _, p := range r.Ports {
+			if p.Port != nil && p.Port.IntVal == 9222 {
+				t.Errorf("the bus fence admits 9222, the retired websocket listener: %+v", r)
+			}
+		}
 	}
 }
 
@@ -1219,7 +1067,6 @@ func TestA2AReleaseImagesFollowTheAgentImage(t *testing.T) {
 		"gateway": {a2aGatewayImageEnvVar, a2aGatewayImage, "a2a-gateway"},
 		"worker":  {a2aWorkerImageEnvVar, a2aWorkerImage, "a2a-worker"},
 		"callout": {a2aCalloutImageEnvVar, a2aCalloutImage, "a2a-authcallout"},
-		"console": {a2aConsoleImageEnvVar, a2aConsoleImage, "a2a-console"},
 		"tools":   {a2aToolsImageEnvVar, a2aToolsImage, "a2a-tools"},
 	}
 	for label, r := range resolvers {
@@ -1284,7 +1131,7 @@ func TestA2AReleaseImagesFollowTheAgentImage(t *testing.T) {
 // TestNoPublicRegistryWhenMirrored states for the agent Deployment.
 func TestNextRenderFollowsTheAgentImageMirror(t *testing.T) {
 	const mirror = "mirror.corp.internal:5000/kube-agents"
-	for _, v := range []string{a2aGatewayImageEnvVar, a2aWorkerImageEnvVar, a2aCalloutImageEnvVar, a2aConsoleImageEnvVar, a2aToolsImageEnvVar, operatorImageEnvVar} {
+	for _, v := range []string{a2aGatewayImageEnvVar, a2aWorkerImageEnvVar, a2aCalloutImageEnvVar, a2aToolsImageEnvVar, operatorImageEnvVar} {
 		t.Setenv(v, "")
 	}
 	t.Setenv(platformAgentImageEnvVar, mirror+"/platform-agent:0.3.0")
@@ -1305,10 +1152,6 @@ func TestNextRenderFollowsTheAgentImageMirror(t *testing.T) {
 	callout := buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec.Containers[0]
 	if callout.Image != mirror+"/a2a-authcallout:0.3.0" {
 		t.Errorf("callout image %q does not follow the agent image's mirror", callout.Image)
-	}
-	console := buildA2AConsoleDeployment(agent).Spec.Template.Spec.Containers[0]
-	if console.Image != mirror+"/a2a-console:0.3.0" {
-		t.Errorf("console image %q does not follow the agent image's mirror", console.Image)
 	}
 	mcp := buildA2AMCPDeployment(agent).Spec.Template.Spec.Containers[0]
 	if mcp.Image != mirror+"/a2a-tools:0.3.0" {
@@ -1967,7 +1810,6 @@ func TestEveryA2AContainerHasAHardenedSecurityContext(t *testing.T) {
 	callout := buildA2ACalloutDeployment(agent, "", 1)
 	verifier := buildA2AVerifierDeployment(agent)
 	dispatcher := buildA2ADispatcherDeployment(agent)
-	console := buildA2AConsoleDeployment(agent)
 	mcp := buildA2AMCPDeployment(agent)
 	curator := buildA2ACuratorDeployment(agent)
 
@@ -1983,7 +1825,6 @@ func TestEveryA2AContainerHasAHardenedSecurityContext(t *testing.T) {
 		{"gateway", "buildA2AGatewayDeployment", dep.Spec.Template.Spec},
 		{"callout", "buildA2ACalloutDeployment", callout.Spec.Template.Spec},
 		{"verifier", "buildA2AVerifierDeployment", verifier.Spec.Template.Spec},
-		{"console", "buildA2AConsoleDeployment", console.Spec.Template.Spec},
 		{"mcp", "buildA2AMCPDeployment", mcp.Spec.Template.Spec},
 		{"curator", "buildA2ACuratorDeployment", curator.Spec.Template.Spec},
 		{"teams-inbound", "buildA2ATeamsInboundDeployment", buildA2ATeamsInboundDeployment(withTeamsInboundOn(agent)).Spec.Template.Spec},
@@ -2058,7 +1899,6 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 	callout := buildA2ACalloutDeployment(agent, "", 1)
 	verifier := buildA2AVerifierDeployment(agent)
 	dispatcher := buildA2ADispatcherDeployment(agent)
-	console := buildA2AConsoleDeployment(agent)
 	mcp := buildA2AMCPDeployment(agent)
 	curator := buildA2ACuratorDeployment(agent)
 	teamsInbound := buildA2ATeamsInboundDeployment(withTeamsInboundOn(agent))
@@ -2129,16 +1969,10 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// table is what said so.
 		{render: "verifier", builder: "buildA2AVerifierDeployment", container: "verifier", spec: verifier.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
-		// Dockerfile.console ends on the same distroless static nonroot base
-		// as the gateway and the callout: WorkingDir /home/nonroot, User
-		// nonroot, and this pod imposes UID 1000. The server opens its static
-		// dir and credential file by absolute path and writes nothing, so
-		// traversable is enough.
-		{render: "console", builder: "buildA2AConsoleDeployment", container: "console", spec: console.Spec.Template.Spec,
-			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
-		// Dockerfile.tools, the MCP server's image, ends on the same base,
-		// so the same reasoning: it reads its token and credential files by
-		// absolute path and writes nothing.
+		// Dockerfile.tools, the MCP server's image, ends on the same
+		// distroless static nonroot base as the gateway and the callout, and
+		// this pod imposes UID 1000: it reads its token and credential files
+		// by absolute path and writes nothing, so traversable is enough.
 		{render: "mcp", builder: "buildA2AMCPDeployment", container: "mcp", spec: mcp.Spec.Template.Spec,
 			imageWorkDir: "/home/nonroot", usable: []string{"/"}},
 		// The Teams inbound receiver, on the same distroless static nonroot
@@ -3270,7 +3104,6 @@ func TestARefusalDoesNotSuspendTheA2AFences(t *testing.T) {
 				{Name: a2aNATSNetpolName(agent), Namespace: agent.Namespace},
 				{Name: a2aSessionNetpolName(agent), Namespace: agent.Namespace},
 				{Name: a2aVerifierNetpolName(agent), Namespace: agent.Namespace},
-				{Name: a2aConsoleNetpolName(agent), Namespace: agent.Namespace},
 			} {
 				if err := cl.Get(ctx, fence, &networkingv1.NetworkPolicy{}); err != nil {
 					t.Fatalf("the refusal withheld %s: %v", fence.Name, err)
@@ -4028,6 +3861,8 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		// status queries, read only.
 		"a2a.trigger.*.submit", "a2a.trigger.*.status", "a2a.trigger.*.stop",
 		"chat.incident.reply.gateway.>",
+		// Session pods' asks for their turn's credential (#7878), read only.
+		"credential.session.turn.*",
 		"_INBOX.gateway.>",
 	}; !reflect.DeepEqual(sub, want) {
 		t.Errorf("gateway subscribe allow-list changed.\n got: %q\nwant: %q", sub, want)
@@ -4062,6 +3897,9 @@ func TestGatewayHoldsNoWholesaleJetStreamAPI(t *testing.T) {
 		"chat.incident",
 		// A session turn's end, core NATS; the gateway is its one writer.
 		"credential.session.turnend",
+		// The answer to a session pod's ask for its turn's credential, in
+		// the turn-credential reply namespace; the gateway is its one writer.
+		"credential.session.turnreply.>",
 	}
 	want = append(want, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read: the directory's subject list and a
@@ -4815,7 +4653,7 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 	kvSessionState := a2aKVStreamPrefix + "session-state"
 	kvRuntimeState := a2aKVStreamPrefix + a2aRuntimeStateBucket
 	kvCap := a2aKVStreamPrefix + a2aCapBucket
-	// console holds web's four streams and verbs and nothing on any KV_*
+	// console-mcp holds web's four streams and verbs and nothing on any KV_*
 	// stream: STREAM.INFO's subjects_filter body would list every key.
 	consoleStreams := a2aSameVerbsOn(
 		[]string{a2aTasksStream, "DIRECTORY", a2aTopicsStateStream, a2aTopicsJournalStream},
@@ -4886,10 +4724,8 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 				"STREAM.INFO", "CONSUMER.CREATE", "CONSUMER.INFO", "CONSUMER.MSG.NEXT"),
 			accountLevel: []string{"$JS.API.INFO"},
 		},
-		"console": {
-			streams:      consoleStreams,
-			accountLevel: []string{"$JS.API.INFO"},
-		},
+		// No row for console: the retired A2A console's login is withheld
+		// (consoleLoginWithheld), so nats.conf renders no user for it.
 		a2aConsoleMCPUser: {
 			streams:      consoleStreams,
 			accountLevel: []string{"$JS.API.INFO"},
@@ -5010,7 +4846,6 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 		"provision Job":      buildA2AProvisionJob(agent).Spec.Template.Spec,
 		"callout Deployment": buildA2ACalloutDeployment(agent, "", 1).Spec.Template.Spec,
 		"agent pod":          buildPodTemplateSpec(agent, "", "", "", "", nil, renderOptions{}).Spec,
-		"console Deployment": buildA2AConsoleDeployment(agent).Spec.Template.Spec,
 		"MCP Deployment":     buildA2AMCPDeployment(agent).Spec.Template.Spec,
 		"curator Deployment": buildA2ACuratorDeployment(agent).Spec.Template.Spec,
 	} {
@@ -5235,6 +5070,12 @@ func grantNamespaceAllowed(g string) bool {
 	if g == a2aSessionTurnEndSubject {
 		return true
 	}
+	// A session pod's ask for its turn's credential and the gateway's answer
+	// (#7878), each admitted as one exact subject for the same reason: the
+	// gateway's two grants, and nothing else under credential. is a grant.
+	if g == a2aSessionTurnCredentialAskWildcard || g == a2aSessionTurnCredentialReplyWildcard {
+		return true
+	}
 	first, _, _ := strings.Cut(g, ".")
 	return slices.Contains([]string{"a2a", "agents", "$JS", "$KV", "_INBOX"}, first)
 }
@@ -5269,6 +5110,14 @@ func TestGrantNamespaceCheckRefusesChatBeyondTheDoor(t *testing.T) {
 		// grow one: a sibling backend, a sibling verb, a suffix under a
 		// door subject, and the namespace wildcard.
 		{"chat.gchat.>", false},
+		// credential.* admits the three exact credential subjects alone.
+		{"credential.session.turnend", true},
+		{"credential.session.turn.*", true},
+		{"credential.session.turnreply.>", true},
+		{"credential.>", false},
+		{"credential.session.>", false},
+		{"credential.session.turn.>", false},
+		{"credential.session.turnreply.*", false},
 		{"chat.discord.*.in", false},
 		{"chat.console.*.status", false},
 		{"chat.console.*.in.x", false},

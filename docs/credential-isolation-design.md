@@ -1077,7 +1077,10 @@ Consequences:
   (`AuditRedactor._redact_wrapped_tokens`, applied by
   `deploy/docker/patches/credential_redaction.py` whenever Hermes masks). So a
   token wrapped once past a line break goes whole there too; one wrapped
-  across three or more lines can still keep its last line (#8321).
+  across three or more lines can still keep its last line (#8321). On a line
+  where a `ya29.` token runs straight into `=` or `:`, Hermes's assignment
+  pass runs before its masking too, so the token's mask can't take the
+  credential key and leave its value (#8561).
   The same redaction, on every string value and object key of the JSON
   answer, applies to these roles' MCP relay replies, their audit-report reads
   and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
@@ -1102,7 +1105,11 @@ Consequences:
   ([`fleet-audit-report-store.md`](designs/fleet-audit-report-store.md)). The
   listener checks the writer stamp's sha256 against the stored bytes before
   it answers; the broker redacts after that, passes `X-Report-Writer` on
-  unchanged, and passes a report with nothing to replace byte for byte.
+  unchanged, and passes a UTF-8 report with nothing to replace byte for byte.
+  The redaction of an MCP relay reply and of an audit-report read takes the
+  body as UTF-8 text and decodes no other encoding: a body that is not valid
+  UTF-8, or that has a zero byte, is the route's 502 with no content of the
+  body.
   What the redaction is: a guard against a credential the model reads by
   accident in output. It is not an exfiltration control against a model that
   reshapes output on purpose; the broker's read-only gates and the
@@ -1225,7 +1232,7 @@ Consequences:
 make itself. The credential runtime holds the request to normal form, checks the
 host, method and path against the code allowlist in
 `agents/platform/scripts/api_policy.py` (Cloud Monitoring, Managed Prometheus,
-Cloud Trace, Cloud Billing Catalog public `services` and `skus` lists, and GKE cluster reads), forwards it on its own identity with
+Cloud Trace, Cloud Billing Catalog public `services` and `skus` lists, Cluster Director ML Diagnostics `machineLearningRuns`, `monitoredEvents`, `profilerTargets`, and `profilerSessions` list and get reads, and GKE cluster reads), forwards it on its own identity with
 only its own `Authorization` and `Accept` headers and the credential-substituting
 query keys removed, and returns the upstream status, `Content-Type` and body
 unchanged under a response cap and a deadline (a route with a projection, the GKE
