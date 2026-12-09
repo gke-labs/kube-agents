@@ -6867,7 +6867,16 @@ settle_managed_otel_discovery() {
     sleep "$DEPLOYMENT_POLL_INTERVAL_SECS"
   done
 
-  case " $(platform_agent_otlp_source "$namespace" "$context") " in
+  local otlp_source=""
+  otlp_source="$(platform_agent_otlp_source "$namespace" "$context")"
+  if [ -z "$otlp_source" ]; then
+    # A failed read, or an agent whose status the operator has not written
+    # yet. Either may hide a cached "no collector"; neither is evidence enough
+    # to restart the operator.
+    print_warning "Could not read the PlatformAgent's telemetry status; if the agent is running without a collector, ${later}."
+    return 0
+  fi
+  case " $otlp_source " in
     *" $OTLP_SOURCE_NONE "*) ;;
     *) return 0 ;;
   esac
@@ -6882,8 +6891,10 @@ settle_managed_otel_discovery() {
 
   deadline=$((SECONDS + OTEL_DISCOVERY_SETTLE_TIMEOUT_SECS))
   while :; do
-    case " $(platform_agent_otlp_source "$namespace" "$context") " in
-      *" $OTLP_SOURCE_NONE "*) ;;
+    # An empty read is a failed one, not an answer: keep waiting.
+    otlp_source="$(platform_agent_otlp_source "$namespace" "$context")"
+    case " $otlp_source " in
+      "  " | *" $OTLP_SOURCE_NONE "*) ;;
       *) break ;;
     esac
     if [ "$SECONDS" -ge "$deadline" ]; then

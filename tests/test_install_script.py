@@ -3218,12 +3218,56 @@ run_menu_system "."
 
     def test_otel_settle_leaves_the_operator_alone_when_there_is_nothing_to_pick_up(self):
         """An explicit endpoint, discovery off, or a collector already found."""
-        for source in ("Discovered", "Spec", "Default", ""):
+        for source in ("Discovered", "Spec", "Default"):
             with self.subTest(source=source):
                 proc = self._run_otel_settle(source, source)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("RC=0", proc.stdout)
                 self.assertNotIn("rollout restart", proc.stdout)
+                self.assertNotIn("Could not read", proc.stdout + proc.stderr)
+
+    def test_otel_settle_says_so_when_the_status_cannot_be_read(self):
+        """An empty read is not "nothing to pick up": no restart, but a warning."""
+        proc = self._run_otel_settle("", "")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertNotIn("rollout restart", proc.stdout)
+        self.assertIn("Could not read the PlatformAgent's telemetry status", proc.stdout + proc.stderr)
+
+    def test_otel_settle_does_not_take_a_failed_read_for_a_settled_agent(self):
+        """After the restart an empty status is a read that failed, so the wait
+        runs out its budget instead of announcing a collector nobody observed."""
+        proc = self._run_otel_settle(
+            "None", "", prelude="OTEL_DISCOVERY_SETTLE_TIMEOUT_SECS=0\n"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RC=0", proc.stdout)
+        self.assertIn("did not record the collector within 0s", proc.stdout + proc.stderr)
+        self.assertNotIn("wired to the managed OpenTelemetry collector", proc.stdout)
+
+    def test_main_settles_otel_discovery_after_a_set_scope_and_before_the_rollout_checks(self):
+        """The wiring the functions' own tests cannot see.
+
+        The step runs only after a scope update that took, so an existing
+        cluster never has its operator restarted, and it runs before the
+        rollout loop, which is what waits out the gateway restart it causes.
+        """
+        source = _INSTALL_SH.read_text()
+        main = source[source.index("\nmain() {") :]
+        set_scope = main.index(
+            '    if apply_managed_otel_scope "$project_id" "$cluster_name" "$region"; then\n'
+            "      otel_scope_set=true\n"
+        )
+        settle = main.index(
+            '  if [ "$otel_scope_set" = "true" ]; then\n'
+            '    settle_managed_otel_discovery "$namespace" "$expected_ctx"\n'
+        )
+        rollouts = main.index("  local slow_rollouts=()")
+        self.assertLess(main.index("  local otel_scope_set=false"), set_scope)
+        self.assertLess(set_scope, settle)
+        self.assertLess(settle, rollouts)
+        self.assertEqual(source.count("settle_managed_otel_discovery "), 1)
+        self.assertEqual(source.count("otel_scope_set=true"), 1)
 
     def test_otel_settle_gives_up_on_a_collector_that_never_appears(self):
         """Best-effort: the install still completes, and says what happens later."""
