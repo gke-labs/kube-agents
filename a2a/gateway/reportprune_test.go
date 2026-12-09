@@ -248,3 +248,24 @@ func TestAReportReadFromTheBucketIsLoggedAtInfo(t *testing.T) {
 		t.Fatalf("a cache hit logged a bucket read: %d lines", n)
 	}
 }
+
+// A row the bucket returns but the read then drops (past the retention, or
+// one the caller doesn't want) is not logged as read: the line names a report
+// a turn carries.
+func TestARejectedBucketRowIsNotLoggedAsRead(t *testing.T) {
+	clock := time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC)
+	const thread = "slack:C13/13.1"
+	addr := lib.ReportAddresses(thread, "", "")[0]
+	store := &fakeReports{rows: map[string]lib.ReportRecord{
+		addr.Key(): {Text: "expired", Source: lib.ReportSourceRelay, PostedAt: clock.Add(-reportRetention - time.Minute), ChatID: addr.ChatID, ThreadID: addr.ThreadID},
+	}}
+	logs := &syncBuffer{}
+	p := &pushedReports{durable: store, now: func() time.Time { return clock },
+		log: slog.New(slog.NewJSONHandler(logs, nil))}
+	if _, ok := p.byRootOrStored(thread, ""); ok {
+		t.Fatal("an expired row was read back")
+	}
+	if n := len(logRecords(t, logs, "pushed report read from the bucket")); n != 0 {
+		t.Fatalf("an expired row logged %d bucket-read lines, want 0", n)
+	}
+}
