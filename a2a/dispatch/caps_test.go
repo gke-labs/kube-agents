@@ -17,20 +17,31 @@ func capsSnapshot(ceiling int) lib.DispatchConfig {
 	return testDispatchConfig(ceiling, testProfile("chat", 100, "read", "unattended"), testProfile("tse", 2))
 }
 
-// fill reserves n tasks of one shape, failing if any is refused.
+// fill reserves n tasks of one shape, failing if any is refused. A child is
+// an interactive chain's.
 func fill(t *testing.T, d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind string, n int) {
+	t.Helper()
+	fillChain(t, d, snap, profile, tier, kind, false, n)
+}
+
+// fillChain is fill, saying whether a child is an unattended chain's (#8864).
+func fillChain(t *testing.T, d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind string, unattendedChain bool, n int) {
 	t.Helper()
 	p, _ := profileOf(snap, profile)
 	for i := 0; i < n; i++ {
-		if h, why := d.reserve(snap, p, tier, kind, fmt.Sprintf("%s-%s-%s-%d-%d", profile, tier, kind, i, len(d.active)), false); h == nil {
+		if h, why := d.reserve(snap, p, tier, kind, fmt.Sprintf("%s-%s-%s-%d-%d", profile, tier, kind, i, len(d.active)), false, unattendedChain); h == nil {
 			t.Fatalf("reserve %s/%s/%s #%d refused: %s", profile, tier, kind, i, why)
 		}
 	}
 }
 
 func refused(d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind string) string {
+	return refusedChain(d, snap, profile, tier, kind, false)
+}
+
+func refusedChain(d *Dispatcher, snap lib.DispatchConfig, profile, tier, kind string, unattendedChain bool) string {
 	p, _ := profileOf(snap, profile)
-	h, why := d.reserve(snap, p, tier, kind, "probe", false)
+	h, why := d.reserve(snap, p, tier, kind, "probe", false, unattendedChain)
 	if h != nil {
 		d.release(h, false)
 		return ""
@@ -70,19 +81,68 @@ func TestCeilingSixKeepsEachReserve(t *testing.T) {
 	}
 }
 
-// Ceiling 6, children first: children fill their reserve, then the shared
-// slots, but never the interactive reserve.
-func TestChildrenOverflowIntoSharedNotInteractive(t *testing.T) {
+// Ceiling 6, an unattended chain's children first: they fill the child
+// reserve, then the shared slots, but never the interactive reserve.
+func TestUnattendedChainChildrenOverflowIntoSharedNotInteractive(t *testing.T) {
 	d := bareDispatcher()
 	snap := capsSnapshot(6)
-	fill(t, d, snap, "chat", "read", lib.SubmitKindChild, 4)
-	if why := refused(d, snap, "chat", "read", lib.SubmitKindChild); why == "" {
-		t.Fatal("a fifth child took the interactive reserve")
+	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 4)
+	if why := refusedChain(d, snap, "chat", "read", lib.SubmitKindChild, true); why == "" {
+		t.Fatal("a fifth unattended chain's child took the interactive reserve")
 	}
 	if why := refused(d, snap, "chat", "unattended", lib.SubmitKindTop); why == "" {
 		t.Fatal("unattended work found a shared slot the children hold")
 	}
 	fill(t, d, snap, "chat", "read", lib.SubmitKindTop, 2)
+}
+
+// The CUJ demo (#8864), ceiling 6: a scheduled run's children hold the
+// child reserve and the shared slots; a person's session then delegates a
+// child, which takes the interactive reserve rather than waiting for them.
+func TestAnInteractiveChainsChildIsNotStarvedByAScheduledChain(t *testing.T) {
+	d := bareDispatcher()
+	snap := capsSnapshot(6)
+	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 4)
+	fill(t, d, snap, "tse", "read", lib.SubmitKindChild, 1)
+	// A second person's top-level ask still finds the interactive reserve's other slot.
+	fill(t, d, snap, "chat", "read", lib.SubmitKindTop, 1)
+	if why := refused(d, snap, "chat", "read", lib.SubmitKindTop); why != "install ceiling" {
+		t.Errorf("past the ceiling: %q", why)
+	}
+}
+
+// An interactive chain's children fill the child reserve, then the
+// interactive reserve, then the shared slots, as a person's top-level work
+// does; unattended work never takes what they leave in the interactive
+// reserve.
+func TestInteractiveChainChildrenUseTheInteractiveReserve(t *testing.T) {
+	d := bareDispatcher()
+	snap := capsSnapshot(6)
+	fill(t, d, snap, "chat", "read", lib.SubmitKindChild, 3)
+	if why := refusedChain(d, snap, "chat", "read", lib.SubmitKindChild, true); why != "" {
+		t.Fatalf("an unattended chain's child found no shared slot: %q", why)
+	}
+	fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 2)
+	if why := refused(d, snap, "chat", "unattended", lib.SubmitKindTop); why == "" {
+		t.Fatal("unattended work took the interactive reserve's last slot")
+	}
+	fill(t, d, snap, "chat", "read", lib.SubmitKindChild, 1)
+}
+
+// Counting the reserves, an unattended chain's children sit in the child
+// reserve first: an interactive chain's child overflowing it is charged to
+// the interactive reserve, not to the shared slots an unattended child
+// would otherwise have had to take.
+func TestUnattendedChainChildrenAreCountedInTheChildReserveFirst(t *testing.T) {
+	d := bareDispatcher()
+	snap := capsSnapshot(6)
+	fill(t, d, snap, "chat", "read", lib.SubmitKindChild, 2)
+	fillChain(t, d, snap, "chat", "read", lib.SubmitKindChild, true, 2)
+	// Child reserve: the 2 unattended. Interactive reserve: the 2 interactive. Shared: free.
+	fill(t, d, snap, "chat", "unattended", lib.SubmitKindTop, 2)
+	if why := refused(d, snap, "chat", "read", lib.SubmitKindTop); why != "install ceiling" {
+		t.Errorf("past the ceiling: %q", why)
+	}
 }
 
 // Ceiling 2 (child 1, interactive 0, shared 1): one top-level task of
