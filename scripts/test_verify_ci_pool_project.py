@@ -553,8 +553,10 @@ class GkeAndCmekTest(unittest.TestCase):
             | {"iam/fleet-reconciler/missing/roles/iam.roleAdmin", "iam/fleet-reconciler/missing/roles/serviceusage.serviceUsageAdmin"}
             | {"apis/cloudquotas.googleapis.com", "iam/fleet-reconciler/missing/roles/cloudquotas.admin"},
         )
-        # The reconciler's two backfill roles: only its requirements backfill
-        # uses them, so a leased run and the fleet's re-apply pass without them.
+        # The reconciler's two backfill roles: only the reconcile uses them (its
+        # requirements backfill, and serviceUsageAdmin for the stack's Cloud
+        # Quotas enable where that API is off), so a leased run passes without
+        # them.
         self.assertLessEqual(checker.FLEET_RECONCILER_BACKFILL_ROLES, checker.FLEET_RECONCILER_ROLES)
         # The seeded fleet's Config Sync needs the API and the reconciler's
         # gkehub grant; only the reconcile reads them, so a leased run passes
@@ -4577,9 +4579,11 @@ class IamGrantsTest(unittest.TestCase):
         self.assertIn(f'--title="{checker.PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE}"', page)
 
     def test_a_missing_backfill_role_does_not_say_the_fleet_apply_fails(self):
-        """The two roles the reconciler holds for its requirements backfill are
-        not the stack's: without them the fleet still re-applies, and only the
-        backfill cannot enable an API or create the calendar-mode role."""
+        """The two roles the reconciler holds for its requirements backfill:
+        without them the backfill cannot enable an API or create the
+        calendar-mode role, and the stack's only use, the Cloud Quotas enable,
+        fails only where that API is off, so the message names that and not a
+        failed re-apply."""
         with mock.patch.object(checker, "run_cmd") as run:
             run.side_effect = [
                 _ok(self._wi_policy("kube-agents-evals-3")),
@@ -4593,6 +4597,7 @@ class IamGrantsTest(unittest.TestCase):
         named = [d for d in result.details if "seeded-fleet reconciler" in d]
         self.assertEqual(len(named), 1, result.details)
         self.assertIn("requirements backfill cannot", named[0])
+        self.assertIn("Cloud Quotas enable fails where that API is off", named[0])
         self.assertNotIn("re-apply of bench/tf/fleet fails", named[0])
         self.assertEqual(
             {f.id for f in result.findings},

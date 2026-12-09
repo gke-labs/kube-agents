@@ -614,9 +614,9 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | FORGE_FINDINGS | {FINDING_DNS_AP
 FINDING_CONFIG_MANAGEMENT_API = "apis/anthosconfigmanagement.googleapis.com"
 FINDING_FLEET_RECONCILER_GKEHUB = "iam/fleet-reconciler/missing/roles/gkehub.editor"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, FINDING_FLEET_RECONCILER_GKEHUB}
-# The two roles the reconciler holds for its requirements backfill and not for
-# the stack (hack/fleet_reconcile.py `backfill_requirements`): creating the
-# platform GSA's calendar-mode advice role and enabling a required API. Like
+# The two roles the reconciler holds for its requirements backfill
+# (hack/fleet_reconcile.py `backfill_requirements`): creating the platform
+# GSA's calendar-mode advice role and enabling a required API. Like
 # the gkehub grant, only the reconcile uses them, so a leased run passes
 # without them. The fleet's re-apply needs iam.roleAdmin for nothing, and
 # serviceUsageAdmin only for the surge-quota fixture's Cloud Quotas enable
@@ -2112,7 +2112,8 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                     f"The seeded-fleet reconciler ({FLEET_RECONCILER_MEMBER.split(':', 1)[1]}) is missing "
                     f"{len(reconciler_missing)} role(s) on {project_id}: {', '.join(sorted(reconciler_missing))}. "
                     + (
-                        "Its requirements backfill cannot enable a required API or create the calendar-mode advice role here; "
+                        "Its requirements backfill cannot enable a required API or create the calendar-mode advice role here, "
+                        "and without serviceUsageAdmin the fleet's own Cloud Quotas enable fails where that API is off; "
                         if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ROLES
                         else "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
                     )

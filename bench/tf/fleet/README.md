@@ -211,13 +211,15 @@ lists per region (128 in us-central1 on the dev project it was read on):
       --project=<project> --service=compute.googleapis.com \
       --quota-id=T2D-CPUS-per-project-region --preferred-value=<limit>
 
+(with the preference's own name in place of this stack's where it was adopted under another).
+
 A project holds one preference per quota and region, so an apply fails with a 400 ("Quota
 Preference with dimension '{}' already exist") when the project already has a T2D preference in
 the region: one this stack made, from a state that no longer holds it, or one someone requested
-by hand. Import one this stack made; the import plans the update to 3. A preference under
+by hand. Import one this stack made; the import plans the update to 3 if it was restored. A preference under
 another name is not this stack's to adopt on a pool project, where it means a change to the
 committed `name` the reconcile applies everywhere; tell the fleet owner. On a dev project, a local
-edit of `name` to the existing one plus the import was seen to plan an in-place update (12-09):
+edit of `name` to the existing one plus the import was seen to plan an in-place update (2026-12-09):
 
     tofu import google_cloud_quotas_quota_preference.surge_quota_t2d \
       projects/<project>/locations/global/quotaPreferences/compute_googleapis_com-T2D-CPUS-per-project-region_<region>
