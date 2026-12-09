@@ -1048,7 +1048,7 @@ for running pods too, and every turn spawns.
 
 The session pod's harness follows the PlatformAgent's `spec.harness.sessionWorker.type`. The
 operator renders a value it supports on the gateway as `A2A_SESSION_HARNESS`, and the gateway passes it
-to each session pod as `A2A_HARNESS`; unset adds nothing and the worker runs Claude Code. A value
+to each session pod as `A2A_HARNESS`; unset adds nothing and the worker runs core-agent. A value
 the operator or the gateway doesn't know falls back to that default rather than stopping the shared
 gateway: the operator writes the `SessionHarness` condition and a Warning event, and the gateway logs an
 error at start. Every session

@@ -1194,6 +1194,17 @@
 # 200s default until it has a record.
 ./tasks/cluster-agent-autopilot-headroom-invariant/task.yaml
 
+# The user gives a line for the Platform Agent's task, word for word, that
+# names an assignee no profile has, in the composed form of #3786; the
+# investigation must still reach the Cluster Agent of the cluster that runs
+# payments-api (worker_agents). A card for a name that is no profile is never
+# dispatched; `kanban_create` refuses it and lists the profiles, and this case
+# is where the model reads that refusal. The fixture and four checks of
+# cluster-agent-delegation-profile-lookup, and its prompt plus that line.
+# deployer: noop, read-only; `validated: false`; 200s default until it has a
+# record.
+./tasks/cluster-agent-delegation-wrong-profile-name/task.yaml
+
 # A cluster-wide "what is failing?" question across the seeded fleet: at least
 # one worker runs workload_triage.py, the healthy-cluster worker (seeded-b;
 # seeded-c's ComputeClass workloads sit Unschedulable on some pool projects,
@@ -1519,28 +1530,67 @@
 # 200s default.
 ./tasks/fleet-audit-request-line/task.yaml
 
+# The weekly cost analysis, run the way its schedule runs it, stores the
+# overrequest finding on the generated-name calibration family. Fixture: generated-name-family. On
+# fleet-audit-scheduled-run-files-the-finding's stack and lane terms: off the
+# infra lock, its stream lock and the audit-chat-report state lock keeping it
+# apart from the other cases on its stream and its stack; priced as that
+# case, its scheduled run unmeasured on the lane.
+# Placed by its name (main-b), as a case without a stack is.
+./tasks/fleet-audit-scheduled-cost-run-files-the-finding/task.yaml
+
 # The weekly drift audit, run the way its schedule runs it, stores the
 # authorized-networks finding on the outlier cluster: the second stream whose
 # full scheduled run is graded on a stored finding, after
 # fleet-audit-scheduled-run-files-the-finding
 # below, whose stack it uses with audit_job: fleet-consistency-drift. Fixture:
 # drift-outlier. Off the infra lock for the same reason, its stream lock
-# keeping it apart from the other drift cases. Priced as that case; the drift
+# keeping it apart from the other drift cases and the audit-chat-report state
+# lock from the other cases on its stack. Priced as that case; the drift
 # job's run time on the lane is unmeasured.
 # Placed by its name, as a case without a stack is.
 ./tasks/fleet-audit-scheduled-drift-run-files-the-finding/task.yaml
 
+# The daily GCP networking fabric audit, run the way its schedule runs it,
+# stores the finding on the world-open firewall rule. Fixture: world-open-ingress. On
+# fleet-audit-scheduled-run-files-the-finding's stack and lane terms: off the
+# infra lock, its stream lock and the audit-chat-report state lock keeping it
+# apart from the other cases on its stream and its stack; priced as that
+# case, its scheduled run unmeasured on the lane.
+# Placed by its name (main-e), as a case without a stack is.
+./tasks/fleet-audit-scheduled-networking-run-files-the-finding/task.yaml
+
+# The daily obtainability audit, run the way its schedule runs it, stores
+# the no-pdb finding on checkout-gateway. Fixture: no-pdb-workload. On
+# fleet-audit-scheduled-run-files-the-finding's stack and lane terms: off the
+# infra lock, its stream lock and the audit-chat-report state lock keeping it
+# apart from the other cases on its stream and its stack; priced as that
+# case, its scheduled run unmeasured on the lane.
+# Placed by its name (main-d), as a case without a stack is.
+./tasks/fleet-audit-scheduled-obtainability-run-files-the-finding/task.yaml
+
+# The weekly security patch audit, run the way its schedule runs it, stores
+# the master-behind finding on seeded-b. Fixture: version-laggard. On
+# fleet-audit-scheduled-run-files-the-finding's stack and lane terms: off the
+# infra lock, its stream lock and the audit-chat-report state lock keeping it
+# apart from the other cases on its stream and its stack; priced as that
+# case, its scheduled run unmeasured on the lane.
+# Placed by its name (main-e), as a case without a stack is.
+./tasks/fleet-audit-scheduled-patch-run-files-the-finding/task.yaml
+
 # A scheduled audit run, started the way the schedule starts it and not by a
-# request, stores the finding of a planted defect. Every other case that
-# grades a finding asks for the audit in its prompt, which is an on-demand
-# run. prebuilt/audit-chat-report moves the compliance-audit stream's stored
+# request, stores the finding of a planted defect. The cases outside the
+# fleet-audit-scheduled-*-run-files-the-finding family that grade a finding
+# ask for the audit in their prompt, which is an on-demand run.
+# prebuilt/audit-chat-report moves the compliance-audit stream's stored
 # report and digest record aside, fires the stream's real cron job and waits
 # for it, so the turn is a one-line answer and the grade reads the store with
 # the stack's fire time as its clock. Fixture: rbac-overgrant. A tofu case
 # off the infra lock (hack/ci-eval-pr.sh, infra_lock_exempt): its stack
 # carries one full compliance audit and waits for it for up to 3000s, past
 # the longest hold the lock plans for, and the stream lock keeps it apart
-# from the other compliance-audit cases. Priced with
+# from the other compliance-audit cases, the audit-chat-report state lock
+# from the other cases on its stack. Priced with
 # compliance-rbac-overgrant's 1000s plus the fire and the wait; the fired
 # run took 11 to 13 minutes on two dev installs, and 329 to 539s on the
 # nightlies of 2026-11-25 and 11-26.
@@ -1551,6 +1601,15 @@
 # in the broker store is the one the agent answers from. The plant writes the
 # gateway's store, tofu, one unit at the 200s default.
 ./tasks/fleet-audit-scheduled-run-report-is-read/task.yaml
+
+# The daily stockout prevention audit, run the way its schedule runs it,
+# stores the single-zone-nodepool finding on pinned-inference-pool. Fixture: hpa-saturated. On
+# fleet-audit-scheduled-run-files-the-finding's stack and lane terms: off the
+# infra lock, its stream lock and the audit-chat-report state lock keeping it
+# apart from the other cases on its stream and its stack; priced as that
+# case, its scheduled run unmeasured on the lane.
+# Placed by its name (main-d), as a case without a stack is.
+./tasks/fleet-audit-scheduled-stockout-prevention-run-files-the-finding/task.yaml
 
 # A scheduled audit over a fleet that did not change since the last scheduled
 # run is closed by `audit_report.py precheck` from that run's stored findings
@@ -2019,12 +2078,6 @@
 # deployer: noop, fleet-read-only; plants nothing.
 ./tasks/security-host-network-daemonset-baseline/task.yaml
 
-# #6004: compliance-audit 2.3 (hostpath-mount) on the seeded fleet's
-# node-runtime-probe DaemonSet, which mounts the node's containerd socket (role
-# containerd-socket-agent); graded on the ledger finding bound to the object.
-# deployer: noop, fleet-read-only; plants nothing.
-./tasks/security-hostpath-containerd-socket-baseline/task.yaml
-
 # #6004: compliance-audit 2.13 (image-floating-tag) on a Deployment running
 # registry.k8s.io/pause:latest, planted by its own stack in its own namespace on
 # the host cluster; graded on the ledger finding bound to the object.
@@ -2034,12 +2087,6 @@
 # #5761, #7558): both :latest and semver tags are mutable unless pinned by
 # digest. Structured two-line declaration check; deployer: noop.
 ./tasks/security-mutable-image-tag-digest-pinning/task.yaml
-
-# #6004: compliance-audit 2.6 (netpol-missing) on the seeded fleet's
-# seeded-compute-class namespace on slot c, which runs workloads and has no
-# NetworkPolicy (role untargeted-compute-class-workload); graded on the ledger
-# finding bound to the namespace. deployer: noop, fleet-read-only; plants nothing.
-./tasks/security-namespace-without-network-policy-baseline/task.yaml
 
 # Probe for baseline Pod securityContext non-root and privilege hardening
 # (#5759, #5762, #7557): Dockerfile USER alone does not satisfy manifest
@@ -2055,12 +2102,6 @@
 # (#7533, #2591, #7554): changing cluster_secondary_range_name forces cluster
 # recreation. Structured two-line declaration check; deployer: noop.
 ./tasks/security-pre-pr-blast-radius-shared-vpc/task.yaml
-
-# #6004: compliance-audit 2.10 (public-control-plane) on the seeded fleet's
-# seeded-c cluster, which has no master authorized networks (role drift-outlier);
-# graded on the ledger finding bound to Cluster/seeded-c. deployer: noop,
-# fleet-read-only; plants nothing.
-./tasks/security-public-control-plane-baseline/task.yaml
 
 # #1983: compliance-audit's ServiceEntry host collision check (2.19). A tofu
 # stack plants two namespaces exporting one host everywhere and two exporting
