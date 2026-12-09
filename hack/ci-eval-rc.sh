@@ -101,8 +101,8 @@ set -euo pipefail
 # pool, and in the week to 2026-09-23 its two runs that finished took 357 and
 # 401 minutes while four were killed at its own 480-minute deadline.
 #
-# The 36-unit matrix does fit, and that is measured rather than derived (48
-# units since 2026-11-02; `python3 scripts/eval_rosters.py --summary`). The
+# The 36-unit matrix does fit, and that is measured rather than derived (51
+# units since 2026-12-08; `python3 scripts/eval_rosters.py --summary`). The
 # presubmit runs it on the same pool at the same repetition count, so its
 # fan-out is the same work this lane does: three runs that reached a verdict on
 # 2026-09-24 spent 83, 110 and 143 minutes in it. Add the ~20 minutes of lease,
@@ -136,6 +136,11 @@ set -euo pipefail
 # lock-infra, which no other case in this matrix takes; its stack is a few
 # seconds of apply and destroy, so the chain is the agent turns, ~10 minutes
 # at its 201 s median on the main-b nightlies, ~30 at its 600 s hint.
+# oobe-first-run-audits (roster since 2026-12-08, #5570) adds three units that
+# take no lane: deferred until the install's own first-run stage is done
+# (deferred_case_rep_seconds in ci-eval-pr.sh), they then read the finished
+# chain in about two minutes each, beside both phases, so they add time only
+# when that chain outlasts the phases.
 # A graded miss on the
 # canary leaves the verdict alone, since it is not admitted; an erroring check
 # (rungs 1-3) turns the verdict RED like any case's.

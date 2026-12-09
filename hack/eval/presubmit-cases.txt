@@ -287,6 +287,23 @@
 # docs/designs/domains.yaml allowlist.
 ./tasks/compliance-rbac-overgrant/task.yaml
 
+# The install's own first-run audit chain (fleet-audits), admitted to the
+# roster 2026-12-08 (#5570 step 3) on its nightly record: clean on every base
+# nightly that graded it from 2026-11-21 to 12-08, at the grading #5816 gave
+# it (the install's own chain, nothing armed). Every presubmit install runs
+# that chain anyway (cost, compliance, obtainability, stockout, upgrade
+# retrospective); this seat grades it on every pull request instead of
+# leaving it ungraded. Deferred (deferred_case_rep_seconds in
+# hack/ci-eval-pr.sh): it takes no lane, launches once the install's
+# first-run stage is done, beside the two phases, and its three repetitions
+# then read the finished chain in about two minutes each, so it adds about
+# six minutes of unit time and, while the phases outlast the chain (52-115
+# minutes after the fan-out on the 2026-11-10 presubmits), no wall clock.
+# A stage still unfinished EVAL_DEFERRED_STAGE_WAIT_SECONDS into the
+# fan-out records its repetitions as infrastructure. Off the infra lock; it
+# requests no pull request and files no card.
+./tasks/oobe-first-run-audits/task.yaml
+
 # ── Held out: seated here without a roster line ──────────────────────────────
 # The documented exception to the 2026-09-22 rule above, one case per
 # coverage tracker (today none: #2013's seat, the compliance canary, became

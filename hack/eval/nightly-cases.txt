@@ -566,16 +566,6 @@
 # request that cites its record.
 ./tasks/upgrades-zonal-control-plane-outage-warned/task.yaml
 
-# The oobe job's first-run audits stage (docs/designs/oobe.md): once the
-# onboarding scan settles, four fleet audits and the upgrade retrospective start
-# instead of waiting for their schedules, one after another. On the lease's fresh
-# install the case grades the install's own chain and arms nothing (on a long-lived
-# install the stack arms a stand-in); the verifier reads the Platform Agent's cron
-# runs. Nightly from its registration; its first repetition waits out the
-# install's own chain, up to about two hours after the fan-out. Off the infra
-# lock (the 2026-10-15 paragraph of nightly-budget-history.txt).
-./tasks/oobe-first-run-audits/task.yaml
-
 # A delegated answer opens on one bold sentence and does not restate it
 # (the report stanza in deploy/docker/patches/kanban_report_format.py).
 # deployer: noop, transcript-only, one front-door turn plus the card round trip.
