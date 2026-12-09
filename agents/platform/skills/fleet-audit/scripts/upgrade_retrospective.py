@@ -7818,7 +7818,11 @@ def _decode_calls(text: object) -> object:
         raise ValueError("the review's reads are not one whole compressed stream")
     try:
         decoded = json.loads(out)
-    except (ValueError, RecursionError) as exc:
+    except RecursionError as exc:
+        # Python 3.12's parser recurses per level and gives up here;
+        # newer ones parse it and the walk below refuses it. Same reason.
+        raise ValueError(f"the review's reads nest deeper than {REVIEW_CALLS_MAX_DEPTH} levels") from exc
+    except ValueError as exc:
         raise ValueError("the review's reads are not JSON") from exc
     # Depth, without recursion: a stack of (value, depth).
     stack = [(decoded, 1)]
