@@ -762,7 +762,14 @@ module "chat_pubsub" {
   manage                      = var.chat_manage_project
   topic_name                  = var.chat_topic_name
   subscription_name           = var.chat_subscription_name
-  project_number              = local.manage_chat_project ? data.google_project.chat_pubsub[0].number : ""
+  # The number from the read above, and the module's own read off: that read
+  # sits inside the depends_on below. read_project_number is a literal because
+  # it decides whether the module's read exists: terraform import, which
+  # lifecycle.sh runs to adopt existing resources before an apply, leaves a
+  # data source it has not read unknown, and a count that followed the number
+  # would then fail every import.
+  read_project_number = false
+  project_number      = local.manage_chat_project ? data.google_project.chat_pubsub[0].number : ""
 
   depends_on = [
     google_project_service.required,
@@ -882,8 +889,15 @@ module "drift_pubsub" {
   # member being ForceNew, replaced it while its sink stayed live. Narrowing
   # the depends_on to the three APIs the module needs does not help, because
   # Terraform resolves an indexed depends_on reference to the whole resource.
+  # read_project_numbers is a literal, and source_project_numbers is keyed on
+  # the source_projects list rather than on the data source: terraform import,
+  # which lifecycle.sh runs to adopt existing resources before an apply,
+  # leaves a data source with no instance in state unknown as a whole (with
+  # no source projects, the drift_pubsub_source read has none), so keys taken
+  # from it, or a count that followed a number, would fail every import.
+  read_project_numbers   = false
   project_number         = data.google_project.drift_pubsub[0].number
-  source_project_numbers = { for project, source in data.google_project.drift_pubsub_source : project => source.number }
+  source_project_numbers = { for project in local.drift_pubsub_source_projects : project => data.google_project.drift_pubsub_source[project].number }
 
   depends_on = [google_project_service.required]
 }

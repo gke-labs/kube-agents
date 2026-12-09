@@ -207,9 +207,12 @@ const relayStopDrainTimeout = 15 * time.Second
 // is cache: a gateway restart loses it, and the terminal path falls back to
 // a stream replay to recover the result — the stream is the record.
 type relayState struct {
-	state    lib.TaskState
-	progress string
-	result   []lib.Part
+	// holdNoticeShown is the dispatcher's hold notice already posted for
+	// the task (#4362), so a repeat after its restart isn't posted again.
+	holdNoticeShown bool
+	state           lib.TaskState
+	progress        string
+	result          []lib.Part
 	// lastLine is the rolling line as last rendered, so a display mode that
 	// drops the narration does not burn a backend edit per progress artifact
 	// re-rendering an unchanged line.
@@ -803,7 +806,16 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 			}
 			return
 		}
-		g.log.Error("relay: session record write failed", "session", rec.Key, "err", err)
+		if errors.Is(err, ErrRecordChanged) {
+			// The record changed after this batch read it (#8831): another
+			// writer, or a copy older than this process's last write. The
+			// newer record stands; this batch's changes to it are not
+			// stored. The batch can't render again on the newer record: its
+			// posts are out, and a terminal has retired its task's route.
+			g.log.Error("relay: record changed since the batch read it; the newer record kept, this batch's changes to it not stored", "session", rec.Key, "err", err)
+		} else {
+			g.log.Error("relay: session record write failed", "session", rec.Key, "err", err)
+		}
 	}
 	// Rendered, so acked whatever the write did: the posts are out, and a
 	// redelivery would make them again.
@@ -995,6 +1007,14 @@ func (g *Gateway) dropCanceledWrite(rec *SessionRecord, taskID, what string) {
 }
 
 func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate, source TerminalSource, render bool, try terminalTry) (redeliver bool) {
+	// A non-final status on the supervisor subject is the dispatcher's hold
+	// notice, the only one the subject's agreement lets through
+	// (lib.IsDispatcherHoldNotice, #4362). It says the task is queued, so it
+	// moves neither the task's state nor its line.
+	if !s.Final && source == TerminalFromSupervisor {
+		g.applyHoldNotice(rec, rs, taskID, s)
+		return false
+	}
 	rs.state = s.Status.State
 	switch {
 	case s.Final:
@@ -1036,6 +1056,50 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 		}
 	}
 	return false
+}
+
+// applyHoldNotice puts the dispatcher's hold notice, in its own words, on
+// the task's status line, as showBusy puts the gateway's busy notice there:
+// an edit of the line while it is still submitted, which
+// relayState.busyShown then keeps the relay's own submitted render from
+// replacing, and a post only for a turn with no line to edit. The task's
+// start replaces it as it replaces the placeholder. It is shown once per
+// task for this gateway process: a dispatcher that restarts mid-hold may
+// send it again, and the room has already been told. The mark is in memory,
+// so a repeat after a gateway restart is shown once more. One that trails
+// the task's start is stale and isn't shown. A door conversation doesn't get
+// it, for the reasons busyNoticeBackend gives: its caller reads a line edit
+// as the task working and every post as output. Nor does a child of a batch,
+// or a task that isn't the turn's own, whose line the room isn't watching.
+func (g *Gateway) applyHoldNotice(rec *SessionRecord, rs *relayState, taskID string, s lib.StatusUpdate) {
+	if rs.holdNoticeShown || !lineStillSubmitted(rs) || isDoorSession(rec.Key) || s.Status.Message == nil {
+		return
+	}
+	if ref, ok := rec.TaskRefFor(taskID); ok && rec.fanOutChild(ref) {
+		return
+	}
+	active := rec.ActiveTask
+	if active == nil || active.TaskID != taskID || active.LineClosed {
+		return
+	}
+	note := joinTextParts(s.Status.Message.Parts)
+	if note == "" {
+		return
+	}
+	rs.holdNoticeShown = true
+	line := withLineNote("⏳ "+note, active.LineNote)
+	if active.StatusMsgID == "" {
+		g.post(rec.Key, line)
+		return
+	}
+	stop := taskID
+	if active.Detached {
+		stop = ""
+	}
+	if g.editLine(rec.Key, active.StatusMsgID, line, stop) {
+		rs.lastLine = line
+		rs.busyShown = true
+	}
 }
 
 func (g *Gateway) applyArtifact(ctx context.Context, rec *SessionRecord, rs *relayState, subject, taskID string, a lib.ArtifactUpdate, render bool) {
@@ -1985,11 +2049,13 @@ func (g *Gateway) retireTaskRoute(ctx context.Context, taskID string) {
 	}
 }
 
-// withRetry runs f up to n times with a short linear-backoff pause.
+// withRetry runs f up to n times with a short linear-backoff pause. A
+// refusal another try can't change (ErrFenced, ErrRecordChanged) returns at
+// once.
 func withRetry(n int, f func() error) error {
 	var err error
 	for i := 0; i < n; i++ {
-		if err = f(); err == nil || errors.Is(err, ErrFenced) {
+		if err = f(); err == nil || errors.Is(err, ErrFenced) || errors.Is(err, ErrRecordChanged) {
 			return err
 		}
 		time.Sleep(time.Duration(i+1) * kvRetryPause)

@@ -113,12 +113,13 @@ type Config struct {
 	// rather than trusting either, because a mismatch is silent: the
 	// connection succeeds and every reply goes to an inbox the grants do not
 	// cover. A profile pod (ProfileExecutor) has no Session; its pod name
-	// names its consumers and inbox, and its profile is the addressee.
+	// names its inbox, its pod name and its task name a task connection's
+	// consumers and inbox (TaskStem), and its profile is the addressee.
 	PodName string
 
 	// ProfileExecutor marks a pod the dispatcher spawned for an AgentProfile
 	// (lib.EnvProfileExecutor): it publishes as Profile, with Session empty,
-	// and names its consumers for PodName. Required under a bus token for
+	// and names its consumers for PodName and the task (TaskStem). Required under a bus token for
 	// that shape, because without it an empty Session is refused as the
 	// session pod that lost its name.
 	ProfileExecutor bool
@@ -308,6 +309,12 @@ type Config struct {
 	// child, named in the delivery turn. Empty writes none.
 	DelegationResultDir string
 
+	// VerbatimResults is the allowlist of collector commands whose record a
+	// delegated child returns as its command printed it (verbatimresult.go).
+	// A profile worker sets it on a child task's Config only; nil returns
+	// every result as the model wrote it.
+	VerbatimResults *VerbatimResults
+
 	// TaskStem names the consumers of a profile worker's task connection
 	// (lib.TaskConsumerStem), which the callout grants instead of the pod's.
 	// Empty for every other run.
@@ -342,9 +349,10 @@ func (c Config) Addressee() string {
 
 // consumerStem names this process's consumers on TASKS. A session pod's is its
 // session, which is also its pod name and its addressee. A profile pod's is
-// its pod name, not its profile: every pod of one AgentProfile shares the
-// addressee, and two of them running at once must not share consumer names
-// (the callout's profile narrowing grants exactly <pod>-<role>). Without a pod
+// its pod name and its task (TaskStem, lib.TaskConsumerStem), not its
+// profile: every pod of one AgentProfile shares the addressee, and two of
+// them running at once must not share consumer names (the callout's profile
+// narrowing grants exactly <pod>_<task>-<role>, on the task connection). Without a pod
 // name, which is the by-hand static-credential path, it is the addressee.
 func (c Config) consumerStem() string {
 	if c.TaskStem != "" {
@@ -522,13 +530,16 @@ const steerEchoCap = 200
 
 // adapter is one task's run state.
 type adapter struct {
-	cfg  Config
-	log  *slog.Logger
-	c    *lib.Client
-	nc   *nats.Conn
-	js   jetstream.JetStream
-	from lib.Party
-	exec *lib.TaskExecution
+	cfg Config
+	// credFetcher fetches a due turn's credential (turnCredentialFetcherFor);
+	// nil is the bus's.
+	credFetcher turnCredentialFetcher
+	log         *slog.Logger
+	c           *lib.Client
+	nc          *nats.Conn
+	js          jetstream.JetStream
+	from        lib.Party
+	exec        *lib.TaskExecution
 	// Identifiers bound from the originating message (assertions 14/15);
 	// the TaskExecution carries them too, but hand-built artifact and
 	// status payloads need them directly.
@@ -554,6 +565,10 @@ type adapter struct {
 	// tools writes the task's per-tool log lines (Config.ToolLines), or is
 	// nil and writes none.
 	tools *toolLog
+	// verbatim follows a child task's allowlisted collector calls and
+	// returns the record its command printed (Config.VerbatimResults,
+	// verbatimresult.go). Nil-safe, and nil outside a child task.
+	verbatim *verbatimCapture
 	// askKind is the mark.ask token for the task's prompt (lib/askkind),
 	// carried on every progress line as the hermes-bridge carries it, so the
 	// gateway's reaction follows a profile task as it follows a platform one
@@ -583,9 +598,10 @@ type adapter struct {
 	// task framed into its opening prompt, "" when it framed none, handed
 	// to the session loop on the outcome.
 	reportFramed string
-	// harnessResult is whether the harness wrote a result for any turn of
-	// this task. A turn the adapter ended first (a delegation, a cancel)
-	// wrote none, and a harness that keeps only completed turns
+	// harnessResult is whether the harness wrote a result that didn't fail
+	// for any turn of this task. A turn the adapter ended first (a
+	// delegation, a cancel) wrote none, and one whose only result failed
+	// committed nothing: a harness that keeps only completed turns
 	// (completedTurnsOnly) never kept it, nor the report framed into it.
 	harnessResult bool
 
@@ -821,6 +837,7 @@ func newTaskAdapter(cfg Config, b *busConns) *adapter {
 		from:     lib.Party{Session: cfg.Addressee(), AgentType: string(cfg.driver().Harness()), Profile: cfg.Profile},
 		appended: map[string]bool{},
 		tools:    newToolLog(cfg.Logger, cfg.TaskID, cfg.ToolLines),
+		verbatim: newVerbatimCapture(cfg.VerbatimResults),
 	}
 }
 
@@ -877,7 +894,7 @@ type turnOutcome struct {
 func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq uint64, plan turnPlan) turnOutcome {
 	// Removed after the run however it ends, a panic included: a later turn
 	// or a wake never sees this one's credential.
-	defer a.beginTurnCredential(origin)()
+	defer a.beginTurnCredential(ctx, origin)()
 	var out turnOutcome
 	if perr := taskguard.Guard(a.log, "task", []any{"task", a.cfg.TaskID}, func() {
 		out = a.run(ctx, origin, originSeq, plan)
@@ -1575,6 +1592,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					switch ev.Kind {
 					case EventToolResult:
 						a.tools.ended(ev)
+						a.verbatim.ended(ev)
 						// A tool step's result is in. Its content, when the
 						// driver carries one, feeds the seen-values set for the
 						// answer's scrub and is never published. And the call
@@ -1635,10 +1653,16 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						a.flushProgressTail(ctx)
 						a.seam(seamActivity, ev.Tool)
 						a.tools.started(ev)
+						a.verbatim.started(ev)
 						a.cfg.Trajectory.Record(a.taskID, ev.Tool, ev.Input, nil, time.Now())
 						a.publishActivity(ctx, ev)
 					case EventResult:
-						a.harnessResult = true
+						// A failed result commits nothing on a harness that
+						// keeps only completed turns, so only one that didn't
+						// fail counts as kept (#8584).
+						if !ev.Failed {
+							a.harnessResult = true
+						}
 						a.flushProgressTail(ctx)
 						// What the turn cost goes out first, whatever the turn
 						// decided: a delegating turn, a steered one and an errored
@@ -2110,7 +2134,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
 	case sawResult && resultErr == "":
-		return a.completeWith(resultText)
+		// A child that ran an allowlisted collector command returns the
+		// record that command printed, at the head of its result.
+		return a.completeWith(a.verbatim.compose(resultText))
 	case sawResult:
 		state := lib.StateFailed
 		// The token is the driver's: a reason word, but a driver may
@@ -2698,10 +2724,10 @@ func unstructuredReasoningReason(harnessSession string) string {
 // threshold has reaped it, is not an error.
 func (a *adapter) sessionConsumer(ctx context.Context, role, filter string, cfg jetstream.ConsumerConfig) (jetstream.Consumer, error) {
 	name := lib.SessionConsumerName(a.cfg.consumerStem(), role)
-	// A reused session and a warm profile worker run task after task under
-	// one stem (a profile worker's is the pod's until its confirms carry a
-	// task credential), so the previous task's consumer goes first rather
-	// than lending this one its delivery state.
+	// A reused session runs task after task under one stem, so the previous
+	// task's consumer goes first rather than lending this one its delivery
+	// state. A profile worker's stem is its task's (TaskStem): the delete
+	// removes whatever stands under that task's names.
 	if a.cfg.SessionReuse || a.cfg.ProfileExecutor {
 		_ = deleteConsumer(ctx, a.nc, a.js, name)
 	}
