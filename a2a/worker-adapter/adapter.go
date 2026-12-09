@@ -724,6 +724,11 @@ type busConns struct {
 	js jetstream.JetStream
 }
 
+// rawConnTestOptions go on the raw connection after its own. Only tests set
+// them, to shorten nats.go's reconnect wait so that an outage longer than
+// its default budget takes a second rather than two minutes.
+var rawConnTestOptions []nats.Option
+
 // dialBus opens the pod's two bus connections with its credential.
 func dialBus(ctx context.Context, cfg Config) (*busConns, func(), error) {
 	return dialBusWith(ctx, cfg, nil)
@@ -807,7 +812,43 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 	// own authorization.timeout still caps the callout's share of the
 	// handshake (spec-nats-deployment.md); what the longer value buys is
 	// the dial, TLS and scheduling share of an attempt on a loaded host.
-	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1))
+	// closing is set when the pod closes the connection itself, so its own
+	// shutdown isn't logged as a loss: LastError keeps the last transient
+	// error, a permission violation for one, until a reconnect clears it.
+	var closing atomic.Bool
+	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1),
+		// nats.go also closes a connection for good when a server refuses it
+		// twice in a row with the same authentication error, whatever
+		// MaxReconnects says. A bus that restarts ahead of the auth callout
+		// that admits its clients does exactly that for a while, so a full
+		// bus restart would still end the pod (gke-labs#7090). The library
+		// connection rebuilds itself after such a close (lib.Client's
+		// rebuild); this one keeps trying instead. A pod the bus keeps
+		// refusing while it is up is the gateway's idle reap's to remove, as
+		// any idle pod is.
+		nats.IgnoreAuthErrorAbort(),
+		// The library connection logs its own drops; these say the same for
+		// this one, which carries the session's JetStream work.
+		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			if err != nil {
+				log.Warn("the bus connection dropped; reconnecting", "conn", "raw", "err", err)
+			}
+		}),
+		nats.ReconnectHandler(func(nc *nats.Conn) {
+			log.Info("the bus connection is back", "conn", "raw", "url", nc.ConnectedUrlRedacted())
+		}),
+		// A close that isn't the pod's own ends the task watcher
+		// (errBusClosed), and the pod exits.
+		nats.ClosedHandler(func(nc *nats.Conn) {
+			if closing.Load() {
+				return
+			}
+			if err := nc.LastError(); err != nil {
+				log.Error("the bus connection closed and will not reconnect", "conn", "raw", "err", err)
+			}
+		}),
+	)
+	rawOpts = append(rawOpts, rawConnTestOptions...)
 	nc, err := nats.Connect(cfg.NATSURL, append(rawOpts, lib.TLSOptions()...)...)
 	if err != nil {
 		c.Close()
@@ -820,6 +861,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 		return nil, nil, fmt.Errorf("jetstream: %w", err)
 	}
 	return &busConns{c: c, nc: nc, js: js}, func() {
+		closing.Store(true)
 		nc.Close()
 		c.Close()
 	}, nil
