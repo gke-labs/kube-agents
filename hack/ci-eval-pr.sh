@@ -1020,6 +1020,9 @@ profile_and_dump_on_exit() {
   signal_replay_shadow_collector
   collect_bench_results
   report_partial_verdict
+  # A run killed during the cluster phase: that phase's gateway log, before
+  # collect_gateway_log, which takes it itself when nothing collected earlier.
+  [ -z "${CLUSTER_PHASE_STARTED:-}" ] || collect_cluster_phase_gateway_log
   collect_gateway_log
   collect_agent_pod_diagnostics
   collect_litellm_log
@@ -6975,6 +6978,8 @@ done
 # Phase 3, last: the cases whose stack creates a GKE cluster (unit_phase).
 if [ "${CLUSTER_TOTAL}" -gt 0 ]; then
   echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] every other unit is done; launching the ${CLUSTER_TOTAL} unit(s) of the cases whose stack creates a GKE cluster (${CLUSTER_STACK_NAMES})"
+  # Read by the EXIT trap, so a run killed mid-phase still keeps the log.
+  CLUSTER_PHASE_STARTED=1
   launch_units "${UNIT_QUEUE_CLUSTER}" "${EVAL_TASK_PARALLELISM}" "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
   wait
   collect_cluster_phase_gateway_log

@@ -2509,7 +2509,7 @@ def validate_case(
                 problems.append("'scope_exclude:' excludes every seeded slot; leave at least one in scope")
 
     # The hold a case puts on the install (agent_cluster, all, a reason). The
-    # runner runs a holding case alone after every other unit, in a loop of its
+    # runner runs a holding case alone after the first two phases, in a loop of its
     # own; a case that also excluded scope would run twice, once in each loop.
     if "scope_hold" in spec:
         reader = scope_hold_reader()

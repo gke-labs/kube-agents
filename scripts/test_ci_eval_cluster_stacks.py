@@ -42,6 +42,15 @@ NOT_A_CLUSTER_STACKS = {
 }
 CASE_STACKS_DIR = "prebuilt"
 REACHES_GOOGLE = re.compile(r'provider\s+"google|\bgoogle_[a-z]|hashicorp/google|container clusters create')
+# A local module a stack sources, whose files count as the stack's own.
+LOCAL_SOURCE = re.compile(r'^\s*source\s*=\s*"(\.\.?/[^"]+)"', re.M)
+READ_SUFFIXES = {".tf", ".sh", ".py"}
+# The functions the EXIT trap calls besides the one under test, stubbed.
+TRAP_CALLEES = (
+    "signal_replay_shadow_collector", "collect_bench_results", "report_partial_verdict",
+    "collect_agent_pod_diagnostics", "collect_litellm_log", "collect_credential_proxy_evidence",
+    "wait_replay_shadow_collector", "profile_report", "dump_prow_artifacts_on_failure", "publish_eval_dashboard",
+)
 PHASE_3_LOG = "platform-agent-gateway-cluster-phase.log"
 QUEUE_START = "# A replay-lane safety case runs its live arm in the first phase's own queue,"
 QUEUE_END = "LIVE_TOTAL="
@@ -67,6 +76,24 @@ def registered_stacks() -> dict[str, str]:
         if match:
             out[case] = match.group(1)
     return out
+
+
+def stack_text(stack_dir: pathlib.Path, seen: set | None = None) -> str:
+    """The stack's own source files, then those of every local module it sources."""
+    seen = set() if seen is None else seen
+    stack_dir = stack_dir.resolve()
+    if stack_dir in seen or not stack_dir.is_dir():
+        return ""
+    seen.add(stack_dir)
+    text = "".join(p.read_text(encoding="utf-8", errors="replace")
+                   for p in sorted(stack_dir.rglob("*")) if p.is_file() and p.suffix in READ_SUFFIXES)
+    for source in LOCAL_SOURCE.findall(text):
+        text += stack_text(stack_dir / source, seen)
+    return text
+
+
+def reaches_google(stack_dir: pathlib.Path) -> bool:
+    return bool(REACHES_GOOGLE.search(stack_text(stack_dir)))
 
 
 def creates_cluster(stack: str, reuse: bool) -> bool:
@@ -151,12 +178,24 @@ class ClassificationTest(unittest.TestCase):
             with self.subTest(stack=stack):
                 self.assertFalse([p.name for p in files if p.name.endswith(".tf.json")],
                                  "a .tf.json stack is not read by stack_creates_cluster")
-                text = "".join(p.read_text(encoding="utf-8", errors="replace") for p in files if p.suffix in {".tf", ".sh", ".py"})
-                if not REACHES_GOOGLE.search(text):
+                if not reaches_google(stack_dir):
                     continue
                 created = creates_cluster(stack, reuse=False)
                 self.assertNotEqual(created, stack in NOT_A_CLUSTER_STACKS,
                                     f"{stack}: classify it as cluster-creating or add it to NOT_A_CLUSTER_STACKS")
+
+
+    def test_a_stack_whose_only_google_reference_is_in_a_sourced_module_reaches_google(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "prebuilt" / "x").mkdir(parents=True)
+            (root / "modules" / "c").mkdir(parents=True)
+            (root / "prebuilt" / "x" / "main.tf").write_text('module "c" {\n  source = "../../modules/c"\n}\n')
+            (root / "modules" / "c" / "main.tf").write_text('resource "google_container_cluster" "c" {}\n')
+            (root / "prebuilt" / "y").mkdir()
+            (root / "prebuilt" / "y" / "main.tf").write_text('resource "null_resource" "n" {}\n')
+            self.assertTrue(reaches_google(root / "prebuilt" / "x"))
+            self.assertFalse(reaches_google(root / "prebuilt" / "y"))
 
 
 class GatewayLogTest(unittest.TestCase):
@@ -192,6 +231,33 @@ class GatewayLogTest(unittest.TestCase):
         phase = text[text.index('launch_units "${UNIT_QUEUE_CLUSTER}"'):]
         self.assertLess(phase.index("  wait\n"), phase.index("collect_cluster_phase_gateway_log"))
         self.assertLess(phase.index("collect_cluster_phase_gateway_log"), phase.index("\nfi\n"))
+
+
+class ExitTrapTest(unittest.TestCase):
+    def trap_calls(self, started: str) -> list[str]:
+        body = "\n".join(
+            ["%s() { :; }" % name for name in TRAP_CALLEES]
+            + [
+                'collect_gateway_log() { echo GATEWAY; }',
+                'collect_cluster_phase_gateway_log() { echo PHASE3; }',
+                f"CLUSTER_PHASE_STARTED={started}",
+                lifted("profile_and_dump_on_exit"),
+                "profile_and_dump_on_exit",
+            ]
+        )
+        proc = run_bash(body)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout.split()
+
+    def test_a_run_killed_in_the_cluster_phase_keeps_its_log(self):
+        self.assertEqual(self.trap_calls("1"), ["PHASE3", "GATEWAY"])
+
+    def test_before_the_cluster_phase_the_trap_takes_only_the_usual_log(self):
+        self.assertEqual(self.trap_calls(""), ["GATEWAY"])
+
+    def test_the_flag_is_set_before_the_phase_launches(self):
+        text = SCRIPT.read_text(encoding="utf-8")
+        self.assertLess(text.index("  CLUSTER_PHASE_STARTED=1\n"), text.index('launch_units "${UNIT_QUEUE_CLUSTER}"'))
 
 
 class HoldRestoreTest(unittest.TestCase):
