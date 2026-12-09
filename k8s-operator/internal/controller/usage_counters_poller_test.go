@@ -484,6 +484,15 @@ func (p *UsageCounterPoller) expireNewerFieldsRecordForTest(agent *agentv1alpha1
 	}
 }
 
+// newerFieldPrunedAtForTest returns the timestamp recorded for one newer-field
+// pruning record on agent, and whether a record is held.
+func (p *UsageCounterPoller) newerFieldPrunedAtForTest(agent *agentv1alpha1.PlatformAgent, field string) (time.Time, bool) {
+	p.r.prunedNewerFieldsMu.Lock()
+	defer p.r.prunedNewerFieldsMu.Unlock()
+	ts, ok := p.r.prunedNewerFields[usagePollKey(agent)][field]
+	return ts, ok
+}
+
 // usageTestReadingsNulls is the six reading fields as merge-patch deletions,
 // what a CRD without them strips from a stored status.
 const usageTestReadingsNulls = `"remediationsMergedTotal":null,"remediationsOpen":null,"proposalsAuthored":null,"remediationsClosedUnmergedTotal":null,"proposalHumanTouches":null,"proposalsMergedUntouched":null`
@@ -504,15 +513,16 @@ const usageTestInferenceNulls = `"inputTokensTotal":null,"outputTokensTotal":nul
 // usageHarness is a poller over a fake client, with the writes it makes
 // counted.
 type usageHarness struct {
-	t        *testing.T
-	cl       client.Client
-	r        *PlatformAgentReconciler
-	p        *UsageCounterPoller
-	stub     *stubUsageSource
-	recorder *record.FakeRecorder
-	clock    time.Time
-	patches  int
-	cmWrites int
+	t         *testing.T
+	cl        client.Client
+	r         *PlatformAgentReconciler
+	p         *UsageCounterPoller
+	stub      *stubUsageSource
+	recorder  *record.FakeRecorder
+	clock     time.Time
+	patches   int
+	lastPatch []byte
+	cmWrites  int
 	// cmUpdateErr, when set, is what the Update interceptor returns for a
 	// ConfigMap write, standing in for an API server that rejects it.
 	cmUpdateErr error
@@ -570,6 +580,13 @@ func newUsageHarness(t *testing.T, agent *agentv1alpha1.PlatformAgent, objs ...c
 	funcs := interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 			h.patches++
+			if _, ok := obj.(*agentv1alpha1.PlatformAgent); ok {
+				data, dataErr := patch.Data(obj)
+				if dataErr != nil {
+					h.t.Fatalf("serializing status patch: %v", dataErr)
+				}
+				h.lastPatch = data
+			}
 			err := c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
 			// A pruning CRD drops the fields from what is stored as well as from
 			// the echo, so the store is stripped with a second patch the poller
@@ -5555,5 +5572,134 @@ func TestUsagePoller_StockoutProposalReadingsHaveTheirOwnPruningRecord(t *testin
 		if held[spec.field] {
 			t.Errorf("held fields %v after CRD upgrade, want %s released", held, spec.field)
 		}
+	}
+}
+
+// While a reading record is pruned and fresh, a patch driven by an unrelated
+// counter moving must neither carry that record's fields nor advance its
+// pruning timestamp — otherwise steady counter traffic keeps re-stamping the
+// record and prevents reprobing once the CRD is upgraded.
+func TestUsagePoller_PrunedReadingRecordIsNotCarriedOrRefreshedByUnrelatedCounterPatch(t *testing.T) {
+	cases := []struct {
+		name        string
+		record      string
+		kinds       []usageReadingKind
+		setPruning  func(*usageHarness, bool)
+		wantEntries map[string]int64
+	}{
+		{
+			name:        "proposal readings",
+			record:      usageNewerFieldReadings,
+			kinds:       []usageReadingKind{usageReadingOutcomes, usageReadingDetails},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningReadings = v },
+			wantEntries: usageTestReadings(1),
+		},
+		{
+			name:        "people readings",
+			record:      usageNewerFieldPeople,
+			kinds:       []usageReadingKind{usageReadingPeople},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningPeople = v },
+			wantEntries: map[string]int64{usageExportPeopleSeen7d: 3, usageExportPeopleSeen30d: 11},
+		},
+		{
+			name:        "origin readings",
+			record:      usageNewerFieldOrigins,
+			kinds:       []usageReadingKind{usageReadingOrigins},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningOrigins = v },
+			wantEntries: usageTestOrigins(7),
+		},
+		{
+			name:        "stockout proposal readings",
+			record:      usageNewerFieldStockoutProposals,
+			kinds:       []usageReadingKind{usageReadingStockoutProposals},
+			setPruning:  func(h *usageHarness, v bool) { h.pruningStockout = v },
+			wantEntries: usageTestStockout(1, 2, 1),
+		},
+	}
+
+	patchUsageFields := func(t *testing.T, raw []byte) map[string]any {
+		t.Helper()
+		var body struct {
+			Status struct {
+				Usage map[string]any `json:"usage"`
+			} `json:"status"`
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Fatalf("parsing status patch %s: %v", string(raw), err)
+		}
+		return body.Status.Usage
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			created := usageClock(0).Add(-time.Hour)
+			agent := usagePeopleTestAgent(created, false)
+			h := newUsageHarness(t, agent, usagePeopleObjects(created)...)
+			tc.setPruning(h, true)
+			h.stub.set(gatewayAddr(), 0, nil)
+			h.stub.set(brokerAddr(), 0, ptr.To(200.0))
+			combined := map[string]int64{}
+			maps.Copy(combined, usageTestReadings(1))
+			maps.Copy(combined, usageTestStockout(1, 2, 1))
+			h.stub.setReadings(brokerAddr(), combined, usageReadingOutcomes, usageReadingDetails, usageReadingStockoutProposals)
+			h.setPeople(3, 11)
+			h.stub.set(chatAddr(), 0, ptr.To(1.0))
+			h.stub.setReadings(chatAddr(), usageTestOrigins(7), usageReadingOrigins)
+
+			// Initial poll at t=5m stamps the pruned record.
+			h.poll(5)
+			recordedAt, ok := h.p.newerFieldPrunedAtForTest(agent, tc.record)
+			if !ok || !recordedAt.Equal(usageClock(5)) {
+				t.Fatalf("after initial poll: pruned=%v at %v, want true at %v", ok, recordedAt, usageClock(5))
+			}
+
+			prunedSpecs := usageReadingKindsOf(usageReadingSpecs, tc.kinds...)
+
+			// Unrelated counter traffic while the record is fresh (including at
+			// usageStatusReprobeInterval-1m) must patch the moving counter without
+			// carrying the pruned record's fields or advancing its timestamp.
+			for _, step := range []struct {
+				minute int
+				events int64
+			}{
+				{minute: 7, events: 4},
+				{minute: 9, events: 9},
+			} {
+				beforePatches := h.patches
+				h.stub.set(gatewayAddr(), step.events, nil)
+				h.poll(step.minute)
+				if h.patches != beforePatches+1 {
+					t.Fatalf("minute %d: patches = %d, want %d (unrelated counter moved)", step.minute, h.patches, beforePatches+1)
+				}
+				if got := h.status().EventsIngestedTotal; got != step.events {
+					t.Fatalf("minute %d: eventsIngestedTotal = %d, want %d", step.minute, got, step.events)
+				}
+				patchedUsage := patchUsageFields(t, h.lastPatch)
+				for _, spec := range prunedSpecs {
+					if _, present := patchedUsage[spec.field]; present {
+						t.Errorf("minute %d: unrelated counter patch carried pruned field %q: %s", step.minute, spec.field, string(h.lastPatch))
+					}
+				}
+				gotAt, stillPruned := h.p.newerFieldPrunedAtForTest(agent, tc.record)
+				if !stillPruned || !gotAt.Equal(usageClock(5)) {
+					t.Fatalf("minute %d: pruning record timestamp = %v (held=%v), want unchanged %v", step.minute, gotAt, stillPruned, usageClock(5))
+				}
+			}
+
+			// At t=10m (exactly usageStatusReprobeInterval after t=5m), the un-refreshed
+			// record expires on its own without manual expiry, so an upgraded CRD lands
+			// the readings and clears the pruning record.
+			tc.setPruning(h, false)
+			h.poll(10)
+			status := h.status()
+			for _, spec := range prunedSpecs {
+				if got, want := usageReadingValue(status, spec.field), tc.wantEntries[spec.field]; got != want {
+					t.Errorf("at reprobe boundary after CRD upgrade: %s = %d, want %d", spec.field, got, want)
+				}
+			}
+			if gotAt, stillPruned := h.p.newerFieldPrunedAtForTest(agent, tc.record); stillPruned {
+				t.Fatalf("after CRD upgrade reprobe: pruning record %s still held at %v, want cleared", tc.record, gotAt)
+			}
+		})
 	}
 }
