@@ -312,6 +312,24 @@ class TestFailedRuns(StoreTestCase):
         self.assertEqual(self.ok("runs", AUDIT, "--repo", REPO)["liveness"], "failed")
         self.assertEqual(self.ok("runs", AUDIT, "--repo", "acme/other")["liveness"], "completed")
 
+    def test_streams_rows_read_each_repo_s_own_newest_run(self):
+        """Both ways round: a row never takes `failed` or `completed` from a sibling."""
+        for failed_first in (True, False):
+            with self.subTest(failed_first=failed_first):
+                self.setUp()
+                stamps = ("20260826T063100.000000Z", "20260826T064100.000000Z")
+                bad, good = stamps if failed_first else stamps[::-1]
+                self.write_run(AUDIT, bad, [], outcome="failed")
+                self.write_run(AUDIT, good, [finding("z")], repo="acme/other")
+                rows = {row["repo"]: row for row in self.ok("streams")["streams"]}
+                self.assertEqual(rows[REPO]["liveness"], "failed")
+                self.assertEqual(rows["acme/other"]["liveness"], "completed")
+
+    def test_runs_for_a_repo_with_no_run_yet_reads_never(self):
+        self.write_run(AUDIT, "20260826T063100.000000Z", [finding("a")])
+        self.stream_dir(AUDIT, "acme/other")
+        self.assertEqual(self.ok("runs", AUDIT, "--repo", "acme/other")["liveness"], "never")
+
     def test_runs_for_a_repo_keeps_the_streams_lease(self):
         self.write_run(AUDIT, "20260826T063100.000000Z", [], outcome="failed")
         self.write_claim(AUDIT, 30)
@@ -360,6 +378,10 @@ class TestFailedRuns(StoreTestCase):
         self.assertNotIn("--run good-run", payload["error"])
         self.assertIn("good-run, a run id and not a stamp", payload["error"])
         self.assertEqual(payload["last_good_run"], "good-run")
+        # A stamp spelled with `.json` is still one --run reads.
+        self.write_failed(last_good_run="20260825T063100.000000Z.json")
+        self.assertIn("--run 20260825T063100.000000Z if `runs` still lists it",
+                      self.refused("findings", AUDIT)["error"])
 
     def test_the_refusal_names_a_plain_stage_and_drops_any_other(self):
         self.write_failed()

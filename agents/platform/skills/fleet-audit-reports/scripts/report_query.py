@@ -490,14 +490,20 @@ def _last_good_hint(last_good: str | None) -> str:
     """
     if last_good is None:
         return "The failure names no last good run."
+    stamp = last_good[: -len(".json")] if last_good.endswith(".json") else last_good
     try:
-        datetime.strptime(last_good, report_status.RUN_STAMP_FORMAT)
+        datetime.strptime(stamp, report_status.RUN_STAMP_FORMAT)
     except ValueError:
         return (
             f"The last good run's id is {last_good}, a run id and not a stamp, so --run "
             "cannot read it; name it if the question allows an older run."
         )
-    return f"If the question allows an older run, read the last good one with --run {last_good}."
+    # The refusal can't see the ring, and a run of failures can push the good
+    # run out of it, so the hint says where to check.
+    return (
+        f"If the question allows an older run, read the last good one with --run {stamp} "
+        "if `runs` still lists it; if not, it has left the ring and cannot be read."
+    )
 
 
 def _findings_of(audit_id: str, name: str, envelope: dict) -> list[dict]:
@@ -619,7 +625,9 @@ def _stream_row(audit_id: str, stream: dict, repo: str | None, entry: dict) -> d
     return {
         "audit_id": audit_id,
         "repo": repo,
-        "liveness": stream.get("liveness"),
+        # The repository's own (`repo_liveness`): its newest run decides
+        # `completed` or `failed`, as `runs --repo` reads it.
+        "liveness": report_status.repo_liveness(stream, repo) if repo is not None else stream.get("liveness"),
         # "failed" when this repository's newest run stored a failure, not a
         # report: its counts below are then null, never zero. "ok" or null
         # (every fleet-audit run) is a report.

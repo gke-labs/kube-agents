@@ -775,12 +775,15 @@ def repo_liveness(stream: dict, repo: str | None) -> str | None:
     and `never` stand for every repository. Between `completed` and `failed`
     the named repository's own newest run decides: `_stream_latest` lets a
     newer good run elsewhere supersede an older failure for the stream as a
-    whole, but not for the repository whose newest run failed.
+    whole, but not for the repository whose newest run failed. A repository
+    with no stored run yet is `never`, whatever its siblings hold.
     """
     state = stream.get("liveness")
     entry = (stream.get("repos") or {}).get(repo) if repo is not None else None
-    if state not in ("completed", FAILED_OUTCOME) or not entry or entry.get("latest") is None:
+    if state not in ("completed", FAILED_OUTCOME) or not entry:
         return state
+    if entry.get("latest") is None:
+        return "never"
     return FAILED_OUTCOME if run_failed(entry["latest"]) else "completed"
 
 
