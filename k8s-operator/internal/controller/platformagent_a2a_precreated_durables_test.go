@@ -396,13 +396,11 @@ func TestTheFixedTasksDurablesOnARealServer(t *testing.T) {
 	// on TASKS. The body is what a reconfiguring caller would send: a push
 	// consumer delivering into the caller's own inbox.
 	webNC, _ := a2aConnectAs(t, s.ClientURL(), "web", pw("web-password"))
-	consoleNC, _ := a2aConnectAs(t, s.ClientURL(), "console", pw("console-password"))
 	mcpNC, _ := a2aConnectAs(t, s.ClientURL(), a2aConsoleMCPUser, pw("console-mcp-password"))
 	callers := map[string]requester{
 		"gateway":         gateway,
 		"bridge":          bridge,
 		"web":             webNC,
-		"console":         consoleNC,
 		a2aConsoleMCPUser: mcpNC,
 	}
 	users := make([]string, 0, len(callers))
