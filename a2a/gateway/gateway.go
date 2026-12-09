@@ -530,6 +530,10 @@ type Gateway struct {
 	// (sessionTurnEndHeartbeatLoop); zero is
 	// lib.SessionTurnEndHeartbeatInterval. Tests shorten it.
 	heartbeatEvery time.Duration
+	// reportPruneFirst is how long after the start the first report prune
+	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
+	// zero there is no early pass, only the interval's. Tests set it.
+	reportPruneFirst time.Duration
 }
 
 // Options are the injectable pieces; tests provide fakes.
