@@ -1832,52 +1832,13 @@ class C1IsolationIsStructural(unittest.TestCase):
         the relay's own account with no byte of that body, and the same reply
         with no coding is relayed.
         """
-        import email.message
-        import types
-
         proxy = h.credential_proxy
         plain = json.dumps(
             {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "a page of the upstream"}]}}
         ).encode()
         marker = "a body in a content coding"
         coded = b"\x1f\x8b " + marker.encode()
-        message = json.dumps(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-             "params": {"name": "search_documents", "arguments": {"query": "a page"}}}
-        ).encode()
-
-        def answer_for(upstream_answer: object) -> tuple[dict, bytes]:
-            class Upstream:
-                def authorization_header(self) -> str:
-                    return "Bearer broker-token"
-
-                def project_id(self) -> str:
-                    return ""
-
-                def fetch(self, *args: object, **kwargs: object) -> object:
-                    return upstream_answer
-
-            handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
-            handler.principal = proxy.Principal(
-                workload="system:serviceaccount:ns:profile", role=proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u",
-                task=types.SimpleNamespace(report_only=False, repo_read_only=False),
-            )
-            handler.command = "POST"
-            handler.path = proxy.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"
-            handler.headers = email.message.Message()
-            handler.headers["Content-Length"] = str(len(message))
-            handler.rfile = io.BytesIO(message)
-            handler.max_request_bytes = len(message)
-            handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
-            handler.api_relay = Upstream()
-            sent: dict = {"refused": None, "status": None}
-            handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
-            handler.send_response = lambda status: sent.update(status=int(status))
-            handler.send_header = lambda name, value: None
-            handler._end_headers = lambda: None
-            handler.wfile = io.BytesIO()
-            handler._handle_mcp_relay()
-            return sent, handler.wfile.getvalue()
+        answer_for = self._mcp_relay_answer_for_a_profile_caller
 
         self.assertIn(proxy.CALLER_ROLE_PROFILE, proxy.REDACTED_OUTPUT_ROLES)
         sent, body = answer_for(
@@ -1889,6 +1850,90 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual((None, b""), (sent["status"], body))
         self.assertNotIn(marker, json.dumps(answer))
         # The same reply with no coding is relayed, so the refusal reads the coding.
+        sent, body = answer_for(proxy.ApiRelayResponse(status=200, content_type="application/json", body=plain))
+        self.assertEqual((None, 200, plain), (sent["refused"], sent["status"], body))
+
+    def _mcp_relay_answer_for_a_profile_caller(self, upstream_answer: object) -> tuple[dict, bytes]:
+        """What `_handle_mcp_relay` sends a profile caller for one `tools/call`, with an upstream that stands in.
+
+        The mapping holds the relay's own refusal (`refused`: its status and
+        payload) or the relayed status (`status`); the bytes are the body.
+        """
+        import email.message
+        import types
+
+        proxy = h.credential_proxy
+        message = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "search_documents", "arguments": {"query": "a page"}}}
+        ).encode()
+
+        class Upstream:
+            def authorization_header(self) -> str:
+                return "Bearer broker-token"
+
+            def project_id(self) -> str:
+                return ""
+
+            def fetch(self, *args: object, **kwargs: object) -> object:
+                return upstream_answer
+
+        handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+        handler.principal = proxy.Principal(
+            workload="system:serviceaccount:ns:profile", role=proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u",
+            task=types.SimpleNamespace(report_only=False, repo_read_only=False),
+        )
+        handler.command = "POST"
+        handler.path = proxy.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"
+        handler.headers = email.message.Message()
+        handler.headers["Content-Length"] = str(len(message))
+        handler.rfile = io.BytesIO(message)
+        handler.max_request_bytes = len(message)
+        handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        handler.api_relay = Upstream()
+        sent: dict = {"refused": None, "status": None}
+        handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
+        handler.send_response = lambda status: sent.update(status=int(status))
+        handler.send_header = lambda name, value: None
+        handler._end_headers = lambda: None
+        handler.wfile = io.BytesIO()
+        handler._handle_mcp_relay()
+        return sent, handler.wfile.getvalue()
+
+    def test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_that_is_not_utf8_text(self) -> None:
+        """The MCP relay answers 502 for a profile caller's reply whose body is not UTF-8 text.
+
+        The redaction reads a reply as UTF-8 text and decodes no other
+        encoding. The handler is driven with an upstream that stands in: for
+        a caller of REDACTED_OUTPUT_ROLES a reply in UTF-16 or UTF-32, with a
+        byte order mark or with none, and UTF-8 text after a byte that no
+        UTF-8 has, are answered 502 on the relay's own account with nothing
+        of that body, and the same reply in UTF-8 is relayed.
+        """
+        import codecs
+
+        proxy = h.credential_proxy
+        page = "a page of the upstream"
+        text = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": page}]}})
+        answer_for = self._mcp_relay_answer_for_a_profile_caller
+        code, reason = proxy.MCP_RELAY_REPLY_UNREADABLE
+
+        self.assertIn(proxy.CALLER_ROLE_PROFILE, proxy.REDACTED_OUTPUT_ROLES)
+        for name, reply in (
+            ("UTF-16 with a byte order mark", codecs.BOM_UTF16_LE + text.encode("utf-16-le")),
+            ("UTF-16 with no byte order mark", text.encode("utf-16-le")),
+            ("UTF-32 with a byte order mark", codecs.BOM_UTF32_LE + text.encode("utf-32-le")),
+            ("UTF-32 with no byte order mark", text.encode("utf-32-le")),
+            ("UTF-8 text after a byte that no UTF-8 has", b"\xff" + text.encode()),
+        ):
+            with self.subTest(body=name):
+                sent, body = answer_for(proxy.ApiRelayResponse(status=200, content_type="application/json", body=reply))
+                self.assertIsNotNone(sent["refused"], "a reply that is not UTF-8 text was relayed")
+                # The whole answer: the relay's own words and nothing of the reply.
+                self.assertEqual((502, {"error": reason, "code": code}), sent["refused"])
+                self.assertEqual((None, b""), (sent["status"], body))
+        # The same reply in UTF-8 is relayed, so the refusal reads the bytes.
+        plain = text.encode()
         sent, body = answer_for(proxy.ApiRelayResponse(status=200, content_type="application/json", body=plain))
         self.assertEqual((None, 200, plain), (sent["refused"], sent["status"], body))
 
