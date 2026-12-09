@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestGenerateModelHelmValuesYAML(t *testing.T) {
@@ -1092,5 +1093,111 @@ func TestDynamicVertexDiscoveryFallbackWhenEndpointUnavailable(t *testing.T) {
 	}
 	if got := strings.Join(modelIDs(res.Models), ","); got != "gemini-3.8-flash" {
 		t.Errorf("models: got %q, want gemini-3.8-flash", got)
+	}
+}
+
+// Overlapping cold-cache GET /api/models requests share one discovery fetch
+// and one probe wave via single-flight refresh locks.
+func TestDynamicVertexDiscoveryAndProbingSingleFlight(t *testing.T) {
+	var mu sync.Mutex
+	discoveryCalls := 0
+	probeCalls := 0
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/model/info":
+			_, _ = w.Write([]byte(`{"data":[
+				{"model_name":"model-default","litellm_params":{"model":"vertex_ai/gemini-3.8-flash"},"model_info":{"litellm_provider":"vertex_ai"}},
+				{"model_name":"vertex_ai/*","litellm_params":{"model":"vertex_ai/*"},"model_info":{}}
+			]}`))
+		case "/v1/vertex/models":
+			time.Sleep(40 * time.Millisecond)
+			mu.Lock()
+			discoveryCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"source":"vertex_ai_api","models":[
+				{"id":"gemini-2.5-pro","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.5-pro","supports_reasoning":true}
+			]}`))
+		case "/v1/chat/completions":
+			time.Sleep(40 * time.Millisecond)
+			mu.Lock()
+			probeCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"pong"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	s := modelsServer(gw.URL, nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := getModels(t, s)
+			if got := strings.Join(modelIDs(res.Models), ","); got != "gemini-3.8-flash,gemini-2.5-pro" {
+				t.Errorf("concurrent models: got %q, want gemini-3.8-flash,gemini-2.5-pro", got)
+			}
+		}()
+	}
+	wg.Wait()
+
+	mu.Lock()
+	dCalls, pCalls := discoveryCalls, probeCalls
+	mu.Unlock()
+	if dCalls != 1 {
+		t.Errorf("concurrent cold GETs triggered %d discovery calls, want 1", dCalls)
+	}
+	if pCalls != 1 {
+		t.Errorf("concurrent cold GETs triggered %d probe calls, want 1", pCalls)
+	}
+}
+
+// A per-model probe timeout (context.DeadlineExceeded) is not cached as a
+// 5-minute negative entry, so a subsequent GET re-probes and includes the model
+// once it responds within the deadline.
+func TestPerModelProbeTimeoutDoesNotPoisonCache(t *testing.T) {
+	var mu sync.Mutex
+	attempts := 0
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/model/info":
+			_, _ = w.Write([]byte(`{"data":[
+				{"model_name":"model-default","litellm_params":{"model":"vertex_ai/gemini-3.8-flash"},"model_info":{"litellm_provider":"vertex_ai"}},
+				{"model_name":"vertex_ai/*","litellm_params":{"model":"vertex_ai/*"},"model_info":{}}
+			]}`))
+		case "/v1/vertex/models":
+			_, _ = w.Write([]byte(`{"source":"vertex_ai_api","models":[
+				{"id":"gemini-2.5-pro","provider":"vertex_ai","model_target":"vertex_ai/gemini-2.5-pro","supports_reasoning":true}
+			]}`))
+		case "/v1/chat/completions":
+			mu.Lock()
+			attempts++
+			callNum := attempts
+			mu.Unlock()
+			if callNum == 1 {
+				time.Sleep(150 * time.Millisecond)
+			}
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"pong"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer gw.Close()
+
+	s := modelsServer(gw.URL, nil)
+	s.probeTimeout = 40 * time.Millisecond
+
+	first := getModels(t, s)
+	if got := strings.Join(modelIDs(first.Models), ","); got != "gemini-3.8-flash" {
+		t.Errorf("first GET (timed out): got %q, want only gemini-3.8-flash", got)
+	}
+
+	second := getModels(t, s)
+	if got := strings.Join(modelIDs(second.Models), ","); got != "gemini-3.8-flash,gemini-2.5-pro" {
+		t.Errorf("second GET after timeout: got %q, want gemini-3.8-flash,gemini-2.5-pro (timeout must not poison cache)", got)
 	}
 }

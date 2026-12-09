@@ -238,11 +238,13 @@ type probeEntry struct {
 }
 
 type modelProbeCache struct {
+	refresh sync.Mutex
 	mu      sync.RWMutex
 	entries map[string]probeEntry
 }
 
 type vertexDiscoveryCache struct {
+	refresh sync.Mutex
 	mu      sync.RWMutex
 	models  []ModelOption
 	lastRun time.Time
@@ -345,6 +347,18 @@ func (s *server) discoverVertexModels(ctx context.Context) ([]ModelOption, bool)
 	if s.cfg.LiteLLMURL == "" {
 		return nil, false
 	}
+	s.vertexDiscovery.mu.RLock()
+	if s.vertexDiscovery.loaded && time.Since(s.vertexDiscovery.lastRun) < vertexDiscoveryTTL {
+		cached := make([]ModelOption, len(s.vertexDiscovery.models))
+		copy(cached, s.vertexDiscovery.models)
+		s.vertexDiscovery.mu.RUnlock()
+		return cached, true
+	}
+	s.vertexDiscovery.mu.RUnlock()
+
+	s.vertexDiscovery.refresh.Lock()
+	defer s.vertexDiscovery.refresh.Unlock()
+
 	s.vertexDiscovery.mu.RLock()
 	if s.vertexDiscovery.loaded && time.Since(s.vertexDiscovery.lastRun) < vertexDiscoveryTTL {
 		cached := make([]ModelOption, len(s.vertexDiscovery.models))
@@ -464,6 +478,24 @@ func (s *server) setProbeResult(target string, ok bool) {
 	s.probeCache.mu.Unlock()
 }
 
+func (s *server) uncachedProbeTargets(candidates []ModelOption, probeAll bool, discoveredTargets map[string]bool) []ModelOption {
+	now := time.Now()
+	s.probeCache.mu.RLock()
+	defer s.probeCache.mu.RUnlock()
+	var toProbe []ModelOption
+	for _, opt := range candidates {
+		needsCheck := probeAll || discoveredTargets[opt.ModelTarget]
+		if !needsCheck {
+			continue
+		}
+		entry, seen := s.probeCache.entries[opt.ModelTarget]
+		if !seen || now.Sub(entry.probedAt) >= modelProbeTTL {
+			toProbe = append(toProbe, opt)
+		}
+	}
+	return toProbe
+}
+
 // catalogModelsWithStatus returns the candidates, probing them when probeAll is
 // true or when dynamically discovered Vertex AI models need live endpoint
 // verification. Probe results are cached per server and per target for
@@ -472,68 +504,63 @@ func (s *server) setProbeResult(target string, ok bool) {
 func (s *server) catalogModelsWithStatus(ctx context.Context, candidates []ModelOption, activeModel, activeTarget string, probeAll bool, discoveredTargets map[string]bool) []ModelOption {
 	hasDiscovered := len(discoveredTargets) > 0
 	if (probeAll || hasDiscovered) && s.cfg.LiteLLMURL != "" {
-		now := time.Now()
-		s.probeCache.mu.RLock()
-		var toProbe []ModelOption
-		for _, opt := range candidates {
-			needsCheck := probeAll || discoveredTargets[opt.ModelTarget]
-			if !needsCheck {
-				continue
-			}
-			entry, seen := s.probeCache.entries[opt.ModelTarget]
-			if !seen || now.Sub(entry.probedAt) >= modelProbeTTL {
-				toProbe = append(toProbe, opt)
-			}
-		}
-		s.probeCache.mu.RUnlock()
+		if len(s.uncachedProbeTargets(candidates, probeAll, discoveredTargets)) > 0 {
+			s.probeCache.refresh.Lock()
+			toProbe := s.uncachedProbeTargets(candidates, probeAll, discoveredTargets)
+			if len(toProbe) > 0 {
+				probeTimeout := s.probeTimeout
+				if probeTimeout <= 0 {
+					probeTimeout = modelProbeTimeout
+				}
+				var wg sync.WaitGroup
+				sem := make(chan struct{}, modelProbeConcurrency)
+				results := make(map[string]bool, len(toProbe))
+				var resultsMu sync.Mutex
 
-		if len(toProbe) > 0 {
-			var wg sync.WaitGroup
-			sem := make(chan struct{}, modelProbeConcurrency)
-			results := make(map[string]bool, len(toProbe))
-			var resultsMu sync.Mutex
-
-			for _, opt := range toProbe {
-				wg.Add(1)
-				go func(m ModelOption) {
-					defer wg.Done()
-					select {
-					case sem <- struct{}{}:
-					case <-ctx.Done():
-						return
-					}
-					defer func() { <-sem }()
-					probeCtx, cancel := context.WithTimeout(ctx, modelProbeTimeout)
-					defer cancel()
-					err := s.testModel(probeCtx, m.ID, m.ModelTarget)
-					if err != nil {
-						log.Printf(logPrefix+"model probe failed for %s (%s): %v", m.ID, m.ModelTarget, err)
-						// Do not poison the cache with false negatives when the
-						// caller's context expired or was cancelled.
-						if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				for _, opt := range toProbe {
+					wg.Add(1)
+					go func(m ModelOption) {
+						defer wg.Done()
+						select {
+						case sem <- struct{}{}:
+						case <-ctx.Done():
 							return
 						}
-					} else {
-						log.Printf(logPrefix+"model probe succeeded for %s (%s)", m.ID, m.ModelTarget)
-					}
-					resultsMu.Lock()
-					results[m.ModelTarget] = (err == nil)
-					resultsMu.Unlock()
-				}(opt)
-			}
-			wg.Wait()
+						defer func() { <-sem }()
+						probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+						defer cancel()
+						err := s.testModel(probeCtx, m.ID, m.ModelTarget)
+						if err != nil {
+							log.Printf(logPrefix+"model probe failed for %s (%s): %v", m.ID, m.ModelTarget, err)
+							// Do not poison the cache with 5-minute false negatives when either
+							// the caller's context or the per-model probe timeout expired.
+							if ctx.Err() != nil || probeCtx.Err() != nil ||
+								errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+								return
+							}
+						} else {
+							log.Printf(logPrefix+"model probe succeeded for %s (%s)", m.ID, m.ModelTarget)
+						}
+						resultsMu.Lock()
+						results[m.ModelTarget] = (err == nil)
+						resultsMu.Unlock()
+					}(opt)
+				}
+				wg.Wait()
 
-			if len(results) > 0 {
-				stamped := time.Now()
-				s.probeCache.mu.Lock()
-				if s.probeCache.entries == nil {
-					s.probeCache.entries = make(map[string]probeEntry, len(results))
+				if len(results) > 0 {
+					stamped := time.Now()
+					s.probeCache.mu.Lock()
+					if s.probeCache.entries == nil {
+						s.probeCache.entries = make(map[string]probeEntry, len(results))
+					}
+					for k, v := range results {
+						s.probeCache.entries[k] = probeEntry{ok: v, probedAt: stamped}
+					}
+					s.probeCache.mu.Unlock()
 				}
-				for k, v := range results {
-					s.probeCache.entries[k] = probeEntry{ok: v, probedAt: stamped}
-				}
-				s.probeCache.mu.Unlock()
 			}
+			s.probeCache.refresh.Unlock()
 		}
 	}
 

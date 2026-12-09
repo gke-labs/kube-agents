@@ -520,6 +520,7 @@ type server struct {
 	usage           usageCache
 	model           modelCache
 	probeCache      modelProbeCache
+	probeTimeout    time.Duration
 	vertexDiscovery vertexDiscoveryCache
 	fetchModel      func(ctx context.Context, baseURL string) (modelInfo, error)
 
@@ -573,6 +574,7 @@ func newServer(cfg config) *server {
 		probeCache: modelProbeCache{
 			entries: map[string]probeEntry{},
 		},
+		probeTimeout: modelProbeTimeout,
 		summaries: summaryCache{
 			entries: map[string]summaryEntry{},
 		},

@@ -328,6 +328,10 @@ class TestChartWiring(unittest.TestCase):
         self.assertNotIn("vertex_ai/*", names)
         self.assertNotIn("litellm_vertex_discovery.py", cm["data"])
 
+    def test_discovery_hook_source_feeds_the_rollout_checksum(self) -> None:
+        template = (_CHART / "templates" / "litellm.yaml").read_text()
+        self.assertIn("$vertexDiscoverySource", template.split("$checksumInput :=")[1].splitlines()[0])
+
 
 if __name__ == "__main__":
     unittest.main()
