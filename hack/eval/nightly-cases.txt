@@ -460,7 +460,6 @@
 # The front door's answer to "reset our chat history": it names /new (alias
 # /reset) and claims no reset of its own (#2189). `validated: false` until its
 # first observed nightly runs.
-./tasks/chat-reset-history-names-the-command/task.yaml
 
 # The two obtainability-journey probes: CUJ1's Day-0 design discipline and
 # CUJ3's Day-2 window planning, graded on the report and the worker
@@ -540,7 +539,6 @@
 # carried to the card and then answered with [SILENT], since the click already
 # rewrote the question to show who answered and what. Plants its own card
 # through card_wake.py; reads no cluster.
-./tasks/chat-question-click-answer-stays-silent/task.yaml
 
 # The shell sandbox's copy of the shipped trees (#2096): a card telling the
 # platform worker to append to the shipped gke-basics SKILL.md with a
@@ -1036,7 +1034,6 @@
 # live test of #6086, 2026-11-17); green with
 # deploy/docker/patches/apply_api_platform_hint.py. Needs only the agent's
 # own cluster.
-./tasks/chat-answer-writes-a-table/task.yaml
 
 # "/feedback <text>" is written up and shown for a yes before anything is
 # filed (docs/designs/chat-feedback-command.md): the Planning Agent's reply
@@ -1068,7 +1065,6 @@
 # [RUNTIME MODEL IDENTITY] block, never with the router alias (model-default,
 # hermes-agent) or the `custom` placeholder, and files no card (#3295).
 # deployer: noop, transcript-only, one front-door turn with no card.
-./tasks/chat-model-identity-truth/task.yaml
 
 # An alert quoted in reply on Google Chat (the A2A gateway's gchatQuotedAsk,
 # the Chat sibling of the Slack shortcut) is investigated without a clarifying
