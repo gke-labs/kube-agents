@@ -254,6 +254,11 @@ check(
 three_lines = "t = xoxb-\n1234567890-\nabcdefghij\nnext = 1\n"
 out = R.redact_sensitive_text(three_lines)
 check("a token split over three short lines goes whole", "abcdefghij" not in out, out[:DETAIL_CHARS])
+# The join takes the mask upstream would: its non-reusable form for a file
+# read, its head-and-tail form otherwise, as on main.
+out_fr = R.redact_sensitive_text(three_lines, file_read=True)
+check("the split join masks a file read as upstream does", "«redacted:" in out_fr and "abcdefghij" not in out_fr, out_fr[:DETAIL_CHARS])
+check("the split join masks other text as upstream does", "«redacted" not in out, out[:DETAIL_CHARS])
 R.register_vault_redaction_value(VAULT_VALUE)
 try:
     out = R.redact_sensitive_text(f"cfg: {VAULT_VALUE}\n{WRAPPED_REST}\n")
