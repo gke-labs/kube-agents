@@ -4061,6 +4061,274 @@ class ContextlessKubectlHostHintTest(unittest.TestCase):
                 self.assertNotIn(word, hint.lower())
 
 
+class GcloudRegionQuotaHintTest(unittest.TestCase):
+    """A successful `regions describe` names the per-family quota read it lacks (#7886)."""
+
+    QUOTAS_JSON = '{"quotas": [{"limit": 24.0, "metric": "CPUS", "usage": 8.0}]}\n'
+    DESCRIBE = ["gcloud", "compute", "regions", "describe", "us-central1", "--project=demo-project",
+                "--format=json(quotas)"]
+
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.temp_dir = Path(temp_dir.name)
+
+    def executor(self, stdout="", stderr="", exit_code=0):
+        """An executor whose gcloud prints `stdout`/`stderr` and exits `exit_code`."""
+        executor = CommandExecutor(
+            timeout_seconds=5,
+            max_output_bytes=4096,
+            state_dir=str(self.temp_dir / "state"),
+            scoped_pool=None,
+        )
+        stub_dir = self.temp_dir / "bin"
+        stub_dir.mkdir(exist_ok=True)
+        (stub_dir / "stdout").write_text(stdout, encoding="utf-8")
+        (stub_dir / "stderr").write_text(stderr, encoding="utf-8")
+        stub = stub_dir / "gcloud"
+        stub.write_text(
+            f'#!/bin/bash\ncat "{stub_dir}/stdout"\ncat "{stub_dir}/stderr" >&2\nexit {exit_code}\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        executor.executables["gcloud"] = str(stub)
+        return executor
+
+    def hint(self, project="demo-project", region="us-central1"):
+        return credential_proxy.KUBECTL_HOST_HINT_PREFIX + credential_proxy.GCLOUD_REGION_QUOTA_HINT.format(
+            project=project, region=region
+        )
+
+    def suggested_command(self, hint):
+        return hint.rsplit(": ", 1)[1]
+
+    def test_a_describe_that_printed_its_quotas_gets_the_read_filled_in(self):
+        executor = self.executor(stdout=self.QUOTAS_JSON)
+
+        result = executor.execute(list(self.DESCRIBE))
+
+        self.assertEqual(0, result.exit_code)
+        self.assertEqual(self.QUOTAS_JSON, result.stdout)
+        self.assertEqual(self.hint() + "\n", result.stderr)
+        self.assertIn("--consumer=projects/demo-project", result.stderr)
+        self.assertIn("dimensions.region=us-central1", result.stderr)
+        self.assertIn("compute.googleapis.com/cpus_per_vm_family", result.stderr)
+        self.assertIn("no usage", result.stderr)
+        self.assertEqual(1, result.stderr.count("\n"))
+
+    def test_existing_stderr_is_kept_ahead_of_the_line(self):
+        executor = self.executor(stdout=self.QUOTAS_JSON, stderr="WARNING: something")
+
+        result = executor.execute(list(self.DESCRIBE))
+
+        self.assertEqual(f"WARNING: something\n{self.hint()}\n", result.stderr)
+        self.assertEqual(self.QUOTAS_JSON, result.stdout)
+
+    def test_other_spellings_of_the_describe_get_the_line(self):
+        for argv, project, region in (
+            (["gcloud", "compute", "regions", "describe", "europe-west4", "--project", "other-project"],
+             "other-project", "europe-west4"),
+            (["gcloud", "--project=demo-project", "beta", "compute", "regions", "describe", "us-east4"],
+             "demo-project", "us-east4"),
+            # No --project: gcloud's default project, which the broker does not name.
+            (["gcloud", "compute", "regions", "describe", "us-central1"], "<project>", "us-central1"),
+        ):
+            with self.subTest(argv=argv):
+                executor = self.executor(stdout="quotas:\n- limit: 24.0\n  metric: CPUS\n")
+                result = executor.execute(argv)
+                self.assertEqual(self.hint(project=project, region=region) + "\n", result.stderr)
+
+    def test_a_value_that_is_not_a_plain_id_keeps_its_placeholder(self):
+        executor = self.executor(stdout=self.QUOTAS_JSON)
+
+        result = executor.execute(
+            ["gcloud", "compute", "regions", "describe", "US_CENTRAL", "--project=example.com:proj"]
+        )
+
+        self.assertEqual(self.hint(project="<project>", region="<region>") + "\n", result.stderr)
+
+    def test_a_failed_describe_is_unchanged(self):
+        stderr = "ERROR: (gcloud.compute.regions.describe) Could not fetch resource:\n - Unknown region.\n"
+        executor = self.executor(stdout='{"quotas": []}', stderr=stderr, exit_code=1)
+
+        result = executor.execute(list(self.DESCRIBE))
+
+        self.assertEqual(1, result.exit_code)
+        self.assertEqual(stderr, result.stderr)
+
+    def test_a_describe_with_no_quotas_list_is_unchanged(self):
+        # Collectors read these as failed reads and quote stderr as the reason.
+        for stdout in (
+            '{"quotas": null}\n',
+            '{"quotas": {"metric": "CPUS"}}\n',
+            "quotas: not-a-list\n",
+            '{"quotas": [\n',
+            "garbage quotas ][ {\n",
+            "[]\n",
+        ):
+            with self.subTest(stdout=stdout):
+                executor = self.executor(stdout=stdout)
+                result = executor.execute(list(self.DESCRIBE))
+                self.assertEqual(stdout, result.stdout)
+                self.assertEqual("", result.stderr)
+
+    def test_a_describe_that_lists_an_n4_or_c4_row_is_unchanged(self):
+        for metric in ("N4_CPUS", "C4_CPUS"):
+            with self.subTest(metric=metric):
+                stdout = json.dumps({"quotas": [{"limit": 24.0, "metric": metric, "usage": 0.0}]})
+                executor = self.executor(stdout=stdout)
+                result = executor.execute(list(self.DESCRIBE))
+                self.assertEqual(stdout, result.stdout)
+                self.assertEqual("", result.stderr)
+
+    def test_a_prefixed_or_mentioned_family_metric_still_gets_the_line(self):
+        """Only an exact N4_CPUS or C4_CPUS row suppresses the line: a
+        committed-use metric or a free-text mention is not one."""
+        for quotas in (
+            [{"limit": 24.0, "metric": "COMMITTED_N4_CPUS", "usage": 0.0}],
+            [{"limit": 24.0, "metric": "COMMITTED_C4_CPUS", "usage": 0.0}],
+            [{"limit": 24.0, "metric": "CPUS", "usage": 0.0, "description": "not N4_CPUS"}],
+        ):
+            with self.subTest(quotas=quotas):
+                stdout = json.dumps({"quotas": quotas})
+                result = self.executor(stdout=stdout).execute(list(self.DESCRIBE))
+                self.assertEqual(stdout, result.stdout)
+                self.assertIn("per-family CPU quota", result.stderr)
+
+    def test_the_line_says_how_to_read_the_value(self):
+        hint = self.hint()
+        self.assertIn("-1 is unlimited", hint)
+        self.assertIn("an empty value is unconfirmed (it may be 0), not open", hint)
+
+    def test_a_describe_without_quotas_in_its_output_is_unchanged(self):
+        executor = self.executor(stdout='{"name": "us-central1"}\n')
+
+        result = executor.execute(
+            ["gcloud", "compute", "regions", "describe", "us-central1", "--format=json(name)"]
+        )
+
+        self.assertEqual("", result.stderr)
+
+    def test_other_gcloud_commands_are_unchanged(self):
+        for argv in (
+            ["gcloud", "compute", "regions", "list", "--format=json(name,quotas)"],
+            ["gcloud", "compute", "project-info", "describe", "--format=json(quotas)"],
+            ["gcloud", "compute", "zones", "describe", "us-central1-a"],
+        ):
+            with self.subTest(argv=argv):
+                executor = self.executor(stdout=self.QUOTAS_JSON)
+                result = executor.execute(argv)
+                self.assertEqual(self.QUOTAS_JSON, result.stdout)
+                self.assertEqual("", result.stderr)
+
+    def test_a_profile_callers_confined_describe_is_unchanged(self):
+        # Task confinement admits no `alpha services quota` read, so a profile
+        # worker is never pointed at one.
+        import task_confinement
+
+        target = credential_proxy_client.ClusterTarget(
+            project="demo-project", location="us-central1", cluster="cluster-a"
+        )
+        confined = task_confinement.confine(
+            ["gcloud", "compute", "regions", "describe", "us-central1", "--format=json(quotas)"], None, target
+        )
+        executor = self.executor(stdout=self.QUOTAS_JSON)
+
+        result = executor.execute(confined.argv, confined=confined)
+
+        self.assertEqual(self.QUOTAS_JSON, result.stdout)
+        self.assertEqual("", result.stderr)
+
+    def test_a_cut_or_timed_out_result_is_unchanged(self):
+        for field in ("truncated", "timed_out", "abandoned"):
+            with self.subTest(field=field):
+                came = credential_proxy.ExecutionResult(
+                    exit_code=0, stdout=self.QUOTAS_JSON, stderr="",
+                    duration_ms=1, truncated=False, timed_out=False,
+                )
+                came = replace(came, **{field: True})
+                self.assertIs(came, credential_proxy._with_region_quota_hint(list(self.DESCRIBE), came))
+
+    def test_an_output_cut_by_the_cap_gets_no_line(self):
+        # The executor's own cap, end to end: quotas on stdout, but cut.
+        stdout = '{"quotas": [' + ", ".join(['{"limit": 1.0, "metric": "CPUS"}'] * 400) + "]}"
+        executor = self.executor(stdout=stdout)
+
+        result = executor.execute(list(self.DESCRIBE))
+
+        self.assertTrue(result.truncated)
+        self.assertNotIn(credential_proxy.GCLOUD_REGION_QUOTA_HINT.split(" (")[0], result.stderr)
+
+    def test_the_suggested_read_passes_command_policy(self):
+        import command_policy
+
+        for project, region in (("demo-project", "us-central1"), ("<project>", "<region>")):
+            command = self.suggested_command(self.hint(project=project, region=region))
+            for family in ("N4", "C4"):
+                with self.subTest(project=project, family=family):
+                    argv = shlex.split(command.replace(credential_proxy.GCLOUD_FAMILY_QUOTA_PLACEHOLDER, family))
+                    self.assertEqual(["gcloud", "alpha", "services", "quota", "list"], argv[:5])
+                    decision = command_policy.evaluate(argv)
+                    self.assertTrue(decision.allowed, (argv, decision))
+
+    def test_the_suggested_read_is_one_command(self):
+        command = self.suggested_command(self.hint())
+        argv = shlex.split(command.replace(credential_proxy.GCLOUD_FAMILY_QUOTA_PLACEHOLDER, "N4"))
+        for token in argv:
+            self.assertNotIn(token, ("|", "||", "&&", ";", "&"))
+        self.assertNotIn("\n", command)
+
+    def test_the_suggested_read_matches_the_skill(self):
+        # capacity-obtainability's "A. Quota Verification" documents the same read.
+        skill = (
+            Path(__file__).resolve().parent.parent / "skills" / "capacity-obtainability" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        documented = re.search(r"gcloud alpha services quota list[^`]*?effectiveLimit\)\"", skill, re.S)
+        self.assertIsNotNone(documented)
+        documented_argv = shlex.split(documented.group(0).replace("\\\n", " "))
+        suggested_argv = shlex.split(
+            self.suggested_command(self.hint(project="<project>", region="us-central1")).replace(
+                credential_proxy.GCLOUD_FAMILY_QUOTA_PLACEHOLDER, "N4"
+            )
+        )
+        self.assertEqual(documented_argv, suggested_argv)
+
+    def test_the_suggested_read_matches_the_stockout_sop(self):
+        # The SOP's Remediation Feasibility Gate carries the third copy, with
+        # every value a placeholder.
+        sop = (
+            Path(__file__).resolve().parent.parent / "governance" / "stockout_prevention_sop.md"
+        ).read_text(encoding="utf-8")
+        documented = re.findall(r"`(gcloud alpha services quota list [^`]*)`", sop)
+        self.assertEqual(1, len(documented), documented)
+        self.assertEqual(
+            shlex.split(documented[0]),
+            shlex.split(self.suggested_command(self.hint(project="<project>", region="<region>"))),
+        )
+
+    def test_the_line_is_never_read_as_a_refusal_or_a_halt(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("permission_refusal_stop", _REFUSAL_STOP_PATH)
+        stop = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stop)
+        command = {"command": shlex.join(self.DESCRIBE)}
+        for hint in (self.hint(), self.hint(project="<project>", region="<region>")):
+            for text in (hint, f"{self.QUOTAS_JSON}{hint}\n",
+                         json.dumps({"output": f"{self.QUOTAS_JSON}{hint}\n", "exit_code": 0})):
+                with self.subTest(text=text):
+                    for failed in (True, False):
+                        self.assertIsNone(stop.classify_refusal(command, text, failed=failed))
+                    self.assertIsNone(stop.definitive_block(text))
+                    for pattern in (stop._POLICY_ACTION_RE, stop._RULE_LINE_RE, stop._VERB_LINE_RE,
+                                    stop._RENDER_LINE_RE, stop._API_DENIED_RE):
+                        self.assertIsNone(pattern.search(text), pattern.pattern)
+            # Nor in the proxy's own refusal vocabulary, nor the collectors'
+            # truncation marker.
+            for word in ("refus", "denied", "forbidden", "not permitted", "blocked", "truncated"):
+                self.assertNotIn(word, hint.lower())
+
+
 class ForgeRefreshExecutorTest(unittest.TestCase):
     """A failed refresh splits its diagnosis: detail to the log, none to the caller.
 

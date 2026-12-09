@@ -1454,7 +1454,8 @@ Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP:
 health and stats, not payloads or tokens. The operator reads it by pod IP where it needs one
 particular server: `/varz` for a server's `start`, `config_load_time` and running `version`;
 `/jsz` for the meta group; and `/jsz?streams=true` for the streams each server hosts when the
-meta-group repair judges quorum. The stream and config listing,
+meta-group repair judges quorum. The version walk's gate reads both of those `/jsz` forms before
+it lets the walk advance: the meta group, and every stream's replicas current. The stream and config listing,
 `/jsz?streams=true&config=true`, which the bus migration, a reshape and the session cap read,
 goes by the NATS Service name: every server holds a copy of each stream and its config.
 
