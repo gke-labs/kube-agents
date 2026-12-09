@@ -4024,6 +4024,42 @@ Mutation(
         "location and cluster mints a cluster credential under the project's grant",
     ),
     Mutation(
+        "A3-namespace-scope-reads-the-last-pair-only",
+        "a2a/capability/entry.go",
+        ("\t\tif segs[i] == scopeNamespaceKind {",
+         "\t\tif segs[i] == scopeNamespaceKind && i+scopePairLen == len(segs) {"),
+        "test_A3_a_scope_names_a_namespace_in_a_pair_after_its_first",
+        "read a namespace only in the last pair of a scope, so an ask for a "
+        "resource below a namespace is admitted under a cluster's grant",
+    ),
+    Mutation(
+        "A3-namespace-scope-kind-is-another-word",
+        "a2a/capability/entry.go",
+        ('\tscopeNamespaceKind = "namespace"', '\tscopeNamespaceKind = "ns"'),
+        "test_A3_a_scope_names_a_namespace_in_a_pair_after_its_first",
+        "look for another kind word, so no ask of a bound task counts as an "
+        "ask with a namespace",
+    ),
+    Mutation(
+        "A3-profile-run-on-a-namespace-scope-under-a-cluster-grant",
+        "a2a/capability/verb.go",
+        ("\tif r.HasNamespace() && r != e.Scope {", "\tif r.HasNamespace() && !e.Scope.Contains(r) {"),
+        "test_A3_profile_run_on_a_namespace_scope_needs_a_grant_of_that_scope",
+        "admit a scope with a namespace under each grant that contains it, so a "
+        "dispatcher that asks with the namespace mints it under a cluster's grant",
+    ),
+    Mutation(
+        "A3-profile-run-on-a-namespace-scope-after-the-downgrade",
+        "a2a/capability/verb.go",
+        ("\tif r.HasNamespace() && r != e.Scope {",
+         "\tif claims.none() && !e.runClaims().none() && e.ScheduledRun == nil {\n\t\treturn false, nil\n\t}\n"
+         "\tif r.HasNamespace() && r != e.Scope {"),
+        "test_A3_profile_run_on_a_namespace_scope_needs_a_grant_of_that_scope",
+        "answer the downgrade with an early return ahead of the namespace rule. "
+        "The rule still reads right, and an ask with no run claims gets a "
+        "namespace under a cluster's grant that binds some",
+    ),
+    Mutation(
         "A3-dispatch-takes-a-cluster-for-a-project-shaped-profile",
         "a2a/dispatch/admission.go",
         ("\tif takesProjectTarget(prof) && (hasLocation || hasCluster) {",
