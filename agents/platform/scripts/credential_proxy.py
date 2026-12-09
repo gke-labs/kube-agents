@@ -1136,12 +1136,33 @@ API_RELAY_BODY_CHECKED_LOG = "api body checked request_id=%s rule=%s resource=%s
 # the upstream wrote it. The relay sends no `Accept-Encoding` header and
 # decodes no body, so an answer in another coding is one it did not ask for.
 API_RELAY_IDENTITY_CODING = "identity"
-# The verdict line and the answer of the Cloud API relay for such an answer
-# with a body, for a caller of REDACTED_OUTPUT_ROLES: a 502 with the code of a
-# body that a projection cannot read. The line has identifiers and outcomes.
+# The code of the 502 that the Cloud API relay answers for these upstream
+# answers, which it does not relay: a body that a projection cannot read, and,
+# for a caller of REDACTED_OUTPUT_ROLES, a body in a content coding, a body of
+# a type other than JSON and a body that `redact_reply_body` cannot process.
+API_RELAY_UPSTREAM_UNEXPECTED_CODE = "UPSTREAM_UNEXPECTED"
+# The verdict line and the answer of the Cloud API relay for an answer with a
+# body in a content coding, for a caller of REDACTED_OUTPUT_ROLES: a 502 with
+# the code above. The line has identifiers and outcomes.
 API_RELAY_REPLY_CODED_LOG = "api reply coded request_id=%s host=%s rule=%s status=%d"
 API_RELAY_REPLY_CODED_MESSAGE = "the upstream answered with a content coding, which the relay does not ask for"
-API_RELAY_REPLY_CODED_CODE = "UPSTREAM_UNEXPECTED"
+# The one media type of an answer with a body that the Cloud API relay passes
+# on to a caller of REDACTED_OUTPUT_ROLES (`is_json_content_type`).
+API_RELAY_REPLY_JSON_TYPE = "application/json"
+# What ends the media type in a `Content-Type` header and starts its parameters.
+CONTENT_TYPE_PARAMETER_SEPARATOR = ";"
+# What joins the values of a header that an answer sends more than one time:
+# a `Content-Type` value with it is read as more than one type.
+CONTENT_TYPE_LIST_SEPARATOR = ","
+# The optional white space of an HTTP header value: a space and a tab.
+HTTP_OPTIONAL_WHITESPACE = " \t"
+# The verdict line and the answer for an answer with a body of another type,
+# or of no type, for such a caller: a 502 with the code above. The line has
+# identifiers and outcomes, and the upstream's status.
+API_RELAY_REPLY_NOT_JSON_LOG = "api reply not json request_id=%s host=%s rule=%s status=%d"
+API_RELAY_REPLY_NOT_JSON_MESSAGE = (
+    "the upstream answered with a content type other than JSON, which the relay does not pass on to this caller"
+)
 # The MCP relay's refusal for a reply with a body in a content coding, for a
 # caller of REDACTED_MCP_RELAY_ROLES.
 MCP_RELAY_REPLY_CODED = (
@@ -1180,11 +1201,10 @@ API_RELAY_BLOCKED_LOG = "api blocked request_id=%s rule=%s"
 # audit mapping.
 API_RELAY_REPLY_REDACTED_LOG = "api reply redacted request_id=%s shapes=%d"
 # The verdict line and the answer for a body that `redact_reply_body` cannot
-# process: a 502 with the code of a body that a projection cannot read, and
-# the exception type, never its message.
+# process: a 502 with API_RELAY_UPSTREAM_UNEXPECTED_CODE, and the exception
+# type, never its message.
 API_RELAY_REPLY_UNREDACTABLE_LOG = "api reply unredactable request_id=%s host=%s rule=%s status=%d type=%s"
 API_RELAY_REPLY_UNREDACTABLE_MESSAGE = "the upstream answer could not pass the reply redaction of this route"
-API_RELAY_UPSTREAM_UNEXPECTED_CODE = "UPSTREAM_UNEXPECTED"
 # The width a principal is logged at, on the exec route's audit records and
 # the relay's lines alike. The value comes from the TokenReview, not from the
 # request, and a ServiceAccount username truncated at the default 64 loses
@@ -10055,6 +10075,22 @@ def named_content_coding(header: str) -> str:
     """
     codings = (part.strip().lower() for part in header.split(","))
     return ",".join(coding for coding in codings if coding and coding != API_RELAY_IDENTITY_CODING)
+
+
+def is_json_content_type(header: str) -> bool:
+    """Whether a `Content-Type` header names the one media type `application/json`.
+
+    The media type is the text ahead of the first `;`, with the spaces and the
+    tabs around it removed and in lower case, so a parameter such as
+    `charset=UTF-8` is not read. An empty header names no type. A type with a
+    structured suffix, such as `application/problem+json`, is another type. A
+    header with a `,` is read as more than one type (two `Content-Type` headers of
+    one answer arrive joined that way) and is not that one type.
+    """
+    if CONTENT_TYPE_LIST_SEPARATOR in header:
+        return False
+    media_type = header.split(CONTENT_TYPE_PARAMETER_SEPARATOR, 1)[0]
+    return media_type.strip(HTTP_OPTIONAL_WHITESPACE).lower() == API_RELAY_REPLY_JSON_TYPE
 
 
 class ApiRelayConnectTimeout(OSError):
@@ -21808,9 +21844,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         normal-form check on the caller's text, the `api_policy` decision, for
         a profile caller `profile_api_relay_refusal`, the upstream request with exactly the broker's two headers (and its own
         `Content-Type` on a read with a body), and the
-        passthrough of the upstream's status, `Content-Type` and body (a 2xx body
-        cut down by the route's projection, when it has one; for a caller of
-        REDACTED_OUTPUT_ROLES the body goes through `redact_reply_body`, and a
+        passthrough of the upstream's status, `Content-Type` and body (for a
+        caller of REDACTED_OUTPUT_ROLES an answer with a body in a content
+        coding or of a type other than JSON is answered 502; a 2xx body is
+        cut down by the route's projection, when it has one; for such a
+        caller the body that is sent goes through `redact_reply_body`, and a
         body that the function cannot process is answered 502). Two
         audit lines per request, on the exec route's pattern: one before the
         decision and exactly one verdict -- rejected, blocked, forwarded, or
@@ -22037,7 +22075,33 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             self._json(
                 HTTPStatus.BAD_GATEWAY,
-                {"error": API_RELAY_REPLY_CODED_MESSAGE, "code": API_RELAY_REPLY_CODED_CODE},
+                {"error": API_RELAY_REPLY_CODED_MESSAGE, "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE},
+            )
+            return
+        if (
+            upstream.body
+            and principal is not None
+            and principal.role in REDACTED_OUTPUT_ROLES
+            and not is_json_content_type(upstream.content_type)
+        ):
+            # For the callers whose model reads the answer, the relay passes on
+            # a body of the JSON type alone, so the reply redaction below reads
+            # a body of that type. An answer with a body of another type, or of
+            # no type, is answered 502 rather than relayed, for a 2xx and for
+            # an error status of the upstream; the line keeps that status. An
+            # answer with no body passes, and each other role gets its answer
+            # as before.
+            LOGGER.warning(
+                API_RELAY_REPLY_NOT_JSON_LOG,
+                request_id,
+                host,
+                decision.rule_id,
+                upstream.status,
+                extra=audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms),
+            )
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": API_RELAY_REPLY_NOT_JSON_MESSAGE, "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE},
             )
             return
         projection = api_policy.response_projection(decision.rule_id)
@@ -22059,7 +22123,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     HTTPStatus.BAD_GATEWAY,
                     {
                         "error": "the upstream answer was not the shape this route relays",
-                        "code": "UPSTREAM_UNEXPECTED",
+                        "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE,
                     },
                 )
                 return

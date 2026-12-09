@@ -3197,6 +3197,16 @@ Mutation(
         "reply with no coding, where the relay asks for none and decodes none",
     ),
     Mutation(
+        "C1-broker-api-answer-of-another-type-relayed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            and not is_json_content_type(upstream.content_type)\n",
+         "            and False\n"),
+        "test_C1_the_api_relay_sends_a_profile_or_session_caller_no_body_of_a_type_other_than_json",
+        "relay a profile or session caller's answer with a body of another "
+        "type as an answer of the JSON type, where the Cloud API relay passes "
+        "on a body of the JSON type alone to these callers",
+    ),
+    Mutation(
         "C1-broker-reply-not-utf8-text-read-as-utf8",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not _is_utf8_text(body):\n", "    if False:\n"),
