@@ -697,7 +697,7 @@ FAMILY_LIST_SEPARATOR = ", "
 # The `vm_family` buckets Service Usage's `cpus_per_vm_family` metric carries,
 # lower case as `_pool_family` spells them: read live on two projects on
 # 2026-12-07 (`gcloud alpha services quota list --service=compute.googleapis.com
-# --filter=metric=compute.googleapis.com/cpus_per_vm_family`). Only these are
+# --consumer=projects/<project> --filter=metric=compute.googleapis.com/cpus_per_vm_family`). Only these are
 # noted: a family with no bucket there (Autopilot's `ek`, the GPU-bound
 # g2/a3/a4/g4, the TPU hosts) has no per-family CPU limit to measure. A family
 # Google adds later is missed until it is listed here, which errs towards

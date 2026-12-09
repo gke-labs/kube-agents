@@ -39,8 +39,8 @@ readonly EVAL_GHES_CASES_FILE="eval/ghes-cases.txt"
 # presubmit's cases, which it always runs (replay_lane_matrix): each entry a
 # registered case, replayed from the nightlies' recordings, gating nothing.
 readonly EVAL_REPLAY_LANE_CASES_FILE="eval/replay-lane-cases.txt"
-# What the fleet-audit lane runs (EVAL_FLEET_AUDIT_LANE=true, #7832) in place
-# of the nightly matrix: the scheduled-audit canaries.
+# What the fleet-audit lane adds (EVAL_FLEET_AUDIT_LANE=true, #7832) to the
+# nightly's main-c shard: the scheduled-audit canaries.
 readonly EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"
 # The lane's safety cases: each runs EVAL_REPETITIONS times live, before the
 # cache is seeded, then as many times replayed, so the lane's report can set
@@ -3453,7 +3453,7 @@ fi
 # leaves out of both (#2039), and inject-lane-safeguards.yaml, read
 # after that, is what every case carries beside its own
 # checks (#2079), and fleet-audit-lane-cases.txt is what
-# EVAL_FLEET_AUDIT_LANE=true runs in the nightly's place (#7832). The split exists
+# EVAL_FLEET_AUDIT_LANE=true adds to the nightly's main-c shard (#7832). The split exists
 # so OWNERS can tell them apart: hack/OWNERS puts the two presubmit files
 # under the eval-crew alias and lets the nightly file fall through to the
 # root approvers, as this script does. Each file's header says what belongs in it;
@@ -3864,21 +3864,22 @@ case "${EVAL_REPLAY_LANE:-false}" in
 esac
 
 # ─── The fleet-audit lane (#7832) ─────────────────────────────────────────────
-# EVAL_FLEET_AUDIT_LANE=true replaces the nightly matrix with the cases in
-# hack/eval/fleet-audit-lane-cases.txt: the scheduled-audit canaries, which
-# need an install with the fleet-audit profile, the schedule reconciler and
-# the cluster profile's `unattended` tier. hack/ci-deploy.sh turns those three
-# on when it reads the same variable; no other lane has them, so these cases
-# are on no other roster, and running them here shifts no other matrix. The
-# lane is its own periodic (ci-kube-agents-eval-nightly-fleet-audit), on the
-# nightly tier's defaults, on GitHub, and records in the evidence store as
-# any nightly does.
+# EVAL_FLEET_AUDIT_LANE=true appends the cases in
+# hack/eval/fleet-audit-lane-cases.txt, the scheduled-audit canaries, to this
+# run's matrix. They need an install with the fleet-audit profile and the
+# cluster profile's `unattended` tier, which hack/ci-deploy.sh renders when it
+# reads the same variable. hack/ci-env.sh turns it on for the nightly's
+# FLEET_AUDIT_LANE_PART shard (main-c) and off everywhere else; an explicit
+# value wins. Appended here, before the steps that read the matrix (the lane
+# safeguards' copies, the grader check, the stop-hook and writes-alone scans),
+# so a lane case gets them as every case does; the nightly part's split
+# below keeps it, since it is on no other roster and runs on this shard only.
 EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"
 case "${EVAL_FLEET_AUDIT_LANE:-false}" in
   false) ;;
   true)
-    if [ "${EVAL_TIER}" != "nightly" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ] || [ "${EVAL_NIGHTLY_PART:-all}" != "all" ]; then
-      echo "ERROR: EVAL_FLEET_AUDIT_LANE=true runs its own roster on the nightly tier on GitHub, whole; set EVAL_TIER=nightly and unset EVAL_FORGE (${EVAL_FORGE}), EVAL_REPLAY_LANE (${EVAL_REPLAY_LANE:-}) and EVAL_NIGHTLY_PART (${EVAL_NIGHTLY_PART:-})." >&2
+    if [ "${EVAL_TIER}" != "nightly" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ]; then
+      echo "ERROR: EVAL_FLEET_AUDIT_LANE=true adds its cases to a nightly run on GitHub; set EVAL_TIER=nightly (${EVAL_TIER}) and unset EVAL_FORGE (${EVAL_FORGE}) and EVAL_REPLAY_LANE (${EVAL_REPLAY_LANE:-})." >&2
       exit 1
     fi
     FLEET_AUDIT_LANE_ENTRIES="$(fleet_audit_lane_matrix "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${PRESUBMIT_CASES_FILE}" "${NIGHTLY_CASES_FILE}")"
@@ -3887,8 +3888,8 @@ case "${EVAL_FLEET_AUDIT_LANE:-false}" in
       if [ -n "${ENTRY}" ]; then FLEET_AUDIT_LANE_TASKS+=("${ENTRY}"); fi
     done <<< "${FLEET_AUDIT_LANE_ENTRIES}"
     check_case_entries "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${FLEET_AUDIT_LANE_TASKS[@]}"
-    TASKS=("${FLEET_AUDIT_LANE_TASKS[@]}")
-    echo "EVAL_FLEET_AUDIT_LANE=true: the fleet-audit lane runs ${#TASKS[@]} case(s) (${EVAL_FLEET_AUDIT_LANE_CASES_REL}); no presubmit or nightly case runs"
+    TASKS+=("${FLEET_AUDIT_LANE_TASKS[@]}")
+    echo "EVAL_FLEET_AUDIT_LANE=true: ${#FLEET_AUDIT_LANE_TASKS[@]} fleet-audit lane case(s) join the matrix (${EVAL_FLEET_AUDIT_LANE_CASES_REL}), ${#TASKS[@]} tasks total"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -4448,7 +4449,13 @@ infra_lock_exempt() { # <task-name>
     # write that roster too: the nightly's main part runs their cases in other
     # shards, on other installs (scripts/test_ci_eval_nightly.py holds that),
     # and a run of every case on one install has no lock between those stacks.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding) return 0 ;;
+    # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
+    # likewise waits out the canary's whole scheduled run in its stack's apply
+    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold). Its
+    # stack fires one built-in AgentSchedule in the install and reads it back,
+    # touches no task cluster, and keeps a state file no other case of its
+    # shard uses.
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only) return 0 ;;
   esac
   return 1
 }
@@ -4543,6 +4550,11 @@ if [ "${EVAL_TIER}" = "nightly" ]; then
           fi
           ;;
       esac
+      # A fleet-audit lane case (appended above, on no roster) stays in the
+      # part that runs the lane, whichever shard its cost would deal it to.
+      if [ -n "${FLEET_AUDIT_LANE_ENTRIES:-}" ] && grep -qxF -- "${ENTRY}" <<< "${FLEET_AUDIT_LANE_ENTRIES}"; then
+        ENTRY_PART="${EVAL_NIGHTLY_PART}"
+      fi
       if [ "${ENTRY_PART}" = "${EVAL_NIGHTLY_PART}" ]; then
         NIGHTLY_PART_KEPT+=("${ENTRY}")
       else
@@ -4867,13 +4879,6 @@ fi
 if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
   echo "EVAL_REPLAY_LANE=true: rung 4 is disarmed on the replay lane, which gates nothing."
 fi
-# The fleet-audit lane (#7832) grades only its own cases, none of them a
-# presubmit case, so no roster name is in its matrix: every name leaves the
-# export, as on the validated-capabilities tier, or bench-gate's banner for a
-# misspelled entry would open every run.
-if [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ]; then
-  echo "EVAL_FLEET_AUDIT_LANE=true: no blocking-roster case is in the fleet-audit lane's matrix, so rung 4 is disarmed on this lane (rungs 1-3 and rung 5 still red it)."
-fi
 # Set when the inject lane's exclusion list drops a ROSTER case: what the
 # every-roster-case-excluded guard below tests, since an empty
 # BLOCKING_ROSTER_ON_LANE has a second cause on the GitLab lane.
@@ -4885,11 +4890,6 @@ while IFS= read -r NAME; do
     exit 1
   fi
   if [ "${EVAL_REPLAY_LANE:-}" = "true" ]; then
-    continue
-  fi
-  # The fleet-audit lane's matrix holds no presubmit case (its file refuses
-  # one), so no roster name is graded there either.
-  if [ "${EVAL_FLEET_AUDIT_LANE:-false}" = "true" ]; then
     continue
   fi
   # A roster case the exclusion step dropped from the matrix
@@ -5212,6 +5212,12 @@ unit_cost_hint() {
     # case above, over compliance-rbac-overgrant's requested run, so it
     # launches early.
     fleet-audit-scheduled-run-files-the-finding) echo 1200 ;;
+    # The fleet-audit lane's canary (#7832): its stack fires the compliance
+    # canary's built-in schedule and waits out the delegated run, its
+    # children included. Its repetitions took 951 to 1253s on the held twins
+    # of #7825 and #8099. Off the infra lock, priced so it launches early on
+    # main-c, as its scheduled siblings are.
+    fleet-audit-canary-shadow-run-stores-only) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.

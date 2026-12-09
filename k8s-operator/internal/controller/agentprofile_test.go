@@ -177,6 +177,7 @@ func agentProfileSpecPaths() []string {
 		p.Spec.YieldToPinned = true
 		p.Spec.Delegates = true
 		p.Spec.Harness.Type = agentv1alpha1.AgentProfileHarnessClaudeCode
+		p.Spec.TargetShape = agentv1alpha1.AgentProfileTargetShapeNamespace
 	})
 	raw, _ := json.Marshal(p.Spec)
 	var top map[string]json.RawMessage
