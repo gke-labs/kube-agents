@@ -287,7 +287,6 @@
 # A stage still unfinished EVAL_DEFERRED_STAGE_WAIT_SECONDS into the
 # fan-out records its repetitions as infrastructure. Off the infra lock; it
 # requests no pull request and files no card.
-# ./tasks/oobe-first-run-audits/task.yaml
 
 # ── Held out: seated here without a roster line ──────────────────────────────
 # The documented exception to the 2026-09-22 rule above, one case per
