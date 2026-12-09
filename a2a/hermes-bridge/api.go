@@ -54,6 +54,15 @@ const (
 	ExecutorAPI = "api"
 	// ExecutorCLI runs a task as its own `hermes chat -Q` subprocess, the
 	// original executor and Config's zero value; a fresh session per task.
+	//
+	// TEST-ONLY, AWAITING REMOVAL. No shipped bridge can run it: the bridge
+	// image holds the bridge binary and no Hermes, and cmd/hermes-bridge, the
+	// only caller of New outside tests, refuses BRIDGE_EXECUTOR=cli at start
+	// and never passes this value (TestBridgeExecutorDefault there holds
+	// that). It stays for now as the executor this package's tests drive the
+	// task lifecycle through, with a stub standing in for hermes. Removing it
+	// means moving those tests onto the API executor's stub first; do not
+	// add a caller.
 	ExecutorCLI = "cli"
 	// DefaultAPIURL is the Hermes API server's chat-completions endpoint in
 	// the pod: loopback, the port hermes's api_server binds by default.
@@ -124,6 +133,16 @@ const (
 	// may carry; the client cannot send to anything else.
 	apiURLSchemeHTTP  = "http"
 	apiURLSchemeHTTPS = "https"
+	// DefaultCardWaitStoreRestart is how long the card wait rides out a
+	// session store that refuses connections: the agent container's whole
+	// start. The operator's startup probe on that container allows 905
+	// seconds before the kubelet restarts it again (a 5 s initial delay and
+	// 90 failures at a 10 s period: agentAPIStartupProbe* in
+	// k8s-operator/internal/controller/platformagent_manifests.go), so a
+	// store refusing for longer than this, a minute past that, is not one
+	// restart. The task's deadline, a cancel and a shutdown still end the
+	// wait sooner.
+	DefaultCardWaitStoreRestart = 16 * time.Minute
 	// DefaultAPIConnectRetry and apiConnectRetryInterval pace the retry of a
 	// refused connection: the sidecar and the agent container start
 	// together, and the bridge can be consuming before hermes's API server
@@ -826,7 +845,8 @@ func newAPIClient() *http.Client {
 // apiExecutorValid reports whether cfg names a usable API executor: the
 // name, a URL and the key the server needs before it honours the session
 // headers. The daemon picks this executor with no key only when told to
-// (BRIDGE_EXECUTOR=api), so an empty key here is a misdeclared sidecar,
+// (BRIDGE_EXECUTOR=api; unset with no key it refuses on its own), so an
+// empty key here is a misdeclared sidecar,
 // refused at start rather than one 401 per task.
 func apiExecutorValid(cfg *Config) error {
 	if strings.TrimSpace(cfg.APIKey) == "" {

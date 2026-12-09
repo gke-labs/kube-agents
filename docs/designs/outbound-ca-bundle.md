@@ -72,9 +72,10 @@ read-only:
   executor's forwarded list); git gets `http.sslCAInfo` in the configuration layer the broker
   forces on every git it runs, beside the per-forge entries.
 - The exec tier, the pods that run the brokered commands, is a copy of the broker's Deployment
-  with every Secret-backed volume dropped. It keeps the proxy variables, so it keeps this one
-  Secret volume, by name: the bundle holds public certificates, and a brokered command sent
-  through the proxy fails on the certificate without it.
+  with every Secret-backed volume dropped but two, kept by name. It keeps the proxy variables,
+  so it keeps this bundle's volume: the bundle holds public certificates, and a brokered command
+  sent through the proxy fails on the certificate without it. The other is the profile identity
+  map, which names ServiceAccounts.
 - The gateway, the Teams receiver and `kube-proxy` take a volume and one variable. No file is
   built. `kube-proxy` is the same Go image family as the first row of the table; it was measured
   on an install, not in the table's run.

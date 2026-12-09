@@ -14,7 +14,7 @@ databases, starts a streamed turn whose upstream holds after its first chunk,
 and counts `/proc/self/fd` while the stream is open. The count may exceed the
 idle count by the request's own sockets, never by anything that grows with
 `PROFILE_COUNT`. It lives in its own file so changes to the door's own tests in
-`test_credential_proxy.py` and this gate do not collide.
+`test_credential_proxy_api.py` and this gate do not collide.
 """
 
 from __future__ import annotations

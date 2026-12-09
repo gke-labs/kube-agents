@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"strings"
 	"testing"
@@ -17,11 +18,11 @@ type hookedHomeReporter struct {
 	atPost func()
 }
 
-func (h *hookedHomeReporter) postHomeReport(ctx context.Context, home, thread, text string) (homePost, error) {
+func (h *hookedHomeReporter) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
 	if h.atPost != nil {
 		h.atPost()
 	}
-	return h.fakeHomeReporter.postHomeReport(ctx, home, thread, text)
+	return h.fakeHomeReporter.postHomeReport(ctx, home, thread, text, chat)
 }
 
 // TestAScheduledRunIsRecordedPostingBeforeItsPost: the record saying a post

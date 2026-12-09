@@ -29,6 +29,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/robfig/cron/v3"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -36,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -48,15 +50,23 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// AgentSchedulesEnvVar turns the AgentSchedule reconciler on. Off by default
-// until the profile dispatcher runs by default and the trigger ingress lands
-// (gke-labs/kube-agents#5617): with it off, an AgentSchedule is stored and
-// nothing fires.
+// AgentSchedulesEnvVar turns the AgentSchedule reconciler off. On by default
+// (gke-labs/kube-agents#5617): the profile dispatcher runs by default and the
+// trigger ingress has landed. "false" turns it off (the chart's
+// operator.agentSchedules.enabled=false): an AgentSchedule is then stored and
+// nothing fires, and the operator holds no trigger grant.
 const AgentSchedulesEnvVar = "A2A_AGENT_SCHEDULES"
 
-// AgentSchedulesEnabled reports whether the operator runs schedules.
+// a2aScheduleCheckEnvVar arms the gateway's schedule check
+// (a2a/gateway Config.ScheduleCheck): set on the gateway, with its Role's
+// AgentSchedules read, whenever AgentSchedulesEnabled.
+const a2aScheduleCheckEnvVar = "A2A_SCHEDULE_CHECK"
+
+// AgentSchedulesEnabled reports whether the operator runs schedules: unless
+// A2A_AGENT_SCHEDULES is "false" (any case). Any other value, unset included,
+// is on.
 func AgentSchedulesEnabled() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv(AgentSchedulesEnvVar)), "true")
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv(AgentSchedulesEnvVar)), "false")
 }
 
 // The Accepted condition's reasons.
@@ -72,6 +82,9 @@ const (
 	// the gateway takes user submissions from Track 7's fire path (#5624),
 	// which this operator doesn't send yet.
 	agentScheduleReasonUserDeferred = "UserSchedulesDeferred"
+	// agentScheduleEventRunNowIgnored: the Warning a not-admitted user
+	// schedule's run-now token gets (ignoreUserRunNow).
+	agentScheduleEventRunNowIgnored = "RunNowIgnored"
 	// agentScheduleReasonNeedsAdoption: a user schedule with no creator
 	// stamped on it (a migrated job, or one written around the broker), or a
 	// creator not written under the live creator policy (created-under-policy
@@ -103,6 +116,11 @@ const (
 	// script to the profile accepts the schedule (the profile watch
 	// re-queues it).
 	agentScheduleReasonProfileScriptUnknown = "ProfileScriptUnknown"
+	// agentScheduleReasonProfileScriptsOnly: the schedule asks a prompt of
+	// a profile whose spec.scriptsOnly takes script runs alone (#5622). The
+	// gateway would refuse every run, so none is submitted; a user schedule
+	// can't name a script, so one on such a profile never runs.
+	agentScheduleReasonProfileScriptsOnly = "ProfileScriptsOnly"
 )
 
 // The Submitted condition's reasons.
@@ -119,6 +137,11 @@ const (
 	// agentScheduleLostGrace is how long past its active deadline a run may
 	// go without a terminal before it is recorded Lost (design section 2).
 	agentScheduleLostGrace = 5 * time.Minute
+	// agentScheduleJobStart mirrors the dispatcher's default jobStartSeconds
+	// (a2a/dispatch/job.go defaultJobStart), which the operator doesn't
+	// override: how long a Job-mode task's pod may take to be Ready before
+	// its deadline starts.
+	agentScheduleJobStart = 5 * time.Minute
 	// agentScheduleActivePoll is how often a run in flight is checked for
 	// its terminal while no event says it ended.
 	agentScheduleActivePoll = 30 * time.Second
@@ -158,6 +181,14 @@ var ErrScheduleRunClaimsOff = errors.New("the gateway refused the run: user sche
 // anything else is dropped here rather than failing the status write.
 var runReasonShape = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
+// deliveryReasonShape is the CRD's pattern for a run's DeliveryReason: the
+// shape of the gateway's fixed tokens (lower-case words joined by '_'). A
+// token of this shape is stored as it is, so one a newer gateway adds shows
+// in status without an operator upgrade; the shape admits no spaces or
+// punctuation, so an error's text never passes. Anything else is dropped
+// rather than failing the status write.
+var deliveryReasonShape = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
 // ScheduleSubmission is one run, as the reconciler hands it to the gateway.
 type ScheduleSubmission struct {
 	IdempotencyKey string
@@ -188,6 +219,9 @@ type ScheduleTaskState struct {
 	// Delivery is how its report was delivered (an AgentScheduleReport*
 	// value), or empty while the gateway has no record of it.
 	Delivery string
+	// DeliveryReason is why the report was not posted, beside a Delivery of
+	// post_failed or post_unknown: the gateway's bare token, or empty.
+	DeliveryReason string
 	// Reason is why it ended when Terminal: the gateway's bare reason
 	// token, or empty.
 	Reason string
@@ -236,8 +270,14 @@ func init() {
 // out only once the status write that records them succeeds (a conflict's
 // retry would count them again), and the run deadline its profile sets.
 type schedulePass struct {
-	metrics        []prometheus.Counter
+	metrics []prometheus.Counter
+	// activeDeadline is how long after submission a run may still be
+	// legitimately running: the profile's queue timeout, the Job's start
+	// and the profile's capped deadline.
 	activeDeadline time.Duration
+	// origin is the schedule's origin (agentScheduleOrigin), once accept()
+	// has read it; "" when accept() stopped before that.
+	origin string
 	// stored is the status as last read or written, so an unchanged status
 	// isn't written again.
 	stored agentv1alpha1.AgentScheduleStatus
@@ -251,7 +291,10 @@ func (p *schedulePass) count(c prometheus.Counter) { p.metrics = append(p.metric
 // only on the elected operator leader, as every controller does.
 type AgentScheduleReconciler struct {
 	client.Client
-	Scheme    *runtime.Scheme
+	Scheme *runtime.Scheme
+	// Recorder emits the schedule's Warnings (a run-now it ignores); nil
+	// emits none.
+	Recorder  record.EventRecorder
 	Submitter ScheduleSubmitter
 	Tracker   ScheduleTaskTracker
 	Stopper   ScheduleTaskStopper
@@ -408,6 +451,15 @@ func (r *AgentScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, err
 	}
 	if !accepted {
+		// A user schedule that isn't admitted runs no run-now: its token is
+		// marked handled and a Warning says why (#5624). Left pending, a
+		// token written before the creator policy held it (a creatorless
+		// schedule anyone may annotate, adopted later) could fire at the
+		// creator's tier once the schedule is admitted. A token and an
+		// adoption that land before any reconcile sees the schedule
+		// unadopted aren't caught here: the adopting writer clears run-now
+		// (the schedule tool's change, when it ships).
+		r.ignoreUserRunNow(&sched, pass)
 		// Nothing fires; a profile or spec change requeues it. Nothing
 		// watches the creator admission policy, which Helm may apply after
 		// the operator rolls, so a schedule waiting on it is retried.
@@ -495,6 +547,7 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}
 	agent := &agents.Items[0]
 	origin := agentScheduleOrigin(sched, agent, r.builtinNames(agent))
+	pass.origin = origin
 	if msg := agentScheduleScriptProblem(sched, origin); msg != "" {
 		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, agentScheduleReasonInvalidSchedule, msg
 		meta.SetStatusCondition(&sched.Status.Conditions, cond)
@@ -532,14 +585,116 @@ func (r *AgentScheduleReconciler) accept(ctx context.Context, sched *agentv1alph
 	}):
 		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileScriptUnknown
 		cond.Message = fmt.Sprintf("spec.script names helper script %q, which AgentProfile %q's spec.scripts does not list", sched.Spec.Script, profile.Name)
+	case sched.Spec.Script == "" && profile.Spec.ScriptsOnly:
+		cond.Status, cond.Reason = metav1.ConditionFalse, agentScheduleReasonProfileScriptsOnly
+		cond.Message = scriptsOnlyPromptMessage(profile.Name)
 	default:
 		cond.Status, cond.Reason = metav1.ConditionTrue, agentScheduleReasonValid
 		cond.Message = "the schedule parses and its profile allows the unattended tier"
-		pass.activeDeadline = durationOr(sched.Spec.ActiveDeadlineSeconds,
-			durationOr(&profile.Spec.Lifecycle.ActiveDeadlineSeconds, agentScheduleDefaultActiveDeadline))
+		// The run is bounded by the profile's deadline, capped as the
+		// dispatcher's copy is: the dispatcher sizes the Job and the task's
+		// deadline from it and never sees the schedule's own (#8276). A
+		// script run's spec.scripts[].timeoutSeconds ends the script sooner,
+		// but the task still has the profile's deadline. That clock starts
+		// at the offer, after the queue and the Job's start, so a run is
+		// recorded Lost only past all three.
+		applied := agentScheduleDefaultActiveDeadline
+		if d, _ := cappedTaskDeadline(agent, &profile); d > 0 {
+			applied = time.Duration(d) * time.Second
+		}
+		pass.activeDeadline = time.Duration(profile.QueueTimeout())*time.Second + agentScheduleJobStart + applied
+		cond.Message += unappliedRunLimits(sched, applied, &profile)
 	}
 	meta.SetStatusCondition(&sched.Status.Conditions, cond)
 	return cronSched, agent, cond.Status == metav1.ConditionTrue, nil
+}
+
+// unappliedRunLimits is the note an accepted schedule's condition carries for
+// a run limit it sets that its runs don't get. spec.activeDeadlineSeconds
+// other than the profile's applied deadline is validated and not passed to
+// the run (#8276), so the run has the profile's. spec.maxTurns is applied,
+// but only as a cap below the profile's per-turn budget (#8121): a value
+// above that budget leaves the budget, which is said here so the schedule's
+// owner sees it, not only the worker's log (#8659). Said, not refused:
+// refusing would stop a schedule that runs today, and the run is the same
+// either way.
+func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duration, profile *agentv1alpha1.AgentProfile) string {
+	var notes []string
+	if d := sched.Spec.ActiveDeadlineSeconds; d != nil && time.Duration(*d)*time.Second != applied {
+		notes = append(notes, fmt.Sprintf("spec.activeDeadlineSeconds %d is not applied: runs have the profile's %d", *d, int64(applied/time.Second)))
+	}
+	if n := maxTurnsAboveBudgetNote(sched, profile); n != "" {
+		notes = append(notes, n)
+	}
+	if len(notes) == 0 {
+		return ""
+	}
+	return "; " + strings.Join(notes, "; ")
+}
+
+// maxTurnsAboveBudgetNote is the note for a schedule whose spec.maxTurns is
+// above its profile's per-turn budget, which its runs get instead (#8659),
+// and "" otherwise. A built-in's condition carries it through
+// unappliedRunLimits, an admitted user schedule's beside its admission.
+func maxTurnsAboveBudgetNote(sched *agentv1alpha1.AgentSchedule, profile *agentv1alpha1.AgentProfile) string {
+	t := sched.Spec.MaxTurns
+	if t == nil || profile == nil {
+		return ""
+	}
+	if budget := agentProfileTurnBudget(profile); *t > budget {
+		return fmt.Sprintf("spec.maxTurns %d is above AgentProfile %q's turn budget %d: each turn gets %d", *t, profile.Name, budget, budget)
+	}
+	return ""
+}
+
+// agentProfileTurnBudget is the per-turn model-call budget profile's workers
+// run with: spec.harness.maxTurns, else the worker's default.
+func agentProfileTurnBudget(profile *agentv1alpha1.AgentProfile) int32 {
+	if n := profile.Spec.Harness.MaxTurns; n > 0 {
+		return n
+	}
+	return agentProfileDefaultMaxTurns
+}
+
+// agentProfileDefaultMaxTurns is the worker's turn budget when its profile
+// sets no spec.harness.maxTurns (the operator then sets no A2A_MAX_TURNS):
+// the worker adapter's defaultMaxTurns (a2a/cmd/worker-adapter/main.go). The
+// two modules don't share code; tests/test_default_max_turns_agree.py holds
+// them equal.
+const agentProfileDefaultMaxTurns int32 = 20
+
+// ignoreUserRunNow marks a not-admitted user schedule's unhandled run-now
+// token handled, and says so in a Warning naming why the schedule isn't
+// admitted. Only a schedule positively known to be built-in keeps its token
+// for when it is accepted: one accept() stopped on before reading its origin
+// (a bad name or cron, or no PlatformAgent) is treated as a user schedule
+// unless it carries the built-in marks, so a token can't wait out the fault
+// and fire at a creator's tier once it clears.
+func (r *AgentScheduleReconciler) ignoreUserRunNow(sched *agentv1alpha1.AgentSchedule, pass *schedulePass) {
+	token := sched.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation]
+	if token == "" || token == sched.Status.LastHandledRunNow || positivelyBuiltin(sched, pass.origin) {
+		return
+	}
+	sched.Status.LastHandledRunNow = token
+	why := "the schedule isn't admitted"
+	if c := meta.FindStatusCondition(sched.Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted); c != nil && c.Reason != "" {
+		why = "the schedule isn't admitted (" + c.Reason + ")"
+	}
+	if r.Recorder != nil {
+		r.Recorder.Eventf(sched, corev1.EventTypeWarning, agentScheduleEventRunNowIgnored,
+			"run-now %q ignored: %s, so a run-now on a user schedule doesn't run", token, why)
+	}
+}
+
+// positivelyBuiltin is whether a schedule is known to be built-in: its origin
+// as accept() read it, or, when accept() stopped first (origin ""), the marks
+// only the operator may set (the builtin origin label, which the built-in
+// admission policy holds, and a PlatformAgent as its controller).
+func positivelyBuiltin(sched *agentv1alpha1.AgentSchedule, origin string) bool {
+	if origin != "" {
+		return origin == agentv1alpha1.AgentScheduleOriginBuiltin
+	}
+	return sched.Labels[agentv1alpha1.AgentScheduleOriginLabel] == agentv1alpha1.AgentScheduleOriginBuiltin && controlledByAPlatformAgent(sched)
 }
 
 // fire is the slot logic. Each claim is written to status before its
@@ -677,13 +832,17 @@ func (r *AgentScheduleReconciler) trackActive(ctx context.Context, sched *agentv
 	}
 	deadline := pass.activeDeadline
 	if deadline <= 0 {
-		deadline = durationOr(sched.Spec.ActiveDeadlineSeconds, agentScheduleDefaultActiveDeadline)
+		// accept sets the profile's deadline on every schedule it accepts,
+		// and only an accepted schedule's run is tracked, so this is a
+		// floor, not a path: the default, never the schedule's own, which
+		// the run doesn't get (#8276).
+		deadline = agentScheduleDefaultActiveDeadline
 	}
 	switch {
 	case state.Found && state.Terminal:
 		taskID := st.ActiveTaskID
 		r.settle(pass, sched, state.Outcome, state.Reason, state.CompletedAt)
-		recordDelivery(st, taskID, state.Delivery)
+		recordDelivery(st, taskID, state.Delivery, state.DeliveryReason)
 	case !state.Found:
 		r.settle(pass, sched, agentv1alpha1.AgentScheduleOutcomeLost, "", now)
 	case st.ActiveTaskStartedAt != nil && now.Sub(st.ActiveTaskStartedAt.UTC()) > deadline+agentScheduleLostGrace:
@@ -718,14 +877,16 @@ func (r *AgentScheduleReconciler) trackDeliveries(ctx context.Context, sched *ag
 			logf.FromContext(ctx).Error(err, "reading a scheduled run's delivery", "schedule", sched.Name, "task", st.RecentRuns[i].TaskID)
 			return
 		}
-		recordDelivery(st, st.RecentRuns[i].TaskID, state.Delivery)
+		recordDelivery(st, st.RecentRuns[i].TaskID, state.Delivery, state.DeliveryReason)
 	}
 }
 
 // recordDelivery stores delivery on taskID's run when it is final and one the
 // status's enum admits, once, counting post_failed and post_unknown. posting, empty or an
-// unknown spelling leaves the run as it was.
-func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery string) {
+// unknown spelling leaves the run as it was. reason is stored beside a
+// post_failed or post_unknown alone, when it has the CRD's shape
+// (knownDeliveryReason).
+func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery, reason string) {
 	switch delivery {
 	case agentv1alpha1.AgentScheduleReportNone, agentv1alpha1.AgentScheduleReportLocal, agentv1alpha1.AgentScheduleReportSilent,
 		agentv1alpha1.AgentScheduleReportStoredNoHome, agentv1alpha1.AgentScheduleReportPosted, agentv1alpha1.AgentScheduleReportPostFailed,
@@ -739,11 +900,21 @@ func recordDelivery(st *agentv1alpha1.AgentScheduleStatus, taskID, delivery stri
 			switch delivery {
 			case agentv1alpha1.AgentScheduleReportPostFailed:
 				st.PostFailed++
+				st.RecentRuns[i].DeliveryReason = knownDeliveryReason(reason)
 			case agentv1alpha1.AgentScheduleReportPostUnknown:
 				st.PostUnknown++
+				st.RecentRuns[i].DeliveryReason = knownDeliveryReason(reason)
 			}
 		}
 	}
+}
+
+// knownDeliveryReason is reason when it has the CRD's shape, else empty.
+func knownDeliveryReason(reason string) string {
+	if deliveryReasonShape.MatchString(reason) {
+		return reason
+	}
+	return ""
 }
 
 // knownOutcome is outcome when the status's enum admits it, else Failed: an
@@ -1154,6 +1325,9 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 		return agentScheduleReasonProfileNotFound, fmt.Sprintf("AgentProfile %q does not exist in this namespace", sched.Spec.ProfileRef.Name), nil
 	case err != nil:
 		return "", "", err
+	case profile.Spec.ScriptsOnly:
+		// A user schedule always asks a prompt (agentScheduleScriptProblem).
+		return agentScheduleReasonProfileScriptsOnly, scriptsOnlyPromptMessage(profile.Name), nil
 	}
 	// The creator admission policy next, since only it keeps anyone but the
 	// schedule tool from naming a creator: without it in place no user
@@ -1187,7 +1361,17 @@ func (r *AgentScheduleReconciler) userScheduleProblem(ctx context.Context, sched
 	if over {
 		return agentScheduleReasonUserLimitExceeded, fmt.Sprintf("beyond the install's %d oldest user schedules", maxUserSchedules), nil
 	}
-	return agentScheduleReasonUserDeferred, "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)", nil
+	msg := "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
+	if n := maxTurnsAboveBudgetNote(sched, &profile); n != "" {
+		msg += "; " + n
+	}
+	return agentScheduleReasonUserDeferred, msg, nil
+}
+
+// scriptsOnlyPromptMessage is the Accepted message for a prompt schedule on
+// a scriptsOnly profile.
+func scriptsOnlyPromptMessage(profile string) string {
+	return fmt.Sprintf("AgentProfile %q takes script runs alone (spec.scriptsOnly), and this schedule asks a prompt; the gateway would refuse every run", profile)
 }
 
 // creatorWrittenUnder is whether sched's creator provenance names policyUID,
@@ -1272,9 +1456,11 @@ func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sch
 	if err := r.List(ctx, &profiles, client.InNamespace(sched.Namespace)); err != nil {
 		return false, err
 	}
+	// A scriptsOnly profile runs no user schedule (each asks a prompt), so
+	// one naming it takes no place.
 	known := make(map[string]bool, len(profiles.Items))
 	for i := range profiles.Items {
-		known[profiles.Items[i].Name] = true
+		known[profiles.Items[i].Name] = !profiles.Items[i].Spec.ScriptsOnly
 	}
 	builtins := r.builtinNames(agent)
 	now := r.now()
@@ -1295,7 +1481,8 @@ func (r *AgentScheduleReconciler) beyondUserScheduleCap(ctx context.Context, sch
 // userScheduleAdmissible is whether o would be admitted but for the cap: a
 // user schedule, not being deleted, whose name the trigger can carry, whose
 // prompt or script is valid for a user schedule, that matches a date, has a
-// creator, keeps the floor, and whose profile exists. accept's own checks,
+// creator, keeps the floor, and whose profile exists and isn't scriptsOnly
+// (profiles maps a name to that). accept's own checks,
 // in the same terms, so the cap counts exactly the schedules that run.
 func userScheduleAdmissible(o *agentv1alpha1.AgentSchedule, agent *agentv1alpha1.PlatformAgent, builtins []string, profiles map[string]bool, now time.Time) bool {
 	if o.DeletionTimestamp != nil ||

@@ -164,9 +164,11 @@ def stream_is_shadow(stream: dict) -> bool:
 # and runs to megabytes; `ledger_body` is the rendered issue body, which is
 # `finish`'s memory and not a status; the three id lists are summarised as
 # `new`/`resolved`/`current`, and the reader that wants the ids themselves
-# reads the envelope through `load_latest` instead.
+# reads the envelope through `load_latest` instead. `report` is the chat report
+# the A2A gateway posts for a scheduled run (#5618): the same words the chat
+# relay posted, and its `silent` is not the run's `silent_ok`.
 _NEVER_PROJECTED = frozenset(
-    {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids"}
+    {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids", "report"}
 )
 
 
@@ -1091,7 +1093,9 @@ def task_credential_headers(path: str) -> dict[str, str]:
 
     The task credential is sent only when the file holds one, and a report
     credential (one that names no target, as a claims-only one also does) only
-    on the audit-report routes.
+    on the audit-report routes. A repository-read credential (no target,
+    `repo_read` true) is sent on the version-control read verbs alone, so never
+    here.
     Every request this client makes is on those routes, so in practice: sent
     when present. A missing file is no task. A file that cannot be read, or
     whose value is not one compact JWT, raises ReportStoreUnavailable rather
@@ -1113,23 +1117,26 @@ def task_credential_headers(path: str) -> dict[str, str]:
         return {}
     if len(token) > MAX_TASK_CREDENTIAL_BYTES or not _TASK_CREDENTIAL_SHAPE.match(token):
         raise ReportStoreUnavailable("the task credential file does not hold a task credential")
-    if _is_report_credential(token) and not _audit_reports_path(path):
+    nats = _targetless_nats(token)
+    if nats is not None and (nats.get("repo_read") is True or not _audit_reports_path(path)):
         return {}
     return {TASK_CREDENTIAL_HEADER: token}
 
 
-def _is_report_credential(token: str) -> bool:
-    """credential_proxy_client._is_report_credential: claims read unverified."""
+def _targetless_nats(token: str) -> dict | None:
+    """credential_proxy_client._targetless_nats: claims read unverified."""
     parts = token.split(".")
     if len(parts) != 3:
-        return False
+        return None
     segment = parts[1]
     try:
         claims = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
     except (ValueError, RecursionError):
-        return False
+        return None
     nats = claims.get("nats") if isinstance(claims, dict) else None
-    return isinstance(nats, dict) and "target" not in nats
+    if isinstance(nats, dict) and "target" not in nats:
+        return nats
+    return None
 
 
 def _task_credential_nats_claims() -> dict | None:

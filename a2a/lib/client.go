@@ -229,6 +229,14 @@ func fullJitterBackoff(attempt int) time.Duration {
 	return rand.N(ceil) // #nosec G404 -- backoff jitter, not a secret
 }
 
+// ReconnectDelay is the library's jittered reconnect delay option (NR-6),
+// exported for a caller that opens a raw nats.Conn beside its Client.
+func ReconnectDelay(o *nats.Options) error {
+	return nats.CustomReconnectDelay(func(attempts int) time.Duration {
+		return fullJitterBackoff(attempts)
+	})(o)
+}
+
 // msgIDHeaderOverhead is the wire cost of the Nats-Msg-Id header beyond the
 // id itself: "NATS/1.0\r\n" + "Nats-Msg-Id: " + "\r\n\r\n".
 var msgIDHeaderOverhead = len("NATS/1.0\r\n") + len(nats.MsgIdHdr) + len(": ") + len("\r\n\r\n")
@@ -319,10 +327,28 @@ func WithAgreementPolicy(p AgreementPolicy) ClientOption {
 	return func(o *clientOptions) { o.agreement = p }
 }
 
-// WithNATSOptions appends raw nats.go options (reconnect tuning in tests).
-// Connection callbacks are owned by the library and cannot be overridden.
+// WithNATSOptions appends raw nats.go options. Connection callbacks are owned
+// by the library and cannot be overridden. The reconnect delay is the
+// library's too (NR-6): an option that sets nats.go's ReconnectWait or
+// ReconnectJitter, which that delay would silently override, is refused at
+// Connect (refuseReconnectTiming).
 func WithNATSOptions(opts ...nats.Option) ClientOption {
 	return func(o *clientOptions) { o.natsOpts = append(o.natsOpts, opts...) }
+}
+
+// refuseReconnectTiming is a nats.go option dial applies after the caller's
+// options and before its own reconnect delay. The CustomReconnectDelay dial
+// always sets (NR-6) makes nats.go ignore ReconnectWait and ReconnectJitter,
+// so a caller's option that set them would be accepted and never used. The
+// dial fails instead, naming them. A value equal to nats.go's default can't
+// be told apart from no option, which is harmless: it asks for nothing
+// different.
+func refuseReconnectTiming(o *nats.Options) error {
+	def := nats.GetDefaultOptions()
+	if o.ReconnectWait != def.ReconnectWait || o.ReconnectJitter != def.ReconnectJitter || o.ReconnectJitterTLS != def.ReconnectJitterTLS {
+		return errors.New("nats.ReconnectWait and nats.ReconnectJitter have no effect on an a2a client; the library sets the reconnect delay (NR-6)")
+	}
+	return nil
 }
 
 // WithFirstDialNATSOptions adds nats.go options to Connect's first dial
@@ -374,10 +400,10 @@ func (c *Client) dial(extra ...nats.Option) (*nats.Conn, jetstream.JetStream, er
 	opts = append(opts, extra...)
 	opts = append(opts,
 		// NR-6: jittered backoff on every reconnection attempt, library-owned
-		// like the callbacks below.
-		nats.CustomReconnectDelay(func(attempts int) time.Duration {
-			return fullJitterBackoff(attempts)
-		}),
+		// like the callbacks below. A caller's reconnect timing is refused
+		// first, since this delay would silently override it.
+		refuseReconnectTiming,
+		ReconnectDelay,
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			// Transient (NR-1): nats.go reconnects; tear nothing down.
 			if c.closing.Load() {

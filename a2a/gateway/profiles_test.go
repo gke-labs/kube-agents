@@ -152,6 +152,23 @@ func TestResolveProfile_TwoProfilesPinnedToOneClusterIsRefused(t *testing.T) {
 	}
 }
 
+// A scriptsOnly profile pinned to a cluster (#5622) takes no model turn, so
+// the generic agent's turn for that cluster stays with the generic agent,
+// and beside another pin it doesn't make the choice ambiguous.
+func TestResolveProfile_AScriptsOnlyPinIsNotYieldedTo(t *testing.T) {
+	prod := lib.ClusterRef{ProjectID: "p1", Location: "us-east1", Cluster: "prod"}
+	d := testDirectory()
+	d.put("prod-east", nil)
+	d.put("prod-helpers", &lib.AgentCard{Name: "prod-helpers", ClusterRef: &prod, ScriptsOnly: true})
+	if profile, _, err := resolveProfile(d, "cluster", targetParams("p1", "us-east1", "prod")); err != nil || profile != "cluster" {
+		t.Fatalf("with only a scriptsOnly pin: profile, err = %q, %v; want cluster", profile, err)
+	}
+	d.put("prod-east", &lib.AgentCard{Name: "prod-east", Parameters: clusterParams, ClusterRef: &prod})
+	if profile, _, err := resolveProfile(d, "cluster", targetParams("p1", "us-east1", "prod")); err != nil || profile != "prod-east" {
+		t.Fatalf("beside another pin: profile, err = %q, %v; want prod-east", profile, err)
+	}
+}
+
 // Two pinned profiles on one cluster don't stop a specialist: it never looks
 // for a pinned profile, so there is nothing to choose between.
 func TestResolveProfile_ASpecialistIgnoresAnAmbiguousPin(t *testing.T) {

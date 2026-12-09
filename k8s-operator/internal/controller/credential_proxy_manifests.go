@@ -640,8 +640,8 @@ func buildCredentialProxyDeploymentForPlugins(agent *agentv1alpha1.PlatformAgent
 					// See credentialProxyTerminationGraceSeconds: covers the
 					// broker's drain on SIGTERM.
 					TerminationGracePeriodSeconds: ptr.To(credentialProxyTerminationGraceSeconds),
-					// The same UID and group the agent image ships, because the
-					// credential runtime and the agent are built from it. What
+					// The same UID and group the agent image ships: the
+					// credential-proxy image declares both under the same names. What
 					// used to separate this process from the sandbox's was a
 					// second UID inside one Pod; the Pod boundary does it now.
 					SecurityContext: &corev1.PodSecurityContext{
@@ -853,6 +853,9 @@ func buildCredentialProxyVolumeMounts(agent *agentv1alpha1.PlatformAgent) []core
 	// spec.hold, refused the same way from its own ConfigMap
 	// (buildHoldConfigMap), which a hold edit changes without a roll.
 	mounts = append(mounts, holdMount())
+	// The profile identity map (profile_identities_secret.go), mounted with
+	// or without a profile caller.
+	mounts = append(mounts, profileIdentitiesMount())
 	// The token for the audit-report store and nothing else
 	// (auditReportStoreBrokerVolumes); AUDIT_REPORT_STORE_TOKEN_FILE names it.
 	mounts = append(mounts, auditReportStoreBrokerMounts(agent)...)
@@ -1083,7 +1086,7 @@ func buildCredentialProxyRuntimeVolumes(agent *agentv1alpha1.PlatformAgent) []co
 	// The scope declaration, in every mode (CREDENTIAL_PROXY_SCOPE_FILE): the
 	// broker refuses an excluded cluster for every caller from it, and under
 	// mode next the scope role reads it to bound its arguments.
-	volumes = append(volumes, scopeConfigVolume(agent), holdVolume(agent))
+	volumes = append(volumes, scopeConfigVolume(agent), holdVolume(agent), profileIdentitiesVolume(agent, credentialProxyControlFileMode))
 	volumes = append(volumes, buildVCSForgesVolumes(agent)...)
 	// The CA bundle of a proxy that re-signs HTTPS (spec.proxy.caBundleRef).
 	volumes = append(volumes, outboundCABrokerVolumes(agent)...)

@@ -74,9 +74,7 @@ const (
 	statusAddr    = ":8080"
 	statusTimeout = 5 * time.Second
 
-	reconnectWait   = 2 * time.Second
-	reconnectJitter = 500 * time.Millisecond
-	clientName      = "a2a-dispatcher"
+	clientName = "a2a-dispatcher"
 )
 
 // busVerifier is the dispatcher's verifier: capability.Client's
@@ -262,7 +260,7 @@ func serve(ctx context.Context, log *slog.Logger, s settings, kube kubernetes.In
 	client, err := connectWithRetry(ctx, log, dialBackoff, func(ctx context.Context) (*lib.Client, error) {
 		return lib.Connect(ctx, s.natsURL, lib.WithName(clientName), lib.WithLogger(log),
 			lib.WithAgreementPolicy(lib.AgreementPolicy{Submitter: dispatch.DefaultSubmitter}),
-			lib.WithNATSOptions(append(s.auth, nats.ReconnectWait(reconnectWait), nats.ReconnectJitter(reconnectJitter, reconnectJitter))...))
+			lib.WithNATSOptions(s.auth...))
 	})
 	if err != nil {
 		return stopped(ctx, fmt.Errorf("bus connect: %w", err))
@@ -332,11 +330,9 @@ func connectBuckets(ctx context.Context, log *slog.Logger, s settings) ([]*lib.C
 	}
 	var out []*lib.Client
 	for b, auth := range s.bucketAuth {
-		opts := append(append([]nats.Option{}, auth...),
-			nats.ReconnectWait(reconnectWait), nats.ReconnectJitter(reconnectJitter, reconnectJitter))
 		c, err := lib.Connect(ctx, s.natsURL, lib.WithName(fmt.Sprintf("%s-b%d", clientName, b)), lib.WithLogger(log),
 			lib.WithAgreementPolicy(lib.AgreementPolicy{Submitter: dispatch.DefaultSubmitter}),
-			lib.WithNATSOptions(opts...),
+			lib.WithNATSOptions(auth...),
 			// The first dial only: a later rebuild keeps lib's own backoff
 			// and sees a failed dial as the failure it is.
 			lib.WithFirstDialNATSOptions(nats.RetryOnFailedConnect(true)))

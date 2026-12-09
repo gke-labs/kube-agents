@@ -705,7 +705,7 @@ func TestHeldDeliveryOutlastingAckWaitIsRedelivered(t *testing.T) {
 	h := &heldHarness{t: t, ctx: ctx, req: op, profile: "rebuild"}
 	h.ensure(1, 2*time.Second)
 	worker, err := Connect(ctx, clientURL(s1), WithName("worker"),
-		WithNATSOptions(nats.MaxReconnects(-1), nats.ReconnectWait(100*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(-1)))
 	if err != nil {
 		t.Fatalf("Connect worker: %v", err)
 	}
@@ -790,7 +790,7 @@ func TestHeldDeliverySurvivesTheLibsRebuild(t *testing.T) {
 	h.ensure(1, 10*time.Second)
 	capture := &logCapture{}
 	worker, err := Connect(ctx, clientURL(s1), WithName("worker"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect worker: %v", err)
 	}

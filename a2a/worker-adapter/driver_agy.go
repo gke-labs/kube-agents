@@ -94,14 +94,6 @@ func (agyDriver) WithResume(argv []string, id string) []string {
 	return append(slices.Clone(argv), agyResumeFlag, id)
 }
 
-// WithDelegateServerEnv reports the delegate server unconfigured: agy takes
-// MCP servers through --settings, which #6712 renders.
-func (agyDriver) WithDelegateServerEnv(argv []string, _, _ string) ([]string, bool) {
-	return argv, false
-}
-
-func (agyDriver) ConfiguresMCP([]string) bool { return false }
-
 // ConfigDirEnv points agy at a per-task HOME: its state, conversation store
 // included, lives under $HOME/.gemini.
 func (agyDriver) ConfigDirEnv(dir string) string { return "HOME=" + dir }

@@ -4,13 +4,13 @@ Run: python3 -m pytest deploy/docker/patches/test_slack_boilerplate.py
 
 The fixtures carry upstream's call sites verbatim (v2026.9.14) inside trimmed
 stand-ins for the patched files: the cron wrapper and the per-target send
-lanes, the heartbeat's mode read, the notice send, the lifecycle notices, the
-home-channel startup and session-database loops, the busy acks with their
-onboarding hint, the mid-turn slash-command and ``/steer`` replies, the
-``/restart`` and ``/stop`` catalog entries, the Slack adapter's send, and the
-system replies the verifier reads out of source. The tests apply the patch,
-exec the patched and unpatched fixtures, and compare what each sends: with the
-flag off, or for any platform but Slack, the two must be identical.
+lanes, the heartbeat's mode read, the back-online notices, the home-channel
+startup and session-database loops, the busy acks with their onboarding hint,
+and the ``/steer`` and provider authentication failure replies. A stand-in for
+Hermes' own Slack adapter is there too, to hold that the applier leaves it
+alone. The tests apply the patch, exec the patched and unpatched fixtures, and
+compare what each sends: with the flag off, or for any platform but Slack, the
+two must be identical.
 """
 
 import ast
@@ -121,52 +121,6 @@ class TurnRunner:
             return
         _status_thread_metadata = turn_ctx._status_thread_metadata
         return _long_running_mode
-'''
-
-RUN_SHUTDOWN = '''\
-"""Fixture standing in for gateway/run_shutdown.py."""
-from typing import Optional
-
-
-def _send_failed(result):
-    return not getattr(result, "success", False)
-
-
-def _send_error(result):
-    return getattr(result, "error", None)
-
-
-class GatewayShutdownMixin:
-    @staticmethod
-    async def _send_notice_logged(
-        adapter, chat_id: str, msg: str, platform_str: str, fail_fmt: str, raise_fmt: Optional[str] = None, **kw
-    ) -> bool:
-        """``adapter.send`` whose failure is debug-logged."""
-        try:
-            result = await adapter.send(chat_id, msg, **kw)
-        except Exception:
-            return False
-        if _send_failed(result):
-            return False
-        return True
-
-    async def _notify_active_sessions_of_shutdown(self):
-        msg = "⚠️ Gateway shutting down — Your current task will be interrupted."
-        if self._restart_requested:
-            msg = (
-                "⚠️ Gateway restarting — Your current task will be interrupted. "
-                "Send any message after restart and I'll try to resume where you left off."
-            )
-        return msg
-
-    async def _notify_interrupted_cron_jobs(self, job, job_id):
-        action = "restarting" if self._restart_requested else "shutting down"
-        msg = (
-            f"⚠️ Cron job '{job.get('name') or job_id}' was interrupted — "
-            f"the gateway is {action} and killed the run before it "
-            "finished. No result was produced for this run."
-        )
-        return msg
 '''
 
 RUN_NOTIFICATIONS = '''\
@@ -330,36 +284,6 @@ class GatewayBusyMixin:
         return message
 '''
 
-SLASH_COMMANDS = '''\
-"""Fixture standing in for the /restart and /stop replies in gateway/slash_commands.py."""
-from agent.i18n import t
-
-
-def _stop(pending):
-    return t("gateway.stop.stopped_pending") if pending else t("gateway.stop.stopped")
-
-
-def _restart(count, in_progress):
-    if in_progress:
-        return t("gateway.draining", count=count) if count else t("gateway.restart.in_progress")
-    return t("gateway.restart.restarting")
-'''
-
-LOCALES_EN = """\
-gateway:
-  draining:         "⏳ Draining {count} active agent(s) before restart..."
-  goal_cleared:     "✓ Goal cleared."
-
-  restart:
-    in_progress:           "⏳ Gateway restart already in progress..."
-    restarting:            "♻ Restarting gateway. If you aren't notified within 60 seconds, restart from the console with `hermes gateway restart`."
-
-  stop:
-    stopped_pending:       "⚡ Stopped. The agent hadn't started yet — you can continue this session."
-    stopped:               "⚡ Stopped. You can continue this session."
-    no_active:             "No active task to stop."
-"""
-
 ONBOARDING = '''\
 """Fixture standing in for agent/onboarding.py."""
 BUSY_INPUT_FLAG = "busy_input"
@@ -378,43 +302,6 @@ def busy_input_hint_gateway(mode):
     return f"Tip: set display.busy_input_mode (now {mode}) in config.yaml."
 '''
 
-RUN_INBOUND = '''\
-"""Fixture standing in for the replies in gateway/run_inbound.py."""
-
-
-class EphemeralReply(str):
-    pass
-
-
-class GatewayInboundMixin:
-    def _force_stopped(self):
-        return EphemeralReply("⚡ Force-stopped. The agent was still starting — session unlocked.")
-
-    def _drain_busy(self, queue_during_drain):
-        return (
-            f"⏳ Gateway {self._status_action_gerund()} — queued for the next turn after it comes back."
-            if queue_during_drain
-            else f"⏳ Gateway is {self._status_action_gerund()} and is not accepting another turn right now."
-        )
-
-    def _drain_command(self, command):
-        return True, f"⏳ Gateway is {self._status_action_gerund()} and is not accepting new work right now.", command
-
-    def _external_drain(self):
-        return (
-            "⏳ This agent is draining for a maintenance action and isn't "
-            "accepting new turns right now. It'll be back in a moment — "
-            "please resend shortly."
-        )
-
-    def _transcript_busy(self):
-        return (
-            "⏳ Another turn is still running on this session. To "
-            "protect the transcript, this message was not processed. "
-            "Wait for the active turn to finish, then resend it."
-        )
-'''
-
 RUN_TURN_RUNNER = '''\
 """Fixture standing in for gateway/run_turn_runner.py."""
 
@@ -429,51 +316,15 @@ class GatewayTurnRunnerMixin:
 '''
 
 RUN = '''\
-"""Fixture standing in for gateway/run.py."""
+"""Fixture standing in for gateway/run.py, which the notifications fixture imports from."""
 
 
 def _non_conversational_metadata(metadata, platform=None):
     return metadata
-
-
-class GatewayRunner:
-    _BUSY_REJECT_TEXT = {
-        "model": "Agent is running — wait or /stop first, then switch models.",
-        "codex-runtime": "Agent is running — wait or /stop first, then change runtime.",
-        "moa": "Agent is running — wait or /stop first, then run /moa."}
-
-    def _status_action_gerund(self) -> str:
-        return "restarting" if self._restart_requested else "shutting down"
-
-
-_PROVIDER_ERROR_REPLIES = (
-    (None, "⚠️ Provider authentication failed. Check the configured credentials; "
-           "raw provider details are in the gateway logs."),
-    (None, "⚠️ The model provider rejected the request. I kept the raw provider "
-           "error out of chat; check gateway logs for details or try rephrasing."),
-    (None, "⏱️ The model provider is rate-limiting requests. Please wait a moment and try again."),
-    (None, "⚠️ The model server is not responding — it looks like the configured "
-           "model endpoint is not running or is unreachable."),
-)
-
-
-def _gateway_provider_error_reply(text):
-    return (
-        "⚠️ The model provider failed after retries. I kept raw provider details "
-        "out of chat; check gateway logs for diagnostics.")
 '''
 
-SLASH_COMMANDS_GOALS = '''\
-"""Fixture standing in for gateway/slash_commands_goals.py."""
-
-
-class GatewaySlashCommandsGoalsMixin:
-    def _idle_cached_agent_or_error(self, event, verb):
-        if event.source in self._running_agents:
-            return event.source, None, f"Agent is running — wait for the turn to finish, then /{verb}."
-        return event.source, None, None
-'''
-
+#: Hermes' own Slack adapter. The applier must leave it exactly as it is.
+SLACK_ADAPTER_PATH = "plugins/platforms/slack/adapter.py"
 SLACK_ADAPTER = '''\
 """Fixture standing in for plugins/platforms/slack/adapter.py."""
 from typing import Any, Dict, Optional
@@ -518,16 +369,11 @@ class SlackAdapter:
 FIXTURES = {
     applier.DELIVERY: DELIVERY,
     applier.RUN_TURN: RUN_TURN,
-    verifier.RUN_SHUTDOWN: RUN_SHUTDOWN,
-    verifier.SLASH_COMMANDS: SLASH_COMMANDS,
-    verifier.LOCALES: LOCALES_EN,
     applier.RUN_NOTIFICATIONS: RUN_NOTIFICATIONS,
     applier.RUN_BUSY: RUN_BUSY,
-    applier.SLACK_ADAPTER: SLACK_ADAPTER,
-    verifier.RUN_INBOUND: RUN_INBOUND,
-    verifier.RUN_TURN_RUNNER: RUN_TURN_RUNNER,
-    verifier.RUN: RUN,
-    verifier.SLASH_COMMANDS_GOALS: SLASH_COMMANDS_GOALS,
+    applier.RUN_TURN_RUNNER: RUN_TURN_RUNNER,
+    SLACK_ADAPTER_PATH: SLACK_ADAPTER,
+    "gateway/run.py": RUN,
     "gateway/platforms/base.py": PLATFORMS_BASE,
     "agent/onboarding.py": ONBOARDING,
 }
@@ -614,15 +460,6 @@ def _platform(platform):
     return getattr(platform, "value", platform)
 
 
-class _Adapter:
-    def __init__(self):
-        self.sent = []
-
-    async def send(self, chat_id, msg, **kw):
-        self.sent.append(msg)
-        return SimpleNamespace(success=True)
-
-
 def target_reads(source):
     """The attributes ``cron_delivery_text`` reads off ``target``.
 
@@ -662,12 +499,12 @@ class ApplierTest(unittest.TestCase):
     def test_applies_once(self):
         applier.apply(self.root.dir)
         for relative in (
-            applier.DELIVERY, applier.RUN_TURN, applier.RUN_NOTIFICATIONS, applier.RUN_BUSY, applier.SLACK_ADAPTER,
+            applier.DELIVERY, applier.RUN_TURN, applier.RUN_NOTIFICATIONS, applier.RUN_BUSY,
             applier.RUN_TURN_RUNNER,
         ):
             self.assertIn(applier.BUILD_MARKER, (self.root.dir / relative).read_text())
-        # The interrupting notices are reworded in SlackAdapter.send; the shutdown module is untouched.
-        self.assertEqual((self.root.dir / verifier.RUN_SHUTDOWN).read_text(), RUN_SHUTDOWN)
+        # Hermes' own Slack adapter is not patched: an operator install does not run it.
+        self.assertEqual((self.root.dir / SLACK_ADAPTER_PATH).read_text(), SLACK_ADAPTER)
         with self.assertRaises(SystemExit):
             applier.apply(self.root.dir)
 
@@ -688,14 +525,6 @@ class ApplierTest(unittest.TestCase):
     def test_verifier_refuses_unpatched_tree(self):
         with self.assertRaises(SystemExit):
             verifier.main(self.root.dir)
-
-    def test_verifier_refuses_a_reworded_upstream_notice(self):
-        applier.apply(self.root.dir)
-        path = self.root.dir / verifier.RUN_SHUTDOWN
-        path.write_text(path.read_text().replace("Gateway shutting down", "Gateway stopping"))
-        with self.assertRaises(SystemExit) as caught:
-            verifier.main(self.root.dir)
-        self.assertIn("Gateway stopping", str(caught.exception))
 
     def test_verifier_refuses_a_back_online_notice_reaching_slack(self):
         applier.apply(self.root.dir)
@@ -718,30 +547,9 @@ class ApplierTest(unittest.TestCase):
         path.write_text(patched)
         verifier.main(self.root.dir)
 
-    def test_verifier_refuses_a_reworded_upstream_system_reply(self):
-        applier.apply(self.root.dir)
-        for relative, old, new in (
-            (verifier.RUN_INBOUND, "please resend shortly", "please retry"),
-            (verifier.RUN, "Please wait a moment", "Please hold on"),
-            (applier.RUN_BUSY, "after the next tool call.", "at the next tool call."),
-            (applier.RUN_BUSY, "can't run ", "cannot run "),
-            (verifier.LOCALES, "within 60 seconds", "within a minute"),
-            (verifier.LOCALES, "You can continue", "You may continue"),
-        ):
-            with self.subTest(relative=relative):
-                path = self.root.dir / relative
-                patched = path.read_text()
-                path.write_text(patched.replace(old, new))
-                with self.assertRaises(SystemExit) as caught:
-                    verifier.main(self.root.dir)
-                self.assertIn(new, str(caught.exception))
-                path.write_text(patched)
-
-    def test_verifier_refuses_a_system_reply_or_hint_reaching_slack_unfiltered(self):
+    def test_verifier_refuses_a_hint_or_warning_reaching_slack_unfiltered(self):
         applier.apply(self.root.dir)
         for relative, old, new, expected in (
-            (applier.SLACK_ADAPTER, applier.SLACK_SEND_PATCHED, applier.SLACK_SEND_ANCHOR, "send does not"),
-            (applier.SLACK_ADAPTER, applier.SLACK_EDIT_PATCHED, applier.SLACK_EDIT_ANCHOR, "edit_message does not"),
             (applier.RUN_BUSY, applier.BUSY_HINT_PATCHED, applier.BUSY_HINT_ANCHOR, "busy-input hint"),
             (applier.RUN_NOTIFICATIONS, applier.SESSION_DB_PATCHED, applier.SESSION_DB_ANCHOR, "_send_session_db"),
         ):
@@ -755,44 +563,11 @@ class ApplierTest(unittest.TestCase):
                 path.write_text(patched)
         verifier.main(self.root.dir)
 
-    def test_verifier_reads_the_action_words_from_upstream(self):
-        applier.apply(self.root.dir)
-        self.assertEqual(verifier.action_gerunds(self.root.dir), ("restarting", "shutting down"))
-        self.assertEqual(verifier.cron_actions(self.root.dir), ("restarting", "shutting down"))
-        for relative, old in (
-            (verifier.RUN, 'else "shutting down"'),
-            (verifier.RUN_SHUTDOWN, 'else "shutting down"'),
-        ):
-            with self.subTest(relative=relative, kind="new word"):
-                path = self.root.dir / relative
-                patched = path.read_text()
-                path.write_text(patched.replace(old, 'else "updating"'))
-                with self.assertRaises(SystemExit) as caught:
-                    verifier.main(self.root.dir)
-                self.assertIn("'updating'", str(caught.exception))
-                path.write_text(patched)
-            with self.subTest(relative=relative, kind="not a literal"):
-                path.write_text(patched.replace(old, "else self._reason"))
-                with self.assertRaises(SystemExit) as caught:
-                    verifier.main(self.root.dir)
-                self.assertIn("no longer built from string literals", str(caught.exception))
-                path.write_text(patched)
-        verifier.main(self.root.dir)
-
-    def test_verifier_refuses_a_catalog_key_no_longer_looked_up(self):
-        applier.apply(self.root.dir)
-        path = self.root.dir / verifier.SLASH_COMMANDS
-        path.write_text(path.read_text().replace('"gateway.restart.restarting"', '"gateway.restart.begin"'))
-        with self.assertRaises(SystemExit) as caught:
-            verifier.main(self.root.dir)
-        self.assertIn("no longer looks up gateway.restart.restarting", str(caught.exception))
-
     def test_verifier_refuses_a_hook_reading_a_renamed_name(self):
         applier.apply(self.root.dir)
         for relative, old, new, name in (
             (applier.RUN_TURN, "self, disp, turn_ctx,", "self, disp, turn,", "turn_ctx"),
             (applier.DELIVERY, "def _deliver_result(job, content,", "def _deliver_result(job, text,", "content"),
-            (applier.SLACK_ADAPTER, "self, chat_id: str, content: str,", "self, chat_id: str, text: str,", "content"),
             (applier.RUN_NOTIFICATIONS, "platform_str = platform.value", "platform_name = platform.value",
              "platform_str"),
             (applier.RUN_TURN_RUNNER, "def _run_agent(self, ctx, runner)", "def _run_agent(self, turn, runner)", "ctx"),
@@ -983,27 +758,9 @@ class NoticeTest(unittest.TestCase):
         self.addCleanup(self.root.cleanup)
         self.upstream_ns = self.root.load(applier.RUN_NOTIFICATIONS, "upstream")
         self.upstream_notes = self.upstream_ns["GatewayNotificationsMixin"]
-        self.upstream_slack = self.root.load(applier.SLACK_ADAPTER, "upstream")["SlackAdapter"]
         applier.apply(self.root.dir)
-        self.shutdown = self.root.load(verifier.RUN_SHUTDOWN, "patched")["GatewayShutdownMixin"]
-        self.slack = self.root.load(applier.SLACK_ADAPTER, "patched")["SlackAdapter"]
         self.notes_ns = self.root.load(applier.RUN_NOTIFICATIONS, "patched")
         self.notes = self.notes_ns["GatewayNotificationsMixin"]
-
-    def _notices(self):
-        """Every interrupting notice, as upstream's fixture renders it."""
-        out = []
-        for restart in (False, True):
-            owner = SimpleNamespace(_restart_requested=restart)
-            out.append(_run(self.shutdown._notify_active_sessions_of_shutdown(owner)))
-            out.append(_run(self.shutdown._notify_interrupted_cron_jobs(owner, {"name": "inventory"}, "j1")))
-        return out
-
-    def _send_notice(self, adapter, platform, msg, env):
-        """What ``adapter`` is handed when the shutdown path sends ``msg``."""
-        with mock.patch.dict(os.environ, env):
-            _run(self.shutdown._send_notice_logged(adapter, "C1", msg, platform, "fail %s %s %s"))
-        return adapter.sent[0]
 
     def _restarted(self, namespace, platform, env):
         """What the post-restart notice sends, and whether the marker was unlinked."""
@@ -1031,14 +788,6 @@ class NoticeTest(unittest.TestCase):
 
     def test_flag_off_and_other_platforms_are_upstream(self):
         for platform, env in (("slack", {"KAGE_SLACK_UX": ""}), ("google_chat", FLAG_ON), ("telegram", FLAG_ON)):
-            for notice in self._notices():
-                with self.subTest(platform=platform, notice=notice):
-                    self.assertEqual(self._send_notice(_Adapter(), platform, notice, env), notice)
-                    if platform == "slack":
-                        self.assertEqual(
-                            self._send_notice(self.slack(), platform, notice, env),
-                            self._send_notice(self.upstream_slack(), platform, notice, env),
-                        )
             with self.subTest(platform=platform, notice="restarted"):
                 self.assertEqual(
                     self._restarted(self.notes_ns, platform, env), self._restarted(self.upstream_ns, platform, env)
@@ -1049,33 +798,6 @@ class NoticeTest(unittest.TestCase):
                         self._startup(self.notes, [platform], env, line),
                         self._startup(self.upstream_notes, [platform], env, line),
                     )
-
-    def test_flag_on_slack_rewords_the_interrupting_notices(self):
-        texts = [self._send_notice(self.slack(), "slack", n, FLAG_ON) for n in self._notices()]
-        for text in texts:
-            with self.subTest(text=text):
-                self.assertNotIn("Gateway", text)
-                self.assertNotIn("Hermes", text)
-                self.assertNotIn("once I'm back", text)
-                self.assertFalse(text.startswith(("⚠", "♻")))
-        self.assertEqual(
-            texts,
-            [
-                "I'm going offline for a moment, so I've had to stop what I was working on.",
-                (
-                    "I had to stop the scheduled job 'inventory' before it finished because I was going offline, "
-                    "so there's no result from this run."
-                ),
-                (
-                    "I'm restarting, so I've had to stop what I was working on. "
-                    "Send me a message in a minute and I'll pick up where I left off."
-                ),
-                (
-                    "I had to stop the scheduled job 'inventory' before it finished because I was restarting, "
-                    "so there's no result from this run."
-                ),
-            ],
-        )
 
     def test_flag_on_slack_skips_the_restart_notice_and_still_unlinks_its_marker(self):
         self.assertEqual(self._restarted(self.notes_ns, "slack", FLAG_ON), ([], ["C1"]))
@@ -1094,150 +816,6 @@ class NoticeTest(unittest.TestCase):
             _run(self.notes._send_home_channel_message(
                 None, SimpleNamespace(value="slack"), SimpleNamespace(chat_id="C1"), transport, warning, "f"))
         self.assertEqual(transport.sent, [("slack", warning)])
-
-    def test_unknown_text_passes_through(self):
-        with mock.patch.dict(os.environ, FLAG_ON):
-            self.assertEqual(runtime.system_text("⚠️ Something new"), "⚠️ Something new")
-
-
-class SystemReplyTest(unittest.TestCase):
-    """The busy acks, drain refusals and other system replies, through SlackAdapter.send."""
-
-    def setUp(self):
-        self.root = _Root()
-        self.addCleanup(self.root.cleanup)
-        self.upstream_adapter = self.root.load(applier.SLACK_ADAPTER, "upstream")["SlackAdapter"]
-        applier.apply(self.root.dir)
-        self.adapter = self.root.load(applier.SLACK_ADAPTER, "patched")["SlackAdapter"]
-        self.replies = verifier.check_system(self.root.dir) + verifier.check_locale(self.root.dir)
-
-    def _sent(self, cls, content, env):
-        adapter = cls()
-        with mock.patch.dict(os.environ, env):
-            _run(adapter.send("C1", content))
-        return adapter.sent[0]
-
-    def _edited(self, cls, content, env):
-        adapter = cls()
-        with mock.patch.dict(os.environ, env):
-            _run(adapter.edit_message("C1", "1700000000.000100", content, finalize=True))
-        return adapter.sent[0]
-
-    def test_edit_path_matches_send(self):
-        with self.assertLogs("gateway.slack_boilerplate", "WARNING"):
-            for reply in self.replies:
-                with self.subTest(reply=reply):
-                    self.assertEqual(self._edited(self.adapter, reply, FLAG_ON), self._sent(self.adapter, reply, FLAG_ON))
-                    self.assertEqual(
-                        self._edited(self.adapter, reply, {"KAGE_SLACK_UX": ""}),
-                        self._edited(self.upstream_adapter, reply, {"KAGE_SLACK_UX": ""}),
-                    )
-        self.assertEqual(self._edited(self.adapter, REPORT, FLAG_ON), REPORT)
-
-    def test_flag_off_is_upstream(self):
-        for reply in self.replies:
-            with self.subTest(reply=reply):
-                self.assertEqual(
-                    self._sent(self.adapter, reply, {"KAGE_SLACK_UX": ""}),
-                    self._sent(self.upstream_adapter, reply, {"KAGE_SLACK_UX": ""}),
-                )
-
-    def test_flag_on_rewords_every_reply(self):
-        with self.assertLogs("gateway.slack_boilerplate", "WARNING"):
-            sent = {self._sent(self.adapter, reply, FLAG_ON) for reply in self.replies}
-        self.assertEqual(
-            sent,
-            {
-                "Got it — I'll pick this up when I finish the current one.",
-                "Got it — looking at this now.",
-                "Got it — I'll fold this into what I'm working on now.",
-                "Got it — changing course with your correction.",
-                "Got it — I'll pick this up when the current work finishes.",
-                "I'm restarting — I'll pick this up when I'm back.",
-                "I'm going offline for a moment — I'll pick this up when I'm back.",
-                "I'm restarting — send that again in a minute.",
-                "I'm going offline for a moment — send that again in a minute.",
-                "I'm finishing some maintenance — try again in a minute.",
-                "Still working on your last message — send this again once I've answered.",
-                "Stopped.",
-                "I'll restart as soon as the work in progress finishes.",
-                "I'm already restarting — give me a minute.",
-                "Restarting now. Send me a message in a minute or two.",
-                runtime.STOPPED,
-                "I'm in the middle of something — try `/model` again once I've answered.",
-                "I'm in the middle of something — try `/codex-runtime` again once I've answered.",
-                "I'm in the middle of something — try `/moa` again once I've answered.",
-                "I'm in the middle of something — try `/refine` again once I've answered.",
-                ("I'm in the middle of something — `/goal status`, `pause`, `clear` and `wait` work now; "
-                 "set a new goal once I've answered."),
-                ("I'm in the middle of something — `/loop status`, `pause` and `stop` work now; "
-                 "start a new loop once I've answered."),
-                "Got it — I'll pick this up next.",
-                runtime.STEER_FAILED,
-                "Still running `make build`.",
-                "Still running `make build`.\n\nRecent output:\n```\nstep 3/9\n```",
-                "Still running.",
-                "Still running.\n\nRecent output:\n```\nstep 3/9\n```",
-                "I can't reach the model right now (authentication failed).",
-                "The model provider turned that request down. Try rephrasing it, or ask whoever runs me to check the logs.",
-                "I'm being rate-limited. Give me a minute and try again.",
-                "I can't reach the model right now. Try again in a minute.",
-                "Something went wrong on my side. Try again?",
-            },
-        )
-
-    def test_auth_failure_is_logged_not_sent(self):
-        with self.assertLogs("gateway.slack_boilerplate", "WARNING") as logs:
-            sent = self._sent(self.adapter, "⚠️ Provider authentication failed: 401 key sk-abc", FLAG_ON)
-        self.assertEqual(sent, runtime.AUTH_FAILED)
-        self.assertIn("401 key sk-abc", logs.output[0])
-
-    def test_steer_failure_sends_no_exception_text(self):
-        # Upstream logs the exception itself before replying.
-        sent = self._sent(self.adapter, "⚠️ Steer failed: RuntimeError('queue closed')", FLAG_ON)
-        self.assertEqual(sent, runtime.STEER_FAILED)
-
-    def test_agent_text_opening_with_an_error_prefix_passes_through(self):
-        for prefix in ("⚠️ Steer failed: ", "⚠️ Provider authentication failed: "):
-            for text in (
-                f"{prefix}the rollout.\n\nHere is what I found in the logs instead.",
-                prefix + "x" * (runtime.ERROR_TEXT_MAX + 1),
-            ):
-                with self.subTest(prefix=prefix, length=len(text)):
-                    self.assertEqual(self._sent(self.adapter, text, FLAG_ON), text)
-        steer = "⏩ Steer queued — arrives after the next tool call: '"
-        long_steer = f"{steer}{'y' * (runtime.STEER_PREVIEW_MAX + 1)}'"
-        self.assertEqual(self._sent(self.adapter, long_steer, FLAG_ON), long_steer)
-        preview = f"{steer}check\nthe ingress too'"
-        self.assertNotEqual(self._sent(self.adapter, preview, FLAG_ON), preview)
-
-    def test_command_specific_busy_refusals_name_the_command(self):
-        for text, command in (
-            ("Agent is running — wait or /stop first, then switch models.", "/model"),
-            ("Agent is running — wait or /stop first, then change runtime.", "/codex-runtime"),
-            ("Agent is running — wait or /stop first, then run /moa.", "/moa"),
-            ("Agent is running — wait for the turn to finish, then /review.", "/review"),
-        ):
-            with self.subTest(text=text):
-                sent = self._sent(self.adapter, text, FLAG_ON)
-                self.assertEqual(sent, runtime.BUSY_RETRY.format(command=command))
-                for word in verifier.SYSTEM_LEFTOVERS:
-                    self.assertNotIn(word, sent)
-
-    def test_restart_reply_drops_the_console_command_and_the_notice_promise(self):
-        with mock.patch.dict(os.environ, FLAG_ON):
-            text = runtime.system_text(verifier.check_locale(self.root.dir)[2])
-        self.assertNotIn("console", text)
-        self.assertNotIn("notified", text)
-
-    def test_model_text_and_unknown_replies_pass_through(self):
-        for text in (REPORT, "⏩ Steered into current run. Your message arrives sooner.",
-                     "Stopped. The agent was still starting — session unlocked."):
-            with self.subTest(text=text):
-                self.assertEqual(self._sent(self.adapter, text, FLAG_ON), text)
-        with mock.patch.dict(os.environ, FLAG_ON):
-            self.assertIsNone(runtime.system_text(None))
-
 
 class ErrorSiteTest(unittest.TestCase):
     """The steer and auth failure replies, built by the patched call sites themselves."""

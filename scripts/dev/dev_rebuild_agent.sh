@@ -12,7 +12,7 @@ set -e
 # on the PlatformAgent: the same registry path and tag, with this name
 # (a2aBridgeImage in k8s-operator/internal/controller/platformagent_a2a_bridge.go).
 # So a dev tag that has no bridge image leaves the agent pod unable to start.
-# It is built FROM the agent image, from the a2a module (paths from the repository root).
+# It is the bridge binary on a distroless base, built from the a2a module (paths from the repository root).
 readonly BRIDGE_IMAGE_NAME="hermes-bridge"
 readonly BRIDGE_DOCKERFILE="a2a/Dockerfile.hermes-bridge"
 readonly BRIDGE_BUILD_CONTEXT="a2a"
@@ -168,8 +168,9 @@ execute_image_build() {
     DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --cache-from "$PROXY_IMAGE_URI_LATEST" --build-arg BUILDKIT_INLINE_CACHE=1 --build-arg HERMES_AGENT_TAG="$HERMES_AGENT_TAG" --target credential-proxy -t "$PROXY_IMAGE_URI" -t "$PROXY_IMAGE_URI_LATEST" -f "${REPO_ROOT}/deploy/docker/Dockerfile" "${REPO_ROOT}" || return 1
     docker push "$PROXY_IMAGE_URI" || return 1
     docker push "$PROXY_IMAGE_URI_LATEST" || return 1
-    # After the agent image is pushed: the bridge image is built FROM it.
-    docker build --platform linux/amd64 --build-arg PLATFORM_AGENT_IMAGE="$IMAGE_URI" -t "$BRIDGE_IMAGE_URI" -f "${REPO_ROOT}/${BRIDGE_DOCKERFILE}" "${REPO_ROOT}/${BRIDGE_BUILD_CONTEXT}" || return 1
+    # The bridge image, under the agent image's tag: the operator takes the
+    # bridge from the deployed agent image's registry path and tag.
+    docker build --platform linux/amd64 -t "$BRIDGE_IMAGE_URI" -f "${REPO_ROOT}/${BRIDGE_DOCKERFILE}" "${REPO_ROOT}/${BRIDGE_BUILD_CONTEXT}" || return 1
     docker push "$BRIDGE_IMAGE_URI" || return 1
   else
     print_info "Submitting build for '$AGENT_TARGET' agent to Google Cloud Build..."
@@ -192,12 +193,12 @@ execute_image_build() {
           ${BUILD_POOL_ARGS[@]+"${BUILD_POOL_ARGS[@]}"} \
           .
     ) || return 1
-    # After the agent build: the bridge image is built FROM the image it pushed.
+    # The bridge image, under the agent image's tag.
     (
       cd "${REPO_ROOT}"
       gcloud builds submit \
           --config="${BRIDGE_BUILD_CONFIG}" \
-          --substitutions="_BRIDGE_URI=${BRIDGE_IMAGE_URI},_PLATFORM_URI=${IMAGE_URI}" \
+          --substitutions="_BRIDGE_URI=${BRIDGE_IMAGE_URI}" \
           --project="${PROJECT_ID}" \
           ${BUILD_POOL_ARGS[@]+"${BUILD_POOL_ARGS[@]}"} \
           .

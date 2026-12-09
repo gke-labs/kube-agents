@@ -27,8 +27,8 @@ release and a mirrored install pulls them from the mirror. A `PlatformAgent`'s o
 
 The AgentProfile dispatcher runs by default, from the release set's image, which on a mirror is the mirror's copy. `A2A_DISPATCHER_IMAGE` overrides the image, and the chart's `operator.profileDispatcher.enabled: false` switches the dispatcher off.
 
-The Hermes bridge sidecar the operator renders into the agent pod is built from the
-`platform-agent` image of the same commit. The operator therefore takes its registry and tag from
+The Hermes bridge sidecar the operator renders into the agent pod calls the agent container,
+so the two must be on one release. The operator therefore takes the bridge's registry and tag from
 the agent image instead when that is the release `platform-agent` image by tag, else from the
 operator's release set, and `A2A_BRIDGE_IMAGE` on the operator overrides it. The chart value
 `hermesBridge.image` (`repository`, `tag`) renders that override; empty, the default, renders
@@ -61,7 +61,7 @@ mirrored copy.
 runs `/prometheus-nats-exporter` under the image's `/bin/sh`, in a loop that restarts the exporter
 if it exits.
 
-The bases those images are built from are inventory entries too. `golang`, `node` and
+The bases those images are built from are inventory entries too. `golang`, `node`, `debian` and
 `distroless-static` in the build-time table below carry `a2a/Dockerfile.authcallout`,
 `a2a/Dockerfile.console`, `a2a/Dockerfile.dispatcher`, `a2a/Dockerfile.gateway`, `a2a/Dockerfile.verifier`,
 `a2a/Dockerfile.worker`, `a2a/Dockerfile.hermes-bridge`, `a2a/Dockerfile.teams-inbound` and `a2a/Dockerfile.web-console` alongside
@@ -78,7 +78,7 @@ Several images keep a second copy of their pin elsewhere in the tree: a chart va
 
 ### Built and published by this repo
 
-Tagged with the release version; `:latest` on every push to `main`.
+Tagged with the release version; `:latest` is the newest release.
 
 | Image | Upstream reference | Pin | Override | Pulled by |
 | ----- | ------------------ | --- | -------- | --------- |
@@ -95,6 +95,7 @@ Tagged with the release version; `:latest` on every push to `main`.
 | `persona-cluster` | `ghcr.io/gke-labs/kube-agents/persona-cluster` | release tag | — | The worker pods of the cluster AgentProfile, when the chart's profiles.cluster.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `persona-tse` | `ghcr.io/gke-labs/kube-agents/persona-tse` | release tag | — | The worker pods of the tse AgentProfile, when the chart's profiles.tse.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `persona-fleet-audit` | `ghcr.io/gke-labs/kube-agents/persona-fleet-audit` | release tag | — | The worker pods of the fleet-audit AgentProfile, when the chart's profiles.fleetAudit.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
+| `persona-helpers` | `ghcr.io/gke-labs/kube-agents/persona-helpers` | release tag | — | The worker pods of the helpers AgentProfile, when the chart's profiles.helpers.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable. |
 | `a2a-authcallout` | `ghcr.io/gke-labs/kube-agents/a2a-authcallout` | release tag | `A2A_CALLOUT_IMAGE` | The auth callout Deployment the operator renders. |
 | `a2a-console` | `ghcr.io/gke-labs/kube-agents/a2a-console` | release tag | `A2A_CONSOLE_IMAGE` | The console server Deployment the operator renders, the MCP server Deployment it renders unless `operator.mcpServer.enabled` is `false`, and the opt-in OKF memory curator Deployment when A2A_CURATOR is set. |
 | `a2a-teams-inbound` | `ghcr.io/gke-labs/kube-agents/a2a-teams-inbound` | release tag | `A2A_TEAMS_INBOUND_IMAGE` | The Teams inbound receiver Deployment the operator renders when spec.integration.teams.inbound is enabled. |
@@ -111,11 +112,14 @@ Pinned here so `make mirror-images` and the install ask for the same version.
 | ----- | ------------------ | --- | -------- | --------- |
 | `litellm` | `ghcr.io/berriai/litellm` | `v1.108.18` | `LITELLM_IMAGE` | The LiteLLM gateway, from either the chart or the kustomize integration. |
 | `fluent-bit` | `docker.io/fluent/fluent-bit` | `5.2.1` | `FLUENT_BIT_IMAGE` | The logging sidecar the operator injects into every agent pod. |
-| `nats` | `docker.io/library/nats` | `2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927` | `A2A_NATS_IMAGE` | The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`&lt;repository&gt;:&lt;version&gt;-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin. |
+| `nats` | `docker.io/library/nats` | `2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e` | `A2A_NATS_IMAGE` | The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`&lt;repository&gt;:&lt;version&gt;-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin. |
+| `nats-hop-2-11-17` | `docker.io/library/nats` | `2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
+| `nats-hop-2-12-15` | `docker.io/library/nats` | `2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
+| `nats-hop-2-14-10` | `docker.io/library/nats` | `2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e` | `A2A_NATS_HOP_IMAGES` | The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it. |
 | `nats-box` | `docker.io/natsio/nats-box` | `0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375` | `A2A_PROVISION_IMAGE` | The provision Job the operator runs against that NATS. |
 | `nats-server-config-reloader` | `docker.io/natsio/nats-server-config-reloader` | `0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c` | `A2A_NATS_RELOADER_IMAGE` | A sidecar in the NATS pod the operator renders. |
 | `prometheus-nats-exporter` | `docker.io/natsio/prometheus-nats-exporter` | `0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255` | `A2A_NATS_EXPORTER_IMAGE` | The metrics sidecar in each pod of that NATS StatefulSet. |
-| `k8s` | `docker.io/alpine/k8s` | `1.36.6` | — | The chart's pre-delete cleanup hook Job. |
+| `k8s` | `docker.io/alpine/k8s` | `1.36.7` | — | The chart's pre-delete cleanup hook Job. |
 | `github-token-minter-server` | `us-docker.pkg.dev/abcxyz-artifacts/docker-images/github-token-minter-server` | `v2.7.1-amd64` | `GITHUB_MINTER_IMAGE` | The optional GitHub integration. |
 | `hindsight-api` | `ghcr.io/vectorize-io/hindsight-api` | `0.10.3@sha256:f80f304db313cbc8775acd601fda7d094f5854ebf9bc252d8134eb9276d56b40` | `HINDSIGHT_API_IMAGE` | The chart, when the memory provider uses Hindsight (make deploy-hindsight for the kustomize dev path). |
 | `hindsight-postgresql` | `docker.io/pgvector/pgvector` | `0.8.7-pg15@sha256:e0b617fffc06dd37323ee99873c7a8683f19f1dce34633670262b0113ce32638` | `HINDSIGHT_POSTGRES_IMAGE` | The chart, alongside the Hindsight API. |
@@ -134,17 +138,17 @@ Needed only to rebuild the images above from source, not to run an install. Each
 | `hermes-agent` | `docker.io/nousresearch/hermes-agent` | `HERMES_AGENT_TAG` in [`tags.env`](https://github.com/gke-labs/kube-agents/blob/main/tags.env) | `HERMES_AGENT_IMAGE` | deploy/docker/Dockerfile (hermes-upstream stage). |
 | `envoy` | `docker.io/envoyproxy/envoy` | `v1.39.6` | `ENVOY_IMAGE` | deploy/docker/Dockerfile (envoy-bin stage). |
 | `golang` | `docker.io/library/golang` | `1.27-alpine` | `GOLANG_IMAGE` | deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.console builder stages. |
-| `node` | `docker.io/library/node` | `24-slim` | `NODE_IMAGE` | a2a/Dockerfile.worker runtime stage and a2a/Dockerfile.console page build stage. |
-| `python` | `docker.io/library/python` | `3.14-slim` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile and deploy/sandbox/Dockerfile. |
-| `distroless-static` | `gcr.io/distroless/static` | `nonroot` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.console runtime stages. |
-| `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | — | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images. |
+| `node` | `docker.io/library/node` | `26-slim` | `NODE_IMAGE` | a2a/Dockerfile.console page build stage. |
+| `python` | `docker.io/library/python` | `3.14-slim` | `PYTHON_IMAGE` | examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage). |
+| `distroless-static` | `gcr.io/distroless/static` | `nonroot` | `DISTROLESS_IMAGE` | deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.console runtime stages. |
+| `debian` | `docker.io/library/debian` | `trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0` | `DEBIAN_IMAGE` | agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage. |
 
 <!-- prettier-ignore-end -->
 <!-- END GENERATED: container-images -->
 
 ## Published images
 
-Every image below is published to `ghcr.io/gke-labs/kube-agents/<image>` on each push to `main`, and when a merge lands on a `release/<X.Y>` branch whose commit has no images yet, tagged with the pushed commit's SHA; `:latest` follows `main` alone. A push to `main` also publishes `platform-agent`, `credential-proxy`, `kube-proxy`, `replay-proxy`, `agent-sandbox`, `pubsub-platform` and `gke-stockout-investigator` to a Google Artifact Registry repository through [`docker-publish-gcp.yml`](https://github.com/gke-labs/kube-agents/blob/main/.github/workflows/docker-publish-gcp.yml), built there by Cloud Build. `k8s-operator` and the A2A `next`-stack images are not built by that workflow (the [image inventory](#built-and-published-by-this-repo) above lists every first-party image an install pulls; [`k8s-api-proxy`](#k8s-api-proxy) is published to GHCR as well and is in neither the inventory nor that workflow). Production SemVer release tags (`X.Y.Z`) are promoted from the GHCR commit images without rebuilding — see [Release versioning](/kube-agents/deploy/release-versioning/).
+Every image below is published to `ghcr.io/gke-labs/kube-agents/<image>` by each release, tagged with the release version; `:latest` is the newest release. The [image inventory](#built-and-published-by-this-repo) above lists every first-party image an install pulls; [`k8s-api-proxy`](#k8s-api-proxy) is published as well, from the first release that ships it, and is not in the inventory. A release retags the images built for its commit without rebuilding — see [Release versioning](/kube-agents/deploy/release-versioning/).
 
 ### `platform-agent`
 
@@ -158,7 +162,9 @@ There is no cluster or forge tooling in this image, in any form, and a build gua
 
 Its `git` holds no credential and reaches no forge, and there is no `gh`: repositories are fetched and changed through the version-control skill's verbs, which the broker serves. Agent-pod code that needs one of them reaches the sandbox over SSH through `agents/platform/scripts/sandbox_exec.py`, and the sandbox reaches the broker at the `<name>-credential-proxy` Service and the Kubernetes API proxy at `<name>-kube-proxy`.
 
-What is installed is the debugging set the agent's own processes use: `curl`, `jq`, `dnsutils`, `iputils-ping`, `patch`, `wget`, `nano`, `vim`.
+What is installed is the debugging set the agent's own processes use: `curl`, `jq`, `iputils-ping`, `patch`, `wget`, `nano`, `vim`.
+
+Neither this image nor the `agent-sandbox` image has `dig`, `nslookup` or `host`. `getent ahosts <name>` lists the addresses a name resolves to, and it applies the pod's search list. It cannot query a named DNS server or a record type other than an address. No skill or procedure that ships with kube-agents runs the three programs. An install whose own skills need them builds its own `agent-sandbox` image: add the `dnsutils` package to `deploy/sandbox/Dockerfile` and remove the two `dnsutils` checks from the last build step of that file. Then point the install at that image with `spec.harness.experimental.shellSandbox.image` or `AGENT_SANDBOX_IMAGE`.
 
 It also builds two Go binaries in a builder stage and copies them into the image: the `k8s-event-watcher` from `k8s-operator/cmd/k8s-event-watcher/` and the `drift-detector` from `k8s-operator/cmd/drift-detector/`. Both land in the shared `agent-base` stage, so the `credential-proxy` image below carries them too — which is the image that actually runs them, in the gateway pod's `agent-api-auth` sidecar.
 
@@ -168,7 +174,9 @@ A late build step precompiles the Python tree — `/opt/hermes`, its venv, and t
 
 The Envoy-based credential broker runtime, which runs as the `envoy-credential-proxy` container in its own `<name>-credential-proxy` Deployment. The same image also runs the gateway pod's `agent-api-auth` sidecar, with `CREDENTIAL_PROXY_ROLE=api-proxy` starting neither Envoy nor the executor there. Built from the `credential-proxy` target of the same [`deploy/docker/Dockerfile`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/Dockerfile), on the shared `agent-base` stage rather than on `platform`. It adds the real `gcloud`, `kubectl`, `gh` and `git` that the sandbox image deliberately lacks, the `envoy` binary and its config, and `/opt/defaults/scripts`, which is where `start-services.sh` finds `credential_proxy.py`. It carries none of what the `platform` stage adds on top — no kube-agents personas, skills, cron entries or profile templates — because nothing that runs from this image reads them.
 
-Building it from `agent-base` rather than `platform` is also what keeps a one-file agent change cheap. The stage copies `agents/*/scripts/` itself, so an edit there still rebuilds that copy and the layers after it — but no longer the whole `platform` chain, whose output the sidecar does not use.
+It holds the Python packages the runtime imports, pinned by hash in `deploy/docker/credential-proxy-requirements.txt`. It holds the real `gcloud`, `kubectl`, `gh` and `git` that the sandbox image deliberately lacks, the first three at versions the Dockerfile states. It holds the `envoy` binary and its config, the `k8s-event-watcher`, `drift-detector` and `a2a` binaries, and `/opt/defaults/scripts`, which is where `start-services.sh` finds `credential_proxy.py`. It carries nothing of Hermes and none of what the `platform` stage adds: no personas, skills, cron entries or profile templates.
+
+The image shares no base layer with `platform-agent`. Its last stage copies `agents/*/scripts/` itself, so an edit there rebuilds that one copy and nothing before it.
 
 ### `kube-proxy`
 
@@ -249,15 +257,23 @@ ARG HERMES_AGENT_IMAGE=nousresearch/hermes-agent
 FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 ```
 
-The agent images do not build on that image's layers. The build copies its files into an empty stage and leaves out GSAP (`/opt/hermes/node_modules/gsap`), an animation library that Hermes' dashboard workspace installs under a licence that is not an open-source one. Hermes' built dashboard does not contain it, and no layer of `platform-agent` or `credential-proxy` holds it. The Hermes image itself still does, so a mirror of it carries the package.
+The agent image does not build on that image's layers. The build copies its files into an empty stage and leaves out GSAP (`/opt/hermes/node_modules/gsap`), an animation library that Hermes' dashboard workspace installs under a licence that is not an open-source one. Hermes' built dashboard does not contain it, and no layer of `platform-agent` holds it; `credential-proxy` holds no Hermes file at all. The Hermes image itself still does, so a mirror of it carries the package.
 
-The copy also leaves out python-telegram-bot, the LGPL-licensed library behind Hermes' Telegram adapter, from the Python environment and from the package cache beside it. The build removes the library from the list of packages Hermes installs on demand, so configuring Telegram on these images does not fetch it: the Telegram platform reports a missing dependency and stays off. A mirror of the Hermes image carries this package too.
+The copy also leaves out python-telegram-bot, the LGPL-licensed library behind Hermes' Telegram adapter, from the Python environment. The package cache beside it is left out whole. The build removes the library from the list of packages Hermes installs on demand, so configuring Telegram on this image does not fetch it: the Telegram platform reports a missing dependency and stays off. A mirror of the Hermes image carries this package too.
+
+Before the copy, the build upgrades every Debian package in the Hermes files to one pinned day of the Debian archive (`DEBIAN_SNAPSHOT` in the Dockerfile), read from `snapshot.debian.org`. Move that date forward in the Dockerfile to take newer Debian security fixes. A build that cannot reach that host passes a mirror of it with `--build-arg DEBIAN_SNAPSHOT_URL=<root>`, where the root holds the `debian` and `debian-security` archives by day. The same step removes what Hermes installs and these images do not run: `ffmpeg`, the C and C++ compilers with their headers, the Docker CLI, and the headless Chromium with the fonts and X11 libraries it loads.
+
+`npm` is used only to build `mcp-remote`, in a build stage of its own, and no layer of the image holds it. The copy of the Hermes files leaves out `npm`, `npx` and `corepack`, and the image takes only the built `mcp-remote` from that stage. The upgrade step also moves `uv`, `npm` (for the `mcp-remote` build only) and the Python packages listed in [`deploy/docker/python-security-overrides.txt`](https://github.com/gke-labs/kube-agents/blob/main/deploy/docker/python-security-overrides.txt) to releases that carry published fixes, and the copy leaves out the `node_modules` trees that only Hermes' own build used. The build fails if that install changes a Python package the file does not list.
+
+Three things follow for an install. Voice messages and text-to-speech do not work, because they need `ffmpeg`. The `browser` toolset has no browser to drive, so Hermes does not offer its tools even when a profile enables the toolset. A Python package that has no prebuilt wheel cannot be installed into the image, because there is no compiler.
 
 The `ARG` has no default, so every build path has to pass it — the image-build workflows, `make docker-build-agents` and `make docker-build-credential-proxy`, and `dev_rebuild_agent.sh` all read it from `tags.env`. A build that omits it fails rather than falling back to `latest`.
 
 Bumping Hermes means editing `tags.env` and rebuilding both agent images: the pin is a build-time base, so nothing changes in a cluster until `platform-agent` and `credential-proxy` are rebuilt and rolled out.
 
 A copy of files does not carry the Hermes image's own configuration, so the Dockerfile declares its `ENV`, `WORKDIR` and `VOLUME` again, and the build compares the `ENV` and `WORKDIR` with the pinned image. A bump that changes either fails the build at that comparison and prints the difference. Nothing compares the `VOLUME` or any other setting.
+
+A bump can also reach a version that `python-security-overrides.txt` raises a package to. The build then fails and names the line; drop that line from the file.
 
 The tool-call audit trail does not depend on Hermes' log line format: the `tool_call_audit` plugin and the `chat_message_audit` hook write their records to a file of their own that the `fluent-bit` sidecar tails as JSON ([Concepts → Observability](/kube-agents/concepts/observability/#tool-call-audit)). What a bump can still change is the plugin and hook interfaces the two emitters are loaded through. Once a bumped `platform-agent` is running, has made a tool call and has answered a chat turn, query `jsonPayload.audit_event:*` in Logs Explorer. A `tool_call_start` record with a `jsonPayload.file_path` ending in `audit.jsonl` means the plugin still loads and writes, and a `chat_message_start` record means the hook does. None means the plugin or the hook no longer registers, which the agent container's startup output and `agent.log` name.
 
@@ -382,7 +398,8 @@ layout does not preserve the original paths:
 make docker-build-agents \
   HERMES_AGENT_IMAGE=registry.example.com/mirror/hermes-agent \
   GOLANG_IMAGE=registry.example.com/mirror/golang \
-  ENVOY_IMAGE=registry.example.com/mirror/envoy
+  ENVOY_IMAGE=registry.example.com/mirror/envoy \
+  DEBIAN_SNAPSHOT_URL=https://registry.example.com/debian-snapshot
 ```
 
 Unset args keep their upstream defaults, so an ordinary build is unchanged. Mirror the base
@@ -394,9 +411,9 @@ rebuild instead of downloading a toolchain: re-mirror, or pass a patch-pinned `G
 the same `make` command, for a tag that the mirror holds.
 
 A rebuilt `platform-agent` image needs a `hermes-bridge` image at the same registry path and tag
-for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the agent
-image and the bridge image from it; otherwise set `A2A_BRIDGE_IMAGE` on the operator to a bridge
-image built another way. The operator takes the `credential-proxy` image from the agent image in
+for the bridge sidecar. `make docker-build-hermes-bridge` with the same variables builds the bridge
+image, which is the bridge binary on the distroless base; otherwise set `A2A_BRIDGE_IMAGE` on the
+operator to a bridge image built another way. The operator takes the `credential-proxy` image from the agent image in
 the same way: build it with `make docker-build-credential-proxy` and the same variables, or set
 `CREDENTIAL_PROXY_IMAGE` on the operator.
 
@@ -445,4 +462,4 @@ yourself from the mirror and set `enable_cert_manager = false`.
 
 ## Local builds
 
-`make docker-build` at the repository root builds the agent, credential-proxy, hermes-bridge, kube-proxy, k8s-api-proxy and sandbox images; `make docker-build-agents`, `make docker-build-credential-proxy`, `make docker-build-kube-proxy`, `make docker-build-k8s-api-proxy` and `make docker-build-sandbox` build one, and `make docker-build-hermes-bridge` builds the agent image and the bridge image from it. The operator image builds from `k8s-operator/` (above) and `replay-proxy` from its own Dockerfile. For iterating on the agent against a running cluster, `make dev-rebuild-agent` builds, pushes to a dev Artifact Registry repository and patches the running `PlatformAgent` — or a Deployment that pulls the image directly — to the new tag; [`k8s-operator/README.md`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/README.md) covers it.
+`make docker-build` at the repository root builds the agent, credential-proxy, hermes-bridge, kube-proxy, k8s-api-proxy and sandbox images; `make docker-build-agents`, `make docker-build-credential-proxy`, `make docker-build-kube-proxy`, `make docker-build-k8s-api-proxy`, `make docker-build-sandbox` and `make docker-build-hermes-bridge` build one each. The operator image builds from `k8s-operator/` (above) and `replay-proxy` from its own Dockerfile. For iterating on the agent against a running cluster, `make dev-rebuild-agent` builds, pushes to a dev Artifact Registry repository and patches the running `PlatformAgent` — or a Deployment that pulls the image directly — to the new tag; [`k8s-operator/README.md`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/README.md) covers it.

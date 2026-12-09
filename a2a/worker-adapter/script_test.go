@@ -260,6 +260,46 @@ func TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes(t *testing.T) {
 	}
 }
 
+// The script check's half of the state "The worker adapter is below A" of
+// docs/designs/profile-namespace-bound.md (#3009): it refuses a credential
+// whose target has the key namespace, because taskcred.Verify knows no such
+// field and refuses the whole credential. The control is the shared fixtures'
+// case "a builtin schedule trigger naming a script": it differs from this one
+// by that key alone, and
+// TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes holds that it passes.
+func TestTheScriptCheckRefusesATargetWithANamespaceKey(t *testing.T) {
+	raw, err := os.ReadFile("../taskcred/testdata/credential_proxy_fixtures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Trusted []string `json:"trusted"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Token string `json:"token"`
+			Now   int64  `json:"now"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	const name = "a namespace target, a builtin schedule trigger naming a script"
+	found := false
+	for _, c := range file.Cases {
+		if c.Name != name {
+			continue
+		}
+		found = true
+		err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit")
+		if err == nil || !strings.Contains(err.Error(), "doesn't verify") || !strings.Contains(err.Error(), "unknown field") {
+			t.Errorf("%s: %v; want a credential that doesn't verify, for an unknown field", name, err)
+		}
+	}
+	if !found {
+		t.Errorf("the shared fixtures have no case %q", name)
+	}
+}
+
 // A script's environment is the worker's rendered hand-off and the task's
 // parameters as KA_PARAM_<NAME>, nothing else: a parameter named for a
 // loader or search path lands under the prefix, and the worker's other
@@ -1177,6 +1217,10 @@ func TestAScriptsKillAsInitReachesAChildInASessionOfItsOwn(t *testing.T) {
 			t.Cleanup(func() { adapterPID, killEveryoneButMe, reapKilledChildren = prevPID, prevKill, prevReap })
 			if tc.asInit {
 				adapterPID = func() int { return containerInitPID }
+			} else {
+				// The package stands in as init by default (TestMain); this
+				// leg is the adapter as an ordinary process.
+				adapterPID = os.Getpid
 			}
 			killEveryoneButMe = func() {
 				killed++

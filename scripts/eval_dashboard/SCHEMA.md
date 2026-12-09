@@ -1519,13 +1519,16 @@ the link the message is built from, from `WATCHED`. The reconcile's report,
 budget_seconds, ceiling_seconds, main_ref, main_check_error, started_at,
 finished_at, exit, exit_code, error, mapped, visited, outcomes{project:
 {outcome, detail, started_at?, finished_at?, allowlist_unused[]?,
-startup_fail_reset?}}, summary}`
+startup_fail_reset?, requirements_backfill?}}, summary}`
 (`mapped` is how many projects the run set out to visit and `visited` how
 many it held; a held project carries its times, and `allowlist_unused` only
 when its plan was read; `startup_fail_reset` is `{result: reset|failed|skipped,
 instance?, zone?, detail?}`, with the fixture refresh on and not on a dry run: the run resets
 the VM after each project whose state it read, whatever the plan outcome; after a failed
-state read it records `failed` and tries no reset; an interrupted project is not reset; `fleet_tree` is the hash `hack/fleet_reconcile.py` computes
+state read it records `failed` and tries no reset; an interrupted project is not reset;
+`requirements_backfill` is `{result: none_missing|added|planned|failed|skipped, added[]?,
+missing[]?, detail?}`, on an `--all` run with the backfill on: what the run added of the required APIs and
+platform GSA roles the project lacked (`planned` on a dry run, which adds nothing); `fleet_tree` is the hash `hack/fleet_reconcile.py` computes
 over the stack's inputs (`docs/ci-pool-projects.md` §6.2 names them; reports
 from before #2645 carry the git tree id of `bench/tf/fleet` instead);
 `main_check_error` is set when the moved-check could

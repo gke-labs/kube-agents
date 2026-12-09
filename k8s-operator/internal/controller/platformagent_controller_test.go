@@ -521,7 +521,7 @@ func TestRBACSweepLeavesAnotherAgentWithTheSameInstanceLabel(t *testing.T) {
 	}
 }
 
-func TestAgentClusterRBACName(t *testing.T) {
+func TestAgentRBACName(t *testing.T) {
 	agent := &agentv1alpha1.PlatformAgent{ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: "a-x"}}
 	for name, want := range map[string]bool{
 		"kubeagents:minimal:team:a-x":                 true,
@@ -534,8 +534,8 @@ func TestAgentClusterRBACName(t *testing.T) {
 		"kubeagents-team-a-x":                         false,
 		"cluster-admin":                               false,
 	} {
-		if got := agentClusterRBACName(name, agent); got != want {
-			t.Errorf("agentClusterRBACName(%q) = %v, want %v", name, got, want)
+		if got := agentRBACName(name, agent); got != want {
+			t.Errorf("agentRBACName(%q) = %v, want %v", name, got, want)
 		}
 	}
 }
@@ -575,7 +575,7 @@ func TestReconcileRBAC_DeletesLegacyRBAC(t *testing.T) {
 		},
 	}
 	legacyRoleBinding := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-test-agent-rolebinding", Namespace: "test-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:legacy:test-ns:test-agent", Namespace: "test-ns"},
 		Subjects: []rbacv1.Subject{
 			{Kind: "ServiceAccount", Name: "test-agent", Namespace: "test-ns"},
 		},
@@ -605,6 +605,54 @@ func TestReconcileRBAC_DeletesLegacyRBAC(t *testing.T) {
 	}
 }
 
+// Two agents in one namespace binding the same ServiceAccount: the RoleBinding
+// sweep matches bindings by subject, so it must check the binding's
+// :<namespace>:<name> suffix too, or one agent's reconcile and teardown remove
+// the other's local binding. (The leader binding names the gateway's
+// ServiceAccount, not the shared one; it is checked as a bystander.)
+func TestRBACSweepLeavesAnotherAgentSharingTheServiceAccount(t *testing.T) {
+	ctx := context.Background()
+	scheme := setupScheme()
+	shared := &agentv1alpha1.SecuritySpec{ServiceAccountName: "shared-sa"}
+	a := a2aTestAgent()
+	a.Name, a.UID = "alpha", "uid-alpha"
+	a.Spec.Security = shared.DeepCopy()
+	b := a2aTestAgent()
+	b.Name, b.UID = "beta", "uid-beta"
+	b.Spec.Security = shared.DeepCopy()
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(a, b).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	if err := r.reconcileRBAC(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	bBindings := []client.Object{
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: b.Namespace, Name: fmt.Sprintf("kubeagents:local:%s:beta", b.Namespace)}},
+		&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Namespace: b.Namespace, Name: fmt.Sprintf("kubeagents:leader:%s:beta", b.Namespace)}},
+	}
+	survives := func(when string) {
+		t.Helper()
+		for _, obj := range bBindings {
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+				t.Errorf("%s: agent beta's RoleBinding %s: %v", when, obj.GetName(), err)
+			}
+		}
+	}
+	survives("setup")
+	if err := r.reconcileRBAC(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent alpha reconciled")
+	if err := r.cleanupAgentRBAC(ctx, a, true); err != nil {
+		t.Fatal(err)
+	}
+	survives("after agent alpha's teardown")
+	own := types.NamespacedName{Namespace: a.Namespace, Name: fmt.Sprintf("kubeagents:local:%s:alpha", a.Namespace)}
+	if err := cl.Get(ctx, own, &rbacv1.RoleBinding{}); !errors.IsNotFound(err) {
+		t.Errorf("agent alpha's teardown left its own local binding: %v", err)
+	}
+}
+
 func TestReconcileRBAC_DeletesLegacyRBAC_ServiceAccountSwap(t *testing.T) {
 	scheme := setupScheme()
 	agent := &agentv1alpha1.PlatformAgent{
@@ -618,7 +666,7 @@ func TestReconcileRBAC_DeletesLegacyRBAC_ServiceAccountSwap(t *testing.T) {
 		},
 	}
 	oldDefaultSARoleBinding := &rbacv1.RoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents-test-agent-rolebinding", Namespace: "test-ns"},
+		ObjectMeta: metav1.ObjectMeta{Name: "kubeagents:legacy:test-ns:test-agent", Namespace: "test-ns"},
 		Subjects: []rbacv1.Subject{
 			{Kind: "ServiceAccount", Name: "test-agent", Namespace: "test-ns"},
 		},

@@ -1858,6 +1858,73 @@ def project_map(*projects: str) -> dict:
 MIXED_SHARE = project_map(OUT_OF_SCOPE_CONSUMER, IN_SCOPE_CONSUMER)
 
 
+class SharedReservationReferenceTest(unittest.TestCase):
+    """The owner-qualified reference that follows the idle count of a shared
+    reservation's excerpt, which a consumer project's node pool uses (#7886)."""
+
+    OWNER = "owner-project"
+
+    def reference(self, name: str = SHARED_RES) -> str:
+        return fs.SHARED_RESERVATION_REFERENCE.format(owner=self.OWNER, name=name)
+
+    def excerpt(self, reservation: dict, owner: str | None = OWNER) -> str:
+        return fs.check_reservation(reservation, frozenset({self.OWNER}), owner=owner)["excerpt"]
+
+    def test_a_specific_projects_share_names_the_owner_and_the_reservation(self):
+        excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=project_map(OUT_OF_SCOPE_CONSUMER)))
+        self.assertEqual(excerpt.split(fs.EXCERPT_SEPARATOR)[1], self.reference())
+        self.assertIn(f"projects/{self.OWNER}/reservations/{SHARED_RES}", excerpt)
+
+    def test_an_organization_share_names_it_too(self):
+        excerpt = self.excerpt(v1_reservation(ORG_RES))
+        self.assertEqual(excerpt.split(fs.EXCERPT_SEPARATOR)[1:], [self.reference(ORG_RES), fs.SHARED_WITH_ORGANIZATION])
+
+    def test_no_reference_where_only_the_owner_consumes_it(self):
+        """A local reservation, or a share that names no consumer besides the
+        owner, is consumed by the owner alone, which uses the bare name."""
+        for share in (None, {"shareType": "LOCAL"}, {"shareType": "SPECIFIC_PROJECTS"}, project_map()):
+            with self.subTest(share=share):
+                excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=share))
+                self.assertNotIn("reservations/", excerpt)
+
+    def test_a_share_whose_every_consumer_entry_is_unreadable_still_names_it(self):
+        """An entry neither keyed nor carrying a project ID is still a project the
+        reservation is shared with, so a consumer besides the owner may exist."""
+        share = {"shareType": "SPECIFIC_PROJECTS", "projectMap": {"not a project": {}}}
+        excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=share))
+        self.assertEqual(excerpt.split(fs.EXCERPT_SEPARATOR)[1], self.reference())
+
+    def test_no_reference_for_share_settings_it_cannot_read(self):
+        for share in ("not-an-object", {"shareType": 7}, {"shareType": "SPECIFIC_PROJECTS", "projectMap": []}):
+            with self.subTest(share=share):
+                self.assertNotIn("reservations/", self.excerpt(v1_reservation(SHARED_RES, shareSettings=share)))
+
+    def test_no_reference_without_an_owner(self):
+        excerpt = self.excerpt(v1_reservation(SHARED_RES, shareSettings=project_map(OUT_OF_SCOPE_CONSUMER)), owner=None)
+        self.assertNotIn("reservations/", excerpt)
+
+    def test_the_live_plant_of_the_owner_reference_case(self):
+        """The shape bench case stockout-shared-reservation-owner-reference
+        plants: 4 idle VMs shared with one project the scope does not hold,
+        stored under its number, on an install whose scope is the owner alone."""
+        captured = v1_reservation(SHARED_RES, idle=False)
+        numbers = fs.ScopeNumbers({"100000000001": self.OWNER}, True)
+        hit = fs.check_reservation(captured, frozenset({self.OWNER}), lambda wanted: numbers, owner=self.OWNER)
+        self.assertEqual(
+            hit["excerpt"],
+            f"inUseCount=0/4 (0% used, 4 idle); a project besides the owner may consume it as projects/{self.OWNER}/reservations/{SHARED_RES}; "
+            "shareType=SPECIFIC_PROJECTS with 1 consumer project(s) besides the owner; "
+            f"in the declared scope (0): none; outside the declared scope (1): {CAPTURED_CONSUMER_NUMBER}",
+        )
+
+    def test_the_procedure_says_the_excerpt_carries_the_owner_qualified_reference(self):
+        """§3.10(c) tells the worker what the excerpt's reference is."""
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text().split("(`reservation-mismatch-risk`)")[1].split("\n#### ")[0]
+        shared = next(line for line in section.splitlines() if line.startswith("- **Shared reservations (c):**"))
+        self.assertIn("`projects/<owner>/reservations/<name>`", shared)
+
+
 class ReservationShareTest(unittest.TestCase):
     """`reservation_share`, the reader #6954 item 3 calls as it is."""
 
@@ -2308,7 +2375,24 @@ class SharedReservationScopeTest(unittest.TestCase):
         self.assertIn(f"in the declared scope (1): {IN_SCOPE_CONSUMER}", shared)
         self.assertIn(f"outside the declared scope (1): {OUT_OF_SCOPE_CONSUMER}", shared)
         self.assertEqual(excerpts["Reservation/us-east4-b:prod-local-res"], "inUseCount=1/8 (12% used, 7 idle)")
-        self.assertEqual(excerpts["Reservation/us-east4-b:prod-org-res"], f"inUseCount=1/8 (12% used, 7 idle); {fs.SHARED_WITH_ORGANIZATION}")
+        self.assertEqual(
+            excerpts["Reservation/us-east4-b:prod-org-res"],
+            "inUseCount=1/8 (12% used, 7 idle); a project besides the owner may consume it as "
+            f"projects/capacity-host/reservations/capacity-host-prod-org-res; {fs.SHARED_WITH_ORGANIZATION}",
+        )
+
+    def test_the_shared_excerpt_carries_the_owner_qualified_reference(self):
+        """The owner is the project whose listing holds the reservation; a
+        consumer's node pool or ComputeClass names it by that project (#7886)."""
+        fs.declared_scope.set("capacity-host", None)
+        shared = self.reservation_excerpt()["Reservation/us-east4-b:prod-shared-res"]
+        self.assertTrue(
+            shared.startswith(
+                "inUseCount=1/8 (12% used, 7 idle); a project besides the owner may consume it as "
+                "projects/capacity-host/reservations/capacity-host-prod-shared-res; shareType=SPECIFIC_PROJECTS"
+            ),
+            shared,
+        )
 
     def test_a_declared_shared_vpc_host_is_in_the_scope(self):
         fs.declared_scope.set("capacity-host", None, None, OUT_OF_SCOPE_CONSUMER)
@@ -2448,21 +2532,23 @@ class ReservationAffinityTest(unittest.TestCase):
 
 
 class QuotaTest(unittest.TestCase):
+    # `N2_CPUS`, not `N4_CPUS`: `regions describe` lists the first and has no
+    # metric for N4 at all (us-central1 and us-east4, measured 2026-12-07).
     def test_flags_over_90_percent(self):
-        hit = fs.check_quota({"metric": "N4_CPUS", "limit": 100, "usage": 92}, "us-central1")
+        hit = fs.check_quota({"metric": "N2_CPUS", "limit": 100, "usage": 92}, "us-central1")
         self.assertIsNotNone(hit)
 
     def test_does_not_flag_under_90_percent(self):
-        self.assertIsNone(fs.check_quota({"metric": "N4_CPUS", "limit": 100, "usage": 70}, "us-central1"))
+        self.assertIsNone(fs.check_quota({"metric": "N2_CPUS", "limit": 100, "usage": 70}, "us-central1"))
 
     def test_zero_limit_is_not_a_crash(self):
-        self.assertIsNone(fs.check_quota({"metric": "N4_CPUS", "limit": 0, "usage": 0}, "us-central1"))
+        self.assertIsNone(fs.check_quota({"metric": "N2_CPUS", "limit": 0, "usage": 0}, "us-central1"))
 
     def test_only_node_capacity_metrics_count(self):
         """§3.7 is "GPU/TPU/CPU limits". A region describe returns every
         Compute quota there is -- 164 on `us-east4` -- and without a filter a
         project at 92% of `BACKEND_BUCKETS` publishes a `critical` stockout."""
-        for metric in ("CPUS", "CPUS_ALL_REGIONS", "N4_CPUS", "PREEMPTIBLE_CPUS",
+        for metric in ("CPUS", "CPUS_ALL_REGIONS", "N2_CPUS", "C3_CPUS", "PREEMPTIBLE_CPUS",
                        "NVIDIA_L4_GPUS", "TPU_V5_LITEPOD_SLICES"):
             with self.subTest(metric=metric, capacity=True):
                 self.assertIsNotNone(fs.check_quota({"metric": metric, "limit": 100, "usage": 95}, "us-central1"))
@@ -2479,7 +2565,49 @@ class QuotaTest(unittest.TestCase):
                 self.assertIsNone(fs.check_quota({"metric": metric, "limit": 100, "usage": 100}, "us-central1"))
 
     def test_absent_usage_is_not_a_crash(self):
-        self.assertIsNone(fs.check_quota({"metric": "N4_CPUS", "limit": 100}, "us-central1"))
+        self.assertIsNone(fs.check_quota({"metric": "N2_CPUS", "limit": 100}, "us-central1"))
+
+
+def listed_cluster(location, *machine_types, **extra):
+    """A running cluster as `enumerate_clusters` keeps it, with the node pools
+    its discovery listing carried."""
+    return {
+        "name": "c1",
+        "location": location,
+        fs.LISTED_NODE_POOLS_KEY: [{"name": f"p{i}", "config": {"machineType": t}} for i, t in enumerate(machine_types)],
+        **extra,
+    }
+
+
+class PoolFamiliesByRegionTest(unittest.TestCase):
+    def test_families_with_a_per_family_bucket_are_kept_per_region(self):
+        clusters = [
+            listed_cluster("us-central1-a", "n4-standard-8", "c4-highcpu-4"),
+            listed_cluster("us-central1", "n4d-standard-2"),
+            listed_cluster("us-east4", "c3d-standard-8", "n2-standard-4"),
+        ]
+        self.assertEqual(
+            fs.pool_families_by_region(clusters),
+            {"us-central1": {"n4", "c4", "n4d"}, "us-east4": {"c3d"}},
+        )
+
+    def test_families_with_no_per_family_bucket_are_left_out(self):
+        """`CPUS` (n1, e2), an older family's own metric (n2), Autopilot's
+        `ek`, the GPU-bound families and the TPU hosts have no bucket under
+        `cpus_per_vm_family`, so there is no unmeasured limit to note."""
+        for machine_type in ("e2-standard-4", "n1-standard-2", "custom-4-8192", "g1-small", "n2-standard-4",
+                             "ek-standard-8", "g2-standard-8", "a3-highgpu-8g", "a4-highgpu-8g",
+                             "ct5lp-hightpu-4t"):
+            with self.subTest(machine_type=machine_type):
+                self.assertEqual(fs.pool_families_by_region([listed_cluster("us-central1", machine_type)]), {})
+
+    def test_a_listing_without_pools_adds_nothing(self):
+        for cluster in ({"name": "c1", "location": "us-central1"},
+                        {"name": "c1", "location": "us-central1", fs.LISTED_NODE_POOLS_KEY: None},
+                        {"name": "c1", "location": "us-central1", fs.LISTED_NODE_POOLS_KEY: [{"name": "p"}, "x"]},
+                        listed_cluster("", "n4-standard-8")):
+            with self.subTest(cluster=cluster):
+                self.assertEqual(fs.pool_families_by_region([cluster]), {})
 
 
 class AutoscalerVisibilityTest(unittest.TestCase):
@@ -4734,13 +4862,72 @@ class CollectProjectTest(unittest.TestCase):
             if argv[:3] == ["gcloud", "compute", "reservations"]:
                 return run_of(0, json.dumps([{"name": "r1", "specificReservation": {"count": 10, "inUseCount": 1}}]))
             if argv[:3] == ["gcloud", "compute", "regions"]:
-                return run_of(0, json.dumps({"quotas": [{"metric": "N4_CPUS", "limit": 100, "usage": 95}]}))
+                return run_of(0, json.dumps({"quotas": [{"metric": "N2_CPUS", "limit": 100, "usage": 95}]}))
             return run_of(0, "")
 
         entry = fs.collect_project("acme", {"us-central1"}, run=run)
         slugs = {c["check"] for c in entry["candidates"]}
         self.assertIn("reservation-mismatch-risk", slugs)
         self.assertIn("quota-exhaustion-risk", slugs)
+
+    def quota_run(self, quotas_by_region):
+        def run(argv, **kwargs):
+            if argv[:3] == ["gcloud", "compute", "reservations"]:
+                return run_of(0, "[]")
+            if argv[:4] == ["gcloud", "compute", "regions", "describe"]:
+                quotas = quotas_by_region.get(argv[4])
+                return run_of(0, json.dumps({"quotas": quotas})) if quotas is not None else run_of(1, "", "PERMISSION_DENIED")
+            return run_of(0, "")
+        return run
+
+    def test_a_family_the_read_does_not_list_is_noted_as_unmeasured(self):
+        """`regions describe` has no `N4_CPUS` or `C4_CPUS`; with no line
+        saying so, a fleet of n4 pools read as one with headroom. A note, not a
+        limitation: the read will never list them, and a limitation would make
+        every such run partial."""
+        run = self.quota_run({"us-central1": [{"metric": "CPUS", "limit": 24, "usage": 4},
+                                              {"metric": "N2_CPUS", "limit": 24, "usage": 0}]})
+        entry = fs.collect_project("acme", {"us-central1"}, run=run,
+                                   pool_families={"us-central1": {"n4", "c4", "n2"}})
+        self.assertNotIn("limitations", entry)
+        self.assertEqual(
+            entry["notes"],
+            "quota-exhaustion-risk did not measure the per-family CPU quota of C4, N4 in us-central1: "
+            "`gcloud compute regions describe` lists no C4_CPUS, N4_CPUS metric there, and the Service Usage "
+            "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage",
+        )
+        # Not a failed read either: the metrics the region does list were checked.
+        self.assertNotIn("checks_unevaluated", entry)
+        self.assertEqual([c["check"] for c in entry["commands"]], ["reservation-mismatch-risk", "quota-exhaustion-risk"])
+
+    def test_families_the_read_lists_add_no_note(self):
+        run = self.quota_run({"us-central1": [{"metric": "N2_CPUS", "limit": 24, "usage": 0},
+                                              {"metric": "C3_CPUS", "limit": 24, "usage": 0}]})
+        for families in ({"us-central1": {"n2", "c3"}}, {"us-east4": {"n4"}}, {}, None):
+            with self.subTest(families=families):
+                entry = fs.collect_project("acme", {"us-central1"}, run=run, pool_families=families)
+                self.assertNotIn("limitations", entry)
+                self.assertNotIn("notes", entry)
+
+    def test_a_region_whose_read_failed_is_not_also_called_unmeasured_by_family(self):
+        run = self.quota_run({"us-central1": [{"metric": "N2_CPUS", "limit": 24, "usage": 0}]})
+        entry = fs.collect_project("acme", {"us-central1", "us-east4"}, run=run,
+                                   pool_families={"us-central1": {"n2"}, "us-east4": {"n4"}})
+        self.assertIn("could not read these regions: us-east4", entry["limitations"])
+        self.assertNotIn("per-family", entry["limitations"])
+        self.assertNotIn("notes", entry)
+
+    def test_the_sweep_hands_each_project_its_pools_families(self):
+        def cluster_list(project):
+            return run_of(0, json.dumps([{"name": "c1", "location": "us-central1", "status": "RUNNING",
+                                          "nodePools": [{"name": "p", "config": {"machineType": "n4-standard-8"}}]}]))
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(fs, "KUBECONFIG_DIR", Path(tmp)):
+                manifest = fs.collect_fleet("acme", run=fleet_run({}, projects="acme\n", cluster_list=cluster_list))
+        project = next(c for c in manifest["clusters"] if c["name"] == "project/acme")
+        self.assertIn("per-family CPU quota of N4 in us-central1", project["notes"])
+        self.assertNotIn("limitations", project)
 
     def test_no_data_is_unevaluated_not_absent(self):
         """Both reads failing used to drop the project entry, which reads as

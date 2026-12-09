@@ -53,7 +53,7 @@ operatorRendered:
       ephemeralStorageBytesRequest: 0
       ephemeralStorageBytesLimit: 0
       pods: 0
-    hermesBridgeCli:
+    hermesBridgeOverrideFloor:
       requests:
         cpu: "1"
         memory: 4Gi

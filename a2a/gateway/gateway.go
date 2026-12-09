@@ -264,6 +264,10 @@ type Gateway struct {
 	// landed in, for a reply there to be answered with it
 	// (schedule_threads.go); nil keeps nothing.
 	reportIncidents reportIncidentWriter
+	// reportStore reads a builtin audit run's report from the report store
+	// through the broker (report_store.go); nil reads nothing, and every
+	// report is the run's result.
+	reportStore reportStoreReader
 	// reports keeps the notify route's posts into conversations for the
 	// replies under them (reports.go).
 	reports pushedReports
@@ -275,6 +279,10 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
+	// schedules is the AgentSchedule watch the schedule check reads
+	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
+	// answers every schedule submission unavailable while the check is on.
+	schedules scheduleSource
 	// relayInFlight counts the relay batches rendering (relayBatch), which a
 	// stop waits for.
 	relayInFlight inFlight
@@ -821,6 +829,14 @@ func New(o Options) (*Gateway, error) {
 			return g.slackRosterPrincipal(member) != "", g.slackAllowAll && !g.slackAllowed[member]
 		}, busBoardReader(o.Client))
 	}
+	// A posted scheduled report, kept against its thread by the bridge over
+	// the incident route (report_incident.go).
+	if o.Client != nil {
+		g.reportIncidents = busIncidentWriter{client: o.Client}
+	}
+	// A builtin audit run's report, read through the broker's a2a-reports
+	// role when the operator renders it (report_store.go).
+	g.reportStore = newBrokerReportStore(o.Config.ReportStoreURL, o.Config.ReportStoreTokenFile)
 	// The board-health card's Retry and Drop, over the same route
 	// (slack_board.go); the adapter admits the presser by the Home tab's rule.
 	if sink, ok := o.Adapter.(BoardActSink); ok {
@@ -4096,11 +4112,11 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	// A human turn under a report the notify route posted carries that
 	// report, on every route (pushedReports); the replyTo part above stays
-	// its fallback. Every executor a human turn reaches reads text parts
-	// only and ignores a data part it does not know: the hermes-bridge
-	// (promptFromMessage) frames this one; the a2a-worker (textFromParts),
-	// which runs session pods and profile tasks, does not read it yet; the
-	// dispatcher reads taskParameters alone (dispatch/admission.go).
+	// its fallback. Every executor a human turn reaches ignores a data part
+	// it does not know: the hermes-bridge (attachPushedReport) and the
+	// a2a-worker (withPushedReport) frame this one ahead of the turn's text
+	// (lib.FrameReport); the dispatcher reads taskParameters alone
+	// (dispatch/admission.go).
 	// A chat thread's kept reports are forgotten once this turn is on the
 	// bus (below), not here: a publish that fails leaves them for the retry.
 	var threadReportRead uint64

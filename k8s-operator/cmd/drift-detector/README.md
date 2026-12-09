@@ -172,15 +172,15 @@ it out is the wiring it would have to duplicate. A container of its own needs it
 `platform-agent-data-vol` mount and of the `SESSION_KV_API_KEY` reference the `agent-api-auth`
 sidecar already carries, and it loses the supervision below — the backoff and the short-exit ALERT,
 neither of which the kubelet's CrashLoopBackOff reproduces. It would not need a new image: the
-binary is in `agent-base` already, as the build bullet below says.
+binary is in both images already, as the build bullet below says.
 
 Three pieces put it there — the same three that put the event watcher there, treating it slightly
 differently at each:
 
 - [`deploy/docker/Dockerfile`](../../../deploy/docker/Dockerfile) builds it in the
-  `watcher-builder` stage and copies it into `agent-base`, so it is in every image derived from
-  that stage — the platform agent and the credential proxy. No new image and no entry in
-  `images.json`.
+  `watcher-builder` stage and copies it into `agent-base` and into the credential proxy's
+  `proxy-tools` stage, so it is in the platform agent and the credential proxy. No new image and
+  no entry in `images.json`.
 - [`deploy/shared/start-services.sh`](../../../deploy/shared/start-services.sh) supervises it,
   retried in place on the watcher's backoff curve so that a detector that cannot start never takes
   the credential path down with it. Before the first launch it waits for the Session KV server to

@@ -21,7 +21,7 @@ import (
 )
 
 // kanbanFixtureDB builds a Hermes-shaped kanban.db (tasks, task_runs, task_events) with
-// python3's sqlite3 module, the same interpreter the bridge polls with. Skips without python3.
+// python3's sqlite3 module, which the shipped card query reads it with (kanban_board_test.go). Skips without python3.
 func kanbanFixtureDB(t *testing.T, since int64) string {
 	t.Helper()
 	if _, err := exec.LookPath("python3"); err != nil {
@@ -77,7 +77,7 @@ func TestKanbanDBScript_PollReadsCardsRunsAndEvents(t *testing.T) {
 	db := kanbanFixtureDB(t, since)
 	ctx := context.Background()
 
-	rows, err := querySessionKanbanCards(ctx, "python3", db, "a2a-ctx-1", since, nil)
+	rows, err := queryFixtureCards(t, ctx, db, "a2a-ctx-1", since, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestKanbanDBScript_PollReadsCardsRunsAndEvents(t *testing.T) {
 	}
 
 	// A tracked id from an earlier turn stays in the poll even though it predates the window.
-	rows, err = querySessionKanbanCards(ctx, "python3", db, "a2a-ctx-1", since, []string{"t_old"})
+	rows, err = queryFixtureCards(t, ctx, db, "a2a-ctx-1", since, []string{"t_old"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestKanbanDBScript_PollReadsCardsRunsAndEvents(t *testing.T) {
 	}
 
 	// The out-of-turn watcher's wildcard poll sees every a2a-* session's cards in the window.
-	rows, err = querySessionKanbanCards(ctx, "python3", db, "*", since, nil)
+	rows, err = queryFixtureCards(t, ctx, db, "*", since, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -318,7 +318,7 @@ func TestCancelQueuedTask_DoesNotCancelActiveSessionOrStopCards(t *testing.T) {
 func TestCancelActiveKanbanWait_MarksSessionCanceledBeforeWaitEnds(t *testing.T) {
 	since := time.Now().Unix() - 60
 	db := kanbanFixtureDB(t, since)
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 
 	_, url := startServer(t)
 	stub := newAPIStub(t, nil)
@@ -527,7 +527,7 @@ c.commit()
 	if out, err := exec.Command("python3", "-c", initScript, db, strconv.FormatInt(since, 10)).CombinedOutput(); err != nil {
 		t.Fatalf("init carry db: %v\n%s", err, out)
 	}
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 
 	_, url := startServer(t)
 	stub := newAPIStub(t, nil)
@@ -590,7 +590,7 @@ func TestWaitForKanbanCards_CompletedTurnWithNoCardsWinsCancelRace(t *testing.T)
 	since := time.Now().Unix() - 10
 	// Fixture DB has cards for a2a-ctx-1, NOT for a2a-ctx-nocards.
 	db := kanbanFixtureDB(t, since)
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 
 	var stopCalls atomic.Int32
 	routeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -715,9 +715,9 @@ c.commit()
 		t.Fatalf("init db: %v\n%s", err, out)
 	}
 
-	rows, err := querySessionKanbanCards(context.Background(), "python3", db, "*", since, nil)
+	rows, err := queryFixtureCards(t, context.Background(), db, "*", since, nil)
 	if err != nil {
-		t.Fatalf("wildcard querySessionKanbanCards: %v", err)
+		t.Fatalf("wildcard poll: %v", err)
 	}
 	byID := map[string]kanbanCardRow{}
 	for _, r := range rows {
@@ -786,7 +786,7 @@ c.commit()
 	if out, err := exec.Command("python3", "-c", reblockScript, db).CombinedOutput(); err != nil {
 		t.Fatalf("reblock script: %v\n%s", err, out)
 	}
-	rows2, err := querySessionKanbanCards(context.Background(), "python3", db, "*", since, nil)
+	rows2, err := queryFixtureCards(t, context.Background(), db, "*", since, nil)
 	if err != nil {
 		t.Fatalf("second wildcard query: %v", err)
 	}
@@ -836,7 +836,7 @@ c.commit()
 	_, url := startServer(t)
 	stub := newAPIStub(t, nil)
 	b := startAPIBridge(t, url, stub, nil)
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 
 	// Subcase 1: Turn 2 files its own card (cardsFiled == true), already settled on first poll (sawUnsettled == false),
 	// with a short acknowledgement (< cardAnswerSubstantiveChars). The short ack must be replaced by card output, NOT prepended.
@@ -1030,22 +1030,6 @@ func TestACardStepNamesItsEnd(t *testing.T) {
 	}
 }
 
-// The failed read's error carries the script's reason, not just its exit.
-func TestAFailedBoardReadNamesItsCause(t *testing.T) {
-	pythonBin := resolvePythonBin()
-	if _, err := exec.LookPath(pythonBin); err != nil {
-		t.Skip("python3 not on PATH")
-	}
-	db := filepath.Join(t.TempDir(), "kanban.db")
-	if err := os.WriteFile(db, []byte("not a sqlite database"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, err := querySessionKanbanCards(context.Background(), pythonBin, db, "a2a-ctx-1", 0, nil)
-	if err == nil || !strings.Contains(err.Error(), "not a database") {
-		t.Fatalf("err = %v, want the script's reason (file is not a database)", err)
-	}
-}
-
 // waitOnRunningCard starts waitForKanbanCards on a session with a card that
 // keeps running, and returns its result channel.
 func waitOnRunningCard(t *testing.T, b *Bridge, taskCtx context.Context, since int64, taskID string) (*taskRun, <-chan [2]any) {
@@ -1069,7 +1053,7 @@ func waitOnRunningCard(t *testing.T, b *Bridge, taskCtx context.Context, since i
 // not a failure: the coordinator's work is done.
 func TestTheDeadlineEndsACardWaitWithTheTurnsAnswer(t *testing.T) {
 	since := time.Now().Unix() - 60
-	t.Setenv(hermesKanbanDBEnv, kanbanFixtureDB(t, since))
+	useKanbanBoard(t, kanbanFixtureDB(t, since))
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1089,7 +1073,7 @@ func TestTheDeadlineEndsACardWaitWithTheTurnsAnswer(t *testing.T) {
 // answer stays held, so shutdownTasks leaves the run to its worker.
 func TestAShutdownEndsACardWaitWithTheTurnsAnswer(t *testing.T) {
 	since := time.Now().Unix() - 60
-	t.Setenv(hermesKanbanDBEnv, kanbanFixtureDB(t, since))
+	useKanbanBoard(t, kanbanFixtureDB(t, since))
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), nil)
 	run, out := waitOnRunningCard(t, b, context.Background(), since, "task-shutdown-wait")
@@ -1142,7 +1126,7 @@ c.commit()
 	if out, err := exec.Command("python3", "-c", initScript, db, strconv.FormatInt(since, 10), canary).CombinedOutput(); err != nil {
 		t.Fatalf("init db: %v\n%s", err, out)
 	}
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), nil)
 	sessionID := "a2a-ctx-fail"
@@ -1171,7 +1155,7 @@ func TestWaitForKanbanCards_AnUnreadableBoardEndsTheWait(t *testing.T) {
 	if err := os.WriteFile(db, []byte("not a sqlite database"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), nil)
 	sessionID := "a2a-ctx-corrupt"
@@ -1248,7 +1232,7 @@ c.commit()
 	if out, err := exec.Command("python3", "-c", initScript, db, strconv.FormatInt(since, 10)).CombinedOutput(); err != nil {
 		t.Fatalf("init db: %v\n%s", err, out)
 	}
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 	_, url := startServer(t)
 	stub := newAPIStub(t, func(w http.ResponseWriter, r *http.Request, c apiCall) { <-r.Context().Done() })
 	b := startAPIBridge(t, url, stub, nil)
@@ -1314,7 +1298,7 @@ c.commit()
 func TestASessionPollSkipsAnOldUnsettledCard(t *testing.T) {
 	since := time.Now().Unix() - 10
 	db := staleCardDB(t, "a2a-ctx-stale", since)
-	rows, err := querySessionKanbanCards(context.Background(), resolvePythonBin(), db, "a2a-ctx-stale", since, nil)
+	rows, err := queryFixtureCards(t, context.Background(), db, "a2a-ctx-stale", since, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1322,7 +1306,7 @@ func TestASessionPollSkipsAnOldUnsettledCard(t *testing.T) {
 		t.Fatalf("rows = %+v, want none: the card predates the task and is not tracked", rows)
 	}
 	// A tracked card is still read, whatever its age.
-	rows, err = querySessionKanbanCards(context.Background(), resolvePythonBin(), db, "a2a-ctx-stale", since, []string{"t_stale1"})
+	rows, err = queryFixtureCards(t, context.Background(), db, "a2a-ctx-stale", since, []string{"t_stale1"})
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("tracked: rows = %+v, err = %v; want the tracked card", rows, err)
 	}
@@ -1333,7 +1317,7 @@ func TestASessionPollSkipsAnOldUnsettledCard(t *testing.T) {
 func TestAnOldUnsettledCardDoesNotHoldALaterTurn(t *testing.T) {
 	since := time.Now().Unix() - 10
 	sessionID := "a2a-ctx-stale"
-	t.Setenv(hermesKanbanDBEnv, staleCardDB(t, sessionID, since))
+	useKanbanBoard(t, staleCardDB(t, sessionID, since))
 	_, url := startServer(t)
 	b := startAPIBridge(t, url, newAPIStub(t, nil), nil)
 	run := &taskRun{origin: &lib.Envelope{TaskID: "task-stale", ContextID: "ctx-stale", CorrelationID: "corr-stale"}, state: stateRunning, answerHeld: true}
@@ -1376,7 +1360,7 @@ c.commit()
 	if out, err := exec.Command("python3", "-c", initScript, db, strconv.FormatInt(since, 10), title).CombinedOutput(); err != nil {
 		t.Fatalf("init db: %v\n%s", err, out)
 	}
-	t.Setenv(hermesKanbanDBEnv, db)
+	useKanbanBoard(t, db)
 
 	_, url := startServer(t)
 	stub := newAPIStub(t, nil)

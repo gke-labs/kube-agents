@@ -1309,6 +1309,37 @@ type TuningSpec struct {
 	// conservative defaults.
 	// +optional
 	Profiles *ProfileTuning `json:"profiles,omitempty"`
+
+	// RunClaims has the A2A gateway mint run claims and session turn
+	// credentials (#4685, Track 7): on a person's profile task, who started
+	// the chain and whether the task is that person's own turn; on a
+	// person's own turn on a session pod, a claims-only credential for the
+	// broker. Off when unset or false, which renders the gateway as before.
+	// On, it is refused, with the RunClaims condition saying why, unless the
+	// gateway and broker images are the ones the operator derives or the
+	// install vouches for them.
+	//
+	// The gateway and the credential-proxy broker must both be at the release
+	// that ends a session turn credential with its turn, or later. Image tags
+	// can't be compared as versions, so the operator turns it on only while
+	// both images are the ones it derives from the operator's own image
+	// (OPERATOR_IMAGE, which must match the image the operator runs; mirrors
+	// included). An image override (A2A_GATEWAY_IMAGE,
+	// CREDENTIAL_PROXY_IMAGE, PLATFORM_AGENT_IMAGE or spec.deployment.image)
+	// counts only when it renders something other than the derived image.
+	// One that does, an OPERATOR_IMAGE that differs from the running image or
+	// is pinned by digest alone, or a running image the operator can't read,
+	// is refused unless the annotation
+	// kubeagents.x-k8s.io/run-claims-images-verified lists both rendered
+	// refs, comma-separated. The RunClaims condition says which applies.
+	//
+	// Set it once an upgrade has finished rolling out, so no older broker is
+	// still serving, and run pinned image tags: a mutable tag such as :latest
+	// can resolve to an older image on a node. The gateway restarts whenever
+	// the field or the verdict changes, including when an image change flips
+	// the verdict.
+	// +optional
+	RunClaims *bool `json:"runClaims,omitempty"`
 }
 
 // ProfileTuning carries the AgentProfile knobs on the PlatformAgent.
@@ -1651,6 +1682,7 @@ type DeploymentSpec struct {
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// BrowserArgs specifies custom command-line arguments to pass to the agent's browser (e.g. --no-sandbox).
+	// The shipped agent image has no browser, so the field has an effect only on an image built with one.
 	// +optional
 	BrowserArgs []string `json:"browserArgs,omitempty"`
 
@@ -2183,17 +2215,19 @@ type SecuritySpec struct {
 	// agent container reaches on its own would go away:
 	//
 	//   - DuckDuckGo web search, which the shared default config turns on for
-	//     every profile, and the "browser" toolset, which only the Chat Agent
-	//     disables;
+	//     every profile, and the "browser" toolset on an image built with a
+	//     browser (the agent image ships none, and every profile disables the
+	//     toolset);
 	//   - github.com reached directly from the sandbox, though not the gh and
 	//     git wrappers, which go through the broker;
 	//   - nothing in cluster_agent_reconcile.py, which reads its management
 	//     project from GKE_PROJECT_ID (pinned in the managed .env, beside
 	//     RECONCILE_PROJECT pinned empty) and asks no metadata server.
 	//
-	// Those would not be accidental casualties. A headless browser with
-	// unrestricted egress is the exfiltration path, so the capabilities this
-	// would remove are the same ones that make the control worth having. Restore
+	// Those would not be accidental casualties. Unrestricted egress from a
+	// container that searches the web, or drives a browser on an image built
+	// with one, is the exfiltration path, so the capabilities this would
+	// remove are the same ones that make the control worth having. Restore
 	// individual destinations with egressAllowlist.extraRules — noting that
 	// NetworkPolicy matches addresses, never DNS names, so restoring a hosted
 	// service means naming its address ranges.

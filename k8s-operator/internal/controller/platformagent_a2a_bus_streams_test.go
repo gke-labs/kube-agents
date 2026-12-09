@@ -220,6 +220,8 @@ type busStreamsRig struct {
 	patchErr error
 	// podDeleteErr, when set, fails every pod delete.
 	podDeleteErr error
+	// onPatch, when set, sees every patch's object name and body.
+	onPatch func(obj string, data []byte)
 	// jobDeleteErr fails every Job delete, and statusPatchErr every status
 	// patch, while set.
 	jobDeleteErr   error
@@ -382,6 +384,11 @@ func newBusStreamsRig(t *testing.T, replicas int, objs ...client.Object) *busStr
 				return c.Delete(ctx, obj, opts...)
 			},
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if rig.onPatch != nil {
+					if data, err := patch.Data(obj); err == nil {
+						rig.onPatch(obj.GetName(), data)
+					}
+				}
 				if rig.patchErr != nil {
 					return rig.patchErr
 				}

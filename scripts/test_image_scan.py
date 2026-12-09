@@ -1,4 +1,4 @@
-"""Tests for image_scan.py, and for the gates of the workflow that runs it.
+"""Tests for image_scan.py and for the gates of the workflow that runs it.
 
     python3 -m unittest scripts.test_image_scan
 """
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import datetime
 import gzip
 import io
 import json
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import types
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -24,6 +26,9 @@ import image_scan  # noqa: E402
 REPO = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO / ".github" / "workflows" / "image-scan.yml"
 RELEASE = "1.2.3"
+# The time of each run in this file is fixed: no test reads the clock.
+NOW = datetime.datetime(2026, 1, 3, 8, 30, tzinfo=datetime.timezone.utc)
+MAIN_REF = "refs/heads/main"
 IDS, IDS_WITH_FIX, COUNTS, NEW_COUNT = image_scan.PUBLIC_OUTPUTS
 # Each id in this file is made up: a real id has a year.
 FINDING_WORDS = ("CVE", "openssl", "zlib")
@@ -41,8 +46,44 @@ def trivy_result(*vulnerabilities):
     return {"SchemaVersion": 2, "Results": [{"Target": "app", "Vulnerabilities": list(vulnerabilities)}]}
 
 
-def baseline(images, findings=(), release="1.2.2", hashed=False, run="https://example.invalid/run/1"):
-    return {"schema": image_scan.BASELINE_SCHEMA, "hashed": hashed, "release": release, "run": run, "images": list(images), "findings": list(findings)}
+def source(run=1, start="2026-01-02T08:30:00Z", event="schedule"):
+    """The run that the baseline of one image is of, as `baseline` writes it."""
+    return {"run": run, "event": event, "url": f"https://example.invalid/runs/{run}", "start": start}
+
+
+def baseline(images, findings=(), hashed=False):
+    """A baseline file. `images` is a list of names with one run for all, or a name-to-source mapping."""
+    sources = images if isinstance(images, dict) else {name: source() for name in images}
+    return {"schema": image_scan.BASELINE_SCHEMA, "hashed": hashed, "images": sources, "findings": list(findings), "skipped": 0, "problem": ""}
+
+
+def scan_run(number, event="schedule", start="2026-01-02T08:30:00Z", end="2026-01-02T08:33:00Z", branch="main", sha="sha-main", created=None):
+    """One run of the scan workflow, as the list of runs of GitHub gives it.
+
+    `start` and `end` are the times of its newest attempt. `created` is the time of its first attempt, for a run
+    that was started again; GitHub keeps that time in `created_at`.
+    """
+    return {
+        "id": number,
+        "event": event,
+        "head_branch": branch,
+        "head_sha": sha,
+        "html_url": f"https://example.invalid/runs/{number}",
+        "created_at": created or start,
+        "run_started_at": start,
+        "updated_at": end,
+    }
+
+
+def analysis(number, name, created, sha="sha-main", error=""):
+    """One analysis, as the list of analyses of code scanning gives it. Its upload id is `id-<name>`, as FakeCodeScanning makes it."""
+    return {"id": number, "category": f"image-scan/{name}", "created_at": created, "commit_sha": sha, "error": error, "sarif_id": f"id-{name}"}
+
+
+def sarif_document(*pairs):
+    """The SARIF that code scanning gives back for one analysis: one result for each vulnerability id and package."""
+    results = [{"ruleId": identifier, "message": {"text": f"Package: {package}\nInstalled Version: 1.0\nVulnerability {identifier}\nSeverity: HIGH"}} for identifier, package in pairs]
+    return {"version": "2.1.0", "runs": [{"results": results}]}
 
 
 def row(name, registry="quay.io"):
@@ -377,7 +418,7 @@ class UploadTest(WorkFolder):
 
     def upload(self, api):
         sleeps = []
-        problems = image_scan.upload_sarif(self.work, "owner/name", "refs/heads/main", "abc123", run=api, sleep=sleeps.append)
+        problems, self.complete = image_scan.upload_sarif(self.work, "owner/name", "refs/heads/main", "abc123", run=api, sleep=sleeps.append)
         return problems, sleeps
 
     def test_each_image_is_one_upload_for_the_given_ref_and_commit(self):
@@ -387,6 +428,8 @@ class UploadTest(WorkFolder):
         problems, sleeps = self.upload(api)
         self.assertEqual(problems, [])
         self.assertEqual(sleeps, [])
+        # The upload id of each image that code scanning read: the read-back finds the analysis with it.
+        self.assertEqual(self.complete, {"api": "id-api", "web": "id-web"})
         self.assertEqual([name for _, _, name in api.posts], ["api", "web"])
         command, body, _ = api.posts[0]
         self.assertEqual(command, ["gh", "api", "--method", "POST", "repos/owner/name/code-scanning/sarifs", "--input", "-"])
@@ -417,6 +460,8 @@ class UploadTest(WorkFolder):
         # One wait for all uploads together, not one for each: the time of the step has a limit.
         self.assertEqual(len(sleeps), image_scan.PROCESSING_TRIES)
         self.assertEqual([name for _, _, name in api.posts], ["api", "db", "slow", "web"])
+        # Only the upload that code scanning read is read back.
+        self.assertEqual(self.complete, {"web": "id-web"})
 
     def test_the_upload_command_writes_what_failed_and_exits_0(self):
         # Code scanning is outside the commit: an upload that fails gives a warning and a line in the report.
@@ -428,13 +473,380 @@ class UploadTest(WorkFolder):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out), mock.patch.object(image_scan.subprocess, "run", no_gh):
-            code = image_scan.main(["upload", "--work", str(self.work), "--repository", "owner/name", "--ref", "refs/heads/main", "--sha", "abc123"])
+            code = image_scan.main(["upload", "--work", str(self.work), "--repository", "owner/name", "--ref", MAIN_REF, "--sha", "abc123", "--public-output", IDS])
         self.assertEqual(code, 0)
         written = json.loads((self.work / image_scan.NOT_UPLOADED_FILE).read_text(encoding="utf-8"))
         self.assertEqual([problem["name"] for problem in written], ["api", "web"])
         self.assertIn("`gh` could not start (FileNotFoundError)", written[0]["reason"])
         self.assertIn("::warning title=Image vulnerability scan::api was not sent to code scanning", out.getvalue())
         self.assertEqual(image_scan.read_not_uploaded(self.work), written)
+        # No upload was read, so no analysis is read back.
+        self.assertIn("Read back from code scanning: 0 of 0 analyses", out.getvalue())
+
+
+class FakeGitHub:
+    """A stand-in for the GET calls of `gh api`: the list of runs, the list of analyses, and the SARIF of one analysis.
+
+    `fail` holds the kinds of call that fail ("runs", "analyses", "sarif") and the numbers of the analyses whose SARIF cannot be read.
+    """
+
+    def __init__(self, runs=(), analyses=(), sarifs=None, fail=()):
+        self.runs, self.sarifs, self.fail, self.calls = list(runs), sarifs or {}, set(fail), []
+        # GitHub gives the newest analysis first.
+        self.analyses = sorted(analyses, key=lambda item: item["created_at"], reverse=True)
+
+    def __call__(self, command, **options):
+        path = command[-1]
+        address = urllib.parse.urlsplit(path)
+        query = urllib.parse.parse_qs(address.query)
+        if "/actions/workflows/" in address.path:
+            kind = "runs"
+        elif image_scan.SARIF_ACCEPT in command:
+            kind = "sarif"
+        else:
+            kind = "analyses"
+        self.calls.append((kind, path))
+        if kind in self.fail:
+            return completed(1, stderr="gh: API rate limit exceeded (HTTP 403)\n")
+        if kind == "sarif":
+            number = int(address.path.rsplit("/", 1)[1])
+            if number in self.fail or number not in self.sarifs:
+                return completed(1, stderr="gh: Not Found (HTTP 404)\n")
+            return completed(stdout=json.dumps(self.sarifs[number]))
+        size, page = int(query["per_page"][0]), int(query.get("page", ["1"])[0])
+        rows = (self.runs if kind == "runs" else self.analyses)[(page - 1) * size : page * size]
+        return completed(stdout=json.dumps({"total_count": len(self.runs), "workflow_runs": rows} if kind == "runs" else rows))
+
+    def kinds(self):
+        return [kind for kind, _ in self.calls]
+
+
+class BaselineTest(unittest.TestCase):
+    """The baseline of an image is the newest analysis that a scheduled or manual run on the default branch uploaded."""
+
+    # The scheduled run of the day before, and the release run of this day, which uploads two hours before the scheduled run.
+    SCHEDULED = scan_run(10)
+    RELEASE_RUN = scan_run(20, event="release", start="2026-01-03T06:10:00Z", end="2026-01-03T06:13:00Z", branch="1.2.3", sha="sha-tag")
+
+    def read(self, api, names=("api", "web"), public_output=IDS, **options):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            return image_scan.read_code_scanning_baseline("owner/name", MAIN_REF, list(names), public_output, run=api, now=NOW, **options)
+
+    def two_runs(self, **options):
+        """Each image has an analysis of the scheduled run and a newer one of the release run, with one more finding."""
+        analyses = [
+            analysis(1, "api", "2026-01-02T08:31:00Z"),
+            analysis(2, "web", "2026-01-02T08:32:00Z"),
+            analysis(3, "api", "2026-01-03T06:11:00Z"),
+            analysis(4, "web", "2026-01-03T06:12:00Z"),
+        ]
+        sarifs = {1: sarif_document(("CVE-1", "openssl")), 2: sarif_document(), 3: sarif_document(("CVE-1", "openssl"), ("CVE-2", "zlib")), 4: sarif_document(("CVE-2", "zlib"))}
+        return FakeGitHub([self.RELEASE_RUN, self.SCHEDULED], analyses, sarifs, **options)
+
+    def test_the_baseline_is_of_the_scheduled_run_and_not_of_the_newer_release_run(self):
+        api = self.two_runs()
+        found = self.read(api)
+        self.assertEqual(found["images"], {"api": source(10), "web": source(10)})
+        # The finding that only the release run saw is not in the baseline: the next scheduled run counts it as new.
+        self.assertEqual(found["findings"], ["api CVE-1 openssl"])
+        self.assertEqual((found["skipped"], found["problem"], found["hashed"]), (2, "", False))
+        # One read of the runs, one page of analyses, and the SARIF of the two analyses that are a baseline.
+        self.assertEqual(api.kinds(), ["runs", "analyses", "sarif", "sarif"])
+        self.assertEqual(sorted(path.rsplit("/", 1)[1] for kind, path in api.calls if kind == "sarif"), ["1", "2"])
+        runs_path, analyses_path = api.calls[0][1], api.calls[1][1]
+        self.assertTrue(runs_path.startswith("repos/owner/name/actions/workflows/image-scan.yml/runs?created=%3E%3D2025-12-04&"), runs_path)
+        self.assertTrue(analyses_path.startswith("repos/owner/name/code-scanning/analyses?tool_name=Trivy&ref=refs/heads/main&sort=created&direction=desc&"), analyses_path)
+
+    def test_an_output_that_names_no_finding_gives_a_baseline_of_hashes_that_the_report_compares(self):
+        for public_output in (COUNTS, NEW_COUNT):
+            found = self.read(self.two_runs(), public_output=public_output)
+            self.assertTrue(found["hashed"])
+            # The value that `scan` writes for the same finding of the same image.
+            scanned = image_scan.reduce_scan("api", trivy_result(vulnerability("CVE-1", "openssl", "HIGH")), public_output)
+            self.assertEqual(found["findings"], sorted(scanned["alerts"]))
+            for word in FINDING_WORDS:
+                self.assertNotIn(word, json.dumps(found))
+
+    def test_a_manual_run_on_the_default_branch_moves_the_baseline_and_one_on_another_branch_does_not(self):
+        manual = scan_run(30, event="workflow_dispatch", start="2026-01-02T15:00:00Z", end="2026-01-02T15:03:00Z")
+        analyses = [analysis(1, "api", "2026-01-02T08:31:00Z"), analysis(5, "api", "2026-01-02T15:01:00Z")]
+        sarifs = {1: sarif_document(("CVE-1", "openssl")), 5: sarif_document(("CVE-5", "zlib"))}
+        found = self.read(FakeGitHub([manual, self.SCHEDULED], analyses, sarifs), names=["api"])
+        self.assertEqual(found["images"], {"api": source(30, "2026-01-02T15:00:00Z", "workflow_dispatch")})
+        self.assertEqual(found["findings"], ["api CVE-5 zlib"])
+        # The same run from another branch: such a run does not record, so an analysis in its time is not its upload.
+        other = {**manual, "head_branch": "a-branch"}
+        found = self.read(FakeGitHub([other, self.SCHEDULED], analyses, sarifs), names=["api"])
+        self.assertEqual(found["images"], {"api": source(10)})
+        self.assertEqual(found["skipped"], 1)
+
+    def test_an_analysis_that_cannot_be_joined_with_one_baseline_run_is_skipped(self):
+        newer = "2026-01-02T20:01:00Z"
+        late = {"start": "2026-01-02T20:00:00Z", "end": "2026-01-02T20:03:00Z"}
+        cases = {
+            "in the time of no run": ([], analysis(5, "api", newer)),
+            "in the time of a pull request run only": ([scan_run(40, event="pull_request", **late)], analysis(5, "api", newer)),
+            "in the time of two runs": ([scan_run(41, **late), scan_run(42, event="pull_request", **late)], analysis(5, "api", newer)),
+            "in the time of two scheduled runs": ([scan_run(41, **late), scan_run(42, **late)], analysis(5, "api", newer)),
+            # A release run uploads for the default branch. Its event alone makes its analysis no baseline.
+            "in the time of a release run with the branch and the commit of a scheduled run": ([scan_run(41, event="release", **late)], analysis(5, "api", newer)),
+            "with another commit than its run": ([scan_run(41, **late)], analysis(5, "api", newer, sha="sha-other")),
+            "with an error text": ([scan_run(41, **late)], analysis(5, "api", newer, error="the file is not valid")),
+            "one second after the end of its run": ([scan_run(41, **late)], analysis(5, "api", "2026-01-02T20:03:01Z")),
+        }
+        for label, (runs, late_analysis) in cases.items():
+            with self.subTest(label):
+                api = FakeGitHub([*runs, self.SCHEDULED], [analysis(1, "api", "2026-01-02T08:31:00Z"), late_analysis], {1: sarif_document(("CVE-1", "openssl")), 5: sarif_document(("CVE-5", "zlib"))})
+                found = self.read(api, names=["api"])
+                # The image takes the older baseline: a finding that came after it counts as new one more time.
+                self.assertEqual(found["images"], {"api": source(10)})
+                self.assertEqual(found["findings"], ["api CVE-1 openssl"])
+                self.assertEqual(found["skipped"], 1)
+                self.assertNotIn("5", [path.rsplit("/", 1)[1] for kind, path in api.calls if kind == "sarif"])
+        # The same analysis at the last second of its run is a baseline: the limits of the time are part of the run.
+        api = FakeGitHub([scan_run(41, **late), self.SCHEDULED], [analysis(5, "api", "2026-01-02T20:03:00Z")], {5: sarif_document()})
+        self.assertEqual(self.read(api, names=["api"])["images"], {"api": source(41, "2026-01-02T20:00:00Z")})
+
+    def test_a_run_that_was_started_again_has_the_time_of_its_newest_attempt(self):
+        # The scheduled run 11 of this day: its first attempt uploaded at 08:27, and a person started it again at 12:00.
+        again = scan_run(11, created="2026-01-03T08:25:00Z", start="2026-01-03T12:00:00Z", end="2026-01-03T12:01:00Z")
+        analyses = [analysis(1, "api", "2026-01-02T08:31:00Z"), analysis(5, "api", "2026-01-03T08:27:00Z")]
+        sarifs = {1: sarif_document(("CVE-1", "openssl")), 5: sarif_document(("CVE-1", "openssl"), ("CVE-5", "zlib"))}
+        found = self.read(FakeGitHub([again, self.SCHEDULED], analyses, sarifs), names=["api"])
+        # The second attempt does not compare with the upload of its first attempt: the finding of this day is still new.
+        self.assertEqual(found["images"], {"api": source(10)})
+        self.assertEqual(found["findings"], ["api CVE-1 openssl"])
+        # A pull request run of an earlier day that was started again after the scheduled run: its time is not the days between,
+        # so the analysis of the scheduled run is still in the time of one run.
+        old = scan_run(40, event="pull_request", created="2025-12-25T10:00:00Z", start="2026-01-02T20:00:00Z", end="2026-01-02T20:05:00Z")
+        found = self.read(FakeGitHub([old, self.SCHEDULED], [analysis(1, "api", "2026-01-02T08:31:00Z")], sarifs), names=["api"])
+        self.assertEqual((found["images"], found["skipped"]), ({"api": source(10)}, 0))
+        # The newest attempt of a scheduled run is a baseline, with the start time of that attempt.
+        found = self.read(FakeGitHub([again, self.SCHEDULED], [*analyses, analysis(6, "api", "2026-01-03T12:00:30Z")], {**sarifs, 6: sarif_document()}), names=["api"])
+        self.assertEqual(found["images"], {"api": source(11, "2026-01-03T12:00:00Z")})
+
+    def test_a_call_of_the_api_that_gives_no_answer_is_a_read_that_failed(self):
+        def hangs(command, **options):
+            # Each call of `api_get` has a time limit, and the script takes the end of that time as a failed call.
+            self.assertEqual(options["timeout"], image_scan.API_TIMEOUT_SECONDS)
+            raise image_scan.subprocess.TimeoutExpired(command, options["timeout"])
+
+        self.assertIsNone(image_scan.api_get(hangs, "repos/owner/name/code-scanning/analyses"))
+        found = self.read(hangs)
+        self.assertEqual(found["images"], {})
+        self.assertIn("the runs of the scan could not be read", found["problem"])
+
+    def test_an_image_that_the_newest_run_did_not_send_takes_an_older_run_and_a_new_image_has_no_baseline(self):
+        older = scan_run(9, start="2026-01-01T08:30:00Z", end="2026-01-01T08:33:00Z")
+        analyses = [analysis(1, "api", "2026-01-02T08:31:00Z"), analysis(6, "api", "2026-01-01T08:31:00Z"), analysis(7, "web", "2026-01-01T08:32:00Z")]
+        sarifs = {1: sarif_document(("CVE-1", "openssl")), 6: sarif_document(), 7: sarif_document(("CVE-7", "zlib"))}
+        api = FakeGitHub([self.SCHEDULED, older], analyses, sarifs)
+        found = self.read(api, names=["api", "new", "web"])
+        self.assertEqual(found["images"], {"api": source(10), "web": source(9, "2026-01-01T08:30:00Z")})
+        self.assertEqual(found["findings"], ["api CVE-1 openssl", "web CVE-7 zlib"])
+        # The older analysis of an image that has a baseline is not read.
+        self.assertEqual(sorted(path.rsplit("/", 1)[1] for kind, path in api.calls if kind == "sarif"), ["1", "7"])
+
+    def test_the_read_goes_on_to_the_next_page_until_each_image_has_a_baseline(self):
+        old_run = scan_run(8, start="2025-12-20T08:30:00Z", end="2025-12-20T08:33:00Z")
+        # One page of analyses of `api`, each of the scheduled run, and the one analysis of `web` after them.
+        many = [analysis(100 + number, "api", f"2026-01-02T08:3{number % 3}:{number % 60:02d}Z") for number in range(image_scan.PAGE_SIZE)]
+        api = FakeGitHub([self.SCHEDULED, old_run], [*many, analysis(7, "web", "2025-12-20T08:31:00Z")], {**{item["id"]: sarif_document() for item in many}, 7: sarif_document(("CVE-7", "zlib"))})
+        found = self.read(api)
+        self.assertEqual(found["images"]["web"], source(8, "2025-12-20T08:30:00Z"))
+        self.assertEqual(api.kinds(), ["runs", "analyses", "sarif", "analyses", "sarif"])
+        self.assertTrue(api.calls[3][1].endswith("&page=2"))
+        # With a baseline for each image on the first page, the second page is not read.
+        api = FakeGitHub([self.SCHEDULED], [*many[:-1], analysis(2, "web", "2026-01-02T08:32:59Z")], {**{item["id"]: sarif_document() for item in many}, 2: sarif_document()})
+        self.read(api)
+        self.assertEqual(api.kinds().count("analyses"), 1)
+
+    def test_an_analysis_that_is_older_than_the_limit_is_no_baseline_and_ends_the_read(self):
+        day = datetime.timedelta(days=1)
+        inside, outside = NOW - (image_scan.BASELINE_DAYS - 1) * day, NOW - (image_scan.BASELINE_DAYS + 1) * day
+        form = "%Y-%m-%dT%H:%M:%SZ"
+        minute = day / (24 * 60)
+        # Each of the two analyses is in the time of a scheduled run of its day. GitHub gives no run from before the limit; this list has one.
+        runs = [scan_run(8, start=(inside - minute).strftime(form), end=(inside + minute).strftime(form)), scan_run(7, start=(outside - minute).strftime(form), end=(outside + minute).strftime(form))]
+        newer = [analysis(100 + number, "other", "2026-01-02T08:31:00Z") for number in range(image_scan.PAGE_SIZE)]
+        # The second page is full, so only the age of an analysis can end the read there.
+        older = [analysis(300 + number, "other", (outside - day).strftime(form)) for number in range(image_scan.PAGE_SIZE - 2)]
+        api = FakeGitHub(runs, [*newer, analysis(1, "api", inside.strftime(form)), analysis(2, "web", outside.strftime(form)), *older], {1: sarif_document(), 2: sarif_document()})
+        found = self.read(api)
+        self.assertEqual(sorted(found["images"]), ["api"])
+        self.assertEqual(found["problem"], "")
+        # The list has the newest first: after the first analysis that is too old, no page and no analysis is read.
+        self.assertEqual(api.kinds(), ["runs", "analyses", "analyses", "sarif"])
+
+    def test_a_list_that_cannot_be_read_gives_no_baseline_and_a_reason(self):
+        api = self.two_runs(fail={"runs"})
+        found = self.read(api)
+        self.assertEqual((found["images"], found["findings"]), ({}, []))
+        self.assertIn("the runs of the scan could not be read", found["problem"])
+        # With no list of runs, no analysis can be joined: the script reads none.
+        self.assertEqual(api.kinds(), ["runs"])
+        found = self.read(self.two_runs(fail={"analyses"}))
+        self.assertEqual(found["images"], {})
+        self.assertIn("the analyses of code scanning could not be read", found["problem"])
+        # A list of runs that has more runs than the pages hold is not complete: an analysis could be in the time of a run that is not in it.
+        full = [scan_run(1000 + number, event="pull_request", start="2026-01-01T00:00:00Z", end="2026-01-01T00:01:00Z") for number in range(image_scan.PAGE_SIZE * image_scan.RUN_PAGES)]
+        api = FakeGitHub([*full, self.SCHEDULED], [analysis(1, "api", "2026-01-02T08:31:00Z")], {1: sarif_document()})
+        self.assertEqual(self.read(api)["images"], {})
+        self.assertEqual(api.kinds(), ["runs"] * image_scan.RUN_PAGES)
+
+    def test_an_analysis_that_cannot_be_read_gives_the_older_one_and_the_read_stops_after_some_failures(self):
+        older = scan_run(9, start="2026-01-01T08:30:00Z", end="2026-01-01T08:33:00Z")
+        analyses = [analysis(1, "api", "2026-01-02T08:31:00Z"), analysis(6, "api", "2026-01-01T08:31:00Z")]
+        api = FakeGitHub([self.SCHEDULED, older], analyses, {6: sarif_document(("CVE-6", "zlib"))}, fail={1})
+        found = self.read(api, names=["api"])
+        self.assertEqual(found["images"], {"api": source(9, "2026-01-01T08:30:00Z")})
+        # The read did not stop, and the count says why the baseline is older.
+        self.assertEqual((found["problem"], found["unread"]), ("", 1))
+        # A limit of the API refuses each read: the script stops, and the images have no baseline.
+        runs = [scan_run(50 + day, start=f"2026-01-0{day}T08:30:00Z", end=f"2026-01-0{day}T08:33:00Z") for day in (1, 2)]
+        analyses = [analysis(10 * day + number, name, f"2026-01-0{day}T08:31:0{number}Z") for day in (1, 2) for number, name in enumerate(("api", "db", "web"))]
+        api = FakeGitHub(runs, analyses, fail={"sarif"})
+        found = self.read(api, names=["api", "db", "web"])
+        self.assertEqual(found["images"], {})
+        self.assertEqual(found["problem"], f"{image_scan.ANALYSIS_READ_FAILURES} analyses of code scanning could not be read")
+        self.assertEqual(api.kinds().count("sarif"), image_scan.ANALYSIS_READ_FAILURES)
+
+    def test_a_run_of_a_pull_request_has_no_baseline(self):
+        api = self.two_runs()
+        found = self.read(api, no_baseline=True)
+        self.assertEqual((found["images"], found["findings"]), ({}, []))
+        self.assertEqual(api.kinds(), ["runs"])
+        self.assertIn("reads no baseline", found["problem"])
+
+    def test_the_key_of_a_sarif_result_is_the_key_of_the_same_finding_in_the_result_of_trivy(self):
+        pairs = [("CVE-1", "openssl"), ("CVE-2", "a package with spaces"), ("GHSA-x", "@scope/name")]
+        scanned = image_scan.findings(trivy_result(*(vulnerability(identifier, package, "HIGH") for identifier, package in pairs)))
+        self.assertEqual(image_scan.sarif_keys(sarif_document(*pairs)), set(scanned))
+        # One package in two files gives two results with one key, as `findings` gives one finding.
+        self.assertEqual(image_scan.sarif_keys(sarif_document(("CVE-1", "openssl"), ("CVE-1", "openssl"))), {"CVE-1 openssl"})
+        self.assertEqual(image_scan.sarif_keys({"runs": [{"results": None}, {}]}), set())
+        # A document with another form is an analysis that cannot be read: it is never a baseline with no finding.
+        for document in (None, [], {"runs": None}, {"runs": [{"results": [{"ruleId": "CVE-1", "message": {"text": "no package line"}}]}]}, {"runs": [{"results": [{"message": {"text": "Package: a"}}]}]}):
+            with self.subTest(document=document), self.assertRaises((KeyError, TypeError, ValueError, AttributeError)):
+                image_scan.sarif_keys(document)
+
+    def command(self, api, event, names=("api", "web")):
+        with tempfile.TemporaryDirectory() as folder:
+            images, store = Path(folder) / "images-to-scan.json", Path(folder) / "new" / "baseline.json"
+            images.write_text(json.dumps({"include": [row(name) for name in names]}), encoding="utf-8")
+            out = io.StringIO()
+            arguments = ["baseline", "--images", str(images), "--repository", "owner/name", "--ref", MAIN_REF, "--public-output", IDS, "--event", event, "--out", str(store)]
+            with contextlib.redirect_stdout(out), mock.patch.object(image_scan.subprocess, "run", api), mock.patch.object(image_scan.datetime, "datetime", FixedClock):
+                code = image_scan.main(arguments)
+            return code, out.getvalue(), image_scan.read_baseline(store, IDS), json.loads(store.read_text(encoding="utf-8"))
+
+    def test_the_command_writes_the_baseline_for_the_report_and_names_the_run_in_the_log(self):
+        code, out, readable, written = self.command(self.two_runs(), "schedule", names=("api", "new", "web"))
+        self.assertEqual(code, 0)
+        self.assertEqual(readable, written)
+        self.assertEqual(sorted(written["images"]), ["api", "web"])
+        self.assertIn("Baseline from code scanning: 2 of 3 images.\n", out)
+        self.assertIn("- run 10 (schedule, started 2026-01-02T08:30:00Z): 2 images: api, web\n", out)
+        self.assertIn("- no baseline: new\n", out)
+        self.assertIn("and so not a baseline: 2\n", out)
+        self.assertIn("Analyses that could not be read from code scanning: 0\n", out)
+        self.assertNotIn("::warning", out)
+        # One analysis that cannot be read: the image takes no baseline here, and the log has the count.
+        code, out, _, written = self.command(self.two_runs(fail={2}), "schedule")
+        self.assertEqual((code, sorted(written["images"])), (0, ["api"]))
+        self.assertIn("Analyses that could not be read from code scanning: 1\n", out)
+
+    def test_the_command_ends_green_when_github_gives_no_answer_and_a_pull_request_run_has_no_baseline(self):
+        def no_gh(command, **options):
+            raise FileNotFoundError(command[0])
+
+        # GitHub is outside the commit: a warning and a run with no baseline, not a red job.
+        code, out, readable, written = self.command(no_gh, "schedule")
+        self.assertEqual((code, readable, written["images"]), (0, None, {}))
+        self.assertIn("The read of the baseline stopped: the list of the runs of the scan could not be read.", out)
+        self.assertIn("::warning title=Image vulnerability scan::The baseline could not be read in full from code scanning", out)
+        api = self.two_runs()
+        code, out, readable, written = self.command(api, "pull_request")
+        self.assertEqual((code, readable), (0, None))
+        self.assertEqual(api.kinds(), ["runs"])
+        self.assertIn("The list of the runs of the scan: 2 runs since 2025-12-04.", out)
+        # The run has no baseline by design, so this is no warning.
+        self.assertNotIn("::warning", out)
+
+
+class FixedClock(datetime.datetime):
+    """The `datetime.datetime` of the script with a fixed `now`, so that a test of a command does not read the clock."""
+
+    @classmethod
+    def now(cls, tz=None):
+        return NOW
+
+
+class ReadBackTest(WorkFolder):
+    """After the upload, the analysis of each image in code scanning has the findings of the scan: it is the next baseline."""
+
+    def read_back(self, api, complete, public_output=IDS):
+        return image_scan.read_back(self.work, "owner/name", MAIN_REF, complete, public_output, run=api)
+
+    def test_an_analysis_with_the_findings_of_the_scan_is_equal_with_each_output(self):
+        for public_output in (IDS, NEW_COUNT):
+            with self.subTest(public_output):
+                self.reduced("api", vulnerability("CVE-1", "openssl", "HIGH"), vulnerability("CVE-2", "zlib", "CRITICAL"), vulnerability("CVE-3", "zlib", "LOW"), public_output=public_output)
+                self.reduced("web", public_output=public_output)
+                api = FakeGitHub(analyses=[analysis(1, "api", "2026-01-03T08:31:00Z"), analysis(2, "web", "2026-01-03T08:32:00Z")], sarifs={1: sarif_document(("CVE-1", "openssl"), ("CVE-2", "zlib")), 2: sarif_document()})
+                self.assertEqual(self.read_back(api, {"api": "id-api", "web": "id-web"}, public_output), [])
+                self.assertEqual(api.kinds(), ["analyses", "sarif", "sarif"])
+                # One page of the newest analyses holds the uploads of a run: a run sends one analysis for each image.
+                self.assertTrue(api.calls[0][1].endswith(f"&per_page={image_scan.PAGE_SIZE}"), api.calls[0][1])
+                shipped = [image for image in json.loads((REPO / "images.json").read_text(encoding="utf-8"))["images"] if image["origin"] != "build-time"]
+                self.assertLessEqual(2 * len(shipped), image_scan.PAGE_SIZE)
+
+    def test_an_analysis_with_other_findings_or_one_that_cannot_be_read_is_named(self):
+        self.reduced("api", vulnerability("CVE-1", "openssl", "HIGH"))
+        self.reduced("db", vulnerability("CVE-1", "openssl", "HIGH"))
+        self.reduced("gone", vulnerability("CVE-1", "openssl", "HIGH"))
+        self.reduced("web", vulnerability("CVE-1", "openssl", "HIGH"))
+        analyses = [analysis(1, "api", "2026-01-03T08:31:00Z"), analysis(2, "db", "2026-01-03T08:31:01Z"), analysis(4, "web", "2026-01-03T08:31:03Z")]
+        # `api`: code scanning has one finding less. `db`: the package has another form. `gone`: no analysis. `web`: the SARIF read fails.
+        api = FakeGitHub(analyses=analyses, sarifs={1: sarif_document(), 2: sarif_document(("CVE-1", "openssl 3"))}, fail={4})
+        problems = self.read_back(api, {name: f"id-{name}" for name in ("api", "db", "gone", "web")})
+        self.assertEqual(
+            problems,
+            [
+                {"name": "api", "reason": image_scan.READ_BACK_DIFFERS},
+                {"name": "db", "reason": image_scan.READ_BACK_DIFFERS},
+                {"name": "gone", "reason": image_scan.READ_BACK_NOT_READ},
+                {"name": "web", "reason": image_scan.READ_BACK_NOT_READ},
+            ],
+        )
+        # A list that cannot be read names each image, and the script reads no analysis.
+        api = FakeGitHub(fail={"analyses"})
+        self.assertEqual([problem["reason"] for problem in self.read_back(api, {"api": "id-api"})], [image_scan.READ_BACK_NOT_READ])
+        self.assertEqual(api.kinds(), ["analyses"])
+
+    def test_the_upload_command_reads_back_and_gives_a_warning_for_an_image_that_differs(self):
+        for name in ("api", "web"):
+            document = {"version": "2.1.0", "runs": [{"automationDetails": {"id": f"image-scan/{name}/"}, "results": []}]}
+            (self.work / "sarif" / f"{name}.sarif").write_text(json.dumps(document), encoding="utf-8")
+            self.reduced(name, vulnerability("CVE-1", "openssl", "HIGH"))
+        uploads = FakeCodeScanning()
+        reads = FakeGitHub(analyses=[analysis(1, "api", "2026-01-03T08:31:00Z"), analysis(2, "web", "2026-01-03T08:32:00Z")], sarifs={1: sarif_document(("CVE-1", "openssl")), 2: sarif_document()})
+
+        def gh(command, **options):
+            # The two code scanning addresses of the upload, and the reads of the analyses after it.
+            return (uploads if "/code-scanning/sarifs" in command[-1] or "--method" in command else reads)(command, **options)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(image_scan.subprocess, "run", gh):
+            code = image_scan.main(["upload", "--work", str(self.work), "--repository", "owner/name", "--ref", MAIN_REF, "--sha", "abc123", "--public-output", IDS])
+        # Code scanning is outside the commit: an analysis that differs gives a warning that names the image, and the command passes.
+        self.assertEqual(code, 0)
+        self.assertIn("Read back from code scanning: 1 of 2 analyses are equal to the result of the scan.\n", out.getvalue())
+        self.assertIn(f"::warning title=Image vulnerability scan::web: {image_scan.READ_BACK_DIFFERS}\n", out.getvalue())
+        self.assertNotIn("::warning title=Image vulnerability scan::api", out.getvalue())
+        # The image is still sent to code scanning and is not an image that was not scanned.
+        self.assertEqual(image_scan.read_not_uploaded(self.work), [])
 
 
 class ReportTest(WorkFolder):
@@ -443,17 +855,17 @@ class ReportTest(WorkFolder):
         self.rows = [row("api"), row("db"), row("web")]
 
     def build(self, old=None, public_output=IDS):
-        return image_scan.build_report(self.rows, self.work, old, RELEASE, "https://example.invalid/run/2", public_output)
+        return image_scan.build_report(self.rows, self.work, old, RELEASE, public_output)
 
-    def test_the_next_baseline_is_one_list_of_the_critical_and_high_findings(self):
+    def test_the_report_has_the_counts_of_each_image_and_writes_no_baseline(self):
         self.reduced("api", vulnerability("CVE-1", "a", "CRITICAL", fixed="2"), vulnerability("CVE-2", "a", "HIGH"), vulnerability("CVE-4", "a", "MEDIUM"))
         self.reduced("db")
         self.reduced("web")
         report = self.build()
         self.assertEqual(report["images"][0]["counts"], {"CRITICAL": 1, "HIGH": 1, "MEDIUM": 1, "LOW": 0, "UNKNOWN": 0})
-        self.assertEqual(report["next_baseline"]["images"], ["api", "db", "web"])
-        self.assertEqual(report["next_baseline"]["findings"], ["api CVE-1 a", "api CVE-2 a"])
-        self.assertFalse(report["next_baseline"]["hashed"])
+        self.assertEqual(report["names"], ["api", "db", "web"])
+        # The baseline of the next run is the upload of this run, not a file of the report.
+        self.assertNotIn("next_baseline", report)
 
     def test_names_only_the_alert_findings_that_the_baseline_does_not_have(self):
         self.reduced("api", vulnerability("CVE-1", "a", "HIGH"), vulnerability("CVE-2", "a", "CRITICAL", fixed="2"), vulnerability("CVE-3", "a", "MEDIUM"))
@@ -468,7 +880,22 @@ class ReportTest(WorkFolder):
         self.assertIn("### New Critical and High findings since the baseline: 1", summary)
         self.assertIn("- `api`: `CVE-2` in `a` `1.0` (Critical, fixed in `2`)", summary)
         self.assertIn("| `web` | 0 | 1 | 0 | 0 | 0 | 0 | no baseline |", summary)
-        self.assertIn("Baseline: the scan of release 1.2.2 ([run](https://example.invalid/run/1)).", summary)
+        self.assertIn(
+            "Baseline: the scan [run 1](https://example.invalid/runs/1) that started at 2026-01-02T08:30:00Z, for 2 of 3 images. "
+            "No baseline, and so no new finding, for: `web`.\n",
+            summary,
+        )
+
+    def test_the_baseline_line_names_each_image_with_an_older_run(self):
+        for name in ("api", "db", "web"):
+            self.reduced(name, vulnerability("CVE-1", "a", "HIGH"), public_output=NEW_COUNT)
+        # The run before did not send `db`: its baseline is of the run of the day before that.
+        old = baseline({"api": source(7), "db": source(6, "2026-01-01T08:30:00Z"), "web": source(7)}, hashed=True)
+        summary = image_scan.render_summary(self.build(old, NEW_COUNT))
+        self.assertIn("Baseline: the scan [run 7](https://example.invalid/runs/7) that started at 2026-01-02T08:30:00Z, for 2 of 3 images. An older run for: `db`.\n", summary)
+        # With one run for each image, the line names no image.
+        summary = image_scan.render_summary(self.build(baseline(["api", "db", "web"], hashed=True), NEW_COUNT))
+        self.assertIn("that started at 2026-01-02T08:30:00Z, for 3 of 3 images.\n", summary)
 
     def test_ids_with_fix_names_a_new_finding_only_if_it_has_a_fix(self):
         self.reduced("api", vulnerability("CVE-1", "a", "HIGH"), vulnerability("CVE-2", "a", "CRITICAL", fixed="2"), public_output=IDS_WITH_FIX)
@@ -488,18 +915,14 @@ class ReportTest(WorkFolder):
         self.reduced("api", *first, public_output=public_output)
         self.reduced("db", public_output=public_output)
         self.reduced("web", public_output=public_output)
-        earlier = self.build(None, public_output)["next_baseline"]
-        self.assertTrue(earlier["hashed"])
-        # One list for all images. It is not private: the image name is in each hash and the hash has no key,
-        # so a person who runs the same scan can still get the count of an image.
-        self.assertEqual(earlier["images"], ["api", "db", "web"])
-        self.assertEqual(len(earlier["findings"]), 1)
+        # The baseline as `baseline` reads it from the upload of the first run. It is not private: the image name
+        # is in each hash and the hash has no key, so a person who runs the same scan can still get the count of an image.
+        earlier = baseline(["api", "db", "web"], [image_scan.baseline_text("api", "CVE-1 openssl", True)], hashed=True)
         self.reduced("api", *first, vulnerability("CVE-2", "zlib", "CRITICAL", fixed="2"), public_output=public_output)
         report = self.build(earlier, public_output)
         summary = image_scan.render_summary(report)
-        for text in (summary, json.dumps(report["next_baseline"])):
-            for word in FINDING_WORDS:
-                self.assertNotIn(word, text)
+        for word in FINDING_WORDS:
+            self.assertNotIn(word, summary)
         self.assertIn("### New Critical and High findings since the baseline: 1", summary)
         self.assertIn("This report names no finding. Code scanning has each one.", summary)
         return summary
@@ -554,10 +977,8 @@ class ReportTest(WorkFolder):
         self.assertIn("- `db`", summary)
         self.assertNotIn("| `db` |", summary)
         self.assertIn("| `web` | 0 | 0 | 0 | 0 | 0 | 0 |", summary)
-        # It is scanned, and the baseline has it with no finding.
+        # It is scanned.
         self.assertEqual(report["not_scanned"], [])
-        self.assertEqual(report["next_baseline"]["images"], ["api", "db", "web"])
-        self.assertEqual(report["next_baseline"]["findings"], ["api CVE-1 a"])
 
     def test_an_image_with_no_result_is_not_scanned_and_is_not_an_image_with_no_finding(self):
         self.reduced("api")
@@ -569,9 +990,6 @@ class ReportTest(WorkFolder):
         reasons = {image["name"]: image["reason"] for image in report["not_scanned"]}
         self.assertEqual(reasons["db"], "FATAL unable to find the image UNAUTHORIZED: denied")
         self.assertIn("cannot be read", reasons["web"])
-        # The image that failed keeps its last known state for the next run; the unreadable one had none.
-        self.assertEqual(report["next_baseline"]["images"], ["api", "db"])
-        self.assertEqual(report["next_baseline"]["findings"], ["db CVE-1 a"])
         summary = image_scan.render_summary(report)
         self.assertIn("1 images scanned (0 of them with no package list), 2 not scanned.", summary)
         self.assertIn("- `db` (`quay.io/example/db:1`): `FATAL unable to find the image UNAUTHORIZED: denied`", summary)
@@ -591,19 +1009,20 @@ class ReportTest(WorkFolder):
     def test_a_run_that_misses_an_image_does_not_make_its_findings_new_in_the_next_run(self):
         for public_output in (IDS, COUNTS):
             with self.subTest(public_output):
+                hashed = public_output in image_scan.HASHED_OUTPUTS
                 for name in ("api", "db", "web"):
                     self.reduced(name, vulnerability("CVE-1", "openssl", "HIGH"), public_output=public_output)
-                first = self.build(None, public_output)["next_baseline"]
-                # Run 2 cannot scan `db`.
+                # Run 1 sent each image. Run 2 cannot scan `db`: it has no new finding, and it sends nothing for `db`.
+                first = baseline(["api", "db", "web"], [image_scan.baseline_text(name, "CVE-1 openssl", hashed) for name in ("api", "db", "web")], hashed)
                 (self.work / "reduced" / "db.summary.json").unlink()
                 self.error("db", "FATAL no such image")
                 second = self.build(first, public_output)
                 self.assertEqual(second["new_findings"], [])
-                self.assertEqual(second["next_baseline"]["images"], ["api", "db", "web"])
-                # Run 3 scans it again, with one more finding: only that one is new.
+                # Run 3 scans it again, with one more finding. Its baseline for `db` is still the analysis of run 1: only that finding is new.
                 (self.work / "reduced" / "db.error").unlink()
                 self.reduced("db", vulnerability("CVE-1", "openssl", "HIGH"), vulnerability("CVE-2", "zlib", "HIGH"), public_output=public_output)
-                third = self.build(second["next_baseline"], public_output)
+                after = baseline({"api": source(2, "2026-01-03T08:30:00Z"), "db": source(1), "web": source(2, "2026-01-03T08:30:00Z")}, first["findings"], hashed)
+                third = self.build(after, public_output)
                 self.assertEqual([finding["name"] for finding in third["new_findings"]], ["db"])
                 self.assertEqual({image["name"]: image["new"] for image in third["images"]}, {"api": 0, "db": 1, "web": 0})
 
@@ -631,13 +1050,15 @@ class ReportTest(WorkFolder):
             "not JSON": "{ not json",
             "a list": "[]",
             "another schema": {**good, "schema": 99},
-            "images that are not a list": {**good, "images": {"api": {}}},
+            "the schema of the cache baseline": {**good, "schema": 1},
+            "images that are a list": {**good, "images": ["api"]},
+            "no image": {**good, "images": {}},
+            "an image with no run": {**good, "images": {"api": {}}},
             "no findings key": {key: value for key, value in good.items() if key != "findings"},
             "a finding that is not a text": {**good, "findings": [["api CVE-1 a"]]},
-            "an image that is not a text": {**good, "images": [1]},
-            "a release that is not a release tag": {**good, "release": "1.2.2 [x](https://example.invalid)"},
-            "a run that is not an address": {**good, "run": "javascript:alert(1)"},
-            "no run key": {key: value for key, value in good.items() if key != "run"},
+            "a run that is not a number": {**good, "images": {"api": {**source(), "run": "1 [x](https://example.invalid)"}}},
+            "a time that is not a time": {**good, "images": {"api": {**source(), "start": "2026-01-02 [x](https://example.invalid)"}}},
+            "a run address that is not an address": {**good, "images": {"api": {**source(), "url": "javascript:alert(1)"}}},
         }
         for label, content in unreadable.items():
             with self.subTest(label):
@@ -648,7 +1069,7 @@ class ReportTest(WorkFolder):
         # A baseline of ids and a run of hashes (and the reverse) do not compare: each finding would count as new.
         path.write_text(json.dumps(good), encoding="utf-8")
         self.assertEqual([image_scan.read_baseline(path, mode) is not None for mode in image_scan.PUBLIC_OUTPUTS], [True, True, False, False])
-        path.write_text(json.dumps({**good, "hashed": True, "run": ""}), encoding="utf-8")
+        path.write_text(json.dumps({**good, "hashed": True}), encoding="utf-8")
         self.assertEqual([image_scan.read_baseline(path, mode) is not None for mode in image_scan.PUBLIC_OUTPUTS], [False, False, True, True])
 
     def test_the_summary_shows_a_bounded_list_of_new_findings(self):
@@ -668,7 +1089,7 @@ class CommandTest(WorkFolder):
             code = image_scan.main(list(arguments))
         return code, out.getvalue(), err.getvalue()
 
-    def test_list_and_report_work_together_and_the_baseline_is_read_again(self):
+    def test_list_and_report_work_together_and_the_report_reads_the_baseline_file(self):
         inventory = self.work / "images.json"
         inventory.write_text(json.dumps({"images": [entry("api", tag="1"), entry("web", tag="1")]}), encoding="utf-8")
         code, out, _ = self.run_main("list", "--inventory", str(inventory), "--release", RELEASE)
@@ -678,26 +1099,27 @@ class CommandTest(WorkFolder):
         images.write_text(out, encoding="utf-8")
         self.reduced("api", vulnerability("CVE-1", "a", "HIGH"))
         self.error("web", "FATAL no such image\n")
-        # The workflow reads and writes the baseline at one path, in a folder that the first run does not have.
-        store = self.work / "baseline" / "baseline.json"
+        # A run with no baseline file, for example when a person runs `report` with no `baseline` before it: no finding is new.
+        store = self.work / "baseline.json"
         summary = self.work / "summary.md"
         summary.write_text("earlier text\n", encoding="utf-8")
         arguments = (
             "report", "--images", str(images), "--work", str(self.work), "--release", RELEASE, "--public-output", IDS,
-            "--baseline", str(store), "--baseline-out", str(store), "--summary", str(summary),
+            "--baseline", str(store), "--summary", str(summary),
         )  # fmt: skip
-        code, out, _ = self.run_main(*arguments, "--run-url", "https://example.invalid/run/1")
+        code, out, _ = self.run_main(*arguments)
         self.assertEqual((code, out), (0, ""))
         self.assertTrue(summary.read_text(encoding="utf-8").startswith("earlier text\n## Image vulnerability scan: release 1.2.3\n"))
-        written = json.loads(store.read_text(encoding="utf-8"))
-        self.assertEqual((written["images"], written["findings"]), (["api"], ["api CVE-1 a"]))
-        self.assertEqual(image_scan.read_baseline(store, IDS), written)
-        # The next run finds one more finding: a warning, and the command still passes.
+        self.assertIn("Baseline: none.", summary.read_text(encoding="utf-8"))
+        # The report writes no file but the summary: the baseline of the next run is in code scanning.
+        self.assertFalse(store.exists())
+        # The next run has the baseline of the first one, and one more finding: a warning, and the command still passes.
+        store.write_text(json.dumps(baseline(["api"], ["api CVE-1 a"])), encoding="utf-8")
         self.reduced("api", vulnerability("CVE-1", "a", "HIGH"), vulnerability("CVE-2", "a", "CRITICAL"))
-        code, out, _ = self.run_main(*arguments, "--run-url", "https://example.invalid/run/2")
+        code, out, _ = self.run_main(*arguments)
         self.assertEqual(code, 0)
         self.assertEqual(out, "::warning title=Image vulnerability scan::1 new Critical or High findings since the baseline\n")
-        self.assertIn("Baseline: the scan of release 1.2.3 ([run](https://example.invalid/run/1)).", summary.read_text(encoding="utf-8"))
+        self.assertIn("Baseline: the scan [run 1](https://example.invalid/runs/1) that started at 2026-01-02T08:30:00Z, for 1 of 2 images.", summary.read_text(encoding="utf-8"))
 
     def test_a_bad_input_fails_with_a_message(self):
         inventory = self.work / "images.json"
@@ -737,8 +1159,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("!=", condition)
         self.assertEqual(list(self.workflow["jobs"]), ["scan"], "a second job can get a file only through an artifact")
 
-    def test_only_a_recorded_run_sends_alerts_and_saves_the_baseline(self):
-        recorded = ("Send the Critical and High findings to code scanning", "Save the baseline for the next run")
+    def test_only_a_recorded_run_sends_alerts(self):
+        recorded = ("Send the Critical and High findings to code scanning",)
         for name, step in self.steps.items():
             self.assertEqual("steps.images.outputs.record == 'true'" in step.get("if", ""), name in recorded, name)
         script = self.steps["List the images of the release"]["run"]
@@ -758,17 +1180,34 @@ class WorkflowTest(unittest.TestCase):
         self.assertNotIn("not_run", no_commit)
         self.assertNotIn("exit", no_commit)
 
-    def test_the_baseline_cache_has_the_output_in_its_key_and_one_path(self):
-        restore, save = self.steps["Restore the baseline"]["with"], self.steps["Save the baseline for the next run"]["with"]
-        self.assertEqual(restore["path"], save["path"])
-        self.assertEqual(restore["key"], save["key"])
-        self.assertIn("${{ env.PUBLIC_OUTPUT }}", restore["key"])
-        self.assertTrue(restore["key"].startswith(restore["restore-keys"]))
-        report = self.steps["Write the report"]["run"]
-        self.assertEqual(report.count("image-scan-baseline/baseline.json"), 2)
+    def test_the_baseline_is_read_before_the_upload_of_the_run(self):
+        names = list(self.steps)
+        read, upload = "Read the baseline from code scanning", "Send the Critical and High findings to code scanning"
+        # After the upload, the newest analyses are those of this run: a read after it compares the run with itself, and each count is zero.
+        self.assertLess(names.index(read), names.index(upload))
+        self.assertLess(names.index(upload), names.index("Write the report"))
+        script = self.steps[read]["run"]
+        # The baseline is that of the default branch for each event, and the script gets the event: a pull request run has no baseline.
+        self.assertIn('--ref "${BASELINE_REF}"', script)
+        self.assertEqual(self.steps[read]["env"]["BASELINE_REF"], "${{ steps.images.outputs.baseline_ref }}")
+        self.assertIn('echo "baseline_ref=refs/heads/${default_branch}"', self.steps["List the images of the release"]["run"])
+        self.assertIn('--event "${EVENT_NAME}"', script)
+        self.assertEqual(self.steps[read]["env"]["EVENT_NAME"], "${{ github.event_name }}")
+        self.assertIn("pull_request", image_scan.NO_BASELINE_EVENTS)
+        # The report reads the file that the read step writes.
+        self.assertIn('--out "${RUNNER_TEMP}/image-scan/baseline.json"', script)
+        self.assertIn('--baseline "${RUNNER_TEMP}/image-scan/baseline.json"', self.steps["Write the report"]["run"])
+
+    def test_the_baseline_needs_no_cache_and_no_new_permission(self):
+        for name, step in self.steps.items():
+            self.assertNotIn("actions/cache", step.get("uses", ""), name)
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertEqual(self.workflow["jobs"]["scan"]["permissions"], {"contents": "read", "security-events": "write"})
+        # The script names the workflow file in the address of the list of runs.
+        self.assertEqual(image_scan.SCAN_WORKFLOW, WORKFLOW.name)
 
     def test_each_step_passes_the_switch(self):
-        for name in ("Scan each image", "Write the report"):
+        for name in ("Read the baseline from code scanning", "Scan each image", "Send the Critical and High findings to code scanning", "Write the report"):
             self.assertIn('--public-output "${PUBLIC_OUTPUT}"', self.steps[name]["run"], name)
 
     def test_the_value_in_the_file_is_the_least_public_one_or_the_one_that_was_chosen(self):

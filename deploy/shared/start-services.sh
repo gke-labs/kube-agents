@@ -637,16 +637,15 @@ WATCHER_ALERT_EXCLUDE="${WATCHER_ALERT_EXCLUDE:-}"
 # set, the list above is not passed: the watcher refuses both.
 WATCHER_ALERT_EXCLUDE_FILE="${WATCHER_ALERT_EXCLUDE_FILE:-}"
 
-# The agent image's interpreter. The credential-proxy image is built on
-# agent-base by way of proxy-tools, so this is the same venv the agent runs
-# from; the two proxy scripts (wif_credentials.py and credential_proxy.py)
-# import nothing outside the standard library, so what is in it does not
-# matter to them, only that it exists. The audit-report store listener, the
-# third caller, is the exception: it runs under uvicorn and verifies with
-# cryptography, both of which this venv carries. Named once because a wrong
-# path here is a container that exits 127 with one line of output and no
-# indication of which of the three callers below asked for it.
-PROXY_PYTHON="${PROXY_PYTHON:-/opt/hermes/.venv/bin/python3}"
+# The credential-proxy image's interpreter: the python base image's own
+# Python, with the packages deploy/docker/credential-proxy-requirements.txt
+# pins installed into it. The two proxy scripts (wif_credentials.py and
+# credential_proxy.py) start on the standard library alone and import the
+# client libraries where a relay or a pool needs them; the audit-report store
+# listener runs under uvicorn and verifies with cryptography. Named once
+# because a wrong path here is a container that exits 127 with one line of
+# output and no indication of which of the three callers below asked for it.
+PROXY_PYTHON="${PROXY_PYTHON:-/usr/local/bin/python3}"
 
 runtime_pid=""
 envoy_pid=""

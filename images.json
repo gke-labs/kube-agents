@@ -16,7 +16,7 @@
       "tagPolicy": "release",
       "override": "CREDENTIAL_PROXY_IMAGE",
       "pulledBy": "The credential-proxy Deployment, and the agent-api-auth sidecar in the agent pod.",
-      "description": "Envoy, the credential runtime, and the CLIs it wraps — the only image holding real credentials."
+      "description": "Envoy, the credential runtime, and the CLIs it wraps, on the Python base with a pinned package set — the only image holding real credentials."
     },
     {
       "name": "kube-proxy",
@@ -113,6 +113,14 @@
       "description": "The fleet-audit AgentProfile's persona (agents/fleet-audit/persona) as a persona image (a2a/Dockerfile.persona-fleet-audit): the manifest, instructions and skill under /files, text only, on Debian for the staging copy."
     },
     {
+      "name": "persona-helpers",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/persona-helpers",
+      "tagPolicy": "release",
+      "pulledBy": "The worker pods of the helpers AgentProfile, when the chart's profiles.helpers.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
+      "description": "The helpers AgentProfile's persona (agents/helpers/persona) as a persona image (a2a/Dockerfile.persona-helpers): a manifest that grants no tools and a short instructions file under /files, text only, on Debian for the staging copy."
+    },
+    {
       "name": "a2a-authcallout",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/a2a-authcallout",
@@ -164,7 +172,7 @@
       "tagPolicy": "release",
       "override": "A2A_BRIDGE_IMAGE",
       "pulledBy": "The hermes-bridge sidecar the operator renders beside the agent container. The operator derives it from the agent image (registry and tag) when that image is the release platform-agent image by tag, else from the operator's release set, unless the override is set; a CR that declares its own hermes-bridge sidecar on spec.deployment.sidecars keeps it, and that sidecar's image is the CR's.",
-      "description": "The platform-agent image of the same commit plus the bridge binary that runs the platform persona as the bus executor (a2a/Dockerfile.hermes-bridge)."
+      "description": "The bridge binary that runs each platform task as a turn on the agent container's API server, the bus executor, on the distroless base (a2a/Dockerfile.hermes-bridge)."
     },
     {
       "name": "web-console",
@@ -196,10 +204,37 @@
       "name": "nats",
       "origin": "third-party",
       "repository": "docker.io/library/nats",
-      "tag": "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927",
+      "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
       "override": "A2A_NATS_IMAGE",
       "pulledBy": "The NATS StatefulSet the operator renders. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, with the digest after it (`<repository>:<version>-alpine@sha256:...`): once the bus has run a versioned image, the operator refuses one it can't read a version from (`A2ABusImageHeld`). A digest alone is read only when it is this table's pin.",
       "description": "The JetStream bus behind the A2A stack, which every install runs. The chart sets the env var from a2aBus.images.nats, under global.thirdPartyImageRegistry when that is set; the operator's compiled default is the same pin, for an operator rendered outside the chart."
+    },
+    {
+      "name": "nats-hop-2-11-17",
+      "origin": "third-party",
+      "repository": "docker.io/library/nats",
+      "tag": "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00",
+      "override": "A2A_NATS_HOP_IMAGES",
+      "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
+      "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
+    },
+    {
+      "name": "nats-hop-2-12-15",
+      "origin": "third-party",
+      "repository": "docker.io/library/nats",
+      "tag": "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6",
+      "override": "A2A_NATS_HOP_IMAGES",
+      "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
+      "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
+    },
+    {
+      "name": "nats-hop-2-14-10",
+      "origin": "third-party",
+      "repository": "docker.io/library/nats",
+      "tag": "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e",
+      "override": "A2A_NATS_HOP_IMAGES",
+      "pulledBy": "The NATS StatefulSet the operator renders, during a bus upgrade that steps through this version. A one-server bus also runs its `stale-cluster-meta` init step on this image, which needs a shell with `du` and `cut`: mirror an `-alpine` tag, not the scratch-based `nats` tags. Keep the version at the start of the tag, as for nats: the operator reads a running hop's version from it.",
+      "description": "A NATS server version the bus upgrade steps through on its way to the nats pin, so a mirrored install has every hop before an upgrade needs it. The chart lists the hop images in one env var, `version=image` pairs from a2aBus.hopImages, under global.thirdPartyImageRegistry when that is set. The operator walks the bus through them, in order, to the nats pin (#8031)."
     },
     {
       "name": "nats-box",
@@ -232,7 +267,7 @@
       "name": "k8s",
       "origin": "third-party",
       "repository": "docker.io/alpine/k8s",
-      "tag": "1.36.6",
+      "tag": "1.36.7",
       "pulledBy": "The chart's pre-delete cleanup hook Job.",
       "description": "alpine/k8s — kubectl plus a shell, for the hook that deletes the PlatformAgent CR before Helm removes the operator. The name is the trailing path segment because the chart renders this one: kube-agents.imageRepository rewrites onto <prefix>/<trailing name>, which has to be the destination mirror_images.sh writes (<prefix>/<name>)."
     },
@@ -337,10 +372,10 @@
       "name": "node",
       "origin": "build-time",
       "repository": "docker.io/library/node",
-      "tag": "24-slim",
+      "tag": "26-slim",
       "buildArg": "NODE_IMAGE",
-      "pulledBy": "a2a/Dockerfile.worker runtime stage and a2a/Dockerfile.console page build stage.",
-      "description": "Node runtime for the session worker image and the stage that builds the console page."
+      "pulledBy": "a2a/Dockerfile.console page build stage.",
+      "description": "Node toolchain for the stage that builds the console page. No published image runs on it."
     },
     {
       "name": "python",
@@ -348,8 +383,8 @@
       "repository": "docker.io/library/python",
       "tag": "3.14-slim",
       "buildArg": "PYTHON_IMAGE",
-      "pulledBy": "examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile and deploy/sandbox/Dockerfile.",
-      "description": "Runtime base for the replay proxies, and for the agent sandbox — which needs a python3 on PATH because that is what execute_code invokes."
+      "pulledBy": "examples/inference-replay/replay-proxy/Dockerfile, hack/replay-proxy/Dockerfile, deploy/sandbox/Dockerfile and deploy/docker/Dockerfile (proxy-tools stage).",
+      "description": "Runtime base for the replay proxies, for the agent sandbox — which needs a python3 on PATH because that is what execute_code invokes — and for the credential proxy, whose runtime is Python."
     },
     {
       "name": "distroless-static",
@@ -357,7 +392,7 @@
       "repository": "gcr.io/distroless/static",
       "tag": "nonroot",
       "buildArg": "DISTROLESS_IMAGE",
-      "pulledBy": "deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.console runtime stages.",
+      "pulledBy": "deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.console runtime stages.",
       "description": "Runtime base for the operator, kube-proxy and k8s-api-proxy images."
     },
     {
@@ -365,8 +400,9 @@
       "origin": "build-time",
       "repository": "docker.io/library/debian",
       "tag": "trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
-      "pulledBy": "agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images.",
-      "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image."
+      "buildArg": "DEBIAN_IMAGE",
+      "pulledBy": "agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage.",
+      "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image. Also the runtime base of the session worker image, which installs python3, jq, git and kubectl on it and creates the worker's user."
     }
   ]
 }

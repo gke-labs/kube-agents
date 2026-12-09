@@ -27,7 +27,7 @@ func summaryCR() map[string]any {
 }
 
 // summaryTasks is the roll-up the gateway's record fixture folds to.
-var summaryTasks = TaskRollup{Total: 6, Ended: 3, Cancelled: 2, Active: 1}
+var summaryTasks = TaskRollup{Total: 6, Ended: 3, Cancelled: 2, Active: 1, Cron: 1, Event: 1, Chat: 4}
 
 func TestWindowClampsToTheSessionTTL(t *testing.T) {
 	if got := Window(0); got != DefaultWindow {
@@ -69,7 +69,7 @@ func TestRenderUsageSummaryHasTheScriptsShapeAndNoIdentifier(t *testing.T) {
 		"  proposalHumanTouches: 5 (as the forge reports)\n",
 		"  peopleSeen7d: 3 (as the gateway reports)\n", "  peopleSeen30d: 11 (as the gateway reports)\n",
 		"  lastActive: 2026-10-21T11:34:06Z\n  lastHumanActive: 2026-10-20T09:15:00Z",
-		"chat turns (14 days): 6 (ended 3, cancelled 2, active 1)",
+		"gateway tasks (14 days): 6 (ended 3, cancelled 2, active 1)\n  by trigger: cron 1, event 1, chat 4\n",
 		"performance:\n  tokens (since install): in 1200100 / out 34000\n  spend (since install): 3.03 USD\n" + usageSummaryLatencyNote + "\n",
 		"  Rating:", "  What worked well:", "  What failed or was slow:",
 	} {
@@ -190,7 +190,7 @@ func TestUsageSummaryOriginFieldsAreTheNineStatusFieldsInTheTableOrder(t *testin
 
 func TestRenderUsageSummaryDegradesWhenSourcesAreMissing(t *testing.T) {
 	text := Render(summaryNow, map[string]any{}, "", 7*24*time.Hour, TaskRollup{}, false)
-	for _, want := range []string{"  version: unknown", "  mode: next", "  kubernetes: unavailable", "  installed: unknown; ready: unknown", "  interfaces: none", "  toolExecutionsTotal: 0", "  toolExecutionsBlockedTotal: 0", "  brokerFailuresTotal: 0", "  chatTurnsErroredTotal: 0", "  backgroundTasksGaveUpTotal: 0", "  lastActive: never", "  lastHumanActive: never", "performance:\n  tokens (since install): in 0 / out 0\n  spend (since install): 0.00 USD\n", "chat turns (7 days): unavailable"} {
+	for _, want := range []string{"  version: unknown", "  mode: next", "  kubernetes: unavailable", "  installed: unknown; ready: unknown", "  interfaces: none", "  toolExecutionsTotal: 0", "  toolExecutionsBlockedTotal: 0", "  brokerFailuresTotal: 0", "  chatTurnsErroredTotal: 0", "  backgroundTasksGaveUpTotal: 0", "  lastActive: never", "  lastHumanActive: never", "performance:\n  tokens (since install): in 0 / out 0\n  spend (since install): 0.00 USD\n", "gateway tasks (7 days): unavailable"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("block lacks %q:\n%s", want, text)
 		}
@@ -310,9 +310,7 @@ func TestUsageSummaryWithoutFixedLinesDropsTheOriginLine(t *testing.T) {
 
 // TestAuditDoesNotRefuseAClusterNamedForAnOriginOnTheOriginLine: the origin
 // line prints origin words a cluster may be named; the line is removed before
-// the audit, and the same name anywhere else is still refused. "chat" is
-// already this block's vocabulary (the "chat turns" line), so it is never
-// refused here; "drift" shows the removal.
+// the audit, and the same name anywhere else is still refused.
 func TestAuditDoesNotRefuseAClusterNamedForAnOriginOnTheOriginLine(t *testing.T) {
 	cr := summaryCR()
 	cr["spec"].(map[string]any)["scope"].(map[string]any)["clusters"] = []any{"chat", "drift"}
@@ -324,8 +322,8 @@ func TestAuditDoesNotRefuseAClusterNamedForAnOriginOnTheOriginLine(t *testing.T)
 	if !strings.Contains(text, "\n  proposals by origin: chat 3, drift 1 (as the agent reports)\n") {
 		t.Fatalf("fixture: the origin line does not name chat and drift:\n%s", text)
 	}
-	if leaked := auditUsageSummary(text, ids); len(leaked) != 1 || leaked[0] != "drift" {
-		t.Fatalf("fixture: the unstripped block should name drift alone, audit = %v", leaked)
+	if leaked := auditUsageSummary(text, ids); len(leaked) != 2 || !contains(leaked, "chat") || !contains(leaked, "drift") {
+		t.Fatalf("fixture: the unstripped block should name chat and drift, audit = %v", leaked)
 	}
 	if leaked := auditUsageSummary(usageSummaryWithoutFixedLines(text), ids); len(leaked) != 0 {
 		t.Fatalf("the origin line was the reason for a refusal: %v", leaked)
@@ -333,6 +331,44 @@ func TestAuditDoesNotRefuseAClusterNamedForAnOriginOnTheOriginLine(t *testing.T)
 	elsewhere := strings.Replace(text, "  lastActive:", "  cluster: drift\n  lastActive:", 1)
 	if leaked := auditUsageSummary(usageSummaryWithoutFixedLines(elsewhere), ids); len(leaked) != 1 || leaked[0] != "drift" {
 		t.Fatalf("drift outside the origin line must be refused, audit = %v", leaked)
+	}
+}
+
+// TestTheTriggerLineListsTheNonZeroTriggersAndIsAuditedOut: the trigger line
+// prints the non-zero counts in usageSummaryTriggerOrder, is left out when
+// there are none or no roll-up, and, like the origin line, is removed before
+// the audit, so a cluster named for a trigger word is refused only elsewhere.
+func TestTheTriggerLineListsTheNonZeroTriggersAndIsAuditedOut(t *testing.T) {
+	cr := summaryCR()
+	cr["spec"].(map[string]any)["scope"].(map[string]any)["clusters"] = []any{"cron", "event", "trigger"}
+	ids := usageIdentifiers(cr)
+	text := Render(summaryNow, cr, "v1", DefaultWindow, TaskRollup{Total: 3, Ended: 3, Cron: 2, Event: 1}, true)
+	if !strings.Contains(text, "\ngateway tasks (14 days): 3 (ended 3)\n  by trigger: cron 2, event 1\nfeedback:\n") {
+		t.Fatalf("trigger line:\n%s", text)
+	}
+	if leaked := auditUsageSummary(text, ids); len(leaked) != 3 {
+		t.Fatalf("fixture: the unstripped block should name all three, audit = %v", leaked)
+	}
+	if leaked := auditUsageSummary(usageSummaryWithoutFixedLines(text), ids); len(leaked) != 0 {
+		t.Fatalf("the trigger line was the reason for a refusal: %v", leaked)
+	}
+	if got, n := Answer(summaryNow, cr, "v1", DefaultWindow, TaskRollup{Total: 3, Ended: 3, Cron: 2, Event: 1}, true); n != 0 || got != text {
+		t.Fatalf("Answer refused a block whose only trigger words are on the trigger line: %d", n)
+	}
+	elsewhere := strings.Replace(text, "  lastActive:", "  cluster: event\n  lastActive:", 1)
+	if leaked := auditUsageSummary(usageSummaryWithoutFixedLines(elsewhere), ids); len(leaked) != 1 || leaked[0] != "event" {
+		t.Fatalf("event outside the trigger line must be refused, audit = %v", leaked)
+	}
+	for _, tasks := range []TaskRollup{{}, {Total: 2, Ended: 2}} {
+		if text := Render(summaryNow, summaryCR(), "v1", DefaultWindow, tasks, true); strings.Contains(text, usageSummaryTriggerLinePrefix) {
+			t.Errorf("roll-up %+v printed a trigger line:\n%s", tasks, text)
+		}
+	}
+	if text := Render(summaryNow, summaryCR(), "v1", DefaultWindow, summaryTasks, false); strings.Contains(text, usageSummaryTriggerLinePrefix) {
+		t.Errorf("an unavailable roll-up printed a trigger line:\n%s", text)
+	}
+	if want := []string{"cron", "event", "chat", "unknown"}; strings.Join(usageSummaryTriggerOrder, ",") != strings.Join(want, ",") || len(TaskRollup{}.byTrigger()) != len(want) {
+		t.Fatalf("usageSummaryTriggerOrder = %v, byTrigger has %d", usageSummaryTriggerOrder, len(TaskRollup{}.byTrigger()))
 	}
 }
 

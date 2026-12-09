@@ -97,8 +97,12 @@ enough to fetch, of the lane's mode and forge, at any normalizer version
 run of the nightly schedule: its builds all start together from the same main
 and publish over the next hours. A build's start is the creation time of its
 first record, and the newest night is every such build that started within
-NIGHT_SPAN_HOURS of the newest one. A build's records all name its job, so it
-reads the newest record of each build; only when the night's builds name more
+NIGHT_SPAN_HOURS of the newest one. A build whose newest record lists no
+graded run (`runs` empty: one not yet past its first verdict, or a lane that
+grades no case on this matrix, such as the Slack nightly) never sets the
+night, here or in `--night-out`; its objects and runs are fetched as
+before. A build's records all name its job, so it reads the newest record
+of each build; only when the night's builds name more
 than one commit does it read all their records, and print the commit whose
 records confirmed answers to the most keys (a key's several alternates
 counting once), saying so on stderr. Any listed key
@@ -108,6 +112,33 @@ and exits 1 when no build of that night names a commit (records written
 before publish_cache.py wrote one), when it refuses, or when the listing
 fails; the caller then stays on main. Its counts go to stderr, so stdout is
 the commit or nothing.
+
+`--ancestor-of <commit>` (resolved in the git repository at `--repo`, default
+the working directory) restricts the choice, for --print-commit and for
+--night-out alike, to builds whose commit is that commit or an ancestor of it
+(`git merge-base --is-ancestor`), so a run whose checkout is older than the
+newest night (a presubmit's base) anchors on the newest night it descends
+from, among the builds with a record within `--max-age-hours`: the search is
+no deeper than the window, so a base older than every night in it finds none,
+and a caller with older bases needs a wider window. The filter comes before
+the night and before the tie-break: the night is every remaining build that
+started within NIGHT_SPAN_HOURS of the newest remaining one, and the
+most-confirmed rule picks among ancestors only, so a non-ancestor neither wins
+nor shifts the window. A build naming no commit cannot be shown to be an
+ancestor and is left out. A commit git cannot read in that repository (absent
+from a shallow clone) counts as unknown, never as an ancestor: this reads the
+repository and never fetches, so the caller decides how deep a clone it
+trusts (a shallow one can also answer "no" for a real ancestor past its
+boundary, which leaves an older night or none, never a wrong one). With
+--print-commit, stderr counts the builds left out either way; with no
+ancestor night in the window it prints nothing on stdout and exits 1, saying
+how many hours it searched, and with a commit that does not resolve
+(`error: ancestor_unresolved`) the same. With --night-out, the night file
+names the ancestor night's builds, and is empty when there is none; the fetch
+and its exit status are as without the option. In a fetch, a commit that does
+not resolve aborts before any download: the summary line carries
+`error: ancestor_unresolved` and it exits 1. Without the option the choice is
+unchanged.
 """
 
 from __future__ import annotations
@@ -147,13 +178,17 @@ LS_TOTAL_PREFIX = "TOTAL:"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
 SECONDS_PER_HOUR = 3600
 DEFAULT_MAX_AGE_HOURS = 30.0
-# How far before the newest build's start a build may have started and still
-# be the same night (--print-commit). A build's start is its first record, and
-# a night's shards all start from the 00:00 UTC schedule: their first records
-# land within the first hour or so (00:27-00:47 UTC on 2026-11-11 and -12),
-# a shard that waited for a pool project somewhat later. Four hours covers that
-# and leaves out a nightly rerun from Deck later in the day, which records too
-# and would otherwise compete for the night with a day-old commit.
+# How far before the newest graded build's start a build may have started and
+# still be the same night (--print-commit, --night-out). A build's start is its
+# first record, and a night's shards all start from the 00:00 UTC schedule:
+# their first records land within the first hour or so (00:27-00:47 UTC on
+# 2026-11-11 and -12), a shard that waited for a pool project somewhat later.
+# Four hours keeps those shards together and leaves out builds that started
+# more than four hours before the newest one. It does not leave out a build
+# that started later: a Deck rerun of a nightly shard whose records list
+# graded runs starts after the night and becomes the newest night on its own
+# (gke-labs/kube-agents#8230). A build with no graded run never anchors the
+# night (graded()).
 NIGHT_SPAN_HOURS = 4.0
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
@@ -199,6 +234,15 @@ WEIGHTS = replay_cache.WEIGHTS_DIR
 # against --max-bytes, and per kind the disk what was left out would have taken.
 SUMMARY_DISK = "disk"
 SUMMARY_LEFT_OUT_BYTES = "left_out_bytes"
+# --ancestor-of: `git merge-base --is-ancestor` exits 0 for an ancestor (or the
+# commit itself), 1 for none; anything else (128 for an object git can't read)
+# leaves the commit unknown. A lookup is local, so a minute is generous.
+GIT_IS_ANCESTOR = 0
+GIT_NOT_ANCESTOR = 1
+GIT_TIMEOUT_SECONDS = 60.0
+# What `--ancestor-of` resolves to: a commit, never a tree or tag object.
+GIT_COMMIT_SUFFIX = "^{commit}"
+ANCESTOR_UNRESOLVED = "ancestor_unresolved"
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -216,6 +260,67 @@ class NightCommit:
     commit_builds: Dict[str, List[str]] = field(default_factory=dict)
     # Per commit, the keys its records confirmed an answer to: counted only when the night names more than one.
     answers: Dict[str, int] = field(default_factory=dict)
+    # --ancestor-of: the young builds of the lane's job left out because their
+    # commit is not an ancestor, or is one git can't read (or names none).
+    not_ancestor_builds: int = 0
+    unknown_ancestry_builds: int = 0
+
+
+Ancestry = Callable[[str], Optional[bool]]
+
+
+class GitAncestry:
+    """--ancestor-of: whether a commit is `target` or an ancestor of it, in the repository at `repo`.
+
+    True or False as `git merge-base --is-ancestor` says; None when git can't
+    tell (the commit is not in the repository, or git failed). Never fetches.
+    """
+
+    def __init__(self, repo: str, target: str):
+        self.repo = repo
+        self.target = target
+        self.known: Dict[str, Optional[bool]] = {}
+
+    @classmethod
+    def resolve(cls, repo: str, ref: str) -> Optional["GitAncestry"]:
+        """The ancestry of the commit `ref` names in `repo`, or None when it names none."""
+        proc = _git(repo, ["rev-parse", "--verify", "--quiet", ref + GIT_COMMIT_SUFFIX])
+        commit = proc.stdout.decode(TEXT_ENCODING, "replace").strip() if proc is not None and proc.returncode == 0 else ""
+        return cls(repo, commit) if P.COMMIT_RE.match(commit) else None
+
+    def __call__(self, commit: str) -> Optional[bool]:
+        if commit not in self.known:
+            proc = _git(self.repo, ["merge-base", "--is-ancestor", commit, self.target])
+            status = proc.returncode if proc is not None else None
+            self.known[commit] = {GIT_IS_ANCESTOR: True, GIT_NOT_ANCESTOR: False}.get(status)  # type: ignore[arg-type]
+        return self.known[commit]
+
+
+def _git(repo: str, args: Sequence[str]) -> Optional[subprocess.CompletedProcess]:
+    try:
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, stdin=subprocess.DEVNULL,
+                              timeout=GIT_TIMEOUT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def ancestor_builds(commits: Dict[str, str], ancestry: Ancestry) -> Tuple[Dict[str, str], int, int]:
+    """`commits` kept to the builds whose commit `ancestry` says is an ancestor (module docstring, --ancestor-of).
+
+    Returns those, how many builds were left out as not ancestors, and how
+    many as unknown: a commit git can't read, or no commit at all.
+    """
+    kept: Dict[str, str] = {}
+    not_ancestor = unknown = 0
+    for build, commit in commits.items():
+        verdict = ancestry(commit) if commit else None
+        if verdict:
+            kept[build] = commit
+        elif verdict is None:
+            unknown += 1
+        else:
+            not_ancestor += 1
+    return kept, not_ancestor, unknown
 
 
 class Refused(Exception):
@@ -297,11 +402,32 @@ def object_path(dest: str, name: str) -> str:
     return os.path.join(dest, sub, base)
 
 
+def graded(record: Dict[str, object]) -> bool:
+    """Whether a record lists at least one graded run: only such a build can set the newest night.
+
+    publish_cache.py rebuilds `runs` from the verdicts on each call, so a
+    record usually lists every run its build has graded so far; a pass that
+    can't read its verdicts lists none. By choice the newest record decides,
+    in night_commit() and fetch() alike, so such a build sits out the night.
+    A record listing none is a build still before its first
+    verdict, a pass that couldn't read its verdicts, or a build that grades no
+    case on the lane's matrix:
+    ci-kube-agents-eval-nightly-slack records as the lane's mode and forge with
+    no runs every morning, and would otherwise anchor any lane run after it on
+    its commit. That holds only while the Slack lane writes no bench-gate
+    case-*.json into the directory it publishes from; if it ever does, its
+    builds count as graded again.
+    """
+    runs = record.get(P.RECORD_RUNS)
+    return isinstance(runs, list) and len(runs) > 0
+
+
 def newest_night(started: Dict[str, float], commits: Dict[str, str]) -> Tuple[List[str], Dict[str, List[str]], int]:
     """The newest night among `commits`' builds (module docstring, --print-commit).
 
     `started` is each build's first record's creation time; `commits` the
-    commit each build of the lane's mode and forge names, empty for none.
+    commit each graded build (graded()) of the lane's mode and forge names,
+    empty for none.
     Returns the night's builds, those by the commit they name, and how many name none.
     """
     if not commits:
@@ -318,8 +444,10 @@ def newest_night(started: Dict[str, float], commits: Dict[str, str]) -> Tuple[Li
 class Fetcher:
     def __init__(self, *, bucket: str, version: str, run: Run, max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
                  max_bytes: int = DEFAULT_MAX_BYTES, clock: Callable[[], float] = time.time,
-                 mode: str = P.MODE_NEXT, forge: str = P.DEFAULT_FORGE):
+                 mode: str = P.MODE_NEXT, forge: str = P.DEFAULT_FORGE, ancestry: Optional[Ancestry] = None):
         self.bucket = bucket
+        # --ancestor-of: the night is chosen among builds whose commit this says is an ancestor.
+        self.ancestry = ancestry
         # The lane's own install mode and forge: objects come only from records of the same.
         self.mode = mode
         self.forge = forge
@@ -512,7 +640,12 @@ class Fetcher:
                 if not self._same_job(record):
                     result.other_job_records += 1
                     continue
+                if not graded(record):
+                    continue
                 commits[RECORD_KEY_RE.match(key).group(1)] = commit  # type: ignore[union-attr]
+            if self.ancestry is not None:
+                commits, result.not_ancestor_builds, result.unknown_ancestry_builds = ancestor_builds(
+                    commits, self.ancestry)
             if not commits:
                 return result
             result.builds, result.commit_builds, result.uncommitted_builds = newest_night(started, commits)
@@ -626,10 +759,15 @@ class Fetcher:
             started.setdefault(RECORD_KEY_RE.match(key).group(1), created)  # type: ignore[union-attr]
         commits: Dict[str, str] = {}
         keys = [key for created, key in listed if created >= now - self.max_age_seconds]
+        # Each build's newest in-window record, as night_commit() reads it: only it can set the night.
+        newest_key: Dict[str, str] = {}
+        for key in keys:  # oldest first, so the newest wins
+            newest_key[RECORD_KEY_RE.match(key).group(1)] = key  # type: ignore[union-attr]
         # Older builds, within the lifecycle, for their runs only: the newest
-        # record of each holds every run it graded (a later record never drops
-        # one), so one small object per build, about three a night.
-        recent_builds = {RECORD_KEY_RE.match(k).group(1) for k in keys}  # type: ignore[union-attr]
+        # record of each usually holds every run it graded (a pass that can't
+        # read its verdicts lists none), so one small object per build, about
+        # three a night.
+        recent_builds = set(newest_key)
         verdict_keys: Dict[str, str] = {}
         for created, key in listed:
             build = RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
@@ -680,12 +818,16 @@ class Fetcher:
                 produced_by.setdefault(build, set()).update(produced, counts)
                 for pair, count in counts.items():
                     counted.setdefault(build, {}).setdefault(pair, count)  # newest record first
-                try:
-                    commits.setdefault(build, self._commit(record))
-                except Refused:
-                    # The cache is still fetched: this build counts as naming
-                    # no commit in the night file, and the others keep theirs.
-                    commits.setdefault(build, "")
+                # Objects and runs still come from an ungraded build; only the night skips it.
+                # Its newest record decides, as in night_commit(): an older one listing runs does not,
+                # nor does one behind a newest record that is unreadable or names no job.
+                if key == newest_key[build] and graded(record):
+                    try:
+                        commits.setdefault(build, self._commit(record))
+                    except Refused:
+                        # The cache is still fetched: this build counts as naming
+                        # no commit in the night file, and the others keep theirs.
+                        commits.setdefault(build, "")
                 for item in items:
                     if P.alternate_parts(item[0]) is not None:
                         alternates.setdefault(item[0], item)
@@ -761,6 +903,8 @@ class Fetcher:
             result.disk = used
         finally:
             shutil.rmtree(stage, ignore_errors=True)
+        if self.ancestry is not None:
+            commits = ancestor_builds(commits, self.ancestry)[0]
         result.night_builds, result.night_commit_builds, _ = newest_night(started, commits)
         if runs_out:
             with open(runs_out, "w", encoding=TEXT_ENCODING) as handle:
@@ -844,7 +988,16 @@ def print_commit(fetcher: Fetcher) -> int:
     summary.update(records=night.records, other_job_records=night.other_job_records, builds=night.builds,
                    uncommitted_builds=night.uncommitted_builds, commit_builds=night.commit_builds,
                    answers=night.answers)
+    ancestry = fetcher.ancestry
+    if ancestry is not None:
+        summary.update(ancestor_of=getattr(ancestry, "target", ""), not_ancestor_builds=night.not_ancestor_builds,
+                       unknown_ancestry_builds=night.unknown_ancestry_builds)
     print(json.dumps(summary, sort_keys=True), file=sys.stderr)
+    if not night.commit and ancestry is not None:
+        print(f"no recording night with a record in the last {fetcher.max_age_seconds / SECONDS_PER_HOUR:g} hours ran"
+              " an ancestor of the --ancestor-of commit; nothing to anchor on (an older one needs a wider"
+              " --max-age-hours)", file=sys.stderr)
+        return 1
     if not night.commit:
         print("no record of the newest night names a commit; the lane stays on main", file=sys.stderr)
         return 1
@@ -869,6 +1022,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS)
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
     parser.add_argument("--forge", default="", help="the lane's EVAL_FORGE (empty is github)")
+    parser.add_argument("--ancestor-of", default="",
+                        help="choose the newest night among builds whose commit is this commit or an ancestor of it")
+    parser.add_argument("--repo", default=os.curdir, help="the git repository --ancestor-of is resolved in")
     args = parser.parse_args(argv)
     if not args.print_commit and not args.dest:
         parser.error("--dest is required unless --print-commit")
@@ -878,10 +1034,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # --print-commit keeps stdout for the commit alone.
         print(json.dumps(summary, sort_keys=True), file=sys.stderr if args.print_commit else sys.stdout)
         return 1
+    ancestry = None
+    if args.ancestor_of:
+        ancestry = GitAncestry.resolve(args.repo, args.ancestor_of)
+        if ancestry is None:
+            summary["error"] = ANCESTOR_UNRESOLVED
+            print(json.dumps(summary, sort_keys=True), file=sys.stderr if args.print_commit else sys.stdout)
+            return 1
     job = P.job_identity("", args.forge)
     fetcher = Fetcher(bucket=args.bucket, version=args.version, run=default_run,
                       max_age_hours=args.max_age_hours, max_bytes=args.max_bytes,
-                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE])
+                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry)
     if args.print_commit:
         return print_commit(fetcher)
     try:

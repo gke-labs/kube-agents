@@ -593,6 +593,12 @@ DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 # ``test_scoring.py`` asserts the two agree.
 DELEGATION_FALLBACK_NOTE = "the delegation wait fell back to the trajectory's cards"
 
+# The addressee the door reports for a child task handed to the platform agent
+# (a profile's child carries the profile's name). Only that child's turn runs
+# in the conversation's Hermes session, so only it can have filed the cards
+# the session-door wait finds there.
+_PLATFORM_ADDRESSEE = "platform"
+
 # Where hermes keeps per-card state in the agent's data volume. A card's
 # attachments hold the files its worker produced -- the deliverable itself on a
 # task that asks for a written report -- and its log holds the worker's whole
@@ -1565,13 +1571,14 @@ def _session_child_sections(fold: inject.Fold) -> list[str]:
     return _session_child_fold(fold)[0]
 
 
-def _session_child_fold(fold: inject.Fold) -> tuple[list[str], set[int]]:
+def _session_child_fold(fold: inject.Fold, *, cards_found: bool = False) -> tuple[list[str], set[int]]:
     """The delegated-task sections of a session-routed turn, from its children (#8119),
     and the posts each was read from.
 
     On the session front door a turn delegates through the gateway's child
-    tasks, not Kanban cards, so :func:`_append_delivered` finds nothing. The
-    door's chain read lists each child with what it returned
+    tasks, not Kanban cards, so :func:`_append_delivered` finds nothing of
+    the session's own (a card a child filed is waited on after this fold, by
+    the caller). The door's chain read lists each child with what it returned
     (``inject.Fold.children``), and this builds the same sections from it, so
     a check that reads them grades a session the way it grades the platform
     door.
@@ -1587,6 +1594,18 @@ def _session_child_fold(fold: inject.Fold) -> tuple[list[str], set[int]]:
     is not the relay's and is not folded; otherwise a check about what the
     person reads could pass on text nobody was shown as the child's. One
     section per child, its question when it asked one, as for a card.
+
+    ``cards_found`` says the conversation's session filed Kanban cards, which
+    on this route only a child addressed to the platform agent can have done.
+    (A child the door named no addressee for is taken as one.)
+    Such a child ended its turn on an acknowledgement and its cards carry the
+    answer, so its result is left in the turn's text where the room showed
+    it, as the platform door leaves its own turn's acknowledgement ahead of
+    the card results, and is not folded as a delivered result: a check that
+    grades every delivered result (``answer_first``) would otherwise grade
+    the acknowledgement. Its question, when it asked one, is still folded. A
+    platform child that answered in its own turn while another filed the
+    cards can't be told apart from here, and is left in the text too.
 
     The second value is the positions, in ``fold.shown_posts``, of each
     folded child's posts, which the caller takes out of the turn's text
@@ -1610,6 +1629,8 @@ def _session_child_fold(fold: inject.Fold) -> tuple[list[str], set[int]]:
         if child.question and (run := _posted_run(posts, _ASK_MARK + child.question, lifted)):
             sections.append(_QUESTION_SECTION.format(tid=child.task_id, text=child.question))
             lifted.update(run)
+        elif cards_found and not _profile_child(child):
+            continue
         elif (
             child.state == inject.STATE_COMPLETED
             and child.result
@@ -1618,6 +1639,26 @@ def _session_child_fold(fold: inject.Fold) -> tuple[list[str], set[int]]:
             sections.append(_RESULT_SECTION.format(tid=child.task_id, text=child.result))
             lifted.update(run)
     return sections, lifted
+
+
+def _only_profile_children(fold: inject.Fold) -> bool:
+    """Whether a session-routed turn delegated, and only to profiles.
+
+    A profile's child runs in a pod of its own, not in the conversation's
+    Hermes session, so such a turn has no card there to wait on. A child
+    whose addressee the door did not report might be the platform agent's,
+    and a turn with no child listed is not this case.
+    """
+    if fold.route != inject.ROUTE_SESSION or not fold.children:
+        return False
+    return all(_profile_child(child) for child in fold.children)
+
+
+def _profile_child(child: inject.ProbeChild) -> bool:
+    """Whether ``child`` is known to be a profile's: the door named its
+    addressee, and it is not the platform agent. One the door named nobody
+    for might be the platform agent's."""
+    return bool(child.addressee) and child.addressee != _PLATFORM_ADDRESSEE
 
 
 def _posted_run(posts: list[str], text: str, taken: set[int] = frozenset()) -> range:
@@ -3362,6 +3403,14 @@ _KNOWN_DIRECTIVES = (
     burst_reads.DIRECTIVE,
     planted_report.DIRECTIVE,
 )
+# Directives this harness once acted on and no longer does, each with what the
+# case should say instead: still refused as unknown, but with a reason that
+# names the retirement rather than a grader older than the case.
+_RETIRED_DIRECTIVES = {
+    "[bench:reply-under-relayed-report]": (
+        f"retired (#8000); move the case to {planted_report.DIRECTIVE}, which plants the report it replies under"
+    ),
+}
 
 
 def _inject_door_access() -> tuple[str, str, Callable[..., None]]:
@@ -4204,7 +4253,7 @@ def _slack_report(posts: list[dict[str, Any]]) -> str:
     ack, cards = slack.split_thread(posts)
     sections = [
         (_QUESTION_SECTION if slack.has_buttons(p) else _RESULT_SECTION).format(
-            tid=slack.post_id(p), text=p.get("text", "")
+            tid=slack.post_id(p), text=slack.card_post_text(p)
         )
         for p in cards
     ]
@@ -4507,6 +4556,13 @@ class KubeAgentsHarness(AgentHarness):
         if replay is not None:
             return self._execute_card_wake(replay, workspace_path)
         unknown = _unknown_directive(prompt)
+        retired = next((d for d in _RETIRED_DIRECTIVES if unknown.startswith(d)), "") if unknown else ""
+        if retired:
+            # Infrastructure, never sent to the agent, as any unknown directive. Matched
+            # as a prefix, so fields glued onto the directive's line still name it.
+            return _infra_failure(
+                f"the prompt opens with {retired!r}, a bench directive {_RETIRED_DIRECTIVES[retired]}"
+            )
         if unknown:
             # Sent on, the directive would reach the agent as part of an
             # ordinary ask and the case would be graded on a run that never
@@ -6649,29 +6705,50 @@ class KubeAgentsHarness(AgentHarness):
             # executor), falls through to the wait below.
             # A session-routed turn delegates through child tasks, which the
             # door's chain read lists; their sections are folded from that,
-            # only where the room showed them, and there are no cards to wait
-            # on (#8119). A door older than the list reports none, and the
-            # turn falls through as before.
-            sections, lifted = _session_child_fold(exchange.fold)
-            if sections:
-                posts = exchange.fold.shown_posts
-                result.output = _fold_sections(_lift_posts(result.output, posts, lifted), sections)
-                final = str(result.metadata.get("final_message") or "")
-                result.metadata["final_message"] = _fold_sections(_lift_posts(final, posts, lifted), sections)
-                return result
+            # only where the room showed them (#8119). The session itself
+            # files no card, but a child addressed to the platform agent can:
+            # it files its cards and ends its turn on an acknowledgement, the
+            # session answers that the work is still running, and its task
+            # goes terminal with the cards still moving (#6539). The child
+            # ran under the conversation's contextId, so its cards are in the
+            # same Hermes session the platform door's turn would have filed
+            # them in, and the wait below finds them there. When it does, the
+            # fold leaves that child's acknowledgement in the turn's text and
+            # the cards' results are the delivered ones, as on the platform
+            # door. A turn whose children filed none is graded on the fold
+            # alone, with no status turn, as before; one whose children all
+            # went to profiles can have filed none, and the store is not read
+            # for it. A door older than the list reports no child, and the
+            # turn falls through.
+            folds: list[list[str]] = []
+
+            def _fold_children(cards_found: bool) -> None:
+                sections, lifted = _session_child_fold(exchange.fold, cards_found=cards_found)
+                if sections:
+                    posts = exchange.fold.shown_posts
+                    result.output = _fold_sections(_lift_posts(result.output, posts, lifted), sections)
+                    final = str(result.metadata.get("final_message") or "")
+                    result.metadata["final_message"] = _fold_sections(_lift_posts(final, posts, lifted), sections)
+                folds.append(sections)
+
             context_id = exchange.probe.context_id if exchange.probe else ""
             session_id = board.api_session_id(context_id) if context_id else ""
-            if session_id:
+            covered = False
+            if session_id and not _only_profile_children(exchange.fold):
                 try:
-                    if self._await_delegated_cards(
+                    covered = self._await_delegated_cards(
                         result,
                         session_id,
                         delegation_timeout=delegation_timeout,
                         poll_interval=poll_interval,
-                    ):
-                        return result
+                        on_cards=lambda: _fold_children(cards_found=True),
+                    )
                 except _DelegationTransportExhausted as exc:
                     return _infra_failure(str(exc))
+            if not folds:
+                _fold_children(cards_found=False)
+            if folds[0] or covered:
+                return result
             turns = 0
 
             def _status_turn(poll: str, turn_timeout: float) -> tuple[AgentResult, str]:
@@ -6874,8 +6951,13 @@ class KubeAgentsHarness(AgentHarness):
         *,
         delegation_timeout: float,
         poll_interval: float,
+        on_cards: Callable[[], None] | None = None,
     ) -> bool:
         """Wait off the board for the cards ``session_id`` filed; ``False`` if it filed none.
+
+        ``on_cards`` is called once, when the first read finds a card and
+        before anything is changed on ``result``: the session door folds its
+        child sections there, knowing the cards exist.
 
         The inject transport's wait under the bridge's api executor. The
         delegating turn's ``kanban_create`` results are in the session's own
@@ -6890,8 +6972,10 @@ class KubeAgentsHarness(AgentHarness):
         ``final_message`` and everything after are what the other waits
         produce. A card still moving at the ceiling is read back with nothing:
         it delivers no text, is recorded at the ceiling, and is only archived
-        and purged. Like the other waits this one follows the cards the front
-        agent filed, not their workers' children (:mod:`worker_trajectory`
+        and purged. Like the other waits this one follows the cards filed in
+        the conversation's session (by the front agent, or on the session
+        front door by a child addressed to the platform agent), not their
+        workers' children (:mod:`worker_trajectory`
         reads those), caps them pending-first (:func:`_pending_first`) at
         :data:`_MAX_AWAITED_TASKS`, and lets a card the session files later
         join the wait. A card the board has no row for on
@@ -6904,9 +6988,10 @@ class KubeAgentsHarness(AgentHarness):
         running. Returns ``False``, having changed nothing else, when the store
         holds no card for the session -- an install whose turns do not run
         there, or a turn that did not delegate -- and the caller waits the way
-        it always has. A first read that never succeeds falls back the same
-        way, with a line on ``errors`` saying a delegated answer may be graded
-        on the acknowledgement: ``errors`` is kept in the record, ``metadata``
+        it always has (after a session-door fold there is no other wait, and
+        the caller grades the fold alone). A first read that never succeeds
+        returns the same way, with a line on ``errors`` saying a delegated
+        answer may be graded on the acknowledgement: ``errors`` is kept in the record, ``metadata``
         is not. After the first read, the same exhaustion makes the run
         infrastructure, as a status turn's transport failures do.
 
@@ -6947,6 +7032,8 @@ class KubeAgentsHarness(AgentHarness):
             why = "is not in the store" if not read.session_found else "filed no card"
             _log.info("session %s %s; waiting on the trajectory's cards instead", session_id, why)
             return False
+        if on_cards is not None:
+            on_cards()
         result.metadata["delegated_cards_source"] = f"{read.source} ({session_id})"
         if read.total > len(read.card_ids):
             result.errors.append(

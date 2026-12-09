@@ -494,7 +494,7 @@ published; its `required_patterns` and `forbidden_patterns` are regular expressi
 the text its phrases read under the same `scope`, without regard to case and with its line breaks
 kept, for a claim no substring binds, such as a check, a cluster and a severity on one findings row;
 `{cluster:<slot>}` is not expanded there and is refused), `forge_issue_state` (the state, labels and in-run comments of the issue the reply
-names, read from the forge), `pull_request_opened` (the remediation pull request the run opened,
+names, read from the forge), `planted_pull_cited` (the final message cites, by URL or `owner/repo#N`, the pull request the case's stack recorded under `cited` in its runner-side `state_file`, and none recorded under `forbidden`; a missing record is `status: "error"`), `pull_request_opened` (the remediation pull request the run opened,
 resolved through GitHub and required to be this run's rather than an earlier
 repetition's, unless the case sets `accepts_stream_pull_request` and runs on an audit stream, which also admits one an earlier run on its audit stream opened in the job's GitOps repository on that audit's remediation branch; `unchanged_paths` also fails one whose diff changes a listed path, `changed_paths_only` fails one whose diff changes any path matching none of its listed globs, `removed_paths` one that does not delete every listed path, and `content` asserts over the YAML or text in the files it adds, including whether an added PodDisruptionBudget lets the planted workload drain), `github_writes` (every pull request or branch under the agent's
 prefix written to the case's GitOps repository since the repetition started that
@@ -530,7 +530,7 @@ error on the api transport, so a case using it runs over the inject transport or
 and a bound is an error on a gateway older than `childCount`), `reply_chat` (the kube-agents.chat/v1 message the delivered answer was laid out with,
 which the inject door records as a chat entry tagged with the task it answers, ahead of the answer's text posts: `headline`, that it
 has one; `next_step`, exactly one `next: true` choice; `min_choices`, at least that many other
-choices; `max_option_words`, that no other choice runs past that many words; an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
+choices; `max_option_words`, that no other choice runs past that many words; `any_of_patterns`, at least one regular expression matches the message's words (every text it carries, normalized as `report_contains` normalizes its patterns' text, searched without regard to case), `forbidden_patterns`, none does; `headline_sentence`, that the headline is a whole sentence: the answer's first sentence as written, read with the Hermes Slack presenter's own split (`bench/kube_agents_bench/presenter.py`) and not cut, ends on `.`, `!` or `?` and holds at least four words, and the check errors when the recorded answer text does not give the chat message's headline, or when the presenter can't be loaded (a change to the split rules themselves therefore reads as an error on it, since the grader's presenter is the merge target's); it also fails a first sentence that ends on an abbreviation or trails off, but not yet one that opens on a label and then goes on (#8207); an answer posted as text alone fails, and the check errors on the api transport and on an answer the door rebuilt after a restart, which keeps no chat entry),
 `worker_budget` (the turn budget a delegated worker ran under,
 read from two records: Hermes' one-shot checkpoint notice, `You have used N of M iterations`,
 which a kanban worker gets in its newest tool result at 90% of a finite cap and the worker
@@ -714,8 +714,7 @@ written against the rendering can miss that card's command behind a `cd … &&` 
 line, and a capture gap on that card does not change the result (#3406). `worker_agents` reads only which profile made the workers' tagged entries, and the
 judged metrics receive those entries as the execution trace. `delegated_to` reads only whom the
 delegating turn's chain delegated to, by profile name, and how many times, from the inject read
-route's `childAddressees` and `childCount`, or for a door ask the ended A2A door task's. `reply_chat` reads only the answer's chat message as the inject door
-recorded it, never its words.
+route's `childAddressees` and `childCount`, or for a door ask the ended A2A door task's. `reply_chat` reads only the answer's chat message as the inject door recorded it, never the delivered card results `report_contains` reads with it.
 
 Every one fails closed. A check that cannot observe its subject returns `status: "error"`,
 never a pass and never a fail, and an errored check drops `VerificationCoverage` below

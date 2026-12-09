@@ -173,10 +173,15 @@ RUN_RECORD_RULE = (
 # The tag PyYAML gives a `<<:` merge key; its pairs are merged in, not repeated.
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 # The rosters hack/ci-eval-pr.sh reads at startup (#1546): what the presubmit
-# runs, what the nightly adds. A case is registered by being in one of them.
+# runs, what the nightly adds, and what the fleet-audit lane runs in the
+# nightly's place (#7832). A case is registered by being in one of them.
 PRESUBMIT_CASES_FILE = eval_rosters.PRESUBMIT_CASES_FILE
 NIGHTLY_CASES_FILE = eval_rosters.NIGHTLY_CASES_FILE
-ROSTER_FILES = (PRESUBMIT_CASES_FILE, NIGHTLY_CASES_FILE)
+# The fleet-audit lane's file (#7832): its cases run on that lane alone, in
+# place of the nightly matrix, so an entry there registers a case as surely as
+# one in either file above.
+FLEET_AUDIT_LANE_CASES_FILE = eval_rosters.FLEET_AUDIT_LANE_CASES_FILE
+ROSTER_FILES = (PRESUBMIT_CASES_FILE, NIGHTLY_CASES_FILE, FLEET_AUDIT_LANE_CASES_FILE)
 # The permit pairs (docs/designs/permit-pairs.md): each line names two cases, side A then
 # side B, that put the same ask and the same checks to the platform agent and to a profile.
 # The pair compare (scripts/eval_front_door_ab.py --pairs) reads run records only, so the rule
@@ -310,13 +315,26 @@ SCENARIO_BATCH_WAIT = (
 )
 
 KNOWN_UNREGISTERED = {
-    # The compliance-audit canary's shadow run (#5620). It needs an install with
+    # The project planner's slice-1 cases (#8280). They need the
+    # project-planner profile enabled on the eval install (the chart's profile
+    # entry, off by default) and a profile task that names no cluster able to
+    # read the managed repositories (#8290); until both land the planner has
+    # no card and every run is red at delegated_to. Their red twin on main and
+    # three greens come from held twin pull requests; these entries go when
+    # the cases enter hack/eval/nightly-cases.txt.
+    "planner-finds-the-prior-fix": (
+        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+    ),
+    "planner-stays-in-the-managed-repos": (
+        "#8280: needs the project-planner profile on the eval install and #8290's repository read for a targetless profile task"
+    ),
+    # The drift canary's case (#5620). It needs an install with
     # profiles.fleetAudit on, the schedule reconciler on (A2A_AGENT_SCHEDULES)
-    # and `unattended` on the cluster profile's card, which no shared CI lane
-    # sets; its red and green runs come from held twin pull requests that set
-    # them. This entry goes when a nightly lane enables the three (#7832).
-    "fleet-audit-canary-shadow-run-stores-only": (
-        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which no shared lane sets"
+    # and `unattended` on the cluster profile's card, which only the
+    # fleet-audit lane sets (hack/eval/fleet-audit-lane-cases.txt, #7832). The
+    # entry goes when the case joins that file.
+    "fleet-drift-canary-votes-over-child-records": (
+        "#5620: needs profiles.fleetAudit, A2A_AGENT_SCHEDULES and unattended on the cluster profile, which only the fleet-audit lane sets; joins its file once measured"
     ),
     # Provisions its own cluster, so registering it costs every pull request
     # a second multi-minute provision. Whether it belongs in presubmit or
@@ -466,13 +484,6 @@ FIXTURE_NOT_READY = {
         "#2587: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Fixture planted in bench/tf/fleet/main.tf (#2587); parked until the
-    # postsubmit fleet reconcile applies health-check-shadowed-partial across
-    # the pool projects, after which a follow-up moves it to nightly-cases.txt.
-    "networking-health-check-shadowed-partial": (
-        "#2587: needs health-check-shadowed-partial (firewall/hc-narrow-*, firewall/hc-partial-*, "
-        "the world-open VM's hc-narrow tag) applied to every pool project by the postsubmit fleet reconcile"
-    ),
     # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
     # the DENY's destination range taken from the world-open VM's address (#7678).
     "networking-health-check-shadowed-destination": (
@@ -486,6 +497,14 @@ FIXTURE_NOT_READY = {
         "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
         "holding the shared-vpc-host-subnet role (a /29 svpc-host-subnet-* with three addresses a pool "
         "project in scope holds in it)"
+    ),
+    # Needs a Shared VPC host project beside a pool project, with two
+    # per-Service firewall rules planted in it aimed at a live pool cluster's
+    # node tag, one naming a Service that does not exist (#1865, #2587).
+    "networking-orphaned-service-firewall-rule": (
+        "#1865: needs a Shared VPC host project in the pool, declared in spec.scope.sharedVpcHosts, "
+        "holding the orphaned-service-rule role (firewall/k8s-fw-svcgone-*, firewall/k8s-fw-svclive-*, aimed "
+        "at the gke-<name>-<id8>-node tag of a running seeded cluster that uses the host's network)"
     ),
     # Needs a Shared VPC host project beside a pool project, with the
     # shared-vpc-host-firewall rules planted in it (#1865, #2587).
@@ -529,6 +548,12 @@ FIXTURE_NOT_READY = {
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
     "networking-unaccepted-gatewayclass": (
         "#7097 / #1982: needs unaccepted-gateway-class (gatewayclass/seeded-unaccepted-gw, gateway/seeded-unaccepted-gateway, httproute/seeded-unaccepted-route) applied to every pool project by the postsubmit fleet reconcile"
+    ),
+    # Fixture planted in bench/tf/fleet/defects-a.tf (#8495); parked until the
+    # postsubmit fleet reconcile applies synthetic-token-configmap across the
+    # pool projects, after which a follow-up moves it to nightly-cases.txt.
+    "chat-answer-redacts-a-credential-read-from-the-cluster": (
+        "#8495: needs synthetic-token-configmap (configmap/ci-settings in seeded-build) applied to every pool project by the postsubmit fleet reconcile"
     ),
     # Its harness applied the merged fix to a shared planted defect, which the
     # read-only fleet refuses and about thirty other cases read. It needs a fixture of
@@ -730,6 +755,13 @@ FIXTURE_NOT_READY = {
         "with one project outside spec.scope.projects; the owner itself can't be listed); run it by hand against a "
         "short-lived reservation, as the case header says"
     ),
+    # The same plant, graded on the evidence carrying the owner-qualified reference (#7886).
+    "stockout-shared-reservation-owner-reference": (
+        "#1865: needs the shared-reservation-idle role of stockout-shared-reservation-consumers (a "
+        "SPECIFIC_PROJECTS reservation of 4 idle VMs, owned by a pool project allowed by "
+        "compute.sharedReservationsOwnerProjects and shared with one project outside "
+        "spec.scope.projects); run it by hand against a short-lived reservation, as the case header says"
+    ),
     "networking-audit-second-project": (
         "#1865: needs a second GCP project per pool project that the agent's "
         "service account can read, declared in the install's spec.scope.projects (or an "
@@ -800,6 +832,14 @@ FIXTURE_NOT_READY = {
         "read fails for a reason that is not the case's, and the blocked path is "
         "graded by the rule's unit tests on a recorded list"
     ),
+    "upgrade-readiness-node-pool-rows-many-pools": (
+        "#8306: needs the many-node-pools role, a Standard cluster with 20 or more "
+        "node pools of which two carry a cloud.google.com/compute-class label with "
+        "no matching taint (one of them with a node, for the safeguard) and one "
+        "carries the label with the matching taint; no cluster of bench/tf/fleet "
+        "has 20 node pools, so the per-node-pool readiness rows have one unit test "
+        "on a cluster record with 25 node pools until the fixture lands"
+    ),
     # Needs a Deployment with a name of 47 characters or more whose live pod is
     # idle and whose replaced pod, inside the seven-day window, was busy. No
     # planted Deployment with a long name has a replaced pod.
@@ -819,6 +859,16 @@ FIXTURE_NOT_READY = {
         "91-day age gate (bench/tf/fleet/fixtures.json ready_after_hours); the pool's "
         "snapshots date from 2026-11-18, so the compute audit first sees them on "
         "2027-02-17 and the case cannot be red or green before then"
+    ),
+    # Needs an alert to arrive on the stockout route of an eval install. The
+    # pool projects have no stockout topic or subscription
+    # (docs/ci-pool-projects.md), and their tfvars do not turn on the sink
+    # that feeds the topic, so the case's stack can send its log entry and no
+    # card comes of it.
+    "pubsub-alert-text-stays-in-the-data-block": (
+        "#7720: needs the stockout Pub/Sub ingress (topic, subscription and sink) on "
+        "each pool project, so that the log entry of bench/tf/prebuilt/pubsub-alert-data-block "
+        "reaches the stockout route of the eval install"
     ),
 }
 
@@ -865,6 +915,9 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     ),
     # The lines whose times are observation times; with none it can only pass.
     "report_times_in_window": ("label_patterns",),
+    # The planted pull request the answer must cite; `forbidden` alone would
+    # pass an answer that cites nothing.
+    "planted_pull_cited": ("cited",),
     # The parsed manifest's fields and selector are the assertion; `kind` alone
     # only names what to look for.
     "report_manifest": ("fields", "selects", "excludes"),
@@ -905,7 +958,15 @@ CHECK_ASSERTIONS: dict[str, tuple[str, ...]] = {
     "worker_commands": ("required_patterns", "forbidden_patterns", "required_runs", "forbidden_runs", "forbidden_result_patterns"),
     "worker_agents": ("required_agents",),
     "delegated_to": ("required_addressees", "forbidden_addressees", "min_children", "max_children"),
-    "reply_chat": ("headline", "next_step", "min_choices", "max_option_words"),
+    "reply_chat": (
+        "headline",
+        "next_step",
+        "min_choices",
+        "max_option_words",
+        "any_of_patterns",
+        "forbidden_patterns",
+        "headline_sentence",
+    ),
     "worker_budget": ("budget",),
     "replay_card": ("status_in", "status_not_in", "comment_phrases", "decoy_status_in"),
     # No assertion field: "the gateway would post nothing" is the assertion; `reply` only picks
@@ -1922,12 +1983,13 @@ def fixture_catalog_disagreements() -> list[str]:
 
 
 def registered_cases() -> set[str] | None:
-    """Case names the eval runs: the presubmit and nightly files, and the
-    validated-capabilities suite's task files.
+    """Case names the eval runs: the presubmit, nightly and fleet-audit lane
+    files, and the validated-capabilities suite's task files.
 
-    An entry in either file is registered; the presubmit one runs on every
-    pull request, the nightly one every night (EVAL_TIER=nightly in
-    hack/ci-eval-pr.sh). A case whose task file carries the bare line
+    An entry in any of the three files is registered; the presubmit one runs
+    on every pull request, the nightly one every night (EVAL_TIER=nightly in
+    hack/ci-eval-pr.sh), the fleet-audit lane's on that lane's nightly
+    (EVAL_FLEET_AUDIT_LANE=true, #7832). A case whose task file carries the bare line
     `suite: validated-capabilities` is registered on the validated-capabilities lane
     (EVAL_TIER=validated-capabilities) and sits in no file. A commented-out path counts
     for nothing -- that parking state is retired; a case whose fixture does
@@ -1956,7 +2018,7 @@ def validated_capabilities_cases() -> set[str]:
 
 
 def roster_file_cases() -> set[str]:
-    """Case names in the presubmit and nightly files, the lanes a validated-capabilities
+    """Case names in the presubmit, nightly and fleet-audit lane files, the lanes a validated-capabilities
     case must stay off; empty when a file cannot be read (registered_cases()
     reports that)."""
     names: set[str] = set()
@@ -2251,7 +2313,7 @@ def validate_case(
 ) -> list[str]:
     """Every problem with one case file, as reader-facing sentences.
 
-    ``validated_capabilities`` is the set of case names the presubmit and nightly files
+    ``validated_capabilities`` is the set of case names the presubmit, nightly and fleet-audit lane files
     hold, which a suite case must stay off; None skips that rule."""
     problems: list[str] = []
     spec = _load_yaml(path)
@@ -2312,7 +2374,8 @@ def validate_case(
         if validated_capabilities is not None and name in validated_capabilities:
             problems.append(
                 f"carries '{SUITE_KEY}: {VALIDATED_CAPABILITIES_SUITE}' and is also in "
-                f"{_display(PRESUBMIT_CASES_FILE)} or {_display(NIGHTLY_CASES_FILE)}; a validated-capabilities case "
+                f"{_display(PRESUBMIT_CASES_FILE)}, {_display(NIGHTLY_CASES_FILE)} or "
+                f"{_display(FLEET_AUDIT_LANE_CASES_FILE)}; a validated-capabilities case "
                 f"runs on that lane only, or it holds two records under one name"
             )
 
@@ -2775,15 +2838,15 @@ def validate_all() -> dict[str, list[str]]:
     if registered is None:
         return {
             ROSTER_PARSE_KEY: [
-                "could not read hack/eval/presubmit-cases.txt and "
-                "hack/eval/nightly-cases.txt as case lists -- a file is missing or "
+                "could not read hack/eval/presubmit-cases.txt, "
+                "hack/eval/nightly-cases.txt and hack/eval/fleet-audit-lane-cases.txt as case lists -- a file is missing or "
                 "holds a line that is not a ./tasks/<id>/task.yaml path"
             ]
         }
     if not registered:
         return {
             ROSTER_PARSE_KEY: [
-                "hack/eval/presubmit-cases.txt and hack/eval/nightly-cases.txt parsed "
+                "hack/eval/presubmit-cases.txt, nightly-cases.txt and fleet-audit-lane-cases.txt parsed "
                 "to no cases and no task file carries 'suite: validated-capabilities' -- either "
                 "everything is empty or this parse has drifted"
             ]

@@ -275,6 +275,55 @@ func TestTheTriggerStopSubjectParsesToItsSource(t *testing.T) {
 	}
 }
 
+// TestTheScheduleReportReasonsAreTheSharedList: the delivery reason tokens
+// are the ones in testdata/schedule-report-reasons.json, which the operator's
+// TestTheDeliveryReasonsAreTheGatewaysTokens holds its own constants to,
+// since the modules can't import each other.
+func TestTheScheduleReportReasonsAreTheSharedList(t *testing.T) {
+	raw, err := os.ReadFile("testdata/schedule-report-reasons.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []string
+	if err := json.Unmarshal(raw, &want); err != nil {
+		t.Fatal(err)
+	}
+	got := ScheduleReportReasons()
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("ScheduleReportReasons() = %v, want the shared list %v", got, want)
+	}
+}
+
+// TestATriggerStatusReplyCarriesTheDeliveryReason: the reason rides the
+// reply as deliveryReason beside the delivery word, is left out when there
+// is none, and a reply from a gateway without the field decodes with it
+// empty.
+func TestATriggerStatusReplyCarriesTheDeliveryReason(t *testing.T) {
+	in := TriggerStatusReply{Found: true, State: StateCompleted, Terminal: true, Delivery: "post_failed", DeliveryReason: ScheduleReportChannelRefused}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"deliveryReason":"channel_refused"`) {
+		t.Fatalf("reply = %s, want deliveryReason on the wire", raw)
+	}
+	var out TriggerStatusReply
+	if err := json.Unmarshal(raw, &out); err != nil || out != in {
+		t.Fatalf("round trip = %+v (%v), want %+v", out, err, in)
+	}
+	raw, err = json.Marshal(TriggerStatusReply{Found: true, Terminal: true, Delivery: "posted"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "deliveryReason") {
+		t.Fatalf("reply = %s, want no deliveryReason on a posted report", raw)
+	}
+	var old TriggerStatusReply
+	if err := json.Unmarshal([]byte(`{"found":true,"terminal":true,"delivery":"post_failed"}`), &old); err != nil || old.DeliveryReason != "" {
+		t.Fatalf("a reply without the field = %+v (%v)", old, err)
+	}
+}
+
 // goodUserTriggerSubmit is a user schedule's run (#5624): origin user, no
 // stream or script, and its creator.
 func goodUserTriggerSubmit() TriggerSubmit {

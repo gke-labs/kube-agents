@@ -1,5 +1,5 @@
 {
-  "version": "0393e7baca846863",
+  "version": "88a144043ab586b3",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -167,6 +167,7 @@
           "$KV.cap.root.*",
           "chat.board",
           "a2a.trigger.reply.>",
+          "chat.incident",
           "credential.session.turnend",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
@@ -214,6 +215,7 @@
           "a2a.trigger.*.submit",
           "a2a.trigger.*.status",
           "a2a.trigger.*.stop",
+          "chat.incident.reply.gateway.>",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [

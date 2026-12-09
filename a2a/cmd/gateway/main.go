@@ -27,6 +27,7 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/gateway"
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
 
@@ -322,6 +323,7 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 	armResolvedScope(cfg, gw, log)
+	armScheduleCheck(ctx, cfg, gw, log)
 	// lead is all of the gateway's work: the chat.notify routes and Run.
 	// Under the election it runs only while this replica holds the lease.
 	lead := func(ctx context.Context, opts gateway.RunOptions) error {
@@ -575,6 +577,29 @@ func armResolvedScope(cfg *gateway.Config, gw *gateway.Gateway, log *slog.Logger
 	}
 	gw.SetResolvedScope(cs, cfg.Namespace, cfg.ResolvedScopeConfigMap)
 	log.Info("resolved scope armed", "configmap", cfg.ResolvedScopeConfigMap)
+}
+
+// armScheduleCheck starts the AgentSchedule watch the schedule check reads
+// (Config.ScheduleCheck), on every replica, so a new leader's cache is
+// already warm. With the check on and no watch (no in-cluster config, no
+// client), every schedule submission is answered unavailable: the check
+// fails closed, never open.
+func armScheduleCheck(ctx context.Context, cfg *gateway.Config, gw *gateway.Gateway, log *slog.Logger) {
+	if !cfg.ScheduleCheck {
+		return
+	}
+	rc, err := gateway.InClusterRESTConfig()
+	if err != nil {
+		log.Error("schedule check has no watch: no in-cluster config; schedule submissions are answered unavailable", "err", err)
+		return
+	}
+	dc, err := dynamic.NewForConfig(rc)
+	if err != nil {
+		log.Error("schedule check has no watch: no Kubernetes client; schedule submissions are answered unavailable", "err", err)
+		return
+	}
+	gw.SetScheduleSource(ctx, dc, cfg.Namespace)
+	log.Info("schedule check armed", "namespace", cfg.Namespace)
 }
 
 // armHomeLearn lets a Slack or Google Chat backend learn its home channel

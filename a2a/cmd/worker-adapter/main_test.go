@@ -443,13 +443,6 @@ func TestAProfileWorkerKeepsTheDelegateSocketOnlyWhenItsProfileDelegates(t *test
 			if (got.DelegateSocket != "") != tc.want {
 				t.Fatalf("delegate socket = %q, want one: %v", got.DelegateSocket, tc.want)
 			}
-			d := workeradapter.ProfileDelegate("/self", got.DelegateSocket)
-			if (d.Command != "") != tc.want {
-				t.Fatalf("persona delegate server = %+v, want one: %v", d, tc.want)
-			}
-			if tc.want && (d.Tool != workeradapter.DelegateToolName || d.Env[workeradapter.EnvDelegateSocket] != got.DelegateSocket) {
-				t.Fatalf("persona delegate server = %+v", d)
-			}
 			if !reflect.DeepEqual(got.HarnessCommand, profileHarnessCommand()) || got.HarnessCommandNoDelegate != nil {
 				t.Errorf("profile mode argv = %q / %q", got.HarnessCommand, got.HarnessCommandNoDelegate)
 			}
@@ -617,9 +610,11 @@ func TestAWarmSessionPodStartsWithNoTaskID(t *testing.T) {
 }
 
 // A session pod with a turn credential places its active-skill file beside
-// TurnCredentialFile (on the task-token tmpfs outside /scratch, so the model's
-// Write tool cannot spoof it). Without TurnCredentialFile no file is configured,
-// and profileModeConfig clears it so profile workers bind beside TaskTokenFile.
+// TurnCredentialFile (on the task-token tmpfs off /scratch; tool children share
+// the pod UID and inherit CREDENTIAL_PROXY_ACTIVE_SKILL_FILE, so spoofing is
+// possible and harmless because attribution is metrics-only). Without
+// TurnCredentialFile no file is configured, and profileModeConfig clears it so
+// profile workers bind beside TaskTokenFile.
 func TestSessionActiveSkillFileFollowsTurnCredential(t *testing.T) {
 	if got := sessionActiveSkillFile(""); got != "" {
 		t.Fatalf("empty TurnCredentialFile gave %q, want empty", got)

@@ -683,6 +683,37 @@ NO_CLUSTER_QUOTA_REASON = (
     "project {project!r} holds no cluster, so there is no region whose quota a cluster "
     "could exhaust"
 )
+# `regions describe` lists no `<FAMILY>_CPUS` metric for N4, C4, N4D, C4D and
+# the other newer families. Their limits are in Service Usage's
+# `cpus_per_vm_family` metric, which carries no usage, so §3.7's usage ratio
+# cannot be taken for them. Noted, because a region with no such metric would
+# otherwise read as a region with headroom.
+FAMILY_QUOTA_UNMEASURED_NOTE = (
+    "quota-exhaustion-risk did not measure the per-family CPU quota of {families} in {region}: "
+    "`gcloud compute regions describe` lists no {metrics} metric there, and the Service Usage "
+    "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage"
+)
+FAMILY_LIST_SEPARATOR = ", "
+# The `vm_family` buckets Service Usage's `cpus_per_vm_family` metric carries,
+# lower case as `_pool_family` spells them: read live on two projects on
+# 2026-12-07 (`gcloud alpha services quota list --service=compute.googleapis.com
+# --filter=metric=compute.googleapis.com/cpus_per_vm_family`). Only these are
+# noted: a family with no bucket there (Autopilot's `ek`, the GPU-bound
+# g2/a3/a4/g4, the TPU hosts) has no per-family CPU limit to measure. A family
+# Google adds later is missed until it is listed here, which errs towards
+# saying nothing rather than a false note.
+PER_FAMILY_CPU_QUOTA_FAMILIES = frozenset(
+    {
+        "c3a", "c3d", "c4", "c4a", "c4d", "c4n", "e4", "e4a", "h3", "h4d", "m4", "n4", "n4a",
+        "n4d", "n5d", "u4c", "u4p", "u4s", "x4", "x5", "z3", "z4d", "z4m",
+    }
+)
+# A target's non-gap collector note (`findings-document.md`, `notes`).
+NOTES_KEY = "notes"
+# The fields `pool_families_by_region` reads off a discovery listing.
+CLUSTER_LOCATION_FIELD = "location"
+POOL_CONFIG_FIELD = "config"
+POOL_MACHINE_TYPE_FIELD = "machineType"
 NOTHING_COLLECTED_ERROR = (
     "nothing collected: none of the {count} project(s) in scope yielded a target -- each failed "
     "its cluster listing, went unread past the deadline, reached none of its clusters, or has "
@@ -896,6 +927,15 @@ SHARED_CONSUMERS_REJECTED = (
 SHARED_WITH_ORGANIZATION = (
     "shareType=ORGANIZATION: any project in the organization can consume it, and the API lists no consumer projects for this share type"
 )
+# The clause that follows the idle count of a flagged shared reservation's
+# excerpt, ahead of its consumers, when a project besides the owner may
+# consume it. A node pool or ComputeClass in another project cannot find it
+# by its bare name: GKE's node pool takes
+# `--reservation=projects/<owner>/reservations/<name>` and a ComputeClass's
+# `reservations.specific[]` entry takes `name` plus `project` ("To use a shared
+# reservation from a different project, this field is required"), so the
+# excerpt names it by this reference.
+SHARED_RESERVATION_REFERENCE = "a project besides the owner may consume it as projects/{owner}/reservations/{name}"
 MISSING_RESERVATION_SEVERITY = "critical"
 MISSING_RESERVATION_IMPACT = (
     "This node pool can consume only the named reservation, and that reservation does not exist in any of the "
@@ -1195,6 +1235,9 @@ machine_type_vcpus = collector_run.machine_type_vcpus
 format_quota_number = collector_run._format_quota_number
 select_cpu_quota_metric = collector_run._select_cpu_quota_metric
 select_quota_metric = collector_run._select_quota_metric
+LISTED_NODE_POOLS_KEY = collector_run.LISTED_NODE_POOLS_KEY
+FAMILY_CPU_QUOTA_SUFFIX = collector_run.FAMILY_CPU_QUOTA_SUFFIX
+REGION_QUOTA_METRIC_KEY = collector_run.REGION_QUOTA_METRIC_KEY
 # Regional GPU quota metrics reported by `gcloud compute regions describe`
 # (extends the shared table in `collector_run.GPU_QUOTA_METRICS`).
 DR_ACCELERATOR_QUOTA_METRICS = {
@@ -3448,14 +3491,20 @@ def shared_reservation_clause(reservation: dict, scope_projects: frozenset[str] 
 
 
 def check_reservation(
-    reservation: dict, scope_projects: frozenset[str] | None = None, scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None
+    reservation: dict,
+    scope_projects: frozenset[str] | None = None,
+    scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None,
+    owner: str | None = None,
 ) -> dict | None:
     """§3.10(c): a reservation at most half used with at least
     `RESERVATION_IDLE_MIN_INSTANCES` idle. A shared one's excerpt also names
     who may consume it (`shared_reservation_clause`), split against
     `scope_projects`, the install's declared scope, when the run has one.
     `scope_numbers` is called only for a flagged reservation with a numeric
-    consumer to match; the hit then carries `NUMBERS_READ_KEY`."""
+    consumer to match; the hit then carries `NUMBERS_READ_KEY`. `owner` is
+    the project whose `reservations list` holds it: when a project besides
+    the owner may consume it, the excerpt carries the reference that
+    project uses (`SHARED_RESERVATION_REFERENCE`) after the idle count."""
     specific = reservation.get("specificReservation") or {}
     # `inUseCount` defaults to 0 rather than to "unknown": proto3 JSON omits a
     # zero int64, so the reservation nothing is consuming -- the one §3.10(c)
@@ -3475,6 +3524,12 @@ def check_reservation(
         excerpt = f"inUseCount={in_use}/{count} ({ratio * 100:.0f}% used, {count - in_use} idle)"
         wanted = _needs_scope_numbers(reservation, scope_projects)
         numbers = scope_numbers(wanted) if scope_numbers and wanted else None
+        share = reservation_share(reservation)
+        consumed_elsewhere = share is not None and (
+            share.share_type == SHARE_TYPE_ORGANIZATION or (share.share_type == SHARE_TYPE_SPECIFIC_PROJECTS and bool(share.consumers or share.rejected))
+        )
+        if owner and consumed_elsewhere:
+            excerpt += EXCERPT_SEPARATOR + SHARED_RESERVATION_REFERENCE.format(owner=owner, name=reservation.get("name", ""))
         shared = shared_reservation_clause(reservation, scope_projects, numbers)
         if shared:
             excerpt += EXCERPT_SEPARATOR + shared
@@ -3737,6 +3792,33 @@ def file_reserved_classes(entry: dict, zones_by_project: dict[str, dict[str, lis
 # --------------------------------------------------------------------------- #
 # 3.7 quota-exhaustion-risk
 # --------------------------------------------------------------------------- #
+
+
+def pool_families_by_region(clusters: Sequence[dict]) -> dict[str, set[str]]:
+    """The machine families with a Service Usage per-family CPU bucket
+    (`PER_FAMILY_CPU_QUOTA_FAMILIES`) among the node pools each region's
+    clusters listed at discovery. A cluster whose listing carried no
+    `nodePools` adds nothing."""
+    by_region: dict[str, set[str]] = {}
+    for cluster in clusters:
+        pools = cluster.get(LISTED_NODE_POOLS_KEY)
+        region = region_of(str(cluster.get(CLUSTER_LOCATION_FIELD) or ""))
+        if not isinstance(pools, list) or not region:
+            continue
+        for pool in pools:
+            config = pool.get(POOL_CONFIG_FIELD) if isinstance(pool, dict) else None
+            machine_type = config.get(POOL_MACHINE_TYPE_FIELD) if isinstance(config, dict) else None
+            family = _pool_family(machine_type) if isinstance(machine_type, str) else ""
+            if family in PER_FAMILY_CPU_QUOTA_FAMILIES:
+                by_region.setdefault(region, set()).add(family)
+    return by_region
+
+
+def unmeasured_family_quotas(quotas: Sequence[dict], families: set[str]) -> list[str]:
+    """The families, upper case and sorted, whose `<FAMILY>_CPUS` metric a
+    region's `regions describe` quotas do not list."""
+    listed = {str(q.get(REGION_QUOTA_METRIC_KEY) or "") for q in quotas if isinstance(q, dict)}
+    return sorted(f.upper() for f in families if f"{f.upper()}{FAMILY_CPU_QUOTA_SUFFIX}" not in listed)
 
 
 def check_quota(quota: dict, region: str) -> dict | None:
@@ -6240,12 +6322,15 @@ def collect_project(
     run: RunFn,
     scope_projects: frozenset[str] | None = None,
     scope_numbers: Callable[[frozenset[str]], ScopeNumbers] | None = None,
+    pool_families: dict[str, set[str]] | None = None,
 ) -> dict | None:
     """One project's own reads: its reservations and its regional quotas.
     `scope_projects` is the install's declared scope (`shared_reservation_scope`),
     which a shared reservation's consumers are split against, and
     `scope_numbers` the run's `ScopeNumberLookup` for consumers named by
-    number."""
+    number. `pool_families` (`pool_families_by_region`) names the machine
+    families each region's node pools run, so a family whose quota the
+    region's read does not list is named in `notes`."""
     res_argv = reservations_argv(project)
     reservations, res_result = run_and_gate(res_argv, run=run)
     if not cluster_regions and reservations is None and _api_disabled(res_result) and refusal_names_project(project, res_result.stderr, run=run):
@@ -6258,6 +6343,7 @@ def collect_project(
     quota_records: dict[str, dict] = {}
     quota_candidates: list[dict] = []
     failed_regions: list[str] = []
+    unmeasured_families: list[str] = []
     # Sorted so the recorded command, and the order of any limitation, is the
     # same on every run.
     for region in sorted(cluster_regions):
@@ -6267,6 +6353,15 @@ def collect_project(
             failed_regions.append(f"{region} (rc={result.rc}: {failure_detail})")
             continue
         quota_records[region] = _record(shlex.join(q_argv), result)
+        unmeasured = unmeasured_family_quotas(quotas, (pool_families or {}).get(region, set()))
+        if unmeasured:
+            unmeasured_families.append(
+                FAMILY_QUOTA_UNMEASURED_NOTE.format(
+                    families=FAMILY_LIST_SEPARATOR.join(unmeasured),
+                    region=region,
+                    metrics=FAMILY_LIST_SEPARATOR.join(f"{f}{FAMILY_CPU_QUOTA_SUFFIX}" for f in unmeasured),
+                )
+            )
         for quota in quotas:
             for hit in [check_quota(quota, region)]:
                 if hit:
@@ -6308,7 +6403,7 @@ def collect_project(
             # §3.10 does not flag non-production.
             if is_non_production(reservation.get("name", ""), reservation.get("resourceLabels")):
                 continue
-            for hit in [check_reservation(reservation, scope_projects, scope_numbers)]:
+            for hit in [check_reservation(reservation, scope_projects, scope_numbers, owner=project)]:
                 if hit:
                     if hit.pop(NUMBERS_READ_KEY, False):
                         hit["command"] = f"{shlex.join(res_argv)}{CHAIN_SEPARATOR}{PROJECT_NUMBER_READ_SHOWN}"
@@ -6340,6 +6435,11 @@ def collect_project(
         ]
     if limitations:
         entry["limitations"] = "; ".join(limitations)
+    if unmeasured_families:
+        # A note, not a limitation: `regions describe` will never list these
+        # metrics, so as a limitation it would mark every such run partial
+        # for good (`audit_report.coverage_gaps`). `finish` adopts the note.
+        entry[NOTES_KEY] = "; ".join(unmeasured_families)
     return entry
 
 
@@ -6495,7 +6595,16 @@ def collect_fleet(
         # whose only cluster is not running does not hold "no cluster".
         regions = {region_of(c["location"]) for c in (*enumerated[p][0], *enumerated[p][1]) if c.get("location")}
         try:
-            return (collect_project(p, regions, run=run, scope_projects=consumer_scope, scope_numbers=consumer_numbers),)
+            return (
+                collect_project(
+                    p,
+                    regions,
+                    run=run,
+                    scope_projects=consumer_scope,
+                    scope_numbers=consumer_numbers,
+                    pool_families=pool_families_by_region(enumerated[p][0]),
+                ),
+            )
         except Exception as exc:  # noqa: BLE001 — see crashed_project_error
             return crashed_project_error(p, exc)
 
