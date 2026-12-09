@@ -895,6 +895,10 @@ class TestGluedKey(unittest.TestCase):
             # Quoted keys, as the key/value rule's separator allows.
             f'{{"{self.TOKEN}token": "{self.VALUE}"}}',
             f"{self.TOKEN}token'={self.VALUE}",
+            # An upper-case key, and two glued tokens on one line, each long
+            # enough that the key/value rule's walk back can't find its key.
+            "ya29." + "A" * 200 + f"TOKEN={self.VALUE}",
+            "ya29." + "A" * 200 + f"token=v1 ya29." + "B" * 200 + f"secret: {self.VALUE}",
         ):
             with self.subTest(glued=glued):
                 out = AuditRedactor.redact(glued)
