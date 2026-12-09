@@ -7668,6 +7668,24 @@ class ClusterReviewMergeTest(unittest.TestCase):
         self.assertIsNone(parsed)
         self.assertIn("past the cap", reason)
 
+    def test_a_resealed_record_from_another_collector_revision_is_refused(self):
+        # A mixed rollout: the child's image runs another collector revision,
+        # and its record is sealed whole, so only the revision check stands
+        # between it and the merge. It is held with that reason; the sibling
+        # still merges.
+        ledger, guards = self.state()
+        text = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, ur.run_flags(args())))
+        body = ur.cluster_review(GEMMA, text, run=FakeFleet(), now=NOW, session_factory=FakeSession)
+        other = "f" * 64 if ur.CHECKS_REVISION != "f" * 64 else "e" * 64
+        resealed = "the child said:\n" + ur.seal_review({**body, "checks_revision": other}) + "\n"
+        parsed, reason = ur.parse_review(resealed, GEMMA, self.slice_for(GEMMA))
+        self.assertIsNone(parsed)
+        self.assertIn("collector revision", reason)
+        good = self.results(FakeFleet, NOW, targets=(SEEDED,))
+        merged = self.merged_with([good[0], (GEMMA, resealed)])
+        self.assert_held(merged, GEMMA, "collector revision")
+        self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
     def test_a_refused_record_for_a_cluster_new_to_the_ledger_has_its_own_manifest_entry(self):
         # A first run: no ledger cluster, so no listing line names GEMMA, and
         # its sibling's accepted record already carries the project. The
