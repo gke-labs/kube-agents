@@ -286,8 +286,9 @@ func (r *refusalTimer) observe(err error, now time.Time) time.Duration {
 // reset ends the run after a dial that connects.
 func (r *refusalTimer) reset() { r.since = time.Time{} }
 
-// ReconnectDelay is the library's jittered reconnect delay option (NR-6),
-// exported for a caller that opens a raw nats.Conn beside its Client.
+// ReconnectDelay is the library's jittered reconnect delay option (NR-6). A
+// caller that opens a raw nats.Conn beside its Client uses RawRedial, which
+// gives the same delay until the server refuses the connection for a while.
 func ReconnectDelay(o *nats.Options) error {
 	return nats.CustomReconnectDelay(func(attempts int) time.Duration {
 		return fullJitterBackoff(attempts)
@@ -302,7 +303,13 @@ func ReconnectDelay(o *nats.Options) error {
 // count, so the failures reach it through the reconnect error callback.
 //
 // Use one per connection: pass Options to nats.Connect, and call Reconnected
-// from the connection's reconnect handler.
+// from the connection's reconnect handler. It matters only on a connection
+// that keeps reconnecting after a refusal (nats.IgnoreAuthErrorAbort); nats.go
+// otherwise closes one on its second. nats.go asks for a delay once per pass
+// over its server pool, and any failure that isn't a refusal ends the run, so
+// a pool where one server refuses and another can't be dialed keeps today's
+// delay. The error callback runs after the delay is asked for, so a run
+// crossing refusedBackoffAfter takes the longer cap one attempt late.
 type RawRedial struct {
 	mu         sync.Mutex
 	timer      refusalTimer
@@ -310,7 +317,7 @@ type RawRedial struct {
 	refusedFor time.Duration
 	now        func() time.Time
 	// delayFn is what the connection's reconnect delay calls; a test may
-	// wrap it.
+	// wrap it, before the connection is opened.
 	delayFn func(attempts int) time.Duration
 }
 

@@ -148,7 +148,8 @@ func TestARawConnectionFeedsItsRefusalsToTheRedial(t *testing.T) {
 		return errors.Is(r.last, nats.ErrAuthorization) && r.refusedFor > 0
 	})
 	other.Shutdown()
-	start(good)
+	back := start(good)
+	t.Cleanup(back.Shutdown)
 	select {
 	case <-reconnected:
 	case <-time.After(10 * time.Second):

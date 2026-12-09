@@ -726,11 +726,12 @@ type busConns struct {
 
 // rawConnTestOptions go on the raw connection after its own. Only tests set
 // them, to shorten nats.go's reconnect wait so that an outage longer than
-// its default budget takes a second rather than two minutes.
+// its default budget takes a second rather than two minutes. One that sets
+// nats.ReconnectErrHandler would replace the raw connection's refusal timing.
 var rawConnTestOptions []nats.Option
 
 // newRawRedial makes the raw connection's reconnect delay; a test may record
-// the one it makes.
+// the one it makes. Set it before dialBus.
 var newRawRedial = lib.NewRawRedial
 
 // dialBus opens the pod's two bus connections with its credential.
