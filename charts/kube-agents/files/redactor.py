@@ -1152,7 +1152,9 @@ class AuditRedactor:
         the key whatever the token's length; its walk back from the key's name
         stops after SECRET_KV_PREFIX_MAX characters, short of a real token's
         start. Spans from different patterns are taken in order of their
-        start; one that starts inside a span already taken is skipped.
+        start; one that starts inside a span already taken extends it, so a
+        token starting inside another and running past it (`ghp_<body>`
+        followed by `github_pat_<body>`) is masked to its own key too.
         """
         spans = []
         for pattern in cls.GLUED_TOKEN_PATTERNS:
@@ -1170,6 +1172,7 @@ class AuditRedactor:
         last = 0
         for start, kept_from in spans:
             if start < last:
+                last = max(last, kept_from)
                 continue
             out.append(line[last:start])
             out.append(REDACTED_SECRET_MARKER)

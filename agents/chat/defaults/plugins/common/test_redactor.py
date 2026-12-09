@@ -1020,6 +1020,14 @@ class TestGluedKeyOtherTokens(unittest.TestCase):
         line = "ya29." + "a" * 20 + "sk-" + "A" * 30 + "token=" + self.VALUE
         self.assertEqual("[REDACTED_SECRET]token=[REDACTED_SECRET]", AuditRedactor.redact(line))
 
+    def test_a_token_starting_inside_another_and_running_past_it_is_masked(self):
+        # The ghp_ body stops at `_` after taking `github`; the github_pat_
+        # token runs on. Without the pass, ghp_'s mask leaves `_pat_<body>`,
+        # which no pattern then matches.
+        line = "ghp_" + "A" * 20 + "github_pat_11" + "B" * 30 + "_x_token=" + self.VALUE
+        self.assertIn("B" * 30, TestGluedKey._without_the_pass(line))
+        self.assertEqual("[REDACTED_SECRET]token=[REDACTED_SECRET]", AuditRedactor.redact(line))
+
     def test_a_token_without_a_glued_credential_key_is_masked_as_before(self):
         for text in (
             "sk-" + "A" * 30 + "foo=bar",
