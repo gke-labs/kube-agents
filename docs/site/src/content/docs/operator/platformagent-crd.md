@@ -1375,6 +1375,8 @@ spec:
   An entry that names a node by its instance id alone stays in. `gcloud compute instances
 get-serial-port-output` is refused for such a node, as `scope.excluded-cluster`, and so is one whose instance the broker can't read as a name (an instance id among them) while any cluster is excluded.
 
+  `gcloud compute instances describe`, `disks describe` and `instance-groups managed describe` are refused the same way for such a node, its boot disk or its node pool's instance group. A describe by numeric id runs, and one naming more than one resource is refused.
+
   A session's or profile task's `gcloud container clusters list` and `gcloud container operations
 list` leave an excluded cluster out too. The broker adds a `--filter` clause that matches its name,
   in any project and location, so a cluster that shares the name loses its row too. It refuses a
