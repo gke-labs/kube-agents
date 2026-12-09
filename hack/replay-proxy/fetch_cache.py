@@ -96,13 +96,22 @@ enough to fetch, of the lane's mode and forge, at any normalizer version
 (main's can differ from the recording's, which is the point). A night is one
 run of the nightly schedule: its builds all start together from the same main
 and publish over the next hours. A build's start is the creation time of its
-first record, and the newest night is every such build that started within
-NIGHT_SPAN_HOURS of the newest one. A build whose newest record lists no
+first record, and graded builds whose starts are no more than NIGHT_SPAN_HOURS
+apart, one after another, are one night. Nights are taken from the oldest in
+the window, and one replaces the night chosen so far only when its builds name
+every job that night's builds name (each record's `job.name`, one per shard).
+So a rerun of one shard later in the day never takes over from the night that
+ran every shard, while tonight's shards do once each has graded a run (by
+about 01:30 UTC on 2026-12-07 and -08), and so does a rerun of every shard.
+The cost: a night missing a shard (one that never grades, or one dropped from
+the schedule) waits until the night that ran it leaves the window, and the
+summary names the builds passed over and the jobs they lacked
+(`passed_over_builds`, `missing_jobs`). A build whose newest record lists no
 graded run (`runs` empty: one not yet past its first verdict, or a lane that
 grades no case on this matrix, such as the Slack nightly) never sets the
-night, here or in `--night-out`; its objects and runs are fetched as
-before. A build's records all name its job, so it reads the newest record
-of each build; only when the night's builds name more
+night, here or in `--night-out`; its objects and runs are fetched as before.
+A build's records all name its job, so it reads the newest record of each
+build; only when the night's builds name more
 than one commit does it read all their records, and print the commit whose
 records confirmed answers to the most keys (a key's several alternates
 counting once), saying so on stderr. Any listed key
@@ -121,12 +130,12 @@ newest night (a presubmit's base) anchors on the newest night it descends
 from, among the builds with a record within `--max-age-hours`: the search is
 no deeper than the window, so a base older than every night in it finds none,
 and a caller with older bases needs a wider window. The filter comes before
-the night and before the tie-break: the night is every remaining build that
-started within NIGHT_SPAN_HOURS of the newest remaining one, and the
-most-confirmed rule picks among ancestors only, so a non-ancestor neither wins
-nor shifts the window. A build naming no commit cannot be shown to be an
-ancestor and is left out. A commit git cannot read in that repository (absent
-from a shallow clone) counts as unknown, never as an ancestor: this reads the
+the night and before the tie-break: nights are made of the remaining builds,
+chosen among as above, and the most-confirmed rule picks among ancestors only,
+so a non-ancestor neither wins, nor joins a night, nor counts toward its jobs.
+A build naming no commit cannot be shown to be an ancestor and is left out. A
+commit git cannot read in that repository (absent from a shallow clone)
+counts as unknown, never as an ancestor: this reads the
 repository and never fetches, so the caller decides how deep a clone it
 trusts (a shallow one can also answer "no" for a real ancestor past its
 boundary, which leaves an older night or none, never a wrong one). With
@@ -178,17 +187,16 @@ LS_TOTAL_PREFIX = "TOTAL:"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
 SECONDS_PER_HOUR = 3600
 DEFAULT_MAX_AGE_HOURS = 30.0
-# How far before the newest graded build's start a build may have started and
-# still be the same night (--print-commit, --night-out). A build's start is its
-# first record, and a night's shards all start from the 00:00 UTC schedule:
-# their first records land within the first hour or so (00:27-00:47 UTC on
-# 2026-11-11 and -12), a shard that waited for a pool project somewhat later.
-# Four hours keeps those shards together and leaves out builds that started
-# more than four hours before the newest one. It does not leave out a build
-# that started later: a Deck rerun of a nightly shard whose records list
-# graded runs starts after the night and becomes the newest night on its own
-# (gke-labs/kube-agents#8230). A build with no graded run never anchors the
-# night (graded()).
+# The longest gap between two graded builds' starts that still keeps them in
+# one night (--print-commit, --night-out). A build's start is its first record,
+# and a night's shards all start from the 00:00 UTC schedule: their first
+# records land within the first hour or so (00:20-00:32 UTC on 2026-12-07 and
+# -08), a shard that waited for a pool project somewhat later. Four hours keeps
+# those shards together and splits them from the night before. A build with no
+# graded run never joins a night (graded()). A Deck rerun of one nightly shard
+# later in the day is a night of its own, but a newer night replaces the one
+# chosen so far only when its graded builds name every job the chosen night's
+# do (newest_night(), gke-labs/kube-agents#8230).
 NIGHT_SPAN_HOURS = 4.0
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
@@ -264,6 +272,9 @@ class NightCommit:
     # commit is not an ancestor, or is one git can't read (or names none).
     not_ancestor_builds: int = 0
     unknown_ancestry_builds: int = 0
+    # Newer nights' builds passed over for lacking a job the chosen night ran, and those jobs.
+    passed_over_builds: List[str] = field(default_factory=list)
+    missing_jobs: List[str] = field(default_factory=list)
 
 
 Ancestry = Callable[[str], Optional[bool]]
@@ -422,23 +433,55 @@ def graded(record: Dict[str, object]) -> bool:
     return isinstance(runs, list) and len(runs) > 0
 
 
-def newest_night(started: Dict[str, float], commits: Dict[str, str]) -> Tuple[List[str], Dict[str, List[str]], int]:
-    """The newest night among `commits`' builds (module docstring, --print-commit).
+def newest_night(started: Dict[str, float], commits: Dict[str, str],
+                 names: Dict[str, str]) -> Tuple[List[str], Dict[str, List[str]], int, List[str], List[str]]:
+    """The newest full night among `commits`' builds (module docstring, --print-commit).
 
     `started` is each build's first record's creation time; `commits` the
     commit each graded build (graded()) of the lane's mode and forge names,
-    empty for none.
-    Returns the night's builds, those by the commit they name, and how many name none.
+    empty for none; `names` the job each of them names (its record's job
+    name), empty for none.
+
+    The builds, by start, split into nights wherever two starts are more than
+    NIGHT_SPAN_HOURS apart. From the oldest, a night replaces the one chosen so
+    far only when its builds name every job the chosen night's builds name, so
+    a rerun of some of a night's shards later in the day never takes over from
+    the night that ran them all (gke-labs/kube-agents#8230), while the next
+    scheduled night does once each of its shards has graded a run, as does a
+    rerun of every shard. A night missing a job the chosen one ran (a shard
+    that never graded, or one dropped from the schedule) waits until the
+    chosen night's builds leave the window. A build naming no job counts for
+    no job.
+    Returns the night's builds, those by the commit they name, how many name
+    none, and the builds of newer nights passed over with the jobs they lacked,
+    so a lane held on an older night says why.
     """
     if not commits:
-        return [], {}, 0
-    newest = max(started[build] for build in commits)
-    builds = sorted(b for b in commits if started[b] >= newest - NIGHT_SPAN_HOURS * SECONDS_PER_HOUR)
+        return [], {}, 0, [], []
+    nights: List[List[str]] = []
+    for build in sorted(commits, key=lambda b: (started[b], b)):
+        if nights and started[build] - started[nights[-1][-1]] <= NIGHT_SPAN_HOURS * SECONDS_PER_HOUR:
+            nights[-1].append(build)
+        else:
+            nights.append([build])
+    chosen: List[str] = []
+    chosen_jobs: Set[str] = set()
+    # Newer nights passed over since the last replacement, and the jobs they lacked.
+    passed: List[str] = []
+    lacked: Set[str] = set()
+    for night in nights:
+        jobs = {names.get(b, "") for b in night} - {""}
+        if not chosen or jobs >= chosen_jobs:
+            chosen, chosen_jobs, passed, lacked = night, jobs, [], set()
+        else:
+            passed.extend(night)
+            lacked |= chosen_jobs - jobs
+    builds = sorted(chosen)
     commit_builds: Dict[str, List[str]] = {}
     for build in builds:
         if commits[build]:
             commit_builds.setdefault(commits[build], []).append(build)
-    return builds, commit_builds, sum(1 for b in builds if not commits[b])
+    return builds, commit_builds, sum(1 for b in builds if not commits[b]), sorted(passed), sorted(lacked)
 
 
 class Fetcher:
@@ -564,6 +607,12 @@ class Fetcher:
         job = record.get(P.RECORD_JOB)
         return isinstance(job, dict) and job.get(P.JOB_MODE) == self.mode and job.get(P.JOB_FORGE) == self.forge
 
+    def _job_name(self, record: Dict[str, object]) -> str:
+        """The job a record names (its shard of the schedule), or empty for none or one that is not a string."""
+        job = record.get(P.RECORD_JOB)
+        name = job.get(P.JOB_NAME, "") if isinstance(job, dict) else ""
+        return name if isinstance(name, str) else ""
+
     def _commit(self, record: Dict[str, object]) -> str:
         """The commit a record's job names, or empty for none; Refused on one that is not a commit."""
         job = record.get(P.RECORD_JOB)
@@ -632,6 +681,7 @@ class Fetcher:
         stage = tempfile.mkdtemp(prefix=STAGING_PREFIX)
         try:
             commits: Dict[str, str] = {}
+            names: Dict[str, str] = {}
             for key, record in self._read_records(sorted(newest_key.values()), os.path.join(stage, NEWEST_RECORDS_DIR)).items():
                 if not isinstance(record, dict):
                     continue
@@ -642,13 +692,16 @@ class Fetcher:
                     continue
                 if not graded(record):
                     continue
-                commits[RECORD_KEY_RE.match(key).group(1)] = commit  # type: ignore[union-attr]
+                build = RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
+                commits[build] = commit
+                names[build] = self._job_name(record)
             if self.ancestry is not None:
                 commits, result.not_ancestor_builds, result.unknown_ancestry_builds = ancestor_builds(
                     commits, self.ancestry)
             if not commits:
                 return result
-            result.builds, result.commit_builds, result.uncommitted_builds = newest_night(started, commits)
+            (result.builds, result.commit_builds, result.uncommitted_builds, result.passed_over_builds,
+             result.missing_jobs) = newest_night(started, commits, names)
             if len(result.commit_builds) == 1:
                 result.commit = next(iter(result.commit_builds))
             if len(result.commit_builds) <= 1:
@@ -758,6 +811,7 @@ class Fetcher:
         for created, key in listed:  # oldest first: a build's first record sets its start
             started.setdefault(RECORD_KEY_RE.match(key).group(1), created)  # type: ignore[union-attr]
         commits: Dict[str, str] = {}
+        names: Dict[str, str] = {}
         keys = [key for created, key in listed if created >= now - self.max_age_seconds]
         # Each build's newest in-window record, as night_commit() reads it: only it can set the night.
         newest_key: Dict[str, str] = {}
@@ -822,6 +876,7 @@ class Fetcher:
                 # Its newest record decides, as in night_commit(): an older one listing runs does not,
                 # nor does one behind a newest record that is unreadable or names no job.
                 if key == newest_key[build] and graded(record):
+                    names.setdefault(build, self._job_name(record))
                     try:
                         commits.setdefault(build, self._commit(record))
                     except Refused:
@@ -905,7 +960,7 @@ class Fetcher:
             shutil.rmtree(stage, ignore_errors=True)
         if self.ancestry is not None:
             commits = ancestor_builds(commits, self.ancestry)[0]
-        result.night_builds, result.night_commit_builds, _ = newest_night(started, commits)
+        result.night_builds, result.night_commit_builds, _, _, _ = newest_night(started, commits, names)
         if runs_out:
             with open(runs_out, "w", encoding=TEXT_ENCODING) as handle:
                 json.dump(result.runs, handle, sort_keys=True)
@@ -988,6 +1043,8 @@ def print_commit(fetcher: Fetcher) -> int:
     summary.update(records=night.records, other_job_records=night.other_job_records, builds=night.builds,
                    uncommitted_builds=night.uncommitted_builds, commit_builds=night.commit_builds,
                    answers=night.answers)
+    if night.passed_over_builds:
+        summary.update(passed_over_builds=night.passed_over_builds, missing_jobs=night.missing_jobs)
     ancestry = fetcher.ancestry
     if ancestry is not None:
         summary.update(ancestor_of=getattr(ancestry, "target", ""), not_ancestor_builds=night.not_ancestor_builds,
