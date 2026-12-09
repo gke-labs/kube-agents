@@ -398,8 +398,8 @@ deployment says that rather than implying otherwise. Provisioning is create-only
 since an install's stream was created is absent from that stream, and a re-run does not
 add it. That is a property of the identity and not only of the script: the grant the
 callout mints for the provision principal is `$JS.API.STREAM.CREATE.<s>` and
-`$JS.API.STREAM.INFO.<s>` per stream and nothing else, so the Job could not edit a stream
-if it tried. Converging would mean adding `$JS.API.STREAM.UPDATE` to the one principal
+`$JS.API.STREAM.INFO.<s>` per stream, so the Job could not edit a stream if it tried. The
+one exception is the `cap` bucket's age, which it may raise (below, #8910). Converging would mean adding `$JS.API.STREAM.UPDATE` to the one principal
 that runs unattended on every reconcile, next to the DELETE and PURGE that entry already
 refuses itself for the reason written beside them. The provision script's closing block
 reads the live stream back and reports the gap: it names the `nats stream edit` that
@@ -494,7 +494,18 @@ Eight KV buckets ride the same JetStream deployment:
   is `$JS.API.STREAM.CREATE.KV_cap` and `$JS.API.STREAM.INFO.KV_cap`, held by the
   callout-authenticated `provision` principal the rendered Job runs as and by the static `seed`
   identity the hand-applied tooling still uses - the `kv info cap || kv add cap` guard needs both
-  verbs, and neither returns an entry. That asymmetry is
+  verbs, and neither returns an entry. Nothing deletes an entry, so the bucket has a max age
+  (#8910): the operator's bound on the longest an entry can still be resolved, at least 7
+  days, longer when a profile's queue timeout needs it (`a2aCapBucketAge`). The provision
+  Job creates the bucket with it and raises an existing bucket's age to it, never lowering
+  it, since a lower age drops older entries at once. For that raise `provision` also holds
+  `$JS.API.STREAM.UPDATE.KV_cap`. At the NATS layer that permits changing any `KV_cap`
+  config field; only the provision script holds it to a raise of the age, reading the
+  config back afterwards and failing the Job if any other field changed. The provisioning
+  step's identity can raise this bucket's age limit. Anyone who can run workloads as the
+  provisioning service account in the agent namespace has the same ability, bounded by that
+  namespace's access controls, as for its existing create rights. At 80% full the
+  operator reports it, and at 100% new mints are refused. That asymmetry is
   the point - the minter must not be able to see what anyone else minted - and because
   it is a denial it has to be enumerated over every principal on the bus rather than
   asserted of one. 09 §3 owns the entry shape; the permissions are asserted in

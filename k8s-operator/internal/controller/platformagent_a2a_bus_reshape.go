@@ -211,7 +211,7 @@ func (r *PlatformAgentReconciler) busProvisionRefusedOnlyForWidth(ctx context.Co
 	}); err != nil {
 		return false
 	}
-	capAge, err := r.a2aCapBucketAgeFor(ctx, agent)
+	capAge, _, err := r.a2aCapBucketAgeFor(ctx, agent)
 	if err != nil {
 		return false
 	}

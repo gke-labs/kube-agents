@@ -4532,9 +4532,12 @@ $NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --re
 # the config read back afterwards must match the one read before in every
 # other field and carry the new age, or the run fails. This principal holds
 # STREAM.UPDATE on KV_cap for this edit only (see the provision identity).
-cap_cfg() { # the bucket's config with max_age and the server's metadata cut out, then its max_age
+# An empty placement is no placement: nats-server 2.10 reports one on a
+# bucket created without it, and natscli's edit sends it back without, so
+# the comparison drops it too.
+cap_cfg() { # the bucket's config with max_age, the server's metadata and an empty placement cut out, then its max_age
   cap_info="$($NATS stream info KV_` + a2aCapBucket + ` --json | tr -d ' \t\r\n')"
-  cap_info_cfg="$(printf '%s' "${cap_info}" | sed -e 's/,"created":.*//' -e 's/"metadata":{[^}]*}//')"
+  cap_info_cfg="$(printf '%s' "${cap_info}" | sed -e 's/,"created":.*//' -e 's/"metadata":{[^}]*}//' -e 's/,"placement":{"cluster":""}//')"
   cap_info_age="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_age":[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
   cap_info_cfg="$(printf '%s' "${cap_info_cfg}" | sed 's/"max_age":[0-9]*//')"
   if [ -z "${cap_info_age}" ] || [ "${cap_info_cfg#\{\"config\":}" = "${cap_info_cfg}" ]; then
@@ -4631,7 +4634,8 @@ $NATS stream info DISPATCH_STOPS >/dev/null 2>&1 || $NATS stream add DISPATCH_ST
 # TASKS older than this render: the limits the create above could not apply.
 #
 # Provisioning is create-only convergence - the info-then-add guards never
-# edit an existing stream, which buildA2AProvisionJob says in terms - so an
+# edit an existing stream, which buildA2AProvisionJob says in terms (the cap
+# bucket's age, raised above, is the one exception) - so an
 # install whose TASKS predates a limit keeps the stream it was created with
 # and gains nothing from a re-run. Both limits this render puts on TASKS are
 # in exactly that position on every install that already has the stream, and
@@ -4747,8 +4751,9 @@ if [ "${live_submit_max_age_ns}" = "0" ] || [ "${live_submit_max_age}" -gt ` + s
   echo "  The dispatcher is told the longer one, so a finished task's tombstone outlives its submission." >&2
 fi
 # TASKS and TOPICS-JOURNAL above this render's byte caps (#4476). An existing
-# stream keeps the cap it was created with: this principal cannot edit a
-# stream (no STREAM.UPDATE; see the provision identity), so the gap is
+# stream keeps the cap it was created with: this principal cannot edit these
+# streams (STREAM.UPDATE on the cap bucket alone; see the provision
+# identity), so the gap is
 # reported with the edit that closes it and whether applying it now is safe.
 # max_bytes with discard=old evicts only what is over it, so a lower is safe
 # while the stream holds under half the new cap, which leaves room for writes
@@ -4913,9 +4918,10 @@ fi
 
 // a2aProvisionCapLowerBlock is the provision script's report for one
 // stream's byte cap, after cap_check has read it (#4476). Provisioning does
-// not edit an existing stream: the provision principal holds no
-// STREAM.UPDATE, since UPDATE can tighten any limit and evict, which is the
-// PURGE that principal refuses itself (spec-nats-deployment.md). So a stream
+// not edit an existing stream: the provision principal holds STREAM.UPDATE
+// on the cap bucket alone, for its age (#8910), since UPDATE can tighten any
+// limit and evict, which is the PURGE that principal refuses itself
+// (spec-nats-deployment.md). So a stream
 // above this render's cap is reported, and the report says whether lowering
 // it now is safe: under half the new cap held, the lower evicts nothing.
 func a2aProvisionCapLowerBlock(stream, key string, want int64) string {

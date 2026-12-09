@@ -73,22 +73,32 @@ func TestTheProvisionScriptOnlyRaisesTheCapBucketsAge(t *testing.T) {
 // The read-back: an edit that left the age short, or changed any other field
 // of the bucket's config, fails the run rather than reporting the bus
 // provisioned. The server's metadata is not config the edit set, and a
-// version stamp it rewrites on the update is not a mismatch.
+// version stamp it rewrites on the update is not a mismatch; nor is an empty
+// placement the edit dropped, which is no placement either way.
 func TestTheProvisionScriptFailsWhenTheCapBucketReadsBackChanged(t *testing.T) {
+	placed := strings.Replace(capBucketInfoJSON(0), `,"allow_direct"`, `,"placement":{"cluster":""},"allow_direct"`, 1)
 	for _, c := range []struct {
 		name     string
+		bucket   string
 		also     string
 		wantExit int
 	}{
-		{"another field changed", `s/"max_bytes":268435456/"max_bytes":1/`, 1},
-		{"the age did not take", `s/"max_age":[0-9]*/"max_age":1/`, 1},
-		{"the deny on deletes dropped", `s/"deny_delete":true/"deny_delete":false/`, 1},
-		{"only the server's version stamp moved", `s/"_nats.ver":"[^"]*"/"_nats.ver":"2.12.15"/`, 0},
+		{"another field changed", capBucketInfoJSON(0), `s/"max_bytes":268435456/"max_bytes":1/`, 1},
+		{"the age did not take", capBucketInfoJSON(0), `s/"max_age":[0-9]*/"max_age":1/`, 1},
+		{"the deny on deletes dropped", capBucketInfoJSON(0), `s/"deny_delete":true/"deny_delete":false/`, 1},
+		{"only the server's version stamp moved", capBucketInfoJSON(0), `s/"_nats.ver":"[^"]*"/"_nats.ver":"2.12.15"/`, 0},
+		// nats-server 2.10.29 with natscli 0.1.5, as run against the real
+		// binaries.
+		{"an empty placement dropped", placed, `s/,"placement":{"cluster":""}//`, 0},
+		{"a placement set", placed, `s/"placement":{"cluster":""}/"placement":{"cluster":"c2"}/`, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			if !strings.Contains(c.bucket, `"max_age":0`) {
+				t.Fatalf("the case's bucket has no age to raise:\n%s", c.bucket)
+			}
 			t.Setenv(a2aCapBucketMaxAgeEnv, strconv.Itoa(int(a2aCapBucketMinAge/time.Second)))
 			t.Setenv("CAP_EDIT_ALSO", c.also)
-			exit, stderr, _, calls := runCapScript(t, map[string]string{"KV_cap.json": capBucketInfoJSON(0)})
+			exit, stderr, _, calls := runCapScript(t, map[string]string{"KV_cap.json": c.bucket})
 			if len(capEditCalls(calls)) != 1 {
 				t.Fatalf("expected the one edit; calls:\n%s", calls)
 			}

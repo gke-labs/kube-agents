@@ -131,6 +131,10 @@ const (
 	busStreamsServerStreamsSeries  = "jetstream_server_total_streams"
 	busStreamsServerDisabledSeries = "jetstream_server_jetstream_disabled"
 	busStreamsStreamBytesSeries    = "jetstream_stream_total_bytes"
+	// busStreamsStreamLimitBytesSeries is a stream's max_bytes, which the
+	// exporter writes from the config its /jsz read asks for; read for the
+	// cap bucket's fill (pollCapBucketFill).
+	busStreamsStreamLimitBytesSeries = "jetstream_stream_limit_bytes"
 	busStreamsStreamNameLabel      = "stream_name"
 	busStreamsMetaLeaderLabel      = "meta_leader"
 )
@@ -147,6 +151,10 @@ type busServerReading struct {
 	metaLeader string
 	// streams is every stream the server lists, in any account.
 	streams map[string]bool
+	// capHeld and capLimit are the cap bucket's bytes and max_bytes as this
+	// server reports them, each read only when its flag is set.
+	capHeld, capLimit         int64
+	capHeldRead, capLimitRead bool
 }
 
 // busStreamSource reads one exporter. The pod scraper is its one
@@ -192,7 +200,7 @@ func (s *podBusStreamSource) Scrape(ctx context.Context, addr string) (busServer
 	return foldBusStreamsBody(resp.Body)
 }
 
-// foldBusStreamsBody reads the exporter's body line by line for the three
+// foldBusStreamsBody reads the exporter's body line by line for the four
 // series busServerReading needs and skips the rest unread. A candidate line is
 // parsed on its own with expfmt, so the parser, not a hand-read, names the
 // metric and its labels. A candidate line that is too long or doesn't parse
@@ -249,7 +257,7 @@ func readBusStreamsLine(reader *bufio.Reader) (line []byte, tooLong bool, err er
 // any other line (comments included).
 func busStreamsCandidate(line []byte) string {
 	switch name := usageLeadingName(string(line)); name {
-	case busStreamsServerStreamsSeries, busStreamsServerDisabledSeries, busStreamsStreamBytesSeries:
+	case busStreamsServerStreamsSeries, busStreamsServerDisabledSeries, busStreamsStreamBytesSeries, busStreamsStreamLimitBytesSeries:
 		if len(name) < len(line) {
 			return name
 		}
@@ -284,6 +292,13 @@ func foldBusStreamsLine(reading *busServerReading, want string, line []byte) err
 		case busStreamsStreamBytesSeries:
 			if name := labels[busStreamsStreamNameLabel]; name != "" {
 				reading.streams[name] = true
+			}
+			if labels[busStreamsStreamNameLabel] == "KV_"+a2aCapBucket {
+				reading.capHeld, reading.capHeldRead = int64(value), true
+			}
+		case busStreamsStreamLimitBytesSeries:
+			if labels[busStreamsStreamNameLabel] == "KV_"+a2aCapBucket {
+				reading.capLimit, reading.capLimitRead = int64(value), true
 			}
 		}
 	}
@@ -545,13 +560,16 @@ func (p *BusStreamPoller) streak(agent *agentv1alpha1.PlatformAgent) *busStreamS
 }
 
 // pollAgent is one CR's poll. It writes BusStreamsPresent and, through
-// pollBusMeta, A2ABusServersCurrent, and nothing else of
-// the status, re-runs the provision Job when a loss is confirmed, and
+// pollBusMeta and pollCapBucketFill, A2ABusServersCurrent and
+// A2ACapBucketHasRoom, and nothing else of the status, re-runs the provision Job when a loss is confirmed, and
 // restarts TASKS' clients once TASKS is back after a loss (restartTasksClients).
 func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	if agent.DeletionTimestamp != nil || !busProvisioned(agent) {
 		delete(p.streaks, agent.UID)
 		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
+			return err
+		}
+		if err := p.removeConditionOf(ctx, agent, capBucketConditionType); err != nil {
 			return err
 		}
 		return p.removeCondition(ctx, agent)
@@ -654,6 +672,11 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 			"No usable answer from the A2A bus's metrics exporter on the last polls (too few servers answered with their JetStream stream list), so whether the provisioned streams are on the bus is not known.")
 	}
 	streak.unknown = 0
+	// The cap bucket's fill rides on the same reading. Its own failure (a
+	// status write that lost its retries) waits for the next poll.
+	if err := p.pollCapBucketFill(ctx, agent, readings); err != nil {
+		logf.FromContext(ctx).Error(err, "the A2A cap bucket check failed; trying again next poll", "agent", agent.Name)
+	}
 
 	// The attempt in flight, if any, is settled on the first poll that judges
 	// the bus after its re-run, the provision Job that replaced the one the

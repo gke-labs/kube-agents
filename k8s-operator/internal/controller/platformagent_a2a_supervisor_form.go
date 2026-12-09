@@ -363,7 +363,7 @@ func (r *PlatformAgentReconciler) a2aProfileSupervisorFormAndHold(ctx context.Co
 	}
 	// Readers ready: the third filter renders. The switch waits for the
 	// Job that applies it.
-	capAge, err := r.a2aCapBucketAgeFor(ctx, agent)
+	capAge, _, err := r.a2aCapBucketAgeFor(ctx, agent)
 	if err != nil {
 		return true, "", "", err
 	}
