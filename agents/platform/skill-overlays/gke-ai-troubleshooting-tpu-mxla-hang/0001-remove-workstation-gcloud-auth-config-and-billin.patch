@@ -3,7 +3,7 @@ Subject: Remove workstation gcloud auth, config, and billing prerequisites
 Why: upstream prerequisites tell a workstation user to run gcloud billing projects describe, gcloud auth login, and gcloud config set project, which the read-only credential broker refuses and must not be executed by the platform agent.
 Local-Issue: #6971
 Eval-Case: tpu-mxla-hang-mldiag-probe
-Retire-When: upstream google/skills removes workstation gcloud auth/config/billing setup lines from gke-ai-troubleshooting-tpu-mxla-hang
+Retire-When: never; the credential broker is this repository's
 
 diff --git a/SKILL.md b/SKILL.md
 --- a/SKILL.md
