@@ -43,8 +43,9 @@ nothing (the table's text, a jq name, a log line, the `need` line) nor one
 of the two calls to the cluster itself (`kubectl --kubeconfig "$KC"
 --context "$CTX"` in `kc_admin`, and `kubectl config current-context
 --kubeconfig "$KC"`), which must name no other kubeconfig, context or
-server, keep the one assignment each variable has, and come before the
-record is owed; the lines that make a caller's `timeout` run to the cell's
+server, keep the one assignment each variable has, and are made at the top
+level of setup, before the record is owed, apart from the one inside
+`kc_admin`; the lines that make a caller's `timeout` run to the cell's
 kill time; the job summary appended once; that both readers of the rows file
 use that jq program, and how dropped lines are counted. Besides those: the
 name of the RSS growth column; the readiness wait's loop, line by line, and
@@ -186,9 +187,13 @@ _FUNCTION = re.compile(r"^(?P<name>[a-z_][a-z0-9_]*)\(\) \{(?:\n[\s\S]*?^\}| .*\
 #: A function definition in either syntax, at any depth, whatever its name:
 #: each must be one `_FUNCTION` read whole.
 _FUNCTION_DEFINITION = re.compile(r"^[ \t]*(?:function[ \t]+[\w:.-]+|[\w:.-]+[ \t]*\(\))", re.MULTILINE)
-#: A loop's opening and closing lines, for a stop that would run more than once.
-_LOOP_OPEN = re.compile(r"^\s*(?:for|while|until)\b", re.MULTILINE)
-_LOOP_CLOSE = re.compile(r"^\s*done\b", re.MULTILINE)
+#: Where a loop opens and closes, for a stop that would run more than once:
+#: `do` and `done` as words of their own where a command may start, which is
+#: the start of a line or after `;`, `then`, `else`, `{`, `&&` or `||`. Quoted
+#: strings are not set apart, so one that holds `; do` counts as a loop opened.
+_COMMAND_POSITION = r"(?:^|;|(?<![\w-])then|(?<![\w-])else|\{|&&|\|\|)[ \t]*"
+_LOOP_OPEN = re.compile(_COMMAND_POSITION + r"do(?![\w-])", re.MULTILINE)
+_LOOP_CLOSE = re.compile(_COMMAND_POSITION + r"done(?![\w-])", re.MULTILINE)
 #: The longest a stop may wait before SIGKILL. In the exit trap: a cancelled
 #: job is killed about ten seconds after its signal. Anywhere else: a minute,
 #: which a sweep of thirty cells can afford in each.
@@ -740,8 +745,11 @@ class SaturationWiringTest(unittest.TestCase):
         call is, not by what it passes. In `cleanup` the waits of all its
         stops together are held to the exit trap's, and a stop there in a
         loop, or in another function `cleanup` reaches, cannot be summed and
-        fails. Anywhere else each is held to a cell's. That `cleanup` is the
-        one exit trap, among the traps listed, is a wiring pin.
+        fails. Anywhere else each is held to a cell's. A loop is found by
+        its `do` and `done` wherever a command may start, on one line or
+        several; a quoted string that holds `; do` is read as a loop opened.
+        That `cleanup` is the one exit trap, among the traps listed, is a
+        wiring pin.
         """
         text = _SATURATION.read_text()
         self.assertEqual(text.count('wait "$PROXY_PID"'), 0)
@@ -869,8 +877,12 @@ class SaturationWiringTest(unittest.TestCase):
         to, not a cancelled run, and not the script's other waits. Every
         place the code holds the word `kubectl` is found. A listed mention
         that runs nothing is left out. One that starts as a listed call to
-        the cluster itself, names no other target after that start, and comes
-        before the record is owed is left alone. Every other one, however it
+        the cluster itself and names no other target after that start is
+        left alone, and so is a call of `kc_admin`; each has no bound, so
+        each must stand at the top level of the script, in no function,
+        above the line that makes the record owed: where a line is in the
+        file says when it runs only outside a function. The one inside
+        `kc_admin` itself is the exception. Every other one, however it
         names the proxy, must be the command of a `timeout` read here.
         """
         text = _code(_SATURATION.read_text())
@@ -921,10 +933,20 @@ class SaturationWiringTest(unittest.TestCase):
         for at in wrapped:
             with self.subTest(kc_admin=_command_rest(text, at)):
                 self.assertIsNone(_KUBECTL_RETARGET.search(_command_rest(text, at)), "kc_admin handed another target")
+        # A function is defined above that line and may run below it, so only a line in no function is placed by its offset.
         owed = text.index("\nRECORD_OWED=true\n")
+        spans = _function_spans(text)
+        wrapper_start, wrapper_end = spans[_DIRECT_WRAPPER]
+        in_wrapper = [at for at in direct if wrapper_start <= at < wrapper_end]
+        self.assertEqual(len(in_wrapper), 1, "kc_admin is no longer one direct call")
         for at in direct + wrapped:
+            if at in in_wrapper:
+                continue
             with self.subTest(unbounded=_command_rest(text, at)):
-                self.assertLess(at, owed, "a call to the cluster itself, which has no bound, once the record is owed")
+                self.assertTrue(
+                    at < owed and not any(start <= at < end for start, end in spans.values()),
+                    "a call to the cluster itself has no bound: move it to top-level setup before the record is owed, or bound it",
+                )
 
         bounds = list(_CURL_BOUND.finditer(text))
         self.assertGreater(len(bounds), 0)

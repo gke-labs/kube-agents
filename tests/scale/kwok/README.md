@@ -279,10 +279,11 @@ What the sweep does not say:
   table's text, a jq name, a log line, the `need` line) nor one of the two calls to the cluster
   itself (`kubectl --kubeconfig "$KC" --context "$CTX"` in `kc_admin`, and
   `kubectl config current-context --kubeconfig "$KC"`), which must name no other kubeconfig,
-  context or server, keep the one assignment each variable has, and come before the record is
-  owed; the lines that make a caller's `timeout` run to the cell's kill time; the single append
-  to the job summary; that both readers of the rows file use that jq program, and how dropped
-  lines are counted. Besides those: the RSS growth column's name; the readiness wait's loop,
+  context or server, keep the one assignment each variable has, and are made at the top level
+  of setup, before the record is owed, apart from the one inside `kc_admin`; the lines that make
+  a caller's `timeout` run to the cell's kill time; the single append to the job summary; that
+  both readers of the rows file use that jq program, and how dropped lines are counted. Besides
+  those: the RSS growth column's name; the readiness wait's loop,
   line by line, and the health probes' count, the loop's and the one after it, and their
   length, each against this page and the script's own message. Not checked: that the record's
   `rows` are the readable rows; which cell `last_finished_cell` names; how long the `wait` after
