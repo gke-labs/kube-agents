@@ -153,7 +153,7 @@ REGULAR drops the minor first no pin can recover, so the cluster is upgraded by 
 the channel or destroyed and re-created (the recovery below). `seeded-b`'s node pool is
 driven from the same derived pin and deliberately **not** `ignore_changes`'d, so it
 moves with the master; freezing it would leave the pool a minor (or, between minor
-rolls, a patch) behind the control plane, which is upgrade SOP 3.2 `pool-skew` and a
+rolls, more than one patch) behind the control plane, which is upgrade SOP 3.2 `pool-skew` and a
 finding this fleet never declared.
 
 `seeded-b`'s `no-surge-pool` is never updated in place: its `version` is in
@@ -200,7 +200,10 @@ declared-intent case 91 days, and recreating a deleted fixture restarts its age 
 The surge-quota fixture's quota outlives the stack. Cloud Quotas cannot delete a quota
 preference, so `tofu destroy` only drops `google_cloud_quotas_quota_preference.surge_quota_t2d`
 from state and `T2D_CPUS` stays at 3 in the fleet's region, in a pool project or a dev project
-alike. To restore it, set the preference back to the family's default for the project, which
+alike. To restore it, set the preference back to the value the project had: read it before
+the first apply, or before an import, with `gcloud beta quotas preferences list --project=<project>`
+(a preference someone requested holds an approved value the default does not), and where the
+project had no preference, the family's default, which
 `gcloud beta quotas info describe T2D-CPUS-per-project-region --service=compute.googleapis.com --project=<project>`
 lists per region (128 in us-central1 on the dev project it was read on):
 
@@ -211,8 +214,10 @@ lists per region (128 in us-central1 on the dev project it was read on):
 A project holds one preference per quota and region, so an apply fails with a 400 ("Quota
 Preference with dimension '{}' already exist") when the project already has a T2D preference in
 the region: one this stack made, from a state that no longer holds it, or one someone requested
-by hand. Import it; a preference under another name also needs its `name` in the resource, or
-the import plans a replace that fails the same way:
+by hand. Import one this stack made; the import plans the update to 3. A preference under
+another name is not this stack's to adopt on a pool project, where it means a change to the
+committed `name` the reconcile applies everywhere; tell the fleet owner. On a dev project, a local
+edit of `name` to the existing one plus the import was seen to plan an in-place update (12-09):
 
     tofu import google_cloud_quotas_quota_preference.surge_quota_t2d \
       projects/<project>/locations/global/quotaPreferences/compute_googleapis_com-T2D-CPUS-per-project-region_<region>

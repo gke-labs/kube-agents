@@ -659,9 +659,10 @@ done
 # gkehub.memberships.* and gkehub.features.*; editor, not admin, which adds
 # setIamPolicy.
 # iam.roleAdmin and serviceusage.serviceUsageAdmin: for the reconcile's
-# requirements backfill, not the stack (hack/fleet_reconcile.py creates the
-# platform GSA's calendar-mode advice role and enables a required API on a
-# project registered before either was required).
+# requirements backfill (hack/fleet_reconcile.py creates the platform GSA's
+# calendar-mode advice role and enables a required API on a project
+# registered before either was required); serviceUsageAdmin also for the
+# stack's own Cloud Quotas enable (bench/tf/fleet/defects-b.tf).
 echo "Granting the seeded-fleet reconciler access to ${PROJECT_ID}..."
 for role in \
   roles/compute.instanceAdmin.v1 \

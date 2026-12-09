@@ -1884,8 +1884,7 @@ check on such a cluster, while a presubmit run still passes the lease;
 `iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
 lacks the one permission only a nightly-only case exercises; and
 `iam/fleet-reconciler/missing/roles/iam.roleAdmin` and
-`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile uses (its
-requirements backfill, and the stack's Cloud Quotas enable); and
+`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile uses; and
 `apis/cloudquotas.googleapis.com` and `…/roles/cloudquotas.admin`, which only the
 surge-quota fixture's apply uses),
 `health.py` splits the firing findings once,

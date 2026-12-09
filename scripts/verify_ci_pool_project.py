@@ -619,8 +619,9 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, 
 # platform GSA's calendar-mode advice role and enabling a required API. Like
 # the gkehub grant, only the reconcile uses them, so a leased run passes
 # without them. The fleet's re-apply needs iam.roleAdmin for nothing, and
-# serviceUsageAdmin only for the surge-quota fixture's Cloud Quotas enable and
-# its billing-project calls (bench/tf/fleet/defects-b.tf).
+# serviceUsageAdmin only for the surge-quota fixture's Cloud Quotas enable
+# (bench/tf/fleet/defects-b.tf); its billing-project calls need
+# serviceusage.services.use, which serviceUsageConsumer grants.
 FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
 FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
@@ -1264,9 +1265,10 @@ FLEET_RECONCILER_ROLES = {
     # Sync for it (config-sync.tf): gkehub.memberships.* and gkehub.features.*.
     "roles/gkehub.editor",
     # iam.roleAdmin and serviceusage.serviceUsageAdmin
-    # (FLEET_RECONCILER_BACKFILL_ROLES): not the stack's. The reconcile's
-    # requirements backfill creates the platform GSA's calendar-mode advice
-    # role and enables a REQUIRED_APIS entry a registered project lacks;
+    # (FLEET_RECONCILER_BACKFILL_ROLES): the reconcile's requirements backfill
+    # creates the platform GSA's calendar-mode advice role and enables a
+    # REQUIRED_APIS entry a registered project lacks, and serviceUsageAdmin
+    # also covers the stack's Cloud Quotas enable (defects-b.tf);
     # projectIamAdmin binds, and does neither.
     "roles/iam.roleAdmin",
     "roles/iam.serviceAccountAdmin",

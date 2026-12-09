@@ -5630,9 +5630,10 @@ FLEET_RESOURCE_ROLES = {
 FLEET_KUBERNETES_ROLES = {"roles/container.admin"}
 # Needed by every google_* call regardless of type.
 FLEET_PROVIDER_ROLES = {"roles/serviceusage.serviceUsageConsumer"}
-# Held for the reconcile's requirements backfill, which no type in the stack
-# needs: creating the platform GSA's calendar-mode advice role and enabling a
-# required API (hack/fleet_reconcile.py `backfill_requirements`).
+# Held for the reconcile's requirements backfill: creating the platform GSA's
+# calendar-mode advice role and enabling a required API
+# (hack/fleet_reconcile.py `backfill_requirements`). serviceUsageAdmin is also
+# google_project_service's, mapped above.
 FLEET_BACKFILL_ROLES = set(checker.FLEET_RECONCILER_BACKFILL_ROLES)
 
 

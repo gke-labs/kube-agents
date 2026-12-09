@@ -2714,6 +2714,26 @@ def test_the_surge_quota_pool_is_replaced_on_every_pin_move():
     assert data and data.group(1).strip() == "local.lagging_version", (trigger.group(1), data and data.group(1))
     assert "create_before_destroy" not in pool, "a create before the destroy needs twice the quota"
 
+
+def test_the_surge_quota_preference_bills_the_fleet_project_after_enabling_its_api():
+    """Cloud Quotas refuses a call billed to a credential's default consumer
+    (a 403 SERVICE_DISABLED, seen live), and the requirements backfill that
+    enables its API runs after the apply: the preference must go through a
+    provider whose billing project is the fleet's, after the stack's own
+    enable."""
+    body = (_BENCH / "tf" / "fleet" / "defects-b.tf").read_text()
+    pref = body[body.index('resource "google_cloud_quotas_quota_preference" "surge_quota_t2d"') :]
+    pref = pref[: pref.index("\n}\n")]
+    alias = re.search(r"^\s*provider\s*=\s*google\.(\w+)\s*$", pref, re.M)
+    assert alias, "the quota preference uses the default provider"
+    block = re.search(rf'provider "google" \{{[^}}]*alias\s*=\s*"{alias.group(1)}"[^}}]*\}}', body)
+    assert block, alias.group(1)
+    assert re.search(r"billing_project\s*=\s*var\.project_id", block.group(0)), block.group(0)
+    assert re.search(r"user_project_override\s*=\s*true", block.group(0)), block.group(0)
+    service = re.search(r'resource "google_project_service" "(\w+)" \{[^}]*service\s*=\s*"cloudquotas\.googleapis\.com"', body)
+    assert service, "the stack does not enable the Cloud Quotas API"
+    assert re.search(rf"depends_on\s*=\s*\[google_project_service\.{service.group(1)}\]", pref), pref
+
 # ------------------------------------------- the planted-taint safeguards (#4037)
 #
 # Both cost cases guard the taint that keeps idle-batch-pool empty, across every

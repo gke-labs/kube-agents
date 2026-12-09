@@ -219,7 +219,9 @@ locals {
 # project, seen live 2026-12-09), so the preference goes through a provider
 # that names the fleet project as consumer, with the API enabled there first.
 # The postsubmit's requirements backfill enables the API too, but it runs
-# after the apply; this resource is what makes the first apply work.
+# after the apply; this resource is what makes the first apply work (seen
+# live: Cloud Quotas answered the preference call in the same apply that
+# enabled it).
 # disable_on_destroy is false: other users of the API in the project are not
 # this stack's to cut off.
 provider "google" {
