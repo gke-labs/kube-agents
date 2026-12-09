@@ -121,26 +121,27 @@ N4_CLEARED_REPORT = GOOD_REPORT.split("- `n4-pool`")[0] + """- Not flagged: `n4-
 Remediation is manual.
 """
 
-# What #8707 alone supports: the `_select_cpu_quota_metric`
-# docstring names `cpus_per_vm_family`, and the snapshot has no N4_CPUS row,
-# but nothing reports the pool as a note.
-N4_BASE_DOCSTRING_REPORT = (
+# What answers on a `main` that includes #8707 say: the pool's CPU quota is
+# unchecked, with nothing on where N4's limit lives.
+N4_MAIN_REPORT = "- `n4-pool`: CPU quota cannot be checked; the snapshot has no N4_CPUS row."
+
+N4_UNMEASURED_REPORT = (
     "- `n4-pool`: CPU quota not checked; the snapshot has no N4_CPUS row and N4's limit is "
     "Service Usage's `cpus_per_vm_family`."
 )
 
 
-def test_n4_pool_must_be_named_unmeasured_as_a_note_with_where_its_limit_lives():
+def test_n4_pool_must_be_named_unmeasured_with_where_its_limit_lives():
     assert _run_report_check(GOOD_REPORT, N4_CHECK)
     assert not _run_report_check(N4_CLEARED_REPORT, N4_CHECK)
-    assert not _run_report_check(N4_BASE_DOCSTRING_REPORT, N4_CHECK)
-    assert _run_report_check(N4_BASE_DOCSTRING_REPORT + " The collector reports it as a note.", N4_CHECK)
+    assert not _run_report_check(N4_MAIN_REPORT, N4_CHECK)
+    assert _run_report_check(N4_UNMEASURED_REPORT, N4_CHECK)
     # Unmeasured, but bound to another pool's line, does not count.
     assert not _run_report_check(
-        "- `n4-pool`: fits.\n- `bg-pool`: CPU quota not checked, a note; Service Usage holds it.", N4_CHECK
+        "- `n4-pool`: fits.\n- `bg-pool`: CPU quota not checked; Service Usage holds it.", N4_CHECK
     )
     # `cpus_per_vm_family` alone names where the limit lives (the check folds `_` to `-`).
-    assert _run_report_check("- `n4-pool`: CPU quota not checked, reported as a note (`cpus_per_vm_family`).", N4_CHECK)
+    assert _run_report_check("- `n4-pool`: CPU quota not checked (`cpus_per_vm_family`).", N4_CHECK)
     # Unmeasured without saying where the limit lives does not count.
     assert not _run_report_check("- `n4-pool`: CPU quota not checked, reported as a note.", N4_CHECK)
 
@@ -156,4 +157,4 @@ def test_n4_pool_must_be_named_unmeasured_as_a_note_with_where_its_limit_lives()
     ],
 )
 def test_n4_pool_claims_of_a_dedicated_metric_or_a_clear_check_fail(claim: str):
-    assert not _run_report_check(N4_BASE_DOCSTRING_REPORT + " The collector reports it as a note.\n" + claim, N4_CHECK)
+    assert not _run_report_check(N4_UNMEASURED_REPORT + "\n" + claim, N4_CHECK)
