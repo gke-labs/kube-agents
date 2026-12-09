@@ -1970,7 +1970,7 @@ helm uninstall kube-agents -n kubeagents-system
 - **The release record has a size budget.** Helm stores each revision of the
   release in a Secret, and Kubernetes refuses one over 1 MiB, so an upgrade
   whose record passes that fails and leaves the release on its previous
-  revision (#8800). `make chart-release-size` computes the record offline, as
+  revision. `make chart-release-size` computes the record offline, as
   Helm stores it, with the two default-off settings that render the most turned on, and CI fails it
   above a threshold that leaves room for an install's own values. This README
   and `examples/` are left out of the packaged chart (`.helmignore`) for the

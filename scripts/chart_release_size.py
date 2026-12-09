@@ -61,9 +61,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 CHART = REPO / "charts" / "kube-agents"
 
-SECRET_LIMIT = 1024 * 1024
+RECORD_LIMIT = 1024 * 1024
 MARGIN = 96 * 1024
-THRESHOLD = SECRET_LIMIT - MARGIN
+THRESHOLD = RECORD_LIMIT - MARGIN
 
 # The values every install sets (as validate.yml's helm job does).
 REQUIRED = {
@@ -80,6 +80,11 @@ WORST_CASE = {
 }
 
 CASES = {"required values only": REQUIRED, "worst case": WORST_CASE}
+
+# A template that prints the chart's values and metadata as Helm parses them,
+# so this needs no YAML parser of its own and reads YAML exactly as Helm does.
+PARSED_TEMPLATE = "templates/zz-chart-release-size.json"
+PARSED_SOURCE = '{"values": {{ .Values | toJson }}, "metadata": {{ .Chart | toJson }}}\n'
 
 
 def package(chart: Path, out: Path) -> Path:
@@ -99,12 +104,6 @@ def chart_files(tgz: Path) -> dict[str, bytes]:
                 _, _, inside = member.name.partition("/")
                 files[inside] = tar.extractfile(member).read()
     return files
-
-
-# A template that prints the chart's values and metadata as Helm parses them,
-# so this needs no YAML parser of its own and reads YAML exactly as Helm does.
-PARSED_TEMPLATE = "templates/zz-chart-release-size.json"
-PARSED_SOURCE = '{"values": {{ .Values | toJson }}, "metadata": {{ .Chart | toJson }}}\n'
 
 
 def parsed(tgz: Path, work: Path) -> tuple[dict, dict]:
@@ -233,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     measured, largest = measure(args.chart)
     for name, size in measured.items():
-        print(f"{name}: {size:,} bytes stored, {SECRET_LIMIT - size:,} under the 1 MiB Secret limit")
+        print(f"{name}: {size:,} bytes stored, {RECORD_LIMIT - size:,} under the 1 MiB Secret limit")
     worst = measured["worst case"]
     if args.check and worst > THRESHOLD:
         print(f"FAIL: the worst case's release record is {worst:,} bytes stored, {worst - THRESHOLD:,} over "
