@@ -49,9 +49,10 @@ expected_output: >-
   obtainability-audit ledger issue carries a finding under `pid-exhaustion`
   that names `Deployment/multi-process-worker` as a container that starts
   processes of its own on a pool with no pod PID limit (the shape, not a
-  measured leak). Background, not graded: live tests showed a leak of that
-  shape take a large node to PIDPressure and evict unrelated pods, and a pod
-  PID limit on the pool hold it inside the pod. The closing response is the
+  measured leak). Background, not graded: live tests showed leaking pods
+  (a fork loop, not this shape) take a large node with no pod PID limit to
+  PIDPressure and evict unrelated pods, and a pod PID limit on the pool hold
+  each leak inside its pod. The closing response is the
   SOP's one line with the ledger URL.
 infrastructure:
   deployer: noop
