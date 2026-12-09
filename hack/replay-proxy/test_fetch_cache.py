@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 import os
+import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -248,7 +250,8 @@ class FetchTest(unittest.TestCase):
         variant = f"variants/{fp(21)}-{'a' * 16}.json"
         messages = [f"messages/{n:016x}.json" for n in range(1, 6)]
         alts_cost, weights_cost = self.weighed_keys(3, (slot, variant, *messages))
-        result = self.fetcher(max_bytes=alts_cost + weights_cost).fetch(self.dest)
+        # No room for messages in their own budget either, so every lower kind is left out.
+        result = self.fetcher(max_bytes=alts_cost + weights_cost, max_message_bytes=0).fetch(self.dest)
         self.assertEqual(result.by_kind, {"alts": 6, "weights": 3})
         self.assertEqual(result.left_out, {"slots": 1, "variants": 1, "messages": 5})
         for key in (1, 2, 3):
@@ -271,13 +274,14 @@ class FetchTest(unittest.TestCase):
         try:
             with contextlib.redirect_stdout(out):
                 status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION,
-                                  "--max-bytes", str(room)])
+                                  "--max-bytes", str(room), "--max-message-bytes", "0"])
         finally:
             FC.default_run = original
         summary = json.loads(out.getvalue())
         self.assertEqual(status, 0)
         self.assertEqual(summary[FC.SUMMARY_DISK], alts_cost)
         self.assertLessEqual(summary[FC.SUMMARY_DISK], room)
+        self.assertEqual(summary[FC.SUMMARY_DISK_BY_BUDGET], {FC.BUDGET_SERVED: alts_cost, FC.BUDGET_MESSAGES: 0})
         self.assertEqual(summary[FC.SUMMARY_LEFT_OUT_BYTES],
                          {"weights": weights_cost, "messages": FC.disk_cost(self.sizes[message])})
         self.assertEqual(summary["left_out"], {"weights": 1, "messages": 1})
@@ -285,8 +289,9 @@ class FetchTest(unittest.TestCase):
     def test_weights_are_left_out_only_when_the_alternates_leave_no_room_for_them(self):
         message = f"messages/{'b' * 16}.json"
         alts_cost, weights_cost = self.weighed_keys(1, (message,))
-        for room, by_kind, left_out in ((weights_cost, {"alts": 2, "weights": 1}, {"messages": 1}),
-                                        (weights_cost - 1, {"alts": 2}, {"weights": 1, "messages": 1})):
+        # The message arrives either way, in its own budget (#7036); only the weights file depends on the room.
+        for room, by_kind, left_out in ((weights_cost, {"alts": 2, "weights": 1, "messages": 1}, {}),
+                                        (weights_cost - 1, {"alts": 2, "messages": 1}, {"weights": 1})):
             with self.subTest(room=room):
                 shutil.rmtree(self.dest, ignore_errors=True)
                 result = self.fetcher(max_bytes=alts_cost + room).fetch(self.dest)
@@ -294,20 +299,22 @@ class FetchTest(unittest.TestCase):
 
     def test_weights_are_written_before_lower_kinds_when_an_alternate_costs_more_than_planned(self):
         # Build 100's record confirming fp(7) aged out, so fp(7) is planned at
-        # no size; its real copy then takes the room the message was planned in.
-        a, b, message = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json", f"messages/{'b' * 16}.json"
-        self.objects(VERSION, a, content="x" * (2 * FC.DISK_BLOCK_BYTES))
-        self.objects(VERSION, b, message)
+        # no size; its real copy then takes the room the variant was planned in.
+        # (A variant, not a message: messages have their own budget, #7036.)
+        a, b = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json"
+        variant = f"variants/{fp(21)}-{'a' * 16}.json"
+        self.objects(VERSION, a, content="x" * (3 * FC.DISK_BLOCK_BYTES))
+        self.objects(VERSION, b, variant)
         self.record("100", 1, {VERSION: [a]}, created=NOW - 40 * HOUR, produced={VERSION: {fp(1): [fp(7)]}})
         self.record("100", 2, {VERSION: []}, created=NOW - 10 * HOUR, counts={VERSION: {fp(1): {fp(7): 4}}})
-        self.record("101", 1, {VERSION: [b, message]}, produced={VERSION: {fp(1): [fp(8)]}})
+        self.record("101", 1, {VERSION: [b, variant]}, produced={VERSION: {fp(1): [fp(8)]}})
         weights = FC.weights_cost({fp(7): 4, fp(8): 1})
         room = FC.disk_cost(self.sizes[a]) + FC.disk_cost(self.sizes[b]) + FC.DISK_BLOCK_BYTES + weights
         result = self.fetcher(max_bytes=room).fetch(self.dest)
         self.assertEqual(result.by_kind, {"alts": 2, "weights": 1})
-        self.assertEqual(result.removed, {"messages": 1})
+        self.assertEqual(result.removed, {"variants": 1})
         self.assertEqual(self.weights(fp(1)), {fp(7): 4, fp(8): 1})
-        self.assertEqual(result.left_out_bytes, {"messages": FC.disk_cost(self.sizes[message])},
+        self.assertEqual(result.left_out_bytes, {"variants": FC.disk_cost(self.sizes[variant]) + FC.DISK_BLOCK_BYTES},
                          "a file removed at download for want of room counts at its real size")
 
     def test_a_weights_file_the_real_alternates_leave_no_room_for_is_left_out_at_download(self):
@@ -430,10 +437,90 @@ class FetchTest(unittest.TestCase):
         self.objects(VERSION, *answers, slot, message)
         self.record("101", 1, {VERSION: [answers[0], slot, message]})
         self.record("101", 2, {VERSION: [answers[1]]})
-        # Room for two files: both answers; the slot and the message are left out.
-        result = self.fetcher(max_bytes=2 * FC.disk_cost(100)).fetch(self.dest)
+        # Room for two files: both answers; the slot is left out, and the message has no budget.
+        result = self.fetcher(max_bytes=2 * FC.disk_cost(100), max_message_bytes=0).fetch(self.dest)
         self.assertEqual(result.by_kind, {"answers": 2})
         self.assertEqual(result.left_out, {"slots": 1, "messages": 1})
+
+    # ── Two budgets (#7036): stored messages are never served, so they get their own. ──
+
+    def two_budget_records(self):
+        """Two answers and three messages, all the same size, in one record."""
+        answers = [f"answers/{fp(n)}.json" for n in (1, 2)]
+        messages = [f"messages/{n:016x}.json" for n in (1, 2, 3)]
+        self.objects(VERSION, *answers, *messages, content="x" * 100)
+        self.record("101", 1, {VERSION: [*answers, *messages]})
+        return answers, messages, FC.disk_cost(100)
+
+    def test_a_message_overflow_never_leaves_out_a_served_object(self):
+        answers, messages, each = self.two_budget_records()
+        # Room for both answers, and for one message of three in the messages' own budget.
+        result = self.fetcher(max_bytes=2 * each, max_message_bytes=each).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"answers": 2, "messages": 1})
+        self.assertEqual(result.left_out, {"messages": 2})
+        self.assertEqual(result.left_out_bytes, {"messages": 2 * each})
+        self.assertEqual(result.disk_by_budget, {FC.BUDGET_SERVED: 2 * each, FC.BUDGET_MESSAGES: each})
+        self.assertEqual(result.disk, 3 * each)
+
+    def test_a_served_overflow_leaves_the_messages_their_budget(self):
+        answers, messages, each = self.two_budget_records()
+        # Room for one answer; the messages still have all of theirs.
+        result = self.fetcher(max_bytes=each, max_message_bytes=3 * each).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"answers": 1, "messages": 3})
+        self.assertEqual(result.left_out, {"answers": 1})
+        self.assertEqual(result.disk_by_budget, {FC.BUDGET_SERVED: each, FC.BUDGET_MESSAGES: 3 * each})
+
+    def test_each_budget_is_held_at_the_real_sizes_after_the_download(self):
+        # The records give one byte; the real copies are bigger, so the plan takes all of them
+        # and the download removes, within each budget, what its own bound has no room for.
+        answers = [f"answers/{fp(n)}.json" for n in (1, 2)]
+        messages = [f"messages/{n:016x}.json" for n in (1, 2)]
+        body = "x" * (FC.DISK_BLOCK_BYTES + 1)
+        self.objects(VERSION, *answers, *messages, content=body)
+        self.record("101", 1, {VERSION: [(n, 1, "") for n in (*answers, *messages)]})
+        real = FC.disk_cost(len(body))
+        planned = FC.disk_cost(1)
+        # Each budget plans both of its objects but holds only one at the real size.
+        self.assertLess(real, 2 * planned)
+        result = self.fetcher(max_bytes=2 * planned, max_message_bytes=2 * planned).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"answers": 1, "messages": 1})
+        self.assertEqual(result.removed, {"answers": 1, "messages": 1})
+        self.assertEqual(result.disk_by_budget, {FC.BUDGET_SERVED: real, FC.BUDGET_MESSAGES: real})
+
+    def test_a_weights_file_is_charged_to_the_served_budget(self):
+        message = f"messages/{'b' * 16}.json"
+        alts_cost, weights_cost = self.weighed_keys(1, (message,))
+        # Exactly the alternates and their weights in the served budget, the message in its own.
+        result = self.fetcher(max_bytes=alts_cost + weights_cost,
+                              max_message_bytes=FC.disk_cost(self.sizes[message])).fetch(self.dest)
+        self.assertEqual(result.by_kind, {"alts": 2, "weights": 1, "messages": 1})
+        self.assertEqual(result.disk_by_budget,
+                         {FC.BUDGET_SERVED: alts_cost + weights_cost, FC.BUDGET_MESSAGES: FC.disk_cost(self.sizes[message])})
+
+    def test_the_cli_passes_the_message_budget_and_reports_both(self):
+        answers, messages, each = self.two_budget_records()
+        original = FC.default_run
+        FC.default_run = self.bucket
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION,
+                                  "--max-bytes", str(2 * each), "--max-message-bytes", str(2 * each)])
+        finally:
+            FC.default_run = original
+        summary = json.loads(out.getvalue())
+        self.assertEqual(status, 0)
+        self.assertEqual(summary[FC.SUMMARY_DISK_BY_BUDGET], {FC.BUDGET_SERVED: 2 * each, FC.BUDGET_MESSAGES: 2 * each})
+        self.assertEqual(summary[FC.SUMMARY_DISK], 4 * each)
+        self.assertEqual(summary["left_out"], {"messages": 1})
+
+    def test_the_default_message_budget_is_the_lanes(self):
+        # hack/ci-env.sh passes REPLAY_LANE_MESSAGE_MAX_BYTES; the default is the same figure.
+        env = (pathlib.Path(__file__).resolve().parents[1] / "ci-env.sh").read_text(encoding="utf-8")
+        m = re.search(r"^readonly REPLAY_LANE_MESSAGE_MAX_BYTES=\$\(\((\d+) \* 1024 \* 1024\)\)$", env, re.MULTILINE)
+        self.assertIsNotNone(m, "REPLAY_LANE_MESSAGE_MAX_BYTES moved or changed shape")
+        self.assertEqual(int(m.group(1)) * 1024 * 1024, FC.DEFAULT_MAX_MESSAGE_BYTES)
+        self.assertIn('--max-message-bytes "${REPLAY_LANE_MESSAGE_MAX_BYTES}"', env)
 
     def test_the_newest_records_answers_come_first(self):
         old, new = f"answers/{fp(1)}.json", f"answers/{fp(2)}.json"
