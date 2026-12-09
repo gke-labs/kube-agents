@@ -1,0 +1,2 @@
+change: "`exclude.clusters` refuses describes of an excluded cluster's nodes by name"
+meets: "Only installs that set `spec.scope.exclude.clusters`. For every caller, `gcloud compute instances describe`, `disks describe` and `instance-groups managed describe` are refused (`scope.excluded-cluster`) when the name, or the last segment of its URL, starts like an excluded cluster's node's, as a serial port read already is. A describe by numeric id runs. Another spelling the broker can't read is refused while any cluster is excluded. Rollback restores the earlier behaviour."

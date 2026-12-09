@@ -758,6 +758,36 @@ class ProfileRouteTest(unittest.TestCase):
                 status, body = self.post({"argv": argv})
                 self.assert_refused(status, body, scope_exclude.RULE_EXCLUDED_CLUSTER)
 
+    def test_a_describe_of_another_excluded_clusters_node_is_refused_and_by_id_runs(self):
+        import scope_exclude
+        import tempfile
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        scope_file = Path(directory.name) / "scope.json"
+        scope_file.write_text(json.dumps({"exclude": {"projects": [], "clusters": [
+            {"projectId": TARGET.project, "location": TARGET.location, "clusterName": "scratch"}]}}),
+            encoding="utf-8")
+        self.addCleanup(self._restore, "exclusions", "exclusions" in CredentialProxyHandler.__dict__,
+                        CredentialProxyHandler.__dict__.get("exclusions"))
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(path=lambda: str(scope_file))
+        for argv in (
+            ["gcloud", "compute", "instances", "describe", "gke-scratch-default-pool-87211b12-yw3r"],
+            ["gcloud", "compute", "disks", "describe", "gke-scratch-default-pool-87211b12-yw3r"],
+            ["gcloud", "compute", "instance-groups", "managed", "describe", "gke-scratch-default-pool-87211b12-grp"],
+        ):
+            with self.subTest(argv=argv):
+                self.executor.calls.clear()
+                status, body = self.post({"argv": argv})
+                self.assert_refused(status, body, scope_exclude.RULE_EXCLUDED_CLUSTER)
+        for argv in (
+            ["gcloud", "compute", "instances", "describe", "4518279911203456789"],
+            ["gcloud", "compute", "instances", "describe", "gke-other-default-pool-87211b12-yw3r"],
+        ):
+            with self.subTest(runs=argv):
+                status, body = self.post({"argv": argv})
+                self.assertEqual(200, status, body)
+
     def test_a_kubeconfig_context_outside_the_target_is_refused(self):
         status, body = self.post({"argv": ["kubectl", "get", "pods"], "kubeconfigContext": OTHER_CONTEXT})
         self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)

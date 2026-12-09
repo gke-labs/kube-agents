@@ -4718,6 +4718,39 @@ class A3AnExcludedClustersNodesAreLeftOutOfLogReads(unittest.TestCase):
                 exclusions,
             )
 
+    def test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused(self) -> None:
+        """GKE names a node's boot disk and its pool's instance group as it names
+        the node, so a describe of any of them by name is refused, for every
+        caller. A numeric id passes: the instance and group describes return no
+        metadata values (A3ComputeReadsReturnNoMetadataValues)."""
+        zone = "projects/proj-a/zones/us-central1-a"
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for words, name in (
+                (("instances", "describe"), self.NODE),
+                (("instances", "describe"), self.AUTOPILOT_NODE),
+                (("disks", "describe"), f"{zone}/disks/{self.NODE}"),
+                (("instance-groups", "managed", "describe"), "gke-scratch-default-pool-87211b12-grp"),
+            ):
+                with self.subTest(words=words, name=name):
+                    with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                        h.cluster_metadata_scope.check_cluster_reads(
+                            ["gcloud", "compute", *words, name, "--zone=us-central1-a"], exclusions,
+                        )
+            for argv in (
+                ["gcloud", "compute", "instances", "describe", self.OTHER_NODE, "--zone=us-central1-a"],
+                ["gcloud", "compute", "instances", "describe", "4518279911203456789", "--zone=us-central1-a"],
+            ):
+                with self.subTest(passes=argv[4]):
+                    h.cluster_metadata_scope.check_cluster_reads(argv, exclusions)
+            with self.assertRaises(h.scope_exclude.ExcludedCluster):
+                h.cluster_metadata_scope.check_cluster_reads(
+                    ["gcloud", "compute", "instances", "describe", f"{zone}/instances/Bad_Name"], exclusions,
+                )
+        # Asked for every caller, on the argv that runs.
+        self.assertTrue(h.cluster_metadata_scope.NODE_DESCRIBES)
+        self.assertIn("cluster_metadata_scope.check_cluster_reads(exec_argv, exclusions)", h.text("credential_proxy"))
+
 
 class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
     """A3: no caller's compute read returns an instance's or a project's
