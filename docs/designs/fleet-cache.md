@@ -35,7 +35,7 @@ This document freezes the architectural decisions, Go package contracts (`pkg/fl
 **Security and authority boundary (Hard Rule 1):**
 
 - The cache holds metadata for the entire install's resolved scope (`<name>-resolved-scope` ConfigMap), making it an **authority-bearing component**.
-- Every read endpoint (`GET /v1/clusters`, `GET /v1/workloads`, `GET /v1/sweep`) enforces grant scoping in the cache's own read path via `ScopeAuthorizer`, reusing `a2a/taskcred` JWT verification (`AudienceFleetCache`) plus Kubernetes `TokenReview` pod-UID binding.
+- Every read endpoint (`GET /v1/clusters`, `GET /v1/workloads`, `GET /v1/sweep`) enforces grant scoping in the cache's own read path via `ScopeAuthorizer`, following the same two-credential binding pattern as `kube-proxy/taskgate`: the caller's Kubernetes ServiceAccount token (`Authorization: Bearer`) is verified via `TokenReview` to attest username, pod name, and pod UID (plus identity-map lookup for profile/tier), and the accompanying `X-Kube-Agents-Task-Credential` `a2a/taskcred` JWT (using a new `AudienceFleetCache` audience to be added to `a2a/taskcred/taskcred.go` in Wave 2) is bound to that attested identity.
 - Verified grants (`GrantScope`) are compiled directly into SQL `WHERE` predicates inside `Store`. Caller-side post-filtering is explicitly prohibited.
 - Keeping `cmd/fleet-cache` separate from the credential broker isolates whole-fleet authority, keeps the stateful broker pod free of a 55 GB persistent store, and avoids `ReadWriteOnce` PVC rolling-update deadlocks on multi-replica broker rollouts.
 

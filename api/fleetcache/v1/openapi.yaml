@@ -4,14 +4,18 @@ info:
   version: 1.0.0
   description: >-
     Frozen v1 HTTP/JSON wire contract for the standalone Fleet Cache service
-    (cmd/fleet-cache). All read endpoints enforce grant-scoped authorization via
-    a2a/taskcred JWT verification and Kubernetes TokenReview pod-UID binding.
-    See docs/designs/fleet-cache.md for architectural decisions and R5a/R6 rules.
+    (cmd/fleet-cache). All read endpoints enforce grant-scoped authorization by
+    verifying the caller's Kubernetes ServiceAccount token via TokenReview
+    (Authorization: Bearer) and binding the accompanying a2a/taskcred JWT
+    (X-Kube-Agents-Task-Credential, using AudienceFleetCache to be added in
+    Wave 2) to the attested pod name, pod UID, profile, and tier. See
+    docs/designs/fleet-cache.md for architectural decisions and R5a/R6 rules.
 servers:
   - url: http://fleet-cache.kube-agents.svc.cluster.local:8080
     description: In-cluster Fleet Cache service
 security:
-  - TaskCredBearer: []
+  - ServiceAccountBearer: []
+    TaskCredentialHeader: []
 
 paths:
   /v1/clusters:
@@ -283,13 +287,22 @@ paths:
 
 components:
   securitySchemes:
-    TaskCredBearer:
+    ServiceAccountBearer:
       type: http
       scheme: bearer
       bearerFormat: JWT
       description: >-
-        a2a/taskcred JWT with AudienceFleetCache, verified alongside Kubernetes
-        TokenReview pod-UID binding.
+        Caller pod's Kubernetes ServiceAccount token, verified by Kubernetes
+        TokenReview to attest username, pod name, and pod UID (matching
+        kube-proxy/taskgate).
+    TaskCredentialHeader:
+      type: apiKey
+      in: header
+      name: X-Kube-Agents-Task-Credential
+      description: >-
+        Short-lived a2a/taskcred nkey-signed JWT (with AudienceFleetCache, to be
+        added to a2a/taskcred in Wave 2), bound to the TokenReview-attested pod
+        name, pod UID, profile, and tier.
 
   responses:
     BadRequest:

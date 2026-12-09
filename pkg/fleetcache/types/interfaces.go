@@ -47,11 +47,24 @@ type GrantScope interface {
 	IsUnbounded() bool
 }
 
-// ScopeAuthorizer verifies a caller's a2a/taskcred JWT and Kubernetes
-// TokenReview pod-UID binding, returning the narrowed GrantScope for that
+// CallerIdentity holds the pod and ServiceAccount identity attested by
+// Kubernetes TokenReview (never taken from unverified request headers) plus
+// the profile/tier resolved from the service's identity map.
+type CallerIdentity struct {
+	Username string
+	PodName  string
+	PodUID   string
+	Profile  string
+	Tier     string
+}
+
+// ScopeAuthorizer verifies a caller's Kubernetes ServiceAccount token (via
+// TokenReview + identity-map lookup) and binds the accompanying
+// X-Kube-Agents-Task-Credential a2a/taskcred JWT (pod name, pod UID, profile,
+// tier, and AudienceFleetCache), returning the narrowed GrantScope for that
 // request.
 type ScopeAuthorizer interface {
-	Authorize(ctx context.Context, token string, podUID string) (GrantScope, error)
+	Authorize(ctx context.Context, saToken string, taskCredential string) (GrantScope, error)
 }
 
 // Store is the durable, grant-scoped persistence contract for the Fleet Cache

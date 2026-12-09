@@ -345,6 +345,7 @@ WATCHED_WORKFLOWS = (
     "Docs Build",
     "Documentation Checks",
     "Documentation Freshness Check",
+    "Fleet Cache Tests",
     "GHES Proxy Tests",
     "Installer Cross-OS Validation Matrix",
     "Installer tests on bash 3.2",

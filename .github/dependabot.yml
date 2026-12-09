@@ -34,6 +34,7 @@ updates:
   # list by hand rather than picked up by a glob (see #763 above).
   - package-ecosystem: "gomod"
     directories:
+      - "/"
       - "/k8s-operator"
       - "/a2a"
       - "/hack/licenses"
