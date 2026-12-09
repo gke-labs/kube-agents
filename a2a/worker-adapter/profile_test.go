@@ -1472,11 +1472,7 @@ sleep 30
 	d.send(lib.DispatchMessage{Type: lib.DispatchAbandon, TaskID: task, Reason: "lease-expired - test"})
 	// The abandon stops the harness; the pod is free again once its stream
 	// has ended and the task is let go.
-	drainLeases(d, task, 3*time.Second)
-	d.offer("task-next", profileSubmission(t, "task-next", "next", nil), 2)
-	if a := d.nextAccept(10 * time.Second); a.TaskID != "task-next" || !a.Accepted {
-		t.Fatalf("an offer after the abandon = %+v, want an accept", a)
-	}
+	d.offerAccepted("task-next", profileSubmission(t, "task-next", "next", nil), 2)
 	if got := artifactText(foldTask(t, c, pwProfile, task), lib.ArtifactProgress); strings.Contains(got, "[ne") {
 		t.Errorf("progress %q carries an abandoned task's held tail", got)
 	}

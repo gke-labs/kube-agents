@@ -245,6 +245,22 @@ func TestHeldStepTailReleasesALongOpenLine(t *testing.T) {
 	}
 }
 
+// A long run of step lines above a held line is held only up to
+// heldStepTailMax, so it isn't joined and rescanned whole on every delta.
+func TestHeldStepTailBoundsAHeldRunOfStepLines(t *testing.T) {
+	text := "Up.\n" + strings.Repeat("[next: check the pods]\n", 200) + "[ne"
+	head, tail := heldStepTail(text)
+	if head+tail != text {
+		t.Fatalf("heldStepTail loses text: %d + %d bytes of %d", len(head), len(tail), len(text))
+	}
+	if len(tail) > heldStepTailMax {
+		t.Errorf("tail of %d bytes, want at most %d", len(tail), heldStepTailMax)
+	}
+	if !strings.HasSuffix(tail, "[next: check the pods]\n[ne") {
+		t.Errorf("tail %q, want the step lines nearest the held line", tail)
+	}
+}
+
 // withNote puts a note above a declared step's line, which has to stay last,
 // and after the answer when it declares none.
 func TestWithNote(t *testing.T) {

@@ -696,13 +696,15 @@ const stepLineOpen = "[next:"
 // heldStepTail is text cut before its last line when that line, trimmed on
 // the left, is or may still become a step line: a prefix of "[next:", a line
 // that opens with it and whose brackets are still open (bracketsOpen), or a
-// whole step line with any blank
-// lines after it. A harness
-// that streams prose in deltas can split a step line across two of them, and
-// each piece stripped on its own (visibleText) would let both halves
-// through; and a whole one is the answer's step only if nothing follows it,
-// which the next piece decides. The caller holds tail and puts it in front of
-// the next piece. Any other text comes back whole, with an empty tail.
+// whole step line with any blank lines after it. A harness that streams prose
+// in deltas can split a step line across two of them, and each piece stripped
+// on its own (visibleText) would let both halves through; and a whole one is
+// the answer's step only if nothing follows it, which the next piece decides.
+// The cut moves back over any step lines directly above that line
+// (stepLinesAbove), and the tail never grows past heldStepTailMax: an open
+// line longer than that isn't held at all. The caller holds tail and puts it
+// in front of the next piece. Any other text comes back whole, with an empty
+// tail.
 func heldStepTail(text string) (string, string) {
 	// A whole step line counts with any blank lines after it, which a delta
 	// can end on as well; an open one is open only while its line is.
@@ -733,7 +735,8 @@ func heldStepTail(text string) (string, string) {
 // it bounds the rescan of a line that never closes: the caller joins the
 // tail to each new piece and scans it again, so an unbounded tail made a run
 // of small deltas cost time quadratic in the line's length. A longer open
-// line goes out as text.
+// line goes out as text, and if it later closes as a step line, progress
+// shows it in two parts; a label that long is no button anyway (nextStep).
 const heldStepTailMax = 1024
 
 // stepLinesAbove moves cut, the start of a held line, back over any whole
@@ -741,10 +744,15 @@ const heldStepTailMax = 1024
 // Left in the head, a step line at its end comes off when the head is
 // published (visibleText), and it's lost from progress if the held line
 // then turns out not to end the answer. Blank lines move with it only when
-// a step line is above them.
+// a step line is above them, and the walk stops before the tail would pass
+// heldStepTailMax, so a long run of step lines isn't rescanned whole on
+// every piece.
 func stepLinesAbove(text string, cut int) int {
 	for at := cut; at > 0; {
 		start := strings.LastIndexByte(text[:at-1], '\n') + 1
+		if len(text)-start > heldStepTailMax {
+			return cut
+		}
 		line := text[start : at-1]
 		switch {
 		case stepShaped(line):
