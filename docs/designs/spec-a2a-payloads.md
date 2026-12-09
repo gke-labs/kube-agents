@@ -1127,7 +1127,9 @@ report, the root of the task it reported on. The gateway
 attaches it to a human turn, on any route, that names the task (`replyTo`, read as its chain's
 root), a console or MCP turn, and to the next human turn that opens in a chat thread (a Slack,
 Google Chat or Teams thread key, `lib.ThreadKeyedConversation`), which names no task and carries the newest
-report kept for the thread's key, after which the gateway forgets the reports that turn read
+report kept for the thread's key, after which the gateway forgets the reports that turn read, except on a thread with its own session
+pod, where every opening turn carries the newest; a report the gateway stored in its session-state
+bucket outlives a gateway restart
 (`taskId` absent; `spec-chatops-gateway.md`, "Proactive posts"). The hermes-bridge (the platform route, the install's default) frames
 the text as it frames a report it looked up, untrusted and ahead of the words, and skips the lookup
 (`a2a/docs/hermes-bridge.md`); the a2a-worker (the session route) frames it the same way

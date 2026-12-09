@@ -11,7 +11,7 @@ The MCP server is a [Model Context Protocol](https://modelcontextprotocol.io) en
 
 Unless the operator runs with `A2A_MCP_DOOR=false`, it renders beside the console server:
 
-- `<name>-a2a-mcp`: a Deployment running the MCP binary from the `a2a-console` image, a ClusterIP Service on port 8089, and the ServiceAccount of the same name;
+- `<name>-a2a-mcp`: a Deployment running the MCP binary from the `a2a-tools` image, a ClusterIP Service on port 8089, and the ServiceAccount of the same name;
 - `<name>-a2a-mcp-netpol`: a deny-all ingress NetworkPolicy on that pod, so the only way in is `kubectl port-forward`;
 - `<name>-a2a-mcp-token`: a Secret holding the bearer token callers present, minted once by the operator.
 
