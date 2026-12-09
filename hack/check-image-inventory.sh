@@ -221,7 +221,7 @@ check_base_image python deploy/sandbox/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 check_base_image python deploy/docker/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 # The a2a images. All parameterize their builder bases: the auth callout and
 # the gateway already did, the worker arrived with #1334, and the capability
-# verifier and the console are added here, and the AgentProfile dispatcher
+# verifier is added here, and the AgentProfile dispatcher and the tools image
 # beside them.
 check_base_image golang a2a/Dockerfile.authcallout GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.authcallout DISTROLESS_IMAGE DISTROLESS_VERSION
@@ -235,9 +235,6 @@ check_base_image golang a2a/Dockerfile.web-console GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.web-console DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.worker GOLANG_IMAGE GOLANG_VERSION
 check_base_image debian a2a/Dockerfile.worker DEBIAN_IMAGE DEBIAN_VERSION
-check_base_image node a2a/Dockerfile.console NODE_IMAGE NODE_VERSION
-check_base_image golang a2a/Dockerfile.console GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.console DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.tools GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.tools DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.teams-inbound GOLANG_IMAGE GOLANG_VERSION
@@ -411,7 +408,6 @@ check_go_directive a2a/Dockerfile.worker GOLANG_VERSION a2a/go.mod
 # The worker's build stage also builds go-licenses from this module.
 check_go_directive a2a/Dockerfile.worker GOLANG_VERSION hack/licenses/go.mod
 check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.console GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.tools GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.teams-inbound GOLANG_VERSION a2a/go.mod
 check_go_directive hack/ghes-proxy/Dockerfile GOLANG_VERSION hack/ghes-proxy/go.mod
@@ -449,7 +445,7 @@ jq -r '.images[] | select(.tagFrom) | "\(.name)\t\(.tagFrom.file)\t\(.tagFrom.ke
 #    is the string the operator renders into the pod template; the comparison
 #    is on the normalised form, the same way check 1 reads a Dockerfile ARG.
 #    The first-party next defaults (gateway, worker, callout, capability
-#    verifier, console, AgentProfile dispatcher, and the Hermes bridge sidecar) are release images with no fixed tag in the inventory,
+#    verifier, AgentProfile dispatcher, tools, Teams inbound receiver, and the Hermes bridge sidecar) are release images with no fixed tag in the inventory,
 #    so the operator compiles in the bare image name and takes registry and tag
 #    from its own or the agent image; the second check below holds each name to
 #    the inventory's entry, and that entry's repository to the name under the
@@ -507,7 +503,6 @@ check_compiled_image_name a2a-worker k8s-operator/internal/controller/platformag
 check_compiled_image_name a2a-authcallout k8s-operator/internal/controller/platformagent_a2a_callout.go a2aCalloutImageName
 check_compiled_image_name a2a-verifier k8s-operator/internal/controller/platformagent_a2a_verifier.go a2aVerifierImageName
 check_compiled_image_name a2a-dispatcher k8s-operator/internal/controller/platformagent_a2a_dispatcher.go a2aDispatcherImageName
-check_compiled_image_name a2a-console k8s-operator/internal/controller/platformagent_a2a_console.go a2aConsoleImageName
 check_compiled_image_name a2a-tools k8s-operator/internal/controller/platformagent_a2a_mcp.go a2aToolsImageName
 check_compiled_image_name a2a-teams-inbound k8s-operator/internal/controller/platformagent_teams_inbound.go a2aTeamsInboundImageName
 check_compiled_image_name hermes-bridge k8s-operator/internal/controller/platformagent_a2a_bridge.go a2aBridgeImageName

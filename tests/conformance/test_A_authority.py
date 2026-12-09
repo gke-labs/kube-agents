@@ -3977,6 +3977,16 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             if any(self._subject_matches(g, self.CONSOLE_CONFIRM_PROBE) for g in allow)
         )
         self.assertEqual(["console"], writers)
+        # That one writer is the retired A2A console's login (#8701), which
+        # the rendered bus no longer admits: the settled golden's nats.conf has
+        # no user block for it, so nobody can write `.confirm` at all.
+        settled = h.text("golden_settled")
+        self.assertIn("user: console-mcp\n", settled, "the settled golden renders no console-mcp; the check below goes vacuous")
+        self.assertNotIn(
+            "user: console\n",
+            settled,
+            "the rendered nats.conf admits the retired console login, the confirm door's one writer",
+        )
         # Not vacuous: console-mcp is rendered, and does reach the `.in` door.
         in_writers = sorted(
             builder
@@ -4103,11 +4113,11 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         Session pods read their own answer namespace alone, spelled from the
         attested pod, so another pod cannot subscribe to it. No static user
         but the gateway, which reads the asks, may subscribe to anything that
-        reaches an answer or an ask: web and console hold `a2a.>`, and the
+        reaches an answer or an ask: web holds `a2a.>`, and the
         subjects are outside `a2a.*` so that grant never reaches them.
         """
         subscribe = self._conf_subscribe_grants()
-        for user in ("web", "console", "gateway"):
+        for user in ("web", "gateway"):
             self.assertIn(user, subscribe, f"the rendered nats.conf carries no {user} user to check")
         for user, allow in subscribe.items():
             reached = [g for g in allow if self._subject_matches(g, self.TURN_CREDENTIAL_REPLY_PROBE)]
