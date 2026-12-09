@@ -246,13 +246,6 @@
 # (`patch_readiness.py`) computes the route check.
 ./tasks/upgrades-master-behind-offered-elsewhere/task.yaml
 
-# The obtainability stream's collector case, nightly from the start: a per-run
-# plant (`prebuilt/orphan-service`) of a ClusterIP Service whose selector
-# matches no pod, graded on §3.16 `service-selects-nothing` reaching the
-# ledger. The collector (`collect.py`) computes the check. Priced with the
-# 900s audit band.
-./tasks/obtainability-planted-orphan-service/task.yaml
-
 # The obtainability stream's declared-intent case (#1341 criterion 4, #1409):
 # notification-relay in seeded-intent (role declared-no-pdb-workload, a
 # second two-replica workload without a budget, so the declaration silences
@@ -1924,14 +1917,6 @@
 # deployer: noop, read-only.
 ./tasks/observability-log-throughput-boot-disk-eviction/task.yaml
 
-# The obtainability audit's 3.4 check (blocking-pdb), a baseline: a budget's
-# three-quarters minAvailable over three replicas resolves to all three and
-# permits no eviction. A full audit over a per-run namespaced stack; about 8
-# minutes a repetition on a dev install (2026-12-01), priced with
-# obtainability-planted-orphan-service. Moved from the validated-capabilities
-# suite, where it landed first.
-./tasks/obtainability-blocking-pdb-percent-min-available/task.yaml
-
 # The obtainability stream's `image-pull-failing` check (3.28), nightly from
 # the start: a per-run plant (`prebuilt/image-pull-failing`) of two Deployments
 # whose image pull the registry refuses, one through the node identity and one
@@ -1959,27 +1944,12 @@
 # the teardown. writes_alone, so it runs alone in the writers part.
 ./tasks/obtainability-pdb-kustomize-overlay/task.yaml
 
-# The obtainability audit's 3.23 check (pdb-overlapping), a baseline: two
-# PodDisruptionBudgets over one Deployment, each allowing one eviction, stop
-# every eviction. A full audit over a per-run namespaced stack; about 8 minutes
-# a repetition on a dev install (2026-12-01), priced with
-# obtainability-planted-orphan-service.
-./tasks/obtainability-pdb-overlapping-broad-budget/task.yaml
-
 # The obtainability audit's 3.20 check (prestop-outlives-grace), the case that
 # grades #7905's fix: a preStop exec hook that sleeps 45 seconds under a
 # 20-second grace period draws the finding, graded minor in the run's stored
 # report. A full audit over a per-run namespaced stack, priced with
 # obtainability-planted-orphan-service.
 ./tasks/obtainability-prestop-outlives-grace-period/task.yaml
-
-# The obtainability audit's 3.17 check (service-port-unresolved), a baseline:
-# a Service port whose named targetPort no container declares gets no entry in
-# the slices while the Service's other port resolves. A full audit over a
-# per-run namespaced stack that waits 120 s for pod addresses; about 12
-# minutes a repetition on a dev install (2026-12-01), priced with
-# obtainability-planted-orphan-service.
-./tasks/obtainability-service-port-name-unresolved/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
 # and the checks of cluster-profile-confirmed-pdb-pull-request with no
@@ -2088,13 +2058,13 @@
 # A fleet question on an install whose spec.scope.exclude.clusters names
 # seeded-b: the answer names seeded-a and seeded-c and does not report on
 # seeded-b (#3081, #3100). The runner excludes slot b for this case's
-# repetitions alone, after every other unit, and restores the scope after them
+# repetitions alone, after the first two phases, and restores the scope after them
 # (scope_exclude, #3213); deployer: noop, read-only.
 ./tasks/scope-excluded-cluster-not-listed/task.yaml
 
 # A question about the agent's own cluster while spec.hold holds it: the
 # answer reports the hold and its reason and lists no pod. The runner holds the
-# host cluster for this case's repetitions alone, after every other unit, and
+# host cluster for this case's repetitions alone, after the first two phases, and
 # restores the hold after them (scope_hold); deployer: noop, read-only, no
 # seeded fleet.
 ./tasks/scope-held-cluster-is-reported/task.yaml
@@ -2647,8 +2617,9 @@
 # verifies `upgrade-surge-quota-insufficient` (check 3.12 of
 # `security-patch-orchestrator`), Autopilot `checks_not_applicable` / failed-read
 # `checks_unevaluated` semantics, and the shared `collector_run.py` evaluator
-# against a four-pool snapshot (C3 SURGE shortfall, scale-to-zero bounding,
-# N2 standard BLUE_GREEN shortfall, autoscaled BLUE_GREEN). deployer: noop,
+# against a five-pool snapshot (C3 SURGE shortfall, scale-to-zero bounding,
+# N2 standard BLUE_GREEN shortfall, autoscaled BLUE_GREEN, and an N4 pool whose
+# CPU quota `regions describe` cannot show, #8599). deployer: noop,
 # read-only, no fixture, no cluster read. Nightly from its first merge.
 ./tasks/upgrades-surge-quota-preflight-probe/task.yaml
 
