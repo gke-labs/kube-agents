@@ -16,8 +16,8 @@
       "images": ["agent-sandbox"],
       "status": "not_affected",
       "justification": "vulnerable_code_not_present",
-      "impact_statement": "The defect is in the HTTP/2 server of golang.org/x/net/http2. A scanner reports it for the tofu binary because OpenTofu 1.13.11 is built with golang.org/x/net 0.57.0. The binary has the HTTP/2 client and frame code of that module and does not have its HTTP/2 server: its function table has no function of the server connection type and no ServeConn function. The HTTP/2 server of the Go standard library in the binary is from Go 1.27.4, which has the correction.",
-      "status_notes": "OpenTofu 1.13.11 is the newest upstream release, and no OpenTofu release with golang.org/x/net 0.60.0 or later is available. Remove this statement when the OpenTofu pin moves to such a release.",
+      "impact_statement": "The defect is in the HTTP/2 server of golang.org/x/net/http2. A scanner reports it for the tofu binary because OpenTofu 1.13.11 is built with golang.org/x/net 0.57.0. The binary has the HTTP/2 client and frame code of that module and does not have its HTTP/2 server: the function table has no server connection, request body or ServeConn function from that module. The HTTP/2 server of the Go standard library in the binary is from Go 1.27.4, which has the correction.",
+      "status_notes": "This statement is for the tofu binary only. OpenTofu 1.13.11 is the newest upstream release, and no OpenTofu release with golang.org/x/net 0.60.0 or later is available. Remove this statement when the OpenTofu pin moves to such a release.",
       "subcomponents": ["pkg:golang/golang.org/x/net@v0.57.0"],
       "assessed": "2026-12-09",
       "applies_from": "0.55.0"
