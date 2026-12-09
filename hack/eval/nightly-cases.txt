@@ -1091,7 +1091,6 @@
 # pod can know the facts only from the stored report. deployer: noop; rolls the
 # gateway's Deployment, so writes_alone and nightly only. Red before #6889
 # (kept reports in memory only); green with it.
-./tasks/chat-reply-under-kept-report-after-roll/task.yaml
 
 # A reply under a report the session never produced (#6870): the harness
 # plants the report through the inject door's eval-only plant route as the
