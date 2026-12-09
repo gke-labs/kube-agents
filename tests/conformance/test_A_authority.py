@@ -4713,7 +4713,9 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # on the shared path, whatever role the caller asked to index it
         # under; the project path takes only a snapshot so labelled.
         self.assertIn("if isProject && !expectProject {", curator)
-        self.assertIn('if expectProject && !isProject && (resp.StatusCode == http.StatusOK || strings.TrimSpace(parsed.Role) != "") {', curator)
+        # Any unlabelled answer, a refusal included: the broker labels every
+        # answer it gives a project repository once its role is known.
+        self.assertIn("if expectProject && !isProject {", curator)
         # And a repository the install lists in project_repos never reaches
         # the shared path, whatever role the caller asserts, managed
         # included: the project list is asked ahead of the asserted role, and

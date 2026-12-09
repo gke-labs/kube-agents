@@ -685,10 +685,20 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-project-snapshot-label-unchecked",
         "a2a/memory/curator.go",
-        ('\tif expectProject && !isProject && (resp.StatusCode == http.StatusOK || strings.TrimSpace(parsed.Role) != "") {\n', "\tif false {\n"),
+        ("\tif expectProject && !isProject {\n", "\tif false {\n"),
         "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
         "trust the curator's own list when the broker disagrees -- a snapshot "
         "the broker served as managed is then indexed as project memory",
+    ),
+    Mutation(
+        "A3-project-unlabelled-refusal-indexed",
+        "a2a/memory/curator.go",
+        ("\tif expectProject && !isProject {\n",
+         '\tif expectProject && !isProject && (resp.StatusCode == http.StatusOK || strings.TrimSpace(parsed.Role) != "") {\n'),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "let an unlabelled refusal through, since only an archive was ever "
+        "labelled -- a too-large or path-not-found answer for a repository "
+        "the broker doesn't list as project is then indexed as an empty one",
     ),
     Mutation(
         "A3-project-index-takes-caller-records",
