@@ -516,3 +516,175 @@ def test_a_home_post_directive_is_refused_off_the_slack_transport(monkeypatch):
         monkeypatch.setenv("AGENT_TRANSPORT", transport)
         result = h._execute(f"  \n{slack.HOME_POST_DIRECTIVE} {MARKER}]\nq", opening_turn=True)
         assert result.has_errors() and "needs AGENT_TRANSPORT=slack" in result.errors[0]
+
+
+def test_task_card_progress_is_filtered_and_slack_bold_lead_is_normalized():
+    progress = {
+        "ts": "1800000003.000100",
+        "user": BOT,
+        "text": "Check pods ✓ All 37 active pods are Running.",
+        "blocks": [{"type": "task_card", "task_id": "t_1", "title": "Check pods", "status": "complete"}],
+    }
+    answer = {
+        "ts": "1800000008.000100",
+        "user": BOT,
+        "text": "*All pods outside `kube-system` are Running and no node has memory pressure.* All 4 nodes report False.",
+    }
+    assert slack.is_progress(progress) is True
+    got = harness._slack_report([ACK, progress, answer])
+    assert "Check pods" not in got
+    assert f"Result of delegated task {slack.post_id(answer)}:\n**All pods outside `kube-system`" in got
+
+
+def test_sidebar_attachment_buttons_mark_a_question_and_split_inline_options():
+    question = {
+        "ts": "1800000009.000100",
+        "user": BOT,
+        "text": (
+            "Which fix for payments-api's OOMKilled restarts should I go with? "
+            "Container api hits its 64Mi limit. Which one? "
+            "• Replace command with sleep infinity "
+            "• Raise memory limit to 128Mi "
+            "(Question from card t_d950352a.)"
+        ),
+        "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "*Which fix?*"}}],
+        "attachments": [
+            {
+                "color": "#ECB22E",
+                "blocks": [
+                    {
+                        "type": "actions",
+                        "elements": [
+                            {"type": "button", "text": {"type": "plain_text", "text": "Replace command"}},
+                            {"type": "button", "text": {"type": "plain_text", "text": "Raise memory limit"}},
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    assert slack.has_buttons(question) is True
+    got = harness._slack_report([ACK, question])
+    assert f"Question from delegated task {slack.post_id(question)}:\n" in got
+    assert "(Question from card" not in got
+    assert "Which one?\n• Replace command with sleep infinity\n• Raise memory limit to 128Mi" in got
+
+
+def test_link_and_board_buttons_stay_results_and_code_asterisks_stay_intact():
+    plan_progress = {
+        "ts": "1800000003.000100",
+        "user": BOT,
+        "text": "Plan running",
+        "blocks": [{"type": "plan", "title": "Plan"}],
+    }
+    pr_result = {
+        "ts": "1800000008.000100",
+        "user": BOT,
+        "text": "*Cron `*/5 * * * *` is healthy.* Opened a PR.",
+        "attachments": [
+            {
+                "color": "#2EB67D",
+                "blocks": [
+                    {
+                        "type": "actions",
+                        "elements": [
+                            {
+                                "type": "button",
+                                "action_id": "kage.link.0",
+                                "url": "https://github.com/example/repo/pull/1",
+                                "text": {"type": "plain_text", "text": "View PR"},
+                            },
+                            {
+                                "type": "button",
+                                "action_id": "kage_board.retry",
+                                "value": "row-0",
+                                "text": {"type": "plain_text", "text": "Retry"},
+                            },
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+    assert slack.is_progress(plan_progress) is True
+    assert slack.has_buttons(pr_result) is False
+    got = harness._slack_report([ACK, plan_progress, pr_result])
+    assert "Plan running" not in got
+    assert f"Result of delegated task {slack.post_id(pr_result)}:\n**Cron `*/5 * * * *` is healthy.** Opened a PR." in got
+
+
+def test_prose_bullets_before_question_mark_are_not_split():
+    question = {
+        "ts": "1800000009.000100",
+        "user": BOT,
+        "text": "payments-api (OOMKilled • 64Mi). Which fix? • Option A • Option B",
+        "attachments": [
+            {
+                "blocks": [
+                    {
+                        "type": "actions",
+                        "elements": [{"type": "button", "action_id": "kage.choice.0", "text": {"type": "plain_text", "text": "Option A"}}],
+                    }
+                ]
+            }
+        ],
+    }
+    assert slack.card_post_text(question) == "payments-api (OOMKilled • 64Mi). Which fix?\n• Option A\n• Option B"
+
+
+def test_question_marks_inside_choice_labels_still_split_all_options():
+    question = {
+        "ts": "1800000009.000200",
+        "user": BOT,
+        "text": "payments-api (OOMKilled • 64Mi). Which fix? • Scale to 2 replicas? • Inspect https://x/logs?pod=web",
+        "attachments": [
+            {
+                "blocks": [
+                    {
+                        "type": "actions",
+                        "elements": [{"type": "button", "action_id": "kage.choice.0", "text": {"type": "plain_text", "text": "Scale"}}],
+                    }
+                ]
+            }
+        ],
+    }
+    assert slack.card_post_text(question) == (
+        "payments-api (OOMKilled • 64Mi). Which fix?\n"
+        "• Scale to 2 replicas?\n"
+        "• Inspect https://x/logs?pod=web"
+    )
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (
+            "*All pods (including *coredns*) are Running.* All 4 nodes report False.",
+            "**All pods (including *coredns*) are Running.** All 4 nodes report False.",
+        ),
+        (
+            "*Note: *not* recommended.* More detail.",
+            "**Note: *not* recommended.** More detail.",
+        ),
+        (
+            "*Path /a/*b is healthy.* Checked now.",
+            "**Path /a/*b is healthy.** Checked now.",
+        ),
+        (
+            "*Use ``foo`bar`` here.* Done.",
+            "**Use ``foo`bar`` here.** Done.",
+        ),
+    ],
+)
+def test_slack_bold_lead_handles_inner_asterisks_and_double_backticks(text, expected):
+    post = {"ts": "1800000010.000100", "user": BOT, "text": text}
+    assert slack.card_post_text(post) == expected
+
+
+def test_slack_bold_lead_is_linear_on_pathological_unclosed_asterisks():
+    import time
+
+    pathological = "*" + "a*b" * 2000 + " "
+    start = time.monotonic()
+    assert slack.card_post_text({"ts": "1800000010.000200", "user": BOT, "text": pathological}) == pathological
+    assert time.monotonic() - start < 0.5

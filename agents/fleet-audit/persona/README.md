@@ -2,7 +2,7 @@
 
 The persona of the `fleet-audit` AgentProfile: the parent of the install's fleet-wide scheduled audits and of onboarding's first inventory. It reads no cluster itself. It delegates one `cluster` task per cluster, collects their results, and composes the audit's report with the `fleet-audit` skill's scripts. [`instructions.md`](instructions.md) is that procedure.
 
-It's published as the `persona-fleet-audit` image (`a2a/Dockerfile.persona-fleet-audit`): this directory under `/files`, on the pinned busybox base, as `persona-cluster` and `persona-tse` are.
+It's published as the `persona-fleet-audit` image (`a2a/Dockerfile.persona-fleet-audit`): this directory under `/files`, on the base image that `images.json` pins for the persona images, as `persona-cluster` and `persona-tse` are.
 
 `skills_manifest.sha256` is this directory's content manifest, which the profile worker checks the image's files against at start ([Content manifest](../../../a2a/lib/persona/README.md#content-manifest)). After changing any file here, run `make persona-manifests` (or `make docs-generate`, which runs it) from the repository root; `a2a/cmd/persona`'s tests fail until the manifest matches.
 
@@ -14,7 +14,5 @@ The report scripts aren't in the persona: `audit_report.py` alone is over the pe
 
 ## What a run needs that isn't here
 
-- A finish that writes the shadow run's own report and nothing else. Until it exists, a shadow run finishes with `--dry-run`, which writes nothing.
 - The profile's opt-in to delegation, which delegation from a profile task requires.
-- The report store switch on profile workers (#6110).
-- A live finish, and `start`'s run record. Without `start`, `finish` treats every repository as unsearched for declared intent and says so as a coverage gap.
+- A live finish.

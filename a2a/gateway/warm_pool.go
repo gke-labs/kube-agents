@@ -370,6 +370,42 @@ func (g *Gateway) sweepWarmClaims(ctx context.Context) {
 	g.dropGoneWarmClaims(ctx, claims, warm)
 }
 
+// sweepWarmPoolOff deletes the unclaimed warm pods a gateway with no pool
+// finds, for the sweep (#8101). A pool that was on and is now off (the route
+// back to platform, warmSessions lowered to 0, a cap below two) leaves the
+// pods the earlier gateway made, and with no pool here nothing claims them and
+// nothing replaces them: left alone, each waits out its idle exit
+// (warmRecycleAge) holding its requests, its slot in the session quota and
+// whatever image it was made with. A claimed pod serves its conversation and
+// is left to the reap, as is a pod something was published to, its claim lost
+// or not (deleteWarmIfUnclaimed checks both, and leadership, again before the
+// delete). With the pool on, warmPoolOnce does this for pods made under an
+// earlier config, so this does nothing.
+func (g *Gateway) sweepWarmPoolOff(ctx context.Context) {
+	if g.warmPoolOn() {
+		return
+	}
+	warm, err := g.spawner.WarmPods(ctx)
+	if err != nil {
+		g.log.Warn("sweep: warm pod list failed; warm pods kept", "err", err)
+		return
+	}
+	if len(warm) == 0 {
+		return
+	}
+	claims, err := g.reg.WarmClaims(ctx)
+	if err != nil {
+		g.log.Warn("sweep: warm claim index read failed; warm pods kept", "err", err)
+		return
+	}
+	for _, p := range warm {
+		if _, claimed := claims[p.Name]; claimed || p.Gone {
+			continue
+		}
+		g.deleteWarmIfUnclaimed(ctx, p.Name, "this gateway keeps no warm pool")
+	}
+}
+
 // warmPoolLoop is the leader's pool keeper.
 func (g *Gateway) warmPoolLoop(ctx context.Context) {
 	g.warmPoolOnce(ctx)

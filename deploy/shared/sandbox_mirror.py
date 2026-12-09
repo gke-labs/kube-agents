@@ -99,6 +99,12 @@ MIGRATION_MARKER = ".sandbox-migrated"
 # without a mkdir -p first, which is how it behaved before the shell moved.
 SKELETON_DIRS = ("artifacts", "gitops", "plans", "scratch", "tmp", "workspace")
 
+# The maximum number of homes pushed, created, or removed in a single remote
+# shell invocation. Kept well under Linux's MAX_ARG_STRLEN (128 KiB per argument)
+# so installs with hundreds of Cluster Agent profiles do not fail with E2BIG
+# (Argument list too long: 'ssh', gke-labs#8116).
+HOMES_BATCH_SIZE = 50
+
 # What this script returns, and what the agent pod's entrypoint does with it.
 #
 # Almost everything is EXIT_RETRY, because the next container start fixes it on
@@ -672,7 +678,7 @@ REMOVE_RESULT_PREFIX = "remove-result: "
 
 
 def remove_profile_homes(ssh: list[str], remote_root: str, homes: list[str]) -> list[str]:
-    """Remove each deleted profile's home from the sandbox, in one remote call;
+    """Remove each deleted profile's home from the sandbox, in batches of HOMES_BATCH_SIZE;
     return the homes still there afterwards.
 
     Over the same SSH hop and account the skeleton push uses, so the sandbox
@@ -682,21 +688,31 @@ def remove_profile_homes(ssh: list[str], remote_root: str, homes: list[str]) -> 
     One rm for every home, then each path checked: a home the rm could not
     take is reported by name rather than failing the rest (#4574). The remote
     script ends 0 itself, so only the hop failing raises.
+
+    Divided into batches of HOMES_BATCH_SIZE so that installs with hundreds of
+    deleted cluster profiles do not exceed the kernel's MAX_ARG_STRLEN (128 KiB)
+    on the remote ssh invocation (gke-labs#8116).
     """
-    paths = [f"{remote_root}/{home}" for home in homes]
-    targets = " ".join(shlex.quote(p) for p in paths)
-    # Survivors come back as their 1-based position in the argument list, never
-    # as their path: a name holding a line break would otherwise split into rows
-    # that match nothing and read as removed.
-    result = remote(
-        ssh,
-        f"rm -rf -- {targets}; i=0; for t in {targets}; do i=$((i+1)); "
-        "if [ -e \"$t\" ] || [ -L \"$t\" ]; then printf 'left %d\\n' \"$i\"; fi; done; exit 0",
-    )
-    left_at = {int(line[len("left "):]) for line in result.stdout.split("\n")
-               if line.startswith("left ") and line[len("left "):].isdigit()}
-    left = [home for n, home in enumerate(homes, start=1) if n in left_at]
-    removed = [home for home in homes if home not in left]
+    homes_list = list(homes)
+    if not homes_list:
+        return []
+    left: list[str] = []
+    for i in range(0, len(homes_list), HOMES_BATCH_SIZE):
+        batch = homes_list[i : i + HOMES_BATCH_SIZE]
+        paths = [f"{remote_root}/{home}" for home in batch]
+        targets = " ".join(shlex.quote(p) for p in paths)
+        # Survivors come back as their 1-based position in the argument list, never
+        # as their path: a name holding a line break would otherwise split into rows
+        # that match nothing and read as removed.
+        result = remote(
+            ssh,
+            f"rm -rf -- {targets}; i=0; for t in {targets}; do i=$((i+1)); "
+            "if [ -e \"$t\" ] || [ -L \"$t\" ]; then printf 'left %d\\n' \"$i\"; fi; done; exit 0",
+        )
+        left_at = {int(line[len("left "):]) for line in result.stdout.split("\n")
+                   if line.startswith("left ") and line[len("left "):].isdigit()}
+        left.extend(home for n, home in enumerate(batch, start=1) if n in left_at)
+    removed = [home for home in homes_list if home not in left]
     if removed:
         log(f"removed {len(removed)} deleted profile home(s) from the sandbox: {', '.join(removed)}")
     if left:
@@ -713,37 +729,42 @@ def _print_remove_result(removed: list[str], left: list[str], refused: list[str]
 def push_skeleton(ssh: list[str], remote_root: str, homes: list[str]) -> None:
     """Make every home's working directories exist, whatever is there now.
 
-    A single remote shell invocation rather than one per directory: nine homes
-    times seven directories is sixty-three SSH round trips otherwise, on a path
-    that runs on every container start.
+    Divided into batches of HOMES_BATCH_SIZE so that installs with hundreds of
+    cluster profiles do not exceed the kernel's MAX_ARG_STRLEN (128 KiB) on the
+    remote ssh invocation (gke-labs#8116).
 
     Targets are pushed parent-first, so a home root that has to be displaced is
     a directory again before its own skeleton is created inside it. Under the
     operator the machine home and ``profiles/platform`` are mount points, so
     they are always directories and never need it; a cluster-profile home can.
     """
-    targets = []
-    for home in homes:
-        base = f"{remote_root}/{home}" if home else remote_root
-        targets.append(base)
-        targets.extend(f"{base}/{d}" for d in SKELETON_DIRS)
-    suffix = f"{DISPLACED_SUFFIX}-{time.strftime(DISPLACED_STAMP_FORMAT)}"
-    result = remote(
-        ssh,
-        SKELETON_SHELL.format(
-            targets=" ".join(shlex.quote(t) for t in targets),
-            suffix=shlex.quote(suffix),
-        ),
-    )
-    for line in result.stdout.splitlines():
-        if line.startswith("displaced "):
-            path = line[len("displaced ") :]
-            log(
-                f"{path} was not a directory; moved it to {path}{suffix} and created "
-                "the directory. Nothing reads the moved copy -- delete it once you "
-                "know what put it there."
-            )
-    log(f"skeleton in place for {len(homes)} home(s): {', '.join(h or '<machine>' for h in homes)}")
+    homes_list = list(homes)
+    if not homes_list:
+        return
+    for i in range(0, len(homes_list), HOMES_BATCH_SIZE):
+        batch = homes_list[i : i + HOMES_BATCH_SIZE]
+        targets = []
+        for home in batch:
+            base = f"{remote_root}/{home}" if home else remote_root
+            targets.append(base)
+            targets.extend(f"{base}/{d}" for d in SKELETON_DIRS)
+        suffix = f"{DISPLACED_SUFFIX}-{time.strftime(DISPLACED_STAMP_FORMAT)}"
+        result = remote(
+            ssh,
+            SKELETON_SHELL.format(
+                targets=" ".join(shlex.quote(t) for t in targets),
+                suffix=shlex.quote(suffix),
+            ),
+        )
+        for line in result.stdout.splitlines():
+            if line.startswith("displaced "):
+                path = line[len("displaced ") :]
+                log(
+                    f"{path} was not a directory; moved it to {path}{suffix} and created "
+                    "the directory. Nothing reads the moved copy -- delete it once you "
+                    "know what put it there."
+                )
+    log(f"skeleton in place for {len(homes_list)} home(s): {', '.join(h or '<machine>' for h in homes_list)}")
 
 
 def push_cluster_identities(
@@ -757,9 +778,9 @@ def push_cluster_identities(
     recreated sandbox volume, a profile created after the last start, a
     re-scaffold that corrected an identity. Overwrites, for the last of those.
 
-    One remote call for the whole set. Nine cluster profiles is nine SSH round
-    trips otherwise, on a path that runs on every container start, and the
-    files are a few hundred bytes each.
+    Divided into batches of HOMES_BATCH_SIZE so that installs with hundreds of
+    cluster profiles do not exceed the kernel's MAX_ARG_STRLEN (128 KiB) on the
+    remote ssh invocation (gke-labs#8116).
 
     A profile whose USER.md is missing is skipped without comment: the scaffold
     writes it last, so this legitimately runs before it exists (the scaffold's
@@ -784,7 +805,9 @@ def push_cluster_identities(
         pushed.append(home)
     if not writes:
         return
-    remote(ssh, "\n".join(["set -e", *writes]))
+    for i in range(0, len(writes), HOMES_BATCH_SIZE):
+        batch = writes[i : i + HOMES_BATCH_SIZE]
+        remote(ssh, "\n".join(["set -e", *batch]))
     log(
         f"delivered {CLUSTER_IDENTITY_FILE} to {len(pushed)} cluster profile(s): "
         + ", ".join(pushed)

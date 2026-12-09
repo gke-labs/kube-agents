@@ -105,8 +105,10 @@ var (
 var (
 	// nextStepLine is NEXT_STEP_LINE, matched against a whole line, and
 	// nextStepRefused is NEXT_STEP_REFUSED: what a declared step's label
-	// cannot hold.
-	nextStepLine    = regexp.MustCompile(`(?i)^\[next:([^\]\n]*)\]$`)
+	// cannot hold. A label may hold bracketed runs one deep, such as the
+	// scrub's "[redacted]", so the line still reads as a step (one the label
+	// rule then refuses); two steps on one line do not.
+	nextStepLine    = regexp.MustCompile(`(?i)^\[next:((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]$`)
 	nextStepRefused = regexp.MustCompile(`[<>|\[\]]`)
 )
 
@@ -693,7 +695,8 @@ const stepLineOpen = "[next:"
 
 // heldStepTail is text cut before its last line when that line, trimmed on
 // the left, is or may still become a step line: a prefix of "[next:", a line
-// that opens with it and has no "]" yet, or a whole step line with any blank
+// that opens with it and whose brackets are still open (bracketsOpen), or a
+// whole step line with any blank
 // lines after it. A harness
 // that streams prose in deltas can split a step line across two of them, and
 // each piece stripped on its own (visibleText) would let both halves
@@ -713,10 +716,31 @@ func heldStepTail(text string) (string, string) {
 	if last == "" {
 		return text, ""
 	}
-	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && !strings.Contains(last, "]")) {
+	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && bracketsOpen(last)) {
 		return text[:cut], text[cut:]
 	}
 	return text, ""
+}
+
+// bracketsOpen is whether line, read left to right, has its first "[" still
+// open: an open step line, including one whose label has an inner bracketed
+// run ("[next: rotate [redacted]" still waits for its last "]"). Once that
+// first "[" closes the line can no longer become a step line, whatever
+// follows ("[next: a] [b").
+func bracketsOpen(line string) bool {
+	depth := 0
+	for _, r := range line {
+		switch r {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth <= 0 {
+				return false
+			}
+		}
+	}
+	return depth > 0
 }
 
 // stepShaped is slack_moments._step_shaped: whether line, trimmed as the
@@ -752,20 +776,61 @@ func visibleOr(answer string) string {
 // line anywhere, declares none, and the answer is returned as written with
 // an empty label.
 func nextStep(answer string) (string, string) {
+	label, linked, ok := declaredStep(answer)
+	if !ok || linked || runeLen(label) > buttonTextMax || nextStepRefused.MatchString(label) {
+		return answer, ""
+	}
+	lines := strings.Split(strings.TrimRightFunc(answer, isPySpace), "\n")
+	return strings.TrimRightFunc(strings.Join(lines[:len(lines)-1], "\n"), isPySpace), label
+}
+
+// refusedStep is slack_moments.refused_step: the label of the one step an
+// answer declares when nextStep refuses it for its length or for a bracket
+// (a scrubbed "[redacted]" in it, say), so the layout can still say it in
+// words; empty when the answer declares none, when nextStep takes it, when
+// it holds a link or a mention, which no layout says, or when nothing but
+// its bracketed runs holds a letter or digit ("[next: [redacted]]").
+func refusedStep(answer string) string {
+	label, linked, ok := declaredStep(answer)
+	if !ok || linked || (runeLen(label) <= buttonTextMax && !nextStepRefused.MatchString(label)) ||
+		!hasAlnum(bracketedRun.ReplaceAllString(label, "")) {
+		return ""
+	}
+	return label
+}
+
+// bracketedRun is a label's innermost bracketed run (BRACKETED_RUN).
+var bracketedRun = regexp.MustCompile(`\[[^\[\]]*\]`)
+
+// hasAlnum is whether s holds a letter or digit.
+func hasAlnum(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) >= 0
+}
+
+// declaredStep is slack_moments._declared_step: the label of the one step
+// line an answer ends on, made plain (plainLine) with its spaces collapsed,
+// and whether the label as written holds a link or a mention (stepLinked),
+// read before plainLine can drop a markdown link's url; false when the last
+// line is no step line, when another line is one, or when the label holds
+// no letter or digit.
+func declaredStep(answer string) (label string, linked, ok bool) {
 	lines := strings.Split(strings.TrimRightFunc(answer, isPySpace), "\n")
 	m := nextStepLine.FindStringSubmatch(pyStrip(lines[len(lines)-1]))
 	if m == nil {
-		return answer, ""
+		return "", false, false
 	}
 	for _, line := range lines[:len(lines)-1] {
 		if stepShaped(line) {
-			return answer, ""
+			return "", false, false
 		}
 	}
-	label := strings.Join(strings.FieldsFunc(plainLine(m[1]), isPySpace), " ")
-	if runeLen(label) > buttonTextMax || nextStepRefused.MatchString(label) ||
-		strings.IndexFunc(label, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) < 0 {
-		return answer, ""
+	label = strings.Join(strings.FieldsFunc(plainLine(m[1]), isPySpace), " ")
+	if !hasAlnum(label) {
+		return "", false, false
 	}
-	return strings.TrimRightFunc(strings.Join(lines[:len(lines)-1], "\n"), isPySpace), label
+	return label, stepLinked.MatchString(m[1]), true
 }
+
+// stepLinked is STEP_LINKED: a link or a mention in a step's label as
+// written, a markdown link's "](" or Slack's "<", ">" or "|".
+var stepLinked = regexp.MustCompile(`\]\(|[<>|]`)

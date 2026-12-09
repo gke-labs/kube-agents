@@ -8,6 +8,7 @@ shared helpers two of them source live in the sibling [`../installer/`](../insta
 | Script                                     | What it does                                                                            |
 | ------------------------------------------ | --------------------------------------------------------------------------------------- |
 | `audit_canary_compare.py`                  | Compares each recent canary run of a fleet audit with the live run beside it, read-only |
+| `check_image_override.py`                  | Checks the images the operator derives from an agent image override exist (see below)   |
 | `dev_rebuild_agent.sh`                     | Rebuilds the agent image and the two that follow its tag, and redeploys (see below)     |
 | `measure_kubectl_admission_overhead.sh`    | Times kubectl with and without its wrapper inside a pod; prints p50 and p95 (see below) |
 | `profile_kubectl_costs.py`                 | Profiles each fleet-wide `kubectl get` and writes `deploy/sandbox/kubectl-costs.json`   |
@@ -20,15 +21,38 @@ shared helpers two of them source live in the sibling [`../installer/`](../insta
 `dev_rebuild_agent.sh` is what `make dev-rebuild-agent` runs. It builds three images under one
 dev tag, because the operator takes two sidecar images from the agent image on the
 `PlatformAgent` (the same registry path and tag): `platform-agent`, `credential-proxy` and
-`hermes-bridge`, the last one built from the new agent image
+`hermes-bridge`, the last one the bridge binary alone under the same tag
 ([where the bridge runs](../../a2a/docs/hermes-bridge.md)). An operator that has
 `A2A_BRIDGE_IMAGE` or `CREDENTIAL_PROXY_IMAGE` set keeps that image for the sidecar. `kube-proxy`,
 the shell sandbox and the `a2a-*` images follow the operator's image, so a rebuild does not move
-them.
+them. Before it patches the `PlatformAgent` it runs `check_image_override.py` and stops if either
+derived image is missing.
+
+`check_image_override.py` is the same check for an override made any other way, such as
+`helm upgrade --set platformAgent.deployment.image.tag=...` on a shared install. Run it first:
+
+```bash
+python3 scripts/dev/check_image_override.py --agent-image <repository>/platform-agent:<tag> \
+  --release kube-agents --context <kube context>
+```
+
+It prints the credential broker and hermes-bridge images the operator will render for that agent
+image, using the operator's own derivation, and exits 1 when one of them is missing from Artifact
+Registry, with the shape of the `credentialProxy.image` or `hermesBridge.image` flags that pin one
+that exists. Pass such pins as `--proxy-image` and `--bridge-image` to check them instead. With
+`--context` it reads `CREDENTIAL_PROXY_IMAGE` and `A2A_BRIDGE_IMAGE` off the operator first, since
+either one replaces its derivation, and for a digest-pinned agent image it takes the CR's tag from
+`--cr-tag`. An image it cannot ask about (another registry, or a failed `gcloud` call) is reported
+as not checked rather than missing.
+`helm --dry-run` cannot catch this, because the operator renders those images and the chart does
+not. With `--release` it also reads the helm history and warns when an upgrade or rollback at helm's
+default `--history-max` (10) would delete revisions, naming them, so a restore does not lose the
+revision it rolls back to.
 
 `measure_kubectl_admission_overhead.sh` times the admission on every command in the shell
 sandbox. On a session pod the wrapper skips the admission for commands it never charges, and for
-every command when the tier fits the pod's memory limit. To time the admission there, run in a pod
+every command when the tier fits the pod's memory limit, except under gVisor, where it never
+skips them all. To time the admission there, run in a pod
 where the tier does not fit (`KUBEAGENTS_KUBECTL_COST_TIER=fleet` on a 2Gi pod, for example), or
 call `/usr/local/libexec/kubectl-admit` directly.
 

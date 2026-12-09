@@ -6,7 +6,7 @@ builders (`docker build` and the crane reader in agentplugins/lib/plugin_image.s
 read alike. The fence carries no grammar; it compares the stripped body to
 those two lines.
 
-The plugin images pin `busybox:musl` by digest in a literal FROM rather than an
+The plugin images pin `debian:trixie-slim` by digest in a literal FROM rather than an
 ARG pair, so `check_base_image` never reaches them. CI only ever runs the script
 on a tree where this check passes, so its fail paths would otherwise execute
 nowhere. The function is lifted from the script's own text and run under bash
@@ -37,12 +37,13 @@ _LIFTED_FUNCTIONS = ("fail", "normalise", "check_literal_from")
 # The call sites, asserted present because the lift below supplies its own;
 # the third argument is the COPY source each plugin Dockerfile names.
 _CALL_SITES = (
-    "check_literal_from busybox agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/",
-    "check_literal_from busybox agentplugins/gke-stockout-investigator/Dockerfile files/",
+    "check_literal_from debian agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/",
+    "check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile files/",
     # A persona image: the persona directory is the context, the payload /files/.
-    "check_literal_from busybox a2a/Dockerfile.persona-cluster . /files/",
-    "check_literal_from busybox a2a/Dockerfile.persona-tse . /files/",
-    "check_literal_from busybox a2a/Dockerfile.persona-fleet-audit . /files/",
+    "check_literal_from debian a2a/Dockerfile.persona-cluster . /files/",
+    "check_literal_from debian a2a/Dockerfile.persona-tse . /files/",
+    "check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/",
+    "check_literal_from debian a2a/Dockerfile.persona-helpers . /files/",
 )
 
 # The sweep after the call sites: a plugin Dockerfile the fence never saw is
@@ -54,10 +55,10 @@ _SWEEP_INVOCATION = f"\n{_SWEEP}\n"
 _PLUGIN_DIR_DECLARATION = "readonly PLUGIN_DIR=agentplugins"
 _UNFENCED = "has no check_literal_from call"
 
-_NAME = "busybox"
-_REPOSITORY = "docker.io/library/busybox"
-_PIN = "musl@sha256:" + "a" * 64
-_OTHER_PIN = "musl@sha256:" + "b" * 64
+_NAME = "debian"
+_REPOSITORY = "docker.io/library/debian"
+_PIN = "trixie-slim@sha256:" + "a" * 64
+_OTHER_PIN = "trixie-slim@sha256:" + "b" * 64
 _SRC = "files/"
 _SHAPE = "must be exactly two lines"
 
@@ -87,7 +88,7 @@ def _run_persona_sweep(fenced: bool) -> subprocess.CompletedProcess:
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
         (root / "a2a").mkdir()
-        (root / "a2a" / "Dockerfile.persona-x").write_text(f"FROM busybox:{_PIN}\nCOPY . /files/\n", encoding="utf-8")
+        (root / "a2a" / "Dockerfile.persona-x").write_text(f"FROM debian:{_PIN}\nCOPY . /files/\n", encoding="utf-8")
         call = f"check_literal_from {_NAME} a2a/Dockerfile.persona-x . /files/\n" if fenced else ""
         script = (
             f"set -u\nstatus=0\nINVENTORY=images.json\n{_PLUGIN_DIR_DECLARATION}\n"
@@ -106,7 +107,7 @@ def _run_sweep(present: tuple, fenced: tuple, body: str = None) -> subprocess.Co
     """Plant `body` (default: the shape, pinned as the inventory) as the Dockerfile
     of every plugin in `present`, fence those in `fenced`, then sweep."""
     if body is None:
-        body = f"FROM busybox:{_PIN}\nCOPY {_SRC} /\n"
+        body = f"FROM debian:{_PIN}\nCOPY {_SRC} /\n"
     text = _SCRIPT.read_text()
     functions = "".join(lift_function(name, text, _SCRIPT) for name in _LIFTED_FUNCTIONS + (_SWEEP,))
     with tempfile.TemporaryDirectory() as tmp:
@@ -136,23 +137,23 @@ class CheckLiteralFromTest(unittest.TestCase):
         # dash, a `# word=` note below the FROM, which is a comment to Docker
         # and to the fence alike.
         for text in (
-            f"FROM busybox:{_PIN}\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN}\nCOPY {_SRC} /\n",
             f"FROM {_REPOSITORY}:{_PIN}\nCOPY {_SRC} /\n",
-            f"# docker build --platform linux/amd64 \\\n#   -t plugin .\n\nFROM busybox:{_PIN}\n\n  # Pinned by digest \u2014 see images.json \u2026\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN}\n# platform=linux/amd64 is the only one the operator schedules\nCOPY {_SRC} /\n",
+            f"# docker build --platform linux/amd64 \\\n#   -t plugin .\n\nFROM debian:{_PIN}\n\n  # Pinned by digest \u2014 see images.json \u2026\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN}\n# platform=linux/amd64 is the only one the operator schedules\nCOPY {_SRC} /\n",
         ):
             with self.subTest(text=text):
                 result = _run_check(text)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_drifted_digest_fails_naming_the_dockerfile(self):
-        result = _run_check(f"FROM busybox:{_OTHER_PIN}\nCOPY {_SRC} /\n")
+        result = _run_check(f"FROM debian:{_OTHER_PIN}\nCOPY {_SRC} /\n")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Dockerfile: FROM pins", result.stderr)
         self.assertIn(_PIN, result.stderr)
 
     def test_drifted_inventory_fails(self):
-        result = _run_check(f"FROM busybox:{_PIN}\nCOPY {_SRC} /\n", pin=_OTHER_PIN)
+        result = _run_check(f"FROM debian:{_PIN}\nCOPY {_SRC} /\n", pin=_OTHER_PIN)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(_OTHER_PIN, result.stderr)
 
@@ -161,32 +162,32 @@ class CheckLiteralFromTest(unittest.TestCase):
         # that is merely not the shape: refused with the expected lines and
         # the body found, never reported as a pin in step or as drift.
         cases = (
-            f"from busybox:{_PIN}\nCOPY {_SRC} /\n",
-            f"From busybox:{_PIN}\nCOPY {_SRC} /\n",
-            f"  FROM busybox:{_PIN}\nCOPY {_SRC} /\n",
-            f"FROM  busybox:{_PIN}\nCOPY {_SRC} /\n",
-            f"FROM\tbusybox:{_PIN}\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN} AS base\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN}\tAS base\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN}\x0bAS base\nCOPY {_SRC} /\n",
-            f"FROM --platform=linux/amd64 busybox:{_PIN}\nCOPY {_SRC} /\n",
-            f"FROM --platform=linux/arm64 busybox:{_PIN}\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN}\r\nCOPY {_SRC} /\r\n",
-            f"\ufeffFROM busybox:{_PIN}\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN}\n FROM busybox:{_OTHER_PIN}\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN} \\\n    AS base\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN} AS base\nRUN echo \\\\\nFROM busybox:{_OTHER_PIN}\nCOPY {_SRC} /\n",
-            f"FROM golang:1.27-alpine AS build\nFROM busybox:{_PIN}\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN}\nRUN rm -rf /bin\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN}\nCOPY <<EOF /x\nFROM busybox:{_OTHER_PIN}\nEOF\n",
-            f"FROM busybox:{_PIN}\nCOPY <<EOF /\n",
-            f"FROM busybox:{_PIN}\nCOPY --from=alpine:latest /bin/busybox /bin/busybox\nCOPY {_SRC} /\n",
-            f"FROM busybox:{_PIN}\ncopy --chown=1000:1000 {_SRC} /\n",
-            f"FROM busybox:{_PIN}\nCOPY {_SRC} /opt/plugin\n",
-            f"FROM busybox:{_PIN}\nCOPY {_SRC} /filesystem\n",
-            f"FROM busybox:{_PIN}\nCOPY {_SRC} /files/\n",
-            f"FROM busybox:{_PIN}\nCOPY other/ /\n",
-            f"FROM busybox:{_PIN}\n",
+            f"from debian:{_PIN}\nCOPY {_SRC} /\n",
+            f"From debian:{_PIN}\nCOPY {_SRC} /\n",
+            f"  FROM debian:{_PIN}\nCOPY {_SRC} /\n",
+            f"FROM  debian:{_PIN}\nCOPY {_SRC} /\n",
+            f"FROM\tdebian:{_PIN}\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN} AS base\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN}\tAS base\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN}\x0bAS base\nCOPY {_SRC} /\n",
+            f"FROM --platform=linux/amd64 debian:{_PIN}\nCOPY {_SRC} /\n",
+            f"FROM --platform=linux/arm64 debian:{_PIN}\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN}\r\nCOPY {_SRC} /\r\n",
+            f"\ufeffFROM debian:{_PIN}\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN}\n FROM debian:{_OTHER_PIN}\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN} \\\n    AS base\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN} AS base\nRUN echo \\\\\nFROM debian:{_OTHER_PIN}\nCOPY {_SRC} /\n",
+            f"FROM golang:1.27-alpine AS build\nFROM debian:{_PIN}\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN}\nRUN rm -rf /bin\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN}\nCOPY <<EOF /x\nFROM debian:{_OTHER_PIN}\nEOF\n",
+            f"FROM debian:{_PIN}\nCOPY <<EOF /\n",
+            f"FROM debian:{_PIN}\nCOPY --from=alpine:latest /bin/busybox /bin/busybox\nCOPY {_SRC} /\n",
+            f"FROM debian:{_PIN}\ncopy --chown=1000:1000 {_SRC} /\n",
+            f"FROM debian:{_PIN}\nCOPY {_SRC} /opt/plugin\n",
+            f"FROM debian:{_PIN}\nCOPY {_SRC} /filesystem\n",
+            f"FROM debian:{_PIN}\nCOPY {_SRC} /files/\n",
+            f"FROM debian:{_PIN}\nCOPY other/ /\n",
+            f"FROM debian:{_PIN}\n",
             f"FROM \nCOPY {_SRC} /\n",
             f"FROM docker.io/library/\nCOPY {_SRC} /\n",
             f"COPY {_SRC} /\n",
@@ -200,8 +201,8 @@ class CheckLiteralFromTest(unittest.TestCase):
                 self.assertNotIn("FROM pins", result.stderr)
 
     def test_invisible_bytes_are_shown_in_the_failure_unfolded(self):
-        result = _run_check(f"FROM\tbusybox:{_PIN}\nCOPY {_SRC} /\r\n")
-        self.assertIn(f"FROM^Ibusybox:{_PIN}$", result.stderr)
+        result = _run_check(f"FROM\tdebian:{_PIN}\nCOPY {_SRC} /\r\n")
+        self.assertIn(f"FROM^Idebian:{_PIN}$", result.stderr)
         self.assertIn("COPY files/ /^M$", result.stderr)
 
     def test_equals_in_the_leading_comments_fails_closed(self):
@@ -214,12 +215,12 @@ class CheckLiteralFromTest(unittest.TestCase):
         # comment with `=` above a plain comment is refused too, and belongs
         # below the FROM, where test_the_one_shape_passes accepts it.
         for text, line in (
-            (f"# syntax=docker/dockerfile:1\nFROM busybox:{_PIN}\nCOPY {_SRC} /\n", "# syntax=docker/dockerfile:1"),
-            (f"#\x0csyntax=docker/dockerfile:1\nFROM busybox:{_PIN}\nCOPY {_SRC} /\n", "#^Lsyntax=docker/dockerfile:1"),
-            (f"#\rsyntax=docker/dockerfile:1\nFROM busybox:{_PIN}\nCOPY {_SRC} /\n", "#^Msyntax=docker/dockerfile:1"),
-            (f"#!/usr/bin/env -S docker build -f\n# syntax=docker/dockerfile:1\nFROM busybox:{_PIN}\nCOPY {_SRC} /\n", "# syntax=docker/dockerfile:1"),
-            (f"# a note first\n#escape=`\nFROM busybox:{_PIN}\nCOPY {_SRC} /\n", "#escape=`"),
-            (f"# digest=0123abcd is what the tag resolved to\nFROM busybox:{_PIN}\nCOPY {_SRC} /\n", "# digest=0123abcd is what the tag resolved to"),
+            (f"# syntax=docker/dockerfile:1\nFROM debian:{_PIN}\nCOPY {_SRC} /\n", "# syntax=docker/dockerfile:1"),
+            (f"#\x0csyntax=docker/dockerfile:1\nFROM debian:{_PIN}\nCOPY {_SRC} /\n", "#^Lsyntax=docker/dockerfile:1"),
+            (f"#\rsyntax=docker/dockerfile:1\nFROM debian:{_PIN}\nCOPY {_SRC} /\n", "#^Msyntax=docker/dockerfile:1"),
+            (f"#!/usr/bin/env -S docker build -f\n# syntax=docker/dockerfile:1\nFROM debian:{_PIN}\nCOPY {_SRC} /\n", "# syntax=docker/dockerfile:1"),
+            (f"# a note first\n#escape=`\nFROM debian:{_PIN}\nCOPY {_SRC} /\n", "#escape=`"),
+            (f"# digest=0123abcd is what the tag resolved to\nFROM debian:{_PIN}\nCOPY {_SRC} /\n", "# digest=0123abcd is what the tag resolved to"),
         ):
             with self.subTest(text=text):
                 result = _run_check(text)
@@ -253,8 +254,8 @@ class CheckLiteralFromTest(unittest.TestCase):
         # unfenced. Both exits are covered: drift is the function's last
         # statement, the shape fault returns early.
         for body, reported in (
-            (f"FROM busybox:{_OTHER_PIN}\nCOPY {_SRC} /\n", "FROM pins"),
-            (f"FROM busybox:{_PIN}\nRUN rm -rf /bin\nCOPY {_SRC} /\n", _SHAPE),
+            (f"FROM debian:{_OTHER_PIN}\nCOPY {_SRC} /\n", "FROM pins"),
+            (f"FROM debian:{_PIN}\nRUN rm -rf /bin\nCOPY {_SRC} /\n", _SHAPE),
         ):
             with self.subTest(body=body):
                 result = _run_sweep(present=("alpha",), fenced=("alpha",), body=body)
@@ -267,11 +268,11 @@ class CheckLiteralFromTest(unittest.TestCase):
         # A persona image copies its context to /files/, where profilepod
         # mounts it; the call names that destination, and the plugin shape's
         # `/` is refused for it, as is a persona shape under a plugin call.
-        persona = f"FROM busybox:{_PIN}\nCOPY . /files/\n"
+        persona = f"FROM debian:{_PIN}\nCOPY . /files/\n"
         result = _run_check(persona, src=".", dest="/files/")
         self.assertEqual(result.returncode, 0, result.stderr)
         for body, dest in (
-            (f"FROM busybox:{_PIN}\nCOPY . /\n", "/files/"),
+            (f"FROM debian:{_PIN}\nCOPY . /\n", "/files/"),
             (persona, ""),
         ):
             with self.subTest(body=body, dest=dest):

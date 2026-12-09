@@ -1,6 +1,7 @@
 """Unit tests for watcher_policy: what the broker relays for the gateway's watchers."""
 
 import json
+import sys
 import unittest
 
 import watcher_policy as w
@@ -381,6 +382,24 @@ class K8sTest(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertFalse(w.is_watch({"watch": [value, "1"]}))
         self.assertFalse(w.is_watch({}))
+
+    def test_watch_false_is_read_with_unicode_case_folding(self):
+        # The table has the code points that fold to `0` and to each letter of
+        # `false`, besides the character itself. The first assertion holds
+        # that casefold() takes the same ones.
+        word = "false"
+        table = {"0": set(), "f": {"F"}, "a": {"A"}, "l": {"L"}, "s": {"S", "\u017f"}, "e": {"E"}}
+        python_takes: dict[str, set[str]] = {character: set() for character in table}
+        for other in map(chr, range(sys.maxunicode + 1)):
+            folded = other.casefold()
+            if folded in python_takes and folded != other:
+                python_takes[folded].add(other)
+        self.assertEqual(table, python_takes)
+        for index, letter in enumerate(word):
+            for other in sorted(table[letter]):
+                value = word[:index] + other + word[index + 1 :]
+                with self.subTest(value=ascii(value)):
+                    self.assertFalse(w.is_watch({"watch": [value, "1"]}))
 
     def test_the_watches_client_go_actually_sends_are_allowed(self):
         # Copied from the broker's access log on a live run of the k8s-event-watcher

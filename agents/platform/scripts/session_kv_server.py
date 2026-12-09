@@ -45,6 +45,7 @@ import findings_nudge_card
 import findings_queue
 import gitops_workspace
 import kanban_board_health
+import kanban_session_cards
 import slack_audit_report
 import slack_blocks_post
 import slack_presenter
@@ -124,6 +125,7 @@ SESSION_EVAL_RUN_KEY = "eval_run"
 SESSION_EVAL_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[0-9]{1,6}")
 # The board's origin stamp (`_stamp_board_task_origin`, the drift backlog's
 # writer), a side table in the kanban database that the first stamp wins.
+KANBAN_TASK_ORIGINS_TABLE = "kanban_task_origins"
 KANBAN_TASK_ORIGINS_SCHEMA = """
     CREATE TABLE IF NOT EXISTS kanban_task_origins (
         task_id TEXT PRIMARY KEY,
@@ -1786,10 +1788,21 @@ def init_db() -> None:
                     thread_id TEXT NOT NULL,
                     report    TEXT NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    source    TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (chat_id, thread_id)
                 )
                 """
             )
+            # `source` names the writer whose `replace` may update a row
+            # (POST /v1/incidents); it arrived after the table shipped, so
+            # an existing database gains it here, every older row reading ''
+            # (the writers that never replace).
+            if "source" not in {row[1] for row in conn.execute("PRAGMA table_info(incidents)")}:
+                try:
+                    conn.execute("ALTER TABLE incidents ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # One row per `apply` in an incident's thread (INCIDENT_APPLY_CARD_WINDOW_S).
             # applied_at is epoch seconds, the unit kanban.db's tasks.created_at
             # is compared in; created_at is what cleanup_old_records ages.
@@ -9367,19 +9380,58 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
     return {"sessions": sessions}
 
 
+# A writer's name on the incidents it stores (POST /v1/incidents `source`).
+_INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
+
+
 @app.post("/v1/incidents", dependencies=[Depends(verify_api_key)])
 def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
+    """Stores a report against the thread it was posted in.
+
+    By default the FIRST report per thread is kept (the one carrying the
+    options): a later write for the same thread changes nothing. With
+    ``replace: true`` and a ``source`` the write replaces the thread's report,
+    and restarts its ``created_at`` so the cleanup TTL counts from the newest,
+    but only on a row the same source wrote: a row any other writer stored
+    (a relayed cron report, a triage card's, any row from before the column,
+    whose source is '') stays first-write-wins, and the answer says it was
+    kept. That is the A2A gateway's scheduled reports, which post into one
+    thread per schedule per UTC day and whose replies are answered with the
+    newest (a2a/hermes-bridge/report_incident.go, source ``a2a-schedule``).
+    Replace without a source is refused, so it can never reach the '' rows.
+    """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
         raise HTTPException(status_code=400, detail="chat_id, thread_id, report required")
+    replace = body.get("replace", False)
+    if not isinstance(replace, bool):
+        raise HTTPException(status_code=400, detail="replace must be a boolean")
+    source = body.get("source", "")
+    if not isinstance(source, str) or (source and not _INCIDENT_SOURCE_RE.fullmatch(source)):
+        raise HTTPException(status_code=400, detail="source must be 1-32 of a-z, 0-9 and -")
+    if replace and not source:
+        raise HTTPException(status_code=400, detail="replace needs a source")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
-            # keep the FIRST report per thread (the one carrying the options)
-            conn.execute(
-                "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES (?, ?, ?)",
-                (chat_id, thread_id, report),
-            )
+            if replace:
+                cur = conn.execute(
+                    "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "
+                    "created_at = CURRENT_TIMESTAMP WHERE incidents.source = excluded.source",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = cur.rowcount > 0
+            else:
+                # keep the FIRST report per thread (the one carrying the options)
+                conn.execute(
+                    "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?)",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = True
             cleanup_old_records(conn)
+    if not stored:
+        # Another writer's row: kept as it was.
+        return {"status": "kept"}
     return {"status": "stored"}
 
 
@@ -9701,8 +9753,11 @@ def list_intercepted_events(
 # The task columns every feed route returns. `updated_at` is the admin
 # console's definition: the most recent of the lifecycle timestamps the row has.
 # `summary` is the latest run's, which is where `kanban_complete(summary=...)`
-# lands; `result` is the task's full report. `{extra}` is where the detail
-# route adds `body`, which the listings leave out to keep a page of them small.
+# lands; `result` is the task's full report. `origin` is the board's stamp of
+# where the card's work came from (KANBAN_TASK_ORIGINS_TABLE), NULL for a card
+# with none. `{extra}` is where the detail route adds `body`, which the
+# listings leave out to keep a page of them small; `_task_feed_select` fills
+# `{origin}` and `{origin_join}`.
 _TASK_FEED_SELECT = """
     SELECT t.id, t.title, t.assignee, t.status, t.priority, t.session_id,{extra}
            t.created_at, t.started_at, t.completed_at,
@@ -9712,9 +9767,21 @@ _TASK_FEED_SELECT = """
            COALESCE(
                (SELECT r.error FROM task_runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1),
                t.last_failure_error
-           ) AS error
-    FROM tasks t
+           ) AS error,
+           {origin} AS origin
+    FROM tasks t{origin_join}
 """
+
+
+def _task_feed_select(conn: sqlite3.Connection, extra: str = "") -> str:
+    """`_TASK_FEED_SELECT` with the origin stamp joined, or a NULL origin on a board
+    that has no stamp table yet (it is created by the first stamp)."""
+    if _has_table(conn, KANBAN_TASK_ORIGINS_TABLE):
+        return _TASK_FEED_SELECT.format(
+            extra=extra, origin="o.origin",
+            origin_join=f" LEFT JOIN {KANBAN_TASK_ORIGINS_TABLE} o ON o.task_id = t.id",
+        )
+    return _TASK_FEED_SELECT.format(extra=extra, origin="NULL", origin_join="")
 
 
 def _read_kanban(read) -> Any:
@@ -9750,7 +9817,7 @@ def _scrub_row_fields(row: Dict[str, Any], fields: tuple[str, ...]) -> Dict[str,
 
 
 def _task_rows(conn: sqlite3.Connection, where: str, params: Sequence[Any], order: str, limit: int) -> Dict[str, Any]:
-    rows = [dict(row) for row in conn.execute(f"{_TASK_FEED_SELECT.format(extra='')} {where} ORDER BY {order} LIMIT ?", (*params, limit + 1))]
+    rows = [dict(row) for row in conn.execute(f"{_task_feed_select(conn)} {where} ORDER BY {order} LIMIT ?", (*params, limit + 1))]
     visible = [_scrub_row_fields(row, _TASK_TEXT_FIELDS) for row in rows[:limit]]
     return {"tasks": visible, "truncated": len(rows) > limit}
 
@@ -10597,7 +10664,7 @@ def get_task(task_id: str) -> Dict[str, Any]:
 
     def read(conn: sqlite3.Connection) -> Dict[str, Any]:
         task = conn.execute(
-            f"{_TASK_FEED_SELECT.format(extra=' t.body,')} WHERE t.id = ?", (task_id,)
+            f"{_task_feed_select(conn, extra=' t.body,')} WHERE t.id = ?", (task_id,)
         ).fetchone()
         if task is None:
             raise HTTPException(status_code=404, detail="no such task")
@@ -11908,6 +11975,19 @@ def get_board() -> Dict[str, Any]:
                 return board_snapshot.snapshot(session_db, kanban, datetime.now(timezone.utc))
     except Exception as exc:  # noqa: BLE001 — a source that cannot be read is a 503, whatever raised
         raise HTTPException(status_code=503, detail=f"the board could not be read: {exc}") from None
+
+
+@app.post("/v1/kanban/session-cards", dependencies=[Depends(verify_api_key)])
+def post_kanban_session_cards(body: Dict[str, Any]) -> Dict[str, Any]:
+    """A session's cards for the Hermes bridge's card wait.
+
+    A POST so the tracked ids travel in the body. The whole answer, and what
+    each status means, is `kanban_session_cards.answer`.
+    """
+    status, payload = kanban_session_cards.answer(_kanban_db_path(), body)
+    if status != kanban_session_cards.STATUS_OK:
+        raise HTTPException(status_code=status, detail=payload["detail"])
+    return payload
 
 
 @app.get("/v1/post-merge/clean-merges", dependencies=[Depends(verify_api_key)])

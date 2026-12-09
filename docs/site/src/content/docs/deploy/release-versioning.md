@@ -50,14 +50,32 @@ cut from `main`, lists every pull request it will contain if it is cut from the 
 
 ## What a release publishes
 
-1. The container images built for the release's commit are retagged to `X.Y.Z` in GHCR without being rebuilt, and signed with keyless Cosign through GitHub Actions OIDC.
-2. The Helm chart is packaged at version `X.Y.Z` (matching `appVersion`), pushed as an OCI package to `oci://ghcr.io/gke-labs/kube-agents/charts/kube-agents:X.Y.Z`, and its OCI manifest signed with Cosign.
+1. The container images built for the release's commit are retagged to `X.Y.Z` in GHCR without being rebuilt, and signed with keyless Cosign through GitHub Actions OIDC. The same images go to a public Artifact Registry repository, signed there too ([Pulling a release from Artifact Registry](#pulling-a-release-from-artifact-registry)).
+2. The Helm chart is packaged at version `X.Y.Z` (matching `appVersion`), pushed as an OCI package to `oci://ghcr.io/gke-labs/kube-agents/charts/kube-agents:X.Y.Z`, and its OCI manifest signed with Cosign. The Artifact Registry repository gets the same chart, pushed and signed there as well.
 3. The tag sits on a stamped release commit: `BAKED_RELEASE_VERSION="X.Y.Z"` is written into the root scripts (`install.sh`, `uninstall.sh`, `upgrade.sh`), the chart version (`charts/kube-agents/Chart.yaml`) and the Terraform default image tags (`terraform/examples/full-install/variables.tf`, `terraform.tfvars.example`). Both `install.sh` and `upgrade.sh` check that a Git checkout matches the tag's commit and that a tree outside Git carries a matching stamp or bundle marker; `upgrade.sh` also refuses a tree whose stamp names another release. [Provenance attribution](#provenance-attribution-and-release-bundle-marker) has the steps.
 4. The offline bundle is staged from the tagged commit with `git archive`, carries the `.release-bundle` provenance marker, and is packaged as `.tar.gz` and `.zip`.
-5. Software Bills of Materials are generated with Syft, SPDX 2.3 JSON and CycloneDX 1.5 JSON for the bundle and SPDX 2.3 JSON for each container image, and published with `checksums.txt`, which carries SHA256 checksums for every release asset.
+5. Software Bills of Materials are generated with Syft, SPDX 2.3 JSON and CycloneDX 1.5 JSON for the bundle and SPDX 2.3 JSON for each container image, and published with `checksums.txt`, which carries SHA256 checksums for every release asset. When the maintainers have assessed a known vulnerability in one of the release's images, an OpenVEX document with its own Cosign signature is published too. The release notes carry a **Known Issues & Security** section either way ([Using the OpenVEX document](#using-the-openvex-document)).
 6. The `k8s-api-proxy` Go module is tagged `k8s-api-proxy/vX.Y.Z` at the release commit, so `go get github.com/gke-labs/kube-agents/k8s-api-proxy@vX.Y.Z` builds the proxy library that release ships. The module is v0 and its API may change in any release; a release at `1.0.0` or later tags no module until its own versioning is decided. See the [module README](https://github.com/gke-labs/kube-agents/tree/main/k8s-api-proxy).
 7. The `k8s-api-proxy` binary is attached for Linux and macOS on amd64 and arm64, as `k8s-api-proxy_X.Y.Z_<os>_<arch>.tar.gz` with its license and README, built from the release commit and covered by `checksums.txt`. Releases published before this step existed, and patches on lines older than 0.24, carry none. No SBOM is generated for these archives; the `k8s-api-proxy` image is built from the same source and has one, in each release that ships that image.
 8. The `kube-agents-mcp` workstation MCP bridge is attached for macOS and Linux on amd64 and arm64, as `kube-agents-mcp_X.Y.Z_<os>_<arch>.tar.gz`; there is no Windows build yet. Each archive carries the license and the repository README, is built from the release commit, and is covered by `checksums.txt`. `kube-agents-mcp --version` prints the release. A release whose bridge build fails on any platform is published without any `kube-agents-mcp` archive, and releases published before this step existed carry none. No SBOM is generated for these archives.
+
+## Pulling a release from Artifact Registry
+
+Each release is also published to a public Artifact Registry repository,
+`us-docker.pkg.dev/kube-agents-release/kube-agents`. It holds the same images as GHCR, under the
+same names and the same `X.Y.Z` tag, at the same digests, and the chart at
+`oci://us-docker.pkg.dev/kube-agents-release/kube-agents/charts/kube-agents`. Both are signed
+there as they are on GHCR. The first release in the repository is 0.46.0; earlier releases are on
+GHCR alone.
+
+GHCR stays the default. To install from Artifact Registry, set the prefix for the images this
+project builds to that repository: `--registry-prefix` for `install.sh`, `global.imageRegistry`
+for the chart, `image_registry` for the Terraform composition. The repository holds release
+versions only: run `install.sh` from a release checkout or bundle, and with the chart or the
+composition set the image tag to the release version. It does not carry the third-party images, so
+leave their prefix unset.
+[Point the install at it](/kube-agents/deploy/docker-images/#2-point-the-install-at-it) describes
+the three settings; that page's first step, mirroring the images, does not apply here.
 
 ## Offline distribution bundles and SBOMs
 
@@ -73,7 +91,9 @@ Each GA release attaches the following distribution artifacts to the GitHub Rele
 - `<image>-<VERSION>.spdx.json` for each container image the release ships, the `REQUIRED_RELEASE_IMAGES` list in `scripts/release/common.sh` at the release's own commit (a patch cut from an older release line ships the images that line has): Container image SBOMs in SPDX 2.3 JSON format generated by Syft.
 - `k8s-api-proxy_<VERSION>_<os>_<arch>.tar.gz` for `linux` and `darwin` on `amd64` and `arm64`: the standalone `k8s-api-proxy` binary built from the release commit (statically linked on Linux), with its license and README. Older releases have none.
 - `kube-agents-mcp_<VERSION>_<os>_<arch>.tar.gz` for `darwin` and `linux` on `amd64` and `arm64` (Windows: not yet): the `kube-agents-mcp` MCP bridge built from the release commit, with its license and the repository README. Older releases, and a release whose bridge build failed, have none.
-- `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, and SBOM JSON files.
+- `kube-agents-<VERSION>.openvex.json`: an [OpenVEX](https://openvex.dev/) v0.2.0 document with the maintainers' assessments of known vulnerabilities in the release's container images, each image named by its digest. Attached only when at least one assessment applies to the release; the release notes say so when none does.
+- `kube-agents-<VERSION>.openvex.json.bundle`: Keyless Cosign signature bundle of the OpenVEX document, signed via GitHub Actions OIDC. Attached with the document.
+- `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, and the OpenVEX document.
 - `checksums.txt.bundle`: Keyless Cosign signature bundle attesting to the provenance and authenticity of `checksums.txt` signed via GitHub Actions OIDC.
 
 ### Provenance attribution and `.release-bundle` marker
@@ -134,6 +154,36 @@ jq '.components[] | {name: .name, version: .version, type: .type}' kube-agents-<
 # Inspect container image packages (e.g. operator runtime dependencies):
 jq '.packages[] | {name: .name, version: .versionInfo}' k8s-operator-<VERSION>.spdx.json
 ```
+
+### Using the OpenVEX document
+
+Each release's notes have a **Known Issues & Security** section that summarises the OpenVEX statements for that release and links the document, or says that no statement applies. Older releases have none. A statement records that an image is `not_affected` by a vulnerability, with the justification, or `affected` with no upstream fix, with the action to take. The [security policy](https://github.com/gke-labs/kube-agents/blob/main/SECURITY.md#remediation-targets) has the remediation targets.
+
+The document has a Cosign signature of its own, `kube-agents-<VERSION>.openvex.json.bundle`. Verify the document with it:
+
+```bash
+cosign verify-blob \
+  --bundle kube-agents-<VERSION>.openvex.json.bundle \
+  --certificate-identity-regexp "^https://github\.com/gke-labs/kube-agents/" \
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+  kube-agents-<VERSION>.openvex.json
+```
+
+`checksums.txt` lists the document's SHA256 as well, so the checksum verification above covers it too.
+
+Pass the verified document to a scanner so it leaves out the findings a `not_affected` statement covers:
+
+```bash
+# Trivy:
+trivy image --vex kube-agents-<VERSION>.openvex.json \
+  ghcr.io/gke-labs/kube-agents/platform-agent:<VERSION>
+
+# Grype:
+grype ghcr.io/gke-labs/kube-agents/platform-agent:<VERSION> \
+  --vex kube-agents-<VERSION>.openvex.json
+```
+
+The statements name each image as it is published, in every registry the release is published to. A copy in your own registry has another repository name, so a scanner may not match it.
 
 ### Terraform providers on a restricted network
 

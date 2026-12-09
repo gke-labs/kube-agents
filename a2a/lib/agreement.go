@@ -155,8 +155,14 @@ func checkTaskAgreement(subject, addressee, taskID, class string, env *Envelope,
 		if err := json.Unmarshal(env.Payload, &s); err != nil {
 			return disagree(subject, "malformed status-update: %v", err)
 		}
-		if !s.Final {
-			return disagree(subject, "non-final status-update on a supervisor subject; supervisors emit only terminal events")
+		// A supervisor's events are terminals, with one exception: the
+		// profile dispatcher may say once that it holds a task queued (a
+		// non-final submitted status), so the requester isn't left silent
+		// until the queue timeout (#4362). Only DispatcherSession may send
+		// it, and only in state submitted; the from-check below still holds
+		// the session to the subject's supervisors.
+		if !s.Final && !IsDispatcherHoldNotice(env, s) {
+			return disagree(subject, "non-final status-update on a supervisor subject; supervisors emit only terminal events, and the dispatcher's hold notice (submitted, from %q)", DispatcherSession)
 		}
 		switch {
 		case p.Supervisor != "" && env.From.Session != p.Supervisor && !slices.Contains(p.OtherSupervisors, env.From.Session):

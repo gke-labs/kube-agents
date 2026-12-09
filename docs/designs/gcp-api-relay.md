@@ -116,11 +116,18 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
 
 4. Builds the upstream request `https://{host}/{path}?{query}` with only two headers beyond
    the `Host` HTTP/1.1 requires: the broker's `Authorization: Bearer <token>` and an
-   `Accept: application/json`. Every header the caller sent is dropped. Four query parameters
+   `Accept: application/json`. Every header the caller sent is dropped. The request asks for
+   no content coding (it has no `Accept-Encoding` header), and the relay decodes no body. Four query parameters
    are removed if present because each is a way to substitute a credential or change the
    response class: `key`, `access_token`, `oauth_token` and its deprecated spelling
-   `bearer_token`. Everything else in the query is
-   forwarded byte-for-byte (`strip_credential_query_keys` splits on `&` and rejoins rather
+   `bearer_token`. A key is read decoded once, in any letter case, and after `;` as after `&`,
+   as `profile_api_relay_refusal` reads a key for a profile caller
+   ([the broker surface of a profile](profile-broker-surface.md)); it is not verified that a
+   Google front end takes `;` as a separator or a key in another letter case, and the strip
+   holds in each case. Each piece whose key is one of the four goes, and no other piece. So
+   a value that holds a raw `;` and then one of these keys is cut there, with no message; a
+   read that needs such a value encodes the `;`. Everything else in the query is
+   forwarded byte-for-byte (`strip_credential_query_keys` splits and rejoins rather
    than parsing and re-encoding); the filter grammar is Google's to validate.
 5. Forwards with a connect timeout and a total deadline, reads at most the response cap, and
    returns the upstream status code, `Content-Type` and body unchanged, except on a route
@@ -133,6 +140,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    | --------------------------------------------------------------------------------- | ------ | ------------------------------ |
    | Upstream body over `API_RELAY_MAX_RESPONSE_BYTES`                                 | 502    | `UPSTREAM_RESPONSE_TOO_LARGE`  |
    | Upstream answered 3xx (redirects are never followed)                              | 502    | `UPSTREAM_REDIRECTED`          |
+   | A body in a content coding, for a caller of `REDACTED_OUTPUT_ROLES`               | 502    | `UPSTREAM_UNEXPECTED`          |
    | Upstream unreachable, the connect or TLS handshake failed, or the exchange failed | 502    | `UPSTREAM_UNAVAILABLE`         |
    | Upstream closed before delivering the bytes its `Content-Length` announced        | 502    | `UPSTREAM_TRUNCATED`           |
    | `API_RELAY_DEADLINE_S` passed after the connect                                   | 504    | `UPSTREAM_TIMEOUT`             |
@@ -162,7 +170,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    of a read with a body ends with ` resource=projects/<project>`, the one resource name its
    body check passed: the path of such a read names no project. The `api body checked` line
    names the same resource before the upstream call, so a verdict that is not `forwarded`
-   (over the cap, a redirect, an upstream or credential failure, a disabled relay) also
+   (over the cap, a redirect, a body in a content coding, an upstream or credential failure, a disabled relay) also
    follows a line that says which project the read asked for. A refused body returns before
    that line: its resource is in no line. The `audit` mapping does not carry the resource,
    and the `api body checked` line carries no `audit` mapping. The upstream
@@ -180,7 +188,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    `duration_ms` and `upstream_status` for a forwarded answer whatever its status, and
    `failed` for the disabled relay, a credential the broker cannot obtain and each upstream
    failure. A `failed` record carries `duration_ms` only when the upstream answered (an
-   answer over the cap, a redirect, a body the projection cannot read). The mapping never carries the host, the path or the query.
+   answer over the cap, a redirect, a body in a content coding, a body the projection cannot read). The mapping never carries the host, the path or the query.
 
 Named constants, declared at the top of `credential_proxy.py` per the engineering rules:
 
@@ -541,7 +549,7 @@ the broker's MCP relay (`mcp_policy.py`), on the broker's credential.
   regex not anchored at both ends, a leading slash, a string path, a write method, an empty
   and a duplicate `rule_id` each raise.
 
-`test_credential_proxy.py`, in the existing `ThreadingHTTPServer` pattern with a fake upstream
+`test_credential_proxy_api.py`, in the existing `ThreadingHTTPServer` pattern with a fake upstream
 standing in for `monitoring.googleapis.com` and the real `GoogleApiRelay.fetch` pointed at it
 (`ApiRelayOverTheSocketTest`):
 
@@ -598,9 +606,12 @@ standing in for `monitoring.googleapis.com` and the real `GoogleApiRelay.fetch` 
   `cloud-platform` scope, refresh happens only when the credentials report invalid,
   construction imports nothing, and the upstream connection is TLS on 443 with the bounded
   connect.
-- `ApiRelayQueryStrippingTest`: the four credential keys are removed wherever they sit and
-  however the key is encoded, every other pair is forwarded byte-for-byte, and a key that
-  merely contains a stripped one stays.
+- `ApiRelayQueryStrippingTest`: the four credential keys are removed wherever they sit,
+  however the key is encoded, in any letter case and after a `;`; every other piece is
+  forwarded byte-for-byte, and a key that merely contains a stripped one stays. The
+  conformance row
+  `test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads`
+  holds each form against the profile check and drives the handler.
 
 `test_credential_proxy_client.py` (`ApiSessionTest`):
 
@@ -655,6 +666,9 @@ and treats a relay 403 — whose body names the `gcp.api.*` rule — as that clu
 prescribes for a usage check that did not run. Nothing in the sandbox can use `google.auth`,
 so inside it the relay is the only path. `fleet_waste.py` falls back to Application Default
 Credentials only when `CREDENTIAL_PROXY_URL` is unset, which is a run outside the sandbox.
+
+[`billing-export-queries.md`](billing-export-queries.md) proposes an opt-in BigQuery read for the
+install's billing export, which would be the first route to read resources an install's setting names.
 
 ## Rejected alternatives
 

@@ -332,6 +332,30 @@ GKE_NODE_LABEL_PREFIXES = (
     "iam.gke.io/",
     "networking.gke.io/",
 ) + DEPRECATED_NODE_LABEL_PREFIXES
+# Custom ComputeClass node-pool label and taint (entry 12: node labels and taints). On GKE
+# 1.35 and later, Cluster Autoscaler pre-filtering skips a node pool carrying the
+# `cloud.google.com/compute-class` label without a matching NoSchedule/NoExecute taint for
+# pods that do not select the class in `nodeSelector` or required `nodeAffinity`: live GKE
+# testing on 2026-11-26 showed scale-up on 1.34.13-gke.1051000 and no scale-up in 7 minutes
+# on 1.35.8-gke.1796000 (while 1.36.4-gke.2377000 scaled up in a single-cluster trial, GKE
+# marks any non-default ComputeClass naming an untainted pool `NodepoolMisconfigured` /
+# `TaintMissing` across 1.35+, and bench/tf/fleet/main.tf:1021 and defects-c.tf:182 state
+# "GKE 1.35.6 and later"). The cluster-level default ComputeClass (`default`) is exempt from
+# the node-pool taint requirement. Both Kubernetes (`NoSchedule`, `NoExecute`) and GKE REST
+# (`NO_SCHEDULE`, `NO_EXECUTE`) taint effect spellings are accepted.
+# Source: https://docs.cloud.google.com/kubernetes-engine/docs/concepts/about-custom-compute-classes
+COMPUTE_CLASS_LABEL = "cloud.google.com/compute-class"
+COMPUTE_CLASS_TAINT_KEY = "cloud.google.com/compute-class"
+COMPUTE_CLASS_TAINT_EFFECTS = ("NoSchedule", "NoExecute", "NO_SCHEDULE", "NO_EXECUTE")
+COMPUTE_CLASS_DEFAULT_NAME = "default"
+COMPUTE_CLASS_PREFILTER_MIN_MINOR = (1, 35)
+COMPUTE_CLASS_PREFILTER_MAX_MINOR = None
+COMPUTE_CLASS_PREFILTER_TESTED_VERSIONS = (
+    "1.34.13-gke.1051000",
+    "1.35.8-gke.1796000",
+    "1.36.4-gke.2377000",
+)
+COMPUTE_CLASS_SOURCE = "https://docs.cloud.google.com/kubernetes-engine/docs/concepts/about-custom-compute-classes"
 
 # ------------------------------------------------------------------ entry 13: the container runtime
 

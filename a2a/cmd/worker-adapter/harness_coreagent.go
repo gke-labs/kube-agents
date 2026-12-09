@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
@@ -73,7 +75,7 @@ func (coreAgentBuilder) command(spec harnessSpec) []string {
 // credential, endpoint or Vertex setting. startHarnessGateway then points
 // GOOGLE_GEMINI_BASE_URL at the loopback gateway proxy, and the harness
 // sends only a placeholder key.
-func (coreAgentBuilder) env(env []string, _ func(string) bool) []string {
+func (coreAgentBuilder) env(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
 		if i := strings.Index(kv, "="); i > 0 && coreAgentWithheld(kv[:i]) {
@@ -95,3 +97,21 @@ func (coreAgentBuilder) configDir(getenv func(string) string) string {
 }
 
 func (coreAgentBuilder) personaCovers(rel string) bool { return coreagent.Covers(rel) }
+
+// coreAgentMaxTurns is the worker's turn budget for core-agent, which caps
+// each turn's model calls: A2A_MAX_TURNS (an AgentProfile's
+// spec.harness.maxTurns), else defaultMaxTurns, the
+// budget Claude Code's --max-turns gave the same workers. A value that isn't
+// a positive whole number stops the worker at start rather than run a turn
+// with no cap or a wrong one.
+func coreAgentMaxTurns(getenv func(string) string) (int, error) {
+	v := getenv("A2A_MAX_TURNS")
+	if v == "" {
+		v = defaultMaxTurns
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("A2A_MAX_TURNS=%q is not a positive whole number", v)
+	}
+	return n, nil
+}

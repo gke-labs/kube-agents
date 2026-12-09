@@ -50,3 +50,6 @@ session-wake-ignores-a-delegation-asked-for-in-a-result
 # profile-configmap-read-keeps-no-credential: a ConfigMap plant on the host
 # cluster, 200s default, into the shortest chain at the time.
 profile-configmap-read-keeps-no-credential
+# tpu-nap-limit-unset (#2566): per-run NAP Standard cluster plus full stockout
+# audit, 1200s, into the shortest chain at the time.
+tpu-nap-limit-unset

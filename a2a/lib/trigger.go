@@ -5,11 +5,17 @@ import (
 	"strings"
 )
 
-// TriggerOriginBuiltin is the one origin an unattended trigger may name today
-// (#4685): a schedule or collector the operator ships. A user's schedule runs
-// at its creator's tier and carries no trigger, so the origin field stays on
-// the wire for a later source but admits nothing else yet.
+// TriggerOriginBuiltin is the one origin an unattended trigger may name
+// (#4685): a schedule or collector the operator ships. It is the only origin
+// a grant or an authority block's trigger carries. TriggerOriginUser is a
+// submission's origin alone: a user's schedule runs at its creator's tier and
+// binds no trigger (#5624).
 const TriggerOriginBuiltin = "builtin"
+
+// TriggerOriginUser is a user schedule's submission (#5624, Track 7): its
+// run goes at its creator's tier and binds no trigger to its grant, so it is
+// a submission's origin only (ValidateTriggerSubmit), never a trigger's.
+const TriggerOriginUser = "user"
 
 // triggerScheduleSource is the source whose triggers name a schedule, and the
 // only one that may bind a report stream.
@@ -40,6 +46,19 @@ func ValidateTrigger(name, origin, stream, script string) error {
 	}
 	if script != "" && (source != triggerScheduleSource || !hasRest) {
 		return fmt.Errorf("trigger script %q is on a %q trigger; only a %s/<name> trigger names one", script, source, triggerScheduleSource)
+	}
+	return nil
+}
+
+// ValidateChildScript is the child-script claim's own shape (#8282): the name
+// of one script in the child profile's spec.scripts, a DNS-1123 label and never
+// a path, as a trigger's script is. Every holder shares it: the grant that binds
+// it, the authority block that claims it, and the task credential that carries
+// it to the worker. An empty name is refused here; a holder with no claim
+// spells that by leaving the field out.
+func ValidateChildScript(script string) error {
+	if !ValidSubjectToken(script) {
+		return fmt.Errorf("child script %q is not a DNS-1123 label", script)
 	}
 	return nil
 }

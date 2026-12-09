@@ -207,9 +207,43 @@ func TestTheCreatorPolicyLeavesTheCreatorToTheOperator(t *testing.T) {
 		"a writer pausing a stamped schedule")
 	allowed(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Suspend = false }),
 		"a writer resuming a stamped schedule")
-	allowed(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+	// Run-now on a schedule that names a creator fires it at the creator's
+	// tier, so only the operator or an admin may add or change it; anyone
+	// may clear it. A built-in or creatorless schedule's run-now is anyone's.
+	const runNowRefusal = "only the operator or an admin may add or change kubeagents.x-k8s.io/run-now"
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
 		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t1"
-	}), "a writer asking a stamped schedule to run now")
+	}), runNowRefusal, "a writer asking a stamped schedule to run now")
+	allowed(update(operator, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t1"
+	}), "the operator asking a stamped schedule to run now")
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t2"
+	}), runNowRefusal, "a writer changing a stamped schedule's run-now token")
+	allowed(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Suspend = true }),
+		"a writer pausing a stamped schedule that carries a run-now token")
+	allowed(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Suspend = false
+		delete(s.Annotations, agentv1alpha1.AgentScheduleRunNowAnnotation)
+	}), "a writer clearing a stamped schedule's run-now token")
+	refusedWith(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedByBackendAnnotation)
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation)
+		delete(s.Annotations, agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation)
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t9"
+	}), runNowRefusal, "a writer clearing the creator and asking it to run now in one write")
+	allowed(update(admin, "stamped", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t3"
+	}), "an admin (system:masters) asking a stamped schedule to run now")
+	allowed(update(writer, "w-none", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t1"
+	}), "a writer asking a schedule with no creator to run now")
+	builtin := schedule("builtin-like", nil)
+	builtin.Labels[agentv1alpha1.AgentScheduleOriginLabel] = agentv1alpha1.AgentScheduleOriginBuiltin
+	allowed(operator.Create(ctx, builtin), "the operator's built-in schedule")
+	allowed(update(writer, "builtin-like", func(s *agentv1alpha1.AgentSchedule) {
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "t1"
+	}), "a writer asking a built-in schedule to run now")
 	allowed(update(operator, "stamped", func(s *agentv1alpha1.AgentSchedule) { s.Spec.Prompt = "The operator's change." }),
 		"the operator changing a stamped schedule's spec")
 	allowed(update(writer, "stamped", func(s *agentv1alpha1.AgentSchedule) {

@@ -138,7 +138,8 @@ func Permits(e Entry, v Verb, r Scope) error {
 
 // PermitsProfile answers profile.run: does grant e permit running profile at
 // tier for target r. On top of Permits (the verb is in the tier's set and the
-// target is in scope), the request's tier must be the grant's own tier and the
+// target is in scope, exactly the grant's own scope when that is a
+// project's), the request's tier must be the grant's own tier and the
 // request's profile the one the grant was minted for, and the request's
 // trigger the grant's (nil only against a grant that binds none, #4685), and
 // so must each of its run claims (RunClaims), but for the downgrade below.
@@ -158,8 +159,25 @@ func Permits(e Entry, v Verb, r Scope) error {
 // grant lacks, is still refused, and so is a claimless request against a
 // grant binding a scheduled run (a restriction, not an authority).
 func PermitsProfile(e Entry, profile string, tier Tier, r Scope, trigger *Trigger, claims RunClaims) (claimsChecked bool, err error) {
+	return PermitsProfileScript(e, profile, tier, r, trigger, "", claims)
+}
+
+// PermitsProfileScript is PermitsProfile for a request that also names the
+// child script it claims (#8282), "" for none. The request's script must
+// equal the grant's both ways, with no downgrade: a request naming none
+// against a grant binding one is refused, since that grant is for one
+// script's run only, and a request naming one against a grant with none is
+// refused, since nothing else lets a read task run a script.
+func PermitsProfileScript(e Entry, profile string, tier Tier, r Scope, trigger *Trigger, childScript string, claims RunClaims) (claimsChecked bool, err error) {
 	if err := Permits(e, VerbProfileRun, r); err != nil {
 		return false, err
+	}
+	// Under a project's grant, profile.run admits that project's own scope
+	// alone, not a cluster scope it contains (#6667, row 3): so a card that
+	// gained location and cluster while such a grant was live mints no
+	// cluster credential under it.
+	if e.Scope.IsProject() && r != e.Scope {
+		return false, refuse("the grant's scope is a project, and profile.run under it admits that project's scope alone")
 	}
 	if _, ok := tiers().verbs[tier]; !ok {
 		return false, refuse("the request names a tier that is not a known tier")
@@ -183,6 +201,14 @@ func PermitsProfile(e Entry, profile string, tier Tier, r Scope, trigger *Trigge
 		return false, refuse("the request names a trigger and the grant binds no trigger")
 	case !trigger.equal(e.Trigger):
 		return false, refuse("the request's trigger is not the grant's")
+	}
+	switch {
+	case childScript == "" && e.ChildScript != "":
+		return false, refuse("the request names no child script and the grant binds one")
+	case childScript != "" && e.ChildScript == "":
+		return false, refuse("the request names a child script and the grant binds none")
+	case childScript != e.ChildScript:
+		return false, refuse("the request's child script is not the grant's")
 	}
 	// The downgrade, above: none asked, some bound, so permitted unchecked.
 	// Never for a grant that binds a scheduled run: that claim is a deny

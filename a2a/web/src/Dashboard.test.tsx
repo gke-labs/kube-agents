@@ -145,6 +145,30 @@ describe("Dashboard", () => {
     expect(spend).toContain("turn time5s");
   });
 
+  it("splits the spend panel by agent: the platform agent, each profile, and the rest", () => {
+    const t1 = state.tasks.get("t1")!;
+    const byAgent: UiState = {
+      ...state,
+      agents: new Map([...state.agents, ["finops", { session: "finops", agentType: "profile", profile: "finops", status: "idle" }]]),
+      tasks: new Map([
+        ["t1", { ...t1, addressee: "platform", usage: { inputTokens: 1500, outputTokens: 80 } }],
+        ["t2", { ...t1, taskId: "t2", addressee: "finops", usage: { inputTokens: 500, outputTokens: 20, costUsd: 0.0123 } }],
+        ["t3", { ...t1, taskId: "t3", addressee: "chat-marten-f2ae91f0", usage: { inputTokens: 40, outputTokens: 4 } }],
+      ]),
+    };
+    render(<Dashboard state={byAgent} focus={null} onSession={() => {}} />);
+    const split = document.querySelector('[data-panel="spend"] [data-split="by-agent"]')!;
+    expect(split.getAttribute("title")).toContain("the tasks the page has read from the bus");
+    expect(split.textContent).toBe(
+      "by agent" + "platform1.5k in / 80 out (1 task)" + "finops500 in / 20 out, $0.0123 (1 task)" + "sessions and other40 in / 4 out (1 task)",
+    );
+  });
+
+  it("shows no split by agent while the spend panel is empty", () => {
+    render(<Dashboard state={state} focus={null} onSession={() => {}} />);
+    expect(document.querySelector('[data-split="by-agent"]')).toBeNull();
+  });
+
   it("says an empty panel is empty", () => {
     render(<Dashboard state={state} focus={null} onSession={() => {}} />);
     expect(screen.getByText("no conversations on the bus yet")).toBeTruthy();

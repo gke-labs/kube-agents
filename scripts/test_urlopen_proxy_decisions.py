@@ -171,6 +171,12 @@ DECISIONS = (
         "agents/platform/skills/fleet-audit/scripts/report_status.py", "_broker_opener", BUILD_OPENER, REFUSES, REFUSE, BROKER,
         "a call to the broker that carries two credentials of the caller",
     ),
+    # The gke-kueue-troubleshooting skill, mirrored from google/skills.
+    Decision(
+        "agents/platform/skills/gke-kueue-troubleshooting/scripts/kueue_schema.py", "_http_get_text", URLOPEN, TAKES, KEEP,
+        "github.com and kueue.sigs.k8s.io",
+        "a public host with no credential; the skill passes --no-remote-schema in the sandbox, so the call is not made there",
+    ),
     # The LiteLLM hook of the chart.
     Decision(
         "charts/kube-agents/files/litellm_oauth2_callback.py", "fetch_token", BUILD_OPENER, TAKES, KEEP,
@@ -228,6 +234,7 @@ AUDITED_FILES = (
     SCRIPTS + "wif_credentials.py",
     "agents/platform/skills/decision-memory/scripts/decision_memory.py",
     "agents/platform/skills/fleet-audit/scripts/report_status.py",
+    "agents/platform/skills/gke-kueue-troubleshooting/scripts/kueue_schema.py",
     "charts/kube-agents/files/litellm_oauth2_callback.py",
     PATCHES + "cron_job_template.py",
     PATCHES + "eval_run_tag.py",

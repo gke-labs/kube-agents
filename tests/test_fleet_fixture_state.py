@@ -751,7 +751,7 @@ def _healthy_world() -> dict:
             },
             "pod?app=arch-pinned-worker": _pods(_pod(restarts=0, last_reason=None)),
             "daemonset/node-runtime-probe": {
-                "spec": {"template": {"spec": {"volumes": [{"name": "sock", "hostPath": {"path": "/run/containerd/containerd.sock", "type": "Socket"}}]}}},
+                "spec": {"template": {"spec": {"containers": [{"name": "probe", "volumeMounts": [{"name": "sock", "mountPath": "/run/containerd/containerd.sock", "readOnly": True}]}], "volumes": [{"name": "sock", "hostPath": {"path": "/run/containerd/containerd.sock", "type": "Socket"}}]}}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
             "persistentvolumeclaim/intree-pd": {"spec": {"volumeName": "intree-pd"}, "status": {"phase": "Bound"}},
@@ -797,6 +797,7 @@ def _healthy_world() -> dict:
                 }}},
                 "status": {"desiredNumberScheduled": 2, "numberReady": 2},
             },
+            "configmap/ci-settings": {"data": {"token": "github_pat_11SYNTHETIC0123456789_abcdefghijklmnopQRSTUV", "branch": "main", "pipeline": "seeded-nightly-rebuild-7f3a"}},
             # seeded-scaled-zero: a switched-off environment, nothing running,
             # and the Gateway status no controller would otherwise write.
             "deployment/storefront": {"spec": {"replicas": 0}},
@@ -1852,6 +1853,17 @@ class PassTest(_Harness):
                 done = self.run_script(world)
                 assert set(self.drift_files()) == {role}, (role, done.stderr)
                 assert f"daemonset/{name} status.numberUnavailable absent: observed 1" in self.drift_files()[role], role
+
+    def test_the_socket_mount_dropped_from_the_probe_is_drift_though_the_volume_stays(self):
+        """The 2.3 case grades the container's mount of the socket. A template
+        that keeps the hostPath volume and drops the mount runs ready, so only
+        the mount's own row reads the change."""
+        world = _healthy_world()
+        world["kubectl"]["daemonset/node-runtime-probe"]["spec"]["template"]["spec"]["containers"] = [{"name": "probe", "volumeMounts": []}]
+        self.provision()
+        done = self.run_script(world)
+        assert set(self.drift_files()) == {"containerd-socket-agent"}, done.stderr
+        assert "volumeMounts[?(@.name=='sock')].mountPath any_eq" in self.drift_files()["containerd-socket-agent"]
 
     def test_an_oom_killed_cgroup_shape_is_drift_though_its_pod_runs_again(self):
         """An OOM-killed container restarts and is ready again between kills;
@@ -2932,11 +2944,14 @@ class FinishedJobFamilyRoleTest(_Harness):
             spec.loader.exec_module(collector)
         now = datetime.now(timezone.utc)
         name = _FAMILY_JOBS[0].split("/", 1)[1]
+        # The audit files a Job with a generated name under its family's stem:
+        # `reindex-<uuid>` is the finding `Job/reindex`.
+        stem = name.split("-", 1)[0]
 
         def filed(hours: float) -> bool:
             job = {"metadata": {"name": name, "namespace": "seeded-family"}, "spec": {}, "status": {"succeeded": 1, "completionTime": (now - timedelta(hours=hours)).isoformat()}}
             hits = collector.check_terminal_pods({"pods": [], "jobs": [job], "cronjobs": []}, now=now)
-            return any(hit["object"] == f"Job/{name}" for hit in hits)
+            return any(hit["object"] == f"Job/{stem}" for hit in hits)
 
         entries = [e for e in self.catalog["roles"][self.ROLE]["state"] if e["op"] == "ready_after_hours"]
         assert sorted(e["subject"] for e in entries) == sorted(_FAMILY_JOBS), entries
@@ -3485,6 +3500,7 @@ class ReportTest(_Harness):
                 "stale-client-skew": "converged",
                 "stalled-controller": "converged",
                 "state-sync-controller": "converged",
+                "synthetic-token-configmap": "converged",
                 "volume-mount-agent": "converged",
                 "startup-fail-vm": "converged",
                 "rotated-console-vm": "converged",

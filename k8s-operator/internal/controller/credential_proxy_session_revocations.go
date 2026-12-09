@@ -1,0 +1,152 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// A session turn credential stops working when its turn ends (#5624, Track
+// 7): the gateway publishes the turn's end on a2aSessionTurnEndSubject, and
+// the broker's revocation process (`a2a session-revocations`, which
+// start-services.sh runs inside the credential-proxy container) subscribes
+// and answers the broker's session gate on a unix socket in that container.
+const (
+	// a2aSessionTurnEndSubject is lib.SessionTurnEndSubject: a top-level
+	// prefix of its own, outside a2a.*, so no a2a.> grant reaches it. The
+	// gateway alone publishes it, and sessionRevocationsIdentity alone
+	// subscribes.
+	a2aSessionTurnEndSubject = "credential.session.turnend"
+
+	// a2aSessionRevocationsUser is sessionrevoke.BusUser: the revocation
+	// process's principal and inbox prefix.
+	a2aSessionRevocationsUser = "session-revocations"
+
+	// credentialProxySessionRevocationsEnvVar tells start-services.sh to run
+	// the revocation process: "1" on a broker that verifies session
+	// credentials, absent everywhere else.
+	credentialProxySessionRevocationsEnvVar = "A2A_SESSION_REVOCATIONS" // #nosec G101 -- Environment variable name, not hardcoded credentials
+
+	// credentialProxyNATSURLEnvVar is the bus address the revocation process
+	// dials (NATS_URL, as every bus client reads it).
+	credentialProxyNATSURLEnvVar = "NATS_URL" // #nosec G101 -- Environment variable name, not hardcoded credentials
+)
+
+// sessionRevocationsIdentity is the broker's revocation process as a bus
+// principal, keyed on the broker's own ServiceAccount (agentServiceAccountName,
+// the credential-proxy Deployment's). It subscribes to the session turn-end
+// subject and nothing else, and publishes nothing: the callout refuses an
+// entry with an empty publish list (an empty list is the server's spelling of
+// "unrestricted"), so the allow names the principal's own inbox, which nothing
+// subscribes to, and the deny of `>` takes even that away. Core NATS only: no
+// JetStream subject on either side.
+//
+// The ServiceAccount is also the exec tier's and the kube proxy's, which mount
+// no bus token (the exec tier drops the broker's), so only the broker pod
+// presents one.
+func sessionRevocationsIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity {
+	return a2aIdentity{
+		user:    a2aSessionRevocationsUser,
+		account: a2aAccountControl,
+		comment: "the broker's session-credential revocation process. Subscribes to the session " +
+			"turn-end subject alone and publishes nothing.",
+		auth:           a2aAuthCallout,
+		serviceAccount: a2aServiceAccountName(ns, agentServiceAccountName(agent)),
+		publish:        []string{"_INBOX." + a2aSessionRevocationsUser + ".>"},
+		subscribe:      []string{a2aSessionTurnEndSubject},
+		denyPublish:    []string{">"},
+	}
+}
+
+// sessionRevocationsIdentityFor is sessionRevocationsIdentity, or false when
+// the broker's ServiceAccount is one another principal is keyed on, or one
+// every pod naming none runs as. spec.security.serviceAccountName names the
+// broker's account, and the webhook refuses an override naming an account
+// the operator mints, but its failurePolicy is Ignore; a duplicate key would
+// make the callout refuse the whole map, so the entry is left out instead.
+// The revocation process then cannot connect, and the broker refuses every
+// session credential: the closed side.
+func sessionRevocationsIdentityFor(agent *agentv1alpha1.PlatformAgent, ns string) (a2aIdentity, bool) {
+	broker := agentServiceAccountName(agent)
+	for _, other := range []string{
+		"default",
+		gatewayServiceAccountName(agent),
+		a2aSessionServiceAccountName(agent),
+		a2aProvisionServiceAccountName(agent),
+		a2aGatewayName(agent),
+		a2aVerifierName(agent),
+		a2aCalloutName(agent),
+		shellSandboxServiceAccountName(agent),
+		a2aMCPServiceAccountName(agent),
+		a2aCuratorName(agent),
+		scopePublisherName(agent),
+		a2aDispatcherName(agent),
+		teamsInboundName(agent),
+	} {
+		if broker == other {
+			return a2aIdentity{}, false
+		}
+	}
+	if _, sa, ok := operatorBusPrincipal(); ok && sa == broker {
+		return a2aIdentity{}, false
+	}
+	return sessionRevocationsIdentity(agent, ns), true
+}
+
+// credentialProxySessionRevocationsEnabled says the broker runs the
+// revocation process: exactly when it verifies session credentials, which is
+// the session pods' cluster view with a session-signing public key rendered
+// (credentialProxySessionSigningEnv).
+func credentialProxySessionRevocationsEnabled(agent *agentv1alpha1.PlatformAgent, profiles credentialProxyProfileConfig) bool {
+	return a2aSessionClusterViewEnabled(agent) && profiles.SessionSigningPublic != ""
+}
+
+// credentialProxySessionRevocationsEnv is what the revocation process reads
+// beyond the broker's own environment: the switch, the bus and its CA. The
+// lifetime ceiling (A2A_TASK_CREDENTIAL_MAX_LIFETIME) is already the broker's,
+// and the token is at lib.BusTokenPath, the default.
+func credentialProxySessionRevocationsEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	return []corev1.EnvVar{
+		{Name: credentialProxySessionRevocationsEnvVar, Value: "1"},
+		{Name: credentialProxyNATSURLEnvVar, Value: a2aNATSClientURL(agent)},
+		a2aNATSCAFileEnvVar(),
+	}
+}
+
+// withCredentialProxySessionRevocations mounts the projected bus token and
+// the bus CA into the broker container. The check socket needs no volume: it
+// is in the container's own credential-proxy-runtime emptyDir.
+func withCredentialProxySessionRevocations(agent *agentv1alpha1.PlatformAgent, spec *corev1.PodSpec) {
+	// The CA bundle is created later in the pass than this Deployment
+	// (ensureA2ANATSTLS, in reconcileA2A), so its volume is optional, as the
+	// platform-agent pod's is: on a pass that stops before the bus exists
+	// the broker still starts, and the revocation process can't verify the
+	// bus, so it stays unsubscribed and every session credential is refused.
+	ca := a2aNATSCABundleVolume(agent)
+	ca.ConfigMap.Optional = ptr.To(true)
+	spec.Volumes = append(spec.Volumes, a2aBusTokenVolumeSource(), ca)
+	for i := range spec.Containers {
+		c := &spec.Containers[i]
+		if c.Name != credentialProxyContainerName {
+			continue
+		}
+		c.VolumeMounts = append(c.VolumeMounts, a2aBusTokenVolumeMount(), a2aNATSCABundleMount())
+	}
+}

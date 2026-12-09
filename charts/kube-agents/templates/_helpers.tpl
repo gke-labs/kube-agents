@@ -173,7 +173,7 @@ values.yaml.
 {{- define "kube-agents.a2aBusImageDefaults" -}}
 nats:
   repository: docker.io/library/nats
-  tag: "2.10.29-alpine@sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927"
+  tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 natsBox:
   repository: docker.io/natsio/nats-box
   tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -199,6 +199,47 @@ prometheusExporter)}.
 {{- $images := (.root.Values.a2aBus | default dict).images | default dict -}}
 {{- $image := index $images .key | default dict -}}
 {{- include "kube-agents.thirdPartyImage" (dict "repository" ($image.repository | default $defaults.repository) "tag" ($image.tag | default $defaults.tag) "root" .root) -}}
+{{- end }}
+
+{{/*
+The NATS server versions a bus upgrade steps through, the same as values.yaml's
+a2aBus.hopImages: what kube-agents.a2aBusHopImages falls back to when the release's
+values carry none (a `helm upgrade --reuse-values` from before the key). Keep it in step
+with values.yaml and images.json; hack/check-image-inventory.sh holds this copy to
+images.json through a render without a2aBus.
+*/}}
+{{- define "kube-agents.a2aBusHopImageDefaults" -}}
+- version: "2.11.17"
+  name: nats-hop-2-11-17
+  repository: docker.io/library/nats
+  tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+- version: "2.12.15"
+  name: nats-hop-2-12-15
+  repository: docker.io/library/nats
+  tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
+- version: "2.14.10"
+  name: nats-hop-2-14-10
+  repository: docker.io/library/nats
+  tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+{{- end }}
+
+{{/*
+A2A_NATS_HOP_IMAGES: comma-separated version=image pairs, one per a2aBus.hopImages entry
+(kube-agents.a2aBusHopImageDefaults where the values carry none), each image rendered
+through kube-agents.thirdPartyImage with the entry's images.json name, so a mirrored
+install pulls <prefix>/<name>:<tag>, the copy `make mirror-images` writes, and an
+unmirrored one the full pin.
+*/}}
+{{- define "kube-agents.a2aBusHopImages" -}}
+{{- $hops := (.Values.a2aBus | default dict).hopImages -}}
+{{- if not $hops -}}
+{{- $hops = include "kube-agents.a2aBusHopImageDefaults" . | fromYamlArray -}}
+{{- end -}}
+{{- $pairs := list -}}
+{{- range $hops -}}
+{{- $pairs = append $pairs (printf "%s=%s" .version (include "kube-agents.thirdPartyImage" (dict "repository" .repository "tag" .tag "name" .name "root" $))) -}}
+{{- end -}}
+{{- join "," $pairs -}}
 {{- end }}
 
 {{/*
@@ -268,6 +309,11 @@ operator.profileDispatcher.
 {{- $dispatcher := (.Values.operator.profileDispatcher | default dict) -}}
 {{- if and (hasKey $dispatcher "enabled") (eq (toString $dispatcher.enabled) "false") (not (hasKey $named "A2A_PROFILE_DISPATCHER")) }}
 - name: A2A_PROFILE_DISPATCHER
+  value: "false"
+{{- end -}}
+{{- $schedules := (.Values.operator.agentSchedules | default dict) -}}
+{{- if and (hasKey $schedules "enabled") (eq (toString $schedules.enabled) "false") (not (hasKey $named "A2A_AGENT_SCHEDULES")) }}
+- name: A2A_AGENT_SCHEDULES
   value: "false"
 {{- end -}}
 {{- if and (.Values.operator.cardStop | default dict).enabled (not (hasKey $named "A2A_CARD_STOP")) }}
@@ -3413,6 +3459,13 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
 {{- /* The surge pods every chart workload's rollout can add (kube-agents.surgePods), the figure
        kube-agents.chartQuotaPods stamps. */ -}}
 {{- $chartSurgePods := 0 -}}
+{{- /* The scope publisher's Job pods in the totals, for the refusal's note. */ -}}
+{{- $spPods := 0 -}}
+{{- $spCountedBefore := false -}}
+{{- $spReqCpu := 0 -}}
+{{- $spLimCpu := 0 -}}
+{{- $spReqMem := 0 -}}
+{{- $spLimMem := 0 -}}
 {{- $surgeCpuReq := 0 -}}
 {{- $surgeCpuLim := 0 -}}
 {{- $surgeMemReq := 0 -}}
@@ -3628,20 +3681,22 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
          dashboard it scales with the agent's replicas and adds no pod. The operator sizes it
          from its own env (a2aRenderedBridgeResources), which this chart sets through
          operator.extraEnv. The chart does not re-implement that reader -- its JSON decoding,
-         refusal rules and valueFrom are the operator's -- it bounds it from above. With
-         neither A2A_BRIDGE_EXECUTOR nor A2A_BRIDGE_RESOURCES set, the bridge is the api
-         default (hermesBridge). With either set, in any form, it is counted at no less than
-         the agent container's size (hermesBridgeCli), the operator's fallback under cli; and
-         an A2A_BRIDGE_RESOURCES whose figures read cleanly as quantities can only raise that,
-         per key, never lower it, since a value the operator refuses falls back. Nothing here
+         refusal rules and valueFrom are the operator's -- it bounds it from above. With no
+         A2A_BRIDGE_RESOURCES set, the bridge is the operator's default (hermesBridge). With
+         it set, in any form, the bridge is counted at no less than the agent container's size
+         (hermesBridgeOverrideFloor): a stand-in above the default for an override this
+         cannot read, such as one given by valueFrom. An A2A_BRIDGE_RESOURCES whose figures
+         read cleanly as quantities can only raise that, per key, never lower it. Nothing here
          fails the render: a figure it cannot read is left out, and the agent-size floor
-         stands. Over-counting is this preflight's direction of error. */ -}}
+         stands. Over-counting is this preflight's direction of error. A2A_BRIDGE_EXECUTOR
+         does not change the count: the bridge runs one executor, and the operator sizes it
+         the same whatever that variable says. */ -}}
   {{- $bridge := index $op.agentPod "hermesBridge" -}}
   {{- $overridden := false -}}
   {{- $bridgeResources := "" -}}
   {{- range $e := (.Values.operator.extraEnv | default list) -}}
     {{- $name := toString (index ($e | default dict) "name") -}}
-    {{- if or (eq $name "A2A_BRIDGE_EXECUTOR") (eq $name "A2A_BRIDGE_RESOURCES") -}}
+    {{- if eq $name "A2A_BRIDGE_RESOURCES" -}}
       {{- $overridden = true -}}
     {{- end -}}
     {{- if and (eq $name "A2A_BRIDGE_RESOURCES") (kindIs "string" (index $e "value")) -}}
@@ -3649,7 +3704,7 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
     {{- end -}}
   {{- end -}}
   {{- if $overridden -}}
-    {{- $bridge = deepCopy (index $op.agentPod "hermesBridgeCli" | default dict) -}}
+    {{- $bridge = deepCopy (index $op.agentPod "hermesBridgeOverrideFloor" | default dict) -}}
     {{- with $bridgeResources -}}
       {{- $parsed := fromJson . -}}
       {{- if not (hasKey $parsed "Error") -}}
@@ -3933,19 +3988,15 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
     {{- end -}}
   {{- end -}}
   {{- /* The scope publisher's Job pod (files/transient-pods.yaml, #4816): the operator
-         starts one every 15 minutes, never two at once, where the gateway pod policy is on
-         and the scope names something to resolve. No golden declares such a scope, so
-         footprint.yaml has no entry for it. The policy is on where the chart renders it, or
+         starts one every 15 minutes, never two at once, where the gateway pod policy is on,
+         whatever the scope declares (#7106). No golden renders the Job, so footprint.yaml
+         has no entry for it. The policy is on where the chart renders it, or
          where operator.extraEnv sets A2A_GATEWAY_POD_POLICY to "true" or in a form the chart
          cannot read. extraEnv overrides the chart's entry, so one setting it off would turn the
-         publisher off; this counts the pod anyway, an over-count by design. A list declared on
-         the PlatformAgent by hand, outside platformAgent.scope, is not seen here. */ -}}
+         publisher off; this counts the pod anyway, an over-count by design. */ -}}
   {{- $transientFile := .Files.Get "files/transient-pods.yaml" | fromYaml -}}
   {{- $sp := index $transientFile "scopePublisher" -}}
-  {{- $spOK := and (kindIs "map" $sp) (kindIs "slice" (index $sp "scopeMembers")) -}}
-  {{- range $field := (ternary (index ($sp | default dict) "scopeMembers") list $spOK) -}}
-    {{- $spOK = and $spOK (kindIs "string" $field) -}}
-  {{- end -}}
+  {{- $spOK := kindIs "map" $sp -}}
   {{- range $key := list "pods" "cpuMillisRequest" "cpuMillisLimit" "memoryBytesRequest" "memoryBytesLimit" "ephemeralStorageBytesRequest" "ephemeralStorageBytesLimit" -}}
     {{- $spOK = and $spOK (or (kindIs "float64" (index ($sp | default dict) $key)) (kindIs "int64" (index ($sp | default dict) $key)) (kindIs "int" (index ($sp | default dict) $key))) -}}
   {{- end -}}
@@ -3959,17 +4010,19 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
       {{- $policy = or $policy (hasKey $e "valueFrom") (and (hasKey $e "value") (not (kindIs "string" $v)) (not (kindIs "invalid" $v))) (and (kindIs "string" $v) (or (eq $v "true") (contains "$(" $v))) -}}
     {{- end -}}
   {{- end -}}
-  {{- $scope := .Values.platformAgent.scope -}}
-  {{- $members := false -}}
-  {{- if kindIs "map" $scope -}}
-    {{- range $field := $sp.scopeMembers -}}
-      {{- if gt (len (index $scope $field | default list)) 0 -}}
-        {{- $members = true -}}
+  {{- if $policy -}}
+    {{- $n := $sp.pods | default 1 | int64 -}}
+    {{- $spPods = $n -}}
+    {{- /* Before #7106 the pod counted only for a scope naming one of these; the
+           refusal says what changed only where this release changed it. */ -}}
+    {{- $scope := .Values.platformAgent.scope -}}
+    {{- if kindIs "map" $scope -}}
+      {{- range $field := list "folders" "organizations" "sharedVpcHosts" "metricsScopes" -}}
+        {{- if gt (len (index $scope $field | default list)) 0 -}}
+          {{- $spCountedBefore = true -}}
+        {{- end -}}
       {{- end -}}
     {{- end -}}
-  {{- end -}}
-  {{- if and $policy $members -}}
-    {{- $n := $sp.pods | default 1 | int64 -}}
     {{- $spCpuReq := $sp.cpuMillisRequest | default 0 | int64 -}}
     {{- $spCpuLim := $sp.cpuMillisLimit | default 0 | int64 -}}
     {{- $spMemReq := $sp.memoryBytesRequest | default 0 | int64 -}}
@@ -3986,6 +4039,10 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
       {{- $spCpuLim = max $spCpuLim $spCpuReq | int64 -}}
       {{- $spMemLim = max $spMemLim $spMemReq | int64 -}}
     {{- end -}}
+    {{- $spReqCpu = mul $n $spCpuReq -}}
+    {{- $spLimCpu = mul $n $spCpuLim -}}
+    {{- $spReqMem = mul $n $spMemReq -}}
+    {{- $spLimMem = mul $n $spMemLim -}}
     {{- $reqPods = include "kube-agents.satAdd" (dict "a" $reqPods "b" $n) | int64 -}}
     {{- $reqCpu = include "kube-agents.satAdd" (dict "a" $reqCpu "b" (mul $n $spCpuReq)) | int64 -}}
     {{- $limCpu = include "kube-agents.satAdd" (dict "a" $limCpu "b" (mul $n $spCpuLim)) | int64 -}}
@@ -4083,6 +4140,10 @@ spec, e.g. (list "deployment" "credentialProxy")> "field" <the property that mus
       "surgeRequestsMemory" $surgeMemReq "surgeLimitsMemory" $surgeMemLim
       "surgeRequestsEphemeral" $surgeEphReq "surgeLimitsEphemeral" $surgeEphLim
       "chartSurgePods" $chartSurgePods
+      "scopePublisherPods" $spPods
+      "scopePublisherCountedBefore" $spCountedBefore
+      "scopePublisherRequestsCpu" $spReqCpu "scopePublisherLimitsCpu" $spLimCpu
+      "scopePublisherRequestsMemory" $spReqMem "scopePublisherLimitsMemory" $spLimMem
       "maxSessions" (include "kube-agents.clampInt64" ($session.maxSessions | default 0) | int64)
       "sessionPods" (include "kube-agents.clampInt64" ($session.pods | default 0) | int64)
       "sessionRequestsCpu" (include "kube-agents.clampInt64" ($session.requestsCpu | default 0) | int64) "sessionLimitsCpu" (include "kube-agents.clampInt64" ($session.limitsCpu | default 0) | int64)
@@ -4154,7 +4215,28 @@ true
        would refuse at start) keeps its default. Negative is read off the sign before
        parsing, since the quantity parsers take no sign. */ -}}
 {{- $set := dict -}}
-{{- $figures := dict "requests.cpu" ($pod.cpuMillisRequest | int64) "limits.cpu" ($pod.cpuMillisLimit | int64) "requests.memory" ($pod.memoryBytesRequest | int64) "limits.memory" ($pod.memoryBytesLimit | int64) -}}
+{{- /* The memory limit's default follows the install's kubectl cost tier (#6988): the
+       operator's kubectlCostTier reads spec.deployment.env's first literal
+       KUBEAGENTS_KUBECTL_COST_TIER entry, trimmed and lowercased, and on "fleet" the session
+       pod's limit defaults to the footprint's memoryBytesLimitFleet
+       (ResolveSessionResourcesForTier). An entry with a valueFrom is never read; an empty
+       valueFrom counts as none, since the CR template drops it. */ -}}
+{{- $memoryLimit := $pod.memoryBytesLimit | int64 -}}
+{{- $tier := "" -}}
+{{- $tierSeen := false -}}
+{{- range $e := (((.Values.platformAgent | default dict).deployment | default dict).env | default list) -}}
+  {{- if and (not $tierSeen) (kindIs "map" $e) (eq (toString (index $e "name")) "KUBEAGENTS_KUBECTL_COST_TIER") (not (index $e "valueFrom")) -}}
+    {{- $tierSeen = true -}}
+    {{- $tier = lower (trim (toString (index $e "value" | default ""))) -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq $tier "fleet" -}}
+  {{- if not (hasKey $pod "memoryBytesLimitFleet") -}}
+    {{- fail "quota preflight: footprint.yaml's sessionPod has no memoryBytesLimitFleet, so a fleet-tier install's session pods cannot be sized. Reinstall from an intact chart, or set quotaPreflight.enabled=false to skip the check." -}}
+  {{- end -}}
+  {{- $memoryLimit = $pod.memoryBytesLimitFleet | int64 -}}
+{{- end -}}
+{{- $figures := dict "requests.cpu" ($pod.cpuMillisRequest | int64) "limits.cpu" ($pod.cpuMillisLimit | int64) "requests.memory" ($pod.memoryBytesRequest | int64) "limits.memory" $memoryLimit -}}
 {{- range $side, $sideOverride := dict "requests" $oReq "limits" $oLim -}}
   {{- range $resource := list "cpu" "memory" -}}
     {{- $raw := index $sideOverride $resource -}}
@@ -4422,6 +4504,13 @@ true
           {{- $sessionScale = "platformAgent.harness.tuning.maxSessions, warmSessions and sessionResources scale them" -}}
         {{- end -}}
         {{- $ephNote = printf "%s\n(required includes %s: %d pods, %dm CPU and %dMi memory requested%s; %s)" $ephNote $sessionWhat (include "kube-agents.clampInt64" $r.sessionPods | int64) (include "kube-agents.clampInt64" $r.sessionRequestsCpu | int64) (div (include "kube-agents.clampInt64" $r.sessionRequestsMemory | int64) 1048576) (ternary ", at GKE Autopilot's per-Pod minimums (250m and 512Mi without Pod bursting) where those exceed the configured request" "" (eq (include "kube-agents.gkeAutopilot" $ctx) "true")) $sessionScale -}}
+      {{- end -}}
+      {{- /* The scope publisher's Job pod, counted on every scope since #7106 (only for a
+             scope naming a folder, organization, Shared VPC host or Metrics Scope before), so
+             a quota that fit the release before reads what changed. */ -}}
+      {{- if gt (int64 ($r.scopePublisherPods | default 0)) 0 -}}
+        {{- $spSince := ternary "" ", for every scope since this release; before, only for a scope naming a folder, organization, Shared VPC host or Metrics Scope" (eq (toString $r.scopePublisherCountedBefore) "true") -}}
+        {{- $ephNote = printf "%s\n(required includes the scope publisher's Job pod, which the operator starts every 15 minutes wherever the gateway pod policy is on%s: %d pod, %dm CPU and %dMi memory requested, %dm CPU and %dMi memory limit)" $ephNote $spSince (int64 $r.scopePublisherPods) (int64 $r.scopePublisherRequestsCpu) (div (int64 $r.scopePublisherRequestsMemory) 1048576) (int64 $r.scopePublisherLimitsCpu) (div (int64 $r.scopePublisherLimitsMemory) 1048576) -}}
       {{- end -}}
       {{- $report := printf "ResourceQuota %q in namespace %q has insufficient capacity for release %q:\n%s\n\nRemediation: increase the quota with:\n  %s\n(those values leave room for one rollout surge Pod, except for claim counts and storage, which a surge Pod does not add to)%s" $qName $ctx.Release.Namespace $ctx.Release.Name (join "\n" $shortfalls) $patchCmd $ephNote -}}
       {{- $quotaReports = append $quotaReports $report -}}

@@ -81,21 +81,22 @@ func TestUnshippedRefRESeesAttachedAndListedPaths(t *testing.T) {
 }
 
 // buildShipped builds into a directory that does not exist yet, as the
-// Dockerfile does (/out/claude), so build creates it and sets its mode.
+// Dockerfile does (/out/core-agent-session), so build creates it and sets
+// its mode.
 func buildShipped(t *testing.T) string {
 	t.Helper()
-	out := filepath.Join(t.TempDir(), "claude")
+	out := filepath.Join(t.TempDir(), "core-agent-session")
 	if err := build(repoSkillsDir, repoPersona, out); err != nil {
 		t.Fatal(err)
 	}
 	return out
 }
 
-// The shipped tree is what Claude Code loads: CLAUDE.md at the root and one
+// The shipped tree is what the harness loads: the persona at the root and one
 // SKILL.md per skill whose frontmatter carries exactly the name, matching its
 // directory, and the source's description. A field beyond those two would
 // either be ignored or, like allowed-tools, widen what the skill may do.
-func TestShippedTreeIsLoadableByClaudeCode(t *testing.T) {
+func TestShippedTreeIsLoadable(t *testing.T) {
 	out := buildShipped(t)
 
 	persona, err := os.ReadFile(filepath.Join(out, personaFile))
@@ -103,8 +104,8 @@ func TestShippedTreeIsLoadableByClaudeCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	src, _ := os.ReadFile(repoPersona)
-	if string(persona) != string(src) {
-		t.Error("CLAUDE.md is not the persona source byte for byte")
+	if string(persona) != string(coreAgentLayout.rename(src)) {
+		t.Errorf("%s is not the persona source with only the layout's rewrite", personaFile)
 	}
 
 	entries, err := os.ReadDir(filepath.Join(out, skillsDir))
@@ -150,8 +151,9 @@ func TestShippedTreeIsLoadableByClaudeCode(t *testing.T) {
 		if meta["description"] != srcMeta.Description || srcMeta.Description == "" {
 			t.Errorf("%s: description changed in the build: %q", name, meta["description"])
 		}
-		// Only SKILL.md ships, and Claude Code gives the model the skill's
-		// directory with its text: a path left in would send it looking.
+		// Only SKILL.md ships, and the skills toolset gives the model the
+		// skill's directory with its text: a path left in would send it
+		// looking.
 		// Checked in prose and command blocks; a manifest or other inert
 		// block is left as written.
 		inFence, check := false, true

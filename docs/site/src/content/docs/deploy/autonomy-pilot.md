@@ -5,7 +5,7 @@ sidebar:
   order: 11
 ---
 
-This pilot starts in safe practice mode where nothing merges unattended, and the Slack Autonomy dial pauses new auto-merge grants without redeploying ([details](#pausing-or-turning-it-off-permanently)).
+This pilot starts in safe practice mode where nothing merges unattended, and the Slack Autonomy dial pauses new auto-merge grants without redeploying ([details](#pausing-or-turning-it-off-permanently)). If your install does not use Slack, see [Without Slack](#without-slack).
 
 ## 1. Upgrade and enable practice mode
 
@@ -42,7 +42,7 @@ automerge:
 
 Open the app's **Home** tab in Slack ([Slack setup](#slack-app-setup-and-hermes-migration)) and leave the **Autonomy dial** on **Propose fixes** ([restart note](#dial-restart-behavior)). Observe `kube-agents/risk` statuses, `kube-agents:would-auto-merge` labels (GitHub and Gitea), and post-merge comments for 2-4 weeks before [enabling Phase 2](#phase-2-unattended-auto-merge).
 
-**What works out of the box.** Risk classification inspects flat rendered Kubernetes YAML and static local Kustomize overlays, and post-merge sync checks read in-cluster Argo CD `Application` objects (including `ApplicationSet`-generated ones), Git-backed Flux `Kustomization`, and Git-backed Config Sync ([details](#reconciler-and-environment-isolation-details)). With unrendered Helm, Terraform, or Kustomize overlays using generators, remote bases, components, replacements, or plugins, pull requests stay human-reviewed; with other reconcilers or non-Git sources, kube-agents still opens normal pull requests and reports `unknown` for post-merge sync checks.
+**What works out of the box.** Risk classification inspects flat rendered Kubernetes YAML and static local Kustomize overlays, and post-merge sync checks read in-cluster Argo CD `Application` objects (including `ApplicationSet`-generated ones), Git-backed Flux `Kustomization` and `HelmRelease` objects, and Git-backed Config Sync ([details](#reconciler-and-environment-isolation-details)). With unrendered Helm, Terraform, or Kustomize overlays using generators, remote bases, components, replacements, or plugins, pull requests stay human-reviewed; with other reconcilers or non-Git sources, kube-agents still opens normal pull requests and reports `unknown` for post-merge sync checks.
 
 ---
 
@@ -59,6 +59,7 @@ Set `KUBEAGENTS_AUTOMERGE=on` to enter Phase 2. kube-agents never merges a pull 
 
 Complete these checks before switching `KUBEAGENTS_AUTOMERGE` from `practice` to `on`:
 
+- **GitHub App permissions (`Commit statuses: write`).** Risk-based (`max_risk`) auto-merge fails closed unless the broker's minted token carries **Commit statuses: Read and write** (`statuses: write`) to record `kube-agents/auto-merge` and `kube-agents/risk` on the head SHA. Grant it on both the GitHub App installation and `platform-agent-scope` in `github-token-minter-config` (`default.yaml`, plus `<repo>.yaml` if maintained by hand). Chart upgrades overwrite `github-token-minter-config`, so re-apply that scope edit after upgrades.
 - **Branch protection and approvals.** GitHub, GitLab, and Bitbucket cannot exempt pull requests from required human approvals by label or path. Use a dedicated zero-approval `dev` or `test` branch or repository gated on CI and the qualifying auto-merge signal.
 - **Merge pipeline.** For `max_risk` rules, configure a CI workflow (GitHub Actions or GitLab CI) that merges only when the head SHA carries a green `kube-agents/auto-merge` commit status and the branch is up to date (or queued in a merge queue). Do not merge `max_risk` pull requests on the label alone. For `no-pdb` recipe fixes on GitHub or Gitea, gate on CI plus the `kube-agents:auto-merge` label.
 - **Shared-path safety for `max_risk`.** Before enabling `KUBEAGENTS_AUTOMERGE_MAX_RISK` alongside `KUBEAGENTS_AUTOMERGE=on`, verify that no `dev` or `test` synced directory or path glob is shared with a `staging` or `prod` reconciler. Post-merge health verification (`verified_healthy`) and automatic step-down (writing a `reason:` deny rule) cover registered fix recipes (`no-pdb`) and `clusters/<cluster>/` `max_risk` merges when `KUBEAGENTS_POST_MERGE_CHECK` is enabled.
@@ -124,6 +125,20 @@ Every current install routes Slack through the A2A gateway (the former `spec.mod
 
 Apps migrated from the older Hermes Slack listener must drop `features.slash_commands` and add the Home tab settings ([Moving an app made for the Hermes listener](/kube-agents/install/slack-app/#moving-an-app-made-for-the-hermes-listener)). On Slack, the **Autonomy dial** panel appears above the Home channel panel ([The Slack Home tab](/kube-agents/concepts/chatops/#the-slack-home-tab)).
 
+### Without Slack
+
+Installs that use the Web Console or another chat interface without Slack can control the same three autonomy levels through `platformAgent.deployment.env` (or `spec.deployment.env` on a standalone `PlatformAgent` CR):
+
+| Autonomy level | Environment settings                                                                                                                                                                                            | Behavior                                                                                                                                                                              |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Explain**    | `KUBEAGENTS_WRITE_MODE=none`                                                                                                                                                                                    | Broker opens no pull requests (audit issues and reads still work). Any misspelt value fails closed to `none` ([details](/kube-agents/reference/security-and-iam/#explain-only-mode)). |
+| **Propose**    | Default (`KUBEAGENTS_WRITE_MODE` unset or `propose`), plus optional `KUBEAGENTS_AUTOMERGE=practice` and `KUBEAGENTS_POST_MERGE_CHECK=report`                                                                    | Broker opens pull requests for human review. Practice mode adds `kube-agents:would-auto-merge` labels without allowing unattended merges.                                             |
+| **Auto-merge** | Leave `KUBEAGENTS_DIAL` off (`off` or unset), set `KUBEAGENTS_AUTOMERGE=on` (plus optional `KUBEAGENTS_AUTOMERGE_MAX_RISK` and `KUBEAGENTS_POST_MERGE_CHECK=report`), and commit `.kube-agents/automation.yaml` | With `KUBEAGENTS_DIAL` off, there is no dial ceiling; qualifying pull requests receive the auto-merge signal for your merge pipeline.                                                 |
+
+Do **not** set `KUBEAGENTS_DIAL=on` — and do **not** enable the `platformAgent.deployment.autonomyPilot` Helm preset, which sets `KUBEAGENTS_DIAL=on` — on an install without Slack. When `KUBEAGENTS_DIAL=on`, `session-kv` reports the stored default level (**Propose fixes**) to the credential broker, and only the Slack Home tab can raise the dial to **Auto-merge proven fixes** — keeping the install capped at **Propose** even when `KUBEAGENTS_AUTOMERGE=on`.
+
+Changing levels without Slack requires editing `platformAgent.deployment.env` and running an upgrade, which rolls the Pods; there is no one-click instant pause like the Slack dial. To stop unattended merges or all pull requests, set `KUBEAGENTS_AUTOMERGE=off` or `KUBEAGENTS_WRITE_MODE=none` and apply the upgrade, or pause your repository's merge workflow for an immediate halt.
+
 ### Dial restart behavior
 
 The stored default level is **Propose fixes**. After a credential-broker Pod restart, the broker stays at **Explain** until `session-kv` reports the stored level (reported on startup and every minute). Leave the dial at **Propose fixes** throughout Phase 1.
@@ -131,7 +146,7 @@ The stored default level is **Propose fixes**. After a credential-broker Pod res
 ### Reconciler and environment isolation details
 
 - **Flat rendered Kubernetes YAML or static Kustomize overlays.** Deterministic pull request risk classification inspects rendered Kubernetes manifests and statically renders local Kustomize overlays that use only `resources`/`bases`, `patches` (Strategic Merge and JSON 6902), `images`, `replicas`, `namespace`, and `commonAnnotations`. Unrendered Helm charts (`values.yaml`), Terraform files, and Kustomize overlays using generators, remote bases, components, replacements, or plugins post an `unsupported` `kube-agents/risk` commit status and stay human-reviewed.
-- **Supported GitOps reconciler.** Post-merge sync verification reads in-cluster Argo CD `Application` resources, Flux `Kustomization` (backed by a `GitRepository`), and Config Sync `RootSync` or `RepoSync` (Git source). Argo CD support covers single-source and multi-source `spec.sources` (including Helm `$values` ref sources) as well as `Application` objects generated by an `ApplicationSet` targeting the local cluster. Non-Git Helm chart repositories, Flux `HelmRelease`, OCI sources, and remote-cluster Argo CD `Application` resources report `unknown` for post-merge sync checks.
+- **Supported GitOps reconciler.** Post-merge sync verification reads in-cluster Argo CD `Application` resources, Flux `Kustomization` and `HelmRelease` resources backed by a `GitRepository` (with `reconcileStrategy: Revision` so deployed releases carry the Git commit suffix), and Config Sync `RootSync` or `RepoSync` (Git source). Argo CD support covers single-source and multi-source `spec.sources` (including Helm `$values` ref sources) as well as `Application` objects generated by an `ApplicationSet` targeting the local cluster. `HelmRelease` checks require read access to `helmreleases`. Non-Git Helm chart repositories (`HelmRepository`), `ChartVersion`-only releases without a Git commit link, OCI sources, and remote-cluster Argo CD `Application` resources report `unknown` for post-merge sync checks.
 - **Environment mapping and isolation.** Label each GKE cluster with `environment` (or fallback `env`, `stage`, or `tier`). If your repository organizes manifests by directory or branch instead of `clusters/<cluster>/`, declare `environments:` path and branch bindings in `.kube-agents/automation.yaml` ([The environment of a fix](/kube-agents/reference/automation-rules/#the-environment-of-a-fix)). Keep `dev` and `test` synced paths isolated from `staging` and `prod` so a non-production rule cannot reach production through a shared directory.
 
 ### Environment variable reference

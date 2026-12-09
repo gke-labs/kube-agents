@@ -1,8 +1,8 @@
 // Package workeradapter is the in-pod shim between the bus and the harness
 // (spec-subagent-profiles.md, "The adapter"): it fetches its one task by
 // subject, publishes the lifecycle events, drives the harness over its
-// headless contract (Driver: Claude Code's stream-json unless Config.Driver
-// names another), forwards steering and follow-ups onto the harness stdin,
+// headless contract (Driver: core-agent's stdin envelope and event lines
+// unless Config.Driver names another), forwards steering and follow-ups,
 // and exits with a code matching the terminal state. One task
 // per process, unless the pod is a reused session pod (Config.SessionReuse),
 // which runs each turn of its conversation in turn; either way the pod exists
@@ -161,11 +161,6 @@ func processEncoder(d Driver) func(string) ([]byte, error) {
 	}
 }
 
-// startHarness is startHarnessWith for Claude Code.
-func startHarness(argv []string, env []string, prompt string, reapBound time.Duration, log *slog.Logger) (*harnessProc, error) {
-	return startHarnessWith(claudeDriver{}, argv, env, prompt, reapBound, log)
-}
-
 // startHarnessWith launches argv with the given extra environment appended to
 // the parent's, writes the opening prompt as the first stdin line in d's
 // format, and starts the stdout scanner, which reads lines through d's
@@ -284,7 +279,7 @@ func startHarnessWith(d Driver, argv []string, env []string, prompt string, reap
 				break
 			}
 			if err != nil {
-				// A line the driver can't read (for Claude, non-JSON chatter)
+				// A line the driver can't read (non-JSON chatter)
 				// is logged, never fatal - the harness owns its stdout and
 				// the contract owns only the lines it defines.
 				log.Warn("harness emitted non-JSON stdout line", "line", truncate(string(line), chatterEchoCap))
@@ -553,15 +548,21 @@ func (p *harnessProc) kill(grace time.Duration) {
 // anything is left in the group this reaches only that; with nothing left it
 // finds nothing (ESRCH).
 //
-// The group is not enough for the real harness: its Bash tool spawns every
-// command detached (its own session and process group), so a background
-// command leaves the group at birth. In a worker container the adapter is
+// The group is not enough for the real harness: its Bash tool gives every
+// command a process group of its own, so a background command leaves the
+// group at birth. In a worker container the adapter is
 // pid 1, the namespace's init, so it also SIGKILLs every other process in the
 // namespace (kill(-1) skips the caller) and reaps them: between turns
 // nothing but the adapter should be running there. That includes a debug
 // container attached with --target, which shares the namespace. Outside a
 // container (a local run, a test) only the group is signalled: kill(-1)
 // there would reach every process the user owns.
+//
+// core-agent's own cleanup (go-steer/core-agent#1599) ends the process group
+// of a bash call the harness cancels, as it does when the adapter's SIGTERM
+// cancels its turn. That covers a cancelled command's group only: a command that finished
+// and left a background child, a child that started a session of its own, and
+// the harness's other children (an MCP server) still need this.
 func (p *harnessProc) killLeftovers() {
 	_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
 	if adapterPID() == containerInitPID {

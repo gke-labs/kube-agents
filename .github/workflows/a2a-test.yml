@@ -49,6 +49,11 @@ on:
       # equal to the operator's, read from this file across the module line, so
       # an operator-only edit of a default has to run it.
       - "k8s-operator/api/v1alpha1/session_resources.go"
+      # hermes-bridge/report_incident_destinations_test.go holds the bridge's
+      # schedule destinations path equal to the operator's mount, read from
+      # this file across the module line, so an operator-only edit of the
+      # directory or the key has to run it.
+      - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
       # cmd/session-persona's tests read these from outside the module: the
       # cluster skills the worker image ships a session copy of, and the
       # broker policy the session's read tables must stay a subset of. An
@@ -64,6 +69,9 @@ on:
       - "agents/tse/AGENTS.md"
       - "agents/platform/scripts/command_policy.py"
       - "agents/platform/scripts/credential_proxy.py"
+      # childenv_test reads every file the worker Dockerfile copies, including
+      # the build-only license script.
+      - "hack/licenses/**"
       # lib/persona/coreagent's cluster persona tests read the persona, the
       # cluster skills its copies must match, the four scripts its skills
       # carry byte-identical copies of (scriptSources in
@@ -90,6 +98,10 @@ on:
       # keep the bridge's copy of its frame and token list in step; an edit
       # to the hook alone has to run that test.
       - "agents/platform/plugins/incident_context/**"
+      # hermes-bridge's kanban tests read fixture boards through the card
+      # query session-kv serves the bridge (kanban_board_test.go), so an edit
+      # to the query alone has to run them.
+      - "agents/platform/scripts/kanban_session_cards.py"
       # lib/chatmsg validates every shared chat case, and lints every shared
       # lint case, so a case-only change has to run it.
       - "tests/conformance/chat/**"
@@ -129,7 +141,17 @@ env:
 jobs:
   test:
     name: Run A2A Module Tests
-    runs-on: ubuntu-latest
+    # Pinned, not ubuntu-latest, as a test of where the runner queue is
+    # (#2943). In the week to 2026-12-07 a pull-request job on ubuntu-latest
+    # waited 46 to 54 minutes for a runner at the 90th percentile in weekday
+    # busy hours; a job on ubuntu-24.04 (Python Unit Tests) waited 6.6
+    # minutes. The pin also moves this job from the 26.04 image, which
+    # ubuntu-latest resolves to, to 24.04: an older node on PATH for the
+    # page-harness tests, an older C compiler under -race. Measure this
+    # job's wait again in the week of 2026-12-14 and record the result on
+    # #2943: keep the pin if the wait fell to match, put ubuntu-latest back
+    # if it did not.
+    runs-on: ubuntu-24.04
     # A cold run (no Go cache: modules, the gosec and nats builds, and every
     # test binary under -race compiled from nothing) measured 22 minutes to
     # over 30 in the week of #7607, against 16.5 warm. The fifteen runs the
@@ -162,6 +184,7 @@ jobs:
               - "k8s-operator/go.mod"
               - "k8s-operator/go.sum"
               - "k8s-operator/api/v1alpha1/session_resources.go"
+              - "k8s-operator/internal/controller/platformagent_schedule_destinations.go"
               - "agents/cluster/skills/**"
               - "agents/tse/persona/**"
               - "agents/tse/skills/**"
@@ -169,6 +192,7 @@ jobs:
               - "agents/tse/AGENTS.md"
               - "agents/platform/scripts/command_policy.py"
               - "agents/platform/scripts/credential_proxy.py"
+              - "hack/licenses/**"
               - "agents/cluster/persona/**"
               - "agents/platform/scripts/stall_report.py"
               - "agents/platform/skills/gke-workload-security/scripts/audit_cluster.sh"
@@ -180,6 +204,7 @@ jobs:
               - ".github/workflows/docker-publish-ghcr.yml"
               - "agents/platform/skills/fleet-audit/references/findings-document.md"
               - "agents/platform/plugins/incident_context/**"
+              - "agents/platform/scripts/kanban_session_cards.py"
               - "tests/conformance/chat/**"
               - "tests/conformance/chat-ux/**"
               - "tests/conformance/fixtures/credential-shapes.json"
@@ -374,10 +399,11 @@ jobs:
           cd a2a
           go vet ./...
           # Each package's test binary gets go test's 10-minute default unless
-          # told otherwise, and the slowest packages (dispatch, worker-adapter)
-          # run 9-11+ minutes under -race on this runner. 20 minutes per package
-          # stays inside the job's 45-minute timeout (needed on cold Go cache)
-          # and leaves room for the suite to grow.
+          # told otherwise, and the slowest package, dispatch, runs close to that
+          # under -race on this runner: about 580 seconds on 2026-12-04, with
+          # gateway at about 370 and worker-adapter at about 320. 20 minutes
+          # per package stays inside the job's 45-minute timeout (needed on
+          # cold Go cache) and leaves room for the suite to grow.
           KUBEBUILDER_ASSETS="$ASSETS" NATS_CLI="$NATS_CLI" PATH="$GO_BIN_DIR:$PATH" go test -race -timeout 20m ./...
 
       # The console page's own unit tests (a2a/web, vitest). They ran nowhere
@@ -389,7 +415,7 @@ jobs:
       # already covers a2a/web. After the Go tests, so the Node this sets up
       # is not the one the web-console page harness above ran under.
       #
-      # Node 24 is the version Dockerfile.console builds the page with; vitest
+      # Node 26 is the version Dockerfile.console builds the page with; vitest
       # and vite/rolldown declare Node >= 22.12, where package.json's
       # `engines` says only >=22. `npm ci` takes the flags the Dockerfile
       # gives it, for the reasons its comment gives. `vitest run` exits
@@ -401,7 +427,7 @@ jobs:
         if: ${{ !cancelled() && steps.filter.outputs.a2a == 'true' }}
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "24"
+          node-version: "26"
           cache: "npm"
           cache-dependency-path: "a2a/web/package-lock.json"
 

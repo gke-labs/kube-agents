@@ -1200,15 +1200,20 @@ type TuningSpec struct {
 	// SessionResources are the A2A session pods' CPU and memory requests and
 	// limits (#2371). Each of requests.cpu, requests.memory, limits.cpu and
 	// limits.memory is this field's if set to a positive quantity, else its
-	// default (150m, 320Mi, 2 and 2Gi), independently; a zero or negative key
-	// keeps its default. A request set alone above its default limit raises
-	// the limit to match; otherwise a request above its limit is lowered to
-	// it (ResolveSessionResources). Only cpu and memory are read. Ephemeral
-	// storage isn't set here. What it costs: the session cap multiplies the
-	// requests, and on Autopilot the requests are billed (on Autopilot
-	// without Pod bursting, its per-pod minimums of 250m and 512Mi apply
-	// instead). A change rolls the gateway; session pods already running keep
-	// their shape until they respawn.
+	// default (150m, 320Mi, 2 and 2Gi; the memory limit is 6Gi where
+	// spec.deployment.env sets KUBEAGENTS_KUBECTL_COST_TIER=fleet, so the
+	// session pods admit the cluster-wide kubectl lists that tier charges),
+	// independently; a zero or negative key keeps its default. A request set
+	// alone above its default limit raises the limit to match; otherwise a
+	// request above its limit is lowered to it
+	// (ResolveSessionResourcesForTier). Only cpu and memory are read.
+	// Ephemeral storage isn't set here. What it costs: the session cap
+	// multiplies the requests, and on Autopilot the requests are billed (on
+	// Autopilot without Pod bursting, its per-pod minimums of 250m and 512Mi
+	// apply instead, and each limit follows its request, so the fleet tier's
+	// 6Gi takes effect there only with requests.memory set). A change rolls
+	// the gateway; session pods already running keep their shape until they
+	// respawn.
 	// +kubebuilder:validation:XValidation:rule="!has(self.requests) || self.requests.all(k, k == 'cpu' || k == 'memory')",message="sessionResources.requests may set only cpu and memory"
 	// +kubebuilder:validation:XValidation:rule="!has(self.limits) || self.limits.all(k, k == 'cpu' || k == 'memory')",message="sessionResources.limits may set only cpu and memory"
 	// +kubebuilder:validation:XValidation:rule="!has(self.claims) || size(self.claims) == 0",message="sessionResources may not set claims"
@@ -1265,8 +1270,11 @@ type TuningSpec struct {
 	// spare runs without a warm pod (status.effectiveWarmSessions) rather
 	// than losing a session, and a new stream is created with room for
 	// them. On the platform route, which an unset defaultRoute means, no
-	// warm pod runs and nothing is rendered for one. A change rolls the
-	// gateway on the session route.
+	// warm pod runs and nothing is rendered for one. Once the gateway keeps
+	// no pool (the platform route, 0, or a cap or TASKS with room for none),
+	// its sweep deletes the unclaimed warm pods nothing was sent to, about a
+	// minute after it takes over. A change rolls the gateway on the session
+	// route.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
 	// +optional
@@ -1301,6 +1309,37 @@ type TuningSpec struct {
 	// conservative defaults.
 	// +optional
 	Profiles *ProfileTuning `json:"profiles,omitempty"`
+
+	// RunClaims has the A2A gateway mint run claims and session turn
+	// credentials (#4685, Track 7): on a person's profile task, who started
+	// the chain and whether the task is that person's own turn; on a
+	// person's own turn on a session pod, a claims-only credential for the
+	// broker. Off when unset or false, which renders the gateway as before.
+	// On, it is refused, with the RunClaims condition saying why, unless the
+	// gateway and broker images are the ones the operator derives or the
+	// install vouches for them.
+	//
+	// The gateway and the credential-proxy broker must both be at the release
+	// that ends a session turn credential with its turn, or later. Image tags
+	// can't be compared as versions, so the operator turns it on only while
+	// both images are the ones it derives from the operator's own image
+	// (OPERATOR_IMAGE, which must match the image the operator runs; mirrors
+	// included). An image override (A2A_GATEWAY_IMAGE,
+	// CREDENTIAL_PROXY_IMAGE, PLATFORM_AGENT_IMAGE or spec.deployment.image)
+	// counts only when it renders something other than the derived image.
+	// One that does, an OPERATOR_IMAGE that differs from the running image or
+	// is pinned by digest alone, or a running image the operator can't read,
+	// is refused unless the annotation
+	// kubeagents.x-k8s.io/run-claims-images-verified lists both rendered
+	// refs, comma-separated. The RunClaims condition says which applies.
+	//
+	// Set it once an upgrade has finished rolling out, so no older broker is
+	// still serving, and run pinned image tags: a mutable tag such as :latest
+	// can resolve to an older image on a node. The gateway restarts whenever
+	// the field or the verdict changes, including when an image change flips
+	// the verdict.
+	// +optional
+	RunClaims *bool `json:"runClaims,omitempty"`
 }
 
 // ProfileTuning carries the AgentProfile knobs on the PlatformAgent.
@@ -1643,6 +1682,7 @@ type DeploymentSpec struct {
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// BrowserArgs specifies custom command-line arguments to pass to the agent's browser (e.g. --no-sandbox).
+	// The shipped agent image has no browser, so the field has an effect only on an image built with one.
 	// +optional
 	BrowserArgs []string `json:"browserArgs,omitempty"`
 
@@ -2175,17 +2215,19 @@ type SecuritySpec struct {
 	// agent container reaches on its own would go away:
 	//
 	//   - DuckDuckGo web search, which the shared default config turns on for
-	//     every profile, and the "browser" toolset, which only the Chat Agent
-	//     disables;
+	//     every profile, and the "browser" toolset on an image built with a
+	//     browser (the agent image ships none, and every profile disables the
+	//     toolset);
 	//   - github.com reached directly from the sandbox, though not the gh and
 	//     git wrappers, which go through the broker;
 	//   - nothing in cluster_agent_reconcile.py, which reads its management
 	//     project from GKE_PROJECT_ID (pinned in the managed .env, beside
 	//     RECONCILE_PROJECT pinned empty) and asks no metadata server.
 	//
-	// Those would not be accidental casualties. A headless browser with
-	// unrestricted egress is the exfiltration path, so the capabilities this
-	// would remove are the same ones that make the control worth having. Restore
+	// Those would not be accidental casualties. Unrestricted egress from a
+	// container that searches the web, or drives a browser on an image built
+	// with one, is the exfiltration path, so the capabilities this would
+	// remove are the same ones that make the control worth having. Restore
 	// individual destinations with egressAllowlist.extraRules — noting that
 	// NetworkPolicy matches addresses, never DNS names, so restoring a hosted
 	// service means naming its address ranges.

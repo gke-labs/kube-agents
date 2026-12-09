@@ -17,9 +17,10 @@ from __future__ import annotations
 import bisect
 import calendar
 import hashlib
+import ipaddress
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path, PurePosixPath
@@ -91,8 +92,11 @@ OPAQUE_CLASS = "OPAQUE"
 # comment's `lastrowid` (deploy/docker/patches/kanban_comment_status.py), one
 # counter for the whole install's board, so it counts every comment earlier
 # runs left (the Nov 10 lane trial recorded 41 and replayed 43, 44, 45).
+# `build-id` is the label the bench fixtures put on what they plant (a
+# namespace, the monitoring fixture's alert policy): the Prow build id. The
+# text form (`build-id: "<n>"`) already keys through KEYED_NUMBER_TEXT_RE's `id`.
 KEYED_NUMBER_KEYS = ("pid", "PID", "run_id", "id", "comment_id", "resourceVersion", "generation",
-                     "observedGeneration")
+                     "observedGeneration", "build-id")
 # Any key ending in this is a run id too (`current_run_id`, `parent_run_id`).
 RUN_ID_SUFFIX = "_run_id"
 # Kanban card history: heartbeat entries are liveness pings on a timer, so how
@@ -141,6 +145,21 @@ GCLOUD_PROGRESS_LINE_RE = re.compile(r"^Fetching server config for [a-z0-9-]+$")
 TOOL_ROLE = "tool"
 SKILL_VIEW_TOOL = "skill_view"
 SKILL_LISTING_KEYS = ("linked_files", "available_files")
+# Hermes' search_files(target="files") lists paths in ripgrep's parallel-walk
+# order by default (order="discovery", tools/file_operations_search.py
+# `_search_files_rg`), which differs from install to install for the same files.
+# Its `files` are sorted for the key (sorted_file_search) only for a call left in
+# that order, and only when the result is just `total_count` and every one of
+# those `files`: a truncated or paged result is a walk-order subset, and
+# order="modified" is newest-first, which means something.
+SEARCH_FILES_TOOL = "search_files"
+SEARCH_TARGET_ARG = "target"
+# Hermes' _handle_search_files maps the alias "find" to "files" (tools/file_tools.py).
+SEARCH_TARGETS_FILES = ("files", "find")
+SEARCH_ORDER_ARG = "order"
+SEARCH_DISCOVERY_ORDER = "discovery"
+SEARCH_FILES_KEY = "files"
+SEARCH_TOTAL_KEY = "total_count"
 NUMBER_CLASS = "NUM"
 # A swapped number with at least this many digits counts as repeated wherever an
 # answer has it as a whole token (`kill 4821`). A shorter one counts only next
@@ -186,6 +205,55 @@ AGE_WORDS_AGO_RE = re.compile(
     r"(?<![\w.])(\d+)(\s+)(seconds?|minutes?|hours?|days?|weeks?|months?|years?)(?=\s+ago\b)"
 )
 AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week": "w", "month": "mo", "year": "y"}
+# An age in words (`2 hours ago`) keys by its step and by the unit word it is
+# written in, `⟦AGEmWh_1⟧`: a tool writes `52 minutes` and `2 hours` in different
+# words for a reason (relative-time libraries pick the unit from the length), so
+# two word ages in different units stay apart even inside one step. The mark is
+# upper case, which no step name (AGE_BUCKET_EDGES) is.
+AGE_WORD_CLASS_MARK = "W"
+# One number and its unit letter in an age (`4m50s` is two).
+AGE_PART_RE = re.compile(r"(\d+)([smhdy])")
+SECONDS_PER_MINUTE = 60
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 86400
+DAYS_PER_WEEK = 7
+# Also the timestamp buckets' month and year (TIME_BUCKETS). kubectl counts a
+# year as 365 days; a month, which only a sentence names, is 30.
+DAYS_PER_MONTH_BUCKET = 30
+DAYS_PER_YEAR_BUCKET = 365
+AGE_UNIT_SECONDS = {
+    "s": 1, "m": SECONDS_PER_MINUTE, "h": SECONDS_PER_HOUR, "d": SECONDS_PER_DAY,
+    "w": DAYS_PER_WEEK * SECONDS_PER_DAY, "mo": DAYS_PER_MONTH_BUCKET * SECONDS_PER_DAY,
+    "y": DAYS_PER_YEAR_BUCKET * SECONDS_PER_DAY,
+}
+# The kubelet's CrashLoopBackOff delay doubles up to a cap of 5 minutes (its
+# MaxContainerBackOff, 300 s by default), so a container still
+# crash-looping shows a last BackOff under 5m ago, and one seen 5m or more ago
+# has stopped.
+KUBELET_MAX_BACKOFF_SECONDS = 5 * SECONDS_PER_MINUTE
+# An age keys as the step of kubectl's own formatting its length falls in
+# (k8s.io/apimachinery pkg/util/duration HumanDuration), named for the units
+# kubectl writes in that step: under 2m `45s`, under 10m `4m50s`, under 3h `52m`,
+# under 8h `3h15m`, under 2d `20h`, under 8d `2d3h`, under 2y `40d`, under 8y
+# `2y10d`, then `9y`. The `4m50s` step is split once more at the kubelet's backoff
+# cap (`ms5` from 5m). The number is never keyed, but crossing an edge is: a last
+# BackOff 3m ago and one 7m ago, or a pod Pending 4m and one Pending 78m, key
+# apart, while 5m and 5m30s, or 52m and 78m, key alike. Every other edge is where
+# HumanDuration changes format, so the bucket reads the same from `5m` as from
+# `5m0s`, and a compact age another tool writes (`2h`) lands where kubectl's
+# `120m` would. An age in words also keys its unit word (AGE_WORD_CLASS_MARK).
+AGE_BUCKET_EDGES = (
+    (2 * SECONDS_PER_MINUTE, "s"),
+    (KUBELET_MAX_BACKOFF_SECONDS, "ms"),
+    (10 * SECONDS_PER_MINUTE, "ms5"),
+    (3 * SECONDS_PER_HOUR, "m"),
+    (8 * SECONDS_PER_HOUR, "hm"),
+    (48 * SECONDS_PER_HOUR, "h"),
+    (8 * SECONDS_PER_DAY, "dh"),
+    (2 * AGE_UNIT_SECONDS["y"], "d"),
+    (8 * AGE_UNIT_SECONDS["y"], "yd"),
+)
+AGE_BUCKET_LAST = "y"
 # A card view's prior-attempt heading (Hermes kanban_db `_ctx_prior_attempts`):
 # `### Attempt 2 — completed (<profile>, 2026-12-03 07:38, just now)`. The age
 # after the start time is a reading of the clock when the card was polled
@@ -194,7 +262,8 @@ AGE_WORD_UNITS = {"second": "s", "minute": "m", "hour": "h", "day": "d", "week":
 # unnumbered token: a card polled 50 s or 70 s after the attempt keys alike.
 # Only on that heading line, with real or JSON-escaped line breaks.
 ATTEMPT_HEADING_AGE_RE = re.compile(
-    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
+    # `\x00` is CELL_START_MARK: a heading never reads across two table cells.
+    r"((?:^|(?<=\\n))### Attempt \d+ (?:—|\\u2014) (?:(?!\\n)[^\n\x00])*?, \d{4}-\d{2}-\d{2} \d{2}:\d{2}, )"
     r"(just now|(\d+[mhd]) ago)(\))(?=$|\n|\\n|\\?\")",
     re.MULTILINE,
 )
@@ -208,6 +277,31 @@ HEADER_CELL_RE = re.compile(r"\S+(?: \S+)*")
 UPPER_HEADER_RE = re.compile(r"^[ A-Z0-9()_/.%-]+$")
 DESCRIBE_EVENTS_HEADER_RE = re.compile(r"^\s*Type\s+Reason\s+Age\s+From\s+Message\s*$")
 DASH_RULE_RE = re.compile(r"^[\s-]+$")
+# kubectl pads each column to its longest raw cell, so a renamed IP or pod
+# name one character longer shifts every later column. realign_tables
+# re-pads such a table to its normalized cells: cells at least
+# TABLE_MIN_GAP spaces apart, rewritten TABLE_COLUMN_GAP apart (kubectl's
+# tabwriter padding), only when every row has a non-blank cell at each
+# header column start.
+TABLE_MIN_COLUMNS = 2
+TABLE_MIN_GAP = 2
+TABLE_COLUMN_GAP = 3
+TABLE_CELL_GAP_RE = re.compile(r" {%d,}" % TABLE_MIN_GAP)
+# Every header cell names a column; a cell with no letter (`5`, `1/1`) is data.
+HEADER_NAME_RE = re.compile(r"[A-Za-z]")
+# Starts a re-padded table's header line in the key, so a table left as
+# written never keys like one re-padded. Empty brackets: PLACEHOLDER_RE needs
+# a character between them, so restore and the placeholder checks never see it.
+TABLE_MARKER_BRACKETS = OPEN + CLOSE
+TABLE_MARKER = TABLE_MARKER_BRACKETS + " "
+# Put in place of the first space of each gap before a row's cell (same
+# length, so age_columns still reads positions) while the rules run, and split
+# on after: no rule matches it, so none reads across two cells, and each row
+# splits back into its own cells whatever a rule does inside one.
+CELL_START_MARK = "\x00"
+# Whitespace other than a space: a line holding any is never part of a table
+# (a cell of `\r` alone would read as a cell, then strip away).
+NON_SPACE_WHITESPACE_RE = re.compile(r"[^\S ]")
 
 # Timestamps become how far they are from the request time, unnumbered:
 # whether a certificate expired is what matters, not which second it did.
@@ -220,11 +314,6 @@ TIME_CLASS = "TIME"
 # buckets at the same positions, so a position names the same field in both.
 TIME_LITERAL_CLASS = "TIMEVAL"
 TIME_POSITION_SEPARATOR = "."
-SECONDS_PER_MINUTE = 60
-SECONDS_PER_HOUR = 3600
-SECONDS_PER_DAY = 86400
-DAYS_PER_MONTH_BUCKET = 30
-DAYS_PER_YEAR_BUCKET = 365
 TIME_BUCKETS = (
     (SECONDS_PER_DAY, "hours"),
     (SECONDS_PER_DAY * DAYS_PER_MONTH_BUCKET, "days"),
@@ -355,9 +444,78 @@ IP_CLASS = "IP"
 IPV4_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.]|/\d)")
 CIDR_RE = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}(?!\d)")
 IPV4_OCTET_MAX = 255
+# Special-purpose IPv4 addresses (RFC 6890) stay literal even without a CIDR:
+# each means one thing on every host and in every run (loopback, "any address",
+# link-local such as the metadata server 169.254.169.254, limited broadcast), so a
+# placeholder only hides which one the text names (`127.0.0.1` against `0.0.0.0`).
+SPECIAL_IPV4_NETWORKS = tuple(ipaddress.IPv4Network(net) for net in (
+    "127.0.0.0/8",
+    "0.0.0.0/32",
+    "169.254.0.0/16",
+    "255.255.255.255/32",
+))
 
 # Kubernetes' random-suffix alphabet (k8s.io/apimachinery rand.SafeEncodeString).
 K8S_SAFE = "bcdfghjklmnpqrstvwxz2456789"
+# Kubelet event and status text names a pod `<pod>_<namespace>(<uid>)`, as in
+# `pod=web-7d4b9c8f6d-x2k9p_shop(…)`: the POD class's right edge there.
+POD_KUBELET_NS_AFTER = r"(?=_[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\()"
+# A ReplicaSet's pod is `<workload>-<template hash>-<5 random>`, its ReplicaSet
+# `<workload>-<template hash>`, and the pod carries `pod-template-hash=<hash>`.
+# The hash and the 5 random characters get placeholders of their own
+# (TEMPLATE_HASH_CLASS, POD). Once a pod name or label has bound a hash, the
+# same placeholder replaces it wherever a later string, or the whole of the
+# same string (text before the pod too), holds it as a whole token, as a
+# ReplicaSet's name does (template_hash_refs). So pods of one rollout key alike
+# across runs. A hash the key already kept literal (a ReplicaSet named in an
+# earlier message or JSON value than any pod of it: in text, a JSON key, an
+# escaped or a shortened name)
+# stays literal for the whole request (Mapping.hash_kept_literal): bound
+# later, the earlier literal would no longer say whether the pods are that
+# ReplicaSet's. Binding follows walk order only, so a message's key never
+# depends on the messages after it. Not covered: after a pod has bound the
+# hash, or earlier in the pod's own string, a ReplicaSet named as a JSON object
+# key, escaped (`web\u002d<hash>`), shortened (`web-<hash start>…`) or joined
+# by `_` (`web-<hash>_shop`) stays literal beside the pod's placeholder, as the
+# whole ReplicaSet name did before the hash had its own class. Two more stay
+# as before: an all-digit hash (JOB_POD_RE) is one POD value with its suffix,
+# untied to its label and controller; and a pod's `generateName: <workload>-
+# <hash>-` is no whole token, so it keeps the hash literal beside the pod's
+# placeholder, or, as a parsed JSON value read first, keeps the pod's hash
+# literal (lost hits across builds, never a wrong answer).
+TEMPLATE_HASH_CLASS = "PODHASH"
+POD_CLASS = "POD"
+POD_NAME_START = r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-"
+TEMPLATE_HASH = r"[" + K8S_SAFE + r"]{6,10}"
+POD_SUFFIX = r"[" + K8S_SAFE + r"]{5}"
+POD_NAME_END = r"(?:\b|" + POD_KUBELET_NS_AFTER + r")"
+# A Job's pod, `<cronjob>-<scheduled minute>-<5 random>`, has digits where a
+# ReplicaSet's has its hash. The two stay one POD value, as before the hash had
+# its own class: the minute is no hash, and bound alone it would be swapped
+# wherever the same number stood as a token (`wrote 29945678 bytes`). A
+# ReplicaSet whose hash happens to be all digits takes this path too.
+K8S_SAFE_DIGITS = "".join(c for c in K8S_SAFE if c.isdigit())
+JOB_POD_RE = re.compile(POD_NAME_START + r"([" + K8S_SAFE_DIGITS + r"]{6,10}-" + POD_SUFFIX + r")" + POD_NAME_END)
+TEMPLATE_HASH_RE = re.compile(POD_NAME_START + r"(" + TEMPLATE_HASH + r")(?=-" + POD_SUFFIX + POD_NAME_END + r")")
+# The 5 characters after a hash or its placeholder (group 1), as group 2. The
+# pair is what names one pod: an answer's suffix is swapped only where the
+# request held it after the same hash (Mapping.pod_pairs), so `web-<other
+# hash>-<bound suffix>` stays literal and is refused, as when the two were
+# one value.
+POD_RE = re.compile(POD_NAME_START + r"(" + TEMPLATE_HASH + r"|" + re.escape(OPEN) + TEMPLATE_HASH_CLASS
+                    + r"_\d+" + re.escape(CLOSE) + r")-(" + POD_SUFFIX + r")" + POD_NAME_END)
+# The label's key in a parsed JSON object, whose value is the bare hash.
+TEMPLATE_HASH_LABEL_KEY = "pod-template-hash"
+TEMPLATE_HASH_FULL_RE = re.compile(TEMPLATE_HASH)
+# A run of the hash alphabet in walked text, whatever borders it: what
+# Mapping.literal_hash_runs collects. As long as a hash's shortest, so a name
+# shortened to its first characters (`web-7d4b9c8…`) still counts.
+HASH_ALPHABET_RUN_MIN = 6
+HASH_ALPHABET_RUN_RE = re.compile(r"[" + K8S_SAFE + r"]{" + str(HASH_ALPHABET_RUN_MIN) + r",}")
+# The label as `--show-labels` (`=`), YAML (`: `) or JSON (`": "`, its quotes
+# maybe backslash-escaped) writes it.
+TEMPLATE_HASH_LABEL_RE = re.compile(
+    r"\bpod-template-hash(?:=|\\*\"?\s*:\s*\\*\"?)(" + TEMPLATE_HASH + r")(?![A-Za-z0-9_-])")
 
 # The eval pool's GCP projects (docs/ci-pool-projects.md): `kube-agents-evals`,
 # then `kube-agents-evals-2` up. Every Prow build leases its own, and the name
@@ -366,8 +524,8 @@ K8S_SAFE = "bcdfghjklmnpqrstvwxz2456789"
 # (`gke-agentic/kube-agents-evals-31-infra`) and tool results, so it is an
 # identifier. A numbered name is one wherever no letter or digit comes before
 # it and none follows its number (`xkube-agents-evals-31` stays). The bare name is also the start of names that belong to
-# no project and are the same in every run (`kube-agents-evals-token-minter`,
-# `kube-agents-evals-large-gitops`), so it counts only on its own or before a
+# no project and are the same in every run (`kube-agents-evals-large-gitops`),
+# so it counts only on its own or before a
 # part that pool projects add to their own names. A percent-escape before it is
 # a boundary too (`project_id%3D%22kube-agents-evals-22%22` in a console URL).
 EVAL_POOL_PROJECT = "kube-agents-evals"
@@ -378,6 +536,17 @@ EVAL_POOL_PROJECT_RE = re.compile(
     + r"(?:-\d+(?![A-Za-z0-9])|(?![A-Za-z0-9-])|(?=-(?:" + "|".join(EVAL_POOL_NAME_PARTS) + r")(?![A-Za-z0-9])))"
 )
 EVAL_POOL_CLASS = "EVALPROJECT"
+# The pool's token-minter GitHub App, the identity the agent writes as
+# (`kube-agents-evals-token-minter[bot]`). The pool's repositories can be spread
+# over copies of the App (hack/eval/minter-apps.txt): the first keeps the bare
+# name, the others add their number (`kube-agents-evals-token-minter-2`), and
+# which one a run writes as follows from the project it leased, so the name,
+# with or without the number, is an identifier.
+EVAL_MINTER_APP = "kube-agents-evals-token-minter"
+EVAL_MINTER_APP_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])|" + PERCENT_ESCAPE_BEFORE + r")" + re.escape(EVAL_MINTER_APP) + r"(?:-\d+)?(?![A-Za-z0-9-])"
+)
+EVAL_MINTER_APP_CLASS = "EVALMINTER"
 # A repository's commit as `owner/repo@<sha>` (`gke-agentic/kube-agents-evals-31-infra@c99b1ab`): each
 # pool project's repository has its own history. The owner and repository may
 # already be placeholders when the pattern runs over a normalized answer.
@@ -394,13 +563,16 @@ COMMIT_URL_RE = re.compile(r"/(?:blob|tree|commit|commits)/" + COMMIT_HEX)
 # that key, so a short or non-hex `sha` stays; the same value gets the same
 # placeholder, so two shas the agent compares stay equal or distinct. The quotes
 # may be backslash-escaped (a JSON document inside a terminal result's string).
-# The placeholder keys on the exact value, so it would lose that a shorter
-# commit the request binds elsewhere (SPENT_REVISION_RE's 12 hex) abbreviates
-# this one: "the branch is still at the spent revision" and "the branch moved"
-# would key alike. A full value the request holds a prefix of anywhere, or a
-# longer run it is a prefix of, therefore stays literal (shas_with_related_hex):
-# a miss, never a wrong answer. Decided over the whole request, like the CIDR
-# decision, so a later message can change how an earlier one keys.
+# A commit's placeholder keys on the exact value, under this key or any other
+# commit shape, so it would lose that a shorter run of hex the request holds
+# (SPENT_REVISION_RE's 12 hex, `repo@<7 hex>` beside a `/commit/<12 hex>` URL)
+# abbreviates it: "the branch is still at the spent revision" and "the branch
+# moved" would key alike. A commit of any length that another run of hex in the
+# request starts, or that starts one, therefore stays literal
+# (shas_with_related_hex): a miss, never a wrong answer. Decided over the whole
+# raw request, like the CIDR decision, so a later message can change how an
+# earlier one keys, and text the key drops or blanks (a recent-work digest, an
+# answer's words in answer_slots) still counts.
 # The version-control verbs print the same commits under `revision`: `clone`'s
 # head of the install's GitOps repository, `publish`'s new commit,
 # `remote-branch view`'s branch tip (which a spent revision's 12 hex abbreviates
@@ -414,10 +586,14 @@ FULL_SHA_RE = re.compile(r"[0-9a-f]{" + str(FULL_SHA_HEX) + r"}")
 SHA_FIELD_RE = re.compile(r'(?<!\w)\\*"(?:' + "|".join(SHA_KEYS) + r')\\*"\s*:\s*\\*"([0-9a-f]{' + str(FULL_SHA_HEX) + r'})\\*"')
 # Runs of hex shas_with_related_hex compares: bounded by hex only, so a run
 # after an escape (`\n<12 hex>` in a JSON-encoded string) still counts.
-FULL_SHA_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(FULL_SHA_HEX) + r"}(?![0-9a-f])")
 RELATED_HEX_RUN_RE = re.compile(r"(?<![0-9a-f])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9a-f])")
+# A JSON escape at any nesting depth. One ending in hex (`\u2014`, `\f`, `\b`)
+# glued to a short id would extend the run and hide the id, and one ending in
+# another letter (`\n`) fails HEX_RUN_RE's lookbehind, so shas_with_related_hex
+# and hex_runs also read the text with each escape blanked.
+JSON_ESCAPE_RE = re.compile(r"\\+(?:u[0-9a-fA-F]{4}|[bfnrt])")
 # A run of hex an answer may hold a bound commit as, anywhere, or abbreviate one to
-# (Mapping.apply_to_answer, Mapping.identifier_left_literal).
+# (Mapping.apply_to_answer, hex_runs).
 HEX_RUN_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{" + str(COMMIT_MIN_HEX) + r",}(?![0-9A-Za-z])")
 # A run of hex with a letter in it: one with digits only is a number, not a commit.
 HEX_LETTER_RE = re.compile(r"[a-f]")
@@ -487,6 +663,36 @@ NAP_POOL_PREFIX = "nap-"
 NAP_POOL_RE = re.compile(
     r"(?<![A-Za-z0-9_])" + re.escape(NAP_POOL_PREFIX) + r"([a-z0-9]{8})"
     r"(?=-[0-9a-f]{8}(?:-[a-z0-9]{4}|" + re.escape(MIG_SUFFIX) + ")" + GKE_NAME_END + "|" + GKE_NAME_END + ")")
+# A compact UTC stamp, what `date -u +%Y%m%d%H%M%S` prints (`20261203083630`):
+# agents suffix branch names with one (vcs-spent-branch-reuse asks for "the
+# current UTC time"; automerge_switch.py's branches carry one), so it differs
+# between otherwise identical runs. Only a stamp from the hour before the
+# request, give or take STAMP_CLOCK_SKEW_SECONDS of drift between the agent's
+# clock and the proxy's, is bound (Normalizer.stamp_recent): this run made it,
+# and like an ISO timestamp in that hour (TIME_WITHIN_HOUR) it says only "the
+# past hour". Equal stamps share a placeholder, and the stamp is put back in
+# answers like any identifier. Any other stamp stays literal: a migration
+# version or an older backup names which one, and a future one may be a
+# deadline whose side matters. A word character, `.`, `:` or `+` before it
+# stops it, bar an escaped `\n`, `\r` or `\t` (the stamp on the line after
+# another command's output, in unparsed JSON). A word character, `:` or `+`
+# after it stops it, as does `.` or `-` and a digit: an ASN.1 time with a
+# fraction or an offset (`20261116200000.500+0200`) is local time, not UTC.
+# A sentence-ending `.` does not.
+STAMP_CLASS = "STAMP"
+STAMP_FORMAT = "%Y%m%d%H%M%S"
+STAMP_WINDOW_SECONDS = SECONDS_PER_HOUR
+STAMP_CLOCK_SKEW_SECONDS = 10
+STAMP_RE = re.compile(
+    r"(?:(?<=\\n)|(?<=\\r)|(?<=\\t)|(?<![\w.:+]))"
+    r"(20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:[01]\d|2[0-3])[0-5]\d[0-5]\d)(?![\w:+]|[.-]\d)")
+# An answer may shorten a bound stamp (`202612030836`): a run of at least this
+# many digits (the date) that starts one counts as the stamp left literal.
+STAMP_MIN_PREFIX_DIGITS = 8
+DIGIT_RUN_RE = re.compile(r"(?<!\d)\d{" + str(STAMP_MIN_PREFIX_DIGITS) + r",}(?!\d)")
+
+# A Cloud Monitoring alert policy or condition id: a decimal uint64.
+ALERT_ID_DIGITS = r"\d{15,20}"
 
 # (class, pattern, group): identifier classes in the order they are applied.
 # Longer, more specific shapes go first. `group` is the part replaced; the
@@ -502,12 +708,14 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     (SPENT_PROPOSAL_CLASS, SPENT_PROPOSAL_RE, 1),
     (CONTAINER_CLASS, CONTAINER_ID_RE, 1),
     (EVAL_POOL_CLASS, EVAL_POOL_PROJECT_RE, 0),
+    (EVAL_MINTER_APP_CLASS, EVAL_MINTER_APP_RE, 0),
     # The fleet audit's declared-intent clone directory, a Python tempfile name:
     # `declared-intent-` (CLONE_TMP_PREFIX in audit_report.py) and 8 random characters.
     ("TMPNAME", re.compile(r"(?<![A-Za-z0-9])declared-intent-([a-z0-9_]{8})(?![A-Za-z0-9_-])"), 1),
     ("UID", re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"), 0),
     # Hermes session id: 20261102_002640_791a68.
     ("SESSION", re.compile(r"\b\d{8}_\d{6}_[0-9a-f]{4,}\b"), 0),
+    (STAMP_CLASS, STAMP_RE, 1),
     # Hermes terminal-output cache file: out-<epoch>-<pid>-<4 hex>.log.
     ("TERMOUT", re.compile(r"\bout-(\d{9,11}-\d+-[0-9a-f]{4})\.log\b"), 1),
     # Scratch file suffix _<epoch>_<pid> before an extension.
@@ -515,6 +723,16 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     ("TASK", re.compile(r"\bt_[0-9a-f]{8}\b"), 0),
     ("A2ATASK", re.compile(r"\btask-[0-9a-f]{16}\b"), 0),
     ("INJ", re.compile(r"\binj-\d+\b"), 0),
+    # Cloud Monitoring alert policy and condition ids, created afresh by
+    # bench/tf/prebuilt/monitoring-alert-policy on every run:
+    # alertPolicies/<id>[/conditions/<id>]. The condition is matched after the
+    # policy, so its policy id may already be a placeholder. An answer links the
+    # same policy in the Cloud Console (`…/monitoring/alerting/policies/<id>?project=…`),
+    # where a whole-token swap does not reach an id that follows `/`.
+    ("ALERTPOLICY", re.compile(r"\balertPolicies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
+    ("ALERTPOLICY", re.compile(r"/monitoring/alerting/policies/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
+    ("ALERTCOND", re.compile(r"\balertPolicies/(?:" + ALERT_ID_DIGITS + r"|" + re.escape(OPEN) + r"[A-Za-z0-9_]+"
+                             + re.escape(CLOSE) + r")/conditions/(" + ALERT_ID_DIGITS + r")(?!\d)"), 1),
     (NAP_CLASS, NAP_POOL_RE, 1),
     (MIG_CLASS, MIG_RE, 1),
     (POD_RANGE_CLASS, POD_RANGE_RE, 1),
@@ -523,7 +741,13 @@ ID_CLASSES: List[Tuple[str, "re.Pattern[str]", int]] = [
     # (`gke-⟦EVALPROJECT_1⟧-default-pool-…`, `gk3-…-nap-⟦NAP_1⟧-…`).
     ("NODE", re.compile(GKE_NAME_START + r"-([0-9a-f]{8}-[a-z0-9]{4})\b"), 1),
     # Pod of a ReplicaSet: <workload>-<template hash>-<5>; the workload stays.
-    ("POD", re.compile(r"\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-([" + K8S_SAFE + r"]{6,10}-[" + K8S_SAFE + r"]{5})\b"), 1),
+    # The hash first, then the 5 characters after it or after its placeholder.
+    # Kubelet text joins the namespace with `_` (POD_KUBELET_NS_AFTER), which
+    # `\b` does not end at.
+    (POD_CLASS, JOB_POD_RE, 1),
+    (TEMPLATE_HASH_CLASS, TEMPLATE_HASH_RE, 1),
+    (TEMPLATE_HASH_CLASS, TEMPLATE_HASH_LABEL_RE, 1),
+    (POD_CLASS, POD_RE, 2),
 ]
 
 # The identifier classes, whose values a stored answer must never keep literal
@@ -663,23 +887,34 @@ ENCODING_ERRORS = "surrogatepass"
 # characters that may border a token are excluded on each side.
 TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=_-])"
 TOKEN_AFTER = r"(?![A-Za-z0-9+/=_-])"
-# Classes whose value is the tail of a longer name (`web-` + the pod's hash
-# suffix, `gke-…-` + the node's): in an answer that tail follows a `-` or `_`,
-# so those may border it on the left.
-SUFFIX_CLASSES = ("POD", "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS, NAP_CLASS)
+# Classes whose value is the tail of a longer name (`web-` + a ReplicaSet's
+# template hash, `gke-…-` + the node's suffix): in an answer that tail follows a
+# `-` or `_`, so those may border it on the left. Not a pod's 5 characters: after
+# a dash they follow its hash, and the POD pattern reads the two together.
+SUFFIX_CLASSES = (TEMPLATE_HASH_CLASS, "NODE", "SCRATCH", "TERMOUT", "TMPNAME", "GKEOP", MIG_CLASS, POD_RANGE_CLASS,
+                  NAP_CLASS, STAMP_CLASS)
 SUFFIX_TOKEN_BEFORE = r"(?<![A-Za-z0-9+/=])"
 # A bare number is a token when no word character, `.` or `-` precedes it and
 # no word character or `.`+digit follows it: `1` in `1.31`, `node-pool-1` or
 # `--replicas=-1` is not the number 1, but in `generation is 1.` it is.
 NUMBER_BEFORE = r"(?<![\w.-])"
 NUMBER_AFTER = r"(?!\w|\.\d)"
-DIGIT_RE = re.compile(r"\d")
 # Joins a mapping key's class scope and its value.
 MAPPING_KEY_SEPARATOR = "\0"
 # Classes keyed apart and never swapped into an answer by value: opaque fields,
 # bare numbers, a spent proposal's number, and timestamp literals (swapped by
 # their own patterns).
 UNSWAPPABLE_CLASSES = (OPAQUE_CLASS, NUMBER_CLASS, SPENT_PROPOSAL_CLASS, TIME_LITERAL_CLASS)
+
+
+def hex_runs(text: str) -> List[str]:
+    """The runs of hex (HEX_RUN_RE) in `text` as written and with its JSON escapes blanked (JSON_ESCAPE_RE).
+
+    A tool call's arguments are saved as written when no swap changed them
+    (Mapping.apply_to_answer), so a commit after `\\n` in them is read only once
+    the escape is blanked.
+    """
+    return HEX_RUN_RE.findall(text) + HEX_RUN_RE.findall(JSON_ESCAPE_RE.sub(" ", text))
 
 
 def token_class(token: str) -> str:
@@ -758,6 +993,117 @@ def progress_lines_last(text: str) -> str:
     if not rest:
         return text
     return LINE_BREAK.join([rest] + progress)
+def table_header_starts(line: str) -> List[int]:
+    """The start column of each cell when `line` is a table header (as age_header_spans reads one), else []."""
+    if not (UPPER_HEADER_RE.match(line) or DESCRIBE_EVENTS_HEADER_RE.match(line)):
+        return []
+    cells = list(HEADER_CELL_RE.finditer(line))
+    if len(cells) < TABLE_MIN_COLUMNS or not all(HEADER_NAME_RE.search(m.group(0)) for m in cells):
+        return []
+    return [m.start() for m in cells]
+
+
+def row_fits(line: str, starts: List[int]) -> bool:
+    """Whether raw `line` has a non-blank cell starting at each of `starts`, TABLE_MIN_GAP spaces after the last.
+
+    A blank cell, a cell spilling past the next column, or a gap of TABLE_MIN_GAP
+    spaces inside any cell but the last fails it: the normalized row is split
+    on such gaps, so each must be a column boundary.
+    """
+    if line[: starts[0]].strip() or NON_SPACE_WHITESPACE_RE.search(line):
+        return False
+    for i, start in enumerate(starts):
+        if len(line) <= start or line[start] == " ":
+            return False
+        if i and line[start - TABLE_MIN_GAP : start] != " " * TABLE_MIN_GAP:
+            return False
+        if i + 1 < len(starts) and TABLE_CELL_GAP_RE.search(line[start : starts[i + 1]].rstrip()):
+            return False
+    return True
+
+
+def table_regions(raw: str) -> List[Tuple[int, int, List[int]]]:
+    """(header line, end line, column starts) of each table in `raw` to re-pad.
+
+    A table is a header line and at least one line after it, up to the next
+    blank line; a header-shaped line inside it is a row, so an all-caps row
+    (`TOTAL  5`) is read against the header above it, never as a header of its
+    own, and a header-shaped line under a line with gaps is not a header.
+    Every line must fit the header's column starts (row_fits).
+    """
+    if CELL_START_MARK in raw:
+        return []
+    lines = raw.split("\n")
+    regions = []
+    index = 0
+    while index < len(lines):
+        # A line with gaps just above would be a header this rule does not read
+        # (`CPU(cores)`), so a line below it is a row of that table.
+        above = lines[index - 1].strip() if index else ""
+        starts = [] if TABLE_CELL_GAP_RE.search(above) else table_header_starts(lines[index])
+        end = index + 1
+        if not starts:
+            index = end
+            continue
+        while end < len(lines) and lines[end].strip():
+            end += 1
+        if end - index > 1 and all(row_fits(lines[k], starts) for k in range(index, end)):
+            regions.append((index, end, starts))
+        index = end
+    return regions
+
+
+def mark_cell_starts(raw: str, regions: List[Tuple[int, int, List[int]]]) -> str:
+    """`raw` with CELL_START_MARK for the first space of each gap before a row's cell (row_fits found two there)."""
+    lines = raw.split("\n")
+    for index, end, starts in regions:
+        for k in range(index + 1, end):
+            line = lines[k]
+            for start in starts[1:]:
+                at = start - TABLE_MIN_GAP
+                line = line[:at] + CELL_START_MARK + line[at + 1 :]
+            lines[k] = line
+    return "\n".join(lines)
+
+
+def realign_tables(text: str, regions: List[Tuple[int, int, List[int]]]) -> str:
+    """Re-pad each table of `regions` in `text` (normalized from mark_cell_starts) to its normalized cells.
+
+    Rows split at CELL_START_MARK, so each keeps exactly its raw cells; the
+    header (left unmarked for age_columns) splits on its gaps, which no rule
+    adds. A table re-padded starts with TABLE_MARKER. One whose header a rule
+    shortened a gap of is left as written, its marks spaces again.
+    """
+    lines = text.split("\n")
+    for index, end, starts in regions:
+        header = TABLE_CELL_GAP_RE.split(lines[index].strip())
+        if len(header) != len(starts):
+            for k in range(index + 1, end):
+                lines[k] = lines[k].replace(CELL_START_MARK, " ")
+            continue
+        cells = [header] + [[cell.strip(" ") for cell in lines[k].split(CELL_START_MARK)] for k in range(index + 1, end)]
+        widths = [max(len(row[col]) for row in cells) + TABLE_COLUMN_GAP for col in range(len(starts) - 1)]
+        for k, row in zip(range(index, end), cells):
+            lines[k] = " " * starts[0] + "".join(c.ljust(w) for c, w in zip(row, widths)) + row[-1]
+        lines[index] = TABLE_MARKER + lines[index]
+    return "\n".join(lines)
+
+
+def json_document_and_tail(text: str) -> Tuple[Any, Optional[str]]:
+    """A tool result's JSON document and the text Hermes appended after it (None when nothing was).
+
+    (None, None) when `text` does not start with JSON. A notice Hermes appends to
+    a result (the iteration-budget warning, toolguard guidance, its tool-loop
+    warning) makes the whole text unparseable, so the document is decoded alone.
+    """
+    parsed = Normalizer.parse_json_document(text)
+    if parsed is not None:
+        return parsed, None
+    try:
+        parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
+    except ValueError:
+        return None, None
+    return parsed, text.lstrip()[end:]
 
 
 def sorted_skill_listings(text: str) -> str:
@@ -768,14 +1114,9 @@ def sorted_skill_listings(text: str) -> str:
     is JSON followed by text: its JSON is sorted and written in canonical form, so two pods'
     copies key alike whichever needed the sort, and the appended text is kept as it is.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text
-        tail = text.lstrip()[end:]
+        return text
     if not isinstance(parsed, dict):
         return text
     moved = False
@@ -798,7 +1139,28 @@ def ls_parent_entry(m: "re.Match[str]") -> bool:
     line_start = text.rfind("\n", 0, m.start()) + 1
     line_end = text.find("\n", m.end())
     tail = text[m.end():] if line_end < 0 else text[m.end():line_end]
-    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(text[line_start:m.start()]))
+    # A table row's cell marks stand for spaces (mark_cell_starts).
+    head = text[line_start:m.start()].replace(CELL_START_MARK, " ")
+    return tail == LS_PARENT_ENTRY_TAIL and bool(LS_PARENT_ENTRY_HEAD_RE.match(head))
+
+
+def sorted_file_search(text: str) -> str:
+    """A complete search_files file listing with its `files` sorted; any other text as it is.
+
+    A listing Hermes appended a notice to is written in canonical form and the
+    notice kept, as sorted_skill_listings does, so two runs' copies key alike.
+    """
+    parsed, tail = json_document_and_tail(text)
+    if not (isinstance(parsed, dict) and set(parsed) == {SEARCH_TOTAL_KEY, SEARCH_FILES_KEY}):
+        return text
+    files = parsed[SEARCH_FILES_KEY]
+    if not (isinstance(files, list) and all(isinstance(f, str) for f in files)
+            and parsed[SEARCH_TOTAL_KEY] == len(files)):
+        return text
+    parsed[SEARCH_FILES_KEY] = sorted(files)
+    if tail is not None:
+        return json.dumps(parsed, sort_keys=True, ensure_ascii=False) + tail
+    return text if files == parsed[SEARCH_FILES_KEY] else json.dumps(parsed, ensure_ascii=False)
 
 
 def time_bucket(when: float, now: float) -> str:
@@ -924,14 +1286,9 @@ def without_similar_files(text: str) -> Tuple[str, List[str]]:
     written in canonical form, with or without a list to drop, so two runs'
     copies key alike, and the appended text is kept as it is.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text, []
-        tail = text.lstrip()[end:]
+        return text, []
     error = parsed.get(READ_FILE_ERROR_KEY) if isinstance(parsed, dict) else None
     if not (isinstance(error, str) and error.startswith(READ_FILE_NOT_FOUND_PREFIX)):
         return text, []
@@ -953,14 +1310,9 @@ def without_queue_fields(text: str) -> Tuple[str, bool, Any]:
     else it might write is read as a wait. A result Hermes appended a notice to
     is written in canonical form and the notice kept, as without_similar_files does.
     """
-    parsed = Normalizer.parse_json_document(text)
-    tail = None
+    parsed, tail = json_document_and_tail(text)
     if parsed is None:
-        try:
-            parsed, end = json.JSONDecoder().raw_decode(text.lstrip())
-        except ValueError:
-            return text, False, None
-        tail = text.lstrip()[end:]
+        return text, False, None
     if not (isinstance(parsed, dict) and all(k in parsed for k in KANBAN_CREATE_RESULT_KEYS)):
         return text, False, None
     held = QUEUED_FIELD in parsed or QUEUE_FIELD in parsed
@@ -1018,6 +1370,41 @@ class Mapping:
     # Ledger numbers only the dropped fleet-audit probe lines held
     # (LEDGER_PROBE_RUN_RE), which an answer must not hold as a number.
     dropped_ledger_numbers: set = field(default_factory=set)
+    # Stamps the key left literal (Normalizer.stamp_recent), which an answer may
+    # repeat: has_identifier refuses any other stamp.
+    literal_stamps: set = field(default_factory=set)
+    # Commits the key left literal beside a related run of hex
+    # (shas_with_related_hex), which an answer must not hold in any form:
+    # identifier_left_literal refuses them as it does a bound commit.
+    literal_commits: set = field(default_factory=set)
+    # Runs of the template-hash alphabet the key kept literal
+    # (HASH_ALPHABET_RUN_RE), which a pod name or label met later must not bind
+    # a hash inside or a start of (hash_kept_literal).
+    literal_hash_runs: set = field(default_factory=set)
+    # (template hash, suffix) of each pod POD_RE bound, the hash as written
+    # (pod_swap).
+    pod_pairs: set = field(default_factory=set)
+
+    def pod_swap(self, m: "re.Match[str]") -> str:
+        """A POD_RE match with its suffix swapped for its placeholder, if the request held this hash with it."""
+        hash_value = self.to_value.get(m.group(1), m.group(1))
+        token = self.bound(m.group(2))
+        if token is None or token_class(token) != POD_CLASS or (hash_value, m.group(2)) not in self.pod_pairs:
+            return m.group(0)
+        return m.group(0)[: m.start(2) - m.start(0)] + token + m.group(0)[m.end(2) - m.start(0) :]
+
+    @staticmethod
+    def bare_pod_suffix(token: str, value: str) -> bool:
+        """Whether a bound value is a pod's 5 characters alone, swapped only after its hash (pod_swap)."""
+        return token_class(token) == POD_CLASS and "-" not in value
+
+    def hash_held_literal(self, value: str) -> bool:
+        """Whether a template hash appears whole in a run the key kept literal (an answer may repeat it)."""
+        return any(value in run for run in self.literal_hash_runs)
+
+    def hash_kept_literal(self, value: str) -> bool:
+        """Whether a template hash lies inside a run the key kept literal, or such a run lies inside it."""
+        return any(value in run or run in value for run in self.literal_hash_runs)
 
     def add_date(self, when: "date", today: bool) -> None:
         self.dates.add(when)
@@ -1043,11 +1430,9 @@ class Mapping:
         return self.to_placeholder[key]
 
     def copy(self) -> "Mapping":
-        return Mapping(dict(self.to_placeholder), dict(self.to_value), dict(self.counts), set(self.bare_numbers),
-                       set(self.comment_numbers), set(self.dates), set(self.today_dates), list(self.time_occurrences), set(self.ages),
-                       set(self.dropped_counts), set(self.dropped_count_keys), set(self.dropped_hex),
-                       set(self.proposal_numbers), set(self.dropped_files), self.create_queued,
-                       set(self.dropped_ledger_numbers))
+        """A copy with each container copied, field by field by name."""
+        return Mapping(**{f.name: (type(value)(value) if isinstance(value, (dict, set, list)) else value)
+                          for f in fields(self) for value in (getattr(self, f.name),)})
 
     def swappable_values(self) -> Dict[str, str]:
         """Values an answer may be rewritten with: not opaque, not bare numbers."""
@@ -1104,6 +1489,9 @@ class Mapping:
             swapped = self.apply_to_parsed(parsed)
             return json.dumps(swapped, ensure_ascii=False) if swapped != parsed else text
         for cls, pattern, group in ID_CLASSES:
+            if pattern is POD_RE:
+                text = POD_RE.sub(self.pod_swap, text)
+                continue
             text = Normalizer.sub_group(pattern, group, lambda v: self.bound(v) or v, text)
         text = IPV4_RE.sub(lambda m: self.bound(m.group(0)) or m.group(0), text)
         text = self.swap_bare_commits(text)
@@ -1118,7 +1506,7 @@ class Mapping:
     def swap_whole_tokens(self, text: str) -> str:
         """Swap each bound value where it is a whole token, longest first; a suffix class's may follow `-` or `_`."""
         for value, token in sorted(self.swappable_values().items(), key=lambda kv: len(kv[0]), reverse=True):
-            if value not in text:
+            if value not in text or self.bare_pod_suffix(token, value):
                 continue
             suffix = token[len(OPEN):].rsplit("_", 1)[0] in SUFFIX_CLASSES
             before = (SUFFIX_TOKEN_BEFORE if suffix else TOKEN_BEFORE) if value[0].isalnum() else ""
@@ -1163,22 +1551,38 @@ class Mapping:
         counts also as any run of 7 or more hex digits that starts it, or that it
         starts: an answer may shorten `…@c99b1ab1fee8…` to `c99b1ab`, and no
         pattern binds that.
+        A stamp counts also as any run of STAMP_MIN_PREFIX_DIGITS or more digits
+        that starts it (`202612030836`). A commit the key kept literal beside
+        a related run (literal_commits) counts the same way. Runs of hex are
+        read as written and with JSON escapes blanked (hex_runs).
         """
-        hex_runs = None
+        runs = None
         for key, token in self.to_placeholder.items():
             cls, value = key.split(MAPPING_KEY_SEPARATOR, 1)
             if cls or token_class(token) not in IDENTIFIER_CLASSES:
                 continue
+            if token_class(token) == STAMP_CLASS and any(value.startswith(run) for run in DIGIT_RUN_RE.findall(text)):
+                return True
             if token_class(token) in HEX_PREFIX_CLASSES:
-                if hex_runs is None:
-                    hex_runs = HEX_RUN_RE.findall(text)
-                if any(run.startswith(value) or value.startswith(run) for run in hex_runs):
+                if runs is None:
+                    runs = hex_runs(text)
+                if any(run.startswith(value) or value.startswith(run) for run in runs):
                     return True
             if value not in text:
                 continue
+            if self.bare_pod_suffix(token, value):
+                # Literal only as a pod's suffix: `port 52478` is not the pod `web-…-52478`. That is
+                # a pod-shaped name ending in it, or its hash and it anywhere, in a shape no
+                # pattern reads (`/var/log/containers/web-<hash>-<suffix>_shop_app-….log`).
+                if any(m.group(2) == value for m in POD_RE.finditer(text)):
+                    return True
+                if any(suffix == value and f"{pod_hash}-{suffix}" in text for pod_hash, suffix in self.pod_pairs):
+                    return True
+                continue
             if token_class(token) != IP_CLASS or re.search(IP_LITERAL_BEFORE + re.escape(value) + IP_LITERAL_AFTER, text):
                 return True
-        return False
+        return any(run.startswith(value) or value.startswith(run)
+                   for run in hex_runs(text) for value in self.literal_commits)
 
     def has_identifier(self, text: str) -> bool:
         """Whether a normalized answer still holds an identifier shape (ID_CLASSES), or a dropped digest's hex.
@@ -1189,14 +1593,24 @@ class Mapping:
         no identifier shape once an answer writes it as plain hex, so the
         digest's commits are kept to check (dropped_hex). As in
         identifier_left_literal, a run counts when it starts a kept commit or a
-        kept commit starts it: an answer may shorten or lengthen a SHA.
+        kept commit starts it: an answer may shorten or lengthen a SHA, and runs
+        are read as written and with JSON escapes blanked (hex_runs). A stamp
+        counts unless the key left the same stamp literal (literal_stamps).
         """
-        if any(pattern.search(text) for _, pattern, _ in ID_CLASSES):
+        for cls, pattern, _ in ID_CLASSES:
+            if pattern is TEMPLATE_HASH_LABEL_RE:
+                # A label naming a hash the key kept literal is as safe as the ReplicaSet name it shares.
+                if any(not self.hash_held_literal(m.group(1)) for m in pattern.finditer(text)):
+                    return True
+                continue
+            if cls != STAMP_CLASS and pattern.search(text):
+                return True
+        if any(m.group(1) not in self.literal_stamps for m in STAMP_RE.finditer(text)):
             return True
         if not self.dropped_hex:
             return False
         return any(run.startswith(kept) or kept.startswith(run)
-                   for run in HEX_RUN_RE.findall(text) for kept in self.dropped_hex)
+                   for run in hex_runs(text) for kept in self.dropped_hex)
 
     def answer_names_dropped_file(self, text: str) -> bool:
         """Whether an answer names, by its file name, a file a dropped read_file `similar_files` listed.
@@ -1282,8 +1696,14 @@ class Mapping:
         return False
 
 
-def age_unit(value: str) -> str:
-    return DIGIT_RE.sub("", value)[:1]
+def age_bucket(seconds: int) -> str:
+    """The AGE_BUCKET_EDGES step an age `seconds` long falls in."""
+    return next((name for edge, name in AGE_BUCKET_EDGES if seconds < edge), AGE_BUCKET_LAST)
+
+
+def age_seconds(value: str) -> int:
+    """How long a kubectl age (`4m50s`, `2d3h`) is, in seconds."""
+    return sum(int(number) * AGE_UNIT_SECONDS[unit] for number, unit in AGE_PART_RE.findall(value))
 
 
 class Normalizer:
@@ -1292,7 +1712,7 @@ class Normalizer:
     def __init__(self, now: float, keep_ips: bool, literal_shas: FrozenSet[str] = frozenset()):
         self.now = now
         self.keep_ips = keep_ips
-        # Full shas a `sha` field keeps literal (shas_with_related_hex).
+        # Commits the key keeps literal beside a related run of hex (shas_with_related_hex).
         self.literal_shas = literal_shas
         self.mapping = Mapping()
         # The timestamp texts walked since the caller last cleared this, in order,
@@ -1319,6 +1739,12 @@ class Normalizer:
         self.skill_view_calls: Set[str] = set()
         # The tool_call ids of the kanban_create calls walked so far (walk_message).
         self.kanban_create_calls: Set[str] = set()
+        # The tool_call ids of the discovery-order file searches walked so far (walk_message).
+        self.file_search_calls: Set[str] = set()
+        # The pattern template_hash_refs finds the mapping's bound template
+        # hashes by, and how many were bound when it was made.
+        self.template_hash_re: Optional["re.Pattern[str]"] = None
+        self.template_hash_count = 0
 
     # -- structure ---------------------------------------------------------
     #
@@ -1337,21 +1763,29 @@ class Normalizer:
         if isinstance(obj, (list, dict)):
             items = self.kept_items(obj, key, is_tool_call)
             self.dropped_guards(obj, key)
+            # A dict's keys are kept as written, before any value under them.
+            for _, item_key, _, _ in items:
+                if isinstance(item_key, str):
+                    self.kept_literal(item_key)
             beside = self.siblings_timed(items)
             walked = [self.beside(flag, lambda item=item: self.walk(*item)) for item, flag in zip(items, beside)]
             if isinstance(obj, dict):
                 return {item[1]: value for item, value in zip(items, walked)}
             return walked
+        if isinstance(obj, (int, float)) and not isinstance(obj, bool):
+            self.kept_literal(str(obj))
         return obj
 
     def walk_message(self, message: Any) -> Any:
         """Walk one request message; an assistant message's text also gets the answer-only swaps (text).
 
-        An assistant message's read_file and skill_view calls are noted, so the
-        tool message answering one is walked without a not-found's
-        `similar_files` (without_similar_files), or with its file listings
-        sorted (sorted_skill_listings); and its kanban_create calls, so the
-        result answering one is walked without `queued` and `queue`
+        An assistant message's read_file, skill_view and discovery-order
+        search_files(target="files") calls are noted, so the tool message
+        answering one is walked without a not-found's `similar_files`
+        (without_similar_files), with its file listings sorted
+        (sorted_skill_listings), or with a complete result's `files` sorted
+        (sorted_file_search); and its kanban_create calls, so the result
+        answering one is walked without `queued` and `queue`
         (without_queue_fields).
         """
         outer = self.in_answer
@@ -1360,9 +1794,10 @@ class Normalizer:
             self.note_read_file_calls(message)
             self.note_skill_view_calls(message)
             self.note_kanban_create_calls(message)
+            self.note_file_search_calls(message)
         try:
-            return self.walk(self.queue_fields_dropped(self.similar_files_dropped(self.skill_listings_sorted(
-                runtime_kernel_fixed(message)))))
+            return self.walk(self.queue_fields_dropped(self.similar_files_dropped(self.file_search_sorted(
+                self.skill_listings_sorted(runtime_kernel_fixed(message))))))
         finally:
             self.in_answer = outer
 
@@ -1404,6 +1839,30 @@ class Normalizer:
         content = sorted_skill_listings(message[CONTENT_FIELD])
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
+    def note_file_search_calls(self, message: Dict[str, Any]) -> None:
+        calls = message.get(TOOL_CALLS_KEY)
+        for call in calls if isinstance(calls, list) else []:
+            function = call.get(FUNCTION_FIELD) if isinstance(call, dict) else None
+            if not (isinstance(function, dict) and function.get(NAME_FIELD) == SEARCH_FILES_TOOL
+                    and isinstance(call.get(ID_KEY), str) and isinstance(function.get(ARGUMENTS_FIELD), str)):
+                continue
+            try:
+                arguments = json.loads(function[ARGUMENTS_FIELD])
+            except ValueError:
+                continue
+            if (isinstance(arguments, dict) and arguments.get(SEARCH_TARGET_ARG) in SEARCH_TARGETS_FILES
+                    and arguments.get(SEARCH_ORDER_ARG, SEARCH_DISCOVERY_ORDER) == SEARCH_DISCOVERY_ORDER):
+                self.file_search_calls.add(call[ID_KEY])
+
+    def file_search_sorted(self, message: Any) -> Any:
+        """`message`, with its content's `files` sorted when it is a noted file search's complete result."""
+        if not (isinstance(message, dict) and message.get(ROLE_FIELD) == TOOL_ROLE
+                and isinstance(message.get(TOOL_CALL_ID_KEY), str) and message[TOOL_CALL_ID_KEY] in self.file_search_calls
+                and isinstance(message.get(CONTENT_FIELD), str)):
+            return message
+        content = sorted_file_search(message[CONTENT_FIELD])
+        return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
+
     def note_kanban_create_calls(self, message: Dict[str, Any]) -> None:
         calls = message.get(TOOL_CALLS_KEY)
         for call in calls if isinstance(calls, list) else []:
@@ -1428,10 +1887,67 @@ class Normalizer:
         return message if content is message[CONTENT_FIELD] else dict(message, **{CONTENT_FIELD: content})
 
     def id_placeholder(self, cls: str, pattern: "re.Pattern[str]", value: str) -> str:
-        """The placeholder an ID_CLASSES match binds, or the value itself for a `sha` or `revision` field kept literal."""
-        if pattern is SHA_FIELD_RE and value in self.literal_shas:
+        """The placeholder an ID_CLASSES match binds, or the value itself where it stays literal.
+
+        Literal: a commit of any shape that another run of hex in the request
+        starts or that starts one (literal_shas, noted in literal_commits), a
+        stamp outside the hour (stamp_recent, noted in literal_stamps), a
+        template hash the key already kept literal (Mapping.hash_kept_literal).
+        """
+        if cls == COMMIT_CLASS and value in self.literal_shas:
+            return self.literal_commit(value)
+        if pattern is STAMP_RE:
+            if not self.stamp_recent(value):
+                self.mapping.literal_stamps.add(value)
+                return value
+            # The placeholder hides the stamp's day, so an answer restating it
+            # in another shape ("created 2026-12-03") is not saved (answer_repeats_date).
+            when = datetime.strptime(value, STAMP_FORMAT).date()
+            self.mapping.add_date(when, today=when == datetime.fromtimestamp(self.now, timezone.utc).date())
+        if (cls == TEMPLATE_HASH_CLASS and self.mapping.bound(value) is None
+                and self.mapping.hash_kept_literal(value)):
             return value
         return self.mapping.placeholder(cls, value)
+
+    def literal_commit(self, value: str) -> str:
+        """A commit the key keeps literal (shas_with_related_hex), noted so an answer holding it is refused."""
+        self.mapping.literal_commits.add(value)
+        return value
+
+    def pod_bind(self, m: "re.Match[str]") -> str:
+        """Bind a POD_RE match's suffix and note it with its hash (Mapping.pod_pairs)."""
+        self.mapping.pod_pairs.add((self.mapping.to_value.get(m.group(1), m.group(1)), m.group(2)))
+        token = self.id_placeholder(POD_CLASS, POD_RE, m.group(2))
+        return m.group(0)[: m.start(2) - m.start(0)] + token + m.group(0)[m.end(2) - m.start(0) :]
+
+    def template_hash_refs(self, text: str) -> str:
+        """Replace a bound template hash where it is a whole token, as in a ReplicaSet's `<workload>-<hash>`.
+
+        The bounds are swap_whole_tokens' for a suffix class, so an answer naming
+        the ReplicaSet is swapped back the same way. Binds nothing new.
+        """
+        count = self.mapping.counts.get(TEMPLATE_HASH_CLASS, 0)
+        if count != self.template_hash_count:
+            hashes = sorted((re.escape(value) for token, value in self.mapping.to_value.items()
+                             if token_class(token) == TEMPLATE_HASH_CLASS), key=len, reverse=True)
+            self.template_hash_re = re.compile(SUFFIX_TOKEN_BEFORE + r"(" + "|".join(hashes) + r")" + TOKEN_AFTER)
+            self.template_hash_count = count
+        if self.template_hash_re is None:
+            return text
+        return self.template_hash_re.sub(lambda m: self.mapping.bound(m.group(1)) or m.group(1), text)
+
+    def kept_literal(self, text: str) -> str:
+        """Note the hash-alphabet runs a walked string kept literal (Mapping.literal_hash_runs), and return it."""
+        self.mapping.literal_hash_runs.update(HASH_ALPHABET_RUN_RE.findall(text))
+        return text
+
+    def stamp_recent(self, value: str) -> bool:
+        """Whether a STAMP_RE value is a UTC time from the hour before the request (STAMP_WINDOW_SECONDS)."""
+        try:
+            when = datetime.strptime(value, STAMP_FORMAT).replace(tzinfo=timezone.utc).timestamp()
+        except ValueError:
+            return False
+        return -STAMP_CLOCK_SKEW_SECONDS <= self.now - when < STAMP_WINDOW_SECONDS
 
     def replacement(self, obj: Any, key: Optional[str], in_tool_call: bool) -> Optional[Callable[[], Any]]:
         """What `walk` swaps `obj` for whole (a placeholder or token), as a call, or None when it walks into it."""
@@ -1443,10 +1959,14 @@ class Normalizer:
             return lambda: self.comment_id_number(str(obj))
         if (key in KEYED_NUMBER_KEYS or (key or "").endswith(RUN_ID_SUFFIX)) and self.is_number(obj):
             return lambda: self.keyed_number(str(obj))
-        if key in SHA_KEYS and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj) and obj not in self.literal_shas:
+        if key in SHA_KEYS and isinstance(obj, str) and FULL_SHA_RE.fullmatch(obj):
+            if obj in self.literal_shas:
+                return lambda: self.literal_commit(obj)
             return lambda: self.mapping.placeholder(COMMIT_CLASS, obj)
         if key in AGE_KEYS and isinstance(obj, str) and AGE_FULL_RE.match(obj):
             return lambda: self.age(obj)
+        if key == TEMPLATE_HASH_LABEL_KEY and isinstance(obj, str) and TEMPLATE_HASH_FULL_RE.fullmatch(obj):
+            return lambda: self.id_placeholder(TEMPLATE_HASH_CLASS, TEMPLATE_HASH_LABEL_RE, obj)
         return None
 
     @staticmethod
@@ -1516,8 +2036,8 @@ class Normalizer:
         join this request's. Its identifiers are unbound, which has_identifier
         refuses while they keep their shape. Its commits are kept for it as
         plain hex too: a run of hex outside any identifier, and every commit the
-        throwaway normalizer bound (`owner/repo@<sha>`, a `/commit/<sha>` URL),
-        since an answer may repeat either as a bare SHA.
+        throwaway normalizer bound or kept literal (`owner/repo@<sha>`, a
+        `/commit/<sha>` URL), since an answer may repeat either as a bare SHA.
         """
         for pattern in (RECENT_WORK_RE, RECENT_WORK_ESCAPED_RE):
             for m in pattern.finditer(text):
@@ -1529,6 +2049,7 @@ class Normalizer:
                 self.mapping.dropped_hex.update(scratch.mapping.to_value[token]
                                                 for token in scratch.mapping.to_value
                                                 if token_class(token) == COMMIT_CLASS)
+                self.mapping.dropped_hex.update(scratch.mapping.literal_commits)
 
     def ledger_probes_dropped(self, text: str) -> str:
         """`text` without the fleet audit's ledger probe lines (LEDGER_PROBE_RUN_RE), noting the numbers only they held."""
@@ -1592,7 +2113,7 @@ class Normalizer:
         return self.mapping.placeholder(OPAQUE_CLASS, whole)
 
     def age(self, value: str) -> str:
-        return self.mapping.placeholder(AGE_CLASS + age_unit(value), value)
+        return self.mapping.placeholder(AGE_CLASS + age_bucket(age_seconds(value)), value)
 
     # -- text --------------------------------------------------------------
 
@@ -1648,7 +2169,9 @@ class Normalizer:
         binding identifier pass, which would bind part of such a token afresh
         (the uuid of `old_<operation>`); after the age columns, which read
         positions. It binds nothing; a value it swaps is the placeholder the
-        binding pass would have given it.
+        binding pass would have given it. Last, tables are re-padded to their
+        normalized cells (realign_tables), reading columns from the text as it came,
+        outside an answer only.
         """
         text = warnings_last(progress_lines_last(text))
         nested = self.nested_json(text)
@@ -1658,16 +2181,32 @@ class Normalizer:
             self.digest_guards(text)
             text = strip_recent_work(text)
         text = self.ledger_probes_dropped(text)
+        if not self.in_answer:
+            # Empty brackets the text already holds are doubled, so only a
+            # re-padded table's header starts with a lone TABLE_MARKER.
+            text = text.replace(TABLE_MARKER_BRACKETS, TABLE_MARKER_BRACKETS * 2)
+        # Outside an answer only: a served answer keeps the recording's spacing
+        # with this run's values, so its columns may no longer line up.
+        regions = [] if self.in_answer else table_regions(text)
+        line_count = text.count("\n")
+        text = mark_cell_starts(text, regions) if regions else text
         text = self.age_columns(text)
         if self.in_answer:
             # Mapping.apply_to_answer's order: identifiers already bound first
             # (looked up, never bound here), then the bare-commit and whole-token
             # swaps, so a commit equal to one segment of a bound uuid never splits it.
             for cls, pattern, group in ID_CLASSES:
+                if pattern is POD_RE:
+                    text = POD_RE.sub(self.mapping.pod_swap, text)
+                    continue
                 text = self.sub_group(pattern, group, lambda v: self.mapping.bound(v) or v, text)
             text = self.mapping.swap_whole_tokens(self.mapping.swap_bare_commits(text))
         for cls, pattern, group in ID_CLASSES:
+            if pattern is POD_RE:
+                text = POD_RE.sub(self.pod_bind, text)
+                continue
             text = self.sub_group(pattern, group, lambda v, c=cls, p=pattern: self.id_placeholder(c, p, v), text)
+        text = self.template_hash_refs(text)
         text = ATTEMPT_HEADING_AGE_RE.sub(self.attempt_age, text)
         text = self.timestamps(text)
         text = self.sub_group(KEYED_NUMBER_TEXT_RE, 3, self.keyed_number, text)
@@ -1679,7 +2218,13 @@ class Normalizer:
         text = self.sub_group(AGE_FIELD_RE, 3, self.age, text)
         text = AGE_AGO_RE.sub(lambda m: self.age(m.group(1)), text)
         text = AGE_WORDS_AGO_RE.sub(self.age_words, text)
-        return text
+        if not regions:
+            return self.kept_literal(text)
+        if text.count("\n") != line_count:
+            # A rule took a line break (a date across two lines): the lines no
+            # longer match the regions.
+            return self.kept_literal(text.replace(CELL_START_MARK, " "))
+        return self.kept_literal(realign_tables(text, regions))
 
     def nested_json(self, text: str) -> Any:
         """The JSON object or list `text` holds, else None; parsed once per request (the parse holds container ids)."""
@@ -1718,11 +2263,17 @@ class Normalizer:
     def age_words(self, m: "re.Match[str]") -> str:
         unit = AGE_WORD_UNITS[m.group(3).rstrip("s")]
         value = m.group(1) + m.group(2) + m.group(3)
-        return self.mapping.placeholder(AGE_CLASS + unit, value)
+        bucket = age_bucket(int(m.group(1)) * AGE_UNIT_SECONDS[unit])
+        return self.mapping.placeholder(AGE_CLASS + bucket + AGE_WORD_CLASS_MARK + unit, value)
 
     def ip(self, m: "re.Match[str]") -> str:
         value = m.group(0)
-        if any(int(octet) > IPV4_OCTET_MAX for octet in value.split(".")):
+        octets = [int(octet) for octet in value.split(".")]
+        if any(octet > IPV4_OCTET_MAX for octet in octets):
+            return value
+        # Built from the octets: IPv4Address refuses a leading zero (`010.1.2.3`).
+        address = ipaddress.IPv4Address(bytes(octets))
+        if any(address in net for net in SPECIAL_IPV4_NETWORKS):
             return value
         return self.mapping.placeholder(IP_CLASS, value)
 
@@ -1923,7 +2474,7 @@ class NormalizedRequest:
     now: float = 0.0
     keep_ips: bool = False
     history_mapping: Mapping = field(default_factory=Mapping)
-    # The full shas a `sha` field keeps literal (shas_with_related_hex).
+    # Commits the key keeps literal beside a related run of hex (shas_with_related_hex).
     literal_shas: FrozenSet[str] = frozenset()
 
     @property
@@ -1948,7 +2499,10 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
     decision (any CIDR anywhere in the request keeps every IP literal) and
     their timestamps fall in the same how-far-from-now buckets. The
     closest-earlier-request search uses diagnosis.py's hashes, which freeze
-    each message at first sighting, for that reason.
+    each message at first sighting, for that reason. The commit decision is
+    made the same way (shas_with_related_hex): a later message holding a
+    shorter or longer form of an earlier message's commit keeps that commit
+    literal, so the earlier message's hash depends on the later one.
     """
     kept = {k: v for k, v in body.items() if k not in KEY_DROP_FIELDS}
     raw = json.dumps(kept, ensure_ascii=False)
@@ -1974,10 +2528,22 @@ def normalize_request(body: Dict[str, Any], now: float) -> NormalizedRequest:
 
 
 def shas_with_related_hex(text: str) -> FrozenSet[str]:
-    """The full shas in `text` that another run of hex in it starts, or that start one (SHA_FIELD_RE)."""
-    runs = set(RELATED_HEX_RUN_RE.findall(text))
-    return frozenset(sha for sha in set(FULL_SHA_RUN_RE.findall(text))
-                     if any(run != sha and (sha.startswith(run) or run.startswith(sha)) for run in runs))
+    """The runs of hex in `text` that another, distinct run in it starts, or that start one (SHA_FIELD_RE, COMMIT_CLASS).
+
+    A run related to another this way is a commit and its abbreviation, so
+    both stay literal: each run's prefixes of COMMIT_MIN_HEX to COMMIT_MAX_HEX
+    digits are looked up, which finds every such pair from its longer side
+    (only a run of at most COMMIT_MAX_HEX can be the shorter one), in time
+    linear in the text however long a run is. Runs are read from the text as
+    written and with its JSON escapes blanked (JSON_ESCAPE_RE).
+    """
+    runs = set(RELATED_HEX_RUN_RE.findall(text)) | set(RELATED_HEX_RUN_RE.findall(JSON_ESCAPE_RE.sub(" ", text)))
+    related: Set[str] = set()
+    for run in runs:
+        for length in range(COMMIT_MIN_HEX, min(len(run), COMMIT_MAX_HEX + 1)):
+            if run[:length] in runs:
+                related.update((run, run[:length]))
+    return frozenset(related)
 
 
 @dataclass(frozen=True)

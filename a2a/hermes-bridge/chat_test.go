@@ -491,7 +491,7 @@ c.commit()
 			if out, err := exec.Command("python3", "-c", initScript, db, apiSessionID(contextID)).CombinedOutput(); err != nil {
 				t.Fatalf("init db: %v\n%s", err, out)
 			}
-			t.Setenv(hermesKanbanDBEnv, db)
+			useKanbanBoard(t, db)
 			_, url := startServer(t)
 			store := newRouteStore(t, tc.storeStatus)
 			var door atomic.Value
@@ -568,7 +568,7 @@ c.commit()
 			if out, err := exec.Command("python3", "-c", initScript, db, sessionID).CombinedOutput(); err != nil {
 				t.Fatalf("init db: %v\n%s", err, out)
 			}
-			t.Setenv(hermesKanbanDBEnv, db)
+			useKanbanBoard(t, db)
 			_, url := startServer(t)
 			store := newRouteStore(t, http.StatusOK)
 			var door atomic.Value

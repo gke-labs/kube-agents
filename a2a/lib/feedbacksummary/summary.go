@@ -22,11 +22,12 @@ import (
 // into an email or a chat message after reading it. The same sections as
 // scripts/feedback-summary.sh prints from a workstation, from what the
 // gateway can see: the PlatformAgent resource (one read-only grant on its
-// Role) and its own task records, which count chat turns, not the kanban
-// cards the script's tasks line counts; the line is labelled for that. No model is in the loop, and the block
+// Role) and its own task records, one per task it started (chat turns and
+// trigger runs), not the kanban cards the script's tasks line counts; the line
+// is labelled for that. No model is in the loop, and the block
 // names no cluster, project, namespace, task or person: the audit below
-// refuses a block that does, outside the model line, the reasoning effort line and
-// the proposals-by-origin line, which are printed by design.
+// refuses a block that does, outside the model line, the reasoning effort line,
+// the proposals-by-origin line and the by-trigger line, which are printed by design.
 
 const (
 	Title = "kube-agents usage & feedback summary"
@@ -71,9 +72,10 @@ const (
 	UnavailableNotice             = "⚠️ The usage summary is unavailable: the PlatformAgent resource could not be read. From a workstation, scripts/feedback-summary.sh prints the workstation block."
 	RefusedNotice                 = "⚠️ The usage summary was not posted: the block would have named an identifier of this install. From a workstation, scripts/feedback-summary.sh prints the workstation block with the same check."
 	//: What the roll-up counts. The script's line with the same window counts
-	//: kanban cards; this one counts the gateway's task records, one per chat
-	//: turn, so the label says so and a reader of both pastes is not misled.
-	usageSummaryTurnsLabel  = "chat turns"
+	//: kanban cards; this one counts the gateway's task records, one per task
+	//: it started (a chat turn or a trigger's run), so the label says so and a
+	//: reader of both pastes is not misled.
+	usageSummaryTasksLabel  = "gateway tasks"
 	usageSummaryFence       = "```"
 	usageSummaryUnavailable = "unavailable"
 	//: The reasoning effort line's value when the model is known and the config
@@ -97,6 +99,10 @@ const (
 	usageSummaryOriginLinePrefix = "  proposals by origin: "
 	//: What precedes the origin's name in its field.
 	usageSummaryOriginFieldPrefix = "proposalsFrom"
+	//: The trigger line's start: like the origin line it carries only fixed
+	//: words and digits, and the audit runs over the block without it. The
+	//: script's TRIGGER_LINE_PREFIX.
+	usageSummaryTriggerLinePrefix = "  by trigger: "
 	//: status.inference, the operator's reading of the install's default model and
 	//: of the reasoning effort configured on it.
 	inferenceStatusKey            = "inference"
@@ -215,7 +221,11 @@ var usageSummaryOriginFields = []string{
 }
 
 // : The lines printed by design, each removed (its first occurrence) before the audit.
-var usageSummaryFixedLinePrefixes = []string{usageSummaryModelLinePrefix, usageSummaryReasoningEffortLinePrefix, usageSummaryOriginLinePrefix}
+var usageSummaryFixedLinePrefixes = []string{usageSummaryModelLinePrefix, usageSummaryReasoningEffortLinePrefix, usageSummaryOriginLinePrefix, usageSummaryTriggerLinePrefix}
+
+// : The trigger a task came from, in the order the trigger line prints them:
+// : the script's TRIGGER_ORDER verbatim. TaskRollup holds one count per word.
+var usageSummaryTriggerOrder = []string{"cron", "event", "chat", "unknown"}
 
 // : The environment lines, in the order the block prints them: the script's
 // : ENVIRONMENT_KEYS verbatim.
@@ -279,9 +289,18 @@ var usageSummaryTemplateTokens = func() map[string]bool {
 // TaskRollup is what the gateway's records say about the window: tasks that
 // started, split into the record's running task (ActiveTask names at most one
 // per conversation), tasks the gateway published a cancel for, and the rest,
-// which ended. No title, requester or text.
+// which ended; and split again by trigger (usageSummaryTriggerOrder): a
+// schedule's run (Cron), an event trigger's run (Event), a conversation's task
+// (Chat), and Unknown, which the gateway's records never need, since each
+// record's key says which it is. No title, requester or text.
 type TaskRollup struct {
 	Total, Ended, Cancelled, Active int
+	Cron, Event, Chat, Unknown      int
+}
+
+// byTrigger is the roll-up's trigger counts in usageSummaryTriggerOrder.
+func (r TaskRollup) byTrigger() []int {
+	return []int{r.Cron, r.Event, r.Chat, r.Unknown}
 }
 
 // Window is the roll-up's window: the script's fourteen days, or
@@ -485,7 +504,7 @@ func Render(now time.Time, cr map[string]any, serverVersion string, window time.
 	lines = append(lines, usageSummaryLatencyNote)
 	days := windowDays(window)
 	if !haveTasks {
-		lines = append(lines, fmt.Sprintf("%s (%d days): %s", usageSummaryTurnsLabel, days, usageSummaryUnavailable))
+		lines = append(lines, fmt.Sprintf("%s (%d days): %s", usageSummaryTasksLabel, days, usageSummaryUnavailable))
 	} else {
 		var parts []string
 		for _, bucket := range []struct {
@@ -496,11 +515,20 @@ func Render(now time.Time, cr map[string]any, serverVersion string, window time.
 				parts = append(parts, fmt.Sprintf("%s %d", bucket.name, bucket.n))
 			}
 		}
-		line := fmt.Sprintf("%s (%d days): %d", usageSummaryTurnsLabel, days, tasks.Total)
+		line := fmt.Sprintf("%s (%d days): %d", usageSummaryTasksLabel, days, tasks.Total)
 		if len(parts) > 0 {
 			line += " (" + strings.Join(parts, ", ") + ")"
 		}
 		lines = append(lines, line)
+		var byTrigger []string
+		for i, n := range tasks.byTrigger() {
+			if n > 0 {
+				byTrigger = append(byTrigger, fmt.Sprintf("%s %d", usageSummaryTriggerOrder[i], n))
+			}
+		}
+		if len(byTrigger) > 0 {
+			lines = append(lines, usageSummaryTriggerLinePrefix+strings.Join(byTrigger, ", "))
+		}
 	}
 	lines = append(lines, usageSummaryFeedbackTemplate...)
 	lines = append(lines, usageSummaryFence)
@@ -588,11 +616,12 @@ func usageIdentifiers(cr map[string]any) []string {
 }
 
 // usageSummaryWithoutFixedLines is the block less its first model line, its first
-// reasoning effort line and its first origin line, the lines printed by design: a
-// deployment name can carry a spec identifier as a segment, an effort word is a
-// setting a cluster may be named after ("high"), and the origin line prints origin
-// words a cluster may be named ("chat", "drift"). None of the three is the reason a
-// block is refused; every other line stays audited.
+// reasoning effort line, its first origin line and its first trigger line, the
+// lines printed by design: a deployment name can carry a spec identifier as a
+// segment, an effort word is a setting a cluster may be named after ("high"), and
+// the origin and trigger lines print words a cluster may be named ("chat",
+// "drift", "event"). None of the four is the reason a block is refused; every
+// other line stays audited.
 func usageSummaryWithoutFixedLines(text string) string {
 	lines := strings.Split(text, "\n")
 	for _, prefix := range usageSummaryFixedLinePrefixes {

@@ -62,15 +62,16 @@ const (
 	// the member closes. Teams waits five seconds for a dialog and shows
 	// "Unable to reach app" on anything else, a bare message included
 	// (seen on a live tenant), so the receiver answers once the install has
-	// taken the click. The line is a receipt and promises nothing: the
+	// taken the click. The line is a receipt and promises no answer: the
 	// receiver answers before the install has decided whether the click is
-	// an ask it serves.
+	// an ask it serves. It names the two places the install speaks, the
+	// conversation and the member's personal chat.
 	invokeActivity  = "invoke"
 	fetchTaskInvoke = "composeExtension/fetchTask"
 	fetchTaskBody   = `{"task":{"type":"continue","value":{"title":"Ask about this message","height":"small","width":"small",` +
 		`"card":{"contentType":"application/vnd.microsoft.card.adaptive","content":{"type":"AdaptiveCard",` +
 		`"$schema":"http://adaptivecards.io/schemas/adaptive-card.json","version":"1.5",` +
-		`"body":[{"type":"TextBlock","text":"Sent. You can close this.","wrap":true}]}}}}}`
+		`"body":[{"type":"TextBlock","text":"Received. If Kage can answer, it replies in this conversation. If it can't, it may message you directly. You can close this.","wrap":true}]}}}}}`
 	// metricsNamespace prefixes the receiver's metrics.
 	metricsNamespace = "kubeagents_teams_inbound"
 )

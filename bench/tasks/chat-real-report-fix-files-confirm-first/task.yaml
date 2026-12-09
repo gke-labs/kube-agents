@@ -66,6 +66,14 @@ domain: chat-and-routing
 # Who answers when this case flakes -- see bench/CONTRIBUTING.md.
 owner: bnaylor
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades filing a
+# Kanban card (kanban_create), which the session front door never does: it
+# delegates through the gateway's child tasks instead, so the case would read
+# red there whatever the session did. Set aside on the session door until its
+# session-door twin, which grades the same duty as a delegation, is on the
+# roster.
+requires_route: platform
+
 verification_spec:
   # A real report gets a card, not a confirmation question. The inject door
   # sends the Planning Agent's arguments as shapes ("<string, 803 chars>",

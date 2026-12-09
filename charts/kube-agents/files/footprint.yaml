@@ -53,7 +53,7 @@ operatorRendered:
       ephemeralStorageBytesRequest: 0
       ephemeralStorageBytesLimit: 0
       pods: 0
-    hermesBridgeCli:
+    hermesBridgeOverrideFloor:
       requests:
         cpu: "1"
         memory: 4Gi
@@ -312,6 +312,7 @@ operatorRenderedPerReplica:
     ephemeralStorageBytesLimit: 1140850688
     pods: 1
     maxSessionsDefault: 10
+    memoryBytesLimitFleet: 6442450944
   teamsInboundReceiver:
     requests:
       cpu: 50m

@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // The sender's own tenant, where every user is allowed.
@@ -43,7 +45,9 @@ const (
 	// per-sender memories (slackForeignNoticesCap).
 	teamsSenderTenantCap = 2048
 	// teamsSenderKeySep joins the conversation and the sender in both
-	// memories' keys; a conversation id holds none (teamsConversationRefused).
+	// memories' keys, and the clicked message's id after them in the
+	// bot-absent notice's (noticeBotNotInChat); a conversation id holds none
+	// (teamsConversationRefused).
 	teamsSenderKeySep = "/"
 	// teamsForeignNoticeText is what a refused member of another organization
 	// is told. Modelled on slackForeignNoticeText.
@@ -61,11 +65,49 @@ const (
 	// Why classify passed an activity by, as the pull loop logs it.
 	teamsSenderForeignReason    = "sender's member record names another tenant"
 	teamsSenderUnreadableReason = "sender's member record could not be read"
+	teamsSenderBotAbsentReason  = "sender's member record could not be read: the bot is not in the conversation"
+
+	// teamsCodeBotNotInRoster is Bot Framework's error code for a call about
+	// a conversation the bot is not a member of, as the broker carries it
+	// (teamsUpstreamError.Code): what a member read answers for a message
+	// action used in a chat the bot was never added to.
+	teamsCodeBotNotInRoster = "BotNotInConversationRoster"
+	// teamsBotAbsentNoticeText is what the clicker of the message action is
+	// told, in their personal chat with the bot, when their member record
+	// cannot be read for that cause. It says nothing of the tenant or the
+	// install. This form is for a clicked message with no words to quote.
+	teamsBotAbsentNoticeText = "I couldn't take your ask about that message: " + teamsBotAbsentNoticeWhy
+	// teamsBotAbsentNoticeQuoted is the notice for a clicked message with
+	// words: the same one line with the words quoted in it
+	// (teamsNoticeExcerpt), so the clicker knows which message it is about.
+	// Neither form holds a line end.
+	teamsBotAbsentNoticeQuoted = "I couldn't take your ask about \"%s\": " + teamsBotAbsentNoticeWhy
+	teamsBotAbsentNoticeWhy    = "I'm not in that chat, so I can't check who you are there. Add me to the chat, or paste it to me here."
+	// teamsNoticeExcerptMax is the most code points of the clicked message
+	// the notice quotes, the ellipsis that marks a cut (slackClipEllipsis)
+	// included; teamsNoticeExcerptWordSpan is how far back from that cut a
+	// word's end is looked for, so the quote ends on a whole word where one
+	// ends that near.
+	teamsNoticeExcerptMax      = 100
+	teamsNoticeExcerptWordSpan = 20
+	// teamsNoticeExcerptGap is what separates the excerpt's words.
+	teamsNoticeExcerptGap = " "
+	// teamsNoticeExcerptOpenMark is dropped from the excerpt with the
+	// structural marks (teamsSummaryMarks, which hold its closing pair): no
+	// "<" reaches the post, so nothing in the quote can open a tag.
+	teamsNoticeExcerptOpenMark = "<"
 )
 
+// teamsNoticeExcerptTag is what the excerpt drops as a tag: "<", an optional
+// "/", a letter, and on to the next ">". Narrower than teamsHTMLTag, since
+// the excerpt reads text whose entities are already decoded: there a "<" a
+// person typed, as in "cpu < 80 but mem > 90", is prose and its words stay.
+var teamsNoticeExcerptTag = regexp.MustCompile(`</?[A-Za-z][^>]*>`)
+
 // teamsForeignNoticesCap bounds the once-per-sender memory of the notice a
-// refused member of another tenant gets, evicted wholesale at the cap, which
-// at worst repeats a notice (slackForeignNoticesCap). A var so a test can
+// refused member of another tenant gets, and the once-per-clicked-message
+// memory of noticeBotNotInChat, each evicted wholesale at the cap, which at
+// worst repeats a notice (slackForeignNoticesCap). A var so a test can
 // lower it.
 var teamsForeignNoticesCap = 2048
 
@@ -86,14 +128,20 @@ type teamsSenderTenant struct {
 // checksSenderTenant reports whether a sender's own tenant is read: a tenant
 // is pinned, every user is allowed, the conversation is not a personal chat,
 // and the allowed-users list does not name the sender's Microsoft Entra
-// object id (aad). A personal chat is with one person of the activity's
-// tenant, which classify already holds to the install's; with a list and no
-// allow-all, the gateway refuses an unlisted sender; with no tenant pinned
-// there is nothing to compare with. A listed object id is the install's own
-// word for that person, of whatever tenant, as a "T…:U…" entry is on Slack
-// (admitGuest).
-func (a *TeamsAdapter) checksSenderTenant(kind, aad string) bool {
-	if a.tenantID == "" || kind == sessionKindDM {
+// object id (aad). A personal chat is one the activity types as personal
+// (kind) and whose id has the personal form too
+// (teamsPersonalConversationPrefix): a channel or a group chat's id typed
+// personal is read like any other. A personal chat is with one person of the
+// activity's tenant, which classify already holds to the install's; with a
+// list and no allow-all, the gateway refuses an unlisted sender; with no
+// tenant pinned there is nothing to compare with. A listed object id is the
+// install's own word for that person, of whatever tenant, as a "T…:U…" entry
+// is on Slack (admitGuest).
+func (a *TeamsAdapter) checksSenderTenant(conversation, kind, aad string) bool {
+	if a.tenantID == "" {
+		return false
+	}
+	if kind == sessionKindDM && strings.HasPrefix(conversation, teamsPersonalConversationPrefix) {
 		return false
 	}
 	a.mu.Lock()
@@ -110,19 +158,26 @@ func (a *TeamsAdapter) checksSenderTenant(kind, aad string) bool {
 // a failed read is never kept. notify says the refused sender is told
 // (noticeForeignSender): a typed message and a choice press are, as on Slack;
 // every other press is passed by in silence, as Slack's are, and so is a
-// message action's click, which the receiver has already answered.
+// message action's click, which the receiver has already answered. A read
+// refused because the bot is not in the conversation has its own reason
+// (teamsSenderBotAbsentReason), and there a message action's click alone is
+// told, whatever notify says (noticeBotNotInChat).
 //
 // The caller (classify) has checked the conversation, the service URL, the
 // conversation's tenant and that the sender has an id; it calls this before
 // anything reads the activity as a turn, a press or a message action's click.
 func (a *TeamsAdapter) senderTenantRefused(act *teamsActivity, conversation, kind string, notify bool) string {
 	aad := strings.TrimSpace(act.From.AadObjectID)
-	if !a.checksSenderTenant(kind, aad) {
+	if !a.checksSenderTenant(conversation, kind, aad) {
 		return ""
 	}
 	// A channel thread has no members of its own: the channel is asked, and
-	// its threads share the answer (Roster).
-	convID, _, _ := strings.Cut(conversation, teamsThreadToken)
+	// its threads share the answer (Roster). The suffix is cut in any
+	// spelling, as teamsHasThreadToken reads it.
+	convID := conversation
+	if at := teamsThreadTokenIndex(conversation); at >= 0 {
+		convID = conversation[:at]
+	}
 	member := strings.TrimSpace(act.From.ID)
 	if member == "" {
 		member = strings.TrimSpace(act.From.AadObjectID)
@@ -145,6 +200,14 @@ func (a *TeamsAdapter) senderTenantRefused(act *teamsActivity, conversation, kin
 		if same, err = a.readSenderTenant(serviceURL, convID, member); err != nil {
 			a.log.Warn("teams: refusing a sender whose member record could not be read",
 				"user", shown, "conversation", conversation, "err", err)
+			if teamsBotNotInConversation(err) {
+				// Told once per clicked message, clicker and convID: the
+				// channel stands for its threads, as it does for the read.
+				if act.Type == teamsActivityInvoke && act.Name == teamsInvokeFetchTask {
+					a.noticeBotNotInChat(act, convID)
+				}
+				return teamsSenderBotAbsentReason
+			}
 			return teamsSenderUnreadableReason
 		}
 		a.rememberSenderTenant(key, same, sent)
@@ -265,6 +328,110 @@ func (a *TeamsAdapter) noticeForeignSender(conversation, key, shown, aad string)
 		if _, err := a.Post(teamsConversationID(conversation), text); err != nil {
 			a.log.Warn("teams: could not tell another tenant's member why they are refused",
 				"user", shown, "conversation", conversation, "err", err)
+		}
+	}()
+}
+
+// teamsBotNotInConversation reports a passthrough call Microsoft refused
+// because the bot is not a member of the conversation
+// (teamsCodeBotNotInRoster).
+func teamsBotNotInConversation(err error) bool {
+	var upstream *teamsUpstreamError
+	return errors.As(err, &upstream) && upstream.Code == teamsCodeBotNotInRoster
+}
+
+// teamsNoticeExcerpt is the clicked message's words as a notice quotes
+// them, or "" when it has none: the plain text the ask itself is made of
+// (teamsShortcutQuoted), on one line, at most teamsNoticeExcerptMax code
+// points, cut at a word's end where one is within
+// teamsNoticeExcerptWordSpan of the limit. A post is read as Markdown, on a
+// card and as text alike, so the words are made inert first: what reads as a
+// tag is dropped (teamsNoticeExcerptTag; a mention is drawn from an entity
+// the post does not carry, and the tag would still read as markup), the
+// structural marks a card's preview drops are dropped (teamsSummaryMarks) and
+// so is any "<" left (teamsNoticeExcerptOpenMark), and a link is
+// taken apart (teamsLinkApart), as an answered line's words are
+// (teamsLineWords). An underscore stays, as in the preview. m is the
+// clicked message as the invoke's value carries it (teamsShortcutValueOf).
+func teamsNoticeExcerpt(m teamsShortcutMessage) string {
+	text := teamsNoticeExcerptTag.ReplaceAllString(teamsShortcutQuoted(m), teamsNoticeExcerptGap)
+	for _, mark := range teamsSummaryMarks {
+		text = strings.ReplaceAll(text, mark, "")
+	}
+	text = strings.ReplaceAll(text, teamsNoticeExcerptOpenMark, "")
+	text = strings.ReplaceAll(text, teamsLinkJoin, teamsLinkApart)
+	text = strings.Join(strings.Fields(text), teamsNoticeExcerptGap)
+	if utf8.RuneCountInString(text) <= teamsNoticeExcerptMax {
+		return text
+	}
+	kept := []rune(text)[:teamsNoticeExcerptMax-utf8.RuneCountInString(slackClipEllipsis)]
+	// The cut is on a word's end when the kept words end on one, or the
+	// next character is the gap; else the last gap near enough is taken.
+	if next := []rune(text)[len(kept)]; string(next) != teamsNoticeExcerptGap {
+		for back := 1; back <= teamsNoticeExcerptWordSpan && back < len(kept); back++ {
+			if string(kept[len(kept)-back]) == teamsNoticeExcerptGap {
+				kept = kept[:len(kept)-back]
+				break
+			}
+		}
+	}
+	return strings.TrimRight(string(kept), teamsNoticeExcerptGap) + slackClipEllipsis
+}
+
+// noticeBotNotInChat tells the clicker of the message action that the bot
+// is not in the chat they clicked in and what works instead, once per
+// clicked message: one post in their personal chat with the bot
+// (OpenDirect), since the bot can post nothing where it is not a member and
+// the receiver has already answered the click's dialog. The post quotes the
+// clicked message (teamsNoticeExcerpt), which the clicker's own click
+// carried. The clicker's tenant is not known, so the post says nothing of
+// the tenant or the install, and no turn starts.
+//
+// What is remembered is the conversation, the clicker and the clicked
+// message's id, read as classifyShortcut reads it (teamsShortcutValueOf): a
+// second click on the same message, or the same click delivered again, adds
+// no notice, and a click on another message of the conversation gets its
+// own. A click that carries no message id is remembered by the conversation
+// and the clicker alone, so such clicks are told once and cannot repeat
+// without bound. Sent off the pull loop; a failed open or post is logged and
+// not retried, and the message stays counted as told, as a refused member of
+// another tenant does (noticeForeignSender). conversation is the one whose
+// members were read: the channel, for a click in one of its threads.
+func (a *TeamsAdapter) noticeBotNotInChat(act *teamsActivity, conversation string) {
+	user := strings.TrimSpace(act.From.AadObjectID)
+	if user == "" {
+		user = strings.TrimSpace(act.From.ID)
+	}
+	// A value that is not JSON leaves the message empty: no id and no words.
+	v, _ := teamsShortcutValueOf(act.Value)
+	key := conversation + teamsSenderKeySep + user
+	if id := strings.TrimSpace(v.MessagePayload.ID); id != "" {
+		key += teamsSenderKeySep + id
+	}
+	a.mu.Lock()
+	if a.absentNoticed == nil || len(a.absentNoticed) >= teamsForeignNoticesCap {
+		a.absentNoticed = map[string]bool{}
+	}
+	told := a.absentNoticed[key]
+	a.absentNoticed[key] = true
+	a.mu.Unlock()
+	if told {
+		return
+	}
+	text := teamsBotAbsentNoticeText
+	if excerpt := teamsNoticeExcerpt(v.MessagePayload); excerpt != "" {
+		text = fmt.Sprintf(teamsBotAbsentNoticeQuoted, excerpt)
+	}
+	a.noticing.Add(1)
+	go func() {
+		defer a.noticing.Done()
+		chat, err := a.OpenDirect(user)
+		if err == nil {
+			_, err = a.Post(chat, text)
+		}
+		if err != nil {
+			a.log.Warn("teams: could not tell a clicker the bot is not in their chat",
+				"user", user, "conversation", conversation, "err", err)
 		}
 	}()
 }

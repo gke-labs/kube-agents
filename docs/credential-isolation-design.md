@@ -275,12 +275,12 @@ broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A 
 audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
 for that receiver, which reaches one route by one method) as a bearer header, and the
-runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`.
+runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`, or, for the profile audience, against the profile identity map's keys.
 That list names the gateway's ServiceAccount and the sandbox's, the A2A gateway's on every
 install (bound to the `kubeagents-credential-proxy-a2a-reports` and `-a2a-chat` audiences), the Teams inbound receiver's while it runs (bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`), and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), the session pods' (bound to the audience `kubeagents-credential-proxy-session`; see
 [spec-mode-switch.md](designs/spec-mode-switch.md#switches-inside-next)), and,
 with an `AgentProfile` bound, each profile tier's (bound to the audience
-`kubeagents-credential-proxy-profile`; see
+`kubeagents-credential-proxy-profile`, and not listed there: that audience's callers are the identity map's keys, which the operator writes to the `<agent>-profile-identities` Secret; see
 [spec-subagent-profiles.md](designs/spec-subagent-profiles.md)), and does not vary on
 which one presented the token — the audience and the route table it feeds do — so the
 allowlist itself keeps other workloads out rather than telling those callers apart. The token
@@ -427,10 +427,10 @@ The wrapper sends no environment, with one exception. On a `gcloud` call it
 forwards `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` (or falls back to the worker's
 `CREDENTIAL_PROXY_ACTIVE_SKILL_FILE`) as the `gcloudAttribution` request field
 when the value matches `agent-skills/<ver> (skill:<name>)`. The proxy checks
-the same grammar, answers `400` to anything else, and sets `AI_AGENT=kube-agents`
-alongside the validated `CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` on the `gcloud`
-child only, so a skill's usage tag reaches Google Cloud and no other variable
-does.
+the same grammar and logs and drops anything else so attribution never fails a
+command. It sets `AI_AGENT=kube-agents` and any validated
+`CLOUDSDK_METRICS_REQUEST_ATTRIBUTION` on the `gcloud` child only, so usage
+attribution reaches Google Cloud and no other variable does.
 
 Only `gcloud` and `kubectl` are forwarded from the sandbox. The proxy also
 rejects known credential-disclosure, credential-replacement, and
@@ -512,6 +512,17 @@ normalisations, and all of them matter for predicting what a rule will match:
 
 A value that looks like a flag is never dropped: the free-text set is applied
 without knowing the subcommand, and a name on it is not always value-taking.
+
+The read-only policy (`command_policy.py`) reads the argument vector itself, not
+that rendering, and matches each flag by name. kubectl looks a long flag up with
+every `_` in its name read as `-`, so `--cache_dir=/x` is `--cache-dir=/x`. The
+policy therefore judges a kubectl argument vector twice: with each long flag's
+name in that spelling, and as written. A refusal of either reading refuses the
+command, so a refused flag is refused in both spellings, and an underscore
+spelling is allowed nowhere that it was refused before. Only the name before the
+first `=` is read this way; the value after the `=` and bare words are not. The command runs with
+the argument vector the caller sent. gcloud has no such alias and its flag names
+are read as written.
 
 This is an interim policy mechanism, not a general shell parser. If the policy grows
 beyond these narrowly defined commands, it should use tool-specific argument
@@ -973,6 +984,15 @@ Consequences:
   reported it missing from the fleet (#3375). stdout and the exit code are
   unchanged, any other result comes back as it was, and the line avoids the
   words the refusal stop reads, so it's never counted as a refusal.
+- A `gcloud compute regions describe` that exits 0 and prints a `quotas` list
+  with no `N4_CPUS` or `C4_CPUS` row gets one `[credential-proxy]` line on
+  stderr on the same terms. The output has no per-family CPU row for N4, C4 and
+  the newer families, so the line gives the `gcloud alpha services quota list`
+  read of `compute.googleapis.com/cpus_per_vm_family` that has their limit,
+  with the region and project from the argv when they are plain IDs and
+  placeholders otherwise. It says how to read the value (`-1` is unlimited, an
+  empty value is unconfirmed) and that the read carries no usage. A profile
+  caller's confined call never gets it: task confinement admits no such read.
 - Proxied `kubectl` reads get `--request-timeout=30s` and a 60-second deadline,
   so an unreachable control plane fails in seconds rather than holding a broker
   worker for `kubectl`'s 300-second client default. Commands that are meant to
@@ -980,6 +1000,19 @@ Consequences:
   interactive verbs (`exec`, `attach`, `debug`, `port-forward`, `proxy`),
   `logs --follow`, anything watching with `-w`, and any command whose caller
   supplied its own `--timeout` or `--request-timeout`.
+- A proxied `kubectl describe` runs with `--show-events=true`. `kubectl` 1.36
+  prints no Events when a describe matches more than one object and the flag
+  is absent, and the preferences file that restores the default in the shell
+  and worker images cannot apply here, because the broker runs `kubectl` with
+  preferences off (`KUBECTL_KUBERC=false`). The broker adds the flag after
+  command policy has admitted the caller's own argv, directly after the
+  executable, where a `--` or a trailing name cannot change what it means. No
+  other verb gets it, a help request (`-h`, `--help`) is left as written, and
+  policy never evaluates the command the broker builds. A caller on this path
+  cannot turn Events off: only the profile role runs `kubectl` here, and its
+  flag allowlist and task confinement refuse `--show-events` in every
+  spelling. The executor would leave a caller's own `--show-events` as
+  written, but that branch is defence in depth that no route reaches today.
 - The broker reads a command's output as it streams and keeps at most
   `CREDENTIAL_PROXY_MAX_OUTPUT_BYTES` of each stream (8 MiB as the operator
   deploys it); the rest is drained and dropped, so what a command prints past
@@ -1015,20 +1048,36 @@ Consequences:
   key's grammar, so up to 16 KiB of other text after a key header may go with
   it, and a BEGIN line inside such a block extends it by its own block
   (`_PrivateKeyBlocks`); a key the cap cut goes from its BEGIN line to the
-  cut (`redact_cut_private_key`). The output cap is applied while the command runs,
+  cut (`redact_cut_private_key`); and a token a tool wrapped past a line
+  break goes whole (`redact_wrapped_tokens`): a Google API key or OAuth
+  token, a fine-grained GitHub token, a prefixed provider key, a Slack token
+  or a JWT whose first part ends in `-`, `_` or `.`, when the next line holds
+  only the rest, up to its end or closing brackets that a `:` or `=` doesn't
+  follow, and the two parts joined are the token's shape, from where the
+  token starts (a prefix glued to it by a joiner stays). The output cap is applied while the command runs,
   so the bytes past a cut are never held; the redaction is carried across the
   cut instead: the characters just before it also get the shapes' leading
   literals matched, with their leading boundary and at least four characters
   of a body (`redact_cut_tail`), so a token the cap left shorter than its
   shape's minimum length is replaced too, and a word ending in `ghs_` or
-  `ASIA` is not. A command killed mid-write, for a timeout or a stop (the
+  `ASIA` is not. A cut inside a wrapped token's next line takes the head, the
+  break and what was kept, from the earliest lead whose alphabet runs to
+  the break (a glued prefix goes with it, failing closed), with the same
+  four characters after the lead counted across the break. A command killed mid-write, for a timeout or a stop (the
   drain, a caller's ceiling), is cut the same way, on both streams. On stderr
   the cut is where the output ended, before any `[credential-proxy]` line the
   broker appends. The exit code,
   the flags and `bytesWritten` (the command's own stdout bytes the cap kept)
   are the same as for any caller; the log records how many shapes were
   replaced and nothing of what they were. The shell's output is returned as
-  captured: the Hermes runtime behind it redacts tool results on its side.
+  captured: the Hermes runtime behind it redacts tool results on its side,
+  with its own redactor. Before that redactor's masking, and after its
+  exact-match scrub of registered vault values and its own join of a token
+  split over lines, the shared module's wrapped-token pass runs
+  (`AuditRedactor._redact_wrapped_tokens`, applied by
+  `deploy/docker/patches/credential_redaction.py` whenever Hermes masks). So a
+  token wrapped once past a line break goes whole there too; one wrapped
+  across three or more lines can still keep its last line (#8321).
   The same redaction, on every string value and object key of the JSON
   answer, applies to these roles' MCP relay replies, their audit-report reads
   and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
@@ -1194,7 +1243,8 @@ a refusal is a 403 naming a `gcp.api.*` rule. Widening the table is a pull reque
 runtime's own identity. The code table in `agents/platform/scripts/mcp_policy.py` names each
 server and the exact tools it may call; each server in the table today is a Google API host. A
 proposal to add servers that are not Google's, with a credential that only this runtime mounts, is
-in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md); nothing of it is built.
+in [`designs/external-mcp-servers.md`](designs/external-mcp-servers.md). Of it, `mcp_policy.py` has the
+form of such an entry; the table holds none, and the relay serves none.
 
 ### Chat
 

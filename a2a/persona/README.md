@@ -95,8 +95,8 @@ stops the turn (see
 longer ships a Claude Code home.
 
 The tree is in the core-agent harness's layout (`instructions.md` and
-`skills/`, with its own manifest; tool references written for Claude Code
-become core-agent's, so "the Skill tool" reads `load_skill`). A session pod
+`skills/`, with its own manifest; the persona source names the Skill tool,
+and the tree names core-agent's, so "the Skill tool" reads `load_skill`). A session pod
 reads it there (`--persona-dir`) and always requires it,
 so a missing, writable or changed tree fails the turn. A core-agent profile
 pod never reads it: its persona is the operator's rendering at
@@ -109,9 +109,9 @@ Editing a skill in `sessionSkills` now also feeds the worker image: its build
 fails if the skill's frontmatter stops parsing, its `name` stops matching its
 directory, or its description is empty or over 1024 characters.
 
-The persona adds no tools and no authority: the tool surface is still the one
-`a2a/cmd/worker-adapter` passes on `--allowedTools`, and that list does not
-name the Skill tool. Claude Code runs a skill whose frontmatter carries only a
-name and description without a permission rule, and a skill that asks for more
-(`allowed-tools`, `hooks`) is refused in a headless run. Its tests in `a2a/cmd/session-persona`
-build the tree from the real sources and fail if a write is left unmarked.
+The persona adds no tools and no authority: the tool surface is still the
+session grant `a2a/cmd/worker-adapter` sends in each turn's envelope, and
+core-agent's skill tools only read the persona's skills. A skill's frontmatter
+carries only its name and description, so a skill can't ask for more. Its tests
+in `a2a/cmd/session-persona` build the tree from the real sources and fail if a
+write is left unmarked.

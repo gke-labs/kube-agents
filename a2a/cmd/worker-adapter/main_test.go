@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
@@ -55,173 +54,6 @@ func TestHarnessEnvWithholdsTheBusCredential(t *testing.T) {
 	}
 	if !sawTask {
 		t.Error("TASK_ID did not survive the filter")
-	}
-}
-
-// With no model auth configured the harness is pointed at the install's
-// LiteLLM, which is the one destination the session fence permits besides the
-// bus and DNS.
-func TestHarnessEnvDefaultsToTheInstallLiteLLM(t *testing.T) {
-	for _, key := range []string{"ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_API_KEY"} {
-		t.Setenv(key, "")
-		_ = os.Unsetenv(key)
-	}
-
-	var base string
-	for _, kv := range harnessEnv() {
-		if key, value, _ := strings.Cut(kv, "="); key == "ANTHROPIC_BASE_URL" {
-			base = value
-		}
-	}
-	if base != "http://inference-gateway" {
-		t.Errorf("ANTHROPIC_BASE_URL = %q, want the in-namespace inference gateway", base)
-	}
-}
-
-// An AgentProfile worker pod sets ANTHROPIC_BASE_URL (the full gateway name)
-// and no ANTHROPIC_API_KEY: a literal key in a pod spec is a finding of the
-// AI workload audit. The adapter must then add the placeholder key to the
-// child env, and keep the base URL that the pod sets. With Vertex or a bearer
-// token, the adapter must not add the key.
-func TestHarnessEnvAddsThePlaceholderKeyWhenThePodSetsNone(t *testing.T) {
-	const podBaseURL = "http://inference-gateway.kubeagents-system.svc.cluster.local"
-	lookup := func(env []string) map[string][]string {
-		got := map[string][]string{}
-		for _, kv := range env {
-			key, value, _ := strings.Cut(kv, "=")
-			got[key] = append(got[key], value)
-		}
-		return got
-	}
-	for name, tc := range map[string]struct {
-		set     map[string]string
-		wantKey []string
-	}{
-		"nothing set":            {set: map[string]string{}, wantKey: []string{"a2a-playground"}},
-		"base URL set, no key":   {set: map[string]string{"ANTHROPIC_BASE_URL": podBaseURL}, wantKey: []string{"a2a-playground"}},
-		"key set":                {set: map[string]string{"ANTHROPIC_BASE_URL": podBaseURL, "ANTHROPIC_API_KEY": "from-a-secret"}, wantKey: []string{"from-a-secret"}},
-		"vertex":                 {set: map[string]string{"CLAUDE_CODE_USE_VERTEX": "1"}, wantKey: nil},
-		"bearer token, base URL": {set: map[string]string{"ANTHROPIC_BASE_URL": podBaseURL, "ANTHROPIC_AUTH_TOKEN": "t"}, wantKey: nil},
-	} {
-		t.Run(name, func(t *testing.T) {
-			for _, key := range []string{"ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"} {
-				t.Setenv(key, "")
-				_ = os.Unsetenv(key)
-			}
-			for k, v := range tc.set {
-				t.Setenv(k, v)
-			}
-			got := lookup(harnessEnv())
-			if !reflect.DeepEqual(got["ANTHROPIC_API_KEY"], tc.wantKey) {
-				t.Errorf("ANTHROPIC_API_KEY in the child env = %q, want %q", got["ANTHROPIC_API_KEY"], tc.wantKey)
-			}
-			if base, ok := tc.set["ANTHROPIC_BASE_URL"]; ok && !reflect.DeepEqual(got["ANTHROPIC_BASE_URL"], []string{base}) {
-				t.Errorf("ANTHROPIC_BASE_URL in the child env = %q, want only the pod's %q", got["ANTHROPIC_BASE_URL"], base)
-			}
-		})
-	}
-}
-
-// The default tool surface and the session fence have to agree: a tool that
-// needs egress the policy denies does not fail, it hangs until the connect
-// timeout, spending the task deadline on a black hole.
-func TestDefaultToolSurfaceNeedsNoEgressTheFenceDenies(t *testing.T) {
-	t.Setenv("A2A_ALLOWED_TOOLS", "")
-	_ = os.Unsetenv("A2A_ALLOWED_TOOLS")
-	t.Setenv("A2A_HARNESS_CMD", "")
-	_ = os.Unsetenv("A2A_HARNESS_CMD")
-
-	argv := harnessCommand()
-	var allowed string
-	for i, arg := range argv {
-		if arg == "--allowedTools" && i+1 < len(argv) {
-			allowed = argv[i+1]
-		}
-	}
-	if allowed == "" {
-		t.Fatalf("no --allowedTools in argv: %v", argv)
-	}
-	for _, networked := range []string{"WebFetch", "WebSearch", "Bash"} {
-		if strings.Contains(allowed, networked) {
-			t.Errorf("%s is in the default tool surface; the session fence permits only DNS, the bus and LiteLLM", networked)
-		}
-	}
-}
-
-// TestClusterViewAllowsBashAndSaysInspectOnly: A2A_CLUSTER_VIEW=true is the
-// spawner telling the adapter the pod has the broker's read-only wrappers;
-// Bash joins the surface and the system prompt says what the fence is.
-func TestClusterViewAllowsBashAndSaysInspectOnly(t *testing.T) {
-	for _, key := range []string{"A2A_ALLOWED_TOOLS", "A2A_HARNESS_CMD", "A2A_HARNESS_EXTRA_ARGS", "A2A_DELEGATE_TOOL", lib.EnvProfileExecutor} {
-		t.Setenv(key, "")
-		_ = os.Unsetenv(key)
-	}
-	flags := func(argv []string) (allowed, disallowed, prompt string) {
-		for i, arg := range argv {
-			if i+1 >= len(argv) {
-				break
-			}
-			switch arg {
-			case "--allowedTools":
-				allowed = argv[i+1]
-			case "--disallowedTools":
-				disallowed = argv[i+1]
-			case "--append-system-prompt":
-				prompt = argv[i+1]
-			}
-		}
-		return
-	}
-	t.Setenv(lib.EnvClusterView, "")
-	_ = os.Unsetenv(lib.EnvClusterView)
-	allowed, disallowed, prompt := flags(harnessCommand())
-	// The delegate tool is on by default (its switch is A2A_DELEGATE_TOOL,
-	// not the cluster view), so it is expected here too: appended to
-	// allowed, and its prompt is all there is since the view is off.
-	if strings.Contains(allowed, "Bash") || !strings.Contains(disallowed, "Bash") || !strings.Contains(allowed, delegateToolID) || prompt != noClusterPrompt+"\n\n"+delegatePrompt {
-		t.Fatalf("view off: allowed=%q disallowed=%q prompt=%q", allowed, disallowed, prompt)
-	}
-	t.Setenv(lib.EnvClusterView, "true")
-	allowed, disallowed, prompt = flags(harnessCommand())
-	if !strings.Contains(allowed, "Bash(kubectl:*)") || !strings.Contains(allowed, "Bash(gcloud:*)") || strings.Contains(disallowed, "Bash") || !strings.Contains(allowed, delegateToolID) {
-		t.Fatalf("view on: allowed=%q disallowed=%q", allowed, disallowed)
-	}
-	// Confined to the two shims: a bare Bash would let the harness run node,
-	// python3 or a loop against the keyless inference gateway the fence admits.
-	for _, tool := range strings.Split(allowed, ",") {
-		if tool == "Bash" {
-			t.Fatalf("view on allows bare Bash: %q", allowed)
-		}
-	}
-	for _, still := range []string{"Edit", "NotebookEdit"} {
-		if !strings.Contains(disallowed, still) {
-			t.Errorf("view on dropped %s from the disallowed list", still)
-		}
-	}
-	// Both prompts apply with the view on and the delegate tool on (its
-	// default): joined, not one replacing the other.
-	if !strings.Contains(prompt, clusterViewPrompt) || !strings.Contains(prompt, "policy rule") || !strings.Contains(prompt, "delegate") || strings.Contains(prompt, noClusterPrompt) {
-		t.Fatalf("view on prompt = %q", prompt)
-	}
-	// An A2A_ALLOWED_TOOLS override without Bash wins over the view: Bash
-	// stays disallowed, and the view's own prompt is not appended. Nor is
-	// the no-cluster line, since the pod still holds the view's shims. The
-	// delegate tool is unaffected by this override -- A2A_DELEGATE_TOOL is
-	// its only switch -- so it still joins the allowed list and its prompt
-	// is the one that shows up.
-	t.Setenv("A2A_ALLOWED_TOOLS", "Read,Grep")
-	allowed, disallowed, prompt = flags(harnessCommand())
-	if allowed != "Read,Grep,"+delegateToolID || !strings.Contains(disallowed, "Bash") || prompt != delegatePrompt {
-		t.Fatalf("view on, override without Bash: allowed=%q disallowed=%q prompt=%q", allowed, disallowed, prompt)
-	}
-	// One that names Bash, bare or as a pattern, gets the view. The delegate
-	// tool is appended on top of the override either way.
-	for _, override := range []string{"Read,Bash", "Read Bash(kubectl:*)"} {
-		t.Setenv("A2A_ALLOWED_TOOLS", override)
-		allowed, disallowed, prompt = flags(harnessCommand())
-		if allowed != override+","+delegateToolID || strings.Contains(disallowed, "Bash") || !strings.Contains(prompt, clusterViewPrompt) || !strings.Contains(prompt, "delegate") {
-			t.Fatalf("view on, override %q: allowed=%q disallowed=%q prompt=%q", override, allowed, disallowed, prompt)
-		}
 	}
 }
 
@@ -483,191 +315,74 @@ func TestAMalformedPodNamespaceRefusesToStart(t *testing.T) {
 	}
 }
 
-// TestTheHarnessIsHandedTheDelegateTool: the harness learns about the
-// delegate tool over --mcp-config, pointed at this same binary run as `mcp`
-// (worker-adapter/mcp.go), with --strict-mcp-config so a stray project or
-// user MCP config cannot add tools the gateway never vetted. The tool is
-// appended to --allowedTools regardless of what A2A_ALLOWED_TOOLS already
-// names, because A2A_DELEGATE_TOOL=off -- not the allowed-tools override -- is
-// the one switch for it.
-func TestTheHarnessIsHandedTheDelegateTool(t *testing.T) {
-	for _, key := range []string{"A2A_ALLOWED_TOOLS", "A2A_HARNESS_CMD", "A2A_HARNESS_EXTRA_ARGS", "A2A_DELEGATE_TOOL", lib.EnvClusterView} {
-		t.Setenv(key, "")
-	}
-	argv := harnessCommand()
-	flags := func(name string) string {
-		for i, a := range argv {
-			if a == name && i+1 < len(argv) {
-				return argv[i+1]
-			}
-		}
-		return ""
-	}
-	if !strings.Contains(flags("--allowedTools"), "mcp__a2a__delegate") {
-		t.Fatalf("allowedTools = %q", flags("--allowedTools"))
-	}
-	var mcp struct {
-		Servers map[string]struct {
-			Command string            `json:"command"`
-			Args    []string          `json:"args"`
-			Env     map[string]string `json:"env"`
-		} `json:"mcpServers"`
-	}
-	if err := json.Unmarshal([]byte(flags("--mcp-config")), &mcp); err != nil {
-		t.Fatalf("mcp-config: %v (%q)", err, flags("--mcp-config"))
-	}
-	srv, ok := mcp.Servers[workeradapter.DelegateMCPServer]
-	if !ok || len(srv.Args) != 1 || srv.Args[0] != "mcp" || srv.Env[workeradapter.EnvDelegateSocket] == "" {
-		t.Fatalf("server = %+v", srv)
-	}
-	if !slices.Contains(argv, "--strict-mcp-config") {
-		t.Fatal("strict mcp config missing")
-	}
-	if !strings.Contains(flags("--append-system-prompt"), "delegate") {
-		t.Fatalf("prompt = %q", flags("--append-system-prompt"))
-	}
-	t.Setenv("A2A_DELEGATE_TOOL", "off")
-	argv = harnessCommand()
-	if slices.Contains(argv, "--mcp-config") || strings.Contains(flags("--allowedTools"), "mcp__") {
-		t.Fatal("A2A_DELEGATE_TOOL=off still hands the tool over")
-	}
-}
-
 // TestEveryHarnessArgvKeepsOnDiskConfigOut: both argvs a pod holds -- the
 // one with the delegate tool (a human turn, first or follow-up) and the one
-// without (a wake) -- carry --strict-mcp-config and --setting-sources user,
-// with and without the cluster view and under A2A_DELEGATE_TOOL=off. In a
-// reused pod the cwd and the config dir have hosted an earlier turn's
-// harness, which had Write; the wake's argv has no --mcp-config, so without
-// the strict flag it would load an .mcp.json that turn left in /scratch.
+// without (a wake) -- are the core-agent harness's fixed flags and nothing
+// that names on-disk configuration, with and without the cluster view and
+// under A2A_DELEGATE_TOOL=off. In a reused pod the cwd and HOME have hosted
+// an earlier turn's harness; core-agent takes its persona from --persona-dir
+// and its MCP servers and grant from the stdin envelope, so an argv that
+// stays this shape leaves nothing an earlier turn wrote for it to load.
 func TestEveryHarnessArgvKeepsOnDiskConfigOut(t *testing.T) {
-	for _, key := range []string{"A2A_ALLOWED_TOOLS", "A2A_HARNESS_CMD", "A2A_HARNESS_EXTRA_ARGS", "A2A_DELEGATE_TOOL", lib.EnvClusterView} {
+	keepActiveHarness(t)
+	activeHarness = coreAgentBuilder{}
+	for _, key := range []string{"A2A_ALLOWED_TOOLS", "A2A_HARNESS_CMD", "A2A_HARNESS_EXTRA_ARGS", "A2A_HARNESS_PATH", "A2A_DELEGATE_TOOL", lib.EnvClusterView, lib.EnvProfileWorker} {
 		t.Setenv(key, "")
 	}
-	check := func(name string, argv []string, wantMCP bool) {
+	check := func(name string, argv []string) {
 		t.Helper()
-		if !slices.Contains(argv, strictMCPConfigFlag) {
-			t.Errorf("%s: no %s in %q", name, strictMCPConfigFlag, argv)
-		}
-		i := slices.Index(argv, settingSourcesFlag)
-		if i < 0 || i+1 >= len(argv) || argv[i+1] != adapterSettingSources {
-			t.Errorf("%s: want %s %s in %q", name, settingSourcesFlag, adapterSettingSources, argv)
-		}
-		if got := slices.Contains(argv, workeradapter.MCPConfigFlag); got != wantMCP {
-			t.Errorf("%s: --mcp-config present = %v, want %v", name, got, wantMCP)
+		// argv[2] is the model, whatever the pod names.
+		if len(argv) != 6 || argv[0] != coreAgentHarnessPath || argv[1] != "--model" ||
+			!slices.Equal(argv[3:], []string{"--persona-dir", coreAgentSessionPersonaDir, "--persona-required"}) {
+			t.Errorf("%s: argv = %q, want %s --model <model> --persona-dir %s --persona-required", name, argv, coreAgentHarnessPath, coreAgentSessionPersonaDir)
 		}
 	}
 	for _, view := range []string{"", "true"} {
 		t.Setenv(lib.EnvClusterView, view)
-		check("view="+view+" with the tool", harnessCommand(), true)
-		check("view="+view+" a wake", harnessCommandWithoutDelegate(), false)
+		check("view="+view+" with the tool", harnessCommand())
+		check("view="+view+" a wake", harnessCommandWithoutDelegate())
 	}
 	t.Setenv(lib.EnvClusterView, "")
 	t.Setenv("A2A_DELEGATE_TOOL", "off")
-	check("A2A_DELEGATE_TOOL=off", harnessCommand(), false)
+	check("A2A_DELEGATE_TOOL=off", harnessCommand())
 }
 
-// TestHarnessUserSettingsFollowsTheConfigDir: the file a reused pod removes
-// before each turn is the one the harness reads as its user settings.
-func TestHarnessUserSettingsFollowsTheConfigDir(t *testing.T) {
-	t.Setenv(claudeConfigDirEnv, "/home/node/.claude")
-	if got := harnessUserSettings(); got != "/home/node/.claude/settings.json" {
-		t.Errorf("with CLAUDE_CONFIG_DIR: %q", got)
-	}
-	t.Setenv(claudeConfigDirEnv, "")
-	t.Setenv("HOME", "/home/x")
-	if got := harnessUserSettings(); got != "/home/x/.claude/settings.json" {
-		t.Errorf("from HOME: %q", got)
-	}
-	t.Setenv("HOME", "")
-	if got := harnessUserSettings(); got != "" {
-		t.Errorf("neither set: %q, want empty", got)
-	}
-}
-
-// TestBothPromptsWhenTheViewAndTheToolAreOn: the cluster-view prompt and the
-// delegate prompt are two different features that can both be on for the
-// same pod, and --append-system-prompt only accepts the flag once, so this
-// pins that the two get joined into a single value rather than the second
-// silently winning.
-func TestBothPromptsWhenTheViewAndTheToolAreOn(t *testing.T) {
-	t.Setenv("A2A_DELEGATE_TOOL", "")
-	t.Setenv(lib.EnvClusterView, "true")
-	t.Setenv("A2A_ALLOWED_TOOLS", "")
-	argv := harnessCommand()
-	var prompt string
-	for i, a := range argv {
-		if a == "--append-system-prompt" {
-			prompt = argv[i+1]
-		}
-	}
-	if !strings.Contains(prompt, "kubectl") || !strings.Contains(prompt, "delegate") {
-		t.Fatalf("prompt = %q", prompt)
-	}
-	if n := strings.Count(strings.Join(argv, " "), "--append-system-prompt"); n != 1 {
-		t.Fatalf("append-system-prompt given %d times", n)
-	}
-}
-
-// A session turn with no cluster view is told it has none and that the pod
-// holds no cluster credentials or tools to search, which is what kept a turn
-// that couldn't reach the cluster (a wake, once its delegate tool is off)
-// from rummaging its filesystem and narrating it into the answer. With the
-// view, the view's own prompt says what it has instead, and an AgentProfile's
-// pod, which reaches clusters its own way, isn't told it has none.
-func TestASessionWithNoClusterViewIsToldNotToSearchThePod(t *testing.T) {
-	for _, key := range []string{"A2A_ALLOWED_TOOLS", "A2A_HARNESS_CMD", "A2A_HARNESS_EXTRA_ARGS", lib.EnvProfileExecutor} {
-		t.Setenv(key, "")
-		_ = os.Unsetenv(key)
-	}
-	prompt := func() string {
-		argv := harnessCommand()
-		for i, arg := range argv {
-			if arg == "--append-system-prompt" && i+1 < len(argv) {
-				return argv[i+1]
+// TestTheHarnessArgvOverridesStillApply: A2A_HARNESS_PATH names the binary,
+// A2A_HARNESS_EXTRA_ARGS appends to the core-agent argv, and A2A_HARNESS_CMD
+// replaces it whole, on a session pod and a profile worker alike.
+func TestTheHarnessArgvOverridesStillApply(t *testing.T) {
+	keepActiveHarness(t)
+	activeHarness = coreAgentBuilder{}
+	t.Setenv("A2A_MODEL", "m")
+	for _, role := range []string{"", "true"} {
+		t.Setenv(lib.EnvProfileWorker, role)
+		dir := coreAgentPersonaDir(os.Getenv)
+		t.Setenv("A2A_HARNESS_CMD", "")
+		t.Setenv("A2A_HARNESS_PATH", "/opt/h")
+		t.Setenv("A2A_HARNESS_EXTRA_ARGS", "--a --b")
+		want := []string{"/opt/h", "--model", "m", "--persona-dir", dir, "--persona-required", "--a", "--b"}
+		for name, got := range map[string][]string{"session": harnessCommand(), "profile": profileHarnessCommand()} {
+			if !slices.Equal(got, want) {
+				t.Errorf("role %q %s: argv %q, want %q", role, name, got, want)
 			}
 		}
-		return ""
-	}
-	t.Setenv("A2A_DELEGATE_TOOL", "off") // the wake shape once its tool is off
-	t.Setenv(lib.EnvClusterView, "")
-	if p := prompt(); !strings.Contains(p, noClusterPrompt) || strings.Contains(p, delegatePrompt) {
-		t.Errorf("wake with no view: prompt = %q", p)
-	}
-	t.Setenv(lib.EnvClusterView, "true")
-	if p := prompt(); strings.Contains(p, noClusterPrompt) || !strings.Contains(p, clusterViewPrompt) {
-		t.Errorf("with the view: prompt = %q", p)
-	}
-	// A view pod whose override leaves Bash out still holds the shims, so
-	// it isn't told they're absent.
-	t.Setenv("A2A_ALLOWED_TOOLS", "Read,Grep")
-	if p := prompt(); strings.Contains(p, noClusterPrompt) || strings.Contains(p, clusterViewPrompt) {
-		t.Errorf("view on, override without Bash: prompt = %q", p)
-	}
-	t.Setenv("A2A_ALLOWED_TOOLS", "")
-	_ = os.Unsetenv("A2A_ALLOWED_TOOLS")
-	t.Setenv(lib.EnvClusterView, "")
-	t.Setenv(lib.EnvProfileExecutor, "true")
-	if p := prompt(); strings.Contains(p, noClusterPrompt) {
-		t.Errorf("an AgentProfile's pod was told it has no cluster access: prompt = %q", p)
+		t.Setenv("A2A_HARNESS_CMD", "stub one two")
+		if got := harnessCommand(); !slices.Equal(got, []string{"stub", "one", "two"}) {
+			t.Errorf("role %q: A2A_HARNESS_CMD argv %q, want it whole", role, got)
+		}
 	}
 }
 
-// A profile worker's base argv carries no tool, MCP or settings flags: the
-// persona's rendering supplies those for each task, and a second allowlist
-// here would leave the harness to choose between two.
-func TestAProfileWorkersBaseArgvLeavesToolsToThePersona(t *testing.T) {
-	t.Setenv("A2A_HARNESS_CMD", "")
-	argv := strings.Join(profileHarnessCommand(), " ")
-	for _, flag := range []string{"--allowedTools", "--disallowedTools", "--mcp-config", "--strict-mcp-config", "--setting-sources", "--append-system-prompt"} {
-		if strings.Contains(argv, flag) {
-			t.Errorf("the profile base argv carries %s: %s", flag, argv)
-		}
-	}
-	for _, want := range []string{"--print", "--output-format stream-json", "--input-format stream-json", "--model", "--max-turns"} {
-		if !strings.Contains(argv, want) {
-			t.Errorf("the profile base argv lacks %s: %s", want, argv)
-		}
+// TestACoreAgentPodHasNoUserSettingsToRemove: core-agent reads no settings
+// file, so a reused pod has none to remove before a turn, whatever HOME or
+// a stale Claude Code variable says.
+func TestACoreAgentPodHasNoUserSettingsToRemove(t *testing.T) {
+	keepActiveHarness(t)
+	activeHarness = coreAgentBuilder{}
+	t.Setenv("CLAUDE_CONFIG_DIR", "/home/node/.claude")
+	t.Setenv("HOME", "/home/x")
+	if got := harnessUserSettings(); got != "" {
+		t.Errorf("harnessUserSettings() = %q, want none", got)
 	}
 }
 
@@ -728,13 +443,6 @@ func TestAProfileWorkerKeepsTheDelegateSocketOnlyWhenItsProfileDelegates(t *test
 			if (got.DelegateSocket != "") != tc.want {
 				t.Fatalf("delegate socket = %q, want one: %v", got.DelegateSocket, tc.want)
 			}
-			d := workeradapter.ProfileDelegate("/self", got.DelegateSocket)
-			if (d.Command != "") != tc.want {
-				t.Fatalf("persona delegate server = %+v, want one: %v", d, tc.want)
-			}
-			if tc.want && (d.Tool != workeradapter.DelegateToolName || d.Env[workeradapter.EnvDelegateSocket] != got.DelegateSocket) {
-				t.Fatalf("persona delegate server = %+v", d)
-			}
 			if !reflect.DeepEqual(got.HarnessCommand, profileHarnessCommand()) || got.HarnessCommandNoDelegate != nil {
 				t.Errorf("profile mode argv = %q / %q", got.HarnessCommand, got.HarnessCommandNoDelegate)
 			}
@@ -753,24 +461,6 @@ func TestResetPathsTakeOnlyAbsoluteDirectories(t *testing.T) {
 	}
 	if got := resetPaths(""); len(got) != 0 {
 		t.Errorf("resetPaths(\"\") = %q, want none", got)
-	}
-}
-
-// For the default harness, Claude Code, harnessConfigDir is
-// $CLAUDE_CONFIG_DIR, else ~/.claude, else unknown.
-func TestHarnessConfigDir(t *testing.T) {
-	t.Setenv(claudeConfigDirEnv, "/cfg")
-	t.Setenv("HOME", "/home/u")
-	if got := harnessConfigDir(); got != "/cfg" {
-		t.Errorf("with %s set: %q", claudeConfigDirEnv, got)
-	}
-	t.Setenv(claudeConfigDirEnv, "")
-	if got := harnessConfigDir(); got != filepath.Join("/home/u", claudeDefaultConfigDir) {
-		t.Errorf("with HOME only: %q", got)
-	}
-	t.Setenv("HOME", "")
-	if got := harnessConfigDir(); got != "" {
-		t.Errorf("with neither: %q", got)
 	}
 }
 
@@ -831,7 +521,7 @@ func TestACoreAgentWorkerChecksItsOwnPersonaTree(t *testing.T) {
 	prev := activeHarness
 	t.Cleanup(func() { activeHarness = prev })
 	activeHarness = coreAgentBuilder{}
-	t.Setenv(claudeConfigDirEnv, "/cfg")
+	t.Setenv("CLAUDE_CONFIG_DIR", "/cfg")
 	t.Setenv("HOME", "/home/u")
 	t.Setenv(lib.EnvProfileWorker, "")
 	if got := harnessConfigDir(); got != coreAgentSessionPersonaDir {
@@ -852,8 +542,9 @@ func TestACoreAgentWorkerChecksItsOwnPersonaTree(t *testing.T) {
 }
 
 // The session check takes its scope from the active harness: a core-agent
-// rendering with a manifest over instructions.md passes, where Claude Code's
-// scope would refuse instructions.md as outside the files it covers.
+// rendering with a manifest over instructions.md passes, where a harness
+// whose scope covers no persona file (agy) refuses instructions.md as
+// outside the files it covers.
 func TestTheSessionCheckUsesTheActiveHarnessScope(t *testing.T) {
 	files := map[string][]byte{"instructions.md": []byte("persona\n")}
 	dir := t.TempDir()
@@ -867,68 +558,8 @@ func TestTheSessionCheckUsesTheActiveHarnessScope(t *testing.T) {
 	if err := checkSessionPersona(coreAgentBuilder{}, dir, log); err != nil {
 		t.Errorf("core-agent's scope: %v", err)
 	}
-	if err := checkSessionPersona(claudeBuilder{}, dir, log); err == nil {
-		t.Error("Claude Code's scope passed a manifest naming instructions.md")
-	}
-}
-
-// A session with the cluster view reads for itself, and that pulls an ask
-// that also needs a change toward reading first: the reads fan out to read
-// delegations and the change never reaches platform (#6859). The delegate
-// prompt says to hand such an ask over whole, in the turn it arrives, when
-// platform is listed and the person named no other agent; a fix only asked
-// for as a proposal stays in the reply. It rests that on the shorter path,
-// not on a wake turn being unable to delegate, which a later change makes
-// false (#6861). A pod without the delegate tool gets no such line, since it
-// has nothing to hand over with.
-func TestTheClusterViewSessionHandsAChangeRequiringAskToPlatformWhole(t *testing.T) {
-	for _, key := range []string{"A2A_ALLOWED_TOOLS", "A2A_HARNESS_CMD", "A2A_HARNESS_EXTRA_ARGS", "A2A_DELEGATE_TOOL", lib.EnvProfileExecutor} {
-		t.Setenv(key, "")
-		_ = os.Unsetenv(key)
-	}
-	prompt := func() string {
-		argv := harnessCommand()
-		for i, a := range argv {
-			if a == "--append-system-prompt" && i+1 < len(argv) {
-				return argv[i+1]
-			}
-		}
-		return ""
-	}
-	t.Setenv(lib.EnvClusterView, "true")
-	p := prompt()
-	if !strings.Contains(p, clusterViewPrompt) {
-		t.Fatalf("view-on session prompt lacks the view's own prompt, so this is not the case under test: %q", p)
-	}
-	for _, want := range []string{
-		"wants a change made",
-		"opened as a pull request",
-		"`platform` is listed",
-		"hand the whole ask to `platform` in the turn it arrives",
-		"with the reads it depends on",
-		"unless they named another agent",
-		"only asked to propose is not a change",
-	} {
-		if !strings.Contains(p, want) {
-			t.Errorf("view-on session prompt lacks %q: %q", want, p)
-		}
-	}
-	for _, never := range []string{"can't delegate again", "cannot delegate again", "only one delegation"} {
-		if strings.Contains(strings.ToLower(p), never) {
-			t.Errorf("view-on session prompt rests the handoff on %q, which re-delegation on a wake makes false: %q", never, p)
-		}
-	}
-	// Read-only asks keep the view's latency win: the read-it-yourself line stays.
-	if !strings.Contains(p, "answer yourself when you can") {
-		t.Errorf("view-on session prompt dropped the answer-yourself line: %q", p)
-	}
-	t.Setenv(lib.EnvDelegateTool, "off")
-	p = prompt()
-	if !strings.Contains(p, clusterViewPrompt) {
-		t.Fatalf("delegate-off view pod lost the view's prompt, so the check below would pass on nothing: %q", p)
-	}
-	if strings.Contains(p, "hand the whole ask") {
-		t.Errorf("a pod without the delegate tool is told to hand asks over: %q", p)
+	if err := checkSessionPersona(agyBuilder{}, dir, log); err == nil {
+		t.Error("agy's scope passed a manifest naming instructions.md")
 	}
 }
 
@@ -979,9 +610,11 @@ func TestAWarmSessionPodStartsWithNoTaskID(t *testing.T) {
 }
 
 // A session pod with a turn credential places its active-skill file beside
-// TurnCredentialFile (on the task-token tmpfs outside /scratch, so the model's
-// Write tool cannot spoof it). Without TurnCredentialFile no file is configured,
-// and profileModeConfig clears it so profile workers bind beside TaskTokenFile.
+// TurnCredentialFile (on the task-token tmpfs off /scratch; tool children share
+// the pod UID and inherit CREDENTIAL_PROXY_ACTIVE_SKILL_FILE, so spoofing is
+// possible and harmless because attribution is metrics-only). Without
+// TurnCredentialFile no file is configured, and profileModeConfig clears it so
+// profile workers bind beside TaskTokenFile.
 func TestSessionActiveSkillFileFollowsTurnCredential(t *testing.T) {
 	if got := sessionActiveSkillFile(""); got != "" {
 		t.Fatalf("empty TurnCredentialFile gave %q, want empty", got)

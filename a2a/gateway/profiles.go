@@ -44,6 +44,9 @@ const (
 	noticeProfileNoTarget    = "%s needs a target cluster (project, location and cluster)"
 	noticeProfileTakesNone   = "%s doesn't take a target cluster"
 	noticeProfileTier        = "%s doesn't run at tier %s"
+	// noticeProfileScriptsOnly refuses a model turn for a profile that runs
+	// scheduled scripts alone (spec.scriptsOnly, #5622).
+	noticeProfileScriptsOnly = "%s accepts scripts only: it runs scheduled helper scripts, not requests; ask another agent"
 	noticePinnedTier         = "cluster %s is pinned to %s, which doesn't allow tier %s"
 	noticeProfileAmbiguous   = "more than one agent profile is pinned to cluster %s"
 	noticeProfileNoGeneric   = "no agent profile serves cluster %s"
@@ -162,12 +165,13 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 		return g.mintCapability(ctx, taskID, addressee)
 	}
 	ref, err := capability.NewMinter(g.client.JetStream()).Mint(ctx, taskID, capability.Entry{
-		Tier:        route.Tier,
-		Scope:       route.Scope,
-		Profile:     route.Profile,
-		Delegate:    profileGrantDelegate,
-		Requester:   claims.Requester,
-		Interactive: claims.Interactive,
+		Tier:         route.Tier,
+		Scope:        route.Scope,
+		Profile:      route.Profile,
+		Delegate:     profileGrantDelegate,
+		Requester:    claims.Requester,
+		Interactive:  claims.Interactive,
+		ScheduledRun: claims.ScheduledRun,
 	})
 	if err != nil {
 		return nil, err
@@ -176,15 +180,16 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 }
 
 // submissionPayload is the submission's message: the text, for a profile
-// route with parameters or a change requested the taskParameters part
-// beside it, and any extra parts after (a session turn's delegateTargets).
+// route with parameters, a change requested or a turn cap the
+// taskParameters part beside it, and any extra parts after (a session
+// turn's delegateTargets).
 // A task addressed to platform or a session carries no taskParameters part:
 // the dispatcher is its only reader, and the entry keeps changeRequested for
 // the profile children such a task delegates.
 func submissionPayload(text, taskID, contextID string, route *profileRoute, changeRequested bool, extra ...lib.Part) ([]byte, error) {
 	parts := []lib.Part{{Kind: "text", Text: text}}
-	if route != nil && (len(route.Params) > 0 || changeRequested) {
-		params, err := lib.TaskParametersPart(lib.TaskParameters{Parameters: route.Params, ChangeRequested: changeRequested})
+	if route != nil && (len(route.Params) > 0 || changeRequested || route.MaxTurns > 0) {
+		params, err := lib.TaskParametersPart(lib.TaskParameters{Parameters: route.Params, ChangeRequested: changeRequested, MaxTurns: route.MaxTurns})
 		if err != nil {
 			return nil, err
 		}
@@ -308,6 +313,23 @@ func (d *profileDirectory) names() []string {
 	return out
 }
 
+// pinnedToForTurns is pinnedTo less the profiles whose card says
+// scriptsOnly (#5622): the profiles a task addressed to a yielding profile
+// may be handed to. A scriptsOnly profile pinned to a cluster runs its
+// scripts there and takes no model turn, so it neither takes the generic
+// agent's turns for that cluster nor makes them ambiguous. Its tiers still
+// bound the cluster's other profiles (checkPinnedTiers), as any pin's do.
+func (d *profileDirectory) pinnedToForTurns(t clusterTarget) []string {
+	var out []string
+	for _, name := range d.pinnedTo(t) {
+		if c, ok := d.lookup(name); ok && c.ScriptsOnly {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
 // pinnedTo is every profile pinned to t, in name order.
 func (d *profileDirectory) pinnedTo(t clusterTarget) []string {
 	if d == nil {
@@ -333,6 +355,23 @@ type profileRoute struct {
 	Kind    string
 	Params  map[string]string
 	Scope   capability.Scope
+	// MaxTurns is a trigger run's cap on its model turns (a schedule's
+	// spec.maxTurns), carried on the task's taskParameters part; zero is
+	// none. Only a trigger run sets it: a child task keeps its own
+	// profile's cap (#8121).
+	MaxTurns int32
+}
+
+// routeAuthors is the people a task is routed for, as its call site knows
+// them: delegateAuthors' three results for a turn and for a session's
+// delegation. The zero value is a task with no author of its own: a profile
+// parent's delegation, and a schedule's or a trigger's run. The route
+// functions carry it to resolveProfile, and no route rule reads it.
+type routeAuthors struct {
+	Authors []TaskRequester
+	// Unknown and Approximate are delegateAuthors' unknown and approximate.
+	Unknown     bool
+	Approximate bool
 }
 
 // errRefused carries a notice for the room.
@@ -366,7 +405,7 @@ func refused(format string, args ...any) error {
 //   - addressed to a profile that takes none, the task carries no target.
 //
 // Two profiles pinned to one cluster is refused rather than guessed between.
-func resolveProfile(dir *profileDirectory, addressee string, params map[string]string) (string, *clusterTarget, error) {
+func resolveProfile(dir *profileDirectory, addressee string, params map[string]string, _ routeAuthors) (string, *clusterTarget, error) {
 	if err := lib.ValidateTaskParameters(params); err != nil {
 		return "", nil, refused(noticeTargetParamsInvalid, err)
 	}
@@ -400,7 +439,7 @@ func resolveProfile(dir *profileDirectory, addressee string, params map[string]s
 		if !card.YieldToPinned {
 			return addressee, &target, nil
 		}
-		switch pinned := dir.pinnedTo(target); len(pinned) {
+		switch pinned := dir.pinnedToForTurns(target); len(pinned) {
 		case 0:
 			return addressee, &target, nil
 		case 1:
@@ -615,8 +654,8 @@ func fnmatchRegexp(pattern string) string {
 // A pinned profile addressed with no target gets its own cluster's three
 // parameters, so the submission names its target either way. A task with no
 // target is scoped to the install's namespace.
-func (g *Gateway) profileRouteFor(addressee string, params map[string]string, tier capability.Tier, kind string) (*profileRoute, error) {
-	return g.profileRouteWith(addressee, params, tier, kind, true)
+func (g *Gateway) profileRouteFor(addressee string, params map[string]string, tier capability.Tier, kind string, authors routeAuthors) (*profileRoute, error) {
+	return g.profileRouteWith(addressee, params, tier, kind, true, authors)
 }
 
 // profileRouteWith is profileRouteFor, with the target's install-scope check
@@ -625,8 +664,28 @@ func (g *Gateway) profileRouteFor(addressee string, params map[string]string, ti
 // profile whose cluster the parent's worker will choose: whether that cluster
 // is in scope is checked when the delegation arrives, through
 // profileRouteFor. Every route a task is minted on is checked.
-func (g *Gateway) profileRouteWith(addressee string, params map[string]string, tier capability.Tier, kind string, scopeChecked bool) (*profileRoute, error) {
-	profile, target, err := resolveProfile(g.profiles, addressee, params)
+func (g *Gateway) profileRouteWith(addressee string, params map[string]string, tier capability.Tier, kind string, scopeChecked bool, authors routeAuthors) (*profileRoute, error) {
+	return g.profileRouteRunning(addressee, params, tier, kind, scopeChecked, "", authors)
+}
+
+// scriptRouteFor is profileRouteFor for a schedule's run, which names the
+// script it runs, or "" for a run with a prompt: only a script run reaches a
+// profile whose card says scriptsOnly.
+func (g *Gateway) scriptRouteFor(addressee string, params map[string]string, tier capability.Tier, kind, script string, authors routeAuthors) (*profileRoute, error) {
+	return g.profileRouteRunning(addressee, params, tier, kind, true, script, authors)
+}
+
+// profileRouteRunning is profileRouteWith for a task that runs script, or a
+// model turn when script is "". Every route is resolved here, so a
+// scriptsOnly profile (AgentProfile spec.scriptsOnly, #5622) is refused a
+// chat turn, a delegation and a schedule run with a prompt alike, and a
+// delegating task's target list (profileDelegateTargets, which probes
+// through here) never offers it.
+func (g *Gateway) profileRouteRunning(addressee string, params map[string]string, tier capability.Tier, kind string, scopeChecked bool, script string, authors routeAuthors) (*profileRoute, error) {
+	if g.routeAuthorsHook != nil {
+		g.routeAuthorsHook(addressee, kind, authors)
+	}
+	profile, target, err := resolveProfile(g.profiles, addressee, params, authors)
 	if err != nil {
 		return nil, err
 	}
@@ -635,6 +694,9 @@ func (g *Gateway) profileRouteWith(addressee string, params map[string]string, t
 	// nothing to consume it until the never-started heal. A card with no
 	// tiers is from an operator that predates them, and isn't checked.
 	card, haveCard := g.profiles.lookup(profile)
+	if haveCard && card.ScriptsOnly && script == "" {
+		return nil, refused(noticeProfileScriptsOnly, profile)
+	}
 	if haveCard && len(card.Tiers) > 0 && !slices.Contains(card.Tiers, string(tier)) {
 		return nil, refused(noticeProfileTier, profile, tier)
 	}

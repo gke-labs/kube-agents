@@ -63,6 +63,64 @@ TEAMS_CONVERSATION_TYPE_TO_CHAT_TYPE = {
     "channel": "channel",
 }
 TEAMS_DEFAULT_CHAT_TYPE = "channel"
+# The sender's own tenant, where every user is allowed. An activity names the
+# conversation's tenant, not the sender's: a shared channel or a group chat of
+# the install's tenant can hold members of other tenants. With a tenant set
+# and every user allowed, the adapter asks the broker about the sender's
+# member record outside a personal chat, as the A2A gateway's Teams adapter
+# does (a2a/gateway/teams_tenant.go, whose values and notice these follow).
+#
+# A personal chat is with one person of the activity's tenant: no read there.
+# It is one the activity types as personal, in any letter case and with no
+# padding, and whose id has the personal form too: a channel's or a group
+# chat's id typed personal is read like any other (checksSenderTenant).
+TEAMS_PERSONAL_CONVERSATION_TYPE = "personal"
+TEAMS_PERSONAL_CONVERSATION_PREFIX = "a:"
+# Bot Framework's Get Conversation Member, the read the broker answers with
+# the member's ids and ``sameTenant``, never the tenant id. A channel thread
+# has no members of its own, so the channel is asked: the conversation id up
+# to the thread token, in any letter case (thread_token_index).
+TEAMS_MEMBER_ENDPOINT = "v3/conversations/{conversation}/members/{member}"
+TEAMS_MEMBER_METHOD = "GET"
+TEAMS_MEMBER_SAME_TENANT_KEY = "sameTenant"
+# The broker's passthrough route the read is posted to, the keys of the
+# envelope it takes, and the key its answer comes back under.
+TEAMS_RELAY_API_PATH = "/v1/chat/teams/api"
+TEAMS_ENVELOPE_SERVICE_URL_KEY = "serviceUrl"
+TEAMS_ENVELOPE_ENDPOINT_KEY = "endpoint"
+TEAMS_ENVELOPE_METHOD_KEY = "method"
+TEAMS_RELAY_RESPONSE_KEY = "response"
+TEAMS_THREAD_TOKEN = ";messageid="
+# Characters neither segment of the member path may hold (nor whitespace):
+# such a sender is refused with no call.
+TEAMS_MEMBER_PATH_REFUSED = "/?#%\\"
+# The read's bound, which the event loop waits on; past it the sender is refused.
+TEAMS_SENDER_TENANT_TIMEOUT_SECONDS = 5
+# How long an answer is served again without a read, counted from when the
+# read was sent, and how many answers are kept (the oldest out).
+TEAMS_SENDER_TENANT_TTL_SECONDS = 300
+TEAMS_SENDER_TENANT_CACHE_MAX = 2048
+# Senders remembered as told; cleared wholesale at the cap, which at worst
+# repeats a notice.
+TEAMS_FOREIGN_NOTICES_MAX = 2048
+# What a refused member of another organization is told, once per conversation
+# and sender. The id and entry sentences follow only for a sender with a
+# Microsoft Entra object id, the one the allowed-users exemption takes.
+TEAMS_FOREIGN_NOTICE_TEXT = (
+    "⛔ I only take asks from members of this organization, and your account "
+    "belongs to another one, so I can't answer you here."
+)
+TEAMS_FOREIGN_NOTICE_ID_TEXT = " Your user id is {user}."
+TEAMS_FOREIGN_NOTICE_ENTRY_TEXT = (
+    " To be admitted, ask an admin of this install to add it to its allowed Teams users."
+)
+# The logged cause when the notice's post failed and named none.
+TEAMS_FOREIGN_NOTICE_FAILED = "the post failed"
+# The notice's bound: the event loop waits on the post, so the post's relay
+# request carries this timeout in place of the minute a reply gets. Past it
+# the request ends, its worker thread with it, the post is logged as failed
+# and the loop takes the next activity; the sender stays counted as told.
+TEAMS_FOREIGN_NOTICE_TIMEOUT_SECONDS = 5
 # Pipe-table rendering: the cell border, the escaped pipe GFM keeps as content,
 # and the stand-in it is held as while a row is split.
 _TABLE_PIPE = "|"
@@ -74,6 +132,26 @@ _TABLE_PIPE_PLACEHOLDER = "\x00"
 # "#1040 | open" stays a row).
 _TABLE_BLOCK_STARTS = ("- ", "* ", "```")
 _TABLE_HEADING_RE = re.compile(r"^#{1,6} ")
+
+
+def thread_token_index(conversation: str) -> int:
+    """Where the thread suffix starts in ``conversation``, or -1 with none.
+
+    The token is matched in any letter case, as the gateway's
+    ``teamsThreadTokenIndex`` matches it. Each character of the id is lowered
+    on its own and compared in place, so the index counts the id's own
+    characters: an index into ``conversation.lower()`` is off after "İ"
+    (U+0130), which lowers to two characters. Of those two the first is the
+    one Go's one-to-one ``unicode.ToLower`` answers, so "İ" reads as "i".
+    """
+    width = len(TEAMS_THREAD_TOKEN)
+    for start in range(len(conversation) - width + 1):
+        if all(
+            conversation[start + offset].lower()[:1] == TEAMS_THREAD_TOKEN[offset]
+            for offset in range(width)
+        ):
+            return start
+    return -1
 
 
 def default_service_url() -> str:
@@ -762,6 +840,13 @@ def _build_teams_adapter_and_sender(
             # without a serviceUrl, and the global default URL does not render
             # a typing indicator for a regionally hosted chat (live, 2026-11-12).
             self._service_urls: dict[str, str] = {}
+            # (conversation, member) -> (same tenant, when the read was sent):
+            # each sender's last answered member read (_sender_tenant_refused).
+            self._sender_tenants: dict[tuple[str, str], tuple[bool, float]] = {}
+            # The (conversation, member) pairs already told they are refused.
+            self._foreign_noticed: set[tuple[str, str]] = set()
+            # The clock the answers' age is counted on.
+            self._now: Callable[[], float] = time.monotonic
 
         def set_handler(
             self, handler: Callable[[str, str, dict[str, Any]], Any]
@@ -795,6 +880,7 @@ def _build_teams_adapter_and_sender(
             *,
             content: str | None = None,
             thread_id: str | None = None,
+            request_timeout: float = TEAMS_RELAY_REQUEST_TIMEOUT_SECONDS,
             **kwargs: Any,
         ) -> Any:
             del kwargs
@@ -846,6 +932,7 @@ def _build_teams_adapter_and_sender(
                             "method": "POST",
                             "payload": payload,
                         },
+                        timeout=request_timeout,
                     )
                 except (TeamsRelayError, urllib.error.URLError, OSError, ValueError) as error:
                     # A broker refusal arrives as TeamsRelayError with the cause
@@ -927,6 +1014,135 @@ def _build_teams_adapter_and_sender(
             """Teams channel ids end in ``@thread.<suffix>``; the rest are chats."""
             chat_type = "channel" if "@thread" in str(chat_id) else "dm"
             return {"name": str(chat_id), "type": chat_type, "chat_id": str(chat_id)}
+
+        def _checks_sender_tenant(
+            self, conv_id: str, conversation_type: str, sender_aad_id: str | None
+        ) -> bool:
+            """Whether the sender's own tenant is read.
+
+            A tenant is set, every user is allowed, the conversation is not a
+            personal chat, and the allowed-users list does not name the
+            sender's Microsoft Entra object id: a listed object id is the
+            install's own word for that person, of whatever tenant. A
+            personal chat is one the activity types as personal, in any
+            letter case, and whose id has the personal form too.
+            """
+            if not self.configured_tenant_id or not self.allow_all_users:
+                return False
+            if conversation_type.casefold() == TEAMS_PERSONAL_CONVERSATION_TYPE and conv_id.startswith(
+                TEAMS_PERSONAL_CONVERSATION_PREFIX
+            ):
+                return False
+            return not (sender_aad_id and sender_aad_id.lower() in self.allowed_users)
+
+        async def _read_sender_tenant(self, service_url: str, conversation: str, member: str) -> bool:
+            """Ask the broker whether ``member``'s record names the install's tenant.
+
+            One GET through the passthrough, given up at
+            ``TEAMS_SENDER_TENANT_TIMEOUT_SECONDS``. Raises on anything but an
+            answer that carries the flag, so the caller refuses.
+            """
+            for segment in (conversation, member):
+                if not segment or any(c in TEAMS_MEMBER_PATH_REFUSED or c.isspace() for c in segment):
+                    raise ValueError("the sender's id cannot be put on the member path")
+            raw = await asyncio.wait_for(
+                asyncio.to_thread(
+                    request,
+                    TEAMS_RELAY_API_PATH,
+                    {
+                        TEAMS_ENVELOPE_SERVICE_URL_KEY: service_url,
+                        TEAMS_ENVELOPE_ENDPOINT_KEY: TEAMS_MEMBER_ENDPOINT.format(
+                            conversation=conversation, member=member
+                        ),
+                        TEAMS_ENVELOPE_METHOD_KEY: TEAMS_MEMBER_METHOD,
+                    },
+                    timeout=TEAMS_SENDER_TENANT_TIMEOUT_SECONDS,
+                ),
+                TEAMS_SENDER_TENANT_TIMEOUT_SECONDS,
+            )
+            answer = raw.get(TEAMS_RELAY_RESPONSE_KEY) if isinstance(raw, dict) else None
+            same = answer.get(TEAMS_MEMBER_SAME_TENANT_KEY) if isinstance(answer, dict) else None
+            if not isinstance(same, bool):
+                raise ValueError("the relay's member answer carries no tenant flag")
+            return same
+
+        async def _sender_tenant_refused(
+            self,
+            conv_id: str,
+            conversation_type: str,
+            sender_id: str,
+            sender_aad_id: str | None,
+            service_url: str,
+        ) -> bool:
+            """Whether the sender is refused for their tenant.
+
+            A sender whose member record names the install's tenant passes.
+            One whose record names another gets no turn and is told once per
+            conversation. One whose record cannot be read, or names no tenant,
+            gets no turn and no notice, and is logged (fail closed). An answer
+            is kept for ``TEAMS_SENDER_TENANT_TTL_SECONDS``; a failed read is
+            never kept.
+            """
+            if not self._checks_sender_tenant(conv_id, conversation_type, sender_aad_id):
+                return False
+            member = sender_id or sender_aad_id or ""
+            shown = sender_aad_id or member
+            # A channel thread has no members of its own: the channel is asked,
+            # and its threads share the answer and the notice.
+            cut = thread_token_index(conv_id)
+            key = (conv_id if cut < 0 else conv_id[:cut], member)
+            kept = self._sender_tenants.get(key)
+            if kept is not None and self._now() - kept[1] < TEAMS_SENDER_TENANT_TTL_SECONDS:
+                same = kept[0]
+            else:
+                sent = self._now()
+                try:
+                    same = await self._read_sender_tenant(service_url, key[0], member)
+                except Exception as error:
+                    LOGGER.warning(
+                        "Refusing a Teams sender whose member record could not be read: "
+                        "user=%s conversation=%s error=%r",
+                        shown,
+                        conv_id,
+                        error,
+                    )
+                    return True
+                if key not in self._sender_tenants and len(self._sender_tenants) >= TEAMS_SENDER_TENANT_CACHE_MAX:
+                    self._sender_tenants.pop(next(iter(self._sender_tenants)))
+                self._sender_tenants[key] = (same, sent)
+            if same:
+                return False
+            LOGGER.info(
+                "Ignoring a Teams sender from another tenant: user=%s conversation=%s", shown, conv_id
+            )
+            if key in self._foreign_noticed:
+                return True
+            if len(self._foreign_noticed) >= TEAMS_FOREIGN_NOTICES_MAX:
+                self._foreign_noticed.clear()
+            # Counted as told before the post: a failed post is logged, not retried.
+            self._foreign_noticed.add(key)
+            text = TEAMS_FOREIGN_NOTICE_TEXT
+            if sender_aad_id:
+                text += TEAMS_FOREIGN_NOTICE_ID_TEXT.format(user=sender_aad_id) + TEAMS_FOREIGN_NOTICE_ENTRY_TEXT
+            try:
+                result = await self.send(
+                    conv_id,
+                    text,
+                    metadata={"serviceUrl": service_url},
+                    request_timeout=TEAMS_FOREIGN_NOTICE_TIMEOUT_SECONDS,
+                )
+                failure = None if result.success else result.error or TEAMS_FOREIGN_NOTICE_FAILED
+            except Exception as error:
+                failure = repr(error)
+            if failure is not None:
+                LOGGER.warning(
+                    "Could not tell another tenant's Teams member why they are refused: "
+                    "user=%s conversation=%s error=%s",
+                    shown,
+                    conv_id,
+                    failure,
+                )
+            return True
 
         async def _process_activity(self, activity: dict[str, Any]) -> None:
             if not isinstance(activity, dict):
@@ -1022,7 +1238,20 @@ def _build_teams_adapter_and_sender(
                 LOGGER.warning("Dropping Teams activity without conversation.id")
                 return
 
-            # 3. Handle message text & dispatch
+            # 3. The sender's own tenant, where every user is allowed
+            if await self._sender_tenant_refused(
+                conv_id,
+                # As sent: the gateway folds the type's case and trims nothing.
+                str(conv.get("conversationType") or ""),
+                sender_id,
+                sender_aad_id,
+                # The read and the notice go where the conversation's activities
+                # come from: this activity's URL, else the one remembered for it.
+                raw_service_url or self._service_urls.get(conv_id) or service_url,
+            ):
+                return
+
+            # 4. Handle message text & dispatch
             text = strip_bot_mentions(raw_text or "", activity)
             activity_id = str(activity.get("id") or "").strip()
 

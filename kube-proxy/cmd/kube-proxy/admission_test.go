@@ -217,7 +217,7 @@ func TestServerAdmitsOnlyTheGatesWorkersForTheProfileAudience(t *testing.T) {
 	args := serverArgs(upstream.URL, api.URL)
 
 	build := func(getenv func(string) string) http.Handler {
-		opts, err := options(nil, getenv, logger)
+		opts, _, err := options(nil, getenv, logger)
 		if err != nil {
 			t.Fatalf("options: %v", err)
 		}
@@ -330,7 +330,7 @@ func TestStartupErrorNamesTheGatesVariables(t *testing.T) {
 			for name, value := range tc.env {
 				t.Setenv(name, value)
 			}
-			opts, err := options(nil, gateOn, logger)
+			opts, _, err := options(nil, gateOn, logger)
 			if err != nil {
 				t.Fatalf("options: %v", err)
 			}
@@ -349,7 +349,7 @@ func TestStartupErrorNamesTheGatesVariables(t *testing.T) {
 			}
 
 			// The same flags and environment start with the gate off.
-			stock, err := options(nil, envOf(nil), logger)
+			stock, _, err := options(nil, envOf(nil), logger)
 			if err != nil {
 				t.Fatalf("options: %v", err)
 			}
@@ -360,7 +360,7 @@ func TestStartupErrorNamesTheGatesVariables(t *testing.T) {
 	}
 
 	// Errors that are not about the gate's workers are the server's own, gate on or off.
-	opts, err := options(nil, gateOn, logger)
+	opts, _, err := options(nil, gateOn, logger)
 	if err != nil {
 		t.Fatalf("options: %v", err)
 	}
@@ -393,7 +393,7 @@ func TestProfileAudienceCallersAreTheGatedWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts, err := options(nil, envOf(map[string]string{
+	opts, _, err := options(nil, envOf(map[string]string{
 		taskgate.IdentitiesEnv:      testIdentityMap,
 		taskgate.SigningKeysEnv:     pub,
 		taskgate.ProfileAudienceEnv: testAudience,

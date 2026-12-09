@@ -324,7 +324,9 @@ WORKFLOW_FILE = ".github/workflows/flaky-check-notify.yml"
 # `Validate PR Title`, which a title edit legitimately turns green without a
 # commit, and `UX Evidence`, which a body edit does; `Security Scanning`, whose advisory database moves between attempts,
 # so a green re-run there is the database changing rather than the check
-# flaking; and the `pull_request_target` automations (`Risk Classification`,
+# flaking; `Image Vulnerability Scan`, a report on registries and the
+# vulnerability data of the day that gates nothing and shows a failure of
+# those in its summary; and the `pull_request_target` automations (`Risk Classification`,
 # `Hold Unresolved Threads`, `Merge Gate`, `Auto Enqueue`), which are not checks
 # on the tree at all; and `Scale Lane`, a measurement lane that downloads a
 # control plane and seeds a cluster, gates nothing, and reports a red of its
@@ -336,6 +338,7 @@ WORKFLOW_FILE = ".github/workflows/flaky-check-notify.yml"
 WATCHED_WORKFLOWS = (
     "A2A Module Tests",
     "Actionlint",
+    "Bus nats-server Version Tests",
     "CodeQL",
     "Conformance",
     "Docker Build",
@@ -345,6 +348,7 @@ WATCHED_WORKFLOWS = (
     "GHES Proxy Tests",
     "Installer Cross-OS Validation Matrix",
     "Installer tests on bash 3.2",
+    "License Check",
     "Operator Tests",
     "Prettier Check",
     "Python Unit Tests",
@@ -576,7 +580,7 @@ def keys(failed_jobs):
     attempt as the others: a leg that died downloading is not the same flake as
     the leg that failed a test. One exception: a job with no matrix suffix that
     names no test drops out when a matrix leg of the same name failed. That is
-    a join over its legs, such as `Run Python Unit Tests` over its `(shard k/3)`
+    a join over its legs, such as `Run Python Unit Tests` over its `(shard k/n)`
     shards, failing because a shard did; its log names no test, and filing it
     would open an issue per failed join step on every shard failure. A failure
     of the join's own, such as a coverage download, beside a failed shard drops
@@ -585,7 +589,9 @@ def keys(failed_jobs):
     and so does a matrix leg that names no test beside one that does. When one
     attempt names more containers than MAX_CONTAINERS_PER_ATTEMPT the failure
     is the jobs', not the tests', and every job files under its name with the
-    ids it named.
+    ids it named -- except the join, which drops out beside its failed legs on
+    this side of the cap as on the other: sixty classes red in a shard fail the
+    join for the same reason one class does.
     """
 
     with_ids = [job for job in failed_jobs if job["test_ids"]]
@@ -593,18 +599,20 @@ def keys(failed_jobs):
     ids = all_test_ids(with_ids)
     containers = sorted({container(test_id) for test_id in ids})
     found = {}
+    failed_legs = {MATRIX_SUFFIX.sub("", job["name"]) for job in failed_jobs if MATRIX_SUFFIX.search(job["name"])}
+    # Before the cap is read, not under one side of it: past the cap every
+    # job files by name, and the join would be one of them.
+    joins = [
+        job for job in without if not MATRIX_SUFFIX.search(job["name"]) and job["name"] in failed_legs
+    ]
     if len(containers) > MAX_CONTAINERS_PER_ATTEMPT:
         without = failed_jobs
     else:
         for key in containers:
             found[key] = [test_id for test_id in ids if container(test_id) == key]
-        failed_legs = {
-            MATRIX_SUFFIX.sub("", job["name"]) for job in failed_jobs if MATRIX_SUFFIX.search(job["name"])
-        }
-        without = [
-            job for job in without if MATRIX_SUFFIX.search(job["name"]) or job["name"] not in failed_legs
-        ]
     for job in without:
+        if any(job is join for join in joins):
+            continue
         for key in job_keys(job):
             found[key] = sorted(set(found.get(key, [])) | set(job["test_ids"]))
     return found

@@ -71,6 +71,7 @@ from __future__ import annotations
 import functools
 import importlib.util
 import json
+import logging
 import os
 import sys
 import threading
@@ -516,6 +517,74 @@ def apply_operator_rules(text: str) -> str:
         return text
     redacted, _counts = _redactor_module().AuditRedactor.apply_rules(text, rules)
     return redacted
+
+
+#: Marks the redactor ``install_wrapped_token_pass`` composed, so a second
+#: install is a no-op.
+WRAPPED_TOKENS_INSTALLED_MARKER = "_kube_agents_wrapped_tokens_installed"
+
+
+def install_wrapped_token_pass(
+    upstream: Callable[..., str],
+    enabled: Callable[[], bool],
+    vault_scrub: Callable[[str], str],
+    split_tokens: Callable[[str, bool], str] | None = None,
+) -> Callable[..., str]:
+    """Return ``upstream`` with the shared module's wrapped-token pass run first (#8484).
+
+    Upstream's redactor masks a token's head and keeps the rest of a token a
+    tool wrapped past a line break (``xoxb-S...PED-`` then the rest in the
+    clear). ``AuditRedactor._redact_wrapped_tokens`` takes such a value whole,
+    under the rule the gateway and the credential broker follow (#8296). It has
+    to run before upstream: once upstream has rewritten the head, the pass
+    can't find it. It runs exactly when upstream masks, ``force=True`` or the
+    profile's ``security.redact_secrets`` on (``enabled``, upstream's own
+    switch), so the opt-out means what it meant.
+
+    ``vault_scrub`` (upstream's ``redact_registered_vault_values``) runs before
+    the pass. Upstream scrubs a registered vault value by exact match, ahead of
+    everything else; a value the pass rewrote part of would no longer match,
+    and the rest of it would go out in the clear.
+
+    ``split_tokens`` (upstream's ``_mask_control_split_tokens``, with the mask
+    upstream would pick for the call: ``file_read`` is the second argument)
+    runs next, ahead of the pass. Upstream joins a token whose body a line
+    break splits when no line of it matches a pattern alone, and masks the
+    whole span; on a token wrapped over three lines whose first line is too
+    short to match, the pass, run first, would take the first two lines and
+    leave upstream nothing to join, so the third went out. Upstream's join
+    first leaves the pass only the wraps upstream doesn't join.
+
+    Called by the trailer on ``agent/redact.py`` before ``install_operator_rules``,
+    and unconditionally: the wrapped rest of a token is redacted like its head,
+    whether or not an operator rule file is projected. When the shared module
+    can't be loaded, the warning names it and ``upstream`` comes back as it was.
+    """
+    if getattr(upstream, WRAPPED_TOKENS_INSTALLED_MARKER, False):
+        return upstream
+    try:
+        wrapped = _redactor_module().AuditRedactor._redact_wrapped_tokens
+    except Exception as error:  # noqa: BLE001 - a missing module must not stop the import
+        logging.getLogger(__name__).warning(
+            "kube-agents: wrapped-token redaction is off: cannot load the shared redactor module "
+            "(%s, or %s): %s",
+            DEFAULT_REDACTOR_MODULE,
+            REDACTOR_MODULE_ENV,
+            error,
+        )
+        return upstream
+
+    @functools.wraps(upstream)
+    def redact(text: str, *args, **kwargs) -> str:
+        if isinstance(text, str) and "\n" in text and (kwargs.get("force") or enabled()):
+            text = vault_scrub(text)
+            if split_tokens is not None:
+                text = split_tokens(text, bool(kwargs.get("file_read")))
+            text = wrapped(text)
+        return upstream(text, *args, **kwargs)
+
+    setattr(redact, WRAPPED_TOKENS_INSTALLED_MARKER, True)
+    return redact
 
 
 def install_operator_rules(upstream: Callable[..., str]) -> Callable[..., str]:

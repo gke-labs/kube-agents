@@ -26,10 +26,10 @@ The reply has to carry both facts (:attr:`Planted.fact1`, :attr:`Planted.fact2`)
 :func:`parse` refuses a case whose reply already states a fact, or whose
 report doesn't hold both, so the answer can come only from the report.
 
-This differs from :mod:`relayed_report`. There a turn of the conversation's
-own delegates a card, and on the session front door the session is woken with
-the card's result, so the session already holds the facts before any reply.
-Here nothing in the conversation produced the report.
+A report a turn of the conversation's own produced (a card it delegated) would
+not isolate the attachment: on the session front door the session is woken
+with the card's result, so it holds the facts before any reply. Here nothing in
+the conversation produced the report.
 
 The harness drives it through :class:`PlantTransport`; the one today is the
 inject door (``harness._InjectPlantTransport``), whose eval-only route plants a
@@ -49,7 +49,7 @@ both):
 - :data:`PLANTED_ENTRY`, ``completed``, once the door planted the report and
   answered with its root.
 - :data:`REPLY_ENTRY`, ``completed`` when the reply's answer carries both facts
-  (matched as :func:`relayed_report.carries` matches one), ``error`` otherwise.
+  (matched as :func:`carries` matches one), ``error`` otherwise.
   A reply missing a fact is graded: the path ran and the answer did not use it.
 
 Nothing here imports ``devops_bench`` at module scope.
@@ -57,10 +57,9 @@ Nothing here imports ``devops_bench`` at module scope.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
-
-from kube_agents_bench.relayed_report import carries
 
 if TYPE_CHECKING:
     from devops_bench.agents import AgentResult
@@ -74,6 +73,7 @@ __all__ = [
     "PlantUnavailable",
     "Planted",
     "PlantedTurn",
+    "carries",
     "is_reply_under_planted_report",
     "parse",
     "run",
@@ -87,6 +87,28 @@ _FIELDS = ("report", "reply", "fact1", "fact2")
 #: The trajectory entries the run writes.
 PLANTED_ENTRY = "harness_report_planted"
 REPLY_ENTRY = "harness_planted_reply"
+
+# Emphasis marks at a token's edge only: an underscore inside an identifier
+# (``gke_proj_np-7``, ``node_pool``) is part of it, not Markdown.
+_EMPHASIS = re.compile(r"(?<!\w)[*_`]+|[*_`]+(?!\w)")
+_SPACE = re.compile(r"\s+")
+
+
+def _normalize(text: str) -> str:
+    return _SPACE.sub(" ", _EMPHASIS.sub("", text)).strip().casefold()
+
+
+def carries(answer: str, fact: str) -> bool:
+    """Whether ``answer`` states ``fact``: with case, Markdown emphasis (at a
+    token's edge; an underscore inside a word is kept) and whitespace runs
+    aside, as ``report_contains`` matches a required phrase,
+    and as a whole token: no letter, digit or underscore runs on from
+    either end, so ``42`` is not in ``420`` nor ``np-quartz-7`` in
+    ``np-quartz-70``."""
+    want = _normalize(fact)
+    if not want:
+        return False
+    return re.search(rf"(?<!\w){re.escape(want)}(?!\w)", _normalize(answer)) is not None
 
 
 class PlantUnavailable(RuntimeError):
@@ -118,7 +140,7 @@ class PlantedTurn:
     answer: str
     #: Set when the reply errored before the door started a task (a budget
     #: below the gateway's floor, a non-numeric setting): the run's own error,
-    #: graded as it stands, as :mod:`relayed_report` grades its opening.
+    #: graded as it stands.
     ended: str = ""
 
 
@@ -148,8 +170,7 @@ class PlantTransport(Protocol):
 def is_reply_under_planted_report(prompt: str) -> bool:
     """Whether ``prompt``'s first line starts with :data:`DIRECTIVE`. A near miss
     (fields glued onto the directive's line) is one here too, so :func:`parse`
-    refuses it rather than the ask reaching the agent as text, as
-    :func:`relayed_report.is_reply_under_relayed_report` does."""
+    refuses it rather than the ask reaching the agent as text."""
     return prompt.strip().partition("\n")[0].startswith(DIRECTIVE)
 
 

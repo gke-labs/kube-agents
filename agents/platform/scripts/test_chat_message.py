@@ -178,10 +178,55 @@ class NextStepTest(unittest.TestCase):
         chat = cm.answer_message("Two ways.\n\n1. **Raise it**\n2. **Roll back**\n\nWhich do you want?\n\n[next: raise it]")
         self.assertEqual(chat["choices"], [{"text": "Raise it"}, {"text": "Roll back"}])
 
-    def test_a_command_word_step_is_no_button_and_no_text(self):
-        self.assertEqual(cm.answer_message("Running.\n\n[next: stop]"), {"schema": cm.SCHEMA, "headline": "Running."})
+    def test_a_command_word_step_is_no_button_and_is_not_said(self):
+        # Saying it would invite the typed command its button was refused to prevent.
+        for step in ("stop", "delegate [redacted] to seeded-a"):
+            with self.subTest(step=step):
+                self.assertEqual(cm.answer_message(f"Running.\n\n[next: {step}]"),
+                                 {"schema": cm.SCHEMA, "headline": "Running."})
 
-    def test_a_refused_step_is_not_laid_out_as_text(self):
+    def test_a_step_the_scrub_redacted_is_said_in_words_not_shown_as_its_line(self):
+        case = _case("answer-says-a-refused-step")
+        chat = cm.answer_message(case["input"]["markdown"])
+        self.assertEqual(chat, case["expected"][0]["chat"])
+        self.assertNotIn("choices", chat)
+        self.assertTrue(chat["detail"].endswith("\n\nNext step: rotate [redacted]"))
+        self.assertEqual(cm.answer_message("The key leaked.\n\nRotate it today.\n\n[next: rotate [redacted]]")["detail"],
+                         "Rotate it today.\n\nNext step: rotate [redacted]")
+
+    def test_a_step_too_long_for_a_button_is_said_in_words(self):
+        label = "upgrade plan for seeded-c, then the same plan for seeded-a and for seeded-b after it"
+        self.assertGreater(len(label), cm._presenter.BUTTON_TEXT_MAX)
+        chat = cm.answer_message(f"seeded-c is behind.\n\n[next: {label}]")
+        self.assertNotIn("choices", chat)
+        self.assertEqual(chat["detail"], f"Next step: {label}")
+
+    def test_a_step_with_a_link_or_a_mention_is_not_said(self):
+        for step in ("ask <@U123> about it", "open <https://x.example|x>", "open [the runbook](https://x.example/r)",
+                     "[link](https://x.example/?q=1)"):
+            with self.subTest(step=step):
+                self.assertEqual(cm.answer_message(f"Up.\n\n[next: {step}]"), {"schema": cm.SCHEMA, "headline": "Up."})
+
+    def test_options_win_over_a_refused_step_too(self):
+        chat = cm.answer_message("Two ways.\n\n1. **Raise it**\n2. **Roll back**\n\nWhich do you want?\n\n[next: stop]")
+        self.assertNotIn("Next step", str(chat))
+
+    def test_a_step_of_only_a_redacted_value_is_not_said(self):
+        self.assertEqual(cm.answer_message("Up.\n\n[next: [redacted]]"), {"schema": cm.SCHEMA, "headline": "Up."})
+
+    def test_a_refused_step_that_takes_the_rest_past_the_fold_cap_posts_as_text(self):
+        step = "rotate [redacted] " + "and restart it " * 6
+        body = "x" * (cm.FOLD_TEXT_MAX - 5)
+        self.assertIsNotNone(cm.answer_message(f"Behind.\n\n{body}"))
+        self.assertIsNone(cm.answer_message(f"Behind.\n\n{body}\n\n[next: {step}]"))
+
+    def test_a_refused_step_past_the_detail_cap_goes_in_the_fold_with_the_rest(self):
+        long = "It restarts. " * (cm.DETAIL_MAX // 10)
+        chat = cm.answer_message(f"Behind. {long}\n\n[next: rotate [redacted]]")
+        self.assertNotIn("detail", chat)
+        self.assertTrue(chat["fold"]["text"].endswith("Next step: rotate [redacted]"))
+
+    def test_a_second_step_line_is_not_laid_out_at_all(self):
         chat = cm.answer_message("seeded-c is behind.\n\n[next: a]\n[next: b]")
         self.assertNotIn("choices", chat)
         self.assertNotIn("[next:", str(chat))

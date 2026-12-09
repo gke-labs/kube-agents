@@ -74,14 +74,15 @@ jobs:
   # of its attempts (the two download steps below say why there are two),
   # and the bench harness job, which are the things that should.
   #
-  # The sweep runs as three shards on three runners (`test-shard`), and `test`
-  # joins their coverage and carries the required check's name. On one runner
-  # the sweep took about 18 minutes, most of every merge-queue build, while its
-  # longest single file takes five; three shards of the heavy-first order come
-  # out at about six minutes each. The Makefile's PYTHON_TEST_SHARD says how a
-  # shard picks its files.
+  # The sweep runs as five shards on five runners (`test-shard`), and `test`
+  # joins their coverage and carries the required check's name. On three
+  # runners the slowest shard's sweep took 10 to 14 minutes on 2026-12-04,
+  # while the longest single file takes about five; five shards of about equal
+  # time come out near that file's length, and a sixth gains nothing until the
+  # file is shorter. The Makefile's PYTHON_TEST_SHARD says how a shard picks
+  # its files.
   test-shard:
-    name: Run Python Unit Tests (shard ${{ matrix.shard }}/3)
+    name: Run Python Unit Tests (shard ${{ matrix.shard }}/5)
     # Pinned, not ubuntu-latest: on 2026-10-26 ubuntu-latest moved to 26.04,
     # where hack/ci-env.sh's `tail -c` byte caps let more than the cap
     # through and bash names a piped script's frame "bash" rather than
@@ -94,7 +95,7 @@ jobs:
       # the others, whose verdicts and coverage the join below still needs.
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5]
 
     # No pull-requests: write here, deliberately. This job runs the pull
     # request's own Makefile and tests, and on a fork PR the token is
@@ -220,13 +221,13 @@ jobs:
       # did, which for the required check would mean reporting success on a
       # red suite.
       #
-      # PYTHON_TEST_SHARD: this job's third of the sweep. Its coverage and its
+      # PYTHON_TEST_SHARD: this job's fifth of the sweep. Its coverage and its
       # list of failing files go to the join in `test` below. Set in the
       # environment, not on make's command line: a command-line value also
       # travels in MAKEFLAGS into every make the tests start.
       - name: Run Python unit tests under coverage
         env:
-          PYTHON_TEST_SHARD: ${{ matrix.shard }}/3
+          PYTHON_TEST_SHARD: ${{ matrix.shard }}/5
         run: make coverage COVERAGE_SKIP_GO=1 COVERAGE_STRICT=1
 
       # !cancelled() rather than success(): a shard with a red file still
@@ -254,7 +255,7 @@ jobs:
           # the passed shards' data as well as the re-run shard's.
           retention-days: 7
 
-  # The required `Run Python Unit Tests` check: joins the three shards'
+  # The required `Run Python Unit Tests` check: joins the five shards'
   # coverage into one coverage.xml and one total, and holds COVERAGE_STRICT
   # over every shard's failing files. `always()` rather than the default
   # `success()` or `!cancelled()`: a red shard, or a run cancelled while the
@@ -356,7 +357,7 @@ jobs:
       # target also fails when a shard's directory, data or failing-file list
       # is missing, so a shard that wrote nothing reads as red, not green.
       - name: Join the shards' coverage
-        run: make coverage-merge COVERAGE_SHARD_COUNT=3 COVERAGE_STRICT=1
+        run: make coverage-merge COVERAGE_SHARD_COUNT=5 COVERAGE_STRICT=1
 
       # !cancelled() rather than success(): COVERAGE_STRICT makes the step
       # above fail on a red suite, and a red pull request still wants its
@@ -371,7 +372,7 @@ jobs:
       # requirements-test.txt, so the patterns must not depend on which of the
       # two an upstream release uses.
       #
-      # The same six paths are omitted in .coveragerc, so the diff number and
+      # The same five paths are omitted in .coveragerc, so the diff number and
       # the repository total in the comment are computed over one file set --
       # otherwise a PR adding uncovered lines under an excluded path reads
       # 100% on the diff while dragging down a total the floor is blind to.
@@ -392,7 +393,6 @@ jobs:
               "*deploy/docker/patches/verify_*.py" \
               "*deploy/docker/patches/kanban*.py" \
               "*deploy/docker/patches/cron*.py" \
-              "*deploy/docker/patches/channel_directory_threads*.py" \
               "*deploy/docker/patches/slack_code_emphasis*.py" \
               "*examples/*"
 
@@ -447,7 +447,9 @@ jobs:
   # on; `.agent-python-version` is the Python inside the image built from
   # deploy/docker/Dockerfile, which inherits it from the upstream Hermes base,
   # and it is where agents/platform/scripts, deploy/shared and the agent plugins
-  # actually execute. Until the two agree, a suite that passes on one and not
+  # actually execute -- in the agent pod. The credential broker runs the same
+  # scripts in the credential-proxy image, on the python base's interpreter and
+  # its own pinned packages, which neither sweep here uses. Until the two agree, a suite that passes on one and not
   # the other is a bug this job exists to show. It is plain `make test-python`,
   # no coverage: the number comes from the job above, and measuring it twice
   # would say nothing new. Not a required check, so a red here does not hold a
@@ -527,11 +529,14 @@ jobs:
   # unittest discovery `make test-python` uses -- it sat outside every glob and
   # had never once run in CI. Installing bench/ resolves devops-bench from the
   # git SHA pinned in bench/pyproject.toml. The required join above needs this
-  # job, so a red here holds the merge.
+  # job, so a red here holds the merge. In one process its runs on main took
+  # 12-15 minutes in December 2026, so 15 minutes cancelled it on busy runners
+  # (#8111). `make test-bench` now spreads the suite over the runner's cores
+  # with pytest-xdist; the 25 stays until main's runs show what that takes.
   bench-tests:
     name: Run Bench Harness Tests
     runs-on: ubuntu-24.04 # pinned, as the test-shard job above says
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout code

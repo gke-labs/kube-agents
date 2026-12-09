@@ -584,7 +584,7 @@ func TestAMessageActionsClickIsAnsweredWithItsDialogOnceTheInstallHasIt(t *testi
 	if answer.Task.Type != "continue" || v.Title != "Ask about this message" || v.Height != "small" || v.Width != "small" ||
 		v.Card.ContentType != "application/vnd.microsoft.card.adaptive" || v.Card.Content.Type != "AdaptiveCard" ||
 		len(v.Card.Content.Body) != 1 || v.Card.Content.Body[0].Type != "TextBlock" ||
-		v.Card.Content.Body[0].Text != "Sent. You can close this." {
+		v.Card.Content.Body[0].Text != "Received. If Kage can answer, it replies in this conversation. If it can't, it may message you directly. You can close this." {
 		t.Fatalf("answer = %+v", answer)
 	}
 	if got := rec.Header().Get("Content-Type"); got != "application/json" {

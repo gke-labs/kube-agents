@@ -50,6 +50,9 @@ func newRouteStore(t *testing.T, status int) *routeStore {
 // bridge makes, counting route and origin writes.
 func (s *routeStore) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answeredNoBoard(w, r) {
+			return
+		}
 		if r.Method == http.MethodGet {
 			// The pushed-report lookup (incident.go) reads the same store;
 			// this one holds no report and counts route writes alone.

@@ -122,11 +122,12 @@ type Authority struct {
 }
 
 // AuthorityRunClaims is the authority block's runClaims object: the claims
-// under the keys the grant spells them with. The gateway mints requester and
-// interactive; scheduledRun waits for the user schedule's fire path.
+// under the keys the grant spells them with: requester and interactive for a
+// human turn, requester and scheduledRun for a user schedule's run (#5624).
 type AuthorityRunClaims struct {
-	Requester   *capability.Requester `json:"requester,omitempty"`
-	Interactive bool                  `json:"interactive,omitempty"`
+	Requester    *capability.Requester    `json:"requester,omitempty"`
+	Interactive  bool                     `json:"interactive,omitempty"`
+	ScheduledRun *capability.ScheduledRun `json:"scheduledRun,omitempty"`
 }
 
 // Render marshals the block for one envelope. A nil ref renders `grants: null`,

@@ -45,9 +45,26 @@
 # Without KUBE_PROXY_URL, a broker URL sends kubectl to the broker (a profile
 # worker the operator has not routed through kube-proxy), and with neither
 # kubectl runs as installed.
+#
+# Wherever this wrapper runs the kubectl in this image (every path but the broker's),
+# it first names the image's preferences file in KUBERC (KUBERC_FILE below, from
+# deploy/sandbox/kubectl-kuberc.yaml). kubectl 1.36 prints no Events for a describe
+# that matches more than one object unless --show-events is given, and the file's
+# one entry defaults `describe` to --show-events=true. The file is root-owned and
+# holds no other default and no alias. The variable is set here on every call, so a
+# KUBERC the caller exported, or a ~/.kube/kuberc the caller wrote, is not read.
+# KUBECTL_KUBERC is unset beside it: kubectl reads no preferences at all when that
+# is false, and it looks there before it looks at KUBERC, so a caller's export of
+# it would turn the default off for every later call.
+# --kuberc on the command line is not refused here: kubectl takes the flag ahead of
+# the variable, as it did before this file existed. A caller here already chooses
+# every flag on its own command line, and the cluster credential is held at
+# kube-proxy. The broker's path is not touched: the credential proxy refuses
+# --kuberc and runs its own kubectl with KUBECTL_KUBERC=false.
 
 readonly REAL_KUBECTL=/usr/local/libexec/kubectl
 readonly CLIENT=/opt/credential-proxy/libexec/credential-proxy-exec
+readonly KUBERC_FILE=/usr/local/share/kube-agents/kubectl-kuberc.yaml
 
 # Whether kubectl-admit.py would pass this argv through uncharged (exit 0), read as its
 # parse() reads it: a verb other than get or describe, a named object, --raw, a watch or a
@@ -185,6 +202,9 @@ all_fast() {
 }
 
 if [ -n "${KUBE_PROXY_URL:-}" ]; then
+  # Before any path below: each one runs kubectl, directly or under the admission.
+  export KUBERC="$KUBERC_FILE"
+  unset KUBECTL_KUBERC
   case " $* " in
   *" --context"*)
     /usr/local/libexec/kubectl-context-registered "$@" 2>/dev/null || PYTHONDONTWRITEBYTECODE=1 python3 -I "$CLIENT" --ensure-kubectl-context "$@" 2>/dev/null || true
@@ -233,4 +253,6 @@ fi
 if [ -n "${CREDENTIAL_PROXY_URL:-}" ] || [ -n "${CREDENTIAL_PROXY_EXEC_URL:-}" ]; then
   exec "$CLIENT" kubectl "$@"
 fi
+export KUBERC="$KUBERC_FILE"
+unset KUBECTL_KUBERC
 exec "$REAL_KUBECTL" "$@"

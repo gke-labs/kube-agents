@@ -55,3 +55,53 @@ func TestTheGatewayGetsTheSessionPodsResources(t *testing.T) {
 		}
 	}
 }
+
+// A fleet-tier install (KUBEAGENTS_KUBECTL_COST_TIER=fleet in
+// spec.deployment.env) gets the higher memory limit default, so its session
+// pods admit the cluster-wide lists that tier charges (#6988); its request
+// and the other tiers keep theirs, and an override still wins.
+func TestAFleetTierInstallsSessionPodsGetTheFleetMemoryLimit(t *testing.T) {
+	limitFor := func(tier string, override *corev1.ResourceRequirements) (request, limit string) {
+		t.Helper()
+		agent := a2aTestAgent()
+		if agent.Spec.Deployment == nil {
+			agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{}
+		}
+		if tier != "" {
+			agent.Spec.Deployment.Env = append(agent.Spec.Deployment.Env, corev1.EnvVar{Name: envKubectlCostTier, Value: tier})
+		}
+		if override != nil {
+			if agent.Spec.Harness == nil {
+				agent.Spec.Harness = &agentv1alpha1.HarnessSpec{}
+			}
+			agent.Spec.Harness.Tuning = &agentv1alpha1.TuningSpec{SessionResources: override}
+		}
+		for _, e := range buildA2AGatewayDeployment(agent).Spec.Template.Spec.Containers[0].Env {
+			switch e.Name {
+			case "A2A_SESSION_MEMORY_REQUEST":
+				request = e.Value
+			case "A2A_SESSION_MEMORY_LIMIT":
+				limit = e.Value
+			}
+		}
+		return request, limit
+	}
+	for _, c := range []struct {
+		name, tier     string
+		override       *corev1.ResourceRequirements
+		request, limit string
+	}{
+		{"fleet", "fleet", nil, agentv1alpha1.DefaultSessionMemoryRequest, agentv1alpha1.DefaultSessionMemoryLimitFleet},
+		{"fleet as written by hand", " Fleet ", nil, agentv1alpha1.DefaultSessionMemoryRequest, agentv1alpha1.DefaultSessionMemoryLimitFleet},
+		{"default tier named", "default", nil, agentv1alpha1.DefaultSessionMemoryRequest, agentv1alpha1.DefaultSessionMemoryLimit},
+		{"no tier", "", nil, agentv1alpha1.DefaultSessionMemoryRequest, agentv1alpha1.DefaultSessionMemoryLimit},
+		{"fleet with a limit override", "fleet", &corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("3Gi")},
+		}, agentv1alpha1.DefaultSessionMemoryRequest, "3Gi"},
+	} {
+		request, limit := limitFor(c.tier, c.override)
+		if request != c.request || limit != c.limit {
+			t.Errorf("%s: session memory %s/%s, want %s/%s", c.name, request, limit, c.request, c.limit)
+		}
+	}
+}

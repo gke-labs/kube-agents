@@ -8,7 +8,7 @@ It answers `connection_status`, `read_topics` and `inspect_pr`, the turn tools `
 
 The server runs by default beside the console server:
 
-- `<agent>-a2a-mcp`: a Deployment running `/mcp` from the `a2a-console` image, and a ClusterIP Service on port 8089;
+- `<agent>-a2a-mcp`: a Deployment running `/mcp` from the `a2a-tools` image, and a ClusterIP Service on port 8089;
 - `<agent>-a2a-mcp-netpol`: deny-all ingress on that pod, so the only way in is `kubectl port-forward`;
 - `<agent>-a2a-mcp-token`: the bearer token callers present, minted once by the operator.
 
@@ -112,7 +112,7 @@ Two known limits:
 
 ## Card reports and poll_events
 
-On the Hermes bridge's `api` executor, a console or MCP turn that files Kanban cards holds the turn open while its cards run (`waitForKanbanCards`), streams card `subtask` steps (`steps` artifact) and `progress` updates in turn, and folds settled card results directly into the task's `result` artifact, clearing `cardsFiled` so no `handoff` artifact or `cardsPending: true` result flag is emitted when the cards settle in turn. When a turn instead ends with unsettled cards (under the `cli` executor, when a card is still open at turn exit), the card's report arrives on the conversation as a `notify` frame on `chat.console.<token>.out`, naming the task whose turn filed the card in `replyTo`. A delegation chain's terminal result is posted there too, as a `result` frame; the server doesn't keep those, since the chain's tasks hold the result and `send_message` and `task_control` read it there. A turn in progress reads one flag off its own result frame, below.
+On the Hermes bridge's `api` executor, a console or MCP turn that files Kanban cards holds the turn open while its cards run (`waitForKanbanCards`), streams card `subtask` steps (`steps` artifact) and `progress` updates in turn, and folds settled card results directly into the task's `result` artifact, clearing `cardsFiled` so no `handoff` artifact or `cardsPending: true` result flag is emitted when the cards settle in turn. When a turn instead ends with unsettled cards (a card still open at turn exit), the card's report arrives on the conversation as a `notify` frame on `chat.console.<token>.out`, naming the task whose turn filed the card in `replyTo`. A delegation chain's terminal result is posted there too, as a `result` frame; the server doesn't keep those, since the chain's tasks hold the result and `send_message` and `task_control` read it there. A turn in progress reads one flag off its own result frame, below.
 
 The server listens to every conversation it knows: every name in its table, and every token a caller has used. A conversation no name holds keeps its listener for an hour after its last use or report; that's checked when a listener is added, so one can stay longer. A conversation whose name is deleted while nothing is kept for it stops being listened to at once, unless a turn on it is still gathering. Listeners are capped at 1024: past that the least recently active goes, one without a name first, but a named conversation's listener can go too. It's listened to again the next time it's used, and frames posted in between are lost.
 

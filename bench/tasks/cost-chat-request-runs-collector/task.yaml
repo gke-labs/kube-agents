@@ -66,6 +66,14 @@ owner: Fuxiao-Gao
 fixtures:
   - idle-nodepool
 
+# Platform door only, for now (gke-labs/kube-agents#8138). It grades filing a
+# Kanban card (kanban_create), which the session front door never does: it
+# delegates through the gateway's child tasks instead, so the case would read
+# red there whatever the session did. Set aside on the session door until its
+# session-door twin, which grades the same duty as a delegation, is on the
+# roster.
+requires_route: platform
+
 verification_spec:
   # The request reached a specialist: the front door holds no infrastructure
   # tools, and without a card the worker checks below would error, not fail.
