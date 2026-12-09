@@ -2665,8 +2665,10 @@ profiles:
   # The helpers profile (#5622): runs the install's deterministic helper
   # scripts as script-run tasks, each one script from the profile's allowlist,
   # with no model turn (`agents/helpers/persona` grants no tools). It ships
-  # with an empty allowlist, so it runs nothing yet. Off until the first
-  # helper schedule runs on it.
+  # with an empty allowlist, so it runs nothing yet. It always sets
+  # scriptsOnly (not a value), so the gateway refuses a prompt task on it.
+  # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
+  # helm upgrade doesn't. Off until the first helper schedule runs on it.
   helpers:
     enabled: false
     description: >-

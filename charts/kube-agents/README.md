@@ -1881,8 +1881,13 @@ set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes` and leeway-watch's thresholds), all
 optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
-at. Nothing yet holds it to script runs: a prompt task sent to it gets a model
-turn with no tools.
+at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
+prompt task on it (a chat turn, a delegation, a schedule's prompt run).
+Enabling it needs this chart's `AgentProfile` CRD. `helm upgrade` doesn't apply
+`crds/`, so on an install whose CRD predates `scriptsOnly`, `helm upgrade` and
+`helm install` fail at render until you apply them (`upgrade.sh` does).
+`helm template` can't read the installed CRD, so a tool that renders with it
+gets no such check: apply `crds/` first there too.
 
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
