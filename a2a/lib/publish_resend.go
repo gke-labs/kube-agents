@@ -166,9 +166,9 @@ type publishAttemptFunc func(ctx context.Context, js jetstream.JetStream) (*jets
 // for the worker adapter):
 //
 //   - only on a connected connection, the first attempt included, and never
-//     on a timer while disconnected, so no attempt adds a copy to nats.go's
-//     reconnect buffer, which every publisher on the connection shares, and
-//     no buffered copy is doubled by a resend when the buffer is flushed;
+//     on a timer while disconnected, so attempts stay out of nats.go's
+//     reconnect buffer, which every publisher on the connection shares,
+//     except for one whose connection drops between the check and the write;
 //   - once per renewed connection after an ack is lost;
 //   - with the same message id every time, so the stream keeps one copy and
 //     acks a resend as a duplicate;
@@ -179,11 +179,13 @@ type publishAttemptFunc func(ctx context.Context, js jetstream.JetStream) (*jets
 //   - through the client's current connection on each attempt, so a
 //     connection that closed and was rebuilt is retried on its successor.
 //
-// The whole of it runs inside publishResendLimit or the caller's deadline,
-// whichever is sooner, and each attempt of a caller with no deadline inside
-// publishAttemptTimeout. A connection that never comes back within it ends the
-// publish with an error naming the limit, and nothing was left in the
-// reconnect buffer to arrive later. A duplicate ack after a resend is this
+// The whole of it, waits for a connection included, runs inside
+// publishResendLimit or the caller's deadline, whichever is sooner, and each
+// attempt of a caller with no deadline inside publishAttemptTimeout. A
+// connection that never comes back within it ends the publish with an error
+// naming the limit, and no attempt was made for the reconnect buffer to hold.
+// (A connection that drops between the connected check and an attempt's
+// write can take that one copy into the buffer, as a single publish could.) A duplicate ack after a resend is this
 // call's own earlier attempt landing.
 func (c *Client) publishResending(ctx context.Context, subject string, opts publishOptions, publish publishAttemptFunc) (*jetstream.PubAck, error) {
 	if !opts.resend {
@@ -208,6 +210,9 @@ func (c *Client) publishResending(ctx context.Context, subject string, opts publ
 	for attempt := 1; ; attempt++ {
 		if err := c.awaitPublishable(ctx, c.Connected); err != nil {
 			if errors.Is(err, errClientClosing) {
+				if last != nil {
+					return nil, fmt.Errorf("%w (%w)", last, err)
+				}
 				return nil, fmt.Errorf("publish %s: %w", subject, err)
 			}
 			return nil, c.limitEnded(subject, last, err)
@@ -257,6 +262,12 @@ func (c *Client) publishResending(ctx context.Context, subject string, opts publ
 // (ctxErr) between attempts: last, what the last attempt met, with ctxErr,
 // or, when no attempt was made, that there was no connection to make one on.
 func (c *Client) limitEnded(subject string, last, ctxErr error) error {
+	if errors.Is(ctxErr, context.Canceled) {
+		if last == nil {
+			return fmt.Errorf("publish %s: canceled while waiting for a connection: %w", subject, ctxErr)
+		}
+		return fmt.Errorf("%w (canceled before the stream acked a resend: %w)", last, ctxErr)
+	}
 	if last == nil {
 		return fmt.Errorf("publish %s: no connection to publish on within the publish limit (%s, or the caller's deadline if sooner): %w", subject, publishResendLimit, ctxErr)
 	}

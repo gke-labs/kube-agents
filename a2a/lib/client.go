@@ -637,7 +637,8 @@ func (c *Client) conn() (*nats.Conn, jetstream.JetStream) {
 
 // Publish validates env, enforces the server's max message size client-side
 // (assertion 8 — the alternative is a silent drop at the server), and
-// publishes to subject with the envelopeId as the JetStream dedup id.
+// publishes to subject with the envelopeId as the JetStream dedup id. opts
+// are as for PublishAck: with none, one attempt.
 func (c *Client) Publish(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) error {
 	_, err := c.PublishSeq(ctx, subject, env, opts...)
 	return err
@@ -651,7 +652,7 @@ func (c *Client) Publish(ctx context.Context, subject string, env *Envelope, opt
 // silently answer with a steer. A duplicate publish (same envelopeId inside
 // the dedup window) returns the ORIGINAL message's sequence with no second
 // copy stored, so a retried submission names the same message rather than a
-// sequence that does not exist.
+// sequence that does not exist. opts are as for PublishAck.
 func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) (uint64, error) {
 	seq, _, err := c.PublishAck(ctx, subject, env, opts...)
 	return seq, err
@@ -665,7 +666,7 @@ func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope, 
 // that id first: the dispatcher's six-token terminal draws its id at random
 // for that reason (#6883).
 //
-// Without options PublishAck is one attempt, as before. With WithResend, a
+// Without options PublishAck is one attempt. With WithResend, a
 // publish whose ack is lost is sent again under the same envelopeId
 // (publishResending): once per renewed connection, or after a short pause
 // when the stream answers that the first copy is still being replicated. No
@@ -677,10 +678,13 @@ func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope, 
 // stream (#6883).
 //
 // A resending publish is bounded by the caller's deadline or
-// publishResendLimit (60s), whichever is sooner; without a caller deadline
-// each attempt gets jetstream's 5s default, as before. An attempt is only
-// made on a connected connection, so a publish that ends unsent has left
-// nothing in the reconnect buffer to arrive later.
+// publishResendLimit (60s), whichever is sooner, and that bound includes any
+// wait for a connection: a publish with no caller deadline can wait up to
+// 60s for one, where a single attempt failed after about 5s. Each attempt of
+// such a publish gets jetstream's 5s default. An attempt begins
+// only on a connected connection, so nothing is put in the reconnect buffer
+// on purpose; a connection that drops between that check and the write can
+// still take one copy into it, as a single publish always could.
 func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) (uint64, bool, error) {
 	var o publishOptions
 	for _, opt := range opts {

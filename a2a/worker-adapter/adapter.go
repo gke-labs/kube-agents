@@ -2324,7 +2324,7 @@ func (a *adapter) publishArtifactParts(ctx context.Context, name string, parts [
 	if err != nil {
 		return err
 	}
-	return a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env, lib.WithResend())
+	return a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
 }
 
 // publishArtifactPartsAcked is publishArtifactParts for an update the task
@@ -2546,7 +2546,7 @@ func (a *adapter) publishWorking(ctx context.Context, text string) error {
 	if err != nil {
 		return fmt.Errorf("envelope: %w", err)
 	}
-	return a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env, lib.WithResend())
+	return a.c.Publish(ctx, lib.TaskEventsSubject(a.cfg.Addressee(), a.taskID), env)
 }
 
 // truncateRunes cuts on a rune boundary. The steer echo is user text and may

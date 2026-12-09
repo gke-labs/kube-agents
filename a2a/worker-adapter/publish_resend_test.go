@@ -597,7 +597,7 @@ func TestAPublishWhoseBudgetEndsSaysWhatItMet(t *testing.T) {
 		if !strings.Contains(err.Error(), ackLostToRenewal) || !errors.Is(err, context.Canceled) {
 			t.Fatalf("publish returned %v after %s, want the ack lost to a renewed connection and the budget's end", err, took)
 		}
-		if want := "publish " + subject + ": " + ackLostToRenewal + " (the publish limit ended before the stream acked a resend: context canceled)"; err.Error() != want {
+		if want := "publish " + subject + ": " + ackLostToRenewal + " (canceled before the stream acked a resend: context canceled)"; err.Error() != want {
 			t.Fatalf("publish returned %q, want %q", err, want)
 		}
 		if got := proxy.Pubs.Load(); got != 1 {
@@ -628,7 +628,7 @@ func TestAPublishWhoseBudgetEndsSaysWhatItMet(t *testing.T) {
 		if !errors.Is(err, nats.ErrConnectionClosed) || !errors.Is(err, context.Canceled) {
 			t.Fatalf("publish returned %v after %s, want the closed connection and the budget's end", err, took)
 		}
-		if !strings.Contains(err.Error(), "the publish limit ended before the stream acked a resend") {
+		if !strings.Contains(err.Error(), "canceled before the stream acked a resend") {
 			t.Fatalf("publish returned %q, want it to say the budget ended before a resend was acked", err)
 		}
 		if took >= resendWithin {

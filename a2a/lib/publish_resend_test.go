@@ -183,6 +183,11 @@ func TestAPublishOnAClientShutDownEndsAtOnce(t *testing.T) {
 		done <- err
 	}()
 	time.Sleep(5 * lib.PublishConnPoll) // the publish is waiting for a connection
+	select {
+	case err := <-done:
+		t.Fatalf("publish returned %v before the client shut down, want it waiting for a connection", err)
+	default:
+	}
 	c.Close()
 
 	select {
@@ -341,5 +346,26 @@ func TestAnUnansweredPublishWithNoDeadlineEndsAtTheAttemptTimeout(t *testing.T) 
 	}
 	if got := proxy.Pubs.Load(); got != 1 {
 		t.Fatalf("the client published %d times, want 1", got)
+	}
+}
+
+// A caller that cancels a publish waiting for a connection gets an error that
+// says it was canceled, not that a limit ran out.
+func TestAPublishCanceledWhileWaitingSaysSo(t *testing.T) {
+	busURL := busproxy.StartBus(t)
+	proxy, proxyURL := busproxy.Start(t, busURL)
+	c := resendClient(t, proxyURL)
+	subject, env := submission(t, "resend-mole", "task-resend-canceled")
+	drop(t, proxy, c)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(5*lib.PublishConnPoll, cancel)
+	_, _, err := c.PublishAck(ctx, subject, env, lib.WithResend())
+
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "canceled while waiting for a connection") {
+		t.Fatalf("publish returned %v, want that it was canceled while waiting for a connection", err)
+	}
+	if got := proxy.Pubs.Load(); got != 0 {
+		t.Fatalf("the client published %d times, want 0", got)
 	}
 }
