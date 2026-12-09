@@ -246,7 +246,8 @@ jobs:
       PROFILE: smoke
       # saturation.sh reads this variable for where it writes, so the
       # artifact step uploads the directory the script wrote into. Gitignored;
-      # it holds the JSON, the table and one proxy log per cell.
+      # it holds the JSON, the table and one proxy log per cell, and the
+      # `-rows.jsonl` file when no record was built.
       SATURATION_OUT_DIR: tests/scale/kwok/results
 
     steps:
@@ -318,15 +319,24 @@ jobs:
             --summary-out "${RUNNER_TEMP}/seed.json"
 
       # Prints its table and appends it to the job summary itself.
+      # `exec`: believed, and not verified, that a cancelled or timed-out job
+      # signals only the step's shell and not its children; as that shell the
+      # script would get the signal and write the record and the table for
+      # the cells that finished. Without it, or if that is wrong, the rows
+      # file is still uploaded.
       - name: Sweep the proxy's in-flight cap
         env:
           SATURATION_SWEEP: ${{ steps.sweep.outputs.sweep }}
           SATURATION_MEMORY_LIMIT_MODE: ${{ steps.sweep.outputs.limit_mode }}
-        run: ./tests/scale/kwok/saturation.sh "$CLUSTER_NAME" "$PROFILE"
+        run: exec ./tests/scale/kwok/saturation.sh "$CLUSTER_NAME" "$PROFILE"
 
       # always(): a sweep that stopped half way still leaves the proxy logs
-      # of the cells it ran, which are what explains the stop. An artifact of
-      # its own, not the baseline's: the two jobs do not share a directory.
+      # of the cells it ran, which are what explains the stop, and their rows:
+      # in the record and the table when the script reached its exit trap (a
+      # signal, or a cell that could not be measured), else, for a run killed
+      # outright or a record that did not build, in the rows file it appends
+      # to after every cell. An artifact of its own, not the baseline's: the
+      # two jobs do not share a directory.
       - name: Upload the sweep
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
