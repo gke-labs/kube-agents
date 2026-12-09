@@ -261,6 +261,24 @@ func TestHeldStepTailBoundsAHeldRunOfStepLines(t *testing.T) {
 	}
 }
 
+// A whole step line holds its tail only up to heldStepTailMax too: neither
+// a step line followed by a long run of blank space nor a step line longer
+// than the cap is held and joined to every later delta.
+func TestHeldStepTailBoundsAHeldWholeStepLine(t *testing.T) {
+	for name, text := range map[string]string{
+		"blank space after it": "Up.\n[next: a]\n" + strings.Repeat("\n", heldStepTailMax),
+		"a long label":         "Up.\n[next: " + strings.Repeat("x", heldStepTailMax) + "]",
+	} {
+		head, tail := heldStepTail(text)
+		if head+tail != text {
+			t.Fatalf("%s: heldStepTail loses text", name)
+		}
+		if len(tail) > heldStepTailMax {
+			t.Errorf("%s: tail of %d bytes, want at most %d", name, len(tail), heldStepTailMax)
+		}
+	}
+}
+
 // withNote puts a note above a declared step's line, which has to stay last,
 // and after the answer when it declares none.
 func TestWithNote(t *testing.T) {

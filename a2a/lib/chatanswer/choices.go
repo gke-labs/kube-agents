@@ -40,6 +40,15 @@ const (
 	clauseMask = '\x00'
 	// buttonTextMax is the presenter's BUTTON_TEXT_MAX.
 	buttonTextMax = 75
+	// heldStepTailMax is the longest tail heldStepTail holds, in bytes. A
+	// step line the presenter takes has a label of at most buttonTextMax runes,
+	// so this leaves room for a longer one that still comes off as a step, and
+	// it bounds the rescan of a line that never closes: the caller joins the
+	// tail to each new piece and scans it again, so an unbounded tail made a run
+	// of small deltas cost time quadratic in the line's length. A longer open
+	// line goes out as text, and if it later closes as a step line, progress
+	// shows it in two parts; a label that long is no button anyway (nextStep).
+	heldStepTailMax = 1024
 	// optionsMin and optionsMax are slack_moments' OPTIONS_MIN and
 	// OPTIONS_MAX (BUTTONS_PER_ROW).
 	optionsMin = 2
@@ -710,7 +719,7 @@ func heldStepTail(text string) (string, string) {
 	// can end on as well; an open one is open only while its line is.
 	body := strings.TrimRightFunc(text, isPySpace)
 	cut := strings.LastIndexByte(body, '\n') + 1
-	if body[cut:] != "" && stepShaped(body[cut:]) {
+	if len(text)-cut <= heldStepTailMax && body[cut:] != "" && stepShaped(body[cut:]) {
 		cut = stepLinesAbove(text, cut)
 		return text[:cut], text[cut:]
 	}
@@ -728,16 +737,6 @@ func heldStepTail(text string) (string, string) {
 	}
 	return text, ""
 }
-
-// heldStepTailMax is the longest open line heldStepTail holds, in bytes. A
-// step line the presenter takes has a label of at most buttonTextMax runes,
-// so this leaves room for a longer one that still comes off as a step, and
-// it bounds the rescan of a line that never closes: the caller joins the
-// tail to each new piece and scans it again, so an unbounded tail made a run
-// of small deltas cost time quadratic in the line's length. A longer open
-// line goes out as text, and if it later closes as a step line, progress
-// shows it in two parts; a label that long is no button anyway (nextStep).
-const heldStepTailMax = 1024
 
 // stepLinesAbove moves cut, the start of a held line, back over any whole
 // step lines and blank lines directly above it, so they're held with it.
