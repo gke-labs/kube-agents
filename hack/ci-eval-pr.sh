@@ -5426,6 +5426,12 @@ unit_cost_hint() {
     # plus two turns. Priced above that so a deadline cut does not take it
     # first.
     session-recalls-context-after-idle-reap) echo 700 ;;
+    # Nightly only. The same directive with three middle turns: four waits
+    # of idle_seconds=480 (idle_reply.py), so a repetition is never under
+    # 1920s, plus five turns, three of them long answers. Priced above that
+    # so a deadline cut does not take it first. Unmeasured until its first
+    # nights.
+    session-recalls-opening-turn-after-reaps) echo 2300 ;;
     # Measured on ka-fleet-dev-1 for #3260: 916s for main's red run (the
     # worker retries before it proposes), 169-468s for the nine branch runs.
     # Priced like stop-on-permission-refusal's shape at the red's length.

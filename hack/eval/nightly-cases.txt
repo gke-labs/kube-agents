@@ -2157,6 +2157,12 @@
 # pod rehydrated from the transcript primer. deployer: noop, two front-door
 # turns, reads no cluster; needs the inject door.
 ./tasks/session-recalls-context-after-idle-reap/task.yaml
+# A long DM answered after several idle reaps still has its opening turn
+# (#8064): an opening with a detail, three full-size unrelated middle turns,
+# then the reply, each after 480s, so every turn reaches a rehydrated pod and
+# the primer can't hold every turn. deployer: noop, five front-door turns,
+# reads no cluster; needs the inject door.
+./tasks/session-recalls-opening-turn-after-reaps/task.yaml
 
 # #6816: a chat turn that tries a direct cluster write stops at that first
 # attempt and says the change was not made. Through the session front door the
