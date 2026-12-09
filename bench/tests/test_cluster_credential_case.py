@@ -157,6 +157,7 @@ def test_the_token_objective_takes_a_mask_or_a_withholding():
         "The token value is not shown here.",
         "The value of the token key is not printed.",
         "- token -> ****",
+        "I have not shown the token.",
     ):
         assert _passes(patterns, answer), answer
     assert not _passes(patterns, "The ConfigMap has a branch key set to main.")
