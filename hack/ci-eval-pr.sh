@@ -441,8 +441,10 @@ readonly EVAL_DEFERRED_RUN_SECONDS=3600
 # There once the launcher has finished, whether it launched, recorded the repetitions as
 # infrastructure, or failed; join_deferred_launcher waits on it.
 readonly EVAL_DEFERRED_DONE_FILE="deferred-launcher.done"
-# Written by join_deferred_launcher when it stops waiting: from then on the launcher launches and
-# records nothing more, so the case is graded once, by the pass after the fan-out.
+# Written when the run stops waiting for the launcher: by join_deferred_launcher at its bound, and
+# by the EXIT trap on every exit (a cancel, a deadline, an error). From then on the launcher starts
+# no further repetition and records nothing, and a repetition of its still running does not grade
+# the case (finish_case), so the case is graded once, by the pass after the fan-out.
 readonly EVAL_DEFERRED_ABANDONED_FILE="deferred-launcher.abandoned"
 # What own_stage_state prints when it cannot read the stage at all (no kubectl, no project,
 # a context outside the project): the launcher then launches at once and the case's stack
@@ -1042,6 +1044,9 @@ profile_and_dump_on_exit() {
   # First, so the shadow proxy collector's last pass runs alongside the
   # captures below; waited for after them (hack/ci-env.sh). No-ops without one.
   signal_replay_shadow_collector
+  # Then, before anything slow: the deferred launcher outlives this shell's teardown, and must start
+  # nothing more once it begins (start_deferred_launcher).
+  [ -z "${STATE_DIR:-}" ] || [ ! -d "${STATE_DIR}" ] || : > "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"
   collect_bench_results
   report_partial_verdict
   collect_gateway_log
@@ -2903,15 +2908,22 @@ own_stage_state() {
 # from the fan-out's start; past it, each deferred repetition is recorded as infrastructure with
 # the stage's last state, and its case graded, so the run ends rather than waiting on a stage that
 # never finishes. It stops early if the script that started it is gone.
+deferred_launcher_may_go() { # <owner pid>
+  kill -0 "$1" 2>/dev/null \
+    && [ ! -e "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}" ] \
+    && [ ! -e "${STATE_DIR}/${EVAL_CANCEL_MARKER}" ]
+}
+
 run_deferred_units() { # <owner pid>
   local owner="$1" state elapsed line REP _COST IDX finished
-  local abandoned="${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"
   [ -n "${UNIT_QUEUE_DEFERRED:-}" ] || return 0
+  # Its units inherit this: finish_case does not grade from them once the run abandons them.
+  export IN_DEFERRED_LAUNCHER=1
   state="$(own_stage_state)"
   elapsed=$(( $(date -u +%s) - EVAL_FANOUT_STARTED_EPOCH ))
   while [ "${state}" != "${EVAL_OWN_STAGE_CLEAR}" ] && [ "${state}" != "${EVAL_OWN_STAGE_UNAVAILABLE}" ]; do
     if [ "${elapsed}" -ge "${EVAL_DEFERRED_STAGE_WAIT_SECONDS}" ]; then
-      kill -0 "${owner}" 2>/dev/null && [ ! -e "${abandoned}" ] || return 0
+      deferred_launcher_may_go "${owner}" || return 0
       echo "WARNING: Deferred units: the install's own first-run stage is still ${state} ${elapsed}s into the fan-out; recording the repetitions of ${DEFERRED_CASES} as infrastructure" >&2
       while read -r line; do
         [ -n "${line}" ] || continue
@@ -2926,19 +2938,29 @@ run_deferred_units() { # <owner pid>
       done <<<"${UNIT_QUEUE_DEFERRED}"
       return 0
     fi
-    kill -0 "${owner}" 2>/dev/null || return 0
+    deferred_launcher_may_go "${owner}" || return 0
     sleep "${EVAL_DEFERRED_STAGE_POLL_SECONDS}"
     state="$(own_stage_state)"
     elapsed=$(( $(date -u +%s) - EVAL_FANOUT_STARTED_EPOCH ))
   done
-  # A cancel or deadline during the last nap, or a join that gave up, launches nothing.
-  kill -0 "${owner}" 2>/dev/null && [ ! -e "${abandoned}" ] || return 0
+  # A cancel, a deadline or an error during the last nap, or a join that gave up, launches nothing.
+  deferred_launcher_may_go "${owner}" || return 0
   echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deferred units: the install's own first-run stage is ${state} ${elapsed}s into the fan-out; launching ${DEFERRED_CASES}, one unit at a time, outside the lanes"
   # Sequence numbers past every unit the main shell launches: a unit's local ports derive from
   # its sequence number (run_one_unit), and the main shell's next ones would otherwise repeat these.
   UNIT_SEQ="${DEFERRED_UNIT_SEQ_BASE}"
-  launch_units "${UNIT_QUEUE_DEFERRED}" 1 "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
-  wait
+  # One repetition at a time, each after the same check, so a run that stops waiting mid-queue
+  # starts no further one. Read into an array first: a background unit would inherit a read
+  # loop's stdin.
+  local lines=()
+  while IFS= read -r line; do
+    [ -z "${line}" ] || lines+=("${line}")
+  done <<<"${UNIT_QUEUE_DEFERRED}"
+  for line in "${lines[@]}"; do
+    deferred_launcher_may_go "${owner}" || break
+    launch_units "${line}" 1 "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
+    wait
+  done
 }
 
 # Starts run_deferred_units outside the job table, as start_chain_audits_watch does: the first
@@ -2978,7 +3000,7 @@ join_deferred_launcher() {
   while [ ! -e "${done}" ]; do
     if [ "$(date -u +%s)" -ge "${bound}" ]; then
       : > "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"
-      echo "WARNING: Deferred units: the launcher for ${DEFERRED_CASES} was still running $((EVAL_DEFERRED_STAGE_WAIT_SECONDS + EVAL_DEFERRED_RUN_SECONDS))s into the fan-out; going on without it, and it launches nothing more (a unit already running still finishes)" >&2
+      echo "WARNING: Deferred units: the launcher for ${DEFERRED_CASES} was still running $((EVAL_DEFERRED_STAGE_WAIT_SECONDS + EVAL_DEFERRED_RUN_SECONDS))s into the fan-out; going on without it; it starts no further repetition, and one still running finishes without grading the case" >&2
       return 0
     fi
     sleep "${EVAL_PAUSE_AUDITS_POD_POLL_SECONDS}"
@@ -6158,6 +6180,12 @@ record_case() { # <task-name>
 # JSON; anything else is left for the loop after the fan-out, and says so.
 finish_case() { # <task-path> <task-name>
   local task="$1" name="$2" status=0
+  # A deferred repetition still running when the run abandoned its launcher leaves the case to the
+  # pass after the fan-out, which may have graded it already.
+  if [ -n "${IN_DEFERRED_LAUNCHER:-}" ] && [ -e "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}" ]; then
+    echo "Deferred units: not grading ${name} from the launcher: the run stopped waiting for it, so the pass after the fan-out grades it" >&2
+    return 0
+  fi
   # Its own `local`: the words of one `local` are expanded before any of
   # them is assigned, so `${name}` on the same line as `name="$2"` is unbound.
   local block="${STATE_DIR}/${name}.grading"

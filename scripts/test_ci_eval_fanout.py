@@ -1191,6 +1191,7 @@ class DeferredUnitsTest(unittest.TestCase):
         "EVAL_OWN_STAGE_SCRIPT",
         "EVAL_PAUSE_AUDITS_POD_POLL_SECONDS",
         "EVAL_UNIT_LAUNCH_STAGGER_SECONDS",
+        "EVAL_CANCEL_MARKER",
     )
 
     def constants(self, writable: bool = False) -> str:
@@ -1230,23 +1231,28 @@ class DeferredUnitsTest(unittest.TestCase):
         self.assertIn("DEFERRED=\n", out.stdout)
 
     def launcher(self, states: list[str], *, started_ago: int = 0, wait: int | None = None, owner: str = "$$",
-                 abandoned: bool = False) -> subprocess.CompletedProcess:
+                 abandoned: bool = False, cancelled: bool = False,
+                 abandon_after_first: bool = False) -> subprocess.CompletedProcess:
         """run_deferred_units with own_stage_state answering `states` in turn (the last one
         repeats), launch_units and the not-run path stubbed to log what they were given."""
         body = "\n".join(
             [
                 self.constants(writable=True),
+                lifted("deferred_launcher_may_go"),
                 lifted("run_deferred_units"),
                 f"STATES=({' '.join(states)})",
                 # A file, not a variable: run_deferred_units reads the state in $(...).
                 'own_stage_state() { local i; i="$(cat "${TMPDIR}/n" 2>/dev/null || echo 0)"; '
                 'echo $((i + 1)) > "${TMPDIR}/n"; [ "${i}" -lt "${#STATES[@]}" ] || i=$((${#STATES[@]} - 1)); echo "${STATES[i]}"; }',
                 "sleep() { :; }",
-                'launch_units() { echo "LAUNCH parallelism=$2 seq=${UNIT_SEQ}"; printf "%s\\n" "$1" | sed "s/^/  QUEUED /"; }',
+                'launch_units() { echo "LAUNCH parallelism=$2 seq=${UNIT_SEQ} env=${IN_DEFERRED_LAUNCHER:-}"; '
+                'printf "%s\\n" "$1" | sed "s/^/  QUEUED /"; '
+                + ('touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"; ' if abandon_after_first else "") + '}',
                 'STATE_DIR="${TMPDIR}"',
                 "UNIT_SEQ=4",
                 "DEFERRED_UNIT_SEQ_BASE=40",
                 *(['touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"'] if abandoned else []),
+                *(['touch "${STATE_DIR}/${EVAL_CANCEL_MARKER}"'] if cancelled else []),
                 'record_unit_not_run() { echo "NOT-RUN $1 rep $2: $3"; : > "${TMPDIR}/$1.rep$2.end"; }',
                 'finished_rep_count() { ls "${TMPDIR}/$1".rep*.end 2>/dev/null | wc -l | tr -d " "; }',
                 "case_repetitions() { echo 3; }",
@@ -1269,8 +1275,9 @@ class DeferredUnitsTest(unittest.TestCase):
         out = self.launcher(["pending", "unreadable", "pending", "clear"])
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("POLLS=4\n", out.stdout)
-        # Numbered past the main shell's units, whose local ports derive from the same counter.
-        self.assertIn("LAUNCH parallelism=1 seq=40\n", out.stdout)
+        # Numbered past the main shell's units, whose local ports derive from the same counter, one
+        # repetition per launch, each marked as the launcher's.
+        self.assertEqual(out.stdout.count("LAUNCH parallelism=1 seq=40 env=1\n"), 3)
         self.assertEqual(out.stdout.count("QUEUED "), 3)
         self.assertNotIn("NOT-RUN", out.stdout)
 
@@ -1278,7 +1285,7 @@ class DeferredUnitsTest(unittest.TestCase):
         # The case's own stack still waits for the stage, as before the deferral.
         out = self.launcher(["unavailable"])
         self.assertIn("POLLS=1\n", out.stdout)
-        self.assertIn("LAUNCH parallelism=1 seq=40\n", out.stdout)
+        self.assertEqual(out.stdout.count("LAUNCH parallelism=1"), 3)
 
     def test_past_the_wait_it_records_each_repetition_and_grades_the_case_once(self):
         out = self.launcher(["pending"], started_ago=100, wait=50)
@@ -1297,6 +1304,18 @@ class DeferredUnitsTest(unittest.TestCase):
                 self.assertNotIn("LAUNCH", out.stdout)
                 self.assertNotIn("NOT-RUN", out.stdout)
                 self.assertNotIn("GRADED", out.stdout)
+
+    def test_a_run_that_stops_waiting_mid_queue_starts_no_further_repetition(self):
+        out = self.launcher(["clear"], abandon_after_first=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.count("LAUNCH "), 1)
+
+    def test_a_cancelled_run_launches_and_records_nothing(self):
+        for states, ago, wait in ((["clear"], 0, None), (["pending"], 100, 50)):
+            with self.subTest(states=states):
+                out = self.launcher(states, started_ago=ago, wait=wait, cancelled=True)
+                self.assertNotIn("LAUNCH", out.stdout)
+                self.assertNotIn("NOT-RUN", out.stdout)
 
     def test_a_clear_read_after_the_script_is_gone_launches_nothing(self):
         for states, ago, wait in ((["clear"], 0, None), (["pending"], 100, 50)):
@@ -1378,6 +1397,34 @@ class DeferredUnitsTest(unittest.TestCase):
                 writable=True,
             ))
         self.assertIn("MARKED\n", out.stdout)
+
+    def test_a_launcher_unit_does_not_grade_once_the_run_abandoned_it(self):
+        with tempfile.TemporaryDirectory() as state:
+            base = [
+                self.constants(),
+                lifted("finish_case"),
+                f"STATE_DIR={state}",
+                f"EVAL_GRADING_LOG={state}/grading.log",
+                "EVAL_GRADING_LOG_FILE=grading.log",
+                "lock_acquire() { :; }",
+                "lock_release() { :; }",
+                'grade_case() { echo "GRADED $2" >&2; }',
+                "record_case() { :; }",
+            ]
+            for env, marker, graded in (("1", True, False), ("", True, True), ("1", False, True)):
+                with self.subTest(env=env, marker=marker):
+                    lines = [*base, f"IN_DEFERRED_LAUNCHER={env}"]
+                    lines.append('touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"' if marker
+                                 else 'rm -f "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"')
+                    out = run_bash("\n".join([*lines, "finish_case ./tasks/x/task.yaml case-x"]))
+                    self.assertEqual("GRADED case-x" in out.stderr, graded, out.stderr)
+
+    def test_every_exit_abandons_the_launcher_before_anything_slow(self):
+        body = lifted("profile_and_dump_on_exit")
+        write = body.index('"${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"')
+        # Right after the collector's signal, which stays first (tests/test_ci_replay_shadow.py).
+        self.assertLess(body.index("signal_replay_shadow_collector"), write)
+        self.assertLess(write, body.index("collect_bench_results"))
 
     def test_the_stage_wait_is_the_stacks_own_wait(self):
         # The case gave up at the stack's own_wait before the deferral; the launcher gives up at
