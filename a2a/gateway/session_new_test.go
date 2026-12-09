@@ -256,3 +256,94 @@ func TestNewOffTheSessionRouteReachesThePlatform(t *testing.T) {
 		}
 	}
 }
+
+// The "/new" prompt is one line with no buttons: a chat adapter takes a
+// message with buttons for a question it settles by its own rules (a
+// bystander's press), so only the gateway reads the asker's typed answer.
+func TestTheNewPromptCarriesNoButtons(t *testing.T) {
+	m := freshPromptMessage()
+	if m.Chat != nil {
+		t.Fatalf("the prompt carries a chat layout %+v, want plain text", m.Chat)
+	}
+	if !strings.Contains(m.Text, freshYes) || !strings.Contains(m.Text, freshNo) {
+		t.Fatalf("the prompt %q doesn't name its answers %q and %q", m.Text, freshYes, freshNo)
+	}
+}
+
+// A message that starts a task while a "/new" prompt is open sets the
+// prompt aside: its line says so, and a later yes or no goes to the task,
+// not to the prompt.
+func TestANewTaskSetsAsideAnOpenNewPrompt(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+	conv := "discord:g1/thread-new7"
+	finishSessionTurn(t, r, spawn, conv, "s-1", "first")
+	sendAs(r, conv, "s-2", "1001", "/new")
+	prompt := freshPromptID(t, r, conv)
+
+	sendAs(r, conv, "s-3", "1001", "restart the checkout deployment")
+	waitFor(t, "the prompt set aside", promptEditedTo(r, conv, prompt, noticeFreshSetAside))
+	rec := waitForRecord(t, r, conv, "a task running and no prompt", func(rec *SessionRecord) bool {
+		return rec.FreshPrompt == nil && rec.ActiveTask != nil
+	})
+	task := rec.ActiveTask.TaskID
+	deletedBefore := len(spawn.deleted())
+
+	sendAs(r, conv, "s-4", "1001", "yes")
+	got := waitForRecord(t, r, conv, "the yes steered into the task", func(rec *SessionRecord) bool {
+		return rec.ActiveTask != nil && rec.ActiveTask.TaskID == task
+	})
+	if got.ContextID != rec.ContextID || len(spawn.deleted()) != deletedBefore {
+		t.Fatalf("the yes reached the set-aside prompt: %+v deleted=%v", got, spawn.deleted())
+	}
+}
+
+// A yes after the task that set the prompt aside has ended is an ordinary
+// turn too: the prompt is gone, not waiting.
+func TestAYesAfterASetAsideTaskEndsIsAnOrdinaryTurn(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
+	conv := "discord:g1/thread-new8"
+	ctx := context.Background()
+	finishSessionTurn(t, r, spawn, conv, "y-1", "first")
+	sendAs(r, conv, "y-2", "1001", "/new")
+	freshPromptID(t, r, conv)
+	finishSessionTurn(t, r, spawn, conv, "y-3", "restart the checkout deployment")
+	rec, _ := r.g.reg.Get(ctx, conv)
+	if rec == nil || rec.FreshPrompt != nil {
+		t.Fatalf("after the task: %+v, want the prompt set aside", rec)
+	}
+	before := len(spawn.calls())
+	finishSessionTurn(t, r, spawn, conv, "y-4", "yes")
+	got, _ := r.g.reg.Get(ctx, conv)
+	if len(spawn.calls()) != before+1 || got == nil || got.ContextID != rec.ContextID {
+		t.Fatalf("the yes after the task reached the old prompt: %+v", got)
+	}
+}
+
+// After "/session off", an open "/new" prompt answers nothing: a yes is an
+// ordinary turn on the conversation's new route, and the record stays.
+func TestAYesAfterSessionOffDoesNotStartFresh(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	conv := "discord:g1/thread-new9"
+	ctx := context.Background()
+	finishSessionTurn(t, r, spawn, conv, "o-1", "/session first task")
+	sendAs(r, conv, "o-2", "1001", "/new")
+	freshPromptID(t, r, conv)
+	sendAs(r, conv, "o-3", "1001", "/session off")
+	waitFor(t, "off ack", postedContaining(r, "session route off"))
+	before, _ := r.g.reg.Get(ctx, conv)
+	sendAs(r, conv, "o-4", "1001", "yes")
+	task := r.awaitTask(t, "platform")
+	var m lib.Message
+	if err := json.Unmarshal(task.Payload, &m); err != nil {
+		t.Fatal(err)
+	}
+	if got := joinTextParts(m.Parts); got != "yes" {
+		t.Fatalf("the platform's turn = %q, want the yes as typed", got)
+	}
+	if after, _ := r.g.reg.Get(ctx, conv); after == nil || after.ContextID != before.ContextID {
+		t.Fatalf("the yes after /session off retired the record: %+v", after)
+	}
+}

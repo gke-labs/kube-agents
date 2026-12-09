@@ -790,7 +790,7 @@ turn; `/session off` releases the incarnation (refused while a session task runs
 first) and re-homes to the default addressee. The conversation's `contextId` is unchanged by
 either. On the session route, a bare `/new` (alias `/reset`, or `/hermes new`) ends the
 conversation's session instead (#8880). It asks first, as the platform front door does: a
-prompt (`SessionRecord.FreshPrompt`) only its asker can answer, lapsing after five minutes. A yes
+prompt (`SessionRecord.FreshPrompt`) only its asker can answer, lapsing after five minutes, and set aside by a message that starts a task. It is plain text with no buttons, answered by a typed yes or no: a chat adapter settles a message with buttons as its own question on any press (#8959). A yes
 retires the incarnation and the record, so the next message mints a fresh record with a new
 `contextId` and no history; it is refused while a session task runs. Off the session route the text reaches the platform front door as typed, whose own
 command it is. Without a spawner the on-forms answer with a note and change nothing, and the way back
