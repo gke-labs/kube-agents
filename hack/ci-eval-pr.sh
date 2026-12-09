@@ -7256,7 +7256,7 @@ profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_T
 EVAL_FANOUT_STARTED_EPOCH="$(date -u +%s)"
 run_replay_lane_live_arm
 # The deferred units number themselves past every unit the main shell launches (run_deferred_units).
-DEFERRED_UNIT_SEQ_BASE=$((${UNIT_SEQ:-0} + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL))
+DEFERRED_UNIT_SEQ_BASE=$((${UNIT_SEQ:-0} + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL))
 start_deferred_launcher
 launch_units "${UNIT_QUEUE}" "${EVAL_TASK_PARALLELISM}" "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
 wait

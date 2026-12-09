@@ -1533,7 +1533,8 @@ class DeferredUnitsTest(unittest.TestCase):
     def test_the_seq_base_clears_every_main_shell_unit(self):
         src = SCRIPT.read_text(encoding="utf-8")
         line = re.search(r"^DEFERRED_UNIT_SEQ_BASE=.*$", src, re.MULTILINE).group(0)
-        for total in ("UNIT_TOTAL", "WRITER_TOTAL", "SCOPE_TOTAL", "UNIT_SEQ"):
+        # CLUSTER_TOTAL: the cases whose stack creates a GKE cluster, run last (#8819).
+        for total in ("UNIT_TOTAL", "WRITER_TOTAL", "SCOPE_TOTAL", "CLUSTER_TOTAL", "UNIT_SEQ"):
             self.assertIn(total, line)
         # Set after the replay lane's live arm has numbered its units, before the launcher forks.
         self.assertLess(src.index("\nrun_replay_lane_live_arm\n"), src.index(line))
