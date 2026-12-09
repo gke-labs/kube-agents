@@ -5004,7 +5004,7 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         # confinement; all for every caller, with no role test around them.
         # The relay's Logging read gets the clause for every caller too.
         source = h.text("credential_proxy")
-        checked = source.index("                instance_metadata.check_argv(exec_argv)\n"
+        checked = source.index("                instance_metadata.check_argv(exec_argv, listing_clause)\n"
                                "                instance_metadata.check_log_read(exec_argv)\n")
         ran = source.index("                result = self.executor.execute(\n                    exec_argv,", checked)
         rewritten = source.index("metadata_stdout, metadata_count = instance_metadata.redact_output(", ran)

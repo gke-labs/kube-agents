@@ -1499,7 +1499,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-route-check-unasked',
         'agents/platform/scripts/credential_proxy.py',
-        ('                instance_metadata.check_argv(exec_argv)\n',
+        ('                instance_metadata.check_argv(exec_argv, listing_clause)\n',
          '                pass\n'),
         'test_A3_the_exec_route_asks_the_metadata_rules_for_every_caller',
         'stop asking the format check on the exec route',
