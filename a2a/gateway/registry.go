@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -104,7 +106,15 @@ type ActiveTask struct {
 // bucket: contextId, current pod, bus session name, last activity, roster.
 // Runtime state is not git and not pod annotations; KV is the house answer.
 type SessionRecord struct {
-	Key string `json:"key"`
+	// rev is the bucket revision the record was read at or last written
+	// as, zero for a record built here and never stored. Put writes a
+	// record that has one only over that revision (ErrRecordChanged).
+	// Never serialized.
+	rev uint64
+	// revEpoch is the term the stored record carried at rev: the epoch of
+	// the record a write over rev replaces, checked by Put above term 0.
+	revEpoch uint64
+	Key      string `json:"key"`
 	// Epoch is the gateway term that last wrote the record
 	// (docs/designs/gateway-replicas.md, "Fencing"). Put, Create, IndexTask,
 	// DropTask and DeleteSession refuse a write from an older term. Zero
@@ -1327,6 +1337,48 @@ type Registry struct {
 	// onFenced, when set, runs each time a write is refused because a newer
 	// term has started; SetOnFenced says which refusals don't run it.
 	onFenced atomic.Pointer[func()]
+	// wrapKV, when set, wraps the bucket each call reads and writes
+	// (tests: a replica whose reads lag the writes).
+	wrapKV func(jetstream.KeyValue) jetstream.KeyValue
+	// written is the revision this process last wrote for each session
+	// key (kvKey). A read waits for it (Get): the bucket is replicated,
+	// any replica answers a direct get, and one that has not applied this
+	// process's write yet would hand back the record from before it.
+	// Empty after a restart or a failover, when a read may briefly see an
+	// older copy; Put's revision check keeps a write from that copy from
+	// landing.
+	written sync.Map
+}
+
+// recordReadAttempts and recordReadPause bound Get's wait for a replica to
+// catch up with this process's last write: four pauses of 10, 20, 30 and
+// 40 ms, 100 ms in all, far past a healthy replica's lag.
+const (
+	recordReadAttempts = 5
+	recordReadPause    = 10 * time.Millisecond
+)
+
+// noteWritten records rev as the newest revision this process wrote for
+// key, never lowering it.
+func (r *Registry) noteWritten(key string, rev uint64) {
+	for {
+		old, loaded := r.written.LoadOrStore(key, rev)
+		if !loaded {
+			return
+		}
+		if old.(uint64) >= rev || r.written.CompareAndSwap(key, old, rev) {
+			return
+		}
+	}
+}
+
+// lastWritten is the newest revision this process wrote for key, 0 for
+// none.
+func (r *Registry) lastWritten(key string) uint64 {
+	if v, ok := r.written.Load(key); ok {
+		return v.(uint64)
+	}
+	return 0
 }
 
 // SetOnFenced sets what runs each time a write is refused because a newer
@@ -1351,6 +1403,17 @@ func (r *Registry) fenced(err error) error {
 // record carries a later term than this gateway's: a newer leader owns
 // it, and this replica has been deposed.
 var ErrFenced = errors.New("session record belongs to a newer gateway term")
+
+// ErrRecordChanged is Put's refusal of a record written from a copy older
+// than the stored one: another write landed after the copy was read, and
+// writing it would erase that write. The writer's change is not stored.
+var ErrRecordChanged = errors.New("session record changed since it was read")
+
+// ErrRecordBehind is Get's failure when every read it tried answered with a
+// revision older than the one this process last wrote for the key: the
+// replica answering had not caught up, and a caller writes from what it
+// reads.
+var ErrRecordBehind = errors.New("session record read is behind this gateway's last write")
 
 // setEpoch sets the term this registry writes under without touching the
 // counter. Tests only: a term above the counter would stamp records no
@@ -1535,7 +1598,11 @@ func taskKey(taskID string) string {
 }
 
 func (r *Registry) kv(ctx context.Context) (jetstream.KeyValue, error) {
-	return r.c.KV(ctx, lib.SessionStateBucket)
+	kv, err := r.c.KV(ctx, lib.SessionStateBucket)
+	if err != nil || r.wrapKV == nil {
+		return kv, err
+	}
+	return r.wrapKV(kv), nil
 }
 
 // Get returns the record for a session key, or nil if none exists.
@@ -1549,18 +1616,47 @@ func (r *Registry) Get(ctx context.Context, sessionKey string) (*SessionRecord, 
 	if err != nil {
 		return nil, err
 	}
-	entry, err := kv.Get(ctx, kvKey(sessionKey))
-	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return nil, nil
+	key := kvKey(sessionKey)
+	want := r.lastWritten(key)
+	for attempt := 1; ; attempt++ {
+		entry, err := kv.Get(ctx, key)
+		absent := errors.Is(err, jetstream.ErrKeyNotFound)
+		if err != nil && !absent {
+			return nil, fmt.Errorf("session %s: %w", sessionKey, err)
+		}
+		var rev uint64
+		if !absent {
+			rev = entry.Revision()
+		}
+		if rev < want {
+			// The replica that answered is behind this process's last
+			// write: wait for it rather than hand back the older record.
+			if attempt >= recordReadAttempts {
+				if absent {
+					// Absent this long after this process wrote it: deleted
+					// some other way (by hand), not a replica catching up.
+					// Fail this read; the next waits for nothing.
+					r.written.CompareAndDelete(key, want)
+				}
+				return nil, fmt.Errorf("session %s: read revision %d, last written %d: %w", sessionKey, rev, want, ErrRecordBehind)
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * recordReadPause):
+			}
+			continue
+		}
+		if absent {
+			return nil, nil
+		}
+		var rec SessionRecord
+		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
+			return nil, fmt.Errorf("session %s: %w: %w", sessionKey, errRecordUndecodable, err)
+		}
+		rec.rev, rec.revEpoch = rev, rec.Epoch
+		return &rec, nil
 	}
-	if err != nil {
-		return nil, fmt.Errorf("session %s: %w", sessionKey, err)
-	}
-	var rec SessionRecord
-	if err := json.Unmarshal(entry.Value(), &rec); err != nil {
-		return nil, fmt.Errorf("session %s: %w: %w", sessionKey, errRecordUndecodable, err)
-	}
-	return &rec, nil
 }
 
 // errRecordUndecodable marks a session record that exists and doesn't decode:
@@ -1598,21 +1694,33 @@ func (r *Registry) Create(ctx context.Context, rec *SessionRecord) error {
 	if err != nil {
 		return err
 	}
-	if _, err := kv.Create(ctx, kvKey(rec.Key), data); err != nil {
+	rev, err := kv.Create(ctx, kvKey(rec.Key), data)
+	if err != nil {
 		if errors.Is(err, jetstream.ErrKeyExists) {
 			return ErrSessionExists
 		}
 		return fmt.Errorf("session %s: %w", rec.Key, err)
 	}
+	rec.rev, rec.revEpoch = rev, mine
+	r.noteWritten(kvKey(rec.Key), rev)
 	return nil
 }
 
 // Put writes a record, fenced: it refuses with ErrFenced when the stored
-// record was written by a later term, and the write is conditional on
-// the revision it checked, so a newer leader's write can't land between the
-// check and this one. A lost revision race re-checks and tries again. Within
-// one epoch the last write wins, as it always has with one active replica.
-// At term 0 it's the unconditional put it always was (unfenced).
+// record was written by a later term.
+//
+// A record read from the bucket (Get, ScanSessions) or written by Put
+// carries its revision, and is written only over that revision, at any
+// term: when another write has landed since, Put refuses with
+// ErrRecordChanged (ErrFenced when a later term made it) and stores
+// nothing, rather than erase that write with an older copy. A successful
+// write moves the record to its new revision, so the same copy can be
+// written again. The bucket's leader checks the revision, so a copy a
+// lagging replica handed out can't be written over a newer record either.
+//
+// A record built here and never stored has none: above term 0 its write is
+// conditional on the revision the fence check read, re-checking on a lost
+// race, and at term 0 it's the unconditional put it always was.
 func (r *Registry) Put(ctx context.Context, rec *SessionRecord) error {
 	if r.beforePut != nil {
 		if err := r.beforePut(rec); err != nil {
@@ -1629,27 +1737,78 @@ func (r *Registry) Put(ctx context.Context, rec *SessionRecord) error {
 	if err != nil {
 		return err
 	}
+	key := kvKey(rec.Key)
+	stored := func(rev uint64) error {
+		rec.rev, rec.revEpoch = rev, mine
+		r.noteWritten(key, rev)
+		return nil
+	}
+	// landed reports a conflict that is this very write: an earlier try
+	// stored it and its reply was lost, so the stored record is these
+	// bytes. The copy takes that revision rather than read as stale.
+	landed := func() (uint64, bool) {
+		entry, err := kv.Get(ctx, key)
+		if err != nil || !bytes.Equal(entry.Value(), data) {
+			return 0, false
+		}
+		return entry.Revision(), true
+	}
 	if mine == 0 {
-		if _, err := kv.Put(ctx, kvKey(rec.Key), data); err != nil {
+		if rec.rev != 0 {
+			rev, err := kv.Update(ctx, key, data, rec.rev)
+			if err == nil {
+				return stored(rev)
+			}
+			if isRevisionConflict(err) {
+				if rev, ok := landed(); ok {
+					return stored(rev)
+				}
+				return fmt.Errorf("session %s: written over revision %d: %w", rec.Key, rec.rev, ErrRecordChanged)
+			}
 			return fmt.Errorf("session %s: %w", rec.Key, err)
 		}
-		return nil
+		rev, err := kv.Put(ctx, key, data)
+		if err != nil {
+			return fmt.Errorf("session %s: %w", rec.Key, err)
+		}
+		return stored(rev)
 	}
 	for attempt := 0; ; attempt++ {
 		rev, err := r.fencedRecord(ctx, kv, rec.Key, mine)
 		if err != nil {
 			return err
 		}
+		if rec.rev != 0 {
+			// The write replaces the record at the copy's revision, whose
+			// term the copy carries: a fence check that read a replica
+			// still behind it can't vouch for it.
+			if rec.revEpoch > mine {
+				return r.fenced(fmt.Errorf("session %s: the copy at revision %d is term %d's, past this gateway's term %d: %w", rec.Key, rec.rev, rec.revEpoch, mine, ErrFenced))
+			}
+			rev = rec.rev
+		}
 		if r.afterCheck != nil {
 			r.afterCheck()
 		}
+		var wrote uint64
 		if rev == 0 {
-			_, err = kv.Create(ctx, kvKey(rec.Key), data)
+			wrote, err = kv.Create(ctx, key, data)
 		} else {
-			_, err = kv.Update(ctx, kvKey(rec.Key), data, rev)
+			wrote, err = kv.Update(ctx, key, data, rev)
 		}
 		if err == nil {
-			return nil
+			return stored(wrote)
+		}
+		if isRevisionConflict(err) && rec.rev != 0 {
+			if rev, ok := landed(); ok {
+				return stored(rev)
+			}
+			// Another write landed after this copy was read. A later term's
+			// is the stronger refusal; otherwise the copy is just stale.
+			if _, ferr := r.fencedRecord(ctx, kv, rec.Key, mine); ferr != nil {
+				return ferr
+			}
+			return fmt.Errorf("session %s: written over revision %d: %w", rec.Key, rec.rev, ErrRecordChanged)
 		}
 		if !isRevisionConflict(err) || attempt+1 >= fencedWriteAttempts {
 			return fmt.Errorf("session %s: %w", rec.Key, err)
@@ -1747,6 +1906,7 @@ func (r *Registry) DeleteSession(ctx context.Context, sessionKey string) error {
 		if err := kv.Delete(ctx, kvKey(sessionKey)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 			return fmt.Errorf("session %s: %w", sessionKey, err)
 		}
+		r.written.Delete(kvKey(sessionKey))
 		return nil
 	}
 	rev, err := r.fencedRecord(ctx, kv, sessionKey, r.epoch.Load())
@@ -1762,6 +1922,10 @@ func (r *Registry) DeleteSession(ctx context.Context, sessionKey string) error {
 	if err := kv.Delete(ctx, kvKey(sessionKey), jetstream.LastRevision(rev)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return fmt.Errorf("session %s: %w", sessionKey, err)
 	}
+	// The delete marker's revision isn't returned: a read waits for no
+	// revision now, and a copy of the deleted record can't be written back
+	// (Put's revision check).
+	r.written.Delete(kvKey(sessionKey))
 	return nil
 }
 
@@ -1931,6 +2095,7 @@ func (r *Registry) ScanSessions(ctx context.Context, cursor string, cb SessionCa
 		if err := json.Unmarshal(entry.Value(), &rec); err != nil {
 			continue // a malformed record must not kill the reaper
 		}
+		rec.rev, rec.revEpoch = entry.Revision(), rec.Epoch
 		cont, err := cb(&rec)
 		if err != nil {
 			return lastVisited, false, err

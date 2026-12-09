@@ -40,8 +40,10 @@ const (
 	// prunes what it read and the next takes the rest.
 	reportPruneListMax = 2 * reportStoreRowsMax
 	// reportPruneInterval paces the prune, which runs on the active gateway
-	// only (RunWith), and reportPrunePassTimeout bounds one pass.
+	// only (RunWith), its first pass reportPruneFirstDelay after the start;
+	// reportPrunePassTimeout bounds one pass.
 	reportPruneInterval    = 10 * time.Minute
+	reportPruneFirstDelay  = time.Minute
 	reportPrunePassTimeout = time.Minute
 	// reportRowTimeout bounds one row read or write on a turn's or a
 	// post's path: the relay is a help, not a condition of either.
@@ -153,24 +155,28 @@ func (r *Registry) PutReport(ctx context.Context, rec *lib.ReportRecord) error {
 	}
 }
 
-// deleteReport deletes the row at key if it is still at revision rev: a
-// row rewritten since it was read is left for the next pass. Fenced as
-// PutReport is, above term 0.
-func (r *Registry) deleteReport(ctx context.Context, kv jetstream.KeyValue, key string, rev uint64) error {
+// deleteReport deletes the row at key if it is still at revision rev, and
+// reports whether it did: a row rewritten or deleted since it was read is
+// left for the next pass. Fenced as PutReport is, above term 0.
+func (r *Registry) deleteReport(ctx context.Context, kv jetstream.KeyValue, key string, rev uint64) (bool, error) {
 	if mine := r.epoch.Load(); mine != 0 {
 		_, now, err := r.fencedKey(ctx, kv, key, reportLabel(key), mine)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if now != rev {
-			return nil
+			return false, nil
 		}
 	}
 	err := kv.Delete(ctx, key, jetstream.LastRevision(rev))
-	if err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) && !isRevisionConflict(err) {
-		return fmt.Errorf("%s: %w", reportLabel(key), err)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, jetstream.ErrKeyNotFound) || isRevisionConflict(err):
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s: %w", reportLabel(key), err)
 	}
-	return nil
 }
 
 // reportRow is one row a prune pass read.
@@ -190,36 +196,35 @@ type reportRow struct {
 // The cost of a pass is one key listing (a short-lived ordered consumer on
 // "report.>", reading at most reportPruneListMax keys) and one DIRECT.GET
 // per key listed; each delete is one publish, after a term check and a
-// read above term 0. It returns the rows deleted, and stops at the first
-// error, which a refusal by a newer term (ErrFenced) is.
+// read above term 0. It returns the rows deleted. A row whose read fails is
+// skipped and the pass goes on, returning the first such error at its end;
+// a failed delete, which a refusal by a newer term (ErrFenced) is, stops it.
 func (r *Registry) PruneReports(ctx context.Context, now time.Time) (int, error) {
 	kv, err := r.kv(ctx)
 	if err != nil {
 		return 0, err
 	}
-	lister, err := kv.ListKeysFiltered(ctx, lib.ReportKeysFilter)
+	return r.pruneReportsIn(ctx, kv, now)
+}
+
+// pruneReportsIn is PruneReports on the bucket kv.
+func (r *Registry) pruneReportsIn(ctx context.Context, kv jetstream.KeyValue, now time.Time) (int, error) {
+	keys, err := listReportKeys(ctx, kv)
 	if err != nil {
-		return 0, err
-	}
-	var keys []string
-	for key := range lister.Keys() {
-		if len(keys) >= reportPruneListMax {
-			break
-		}
-		keys = append(keys, key)
-	}
-	_ = lister.Stop()
-	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	deleted := 0
 	drop := func(row reportRow) error {
-		if err := r.deleteReport(ctx, kv, row.key, row.rev); err != nil {
+		gone, err := r.deleteReport(ctx, kv, row.key, row.rev)
+		if err != nil {
 			return err
 		}
-		deleted++
+		if gone {
+			deleted++
+		}
 		return nil
 	}
+	var readErr error
 	horizon := now.Add(-reportRetention)
 	var rows []reportRow
 	for _, key := range keys {
@@ -231,7 +236,10 @@ func (r *Registry) PruneReports(ctx context.Context, now time.Time) (int, error)
 			continue
 		}
 		if err != nil {
-			return deleted, fmt.Errorf("%s: %w", reportLabel(key), err)
+			if readErr == nil {
+				readErr = fmt.Errorf("%s: %w", reportLabel(key), err)
+			}
+			continue
 		}
 		row := reportRow{key: key, rev: entry.Revision(), size: len(entry.Value())}
 		var rec lib.ReportRecord
@@ -256,12 +264,57 @@ func (r *Registry) PruneReports(ctx context.Context, now time.Time) (int, error)
 		total -= rows[0].size
 		rows = rows[1:]
 	}
-	return deleted, nil
+	return deleted, readErr
 }
 
-// reportPruneLoop runs PruneReports every reportPruneInterval until ctx
-// ends. RunWith starts it, so it runs on the active gateway alone.
+// listReportKeys lists at most reportPruneListMax report keys. The lister's
+// goroutine sends on a buffered channel and watches its context only
+// between sends, so stopping early cancels that context and drains the
+// channel until the goroutine closes it; otherwise it stays blocked on a
+// send for the life of the process.
+func listReportKeys(ctx context.Context, kv jetstream.KeyValue) ([]string, error) {
+	lctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lister, err := kv.ListKeysFiltered(lctx, lib.ReportKeysFilter)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for key := range lister.Keys() {
+		if len(keys) >= reportPruneListMax {
+			break
+		}
+		keys = append(keys, key)
+	}
+	cancel()
+	_ = lister.Stop()
+	for range lister.Keys() {
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+// reportPruneLoop runs PruneReports reportPruneFirst after it starts (a
+// minute, by default), then every reportPruneInterval until ctx ends, so a
+// gateway that restarts more often than the interval still prunes. RunWith
+// starts it, so it runs on the active gateway alone.
 func (g *Gateway) reportPruneLoop(ctx context.Context) {
+	first := g.reportPruneFirst
+	if first == 0 {
+		first = reportPruneFirstDelay
+	}
+	if first > 0 {
+		timer := time.NewTimer(first)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			g.pruneReportsOnce(ctx)
+		}
+	}
 	ticker := time.NewTicker(reportPruneInterval)
 	defer ticker.Stop()
 	for {
@@ -278,8 +331,9 @@ func (g *Gateway) pruneReportsOnce(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, reportPrunePassTimeout)
 	defer cancel()
 	n, err := g.reg.PruneReports(ctx, time.Now())
+	g.log.Debug("report prune: pass done", "deleted", n, "err", err)
 	if err != nil && ctx.Err() == nil {
-		g.log.Warn("report prune: the pass stopped; the next one goes on", "deleted", n, "err", err)
+		g.log.Warn("report prune: the pass did not finish cleanly; the next one goes on", "deleted", n, "err", err)
 		return
 	}
 	if n > 0 {

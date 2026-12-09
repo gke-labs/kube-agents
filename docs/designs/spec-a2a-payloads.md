@@ -286,7 +286,7 @@ empty or malformed name is refused, never read as none. The dispatcher's admissi
 that reader yet. It is a claim: the verifier permits `profile.run` only when the request's
 `childScript` equals the grant's, both ways, so while no dispatcher sends one, a grant binding a
 child script is refused. The credential-proxy credential's readers accept it as `child_script`, at
-the `read` tier only and never beside a trigger, `interactive` or a report run. Nothing writes the
+the `read` tier only and never beside a trigger or `interactive`. Nothing writes the
 block key, the grant field or the claim yet; a delegation's child, a fresh root, never inherits
 one.
 
@@ -403,9 +403,12 @@ are NATS token separators, and a dotted value silently changes the subject's tok
 count out from under every wildcard filter. (Topic tokens already carry this rule; it
 is the same rule.) Session names (`<profile>-<animal>`) and sanitized profile names
 comply by construction; the library enforces it anyway. Per-task (rather than
-per-executor) scoping is still parked: the authority work landed the capability
-envelope above, which answers "may this task do this" per task without narrowing the
-subject grants, and narrowing them remains a separate tightening nobody has needed yet.
+per-executor) scoping is built for AgentProfile workers (amended 12/7): a worker's task
+connection holds one task's subjects on a credential the dispatcher signs, and its pod
+connection holds no grant on a task subject
+([spec-subagent-profiles.md](spec-subagent-profiles.md), "Per-task credentials"). For a
+session pod and the bridge it is still parked: the capability envelope above answers "may
+this task do this" per task without narrowing their subject grants.
 
 (0.1's `.request` becomes `.in` because it now carries follow-up input and cancel, not just
 the one submission.)
@@ -837,7 +840,10 @@ from what the client or the parent task asked. They never ride the authority blo
 builds the verifier's resource from them (`project/<p>/location/<l>/cluster/<c>`) and passes each
 to the worker as `PROFILE_TASK_<NAME>`, or to a script-run task's script as `KA_PARAM_<NAME>`
 (`spec-profiles-dispatch.md`, #5622), whose name may be at most 32 characters. The verifier refuses a target outside the grant's scope,
-and that check is what makes these message fields authoritative.
+and that check is what makes these message fields authoritative. A target with a `namespace/<n>`
+pair after its first pair, such as `project/<p>/location/<l>/cluster/<c>/namespace/<n>`, needs a
+grant with exactly that scope: a grant of the cluster does not admit it, so a task gets a namespace
+only when its grant names it. The dispatcher builds no such target today.
 
 The same object may carry `"changeRequested": true`: the requester asked for a change (a pull
 request) rather than an answer. Only the gateway may set it (it alone can publish a submission),
@@ -986,7 +992,7 @@ unchanged, and a worker that predates the part ignores it.
 `{"sessionTurnCredential": {"token"}}` (#5624, Track 7): a credential-proxy credential for that
 task, on the submission rather than the pod, because one session pod can serve several people in a
 thread. The gateway mints it behind `A2A_MINT_RUN_CLAIMS` (off by default): a claims-only
-credential (`requester` and `interactive`, no target, permit, trigger, scheduled run or report run) signed with
+credential (`requester` and `interactive`, no target, permit, trigger or scheduled run) signed with
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
 requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
