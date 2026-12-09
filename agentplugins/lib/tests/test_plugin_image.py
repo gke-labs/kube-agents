@@ -1089,6 +1089,16 @@ class PublishGuardTests(PluginTreeMixin, unittest.TestCase):
                 self.assertIn("IMAGE_BUILDER=docker", result.stdout)
                 self.assertIn("append -b debian:trixie-slim@sha256:", self.crane_calls.read_text())
 
+    def test_crane_says_it_skipped_a_run_that_a_tab_follows(self):
+        # Docker reads a tab after the instruction as it reads a space, so the note is due.
+        plugin = self.make_plugin(
+            dockerfile="FROM busybox:musl\nRUN\ttrue\nCOPY files/ /\n",
+            files={"files/a.txt": "a"},
+        )
+        result = self.publish_unresolved(plugin, self.crane_stub_without_published_tag())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(CRANE_SKIPPED_RUN_NOTE, result.stdout)
+
     def test_crane_says_nothing_of_an_upgrade_for_a_dockerfile_without_a_run(self):
         # The control: the note is about a step that was skipped, so a Dockerfile with no
         # RUN gets none. A comment that mentions RUN is not a step.

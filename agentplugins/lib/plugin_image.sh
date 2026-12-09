@@ -913,7 +913,7 @@ plugin_image_dockerfile_has_run() {
     while IFS= read -r line || [ -n "$line" ]; do
         line="${line#"${line%%[![:space:]]*}"}"
         case "$line" in
-            RUN\ *|run\ *) return 0 ;;
+            RUN[[:space:]]*|run[[:space:]]*) return 0 ;;
         esac
     done <"$1/Dockerfile"
     return 1
