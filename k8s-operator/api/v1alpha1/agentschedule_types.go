@@ -393,12 +393,7 @@ type AgentScheduleStatus struct {
 	// ActiveTaskStartedAt is when the run in flight was accepted.
 	// +optional
 	ActiveTaskStartedAt *metav1.Time `json:"activeTaskStartedAt,omitempty"`
-	// ActiveTaskDeadlineSeconds is how long after ActiveTaskStartedAt the run
-	// in flight may go without a terminal before it is recorded Lost, less a
-	// grace: its profile's queue timeout, the Job's start and the profile's
-	// capped deadline, as they were when the run was accepted. A profile
-	// edited later doesn't change the deadline the run already has. Unset,
-	// the profile's current deadline is used.
+	// ActiveTaskDeadlineSeconds is the deadline of the run in flight, in seconds after ActiveTaskStartedAt, as given when it was accepted.
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	ActiveTaskDeadlineSeconds *int64 `json:"activeTaskDeadlineSeconds,omitempty"`
