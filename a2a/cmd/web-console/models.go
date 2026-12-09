@@ -741,6 +741,7 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 				Name:        name,
 				ModelTarget: rec.ModelTarget,
 				APIBase:     rec.APIBase,
+				TargetPort:  rec.TargetPort,
 				HasAPIKey:   rec.CredentialEnv != "",
 			})
 			if idx, ok := existingIdx[rec.ID]; ok {
@@ -1074,14 +1075,14 @@ func (s *server) handleModelsPost(w http.ResponseWriter, r *http.Request) {
 		probeCache.mu.Unlock()
 	}
 
-	// Record model selection on PlatformAgent annotations
+	// Record model selection on PlatformAgent annotations. Always include
+	// reasoningLevelAnnotation (empty when switching to a non-reasoning or
+	// custom model) so a prior explicit reasoning level does not linger.
 	if s.kube != nil && s.cfg.PodNamespace != "" {
 		annotations := map[string]string{
-			activeModelAnnotation:  modelID,
-			activeTargetAnnotation: target,
-		}
-		if reasoningLevel != "" {
-			annotations[reasoningLevelAnnotation] = reasoningLevel
+			activeModelAnnotation:    modelID,
+			activeTargetAnnotation:   target,
+			reasoningLevelAnnotation: reasoningLevel,
 		}
 		patch := map[string]any{
 			"metadata": map[string]any{

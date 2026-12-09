@@ -29,6 +29,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -70,6 +71,11 @@ const (
 	probePingRole              = "user"
 	probePingContent           = "ping"
 	probePingMaxTokens         = 1
+	hermesAgentModelAlias      = "hermes-agent"
+	gkeIPv6MetadataIP          = "fd20:ce::254"
+	ipv6ZoneDelimiter          = "%"
+	minCustomTargetPort        = 1
+	maxCustomTargetPort        = 65535
 )
 
 var (
@@ -79,6 +85,13 @@ var (
 		"metadata.goog":            true,
 		"metadata":                 true,
 	}
+
+	gkeMetadataIPv6 = net.ParseIP(gkeIPv6MetadataIP)
+
+	// nonDottedNumericHostPattern catches shorthand numeric IPv4 literals
+	// (e.g. 2852039166, 127.1, 0x7f000001) that net.ParseIP returns nil for
+	// but getaddrinfo still resolves to loopback or metadata IPs.
+	nonDottedNumericHostPattern = regexp.MustCompile(`^(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+)){0,3}$`)
 
 	errBlockedEndpointAddress = errors.New("endpoint address is not permitted (loopback, link-local, metadata, or multicast)")
 	errRedirectNotAllowed     = errors.New("HTTP redirects are not allowed for custom model endpoints")
@@ -91,6 +104,7 @@ type CustomModelRecord struct {
 	Name          string `json:"name,omitempty"`
 	ModelTarget   string `json:"model_target"`
 	APIBase       string `json:"api_base"`
+	TargetPort    int    `json:"target_port,omitempty"`
 	CredentialEnv string `json:"api_key_env,omitempty"`
 	UpdatedAt     string `json:"updated_at,omitempty"`
 }
@@ -102,6 +116,7 @@ type CustomModelSummary struct {
 	Name        string `json:"name"`
 	ModelTarget string `json:"model_target"`
 	APIBase     string `json:"api_base"`
+	TargetPort  int    `json:"target_port,omitempty"`
 	HasAPIKey   bool   `json:"has_api_key"`
 }
 
@@ -122,17 +137,21 @@ type CustomModelRegisterRequest struct {
 	DisplayName  string `json:"display_name,omitempty"`
 	ModelID      string `json:"model_id"`
 	APIBase      string `json:"api_base"`
+	TargetPort   int    `json:"target_port,omitempty"`
 	APIKey       string `json:"api_key,omitempty"`
 	SwitchActive bool   `json:"switch_active"`
 	DryRun       bool   `json:"dry_run,omitempty"`
 }
 
 // isBlockedEndpointIP rejects loopback, link-local (including cloud metadata
-// 169.254.169.254), multicast, and unspecified addresses while permitting
-// private RFC1918/RFC4193 VPC and in-cluster pod/service IPs needed for
-// on-prem and self-hosted open-weight models.
+// 169.254.169.254), GKE IPv6 metadata (fd20:ce::254), multicast, and
+// unspecified addresses while permitting private RFC1918/RFC4193 VPC and
+// in-cluster pod/service IPs needed for on-prem and self-hosted models.
 func isBlockedEndpointIP(ip net.IP) bool {
 	if ip == nil {
+		return true
+	}
+	if gkeMetadataIPv6 != nil && ip.Equal(gkeMetadataIPv6) {
 		return true
 	}
 	return ip.IsLoopback() ||
@@ -143,7 +162,8 @@ func isBlockedEndpointIP(ip net.IP) bool {
 }
 
 // validateEndpointURL checks that rawURL is a clean http(s) base URL with no
-// embedded credentials and not pointing at loopback or cloud metadata hosts.
+// embedded credentials, query/fragment, zoned IPv6, shorthand numeric IPv4,
+// trailing-dot loopback/metadata hosts, or blocked IPs.
 func validateEndpointURL(rawURL string) (*url.URL, string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/")
 	if trimmed == "" {
@@ -166,11 +186,21 @@ func validateEndpointURL(rawURL string) (*url.URL, string, error) {
 	if u.RawQuery != "" || u.Fragment != "" {
 		return nil, "", errors.New("endpoint URL must not include a query string or fragment")
 	}
-	host := strings.ToLower(u.Hostname())
-	if blockedEndpointHosts[host] || strings.HasSuffix(host, ".localhost") {
+	rawHost := strings.ToLower(u.Hostname())
+	if strings.Contains(rawHost, ipv6ZoneDelimiter) {
 		return nil, "", errBlockedEndpointAddress
 	}
-	if ip := net.ParseIP(host); ip != nil && isBlockedEndpointIP(ip) {
+	host := strings.TrimSuffix(rawHost, ".")
+	if host == "" || blockedEndpointHosts[host] || strings.HasSuffix(host, ".localhost") {
+		return nil, "", errBlockedEndpointAddress
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedEndpointIP(ip) {
+			return nil, "", errBlockedEndpointAddress
+		}
+		return u, trimmed, nil
+	}
+	if nonDottedNumericHostPattern.MatchString(host) {
 		return nil, "", errBlockedEndpointAddress
 	}
 	return u, trimmed, nil
@@ -488,6 +518,15 @@ func (s *server) handleModelsCustom(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_model", "Served model ID is required and may only contain letters, digits, and . _ / @ : -.")
 		return
 	}
+	if modelID == defaultAssistModel || modelID == hermesAgentModelAlias {
+		writeError(w, http.StatusBadRequest, "reserved_model_id",
+			fmt.Sprintf("Model ID %q is reserved for internal gateway routing; use the model's actual served name.", modelID))
+		return
+	}
+	if req.TargetPort != 0 && (req.TargetPort < minCustomTargetPort || req.TargetPort > maxCustomTargetPort) {
+		writeError(w, http.StatusBadRequest, "invalid_target_port", "Target port must be between 1 and 65535.")
+		return
+	}
 	_, normalizedBase, err := validateEndpointURL(req.APIBase)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_api_base", err.Error())
@@ -561,11 +600,13 @@ func (s *server) handleModelsCustom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Never inherit a prior credentialEnv when apiKey is blank: the pre-save
+	// probe above already proved this endpoint works without a key, and
+	// carrying an old key over would leak it if api_base changed.
 	credentialEnv := ""
 	existingIndex := -1
 	for i, existing := range records {
 		if existing.ID == modelID {
-			credentialEnv = existing.CredentialEnv
 			existingIndex = i
 			break
 		}
@@ -597,6 +638,7 @@ func (s *server) handleModelsCustom(w http.ResponseWriter, r *http.Request) {
 		Name:          displayName,
 		ModelTarget:   target,
 		APIBase:       normalizedBase,
+		TargetPort:    req.TargetPort,
 		CredentialEnv: credentialEnv,
 		UpdatedAt:     now,
 	}

@@ -3067,6 +3067,18 @@
                 style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px"
               />
             </label>
+            <label style="display: flex; flex-direction: column; gap: 4px; font-size: 12px">
+              <span>Pod Target Port (optional, for in-cluster Services)</span>
+              <input
+                type="number"
+                min="1"
+                max="65535"
+                id="custom-model-target-port"
+                placeholder="Leave blank if Service port matches pod container port"
+                autocomplete="off"
+                style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 13px"
+              />
+            </label>
             <div
               id="custom-model-status"
               role="status"
@@ -9052,6 +9064,7 @@
         const select = $("header-reasoning-select");
         const spinner = $("header-reasoning-spinner");
 
+        stopModelRolloutPoll();
         if (spinner) spinner.hidden = false;
         if (select) select.disabled = true;
 
@@ -9191,10 +9204,17 @@
         const apiKey = ($("custom-model-api-key") && $("custom-model-api-key").value.trim()) || "";
         const modelID = ($("custom-model-id") && $("custom-model-id").value.trim()) || "";
         const displayName = ($("custom-model-name") && $("custom-model-name").value.trim()) || "";
+        const rawTargetPort = ($("custom-model-target-port") && $("custom-model-target-port").value.trim()) || "";
+        const targetPort = rawTargetPort ? parseInt(rawTargetPort, 10) : 0;
         if (!apiBase || !modelID) {
           setCustomModelStatus("error", "Endpoint Base URL and Served Model ID are required.", "");
           return;
         }
+        if (rawTargetPort && (Number.isNaN(targetPort) || targetPort < 1 || targetPort > 65535)) {
+          setCustomModelStatus("error", "Pod Target Port must be a number between 1 and 65535.", "");
+          return;
+        }
+        if (!dryRun) stopModelRolloutPoll();
         const testBtn = $("custom-model-test-btn");
         const saveBtn = $("custom-model-save-btn");
         if (testBtn) testBtn.disabled = true;
@@ -9215,6 +9235,7 @@
               display_name: displayName,
               model_id: modelID,
               api_base: apiBase,
+              target_port: targetPort || undefined,
               api_key: apiKey,
               switch_active: !dryRun,
               dry_run: dryRun,
@@ -9271,6 +9292,7 @@
           modelID = customTarget.trim();
         }
 
+        stopModelRolloutPoll();
         if (spinner) spinner.hidden = false;
         if (select) select.disabled = true;
 

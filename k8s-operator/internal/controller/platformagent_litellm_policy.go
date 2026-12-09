@@ -382,7 +382,7 @@ func litellmCustomModelEgressRules(agent *agentv1alpha1.PlatformAgent) []network
 	seen := map[string]bool{}
 	var rules []networkingv1.NetworkPolicyEgressRule
 	for _, entry := range entries {
-		peer, port, key, ok := customModelEgressPeer(entry.APIBase)
+		peer, port, key, ok := customModelEgressPeer(entry.APIBase, entry.TargetPort, agent.Namespace)
 		if !ok || seen[key] {
 			continue
 		}
@@ -395,21 +395,26 @@ func litellmCustomModelEgressRules(agent *agentv1alpha1.PlatformAgent) []network
 	return rules
 }
 
-func customModelEgressPeer(apiBase string) (networkingv1.NetworkPolicyPeer, int, string, bool) {
+func customModelEgressPeer(apiBase string, targetPort int, defaultNamespace string) (networkingv1.NetworkPolicyPeer, int, string, bool) {
 	u, err := url.Parse(apiBase)
 	if err != nil || u.Hostname() == "" {
 		return networkingv1.NetworkPolicyPeer{}, 0, "", false
 	}
-	port := defaultPortHTTP
+	port := int(httpPort)
 	if strings.EqualFold(u.Scheme, schemeHTTPS) {
-		port = defaultPortHTTPS
+		port = int(httpsPort)
 	}
 	if rawPort := u.Port(); rawPort != "" {
 		var parsed int
-		if _, err := fmt.Sscanf(rawPort, "%d", &parsed); err != nil || parsed < minTCPPort || parsed > maxTCPPort {
+		if _, err := fmt.Sscanf(rawPort, "%d", &parsed); err != nil || parsed < minTCPPortNumber || parsed > maxTCPPortNumber {
 			return networkingv1.NetworkPolicyPeer{}, 0, "", false
 		}
 		port = parsed
+	}
+	// When the Service translates to a different container targetPort,
+	// NetworkPolicy matches the post-DNAT pod port rather than the Service port.
+	if targetPort >= minTCPPortNumber && targetPort <= maxTCPPortNumber {
+		port = targetPort
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	if ip := net.ParseIP(host); ip != nil {
@@ -425,10 +430,17 @@ func customModelEgressPeer(apiBase string) (networkingv1.NetworkPolicyPeer, int,
 			IPBlock: &networkingv1.IPBlock{CIDR: cidr},
 		}, port, key, true
 	}
-	// In-cluster Service DNS: <service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local
+	// In-cluster Service DNS: bare <service> (same namespace as PlatformAgent),
+	// or <service>.<namespace>.svc[.cluster.local].
 	parts := strings.Split(host, ".")
-	if len(parts) >= 3 && parts[2] == "svc" && len(validation.IsDNS1123Label(parts[1])) == 0 {
-		ns := parts[1]
+	var ns string
+	switch {
+	case len(parts) == 1 && len(validation.IsDNS1123Label(host)) == 0 && len(validation.IsDNS1123Label(defaultNamespace)) == 0:
+		ns = defaultNamespace
+	case len(parts) >= 3 && parts[2] == "svc" && len(validation.IsDNS1123Label(parts[1])) == 0:
+		ns = parts[1]
+	}
+	if ns != "" {
 		key := fmt.Sprintf("ns:%s:%d", ns, port)
 		return networkingv1.NetworkPolicyPeer{
 			NamespaceSelector: &metav1.LabelSelector{

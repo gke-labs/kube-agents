@@ -412,9 +412,15 @@ func TestReconcileLiteLLMActiveModel_CrossProviderCleanupAndSSRFRejection(t *tes
 	// SSRF URLs and query strings must be rejected by validCustomModelAPIBase.
 	for _, badURL := range []string{
 		"http://169.254.169.254/computeMetadata/v1",
+		"http://[fd20:ce::254]/computeMetadata/v1",
 		"http://127.0.0.1:8080/v1",
 		"http://localhost:8000/v1",
+		"http://localhost.:8000/v1",
 		"http://metadata.google.internal/v1",
+		"http://metadata.google.internal./v1",
+		"http://[::1%25lo]:8000/v1",
+		"http://2852039166/v1",
+		"http://127.1:8000/v1",
 		"http://10.10.0.5:8000/v1?foo=bar",
 	} {
 		if validCustomModelAPIBase(badURL) {
@@ -422,14 +428,17 @@ func TestReconcileLiteLLMActiveModel_CrossProviderCleanupAndSSRFRejection(t *tes
 		}
 	}
 
-	// Switching from Gemini (with thinking) to Claude must strip thinking and add additional_drop_params.
+	// Switching from Gemini (with thinking) to Claude must strip thinking,
+	// strip reasoning_effort, add additional_drop_params, and add Claude
+	// router_settings.default_litellm_params.cache_control_injection_points.
 	agent := &agentv1alpha1.PlatformAgent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "platform-agent",
 			Namespace: ns,
 			Annotations: map[string]string{
-				activeModelAnnotation:  "claude-opus-5",
-				activeTargetAnnotation: "vertex_ai/claude-opus-5",
+				activeModelAnnotation:    "claude-opus-5",
+				activeTargetAnnotation:   "vertex_ai/claude-opus-5",
+				reasoningLevelAnnotation: "high",
 			},
 		},
 	}
@@ -449,8 +458,85 @@ func TestReconcileLiteLLMActiveModel_CrossProviderCleanupAndSSRFRejection(t *tes
 	if _, hasThinking := byName[agentModelName][yamlKeyThinking]; hasThinking {
 		t.Error("Claude switch left stale thinking param on model-default")
 	}
+	if _, hasEffort := byName[agentModelName][yamlKeyReasoningEffort]; hasEffort {
+		t.Error("Claude switch left stale reasoning_effort on non-Gemini model-default")
+	}
 	if _, hasDrop := byName[agentModelName][yamlKeyAdditionalDropParam]; !hasDrop {
 		t.Error("Claude switch did not add additional_drop_params on model-default")
+	}
+	rs, _ := parsed[yamlKeyRouterSettings].(map[string]any)
+	dlp, _ := rs[yamlKeyDefaultLitellmParams].(map[string]any)
+	if _, hasCache := dlp[yamlKeyCacheControlInjection]; !hasCache {
+		t.Error("Claude switch did not add cache_control_injection_points to router_settings")
+	}
+
+	// Switching from Claude back to Gemini must remove cache_control_injection_points
+	// and additional_drop_params so Gemini never hits Vertex explicit-caching 401s.
+	agent.Annotations[activeModelAnnotation] = "gemini-3.8-flash"
+	agent.Annotations[activeTargetAnnotation] = "vertex_ai/gemini-3.8-flash"
+	agent.Annotations[reasoningLevelAnnotation] = reasoningLevelDynamic
+	if err := r.reconcileLiteLLMActiveModel(context.Background(), agent); err != nil {
+		t.Fatalf("switch back to gemini error = %v", err)
+	}
+	_ = r.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: litellmConfigMapName}, gotCM)
+	parsed = nil
+	_ = yaml.Unmarshal([]byte(gotCM.Data[litellmConfigKey]), &parsed)
+	if rs2, _ := parsed[yamlKeyRouterSettings].(map[string]any); rs2 != nil {
+		if dlp2, _ := rs2[yamlKeyDefaultLitellmParams].(map[string]any); dlp2 != nil {
+			if _, hasCache := dlp2[yamlKeyCacheControlInjection]; hasCache {
+				t.Error("Gemini switch left stale cache_control_injection_points in router_settings")
+			}
+		}
+	}
+	if !isClaudeDropTarget("sap/anthropic--claude-opus") {
+		t.Error("sap/anthropic--claude-opus should be classified as a Claude drop target")
+	}
+}
+
+func TestReconcileLiteLLMActiveModel_ReservedAliasAndNoPresetHijack(t *testing.T) {
+	ns := "kube-agents"
+	dep, cm := makeTestLiteLLMObjects(ns)
+	customJSON, _ := json.Marshal([]customModelEntry{
+		{
+			ID:          agentModelName, // Reserved — must be ignored!
+			ModelTarget: "hosted_vllm/hijack",
+			APIBase:     "http://10.10.0.9:8000/v1",
+		},
+		{
+			ID:          "gemini-3.8-flash", // Same short ID as preset, different target.
+			ModelTarget: "hosted_vllm/gemini-3.8-flash",
+			APIBase:     "http://10.10.0.9:8000/v1",
+		},
+	})
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "platform-agent",
+			Namespace: ns,
+			Annotations: map[string]string{
+				activeModelAnnotation:  "gemini-3.8-flash",
+				activeTargetAnnotation: "vertex_ai/gemini-3.8-flash",
+				customModelsAnnotation: string(customJSON),
+			},
+		},
+	}
+	r, _ := newTestLiteLLMReconciler(t, dep, cm, agent)
+	if err := r.reconcileLiteLLMActiveModel(context.Background(), agent); err != nil {
+		t.Fatalf("reconcile error = %v", err)
+	}
+	gotCM := &corev1.ConfigMap{}
+	_ = r.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: litellmConfigMapName}, gotCM)
+	var parsed map[string]any
+	_ = yaml.Unmarshal([]byte(gotCM.Data[litellmConfigKey]), &parsed)
+	byName := map[string]map[string]any{}
+	for _, item := range parsed[yamlKeyModelList].([]any) {
+		m := item.(map[string]any)
+		byName[m[yamlKeyModelName].(string)] = m[yamlKeyLitellmParams].(map[string]any)
+	}
+	if byName[agentModelName][yamlKeyModel] != "vertex_ai/gemini-3.8-flash" {
+		t.Errorf("model-default hijacked: %#v", byName[agentModelName])
+	}
+	if _, hasBase := byName[agentModelName][yamlKeyAPIBase]; hasBase {
+		t.Errorf("vertex_ai/gemini-3.8-flash inherited custom api_base from hosted_vllm/gemini-3.8-flash")
 	}
 }
 
@@ -459,7 +545,13 @@ func TestLiteLLMCustomModelEgressRules(t *testing.T) {
 		{
 			ID:          "svc-vllm",
 			ModelTarget: "hosted_vllm/qwen3-32b",
-			APIBase:     "http://vllm.ml-serving.svc.cluster.local:8000/v1",
+			APIBase:     "http://vllm.ml-serving.svc.cluster.local/v1",
+			TargetPort:  8000,
+		},
+		{
+			ID:          "bare-svc",
+			ModelTarget: "hosted_vllm/ollama-model",
+			APIBase:     "http://ollama:11434/v1",
 		},
 		{
 			ID:          "vpc-vllm",
@@ -467,9 +559,14 @@ func TestLiteLLMCustomModelEgressRules(t *testing.T) {
 			APIBase:     "http://10.10.0.5:8080/v1",
 		},
 		{
-			ID:          "blocked-metadata",
+			ID:          "blocked-metadata-v4",
 			ModelTarget: "hosted_vllm/bad",
 			APIBase:     "http://169.254.169.254/v1",
+		},
+		{
+			ID:          "blocked-metadata-v6",
+			ModelTarget: "hosted_vllm/bad6",
+			APIBase:     "http://[fd20:ce::254]/v1",
 		},
 	})
 	agent := &agentv1alpha1.PlatformAgent{
@@ -482,19 +579,25 @@ func TestLiteLLMCustomModelEgressRules(t *testing.T) {
 		},
 	}
 	rules := litellmCustomModelEgressRules(agent)
-	if len(rules) != 2 {
-		t.Fatalf("got %d egress rules, want 2 (metadata must be rejected): %+v", len(rules), rules)
+	if len(rules) != 3 {
+		t.Fatalf("got %d egress rules, want 3 (IPv4/IPv6 metadata must be rejected): %+v", len(rules), rules)
 	}
 	if rules[0].To[0].NamespaceSelector == nil || rules[0].To[0].NamespaceSelector.MatchLabels[labelMetadataName] != "ml-serving" {
 		t.Errorf("rule 0 peer = %+v, want namespace ml-serving", rules[0].To[0])
 	}
 	if rules[0].Ports[0].Port.IntVal != 8000 {
-		t.Errorf("rule 0 port = %d, want 8000", rules[0].Ports[0].Port.IntVal)
+		t.Errorf("rule 0 port = %d, want targetPort 8000", rules[0].Ports[0].Port.IntVal)
 	}
-	if rules[1].To[0].IPBlock == nil || rules[1].To[0].IPBlock.CIDR != "10.10.0.5/32" {
-		t.Errorf("rule 1 peer = %+v, want 10.10.0.5/32", rules[1].To[0])
+	if rules[1].To[0].NamespaceSelector == nil || rules[1].To[0].NamespaceSelector.MatchLabels[labelMetadataName] != "kube-agents" {
+		t.Errorf("rule 1 peer = %+v, want default namespace kube-agents", rules[1].To[0])
 	}
-	if rules[1].Ports[0].Port.IntVal != 8080 {
-		t.Errorf("rule 1 port = %d, want 8080", rules[1].Ports[0].Port.IntVal)
+	if rules[1].Ports[0].Port.IntVal != 11434 {
+		t.Errorf("rule 1 port = %d, want 11434", rules[1].Ports[0].Port.IntVal)
+	}
+	if rules[2].To[0].IPBlock == nil || rules[2].To[0].IPBlock.CIDR != "10.10.0.5/32" {
+		t.Errorf("rule 2 peer = %+v, want 10.10.0.5/32", rules[2].To[0])
+	}
+	if rules[2].Ports[0].Port.IntVal != 8080 {
+		t.Errorf("rule 2 port = %d, want 8080", rules[2].Ports[0].Port.IntVal)
 	}
 }

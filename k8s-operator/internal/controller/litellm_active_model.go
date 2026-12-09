@@ -71,30 +71,42 @@ const (
 	reasoningLevelOff     = "off"
 
 	// YAML field keys in LiteLLM's config.yaml.
-	yamlKeyModelList           = "model_list"
-	yamlKeyModelName           = "model_name"
-	yamlKeyLitellmParams       = "litellm_params"
-	yamlKeyModel               = "model"
-	yamlKeyAPIBase             = "api_base"
-	yamlKeyAPIKey              = "api_key"
-	yamlKeySSLVerify           = "ssl_verify"
-	yamlKeyReasoningEffort     = "reasoning_effort"
-	yamlKeyThinking            = "thinking"
-	yamlKeyThinkingType        = "type"
-	yamlValThinkingEnabled     = "enabled"
-	yamlKeyAdditionalDropParam = "additional_drop_params"
+	yamlKeyModelList             = "model_list"
+	yamlKeyModelName             = "model_name"
+	yamlKeyLitellmParams         = "litellm_params"
+	yamlKeyRouterSettings        = "router_settings"
+	yamlKeyDefaultLitellmParams  = "default_litellm_params"
+	yamlKeyCacheControlInjection = "cache_control_injection_points"
+	yamlKeyModel                 = "model"
+	yamlKeyAPIBase               = "api_base"
+	yamlKeyAPIKey                = "api_key"
+	yamlKeySSLVerify             = "ssl_verify"
+	yamlKeyReasoningEffort       = "reasoning_effort"
+	yamlKeyThinking              = "thinking"
+	yamlKeyThinkingType          = "type"
+	yamlValThinkingEnabled       = "enabled"
+	yamlKeyAdditionalDropParam   = "additional_drop_params"
+	yamlKeyCacheLocation         = "location"
+	yamlKeyCacheRole             = "role"
+	yamlKeyCacheIndex            = "index"
+	yamlValCacheLocationMessage  = "message"
+	yamlValCacheRoleSystem       = "system"
+	yamlValCacheLastMessageIndex = -1
 
-	providerPrefixVertexAI  = "vertex_ai/"
-	providerPrefixGemini    = "gemini/"
-	providerPrefixAnthropic = "anthropic/"
-	claudeModelNamePrefix   = "claude-"
-	localhostDomainSuffix   = ".localhost"
-	schemeHTTP              = "http"
-	schemeHTTPS             = "https"
-	defaultPortHTTP         = 80
-	defaultPortHTTPS        = 443
-	minTCPPort              = 1
-	maxTCPPort              = 65535
+	providerPrefixVertexAI          = "vertex_ai/"
+	providerPrefixGemini            = "gemini/"
+	providerPrefixAnthropic         = "anthropic/"
+	providerPrefixSAP               = "sap/"
+	providerPrefixOpenRouter        = "openrouter/"
+	claudeModelNamePrefix           = "claude-"
+	vertexAnthropicPublishersPrefix = "publishers/anthropic/models/claude-"
+	sapAnthropicPrefix              = "anthropic--"
+	openRouterAnthropicClaudePrefix = "anthropic/claude-"
+	openRouterLatestAliasPrefix     = "~"
+	localhostDomainSuffix           = ".localhost"
+	schemeHTTP                      = "http"
+	schemeHTTPS                     = "https"
+	ipv6ZoneDelimiter               = "%"
 )
 
 var (
@@ -109,6 +121,11 @@ var (
 
 	// geminiThinkingModelPattern matches charts/kube-agents/templates/_helpers.tpl.
 	geminiThinkingModelPattern = regexp.MustCompile(`^gemini-(2[.]5|[3-9]|(pro|flash|flash-lite)-latest$)`)
+
+	// nonDottedNumericHostPattern catches shorthand numeric IPv4 literals
+	// (e.g. 2852039166, 127.1, 0x7f000001) that net.ParseIP rejects as nil
+	// but libc getaddrinfo still resolves to loopback or metadata IPs.
+	nonDottedNumericHostPattern = regexp.MustCompile(`^(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+)){0,3}$`)
 
 	allowedExplicitReasoningEfforts = map[string]bool{
 		"low":    true,
@@ -140,6 +157,7 @@ type customModelEntry struct {
 	Name          string `json:"name,omitempty"`
 	ModelTarget   string `json:"model_target"`
 	APIBase       string `json:"api_base"`
+	TargetPort    int    `json:"target_port,omitempty"`
 	CredentialEnv string `json:"api_key_env,omitempty"`
 	UpdatedAt     string `json:"updated_at,omitempty"`
 }
@@ -150,8 +168,9 @@ type customModelEntry struct {
 // Deployment/litellm whenever the effective config or credential revision
 // changes.
 //
-// It preserves all unrelated entries in model_list and all top-level LiteLLM
-// settings (general_settings, router_settings, litellm_settings). When no live
+// It preserves all unrelated entries in model_list and unrelated top-level
+// LiteLLM settings (general_settings, litellm_settings, and router_settings
+// keys other than Claude cache_control_injection_points). When no live
 // switching annotations are present, or when Deployment/litellm is absent, it
 // is a zero-cost no-op.
 func (r *PlatformAgentReconciler) reconcileLiteLLMActiveModel(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
@@ -197,11 +216,11 @@ func (r *PlatformAgentReconciler) reconcileLiteLLMActiveModel(ctx context.Contex
 		return fmt.Errorf("reading LiteLLM Deployment for live model switch: %w", err)
 	}
 
-	cm, deployed, err := r.mountedLiteLLMConfigMap(ctx, agent.Namespace)
+	cm, err := r.mountedLiteLLMConfigMapFromDeployment(ctx, agent.Namespace, dep)
 	if err != nil {
 		return fmt.Errorf("reading mounted LiteLLM ConfigMap for live model switch: %w", err)
 	}
-	if !deployed || cm == nil {
+	if cm == nil {
 		return nil
 	}
 
@@ -251,6 +270,25 @@ func (r *PlatformAgentReconciler) reconcileLiteLLMActiveModel(ctx context.Contex
 	return nil
 }
 
+func (r *PlatformAgentReconciler) mountedLiteLLMConfigMapFromDeployment(ctx context.Context, namespace string, dep *appsv1.Deployment) (*corev1.ConfigMap, error) {
+	for _, v := range dep.Spec.Template.Spec.Volumes {
+		if v.ConfigMap == nil || !isLiteLLMConfigMapName(v.ConfigMap.Name) {
+			continue
+		}
+		mounted := &corev1.ConfigMap{}
+		if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: v.ConfigMap.Name}, mounted); err != nil {
+			if errors.IsNotFound(err) {
+				continue
+			}
+			return nil, err
+		}
+		if _, ok := mounted.Data[litellmConfigKey]; ok {
+			return mounted, nil
+		}
+	}
+	return nil, nil
+}
+
 func validActiveModelTarget(target string) bool {
 	if !validActiveModelToken.MatchString(target) {
 		return false
@@ -259,8 +297,15 @@ func validActiveModelTarget(target string) bool {
 	return found && provider != "" && model != ""
 }
 
+func isReservedModelAlias(id string) bool {
+	return id == agentModelName || id == hermesAgentModelAlias
+}
+
 func isBlockedCustomEndpointIP(ip net.IP) bool {
 	if ip == nil {
+		return true
+	}
+	if isMetadataAddress(ip.String()) {
 		return true
 	}
 	return ip.IsLoopback() ||
@@ -272,8 +317,9 @@ func isBlockedCustomEndpointIP(ip net.IP) bool {
 
 // validCustomModelAPIBase enforces the same SSRF and URL hygiene rules as
 // a2a/cmd/web-console/custom_models.go so a direct PlatformAgent annotation
-// patch can never point LiteLLM at loopback, link-local/metadata, multicast,
-// or malformed URLs.
+// patch can never point LiteLLM at loopback, link-local/metadata (IPv4 or
+// GKE IPv6 fd20:ce::254), zoned IPv6, shorthand numeric IPv4, multicast, or
+// malformed URLs.
 func validCustomModelAPIBase(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil {
@@ -286,11 +332,19 @@ func validCustomModelAPIBase(raw string) bool {
 	if scheme != schemeHTTP && scheme != schemeHTTPS {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	if blockedCustomEndpointHosts[host] || strings.HasSuffix(host, localhostDomainSuffix) {
+	rawHost := strings.ToLower(u.Hostname())
+	if strings.Contains(rawHost, ipv6ZoneDelimiter) {
 		return false
 	}
-	if ip := net.ParseIP(host); ip != nil && isBlockedCustomEndpointIP(ip) {
+	host := strings.TrimSuffix(rawHost, ".")
+	if host == "" || blockedCustomEndpointHosts[host] || strings.HasSuffix(host, localhostDomainSuffix) {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return !isBlockedCustomEndpointIP(ip)
+	}
+	// Reject non-dotted / shorthand numeric IPv4 literals (e.g. 2852039166, 127.1).
+	if nonDottedNumericHostPattern.MatchString(host) {
 		return false
 	}
 	return true
@@ -311,7 +365,10 @@ func parseCustomModelsAnnotation(raw string) ([]customModelEntry, error) {
 		e.ModelTarget = strings.TrimSpace(e.ModelTarget)
 		e.APIBase = strings.TrimRight(strings.TrimSpace(e.APIBase), "/")
 		e.CredentialEnv = strings.TrimSpace(e.CredentialEnv)
-		if !validActiveModelToken.MatchString(e.ID) || !validActiveModelTarget(e.ModelTarget) || !validCustomModelAPIBase(e.APIBase) {
+		if !validActiveModelToken.MatchString(e.ID) || isReservedModelAlias(e.ID) || !validActiveModelTarget(e.ModelTarget) || !validCustomModelAPIBase(e.APIBase) {
+			continue
+		}
+		if e.TargetPort != 0 && (e.TargetPort < minTCPPortNumber || e.TargetPort > maxTCPPortNumber) {
 			continue
 		}
 		if e.CredentialEnv != "" && !validCustomModelEnvName.MatchString(e.CredentialEnv) {
@@ -326,8 +383,9 @@ func parseCustomModelsAnnotation(raw string) ([]customModelEntry, error) {
 }
 
 // reconcileLiteLLMConfigYAML applies custom model registrations, active model
-// switches, and reasoning-level updates onto config.yaml while preserving all
-// other entries in model_list and all top-level settings.
+// switches, reasoning-level updates, and Claude cache_control_injection_points
+// reconciliation onto config.yaml while preserving all other entries in
+// model_list and unrelated top-level settings.
 func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoningLevel string, customModels []customModelEntry) (string, bool, error) {
 	var doc map[string]any
 	if err := yaml.Unmarshal([]byte(existingYAML), &doc); err != nil {
@@ -354,9 +412,9 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 		}
 	}
 
-	// 2. Switch model-default and hermes-agent if activeTarget is set, or update
-	// reasoning level in-place on existing model-default and hermes-agent when
-	// only reasoningLevel was changed on a fresh install.
+	// 2. Switch model-default, hermes-agent, and the direct alias if
+	// activeTarget is set, or update reasoning level in-place on existing
+	// primary/direct entries when only reasoningLevel was changed.
 	if activeTarget != "" {
 		if activeModel == "" {
 			if _, m, found := strings.Cut(activeTarget, inferenceProviderSeparator); found {
@@ -366,9 +424,9 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 			}
 		}
 
-		// Look up any existing entry matching activeTarget (or activeModel) so
-		// custom api_base / api_key / ssl_verify parameters are carried over.
-		sourceParams := findSourceLitellmParams(entries, activeModel, activeTarget, customModels)
+		// Look up any existing entry matching activeTarget so custom
+		// api_base / api_key / ssl_verify parameters are carried over.
+		sourceParams := findSourceLitellmParams(entries, activeTarget, customModels)
 
 		hasDefault := false
 		hasHermes := false
@@ -388,6 +446,9 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 				}
 			case activeModel:
 				hasDirect = true
+				if applyActiveTargetToEntry(entry, activeTarget, reasoningLevel, sourceParams) {
+					mutated = true
+				}
 			}
 		}
 		if !hasDefault {
@@ -400,22 +461,36 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 			entries = append(entries, entry)
 			mutated = true
 		}
-		if !hasDirect && activeModel != "" && activeModel != agentModelName && activeModel != hermesAgentModelAlias {
+		if !hasDirect && activeModel != "" && !isReservedModelAlias(activeModel) {
 			entry := newAliasEntry(activeModel, activeTarget, reasoningLevel, sourceParams)
 			entries = append(entries, entry)
 			mutated = true
 		}
+
+		if reconcileClaudeCacheControl(doc, activeTarget) {
+			mutated = true
+		}
 	} else if reasoningLevel != "" {
+		var defaultTarget string
 		for _, entry := range entries {
 			name, _ := entry[yamlKeyModelName].(string)
-			if name != agentModelName && name != hermesAgentModelAlias {
-				continue
+			if name == agentModelName {
+				if params, _ := entry[yamlKeyLitellmParams].(map[string]any); params != nil {
+					defaultTarget, _ = params[yamlKeyModel].(string)
+				}
+				break
 			}
+		}
+		for _, entry := range entries {
+			name, _ := entry[yamlKeyModelName].(string)
 			params, _ := entry[yamlKeyLitellmParams].(map[string]any)
 			if params == nil {
 				continue
 			}
 			existingTarget, _ := params[yamlKeyModel].(string)
+			if name != agentModelName && name != hermesAgentModelAlias && (defaultTarget == "" || existingTarget != defaultTarget) {
+				continue
+			}
 			if applyReasoningLevelToParams(params, existingTarget, reasoningLevel) {
 				mutated = true
 			}
@@ -441,6 +516,9 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 }
 
 func upsertCustomModelEntry(entries *[]map[string]any, cm customModelEntry) bool {
+	if isReservedModelAlias(cm.ID) {
+		return false
+	}
 	desiredParams := map[string]any{
 		yamlKeyModel:   cm.ModelTarget,
 		yamlKeyAPIBase: cm.APIBase,
@@ -487,9 +565,9 @@ func upsertCustomModelEntry(entries *[]map[string]any, cm customModelEntry) bool
 	return true
 }
 
-func findSourceLitellmParams(entries []map[string]any, activeModel, activeTarget string, customModels []customModelEntry) map[string]any {
+func findSourceLitellmParams(entries []map[string]any, activeTarget string, customModels []customModelEntry) map[string]any {
 	for _, cm := range customModels {
-		if cm.ModelTarget == activeTarget || cm.ID == activeModel {
+		if cm.ModelTarget == activeTarget {
 			p := map[string]any{
 				yamlKeyAPIBase: cm.APIBase,
 			}
@@ -501,7 +579,7 @@ func findSourceLitellmParams(entries []map[string]any, activeModel, activeTarget
 	}
 	for _, entry := range entries {
 		name, _ := entry[yamlKeyModelName].(string)
-		if name == agentModelName || name == hermesAgentModelAlias {
+		if isReservedModelAlias(name) {
 			continue
 		}
 		params, _ := entry[yamlKeyLitellmParams].(map[string]any)
@@ -509,7 +587,7 @@ func findSourceLitellmParams(entries []map[string]any, activeModel, activeTarget
 			continue
 		}
 		model, _ := params[yamlKeyModel].(string)
-		if model == activeTarget || name == activeModel {
+		if model == activeTarget {
 			copied := map[string]any{}
 			for _, k := range carriedLitellmParamKeys {
 				if v, ok := params[k]; ok {
@@ -533,15 +611,80 @@ func isGeminiThinkingTarget(target string) bool {
 	return geminiThinkingModelPattern.MatchString(baseName)
 }
 
+func isVertexClaudeTarget(target string) bool {
+	if !strings.HasPrefix(target, providerPrefixVertexAI) {
+		return false
+	}
+	model := strings.TrimPrefix(target, providerPrefixVertexAI)
+	return strings.HasPrefix(model, claudeModelNamePrefix) || strings.HasPrefix(model, vertexAnthropicPublishersPrefix)
+}
+
 func isClaudeDropTarget(target string) bool {
-	if strings.HasPrefix(target, providerPrefixAnthropic) {
+	if strings.HasPrefix(target, providerPrefixAnthropic) || isVertexClaudeTarget(target) {
 		return true
 	}
-	if strings.HasPrefix(target, providerPrefixVertexAI) {
-		model := strings.TrimPrefix(target, providerPrefixVertexAI)
-		return strings.HasPrefix(model, claudeModelNamePrefix)
+	if strings.HasPrefix(target, providerPrefixSAP) {
+		return strings.HasPrefix(strings.TrimPrefix(target, providerPrefixSAP), sapAnthropicPrefix)
 	}
 	return false
+}
+
+func isClaudeCacheTarget(target string) bool {
+	if strings.HasPrefix(target, providerPrefixAnthropic) || isVertexClaudeTarget(target) {
+		return true
+	}
+	if strings.HasPrefix(target, providerPrefixOpenRouter) {
+		model := strings.TrimPrefix(strings.TrimPrefix(target, providerPrefixOpenRouter), openRouterLatestAliasPrefix)
+		return strings.HasPrefix(model, openRouterAnthropicClaudePrefix)
+	}
+	return false
+}
+
+// reconcileClaudeCacheControl keeps router_settings.default_litellm_params.cache_control_injection_points
+// in step with whether activeTarget is a Claude cache target (mirroring
+// charts/kube-agents/templates/_helpers.tpl), so switching from Claude to
+// Gemini never leaves cache_control markers that break Vertex Gemini requests.
+func reconcileClaudeCacheControl(doc map[string]any, activeTarget string) bool {
+	wantCache := isClaudeCacheTarget(activeTarget)
+	rs, _ := doc[yamlKeyRouterSettings].(map[string]any)
+	if !wantCache {
+		if rs == nil {
+			return false
+		}
+		dlp, _ := rs[yamlKeyDefaultLitellmParams].(map[string]any)
+		if dlp == nil {
+			return false
+		}
+		if _, exists := dlp[yamlKeyCacheControlInjection]; !exists {
+			return false
+		}
+		delete(dlp, yamlKeyCacheControlInjection)
+		if len(dlp) == 0 {
+			delete(rs, yamlKeyDefaultLitellmParams)
+		}
+		if len(rs) == 0 {
+			delete(doc, yamlKeyRouterSettings)
+		}
+		return true
+	}
+
+	if rs == nil {
+		rs = map[string]any{}
+		doc[yamlKeyRouterSettings] = rs
+	}
+	dlp, _ := rs[yamlKeyDefaultLitellmParams].(map[string]any)
+	if dlp == nil {
+		dlp = map[string]any{}
+		rs[yamlKeyDefaultLitellmParams] = dlp
+	}
+	if _, exists := dlp[yamlKeyCacheControlInjection]; exists {
+		return false
+	}
+	dlp[yamlKeyCacheControlInjection] = []any{
+		map[string]any{yamlKeyCacheLocation: yamlValCacheLocationMessage, yamlKeyCacheRole: yamlValCacheRoleSystem},
+		map[string]any{yamlKeyCacheLocation: yamlValCacheLocationMessage, yamlKeyCacheIndex: yamlValCacheLastMessageIndex},
+	}
+	return true
 }
 
 func applyReasoningLevelToParams(params map[string]any, target, reasoningLevel string) bool {
@@ -553,6 +696,11 @@ func applyReasoningLevelToParams(params map[string]any, target, reasoningLevel s
 			delete(params, yamlKeyThinking)
 			changed = true
 		}
+		if _, hasEffort := params[yamlKeyReasoningEffort]; hasEffort {
+			delete(params, yamlKeyReasoningEffort)
+			changed = true
+		}
+		return changed
 	}
 
 	switch {
@@ -579,13 +727,8 @@ func applyReasoningLevelToParams(params map[string]any, target, reasoningLevel s
 			delete(params, yamlKeyReasoningEffort)
 			changed = true
 		}
-		if isGemini && !hasThinkingEnabled(params) {
+		if !hasThinkingEnabled(params) {
 			params[yamlKeyThinking] = map[string]any{yamlKeyThinkingType: yamlValThinkingEnabled}
-			changed = true
-		}
-	case reasoningLevel == "" && !isGemini:
-		if _, hasEffort := params[yamlKeyReasoningEffort]; hasEffort {
-			delete(params, yamlKeyReasoningEffort)
 			changed = true
 		}
 	}

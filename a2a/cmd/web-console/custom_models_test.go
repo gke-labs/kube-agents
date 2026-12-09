@@ -18,9 +18,15 @@ func TestValidateEndpointURL_SSRFProtection(t *testing.T) {
 		"http://127.0.0.1:8000/v1",
 		"http://[::1]:8000/v1",
 		"http://localhost:8000/v1",
+		"http://localhost.:8000/v1",
 		"http://sub.localhost:8000/v1",
 		"http://169.254.169.254/computeMetadata/v1",
+		"http://[fd20:ce::254]/computeMetadata/v1",
 		"http://metadata.google.internal/computeMetadata/v1",
+		"http://metadata.google.internal./computeMetadata/v1",
+		"http://[::1%25lo]:8000/v1",
+		"http://2852039166/v1",
+		"http://127.1:8000/v1",
 		"http://user:pass@10.0.0.5:8000/v1",
 		"http://0.0.0.0:8000/v1",
 		"http://10.0.0.5:8000/v1?foo=bar",
@@ -292,6 +298,35 @@ func TestHandleModelsCustom_RegisterStoresKeyInSecretAndNeverEchoes(t *testing.T
 	}
 	if len(resp.CustomModels) != 1 || !resp.CustomModels[0].HasAPIKey {
 		t.Errorf("unexpected CustomModels: %+v", resp.CustomModels)
+	}
+
+	// Re-registering the same model_id on a new api_base with an empty api_key
+	// must clear CredentialEnv so the old key is never sent to the new host.
+	reRegBody := `{"model_id":"gemma-4-26b","api_base":"http://10.20.0.99:8000/v1","switch_active":true}`
+	reqRe := httptest.NewRequest(http.MethodPost, "/api/models/custom", strings.NewReader(reRegBody))
+	reqRe.Host = "localhost:8080"
+	reqRe.Header.Set("Content-Type", "application/json")
+	reqRe.Header.Set(consoleHeader, consoleHeaderValue)
+	recRe := httptest.NewRecorder()
+	h.ServeHTTP(recRe, reqRe)
+	if recRe.Code != http.StatusOK {
+		t.Fatalf("re-register status = %d, want 200: %s", recRe.Code, recRe.Body.String())
+	}
+	var respRe ModelsResponse
+	_ = json.Unmarshal(recRe.Body.Bytes(), &respRe)
+	if len(respRe.CustomModels) != 1 || respRe.CustomModels[0].HasAPIKey {
+		t.Fatalf("expected HasAPIKey=false after re-registering without key, got %+v", respRe.CustomModels)
+	}
+
+	// Reserved model IDs must be rejected.
+	reqRes := httptest.NewRequest(http.MethodPost, "/api/models/custom", strings.NewReader(`{"model_id":"model-default","api_base":"http://10.20.0.5:8000/v1"}`))
+	reqRes.Host = "localhost:8080"
+	reqRes.Header.Set("Content-Type", "application/json")
+	reqRes.Header.Set(consoleHeader, consoleHeaderValue)
+	recRes := httptest.NewRecorder()
+	h.ServeHTTP(recRes, reqRes)
+	if recRes.Code != http.StatusBadRequest {
+		t.Fatalf("reserved model_id status = %d, want 400", recRes.Code)
 	}
 }
 
