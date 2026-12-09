@@ -4862,7 +4862,12 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
                 self.assertIs(CredentialProxyHandler.vcs.registry, sweep._registry)
                 self.assertIs(CredentialProxyHandler.metrics, sweep._metrics)
                 self.assertIs(credential_proxy.sweep_app_credential, sweep._app_credential)
-                self.assertIs(managed, sweep._managed, "the sweep must re-read the live list, not a copy")
+                self.assertIs(
+                    credential_proxy.sweep_repositories, sweep._managed, "the sweep must re-read the live list, not a copy"
+                )
+                with mock.patch.object(credential_proxy, "managed_repositories", managed), \
+                        mock.patch.object(credential_proxy, "project_repositories", return_value=frozenset()):
+                    self.assertEqual(frozenset({"github.com/acme/infra"}), sweep._managed())
                 with mock.patch.object(credential_proxy, "sweep_transport_for", return_value="transport") as built:
                     self.assertEqual("transport", sweep._transport_for("forge", "acme/infra"))
                 built.assert_called_once_with(CredentialProxyHandler.executor, "forge", "acme/infra")
@@ -4961,10 +4966,13 @@ class ServeArmsTheReadOnlyGateTest(unittest.TestCase):
         sweep._registry = FakeRegistry({REPO: forge})
         sweep._transport_for = lambda f, r: FakeTransport(f)
         sweep._metrics = FakeMetrics()
-        with self.assertLogs(credential_proxy.vcs_readings.LOGGER, level="WARNING"):
+        # The sweep reads the managed list less `project_repos` on every pass.
+        with mock.patch.object(credential_proxy, "managed_repositories", managed), \
+                mock.patch.object(credential_proxy, "project_repositories", return_value=frozenset()):
+            with self.assertLogs(credential_proxy.vcs_readings.LOGGER, level="WARNING"):
+                sweep.run_once()
+            self.assertEqual(([], []), (sweep._metrics.readings, sweep._metrics.failures))
             sweep.run_once()
-        self.assertEqual(([], []), (sweep._metrics.readings, sweep._metrics.failures))
-        sweep.run_once()
         (outcomes, _details), = sweep._metrics.readings
         self.assertEqual((1, 1, 0), (outcomes.open, outcomes.merged, outcomes.closed))
 
@@ -15756,6 +15764,10 @@ class DecisionMemoryChecksMetricTest(unittest.TestCase):
                 return str(self.remote_root / repo)
 
         broker.registry.hosts["local.test"] = _LocalForge(self.base / "remotes")
+        # `clone` reads the repository's role again and fails closed when the
+        # lists can't be read. These tests have no cluster, so the repository
+        # is registered as managed here.
+        broker._repository_role = lambda forge, repo: "managed"
         return broker
 
     def _bundle_change(self, broker, name: str, branch: str, files: dict[str, str], *, commit_email: str = "kube-agents@users.noreply.invalid"):
@@ -16150,7 +16162,23 @@ class ProjectRepositoryTest(unittest.TestCase):
         task = types.SimpleNamespace(profile=task_profile) if task_profile is not None else None
         handler.principal = types.SimpleNamespace(role=role, task=task)
         handler.planner_profile = planner
+        handler.metrics = mock.Mock()
         return handler
+
+    def test_the_readings_sweep_never_reads_a_project_repository(self):
+        # The sweep binds a managed credential (or a static forge token) to
+        # every repository it is handed, so one on both lists is left out, and
+        # an unreadable project list stops the pass rather than sweeping it.
+        with self._lists(managed=("acme/gitops", "acme/plans"), project=("acme/plans",)):
+            self.assertEqual(frozenset({"github:github.com/acme/gitops"}), credential_proxy.sweep_repositories())
+        credential_proxy._managed_repository_cache = credential_proxy._project_repository_cache = None
+        with self._lists(managed=("acme/gitops",)):
+            self.assertEqual(frozenset({"github:github.com/acme/gitops"}), credential_proxy.sweep_repositories())
+        credential_proxy._managed_repository_cache = credential_proxy._project_repository_cache = None
+        with mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")), \
+                mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/gitops"]), \
+                self.assertRaises(RuntimeError):
+            credential_proxy.sweep_repositories()
 
     def test_the_vcs_gate_answers_a_project_repository_before_the_managed_list(self):
         profile, curator = credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_CURATOR
@@ -16182,16 +16210,20 @@ class ProjectRepositoryTest(unittest.TestCase):
 
     def test_an_unreadable_project_list_fails_closed_on_every_path(self):
         # A gated verb is left to the managed list's gate, which reads the
-        # project list too and answers its own 503. A role-selected snapshot
-        # is a 503 here, because its broker call would read the list again.
+        # project list first and answers its own 503, whether or not the
+        # managed list names the repository: a project repository usually
+        # isn't on it. A role-selected snapshot is a 503 here, because its
+        # broker call would read the list again, and it counts as a fault.
         handler = self._handler(credential_proxy.CALLER_ROLE_SHELL)
         with mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")), \
-                mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/plans"]):
+                mock.patch("gitops_workspace.get_managed_repo_keys", return_value=["github:github.com/acme/gitops"]):
             with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
                 self.assertIsNone(handler._project_repository_answer("publish", handler.principal.role, "acme/plans", None))
             self.assertEqual([], handler.replies)
-            with self.assertRaises(RuntimeError):
-                credential_proxy.repository_is_managed("acme/plans")
+            for name in ("acme/plans", "acme/gitops"):
+                with self.subTest(managed_list_names_it=name == "acme/gitops"), self.assertRaises(RuntimeError):
+                    credential_proxy.repository_is_managed(name)
+            handler.metrics.record_failure.assert_not_called()
             with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
                 self.assertEqual(
                     credential_proxy.TOOL_STATUS_ERROR,
@@ -16200,6 +16232,7 @@ class ProjectRepositoryTest(unittest.TestCase):
         status, payload = handler.replies[0]
         self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
         self.assertEqual("REPOSITORY_LISTS_UNAVAILABLE", payload["code"])
+        handler.metrics.record_failure.assert_called_once()
 
 
 if __name__ == "__main__":

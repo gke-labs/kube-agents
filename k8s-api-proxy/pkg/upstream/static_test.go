@@ -290,3 +290,46 @@ func TestStaticTransportTLSAndHTTP1Upgrade(t *testing.T) {
 		t.Errorf("protocols = %v, want [HTTP/2.0 HTTP/1.1]", protos)
 	}
 }
+
+// As for Transport: a response is no error, a dial that fails is a connect failure for a
+// request that asked and is not an upgrade, and a request canceled while it dials is not.
+// The dial is injected through StaticConfig.Transport.
+func TestStaticTransportMarksOnlyConnectFailures(t *testing.T) {
+	answering := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(answering.Close)
+	st, err := NewStatic(StaticConfig{URL: answering.URL})
+	if err != nil {
+		t.Fatalf("NewStatic: %v", err)
+	}
+	if resp, err := roundTripMarked(t, st, k8sapiproxy.InClusterID, false); err != nil || resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("RoundTripCluster = %v, %v; want the upstream's 503 and no error", resp, err)
+	}
+
+	const unused = "http://192.0.2.1:8080"
+	failing, err := NewStatic(StaticConfig{URL: unused, Transport: &http.Transport{DialContext: failingDial}})
+	if err != nil {
+		t.Fatalf("NewStatic: %v", err)
+	}
+	if _, err := roundTripMarked(t, failing, k8sapiproxy.InClusterID, false); !isConnectFailure(err) {
+		t.Errorf("RoundTripCluster through a failing dialer = %v, want a connect failure", err)
+	}
+	for range 2 {
+		if _, err := roundTripMarked(t, failing, k8sapiproxy.InClusterID, true); err == nil || isConnectFailure(err) {
+			t.Errorf("an upgrade through a failing dialer = %v, want an error that is not a connect failure", err)
+		}
+	}
+	if _, err := failing.RoundTripCluster(context.Background(), k8sapiproxy.InClusterID, httptest.NewRequest(http.MethodGet, "/api", nil)); err == nil || isConnectFailure(err) {
+		t.Errorf("RoundTripCluster on a context that did not ask = %v, want the plain dial error", err)
+	}
+
+	dial, dialing := dialUntilCanceled(t)
+	held, err := NewStatic(StaticConfig{URL: unused, Transport: &http.Transport{DialContext: dial}})
+	if err != nil {
+		t.Fatalf("NewStatic: %v", err)
+	}
+	if err := roundTripCanceledOnce(t, held, dialing); err == nil || isConnectFailure(err) {
+		t.Errorf("RoundTripCluster canceled while dialling = %v, want an error that is not a connect failure", err)
+	}
+}

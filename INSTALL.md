@@ -1213,6 +1213,7 @@ kubectl apply -f config/admission/a2a-gateway-pod-policy.yaml
 kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
 kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 kubectl apply -f config/admission/agentschedule-creator-policy.yaml
+kubectl apply -f config/admission/operator-rbac-policy.yaml
 ```
 
 The operator admits no user `AgentSchedule` until the creator policy is in place and its Deployment sets `A2A_AGENTSCHEDULE_CREATOR_POLICY=true`. On this path nothing sets that variable: add it to the operator Deployment yourself, or every user schedule reads `Accepted=False` (`CreatorPolicyMissing`). The chart sets it for you.
@@ -1221,7 +1222,8 @@ The operator admits no user `AgentSchedule` until the creator policy is in place
 such step. On a manual Method 2 upgrade (or a shared cluster with multiple installs), re-apply
 `config/admission/a2a-gateway-pod-policy.yaml` **before** rolling the operator or setting
 `shellSandbox.runtimeClassName: gvisor` so the cluster-singleton policy admits gVisor A2A session
-pods. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
+pods. Re-apply `config/admission/operator-rbac-policy.yaml` too, which holds the operator's own RBAC
+writes to the objects it renders. Skipping it here leaves agent RBAC without its admission backstop, and leaves the
 pods the A2A gateway creates free to run as any ServiceAccount in the
 namespace. The operator on this path does not get the chart's `A2A_GATEWAY_POD_POLICY` signal, so
 an operator feature that needs the second policy stays off. Likewise `A2A_DISPATCHER_JOB_POLICY`:
@@ -1578,7 +1580,7 @@ make uninstall
 
 ### 4. Agent Pod Crashlooping, or CLIs Reporting `credential proxy unavailable`
 
-- `gcloud`/`kubectl` in the shell sandbox are wrappers around the credential proxy, which runs in a Pod of its own, so a failed proxy looks like broken tooling rather than a failed container. Read the proxy's log first:
+- `gcloud` in the shell sandbox is a wrapper around the credential proxy, which runs in a Pod of its own, so a failed proxy looks like broken tooling rather than a failed container (`kubectl` there does not use it: it goes to the `platform-agent-kube-proxy` Deployment). Read the proxy's log first:
   ```bash
   kubectl logs -n kubeagents-system deploy/platform-agent-credential-proxy
   ```

@@ -30,10 +30,9 @@ Eight checks, all offline and standard library only:
     indicator prefixes on scalar keys, no lists or non-string YAML literals on
     scalar keys), its ``name`` matches the directory it lives in, and its
     ``description`` is non-empty and at most ``MAX_SKILL_DESCRIPTION_BYTES``
-    (1,024 UTF-8 bytes, matching ``a2a/lib/persona/load.go``; pre-existing
-    exceptions are pinned in monotonic ratchet
-    ``LEGACY_LONG_DESCRIPTION_SKILLS``). It reads every skill tree in
-    ``MANIFEST_TREE_GLOBS``: the shipped trees and ``.agents/skills``.
+    (1,024 UTF-8 bytes, matching ``a2a/lib/persona/load.go``). It reads every
+    skill tree in ``MANIFEST_TREE_GLOBS``: the shipped trees and
+    ``.agents/skills``.
 ``cluster-skill-kubeconfig``
     Every instruction file under ``agents/cluster/skills/`` relies on the
     cluster profile's pinned kubeconfig instead of instructing the agent to run
@@ -384,23 +383,6 @@ YAML_NUMBER_LITERAL = re.compile(
 # Top-level frontmatter keys whose values must be plain/quoted/block strings
 # rather than YAML flow collections (e.g., `tags: [a, b]` or `metadata: {k: v}`).
 SCALAR_FRONTMATTER_KEYS = frozenset({"name", "description"})
-
-# Pre-existing skills on `main` whose frontmatter `description` exceeds
-# `MAX_SKILL_DESCRIPTION_BYTES` (1,024 UTF-8 bytes), mapped to their exact
-# current UTF-8 byte ceilings. Pinned here so offline CI blocks any new or
-# expanded oversized description immediately without altering runtime prompts in
-# this PR; follow-up PRs burn this map down to empty under seeded-fleet eval
-# validation. Two-sided monotonic ratchet: expanding a pinned description above
-# its ceiling fails CI, shrinking it below its ceiling requires lowering the
-# ceiling, and shortening it to <= 1,024 bytes (or removing the file) fails CI
-# until the stale entry is removed. All YAML syntax rules, matching `name`, and
-# non-empty `description` checks remain enforced on every pinned file.
-LEGACY_LONG_DESCRIPTION_SKILLS: Mapping[str, int] = MappingProxyType(
-    {
-        "agents/platform/skills/fleet-upgrade-verification/SKILL.md": 1192,
-        "agents/platform/skills/gke-upgrades/SKILL.md": 1218,
-    }
-)
 
 # Cluster Agent skills run with a kubeconfig pinned to their single cluster;
 # instructing the agent to fetch credentials contradicts that contract.
@@ -1323,7 +1305,6 @@ def check_skill_refs(
 
 def check_skill_manifests(
     skills: dict[str, dict[str, Path]],
-    legacy_long_descriptions: Mapping[str, int] | None = None,
 ) -> list[Finding]:
     """Every bundle in every tree, including same-named siblings.
 
@@ -1332,10 +1313,7 @@ def check_skill_manifests(
     independently -- as of writing one carries a one-line description and the
     other a folded block -- so both have to be opened.
     """
-    if legacy_long_descriptions is None:
-        legacy_long_descriptions = LEGACY_LONG_DESCRIPTION_SKILLS
     findings: list[Finding] = []
-    seen_manifests: set[str] = set()
     for name, directory in (
         (name, directory)
         for tree in sorted(skills)
@@ -1349,7 +1327,6 @@ def check_skill_manifests(
                 Finding("skill-manifest", str(directory.relative_to(REPO)), "has no SKILL.md")
             )
             continue
-        seen_manifests.add(rel_str)
         matter = FRONTMATTER.match(manifest.read_text(encoding="utf-8"))
         if matter is None:
             findings.append(Finding("skill-manifest", rel_str, "has no YAML frontmatter"))
@@ -1380,40 +1357,7 @@ def check_skill_manifests(
             )
         elif description is not None:
             desc_bytes = len(description.encode("utf-8"))
-            ceiling = legacy_long_descriptions.get(rel_str)
-            if ceiling is not None:
-                if desc_bytes <= MAX_SKILL_DESCRIPTION_BYTES:
-                    findings.append(
-                        Finding(
-                            "skill-manifest",
-                            rel_str,
-                            f"is listed in LEGACY_LONG_DESCRIPTION_SKILLS but its "
-                            f"frontmatter 'description' is now {desc_bytes} UTF-8 bytes "
-                            f"(<= {MAX_SKILL_DESCRIPTION_BYTES}); remove it from "
-                            "LEGACY_LONG_DESCRIPTION_SKILLS",
-                        )
-                    )
-                elif desc_bytes > ceiling:
-                    findings.append(
-                        Finding(
-                            "skill-manifest",
-                            rel_str,
-                            f"frontmatter 'description' grew to {desc_bytes} UTF-8 bytes "
-                            f"(LEGACY_LONG_DESCRIPTION_SKILLS ceiling {ceiling}, "
-                            f"max {MAX_SKILL_DESCRIPTION_BYTES})",
-                        )
-                    )
-                elif desc_bytes < ceiling:
-                    findings.append(
-                        Finding(
-                            "skill-manifest",
-                            rel_str,
-                            f"frontmatter 'description' shrank to {desc_bytes} UTF-8 bytes "
-                            f"(LEGACY_LONG_DESCRIPTION_SKILLS ceiling {ceiling}); lower "
-                            "its ceiling in LEGACY_LONG_DESCRIPTION_SKILLS",
-                        )
-                    )
-            elif desc_bytes > MAX_SKILL_DESCRIPTION_BYTES:
+            if desc_bytes > MAX_SKILL_DESCRIPTION_BYTES:
                 findings.append(
                     Finding(
                         "skill-manifest",
@@ -1422,15 +1366,6 @@ def check_skill_manifests(
                         f"UTF-8 bytes (max {MAX_SKILL_DESCRIPTION_BYTES})",
                     )
                 )
-    for stale in sorted(set(legacy_long_descriptions) - seen_manifests):
-        findings.append(
-            Finding(
-                "skill-manifest",
-                stale,
-                "is listed in LEGACY_LONG_DESCRIPTION_SKILLS but does not match "
-                "any skill manifest; remove it from LEGACY_LONG_DESCRIPTION_SKILLS",
-            )
-        )
     return findings
 
 

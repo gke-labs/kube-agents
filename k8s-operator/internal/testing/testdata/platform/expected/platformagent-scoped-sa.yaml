@@ -3324,7 +3324,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "14901edb7cb87ae5",
+      "version": "09d387defd404a16",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3494,6 +3494,7 @@ data:
               "a2a.trigger.reply.>",
               "chat.incident",
               "credential.session.turnend",
+              "credential.session.turnreply.>",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3541,6 +3542,7 @@ data:
               "a2a.trigger.*.status",
               "a2a.trigger.*.stop",
               "chat.incident.reply.gateway.>",
+              "credential.session.turn.*",
               "_INBOX.gateway.>"
             ],
             "denyPublish": [
@@ -3594,7 +3596,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 14901edb7cb87ae5
+    kubeagents.x-k8s.io/a2a-authmap-version: 09d387defd404a16
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4175,6 +4177,7 @@ stringData:
           { stream: "$KV.runtime-state.>", accounts: [ APP ] }
           { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
           { stream: "a2a.cap.reply.>", accounts: [ APP ] }
+          { stream: "credential.session.turnreply.>", accounts: [ APP ] }
           { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
           { stream: "chat.board", accounts: [ APP ] }
           { stream: "chat.incident", accounts: [ APP ] }
@@ -4190,6 +4193,7 @@ stringData:
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
           { stream: { account: APP, subject: "a2a.cap.verify.*" } }
+          { stream: { account: APP, subject: "credential.session.turn.*" } }
           { stream: { account: APP, subject: "chat.notify.gchat" } }
           { stream: { account: APP, subject: "chat.notify.slack" } }
           { stream: { account: APP, subject: "chat.notify.teams" } }
@@ -4240,6 +4244,7 @@ stringData:
                   "a2a.trigger.reply.>",
                   "chat.incident",
                   "credential.session.turnend",
+                  "credential.session.turnreply.>",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -4303,6 +4308,7 @@ stringData:
                   "a2a.trigger.*.status",
                   "a2a.trigger.*.stop",
                   "chat.incident.reply.gateway.>",
+                  "credential.session.turn.*",
                   "_INBOX.gateway.>"
                 ]
                 deny = [
@@ -4524,6 +4530,7 @@ stringData:
           { stream: "a2a.dispatch.*.*.*.accept", accounts: [ TRUSTED ] }
           { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
           { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
+          { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
           { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
           { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
           { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
@@ -4554,6 +4561,7 @@ stringData:
           { stream: { account: TRUSTED, subject: "$KV.runtime-state.>" } }
           { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
           { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
+          { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
           { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
           { stream: { account: TRUSTED, subject: "chat.board" } }
           { stream: { account: TRUSTED, subject: "chat.incident" } }
@@ -5796,7 +5804,7 @@ spec:
               value: http://platformagent-credential-proxy.kubeagents-system.svc.cluster.local:8765
             - name: A2A_MCP_BROKER_TOKEN_FILE
               value: /var/run/secrets/a2a-mcp-broker/token
-          image: ghcr.io/gke-labs/kube-agents/a2a-console:latest
+          image: ghcr.io/gke-labs/kube-agents/a2a-tools:latest
           livenessProbe:
             failureThreshold: 6
             httpGet:

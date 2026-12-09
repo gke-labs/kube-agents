@@ -9,12 +9,14 @@ fake and the token is fixed.
 """
 
 import dataclasses
+import gzip
 import http.client
 import json
 import socket
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 import credential_proxy
 import mcp_policy
@@ -49,6 +51,8 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
                 self.send_response(reply["status"])
                 if reply["content_type"]:
                     self.send_header("Content-Type", reply["content_type"])
+                for name, value in reply.get("headers", {}).items():
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(reply["body"])))
                 self.end_headers()
                 self.wfile.write(reply["body"])
@@ -266,6 +270,99 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         status, _, body = self._profile(self.DK, tools_call("search_documents"))
         self.assertEqual(status, 200, body)
         self.assertEqual(body, self.reply["body"])
+
+    def test_a_profile_workers_reply_with_a_body_in_a_content_coding_is_refused(self):
+        # The relay asks the upstream for no content coding and decodes none:
+        # a caller of REDACTED_OUTPUT_ROLES gets the relay's own refusal, with
+        # a code of its own, and no byte of such a body.
+        coded = gzip.compress(self._result_reply("a page of the upstream"))
+        for message, upstream_status in (
+            (tools_call("search_documents"), 200),
+            ({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, 200),
+            (tools_call("search_documents"), 500),
+        ):
+            with self.subTest(method=message["method"], upstream_status=upstream_status):
+                self.reply.update(status=upstream_status, body=coded, headers={"Content-Encoding": "gzip"})
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    status, _, body = self._profile(self.DK, message)
+                self.assertEqual(status, 502, body)
+                self.assertEqual(json.loads(body)["code"], credential_proxy.MCP_RELAY_REPLY_CODED[0])
+                self.assertNotIn(coded, body)
+                self.assertTrue(
+                    any(
+                        "mcp upstream refused" in line and f"code={credential_proxy.MCP_RELAY_REPLY_CODED[0]}" in line
+                        for line in logs.output
+                    ),
+                    logs.output,
+                )
+                self.assertFalse(any("mcp forwarded" in line for line in logs.output), logs.output)
+
+    def test_a_reply_in_a_content_coding_with_another_content_type_keeps_the_not_json_refusal(self):
+        coded = gzip.compress(b"event: message\ndata: {}\n\n")
+        self.reply.update(content_type="text/event-stream", body=coded, headers={"Content-Encoding": "gzip"})
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, body = self._profile(self.DK, tools_call("search_documents"))
+        self.assertEqual((status, json.loads(body)["code"]), (502, "UPSTREAM_NOT_JSON"))
+        self.assertNotIn(coded, body)
+        self.assertTrue(
+            any("mcp upstream refused" in line and "code=UPSTREAM_NOT_JSON" in line for line in logs.output),
+            logs.output,
+        )
+        self.assertFalse(any("mcp forwarded" in line for line in logs.output), logs.output)
+
+    def test_a_reply_whose_header_names_no_coding_is_redacted_as_before(self):
+        # `identity` and an empty header name no coding.
+        for header in ("identity", "Identity", ""):
+            with self.subTest(header=header):
+                self.reply.update(
+                    body=self._result_reply(f"The setup page says:\n{self.TOKEN}\nthen restart."),
+                    headers={"Content-Encoding": header},
+                )
+                status, _, body = self._profile(self.DK, tools_call("search_documents"))
+                self.assertEqual(status, 200, body)
+                self.assertEqual(
+                    json.loads(body)["result"]["content"][0]["text"],
+                    "The setup page says:\n[REDACTED]\nthen restart.",
+                )
+
+    def test_a_reply_with_a_content_coding_and_no_body_passes_as_before(self):
+        self.reply.update(body=b"", headers={"Content-Encoding": "gzip"})
+        status, _, body = self._profile(self.DK, tools_call("search_documents"))
+        self.assertEqual((status, body), (200, b""))
+
+    def test_the_gateways_reply_in_a_content_coding_is_relayed_as_it_came(self):
+        # The chat role is no caller of REDACTED_OUTPUT_ROLES: its bytes are as before.
+        coded = gzip.compress(self._result_reply("a page of the upstream"))
+        self.reply.update(body=coded, headers={"Content-Encoding": "gzip"})
+        status, _, body = self._request(message=tools_call("get_cluster"))
+        self.assertEqual((status, body), (200, coded))
+
+    def test_a_reply_that_the_redaction_cannot_process_is_refused(self):
+        # A stand-in for the function raises: whatever makes it fail, the
+        # relay answers on its own account and sends no byte of the upstream.
+        page = "a page of the upstream"
+        self.reply["body"] = self._result_reply(page)
+        failure = mock.patch.object(
+            credential_proxy, "redact_reply_body", side_effect=RuntimeError("the stand-in does not process this body")
+        )
+        with failure, self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, body = self._profile(self.DK, tools_call("search_documents"))
+        self.assertEqual(status, 502, body)
+        self.assertEqual(json.loads(body)["code"], "UPSTREAM_UNREADABLE")
+        self.assertNotIn(page.encode(), body)
+        self.assertTrue(
+            any("mcp upstream refused" in line and "code=UPSTREAM_UNREADABLE" in line for line in logs.output),
+            logs.output,
+        )
+        # The exception type is in a line of its own; its message is in no line.
+        self.assertTrue(
+            any("mcp reply unreadable" in line and line.endswith("type=RuntimeError") for line in logs.output),
+            logs.output,
+        )
+        self.assertFalse(
+            any("mcp forwarded" in line or page in line or "the stand-in" in line for line in logs.output),
+            logs.output,
+        )
 
     def test_the_gateways_tool_result_is_relayed_as_it_came(self):
         self.reply["body"] = self._result_reply(f"token {self.TOKEN}")

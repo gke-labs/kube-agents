@@ -1661,10 +1661,11 @@ require_creatable_cluster_mode() {
   fi
 }
 
-# How to open the web console. It is reached only by port-forward: its Service
-# is ClusterIP behind a deny-all NetworkPolicy, and it answers only on
-# localhost. The console pod is not sandboxed, so port-forward reaches it even
-# when the agent runs under gVisor.
+# How to open the web console. Unless the install's Helm values set
+# webConsole.gateway, it is reached only by port-forward: its Service is
+# ClusterIP behind a deny-all NetworkPolicy, and it answers only on localhost.
+# The console pod is not sandboxed, so port-forward reaches it even when the
+# agent runs under gVisor.
 print_web_console_access() {
   local namespace=$1
   echo -e "  • ${C_CYAN}Web Console:${C_RESET} ${C_GREEN}Enabled${C_RESET}"
@@ -1675,8 +1676,8 @@ print_web_console_access() {
 # The five fields of EVENT_WATCHER_STATE_JSONPATH on the live PlatformAgent,
 # as "name|watcher|drift|exclude entry|exclude list". A field that the
 # PlatformAgent does not set is empty: the watcher then runs, the drift
-# detector does not, and no event is excluded. EVENT_WATCHER_STATE_UNREAD when
-# the read failed. $1 namespace, $2 context.
+# detector is not set to run, and no event is excluded.
+# EVENT_WATCHER_STATE_UNREAD when the read failed. $1 namespace, $2 context.
 live_event_watcher_state() {
   local value
   if value="$( (trap - ERR; kubectl --context "$2" --request-timeout="$KUBECTL_PROBE_REQUEST_TIMEOUT" \
@@ -1703,14 +1704,18 @@ alert_daily_limit_summary() {
 
 # The closing summary's lines on alerts: whether the event watcher runs, and
 # the daily alert ceilings as install.env sets them, with the keys that change
-# them. $1 is live_event_watcher_state's answer. Only a watcher field of
-# "false" stops the watcher, and only a drift field of "true" starts the drift
-# detector: with the detector off, no alert counts against the GitOpsDrift
-# ceiling. A failed read keeps the three ceilings, because it says nothing
-# about the detector. The ceilings are not read from the PlatformAgent, so an
-# entry that reached its spec.deployment.env another way is not in this text.
+# them. $1 is live_event_watcher_state's answer; an empty answer counts as a
+# failed read. Only a watcher field of "false" stops the watcher. The
+# GitOpsDrift ceiling and its key follow the drift field: "true" sets the
+# detector to run, and the summary says that it is set to run, not that the
+# operator started it. With another value, no alert counts against that
+# ceiling. A failed read keeps the three ceilings and has no line on the
+# detector, because it says nothing about it. The ceilings are not read from
+# the PlatformAgent, so an entry that reached its spec.deployment.env another
+# way is not in this text.
 print_event_watcher_summary() {
-  local agent="" watcher="${1:-}" drift="" exclude_entry="" exclude="" drift_ceiling=""
+  local agent="" watcher="${1:-$EVENT_WATCHER_STATE_UNREAD}" drift="" exclude_entry="" exclude="" drift_ceiling=""
+  local ceiling_keys="${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET}"
   if [ "$watcher" != "$EVENT_WATCHER_STATE_UNREAD" ]; then
     IFS='|' read -r agent watcher drift exclude_entry exclude <<<"$watcher"
   fi
@@ -1730,13 +1735,16 @@ print_event_watcher_summary() {
   esac
   if [ "$watcher" = "$EVENT_WATCHER_STATE_UNREAD" ] || [ "$drift" = "true" ]; then
     drift_ceiling=", GitOpsDrift $(alert_daily_limit_summary ALERT_DAILY_LIMIT_DRIFT "$ALERT_DAILY_LIMIT_DEFAULT_DRIFT")"
+    ceiling_keys="${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET}, ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_DRIFT${C_RESET}"
   fi
   echo -e "  • ${C_CYAN}Daily Alert Ceiling (install.env):${C_RESET} Critical $(alert_daily_limit_summary ALERT_DAILY_LIMIT_CRITICAL "$ALERT_DAILY_LIMIT_DEFAULT_CRITICAL"), Warning $(alert_daily_limit_summary ALERT_DAILY_LIMIT_WARNING "$ALERT_DAILY_LIMIT_DEFAULT_WARNING")${drift_ceiling} alerts a day, counted across all clusters"
   if [ -z "$drift_ceiling" ]; then
-    echo -e "    The drift detector is off on the PlatformAgent ${agent} (spec.harness.driftDetector.enabled is not true), so no alert counts against a GitOpsDrift ceiling."
+    echo -e "    The drift detector is not set to run on the PlatformAgent ${agent} (${C_BOLD}ENABLE_DRIFT_DETECTOR${C_RESET} in install.env), so no alert counts against a GitOpsDrift ceiling."
+  elif [ "$watcher" != "$EVENT_WATCHER_STATE_UNREAD" ]; then
+    echo -e "    The drift detector is set to run on the PlatformAgent ${agent}."
   fi
   echo -e "    An alert past its ceiling does not go to chat, and no triage starts. The count resets at 00:00 UTC."
-  echo -e "    Change a ceiling with ${C_BOLD}ALERT_DAILY_LIMIT_CRITICAL${C_RESET}, ${C_BOLD}ALERT_DAILY_LIMIT_WARNING${C_RESET} or ${C_BOLD}ALERT_DAILY_LIMIT_DRIFT${C_RESET} in install.env: ${C_UNDERLINE}${ALERT_DAILY_LIMIT_DOCS_URL}${C_RESET}"
+  echo -e "    Change a ceiling with ${ceiling_keys} in install.env: ${C_UNDERLINE}${ALERT_DAILY_LIMIT_DOCS_URL}${C_RESET}"
 }
 
 # How GKE writes the shape. bash 3.2, still macOS's /bin/bash, has no ${var^}.
