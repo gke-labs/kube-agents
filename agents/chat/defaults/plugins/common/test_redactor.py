@@ -1028,6 +1028,14 @@ class TestGluedKeyOtherTokens(unittest.TestCase):
         self.assertIn("B" * 30, TestGluedKey._without_the_pass(line))
         self.assertEqual("[REDACTED_SECRET]token=[REDACTED_SECRET]", AuditRedactor.redact(line))
 
+    def test_a_bearer_value_holding_a_glued_token_is_masked_whole(self):
+        # Masked up to its key first, the token would leave the bearer rule
+        # fewer than 12 characters, and the value's start would stay.
+        for token in ("sk-" + "A" * 22, "ghp_" + "A" * 36, "ya29." + "A" * 22):
+            with self.subTest(token=token[:4]):
+                line = "Authorization: Bearer Zk9-" + token + "_token=x"
+                self.assertEqual("Authorization: Bearer [REDACTED_SECRET]", AuditRedactor.redact(line))
+
     def test_a_token_without_a_glued_credential_key_is_masked_as_before(self):
         for text in (
             "sk-" + "A" * 30 + "foo=bar",
