@@ -5,6 +5,8 @@ Run: python3 -m unittest discover -s deploy/docker/patches -p 'test_apply_python
 
 from __future__ import annotations
 
+import contextlib
+import io
 import pathlib
 import shutil
 import tempfile
@@ -325,9 +327,19 @@ class AtLeastTest(unittest.TestCase):
             with self.subTest(have=have):
                 self.assertEqual(1, self.run_main(have, "11.21.3"))
 
-    def test_a_version_that_cannot_be_read_fails(self):
-        with self.assertRaises(SystemExit):
-            self.run_main("unknown", "11.21.3")
+    def test_a_version_that_cannot_be_read_has_an_exit_code_of_its_own(self):
+        for have, want in (
+            ("unknown", "11.21.3"),
+            ("", "26.15.0"),
+            ("27.0.0-alpha.0.2.0", "26.15.0"),
+            ("26.15.0", "not-a-version"),
+        ):
+            with self.subTest(have=have, want=want):
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    code = self.run_main(have, want)
+                self.assertEqual(overrides.EXIT_UNREADABLE, code)
+                self.assertNotIn(code, (0, 1))
+                self.assertIn("cannot read a version", stderr.getvalue())
 
 
 if __name__ == "__main__":

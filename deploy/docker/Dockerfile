@@ -308,7 +308,12 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # image (26.5.1 for v2026.9.14), with npm's tree beside it and no headers. So
 # the bump replaces that one file with the `bin/node` of the official release
 # archive for the platform, checked against the digest below, which is the
-# archive's line in the release's SHASUMS256.txt. It is done here for the same
+# archive's line in the release's SHASUMS256.txt, and puts the archive's
+# LICENSE at /usr/share/licenses/node/LICENSE, since the binary is no longer
+# the one Hermes distributes. The floor is compared in three ways, not two: a
+# Hermes whose Node has a version the comparison cannot read (a pre-release
+# such as 27.0.0-alpha.0.2.0) fails the build with its own message, where
+# counting it as older would replace it with the older pin. It is done here for the same
 # reason as the Debian upgrade: a file replaced in a later layer stays in the
 # layer under it, and here the old binary is never in a pushed image. It comes
 # before the npm bump, so that npm and the mcp-remote build run under the Node
@@ -318,8 +323,17 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # node_modules trees the copy leaves out. Nothing bumps this pin or uv's:
 # Dependabot has no view of an ARG, so each moves only when someone edits it,
 # and tests/test_agent_image_node_pin.py holds Node's at or above the release
-# that fixed the last finding. Drop the three Node lines when the Hermes pin
-# ships that release or a newer one.
+# that fixed the last finding. When the Hermes pin ships that release or a
+# newer one, four things go together: the NODE_VERSION, NODE_SHA256_AMD64 and
+# NODE_SHA256_ARM64 ARGs, the block of the RUN from `node_floor=0` to the
+# `node -e` line, tests/test_agent_image_node_pin.py, and the sentences on
+# Node in the site's docker-images.md and third-party-software.md.
+#
+# npm and Node write a cache of compiled modules to /tmp/node-compile-cache.
+# Hermes' image has one from its own build, and the npm runs of this RUN would
+# write a second, keyed to the new Node. Nothing at run time reads either, so
+# the RUN turns the cache off for its own npm runs and removes the directory
+# at its end, where a check holds it absent from the tree the copy reads.
 #
 # The Python packages are the ones in python-security-overrides.txt; that file
 # says how it is read and which of them Hermes pins, and
@@ -425,13 +439,24 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
       arm64) node_arch=arm64; node_sha="${NODE_SHA256_ARM64}" ;; \
       *) echo "no Node build is pinned for TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    if ! at_least "$(/usr/local/bin/node --version | cut -c2-)" "${NODE_VERSION}"; then \
-      curl -fsSL --retry 8 --retry-all-errors -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
-      printf '%s  %s\n' "${node_sha}" /tmp/node.tar.xz | sha256sum -c -; \
-      tar -C /usr/local/bin --strip-components=2 --no-same-owner -xJf /tmp/node.tar.xz "node-v${NODE_VERSION}-linux-${node_arch}/bin/node"; \
-      rm -f /tmp/node.tar.xz; \
-      test "$(/usr/local/bin/node --version)" = "v${NODE_VERSION}"; \
-    fi; \
+    export NODE_DISABLE_COMPILE_CACHE=1; \
+    node_floor=0; at_least "$(/usr/local/bin/node --version | cut -c2-)" "${NODE_VERSION}" || node_floor=$?; \
+    case "${node_floor}" in \
+      0) ;; \
+      1) \
+        curl -fsSL --retry 8 --retry-all-errors -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
+        printf '%s  %s\n' "${node_sha}" /tmp/node.tar.xz | sha256sum -c -; \
+        tar -C /usr/local/bin --strip-components=2 --no-same-owner -xJf /tmp/node.tar.xz "node-v${NODE_VERSION}-linux-${node_arch}/bin/node"; \
+        mkdir -p /usr/share/licenses/node; \
+        tar -C /usr/share/licenses/node --strip-components=1 --no-same-owner -xJf /tmp/node.tar.xz "node-v${NODE_VERSION}-linux-${node_arch}/LICENSE"; \
+        rm -f /tmp/node.tar.xz; \
+        test "$(/usr/local/bin/node --version)" = "v${NODE_VERSION}"; \
+        test -s /usr/share/licenses/node/LICENSE; \
+        test "$(stat -c '%U:%G %a' /usr/share/licenses/node/LICENSE)" = 'root:root 644'; \
+        ;; \
+      *) echo "the Node of the Hermes image has a version the build cannot compare with NODE_VERSION=${NODE_VERSION}: $(/usr/local/bin/node --version 2>&1 || true)" >&2; exit 1 ;; \
+    esac; \
+    test ! -e /tmp/node.tar.xz; \
     at_least "$(/usr/local/bin/node --version | cut -c2-)" "${NODE_VERSION}"; \
     test "$(command -v node)" = /usr/local/bin/node; \
     test "$(stat -c '%U:%G %a' /usr/local/bin/node)" = 'root:root 755'; \
@@ -452,7 +477,9 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     overrides pins /tmp/python-security-overrides.txt /opt/hermes; \
     overrides imports /tmp/python-security-overrides.txt /opt/hermes run_agent model_tools gateway.run hermes_cli.main tools.mcp_tool; \
     rm -f /tmp/python-before.txt /tmp/python-after.txt /tmp/python-present.txt; \
-    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"; \
+    rm -rf /tmp/node-compile-cache; \
+    test ! -e /tmp/node-compile-cache
 
 FROM hermes-upstream AS hermes-pruned
 ARG DEBIAN_SNAPSHOT

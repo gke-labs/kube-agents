@@ -48,7 +48,10 @@ all of it:
     packages and the conflicts listed in ``EXPECTED_CONFLICTS``.
 
 ``at-least HAVE WANT``
-    Exit 0 when version ``HAVE`` is ``WANT`` or newer, for the uv and npm floors.
+    Exit 0 when version ``HAVE`` is ``WANT`` or newer and 1 when it is older,
+    for the uv, Node and npm floors. A version that is not a PEP 440 version
+    exits ``EXIT_UNREADABLE``, so a caller can tell "older" from "cannot say":
+    the Node floor fails the build on it, and does not replace that Node.
 
 Usage::
 
@@ -117,6 +120,8 @@ HERMES_DISTRIBUTION = "hermes-agent"
 EXPECTED_CONFLICTS = frozenset({("msal", "cryptography")})
 
 EXIT_USAGE = 2
+# `at-least` on a version it cannot read: not 0 (met) and not 1 (older).
+EXIT_UNREADABLE = 3
 
 
 def fail(detail: str) -> SystemExit:
@@ -392,7 +397,11 @@ def main(argv: list[str]) -> int:
         return EXIT_USAGE
     command, arguments = argv[1], argv[2:]
     if command == "at-least" and len(arguments) == 2:
-        have, want = (version_of(text, what="the version") for text in arguments)
+        try:
+            have, want = (Version(text) for text in arguments)
+        except InvalidVersion as error:
+            print(f"{PATCH_PREFIX}: at-least cannot read a version: {error}", file=sys.stderr)
+            return EXIT_UNREADABLE
         return 0 if have >= want else 1
     if not arguments:
         print(__doc__, file=sys.stderr)
