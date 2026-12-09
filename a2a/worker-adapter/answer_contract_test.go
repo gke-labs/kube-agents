@@ -111,6 +111,8 @@ func TestAnswersThatOpenAsDeclaredPass(t *testing.T) {
 		"bold":              "**Yes:** it has, twice.",
 		"quoted":            "\"Yes: it has.\"",
 		"bold and quoted":   "**\"Partly: one of two.\"**",
+		"bold word":         "**Yes**: it has, twice.",
+		"byte-order mark":   "\ufeffYes: it has.",
 		"curly quote":       "“Yes: it has.”",
 		"after blank lines": "\n\n   \nYes: it has.",
 	} {
@@ -235,5 +237,28 @@ cat `+resultFile+`
 	f := finalStatuses(t, url, pwProfile, task)
 	if len(f) != 1 || !strings.HasPrefix(joinParts(f[0].Status.Message.Parts), "reason: "+answerscrub.UnstructuredReasoningToken+" - ") {
 		t.Fatalf("finals = %+v, want one failed with the reasoning token", f)
+	}
+}
+
+// A failed turn's text is the terminal's partial output, which the contract
+// holds too: the live leak, ending a turn that ran out of its budget, isn't
+// attached, and a failed turn whose text opens as declared still is.
+func TestTheContractHoldsAFailedTurnsPartialOutput(t *testing.T) {
+	_, final, res := runLinesWith(t, "chat-heron-c5", "task-contract-evidence",
+		func(c *Config) { c.AnswerOpensWith = plannerOpenings },
+		failedResultLine(t, leadingWorking(t)),
+	)
+	if res.State != lib.StateFailed {
+		t.Fatalf("state %q, want failed", res.State)
+	}
+	if reason := final.Status.Message.Parts[0].Text; strings.Contains(reason, "partial output") || strings.Contains(reason, "carefully") {
+		t.Fatalf("reason = %q, want no partial output", reason)
+	}
+	_, final, _ = runLinesWith(t, "chat-heron-c6", "task-contract-evidence-ok",
+		func(c *Config) { c.AnswerOpensWith = plannerOpenings },
+		failedResultLine(t, "Partly: one repository checked before the budget ran out."),
+	)
+	if reason := final.Status.Message.Parts[0].Text; !strings.Contains(reason, "partial output:\nPartly: one repository") {
+		t.Fatalf("reason = %q, want the declared opening attached as partial output", reason)
 	}
 }

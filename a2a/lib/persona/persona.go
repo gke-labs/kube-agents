@@ -106,23 +106,31 @@ type Answer struct {
 	OpensWith []string `json:"opensWith"`
 }
 
-// AnswerOpeningMarks are what the worker drops from the start of an answer's
-// first line before comparing it with Answer.OpensWith: markdown emphasis and
-// quote marks, since a persona's instructions often show the openings bold
-// and quoted (**"Yes: …"**) and a model copies that. An opening can't start
-// with one of them.
+// AnswerOpeningMarks are markdown emphasis and quote marks, which a model
+// adds around an opening because a persona's instructions often show the
+// openings bold and quoted (**"Yes: …"**). The worker drops them from the
+// start of an answer's first line, and drops emphasis ('*', '_') anywhere in
+// the part it compares, so "**Yes**: …" reads as "Yes: …". An opening can't
+// hold emphasis or start with a quote mark.
 const AnswerOpeningMarks = "*_\"\u201c"
 
-// OpensAsDeclared reports whether answer's first non-empty line, trimmed and
-// with AnswerOpeningMarks dropped from its start, starts with one of
-// opensWith. Lines split on "\n" only.
+// answerInvisibles are characters with no width that can lead a line and
+// that strings.TrimSpace keeps: a byte-order mark and the zero-width space,
+// joiners and non-joiner.
+const answerInvisibles = "\ufeff\u200b\u200c\u200d\u2060"
+
+// OpensAsDeclared reports whether answer's first non-empty line starts with
+// one of opensWith, case-sensitive, once the line is trimmed of space and
+// answerInvisibles, AnswerOpeningMarks are dropped from its start, and
+// emphasis is dropped from the rest. Lines split on "\n" only.
 func OpensAsDeclared(answer string, opensWith []string) bool {
 	for _, line := range strings.Split(answer, "\n") {
-		line = strings.TrimSpace(line)
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), answerInvisibles))
 		if line == "" {
 			continue
 		}
 		line = strings.TrimLeft(line, AnswerOpeningMarks)
+		line = strings.NewReplacer("*", "", "_", "").Replace(line)
 		for _, o := range opensWith {
 			if strings.HasPrefix(line, o) {
 				return true

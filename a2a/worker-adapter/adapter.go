@@ -2655,6 +2655,12 @@ func (a *adapter) terminalEnvelope(state lib.TaskState, reason, evidence string)
 		// The same rule as the result: withheld, not attached.
 		evidence = ""
 	}
+	if a.cfg.AnswerOpensWith != nil && !persona.OpensAsDeclared(evidence, a.cfg.AnswerOpensWith) {
+		// The persona's answer contract, likewise (#8767): a failed turn's
+		// text that doesn't open as an answer is the model's working, and
+		// it isn't attached as partial output either.
+		evidence = ""
+	}
 	if evidence = a.scrub(evidence); evidence != "" {
 		text += "\npartial output:\n" + truncate(evidence, failureEvidenceCap)
 	}

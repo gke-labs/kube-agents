@@ -502,7 +502,8 @@ const (
 // validateAnswer checks an answer contract. Each opening is compared as the
 // worker compares it (OpensAsDeclared), so one it could never match is
 // refused here rather than refusing every answer at run time: empty, with
-// surrounding space or a line break, or starting with AnswerOpeningMarks.
+// surrounding space or a line break, holding emphasis, or starting with a
+// quote mark.
 func (l *loader) validateAnswer(a Answer) {
 	switch {
 	case len(a.OpensWith) == 0:
@@ -522,6 +523,8 @@ func (l *loader) validateAnswer(a Answer) {
 			l.add(ManifestFile, field, "%q holds a line break; an opening is the start of one line", o)
 		case strings.TrimSpace(o) != o:
 			l.add(ManifestFile, field, "%q starts or ends with space, which the worker trims from the answer's line", o)
+		case strings.ContainsAny(o, "*_"):
+			l.add(ManifestFile, field, "%q holds '*' or '_', which the worker drops from the answer's line", o)
 		case strings.ContainsAny(o[:1], AnswerOpeningMarks) || strings.HasPrefix(o, "\u201c"):
 			l.add(ManifestFile, field, "%q starts with a mark the worker drops from the answer's line (%s)", o, AnswerOpeningMarks)
 		case seen[o]:
