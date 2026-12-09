@@ -1,8 +1,12 @@
 package memory
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -824,5 +828,121 @@ func TestAnOutcomeSourceBlankToPythonIsRefused(t *testing.T) {
 		if OutcomeSourcesRefusal([]RecordSource{src}) == "" {
 			t.Errorf("%s was accepted, want it refused as the OKF check refuses it", raw)
 		}
+	}
+}
+
+// A broker snapshot of a project_repos repository is never unpacked, whatever
+// role the curator was asked to index it under.
+func TestABrokerSnapshotOfAProjectRepositoryIsNeverUnpacked(t *testing.T) {
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	body := []byte("---\ntype: lesson\nid: LES-2026-200\ntitle: Planner-only fact\nstatus: active\nscope:\n  paths: [apps/**]\nevidence:\n  pull_request: acme/plans#1\n---\nbody\n")
+	if err := tw.WriteHeader(&tar.Header{Name: "knowledge/lessons/LES-2026-200-x.md", Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archive := base64.StdEncoding.EncodeToString(tarBuf.Bytes())
+	for _, tc := range []struct {
+		role     string
+		unpacked bool
+	}{{"managed", true}, {"project", false}, {"Project", false}} {
+		t.Run(tc.role, func(t *testing.T) {
+			broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"archiveBase64": archive, "revision": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "role": tc.role,
+				})
+			}))
+			defer broker.Close()
+			verified := t.TempDir()
+			cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), VerifiedRepoDir: verified, BrokerURL: broker.URL, RepoID: "acme/gitops"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = cur.syncVerifiedSnapshotWithRevisionLocked(context.Background(), "acme/plans")
+			recs, _ := LoadRecords(cur.verifiedRepoDirFor("acme/plans"))
+			if tc.unpacked {
+				if err != nil || len(recs) != 1 {
+					t.Fatalf("control: err=%v records=%d, want the snapshot unpacked", err, len(recs))
+				}
+				return
+			}
+			if !errors.Is(err, errProjectSnapshot) {
+				t.Fatalf("err = %v, want errProjectSnapshot", err)
+			}
+			if len(recs) != 0 {
+				t.Fatalf("a project snapshot was unpacked: %d records", len(recs))
+			}
+		})
+	}
+}
+
+// The broker's refusals of a project repository (a path not found, over the
+// ceiling with nothing to narrow to) carry its role too. Either would
+// otherwise be read as an empty repository and indexed as one.
+func TestABrokerRefusalOfAProjectRepositoryIsNeverIndexed(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   map[string]any
+	}{
+		{"path-not-found", http.StatusBadRequest, map[string]any{"code": "PATH_NOT_FOUND", "revision": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"}},
+		{"too-large", http.StatusRequestEntityTooLarge, map[string]any{"code": "SNAPSHOT_TOO_LARGE", "revision": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "entries": []string{"src/main.go"}}},
+	} {
+		for _, role := range []string{"", "project"} {
+			t.Run(tc.name+"/"+firstNonEmpty(role, "no-role"), func(t *testing.T) {
+				body := map[string]any{}
+				for k, v := range tc.body {
+					body[k] = v
+				}
+				if role != "" {
+					body["role"] = role
+				}
+				broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_ = json.NewEncoder(w).Encode(body)
+				}))
+				defer broker.Close()
+				cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = cur.syncVerifiedSnapshotWithRevisionLocked(context.Background(), "acme/plans")
+				if role == "" {
+					// Control: unlabelled, the refusal is indexed as empty.
+					if err != nil {
+						t.Fatalf("control: err = %v, want the refusal indexed as an empty repository", err)
+					}
+					if _, statErr := os.Stat(cur.verifiedRepoDirFor("acme/plans")); statErr != nil {
+						t.Fatalf("control: the empty index was not written: %v", statErr)
+					}
+					return
+				}
+				if !errors.Is(err, errProjectSnapshot) {
+					t.Fatalf("err = %v, want errProjectSnapshot", err)
+				}
+				if _, statErr := os.Stat(cur.verifiedRepoDirFor("acme/plans")); !os.IsNotExist(statErr) {
+					t.Fatalf("a project refusal was indexed: stat = %v", statErr)
+				}
+			})
+		}
+	}
+}
+
+// A caller can't index a repository as project; only project_repos names one.
+func TestIndexRepoRefusesACallerAssertedProjectRole(t *testing.T) {
+	cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: "acme/plans", Role: "project"})
+	if !strings.Contains(resp.Error, "invalid role") {
+		t.Fatalf("IndexRepo with role project: %+v, want the role refused", resp)
 	}
 }

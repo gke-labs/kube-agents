@@ -1108,7 +1108,11 @@ Consequences:
   ([`fleet-audit-report-store.md`](designs/fleet-audit-report-store.md)). The
   listener checks the writer stamp's sha256 against the stored bytes before
   it answers; the broker redacts after that, passes `X-Report-Writer` on
-  unchanged, and passes a report with nothing to replace byte for byte.
+  unchanged, and passes a UTF-8 report with nothing to replace byte for byte.
+  The redaction of an MCP relay reply and of an audit-report read takes the
+  body as UTF-8 text and decodes no other encoding: a body that is not valid
+  UTF-8, or that has a zero byte, is the route's 502 with no content of the
+  body.
   What the redaction is: a guard against a credential the model reads by
   accident in output. It is not an exfiltration control against a model that
   reshapes output on purpose; the broker's read-only gates and the
