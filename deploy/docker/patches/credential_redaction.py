@@ -87,10 +87,27 @@ from typing import Any, Callable, Iterable, Mapping, TextIO
 #: requires.
 GCP_OAUTH_TOKEN_PATTERN = r"ya29\.[0-9A-Za-z\-_.]{20,}"
 
-#: A ``ya29.`` token that runs straight into ``=`` or ``:``, so the token's
-#: mask would take the credential key glued to its end (#8561). Only lines
-#: holding one get upstream's assignment pass ahead of the masking.
-GLUED_KEY_RE = re.compile(GCP_OAUTH_TOKEN_PATTERN + r"\s*[=:]")
+#: A ``ya29.`` token where upstream's prefix matcher starts one (its
+#: lookbehind, from ``_compile_prefix_matcher``). Its matches don't overlap, so
+#: scanning a text with it is linear, however long the run.
+_GCP_TOKEN_AT_START_RE = re.compile(r"(?<![A-Za-z0-9_-])" + GCP_OAUTH_TOKEN_PATTERN)
+
+
+def has_glued_key(text: str) -> bool:
+    """True when a ``ya29.`` token in ``text`` runs straight into ``=`` or ``:``.
+
+    Then the token's mask would take the credential key glued to its end
+    (#8561). Spaces may come between the token and the sign. The scan is
+    linear: a regex with the sign after the token would rescan the rest of a
+    long run from every ``ya29.`` inside it.
+    """
+    for match in _GCP_TOKEN_AT_START_RE.finditer(text):
+        end = match.end()
+        while end < len(text) and text[end] in " \t\f\v":
+            end += 1
+        if end < len(text) and text[end] in "=:":
+            return True
+    return False
 
 #: Everything this deployment registers on top of upstream's list.
 KUBE_AGENTS_PATTERNS: tuple[str, ...] = (GCP_OAUTH_TOKEN_PATTERN,)
@@ -564,12 +581,14 @@ def install_wrapped_token_pass(
 
     ``assignments`` (upstream's ``_redact_assignments``) runs, after the vault
     scrub, on each line where a ``ya29.`` token runs straight into ``=`` or
-    ``:`` (``GLUED_KEY_RE``), and nowhere else (#8561). The image registers
+    ``:`` (``has_glued_key``), and nowhere else (#8561). The image registers
     ``ya29.`` with upstream's prefix patterns, which run before upstream's
     assignment pass; on such a line the token's mask takes the key's name
     with it, and the assignment pass no longer finds the key, so the value
     went out where upstream alone masks it. Run first on that line, the pass
-    masks the value as upstream would. It runs on no other line, because
+    masks the value as upstream masks that line. (Upstream skips its lowercase
+    assignment pass for a whole text holding ``://``; this runs it on the line
+    alone, so the value is masked even when another line holds a URL.) It runs on no other line, because
     upstream's own pass would mask a masked value again (``token=SYNTHE...z123``
     becomes ``token=***``), and it skips ``code_file`` and ``file_read``, the
     calls upstream skips its assignment passes for. Upstream running its
@@ -606,10 +625,10 @@ def install_wrapped_token_pass(
             if (
                 assignments is not None
                 and not (kwargs.get("code_file") or kwargs.get("file_read"))
-                and GLUED_KEY_RE.search(text)
+                and has_glued_key(text)
             ):
                 text = "".join(
-                    assignments(line) if GLUED_KEY_RE.search(line) else line
+                    assignments(line) if has_glued_key(line) else line
                     for line in vault_scrub(text).splitlines(keepends=True)
                 )
         return upstream(text, *args, **kwargs)

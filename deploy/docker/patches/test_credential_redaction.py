@@ -16,6 +16,7 @@ import io
 import json
 import os
 import re
+import time
 import sys
 import tempfile
 import unittest
@@ -633,6 +634,27 @@ class WrappedTokenPassTest(unittest.TestCase):
         for text in ("token=SYNTHETICvalue", f"{TOKEN} next", f"{TOKEN}\ntoken=SYNTHETICvalue", "ya29.short=v"):
             redact(text, force=True)
         self.assertEqual([], [s for s in steps if s[0] == "assignments"])
+
+    def test_a_token_where_upstreams_prefix_matcher_wont_start_one_is_not_gated(self):
+        # Upstream's prefix matcher starts a token only after a character
+        # outside [A-Za-z0-9_-]; where it doesn't start one, the key stays and
+        # upstream's own assignment pass masks the value, so running it first
+        # would mask the masked value again.
+        self.assertFalse(cr.has_glued_key(f"x{TOKEN}token=SYNTHETICvalue"))
+        self.assertFalse(cr.has_glued_key(f"_{TOKEN}token=SYNTHETICvalue"))
+        self.assertTrue(cr.has_glued_key(f"a.{TOKEN}token=SYNTHETICvalue"))
+        self.assertTrue(cr.has_glued_key(f"({TOKEN}token=SYNTHETICvalue"))
+
+    def test_the_glued_key_scan_is_linear_on_a_long_run(self):
+        # A regex with the sign after the token rescans the rest of a run from
+        # every ya29. inside it: about a minute on 200 KB. The scan reads each
+        # run once.
+        for text in ("ya29." * 40000, ("ya29." + "a" * 24) * 8000, "ya29." * 40000 + "=v"):
+            with self.subTest(size=len(text), tail=text[-2:]):
+                start = time.perf_counter()
+                cr.has_glued_key(text)
+                self.assertLess(time.perf_counter() - start, 1.0)
+        self.assertTrue(cr.has_glued_key("ya29." * 40000 + "=v"))
 
     def test_code_files_file_reads_and_redaction_off_skip_the_assignment_pass(self):
         # Upstream skips its assignment passes for code files and file reads;
