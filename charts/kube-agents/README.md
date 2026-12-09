@@ -4,7 +4,7 @@ Canonical GKE-oriented Helm chart for deploying the Kube-Agents Kubernetes Opera
 
 ## Prerequisites
 
-- NetworkPolicy enforcement on the cluster (Dataplane V2 or Calico): the chart's NetworkPolicies need it, and the A2A console requires it. On a cluster without it, set `platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement": absent-accepted` so the operator holds the A2A console back
+- NetworkPolicy enforcement on the cluster (Dataplane V2 or Calico): the chart's NetworkPolicies need it. On a cluster without it, set `platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement": absent-accepted` to record that the install proceeded without it
 - Kubernetes 1.29+ (GKE Autopilot or Standard) — the credential proxy is a native sidecar, and `SidecarContainers` is beta and on by default from 1.29 (alpha and off in 1.28, GA in 1.33)
 - A Google Service Account (GSA) with a Workload Identity binding to the credential
   broker's Kubernetes ServiceAccount — `kubeagents-platform-agent` in the release
@@ -1310,10 +1310,9 @@ reads, such as `prevent-deletion`, `enable-litellm-network-policy`, and
 [PlatformAgent CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/)).
 The Terraform composition uses the same route for
 `network-policy-enforcement: absent-accepted`, the record of an install that
-chose to proceed onto a cluster enforcing no NetworkPolicy. The operator reads
-it: the A2A console requires NetworkPolicy enforcement, so with this annotation
-the operator runs no A2A console. A direct Helm install onto a cluster without
-enforcement should set it here.
+chose to proceed onto a cluster enforcing no NetworkPolicy; the operator doesn't
+act on it. A direct Helm install onto a cluster without enforcement should set
+it here.
 Four of those the chart also stamps from values: `litellm.networkPolicy=false`
 stamps `enable-litellm-network-policy: "false"`, a non-empty
 `telemetry.collectorNamespace` stamps `otlp-collector-namespace`, and

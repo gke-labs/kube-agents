@@ -4473,44 +4473,6 @@ stringData:
     # reads as the bus refusing a workload rather than as a size limit.
     max_control_line: 65536
 
-    # Websocket listener for the console page and the read-only web user.
-    #
-    # TLS, from the same serving pair as the client listener (the tls block
-    # above): the CONNECT frame carries a password, so the pod-network leg from
-    # the console server is encrypted and verified against the bus CA. The
-    # Service is ClusterIP, so nothing OUTSIDE the cluster reaches this listener.
-    # An ingress NetworkPolicy fences the pod network too: 4222 from the
-    # enumerated bus clients, 9222 from the console server alone, and 8222 from
-    # the operator's pod alone. The console server is admitted because it is the
-    # page's proxy. A browser reaches it through a kubectl port-forward and it
-    # forwards the websocket here over wss, with the browser's headers intact. It
-    # is not an in-cluster door for anything else. A port-forward straight to
-    # 9222 still enters from the node, which NetworkPolicy does not govern, but it
-    # now needs a TLS client that trusts the bus CA and names the Service as its
-    # server name: a browser cannot, so the page always goes through the console.
-    #
-    # The origin allow-list is the console server's origin as the browser sees it
-    # through the documented port-forward. The proxy forwards Origin unchanged,
-    # so the list still applies. WebSockets are exempt from CORS, and for as long
-    # as a port-forward runs, every page the operator's browser visits can try to
-    # open a socket through it.
-    #
-    # allowed_origins, NOT same_origin: same_origin compares the browser's Origin
-    # against the Host this listener sees, and behind the proxy that is the bus's
-    # own service name, which no browser page is served from. A CLI or Node client
-    # sends no Origin header at all, which both settings permit.
-    #
-    # Origin is browser-asserted, so this stops a browser page and nothing else.
-    # The boundary is the grant lists below.
-    websocket {
-      port: 9222
-      tls {
-        cert_file: "/etc/nats-tls/tls.crt"
-        key_file: "/etc/nats-tls/tls.key"
-      }
-      allowed_origins: ["http://localhost:8080", "http://127.0.0.1:8080"]
-    }
-
     jetstream {
       store_dir: /data
       # Under the 40Gi PV. Every stream's and bucket's max_bytes is reserved
@@ -4805,63 +4767,6 @@ stringData:
           { stream: { account: TRUSTED, subject: "_INBOX.console-mcp.>" } }
         ]
         users [
-          # the web console: web's read surface plus chat.console.*.in and
-          # chat.console.*.confirm, the gateway's console adapter's inbound subjects.
-          # STATIC for web's reason. No JetStream verb on any KV_* stream: STREAM.INFO's
-          # subjects_filter would list every key.
-          {
-            user: console
-            password: "<GENERATED:platformagent-a2a-nats-creds/console-password>"
-            permissions {
-              publish {
-                allow = [
-                  "$JS.API.INFO",
-                  "$JS.API.STREAM.INFO.TASKS",
-                  "$JS.API.STREAM.INFO.DIRECTORY",
-                  "$JS.API.STREAM.INFO.TOPICS-STATE",
-                  "$JS.API.STREAM.INFO.TOPICS-JOURNAL",
-                  "$JS.API.CONSUMER.CREATE.TASKS.>",
-                  "$JS.API.CONSUMER.CREATE.DIRECTORY.>",
-                  "$JS.API.CONSUMER.CREATE.TOPICS-STATE.>",
-                  "$JS.API.CONSUMER.CREATE.TOPICS-JOURNAL.>",
-                  "$JS.API.CONSUMER.INFO.TASKS.*",
-                  "$JS.API.CONSUMER.INFO.DIRECTORY.*",
-                  "$JS.API.CONSUMER.INFO.TOPICS-STATE.*",
-                  "$JS.API.CONSUMER.INFO.TOPICS-JOURNAL.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.TASKS.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.DIRECTORY.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.TOPICS-STATE.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.TOPICS-JOURNAL.*",
-                  "$JS.API.DIRECT.GET.PROFILE_SUBMITS.>",
-                  "chat.console.*.in",
-                  "chat.console.*.confirm",
-                  "_INBOX.console.>"
-                ]
-                deny = [
-                  "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
-                  "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
-                  "$JS.API.CONSUMER.DURABLE.CREATE.TASKS.gateway-relay",
-                  "$JS.API.CONSUMER.DELETE.TASKS.gateway-relay",
-                  "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform",
-                  "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform.>",
-                  "$JS.API.CONSUMER.DURABLE.CREATE.TASKS.bridge-platform",
-                  "$JS.API.CONSUMER.DELETE.TASKS.bridge-platform"
-                ]
-              }
-              subscribe {
-                allow = [
-                  "a2a.>",
-                  "chat.console.*.out",
-                  "_INBOX.console.>"
-                ]
-                deny = [
-                  "a2a.cap.>",
-                  "a2a.dispatch.>",
-                  "a2a.stop.>"
-                ]
-              }
-            }
-          }
           # the MCP server (a2a/cmd/mcp): console's read surface and chat.console.*.in,
           # without chat.console.*.confirm, on its own password and inbox prefix.
           {
@@ -5153,7 +5058,7 @@ stringData:
         # would merge. Or it could move and has not: gateway, which is the
         # remaining migration. The first two reasons are permanent; only the
         # third is a migration.
-        auth_users: [ callout, gateway, bridge, seed, web, console, console-mcp, sys ]
+        auth_users: [ callout, gateway, bridge, seed, web, console-mcp, sys ]
       }
     }
 ---
@@ -5226,8 +5131,6 @@ spec:
               name: client
             - containerPort: 8222
               name: monitor
-            - containerPort: 9222
-              name: websocket
             - containerPort: 6222
               name: cluster
           readinessProbe:
@@ -5428,9 +5331,6 @@ spec:
       targetPort: 0
     - name: monitor
       port: 8222
-      targetPort: 0
-    - name: websocket
-      port: 9222
       targetPort: 0
   selector:
     app: platformagent-a2a-nats
@@ -5737,13 +5637,6 @@ spec:
         - port: 4222
           protocol: TCP
     - from:
-        - podSelector:
-            matchLabels:
-              app: platformagent-a2a-console
-      ports:
-        - port: 9222
-          protocol: TCP
-    - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: gke-gmp-system
@@ -5910,31 +5803,6 @@ metadata:
     app.kubernetes.io/managed-by: platformagent-controller
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
-    kubeagents.x-k8s.io/a2a-component: console-netpol
-  name: platformagent-a2a-console-netpol
-  namespace: kubeagents-system
-  ownerReferences:
-    - apiVersion: kubeagents.x-k8s.io/v1alpha1
-      blockOwnerDeletion: true
-      controller: true
-      kind: PlatformAgent
-      name: platformagent
-      uid: ""
-spec:
-  podSelector:
-    matchLabels:
-      app: platformagent-a2a-console
-  policyTypes:
-    - Ingress
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  labels:
-    app.kubernetes.io/instance: kubeagents-system-platformagent
-    app.kubernetes.io/managed-by: platformagent-controller
-    app.kubernetes.io/name: platform-agent
-    app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: mcp-netpol
   name: platformagent-a2a-mcp-netpol
   namespace: kubeagents-system
@@ -5951,148 +5819,6 @@ spec:
       app: platformagent-a2a-mcp
   policyTypes:
     - Ingress
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  labels:
-    app.kubernetes.io/instance: kubeagents-system-platformagent
-    app.kubernetes.io/managed-by: platformagent-controller
-    app.kubernetes.io/name: platform-agent
-    app.kubernetes.io/part-of: a2a-next
-    kubeagents.x-k8s.io/a2a-component: console
-  name: platformagent-a2a-console
-  namespace: kubeagents-system
-  ownerReferences:
-    - apiVersion: kubeagents.x-k8s.io/v1alpha1
-      blockOwnerDeletion: true
-      controller: true
-      kind: PlatformAgent
-      name: platformagent
-      uid: ""
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: platformagent-a2a-console
-  strategy:
-    type: Recreate
-  template:
-    metadata:
-      labels:
-        app: platformagent-a2a-console
-        app.kubernetes.io/instance: kubeagents-system-platformagent
-        app.kubernetes.io/managed-by: platformagent-controller
-        app.kubernetes.io/name: platform-agent
-        app.kubernetes.io/part-of: a2a-next
-        kubeagents.x-k8s.io/a2a-component: console
-    spec:
-      automountServiceAccountToken: false
-      containers:
-        - env:
-            - name: CONSOLE_BUS_URL
-              value: https://platformagent-a2a-nats.kubeagents-system.svc:9222
-            - name: CONSOLE_USER
-              value: console
-            - name: CONSOLE_PASSWORD_FILE
-              value: /var/run/secrets/a2a-console/console-password
-            - name: CONSOLE_ALLOWED_HOSTS
-              value: localhost:8080,127.0.0.1:8080
-            - name: NATS_CA_FILE
-              value: /etc/a2a-nats-ca/ca.crt
-            - name: WEB_CONSOLE_MEMORY_LIMIT_BYTES
-              valueFrom:
-                resourceFieldRef:
-                  divisor: "0"
-                  resource: limits.memory
-          image: ghcr.io/gke-labs/kube-agents/a2a-console:latest
-          livenessProbe:
-            failureThreshold: 6
-            httpGet:
-              path: /healthz
-              port: 8080
-            periodSeconds: 10
-          name: console
-          ports:
-            - containerPort: 8080
-              name: http
-          readinessProbe:
-            failureThreshold: 3
-            httpGet:
-              path: /healthz
-              port: 8080
-            periodSeconds: 5
-          resources:
-            limits:
-              cpu: 500m
-              memory: 256Mi
-            requests:
-              cpu: 100m
-              memory: 128Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-            readOnlyRootFilesystem: true
-            seccompProfile:
-              type: RuntimeDefault
-          volumeMounts:
-            - mountPath: /var/run/secrets/a2a-console
-              name: console-key
-              readOnly: true
-            - mountPath: /etc/a2a-nats-ca
-              name: a2a-nats-ca
-              readOnly: true
-          workingDir: /
-      securityContext:
-        fsGroup: 1000
-        runAsNonRoot: true
-        runAsUser: 1000
-        seccompProfile:
-          type: RuntimeDefault
-      volumes:
-        - name: console-key
-          secret:
-            items:
-              - key: console-password
-                mode: 288
-                path: console-password
-            optional: true
-            secretName: platformagent-a2a-nats-creds
-        - configMap:
-            name: platformagent-a2a-nats-ca-bundle
-          name: a2a-nats-ca
-status: {}
----
-apiVersion: v1
-kind: Service
-metadata:
-  labels:
-    app.kubernetes.io/instance: kubeagents-system-platformagent
-    app.kubernetes.io/managed-by: platformagent-controller
-    app.kubernetes.io/name: platform-agent
-    app.kubernetes.io/part-of: a2a-next
-    kubeagents.x-k8s.io/a2a-component: console
-  name: platformagent-a2a-console
-  namespace: kubeagents-system
-  ownerReferences:
-    - apiVersion: kubeagents.x-k8s.io/v1alpha1
-      blockOwnerDeletion: true
-      controller: true
-      kind: PlatformAgent
-      name: platformagent
-      uid: ""
-spec:
-  ports:
-    - name: http
-      port: 8080
-      targetPort: 8080
-  selector:
-    app: platformagent-a2a-console
-  type: ClusterIP
-status:
-  loadBalancer: {}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -6357,7 +6083,7 @@ metadata:
       uid: ""
 spec:
   hard:
-    pods: "43"
+    pods: "42"
 status: {}
 ---
 apiVersion: v1

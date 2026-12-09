@@ -1261,8 +1261,7 @@ func curatorIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 // a2aBridgeJetStreamGrants' comment.
 //
 // Dropped rather than carried across: `agents.hb.>`. Nothing in the tree
-// publishes a heartbeat — a2a/web/README.md and a2a/docs/hermes-bridge.md both
-// say so — and the bridge is explicitly not the thing that would.
+// publishes a heartbeat — a2a/docs/hermes-bridge.md says so — and the bridge is explicitly not the thing that would.
 func bridgeIdentity() a2aIdentity {
 	publish := []string{
 		"a2a.tasks." + a2aBridgeAddressee + ".*.events",
@@ -1507,9 +1506,13 @@ func webIdentity() a2aIdentity {
 // dispatcher's hand-off, and the stop records.
 var a2aBrowserSubscribeDeny = []string{"a2a.cap.>", "a2a.dispatch.>", a2aDispatchStopPrefix + ">"}
 
-// console: the web console's credential - the read surface plus narrow
-// publishes: the inbound chat subject the gateway's console adapter
-// subscribes, and the console confirmation subject.
+// console: the retired A2A console page's credential (#8701). nats.conf
+// renders no login for it (consoleLoginWithheld); it stays in a2aIdentities
+// so its name stays reserved. What follows describes the grants it carried,
+// which an older release still renders after a rollback.
+//
+// It was the read surface plus narrow publishes: the inbound chat subject the
+// gateway's console adapter subscribes, and the console confirmation subject.
 //
 // STATIC permanently, for web's reason: a browser holds no ServiceAccount
 // token. What makes this credential a chat identity rather than a read

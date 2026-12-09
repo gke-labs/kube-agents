@@ -74,11 +74,6 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "Whether the dispatcher runs profile tasks as Jobs: unattended ones, and permit-carrying ones at any tier. `Reason: InPlace` (`True`), `PolicyMissing`, `NamespaceNotSelected`, `NamespaceNotReady`, `ForeignJobTemplate`, or `GrantFailed`; [What `DispatcherJobMode` reports](#what-dispatcherjobmode-reports) has each.",
 	},
 	{
-		Type:    a2aConsoleCondition,
-		Written: "While the PlatformAgent carries kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted",
-		Meaning: "`status: False`, `Reason: NetworkPolicyNotEnforced`, with a Warning event: the A2A console requires NetworkPolicy enforcement, so the operator runs no `<agent>-a2a-console`. Removed once the annotation is gone: the cluster enforces NetworkPolicy and the installer has run again, or, on a direct Helm install that set it, it is removed from `platformAgent.annotations`.",
-	},
-	{
 		Type:    sessionHarnessCondition,
 		Written: "While spec.harness.sessionWorker.type names a harness this operator doesn't render",
 		Meaning: "`status: False`, `Reason: SessionHarnessNotSupported`, with a Warning event: the CRD admitted a session harness this operator doesn't know (after a rollback, for example), so the operator doesn't pass it to the gateway and session pods run the default harness, `core-agent`. Removed once the value is supported or unset.",

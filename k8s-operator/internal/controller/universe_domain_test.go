@@ -499,7 +499,6 @@ func TestA2APodSpecsPropagateImagePullSecrets(t *testing.T) {
 		spec corev1.PodSpec
 	}{
 		{"a2a-callout", buildA2ACalloutDeployment(agent, "pubkey", 1).Spec.Template.Spec},
-		{"a2a-console", buildA2AConsoleDeployment(agent).Spec.Template.Spec},
 		{"a2a-dispatcher", buildA2ADispatcherDeployment(agent).Spec.Template.Spec},
 		{"a2a-nats", buildA2ANATSStatefulSet(agent, "confhash").Spec.Template.Spec},
 		{"a2a-provision", buildA2AProvisionJob(agent).Spec.Template.Spec},
