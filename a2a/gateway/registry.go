@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -247,9 +248,18 @@ type TriggerRun struct {
 	// Trigger is the trigger the grant was minted with, which a pending
 	// run's publish writes into authority.trigger rather than rebuilding it
 	// from the retry: a retry may name another script, and the verifier
-	// refuses an authority that doesn't equal its grant. Nil on runs
-	// recorded before the field existed, which publish from the retry.
+	// refuses an authority that doesn't equal its grant. Nil on a user
+	// schedule's run, which binds no trigger, and on runs recorded before
+	// the field existed, which have no Request either and are not
+	// published again.
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
+	// Request is what the first submission asked for, and the route its
+	// grant was minted for, pinned like Trigger: a pending run is published
+	// again with them, so the task, and the record that holds its children
+	// to a scope, are the grant's whatever the retry carries. Dropped once
+	// the run is published, whose retry is answered with its task. Nil on
+	// runs recorded before the field existed, which are not published again.
+	Request *TriggerRunRequest `json:"request,omitempty"`
 	// Published says the run's submission is on the bus.
 	Published bool `json:"published,omitempty"`
 	// Tier, Creator, ScheduledRun and RunClaims are a user schedule's run's
@@ -262,6 +272,40 @@ type TriggerRun struct {
 	Creator      *TaskRequester      `json:"creator,omitempty"`
 	ScheduledRun string              `json:"scheduledRun,omitempty"`
 	RunClaims    *AuthorityRunClaims `json:"runClaims,omitempty"`
+}
+
+// TriggerRunRequest is a trigger run's first submission's request and the
+// route its grant was minted for (TriggerRun.Request).
+type TriggerRunRequest struct {
+	// Profile and Scope are the route the grant was minted for.
+	Profile string `json:"profile"`
+	Scope   string `json:"scope"`
+	// The rest is the submission's request, as it named it.
+	Prompt                string            `json:"prompt,omitempty"`
+	Skills                []string          `json:"skills,omitempty"`
+	Parameters            map[string]string `json:"parameters,omitempty"`
+	ActiveDeadlineSeconds int64             `json:"activeDeadlineSeconds,omitempty"`
+	MaxTurns              int32             `json:"maxTurns,omitempty"`
+	Stream                string            `json:"stream,omitempty"`
+}
+
+// triggerRunRequest pins s's request and the route its grant is minted for.
+func triggerRunRequest(s lib.TriggerSubmit, route *profileRoute) *TriggerRunRequest {
+	return &TriggerRunRequest{
+		Profile: route.Profile, Scope: string(route.Scope),
+		Prompt: s.Prompt, Skills: slices.Clone(s.Skills), Parameters: maps.Clone(s.Parameters),
+		ActiveDeadlineSeconds: s.ActiveDeadlineSeconds, MaxTurns: s.MaxTurns,
+		Stream: s.Trigger.Stream,
+	}
+}
+
+// apply returns s asking for the pinned request in place of its own. The
+// origin is not replaced: a retry from another origin is refused.
+func (r *TriggerRunRequest) apply(s lib.TriggerSubmit) lib.TriggerSubmit {
+	s.Prompt, s.Skills, s.Parameters = r.Prompt, slices.Clone(r.Skills), maps.Clone(r.Parameters)
+	s.ActiveDeadlineSeconds, s.MaxTurns = r.ActiveDeadlineSeconds, r.MaxTurns
+	s.Trigger.Stream = r.Stream
+	return s
 }
 
 // idleSince is when the conversation went quiet: its last user message, or,
@@ -454,12 +498,21 @@ type TaskRef struct {
 	// before it existed, and on every task while the mint is off.
 	Interactive bool `json:"interactive,omitempty"`
 	// SessionCredential is the jti and expiry of the session turn credential
-	// this task's submission carried (sessionTurnCredential), kept until its
+	// this task's submission carried (sessionTurnCredential), or its pod
+	// fetched on a due turn (handleSessionCredentialAsk), kept until its
 	// end is published (publishSessionTurnEnd), which clears it. Nil on every
 	// other task, on a turn whose mint failed, and on entries written before
 	// it existed; an older gateway drops it when it rewrites the record, and
 	// that turn's credential then lasts until it expires.
 	SessionCredential *SessionCredentialRef `json:"sessionCredential,omitempty"`
+	// SessionCredentialDue marks a qualifying turn whose session pod was
+	// started after its submission, so it carried the due marker rather than
+	// a credential (#7878). The gateway mints that turn's credential once,
+	// when its pod asks (handleSessionCredentialAsk), and clears the mark.
+	// False on every other task and on entries written before it existed; an
+	// older gateway drops it when it rewrites the record, and the pod's ask
+	// is then refused: the turn runs without a credential, as before.
+	SessionCredentialDue bool `json:"sessionCredentialDue,omitempty"`
 	// InteractiveBelow marks a task minted below a turn whose grant carries
 	// the interactive claim, and InteractiveOwner is that turn's requester:
 	// the one person who may steer it (steerTask). Both are copied down the
@@ -1267,6 +1320,10 @@ type Registry struct {
 	// beforePut, when set, runs at the start of each Put, and an error it
 	// returns is Put's (tests: a record write that fails).
 	beforePut func(*SessionRecord) error
+	// beforeRead, when set, runs at the start of each Get and
+	// SessionForTask, and an error it returns is theirs (tests: a record or
+	// task index read that fails). what is "get" or "task".
+	beforeRead func(what string) error
 	// onFenced, when set, runs each time a write is refused because a newer
 	// term has started; SetOnFenced says which refusals don't run it.
 	onFenced atomic.Pointer[func()]
@@ -1483,6 +1540,11 @@ func (r *Registry) kv(ctx context.Context) (jetstream.KeyValue, error) {
 
 // Get returns the record for a session key, or nil if none exists.
 func (r *Registry) Get(ctx context.Context, sessionKey string) (*SessionRecord, error) {
+	if r.beforeRead != nil {
+		if err := r.beforeRead("get"); err != nil {
+			return nil, err
+		}
+	}
 	kv, err := r.kv(ctx)
 	if err != nil {
 		return nil, err
@@ -1705,6 +1767,11 @@ func (r *Registry) DeleteSession(ctx context.Context, sessionKey string) error {
 
 // SessionForTask resolves the task index, or "" if the task is unknown.
 func (r *Registry) SessionForTask(ctx context.Context, taskID string) (string, error) {
+	if r.beforeRead != nil {
+		if err := r.beforeRead("task"); err != nil {
+			return "", err
+		}
+	}
 	kv, err := r.kv(ctx)
 	if err != nil {
 		return "", err

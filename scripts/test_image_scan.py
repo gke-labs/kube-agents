@@ -46,6 +46,18 @@ def trivy_result(*vulnerabilities):
     return {"SchemaVersion": 2, "Results": [{"Target": "app", "Vulnerabilities": list(vulnerabilities)}]}
 
 
+def license_result(*licenses, target="OS Packages"):
+    return {"SchemaVersion": 2, "Results": [{"Target": target, "Class": "license", "Licenses": list(licenses)}]}
+
+
+def package_license(package, name, category, path=""):
+    return {"PkgName": package, "Name": name, "Category": category, "Severity": "LOW", "FilePath": path}
+
+
+def scanner(command):
+    return command[command.index("--scanners") + 1]
+
+
 def source(run=1, start="2026-01-02T08:30:00Z", event="schedule"):
     """The run that the baseline of one image is of, as `baseline` writes it."""
     return {"run": run, "event": event, "url": f"https://example.invalid/runs/{run}", "start": start}
@@ -99,7 +111,7 @@ class WorkFolder(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.work = Path(tmp.name)
-        for folder in (image_scan.RESULT_DIR, image_scan.SARIF_DIR, image_scan.REDUCED_DIR):
+        for folder in (image_scan.RESULT_DIR, image_scan.SARIF_DIR, image_scan.REDUCED_DIR, image_scan.LICENSE_DIR, image_scan.LICENSE_RESULT_DIR):
             (self.work / folder).mkdir()
 
     def reduced(self, name, *vulnerabilities, public_output=IDS, scan=None):
@@ -108,6 +120,13 @@ class WorkFolder(unittest.TestCase):
 
     def error(self, name, text):
         (self.work / image_scan.REDUCED_DIR / f"{name}.error").write_text(text, encoding="utf-8")
+
+    def licenses(self, name, *licenses):
+        reduced = image_scan.reduce_licenses(image_scan.license_list(license_result(*licenses)))
+        (self.work / image_scan.REDUCED_DIR / f"{name}.licenses.summary.json").write_text(json.dumps(reduced), encoding="utf-8")
+
+    def license_error(self, name, text):
+        (self.work / image_scan.REDUCED_DIR / f"{name}.licenses.error").write_text(text, encoding="utf-8")
 
 
 class ImageListTest(unittest.TestCase):
@@ -228,16 +247,61 @@ class ReduceTest(unittest.TestCase):
         self.assertEqual(image_scan.last_line("\n \n"), "")
 
 
+class LicenseListTest(unittest.TestCase):
+    def test_one_entry_for_each_package_license_and_place_sorted(self):
+        scan = license_result(
+            package_license("zlib", "Zlib", "notice"),
+            package_license("bash", "GPL-3.0-or-later", "restricted"),
+            package_license("bash", "GPL-3.0-or-later", "restricted"),
+            package_license("bash", "GFDL-1.3-only", "restricted"),
+        )
+        listed = image_scan.license_list(scan)
+        self.assertEqual([(item["package"], item["license"]) for item in listed], [("bash", "GFDL-1.3-only"), ("bash", "GPL-3.0-or-later"), ("zlib", "Zlib")])
+        self.assertEqual(listed[0]["target"], "OS Packages")
+
+    def test_a_category_that_is_not_known_counts_as_unknown(self):
+        listed = image_scan.license_list(license_result(package_license("a", "X", "Strange"), package_license("b", "Y", "")))
+        self.assertEqual({item["category"] for item in listed}, {"unknown"})
+
+    def test_counts_each_category_and_names_only_the_forbidden_licenses(self):
+        listed = image_scan.license_list(
+            {"Results": [
+                license_result(package_license("bash", "GPL-3.0-or-later", "restricted"))["Results"][0],
+                license_result(package_license("lib", "AGPL-3.0-only", "forbidden", path="app/package.json"), package_license("left-pad", "MIT", "notice"), target="Node.js")["Results"][0],
+                {"Target": "app", "Vulnerabilities": []},
+            ]}
+        )  # fmt: skip
+        reduced = image_scan.reduce_licenses(listed)
+        self.assertEqual(reduced["counts"], {"forbidden": 1, "restricted": 1, "reciprocal": 0, "notice": 1, "permissive": 0, "unencumbered": 0, "unknown": 0})
+        self.assertEqual(reduced["forbidden"], [{"package": "lib", "license": "AGPL-3.0-only"}])
+
+    def test_one_package_at_two_places_counts_once(self):
+        scan = license_result(package_license("certifi", "MPL-2.0", "reciprocal", path="a/METADATA"), package_license("certifi", "MPL-2.0", "reciprocal", path="b/METADATA"), target="Python")
+        self.assertEqual(len(image_scan.license_list(scan)), 2)
+        self.assertEqual(image_scan.reduce_licenses(image_scan.license_list(scan))["counts"]["reciprocal"], 1)
+
+    def test_a_result_with_no_license_has_zero_in_each_category(self):
+        self.assertEqual(image_scan.reduce_licenses(image_scan.license_list(trivy_result())), {"counts": dict.fromkeys(image_scan.LICENSE_CATEGORIES, 0), "forbidden": []})
+
+
 class FakeTrivy:
     """A stand-in for `trivy`: it pulls nothing. `fail` holds the references that cannot be scanned."""
 
-    def __init__(self, fail=(), result=None, convert_code=0, stderr_of_failure="FATAL 1 error occurred:\n\t* remote error: UNAUTHORIZED\n\n"):
+    def __init__(self, fail=(), result=None, convert_code=0, stderr_of_failure="FATAL 1 error occurred:\n\t* remote error: UNAUTHORIZED\n\n", licenses=None, fail_licenses=()):
         self.fail, self.result, self.convert_code, self.stderr_of_failure = set(fail), result, convert_code, stderr_of_failure
+        self.licenses, self.fail_licenses = licenses, set(fail_licenses)
         self.calls = []
 
     def __call__(self, command, **options):
         self.calls.append((command, options))
         output = Path(command[command.index("--output") + 1])
+        if command[1] == "image" and scanner(command) == "license":
+            if command[-1] in self.fail_licenses:
+                output.write_text('{"partial": true', encoding="utf-8")
+                return completed(1, stderr="FATAL the license scan failed\n")
+            result = license_result(package_license("bash", "GPL-3.0-or-later", "restricted")) if self.licenses is None else self.licenses
+            output.write_text(result if isinstance(result, str) else json.dumps(result), encoding="utf-8")
+            return completed()
         if command[1] == "image":
             if command[-1] in self.fail:
                 output.write_text('{"partial": true', encoding="utf-8")
@@ -370,6 +434,54 @@ class ScanTest(WorkFolder):
                 code = image_scan.main(["scan", "--images", str(images), "--work", str(self.work), "--public-output", IDS])
         return code, out.getvalue()
 
+    def scan_licenses(self, item, trivy):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            reason = image_scan.scan_licenses(item, self.work, run=trivy)
+        return reason, out.getvalue()
+
+    def test_a_good_license_scan_writes_the_result_the_license_list_and_the_reduced_file(self):
+        trivy = FakeTrivy()
+        reason, _ = self.scan_licenses(row("api"), trivy)
+        self.assertEqual(reason, "")
+        # The full license result is not in scan/, which the full results artifact keeps.
+        self.assertEqual(self.files(), ["license-scan/api.licenses.json", "licenses/api.json", "reduced/api.licenses.summary.json"])
+        ((command, options),) = trivy.calls
+        for flag in ("--image-src", "remote", "--platform", "linux/amd64", "--quiet"):
+            self.assertIn(flag, command)
+        self.assertEqual(scanner(command), "license")
+        self.assertEqual(options["cwd"], self.work)
+        listed = json.loads((self.work / "licenses" / "api.json").read_text(encoding="utf-8"))
+        self.assertEqual(listed["image"], "quay.io/example/api:1")
+        self.assertEqual([(item["package"], item["license"], item["category"]) for item in listed["licenses"]], [("bash", "GPL-3.0-or-later", "restricted")])
+
+    def test_a_license_scan_falls_back_from_the_mirror_and_gives_a_reason_when_both_fail(self):
+        item = {"name": "nats", "ref": "docker.io/library/nats:2", "pull": "mirror.gcr.io/library/nats:2"}
+        reason, _ = self.scan_licenses(item, FakeTrivy(fail_licenses={"mirror.gcr.io/library/nats:2"}))
+        self.assertEqual(reason, "")
+        reason, _ = self.scan_licenses(row("api"), FakeTrivy(fail_licenses={"quay.io/example/api:1"}))
+        self.assertEqual(reason, "FATAL the license scan failed")
+        self.assertNotIn("reduced/api.licenses.summary.json", self.files())
+        self.assertNotIn("license-scan/api.licenses.json", self.files())
+
+    def test_a_license_result_that_cannot_be_read_is_not_a_good_scan(self):
+        reason, _ = self.scan_licenses(row("api"), FakeTrivy(licenses="not json"))
+        self.assertEqual(reason, "the license result of `trivy` cannot be read (JSONDecodeError)")
+        reason, _ = self.scan_licenses(row("db"), FakeTrivy(licenses={"Results": [{"Licenses": [{"Name": "MIT"}]}]}))
+        self.assertEqual(reason, "the license result of `trivy` cannot be read (KeyError)")
+        self.assertEqual([name for name in self.files() if "summary" in name], [])
+
+    def test_a_license_scan_that_fails_leaves_the_vulnerability_result_as_it_is(self):
+        code, out = self.scan_command(FakeTrivy(fail_licenses={"quay.io/example/api:1"}))
+        self.assertEqual(code, 0)
+        self.assertTrue((self.work / "reduced" / "api.summary.json").is_file())
+        self.assertFalse((self.work / "reduced" / "api.error").exists())
+        self.assertEqual((self.work / "reduced" / "api.licenses.error").read_text(encoding="utf-8"), "FATAL the license scan failed\n")
+        self.assertTrue((self.work / "reduced" / "web.licenses.summary.json").is_file())
+        self.assertIn("::warning title=Image license scan::the licenses of api were not scanned", out)
+        self.assertNotIn("api was not scanned", out)
+        self.assertNotIn("::error", out)
+
     def test_the_scan_command_goes_on_after_an_image_that_fails_and_exits_0(self):
         # A registry, the scanner and its database are outside the commit: they give a warning, not a red job.
         code, out = self.scan_command(FakeTrivy(fail={"quay.io/example/api:1"}))
@@ -379,12 +491,34 @@ class ScanTest(WorkFolder):
         self.assertIn("::warning title=Image vulnerability scan::api was not scanned", out)
         self.assertNotIn("::error", out)
 
-    def test_the_scan_command_starts_no_image_after_its_time_is_used(self):
-        times = iter([0.0, 1.0, image_scan.SCAN_BUDGET_SECONDS + 1.0])
+    def test_the_budget_is_read_again_before_the_license_scan_of_an_image(self):
+        # The vulnerability scan of api starts inside the budget and ends past it: its license scan does not start.
+        times = iter([0.0, 1.0, image_scan.SCAN_BUDGET_SECONDS + 1.0, image_scan.SCAN_BUDGET_SECONDS + 2.0, image_scan.SCAN_BUDGET_SECONDS + 3.0])
         trivy = FakeTrivy()
         code, out = self.scan_command(trivy, clock=lambda: next(times))
         self.assertEqual(code, 0)
-        self.assertEqual([command[-1] for command, _ in trivy.calls if command[1] == "image"], ["quay.io/example/api:1"])
+        self.assertEqual([(command[-1], scanner(command)) for command, _ in trivy.calls if command[1] == "image"], [("quay.io/example/api:1", "vuln")])
+        self.assertTrue((self.work / "reduced" / "api.summary.json").is_file())
+        self.assertIn("no time left", (self.work / "reduced" / "api.licenses.error").read_text(encoding="utf-8"))
+        self.assertIn("::warning title=Image license scan::the licenses of api were not scanned", out)
+
+    def test_a_license_result_that_cannot_be_read_leaves_the_vulnerability_files_as_they_are(self):
+        code, out = self.scan_command(FakeTrivy(licenses="not json"))
+        self.assertEqual(code, 0)
+        for name in ("api", "web"):
+            self.assertTrue((self.work / "reduced" / f"{name}.summary.json").is_file())
+            self.assertTrue((self.work / "sarif" / f"{name}.sarif").is_file())
+            self.assertIn("cannot be read", (self.work / "reduced" / f"{name}.licenses.error").read_text(encoding="utf-8"))
+        self.assertNotIn("Image vulnerability scan", out)
+
+    def test_the_scan_command_starts_no_image_after_its_time_is_used(self):
+        times = iter([0.0, 1.0, 2.0, image_scan.SCAN_BUDGET_SECONDS + 1.0, image_scan.SCAN_BUDGET_SECONDS + 2.0])
+        trivy = FakeTrivy()
+        code, out = self.scan_command(trivy, clock=lambda: next(times))
+        self.assertEqual(code, 0)
+        # One image, scanned for vulnerabilities and for licenses; the second image is not started.
+        self.assertEqual([(command[-1], scanner(command)) for command, _ in trivy.calls if command[1] == "image"], [("quay.io/example/api:1", "vuln"), ("quay.io/example/api:1", "license")])
+        self.assertIn("no time left for this image (40 minutes for all images)", (self.work / "reduced" / "web.licenses.error").read_text(encoding="utf-8"))
         self.assertIn("no time left for this image (40 minutes for all images)", (self.work / "reduced" / "web.error").read_text(encoding="utf-8"))
         self.assertIn("::warning title=Image vulnerability scan::web was not scanned", out)
 
@@ -1082,6 +1216,73 @@ class ReportTest(WorkFolder):
         self.assertIn("- and 5 more", summary)
 
 
+class LicenseReportTest(WorkFolder):
+    def setUp(self):
+        super().setUp()
+        self.rows = [row("api"), row("db"), row("web")]
+
+    def test_counts_each_image_names_the_forbidden_licenses_and_lists_the_images_with_no_result(self):
+        self.licenses("api", package_license("bash", "GPL-3.0-or-later", "restricted"), package_license("lib", "AGPL-3.0-only", "forbidden"))
+        self.licenses("db")
+        self.license_error("web", "FATAL no such image\n")
+        report = image_scan.build_license_report(self.rows, self.work)
+        self.assertEqual([image["name"] for image in report["images"]], ["api"])
+        # An image with no license found is a state of its own, not a row of zeros.
+        self.assertEqual(report["no_license"], ["db"])
+        self.assertEqual(report["images"][0]["counts"]["restricted"], 1)
+        self.assertEqual(report["forbidden"], [{"name": "api", "package": "lib", "license": "AGPL-3.0-only"}])
+        self.assertEqual(report["not_scanned"], [{"name": "web", "ref": "quay.io/example/web:1", "reason": "FATAL no such image"}])
+        summary = image_scan.render_license_summary(report, RELEASE)
+        self.assertTrue(summary.startswith("## Image license scan: release 1.2.3\n"))
+        self.assertIn("2 images scanned (1 of them with no license found), 1 not scanned. This report stops no merge and no release.", summary)
+        self.assertNotIn("| `db` |", summary)
+        self.assertIn("### No license found: 1\n\nThe scanner found no license in these images", summary)
+        self.assertIn("\n- `db`\n", summary)
+        self.assertIn("| Image | Forbidden | Restricted | Reciprocal | Notice | Permissive | Unencumbered | Unknown |", summary)
+        self.assertIn("| `api` | 1 | 1 | 0 | 0 | 0 | 0 | 0 |", summary)
+        self.assertIn("### Packages with a forbidden license: 1\n\n- `api`: `lib` (`AGPL-3.0-only`)", summary)
+        self.assertIn("- `web` (`quay.io/example/web:1`): `FATAL no such image`", summary)
+        self.assertIn("An image in this list is not an image with no license.", summary)
+
+    def test_an_image_with_no_file_or_a_file_of_another_form_is_not_scanned(self):
+        (self.work / "reduced" / "db.licenses.summary.json").write_text(json.dumps({"counts": {}, "forbidden": []}), encoding="utf-8")
+        report = image_scan.build_license_report(self.rows[:2], self.work)
+        self.assertEqual(report["images"], [])
+        reasons = {image["name"]: image["reason"] for image in report["not_scanned"]}
+        self.assertIn("the log of the job has the cause", reasons["api"])
+        self.assertIn("cannot be read", reasons["db"])
+
+    def test_a_text_of_an_image_shows_as_code_and_the_list_is_bounded(self):
+        self.licenses("api", *[package_license(f"p{index:03}", "SSPL-1.0", "forbidden") for index in range(image_scan.FORBIDDEN_SHOWN + 2)])
+        self.licenses("db", package_license("x`y", "AGPL **bold**", "forbidden"))
+        # db first, so that its entry is inside the bound and shows; api's list runs past it.
+        summary = image_scan.render_license_summary(image_scan.build_license_report([row("db"), row("api")], self.work), RELEASE)
+        self.assertIn("- `db`: `x'y` (`AGPL **bold**`)", summary)
+        self.assertNotIn("x`y", summary)
+        self.assertEqual(summary.count("- `api`: "), image_scan.FORBIDDEN_SHOWN - 1)
+        self.assertIn("- and 3 more with the same form", summary)
+
+    def test_the_report_command_adds_the_license_part_with_each_output_and_warns_on_a_forbidden_license(self):
+        images = self.work / "images-to-scan.json"
+        images.write_text(json.dumps({"include": self.rows[:1]}), encoding="utf-8")
+        self.reduced("api")
+        self.licenses("api", package_license("lib", "AGPL-3.0-only", "forbidden"))
+        for public_output in image_scan.PUBLIC_OUTPUTS:
+            summary = self.work / f"summary-{public_output}.md"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = image_scan.main([
+                    "report", "--images", str(images), "--work", str(self.work), "--release", RELEASE, "--public-output", public_output,
+                    "--baseline", str(self.work / "none.json"), "--summary", str(summary),
+                ])  # fmt: skip
+            self.assertEqual(code, 0)
+            text = summary.read_text(encoding="utf-8")
+            self.assertIn("## Image vulnerability scan: release 1.2.3", text)
+            self.assertIn("\n## Image license scan: release 1.2.3\n", text)
+            self.assertIn("- `api`: `lib` (`AGPL-3.0-only`)", text, public_output)
+            self.assertEqual(out.getvalue(), "::warning title=Image license scan::1 packages with a forbidden license\n")
+
+
 class CommandTest(WorkFolder):
     def run_main(self, *arguments):
         out, err = io.StringIO(), io.StringIO()
@@ -1149,9 +1350,13 @@ class WorkflowTest(unittest.TestCase):
     def test_the_value_of_public_output_is_one_that_the_script_knows(self):
         self.assertIn(self.workflow["env"]["PUBLIC_OUTPUT"], image_scan.PUBLIC_OUTPUTS)
 
-    def test_the_only_artifact_is_kept_only_with_an_output_that_names_findings(self):
+    def test_the_full_results_are_kept_only_with_an_output_that_names_findings(self):
         uploads = [step for step in self.steps.values() if step.get("uses", "").startswith("actions/upload-artifact@")]
-        self.assertEqual([step["name"] for step in uploads], ["Keep the full results"])
+        self.assertEqual([step["name"] for step in uploads], ["Keep the full results", "Keep the license lists"])
+        # The license lists name licenses and no finding: that artifact holds the license folder alone.
+        self.assertEqual(self.steps["Keep the license lists"]["with"]["path"], "${{ runner.temp }}/image-scan/licenses/")
+        self.assertEqual(self.steps["Keep the license lists"]["if"], "steps.images.outputs.ok == 'true'")
+        self.assertEqual(image_scan.LICENSE_DIR, "licenses")
         condition = uploads[0]["if"]
         for public_output in image_scan.PUBLIC_OUTPUTS:
             named = f"env.PUBLIC_OUTPUT == '{public_output}'" in condition
@@ -1227,7 +1432,7 @@ class WorkflowTest(unittest.TestCase):
         for name in names[listing + 1 :]:
             self.assertIn("steps.images.outputs.ok == 'true'", self.steps[name]["if"], name)
         # A download of the scanner or an artifact service that fails does not stop the job.
-        for name in ("Install trivy", "Keep the full results"):
+        for name in ("Install trivy", "Keep the full results", "Keep the license lists"):
             self.assertIs(self.steps[name]["continue-on-error"], True, name)
         # No step fails the job for an image that was not scanned.
         self.assertNotIn("check", " ".join(step.get("run", "") for step in self.steps.values()))
