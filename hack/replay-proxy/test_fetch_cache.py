@@ -648,19 +648,19 @@ class PrintCommitTest(FetchTest):
         night = self.fetcher().night_commit()
         self.assertEqual((night.commit, night.builds), (COMMIT_B, ["200"]))
 
-    # Three shards of the nightly schedule, each its own job (#8230).
-    SHARDS = ("ci-kube-agents-eval-nightly-main-b", "ci-kube-agents-eval-nightly-main-c",
-              "ci-kube-agents-eval-nightly-writers")
+    # The nightly schedule's eight shards, each its own job (#8230).
+    SHARDS = tuple(f"ci-kube-agents-eval-nightly-{s}" for s in
+                   ("main-a", "main-b", "main-c", "main-d", "main-e", "writers", "writers-b", "writers-c"))
 
     def shards(self, first, commit, start, shards=SHARDS, ungraded=()):
-        """One night: a build per shard named `first`, `first`+1, ..., starting minutes apart from `start`.
+        """One night: a build per shard named `first`, `first`+1, ..., starting a minute apart from `start`.
 
         A shard in `ungraded` has written a record but not yet graded a run.
         """
         builds = []
         for i, shard in enumerate(shards):
             build = str(int(first) + i)
-            self.record(build, 1, {VERSION: [f"answers/{fp(int(build))}.json"]}, created=start + 5 * 60 * i,
+            self.record(build, 1, {VERSION: [f"answers/{fp(int(build))}.json"]}, created=start + 60 * i,
                         runs=() if shard in ungraded else GRADED, job=self.job(commit, name=shard))
             builds.append(build)
         return builds
@@ -671,85 +671,146 @@ class PrintCommitTest(FetchTest):
         with open(night_out) as handle:
             return json.load(handle)
 
+    def chosen(self, hours=30):
+        """The night --print-commit chooses, after checking --night-out writes the same builds."""
+        night = self.fetcher(max_age_hours=hours).night_commit()
+        self.assertEqual(self.night_file(max_age_hours=hours)["builds"], night.builds,
+                         "--night-out and --print-commit choose the same night")
+        return night
+
     def test_a_rerun_of_one_shard_after_the_night_does_not_take_over(self):
         # Last night ran every shard on A; one of them was rerun from Deck this
         # afternoon on a newer main, B, and graded runs.
         night = self.shards("100", COMMIT_A, NOW - 14 * HOUR)
         self.shards("300", COMMIT_B, NOW - 2 * HOUR, shards=self.SHARDS[1:2])
-        chosen = self.fetcher().night_commit()
+        chosen = self.chosen()
         self.assertEqual((chosen.commit, chosen.builds, chosen.commit_builds), (COMMIT_A, night, {COMMIT_A: night}))
-        written = self.night_file()
-        self.assertEqual((written["builds"], written["commit_builds"]), (chosen.builds, chosen.commit_builds),
-                         "--night-out and --print-commit choose the same night")
         status, out, _ = self.main()
         self.assertEqual((status, out), (0, COMMIT_A + "\n"))
 
-    def test_a_rerun_of_every_shard_takes_over(self):
-        self.shards("100", COMMIT_A, NOW - 14 * HOUR)
-        rerun = self.shards("300", COMMIT_B, NOW - 3 * HOUR)
-        chosen = self.fetcher().night_commit()
-        self.assertEqual((chosen.commit, chosen.builds), (COMMIT_B, rerun))
-        self.assertEqual(self.night_file()["builds"], rerun)
+    def test_a_rerun_of_most_shards_takes_over_and_of_half_does_not(self):
+        for count, wins in ((5, True), (4, False)):
+            with self.subTest(shards=count):
+                self.bucket.created.clear()
+                last = self.shards("100", COMMIT_A, NOW - 14 * HOUR)
+                rerun = self.shards("300", COMMIT_B, NOW - 3 * HOUR, shards=self.SHARDS[:count])
+                chosen = self.chosen()
+                self.assertEqual((chosen.commit, chosen.builds),
+                                 (COMMIT_B, rerun) if wins else (COMMIT_A, last))
 
-    def test_tonight_takes_over_once_each_of_its_shards_has_graded_a_run(self):
+    def test_tonight_takes_over_once_most_of_its_shards_have_graded_a_run(self):
         # Last night on A; tonight's shards on B started at 00:20, and at the
-        # first lane run one of them has not reached its first verdict.
+        # first look only four of eight have reached a first verdict.
         last = self.shards("100", COMMIT_A, NOW - 25 * HOUR)
-        tonight = self.shards("200", COMMIT_B, NOW - 1 * HOUR, ungraded=self.SHARDS[2:])
-        chosen = self.fetcher(max_age_hours=30).night_commit()
-        self.assertEqual((chosen.commit, chosen.builds), (COMMIT_A, last), "tonight still lacks a shard")
-        self.assertEqual(self.night_file(max_age_hours=30)["builds"], last)
-        self.record(tonight[2], 2, {}, created=NOW, job=self.job(COMMIT_B, name=self.SHARDS[2]))
-        chosen = self.fetcher(max_age_hours=30).night_commit()
-        self.assertEqual((chosen.commit, chosen.builds), (COMMIT_B, tonight))
-        self.assertEqual(self.night_file(max_age_hours=30)["builds"], tonight)
+        tonight = self.shards("200", COMMIT_B, NOW - 1 * HOUR, ungraded=self.SHARDS[4:])
+        chosen = self.chosen()
+        self.assertEqual((chosen.commit, chosen.builds), (COMMIT_A, last), "half is not most")
+        self.record(tonight[4], 2, {}, created=NOW, job=self.job(COMMIT_B, name=self.SHARDS[4]))
+        chosen = self.chosen()
+        self.assertEqual((chosen.commit, chosen.builds), (COMMIT_B, tonight[:5]))
 
-    def test_a_night_missing_a_shard_waits_until_the_last_full_night_leaves_the_window(self):
-        # The known cost: a shard that never grades (or is dropped from the
-        # schedule) holds the lane on the last night that ran it, until that
-        # night's records are older than the window.
-        last = self.shards("100", COMMIT_A, NOW - 25 * HOUR)
-        tonight = self.shards("200", COMMIT_B, NOW - 5 * HOUR, shards=self.SHARDS[:2])
-        for hours, builds, commit in ((30, last, COMMIT_A), (24, tonight, COMMIT_B)):
-            with self.subTest(hours=hours):
-                chosen = self.fetcher(max_age_hours=hours).night_commit()
-                self.assertEqual((chosen.commit, chosen.builds), (commit, builds))
-                self.assertEqual(self.night_file(max_age_hours=hours)["builds"], builds)
+    def test_a_night_missing_two_shards_takes_over(self):
+        # As on 2026-11-20: six of eight shards graded a run.
+        self.shards("100", COMMIT_A, NOW - 25 * HOUR)
+        tonight = self.shards("200", COMMIT_B, NOW - 5 * HOUR, shards=self.SHARDS[:6])
+        chosen = self.chosen()
+        self.assertEqual((chosen.commit, chosen.builds, chosen.passed_over_builds), (COMMIT_B, tonight, []))
+
+    def test_a_one_shard_rerun_loses_while_the_older_night_ages_out_shard_by_shard(self):
+        # Last night's builds leave the window one by one; seven are gone and
+        # only Z's is left. Tonight ran every shard; Z was then rerun alone.
+        # Measured against the whole window's jobs, the rerun is one of eight.
+        old = self.shards("100", COMMIT_A, NOW - 40 * HOUR)
+        self.record(old[2], 2, {}, created=NOW - 29 * HOUR, job=self.job(COMMIT_A, name=self.SHARDS[2]))
+        tonight = self.shards("200", COMMIT_B, NOW - 14 * HOUR)
+        self.shards("300", COMMIT_C, NOW - 2 * HOUR, shards=self.SHARDS[2:3])
+        chosen = self.chosen()
+        self.assertEqual((chosen.commit, chosen.builds, chosen.passed_over_builds), (COMMIT_B, tonight, ["300"]))
+        # With tonight not in the window yet, the shrunken night and the rerun
+        # are one job each: the rerun is the newest night with most of them.
+        self.bucket.created.clear()
+        self.shards("100", COMMIT_A, NOW - 40 * HOUR)
+        self.record(old[2], 2, {}, created=NOW - 29 * HOUR, job=self.job(COMMIT_A, name=self.SHARDS[2]))
+        self.shards("300", COMMIT_C, NOW - 2 * HOUR, shards=self.SHARDS[2:3])
+        self.assertEqual(self.chosen().commit, COMMIT_C, "known limit: no full night left in the window")
+
+    def test_with_no_night_of_most_shards_the_one_with_the_most_wins_the_older_on_a_tie(self):
+        # Tonight has graded nothing yet; last night has aged down to its build
+        # on shard A, and a Deck rerun of shard B came after it. One job each:
+        # what is left of last night stays, and the summary says no night had most.
+        self.record("100", 1, {}, created=NOW - 40 * HOUR, job=self.job(COMMIT_A, name=self.SHARDS[0]))
+        self.record("100", 2, {}, created=NOW - 29 * HOUR, job=self.job(COMMIT_A, name=self.SHARDS[0]))
+        self.record("300", 1, {}, created=NOW - 10 * HOUR, job=self.job(COMMIT_B, name=self.SHARDS[1]))
+        chosen = self.chosen()
+        self.assertEqual((chosen.commit, chosen.passed_over_builds, chosen.no_majority), (COMMIT_A, ["300"], True))
+        _, out, err = self.main("--max-age-hours", "30")
+        self.assertEqual(out, COMMIT_A + "\n")
+        self.assertIn('"no_majority": true', err)
+        # Different counts: the night with more jobs wins, newer or not.
+        self.bucket.created.clear()
+        older = self.shards("100", COMMIT_A, NOW - 25 * HOUR, shards=self.SHARDS[:3])
+        self.shards("200", COMMIT_B, NOW - 14 * HOUR, shards=self.SHARDS[3:5])
+        self.shards("300", COMMIT_C, NOW - 2 * HOUR, shards=self.SHARDS[5:6])
+        chosen = self.chosen()
+        self.assertEqual((chosen.builds, chosen.no_majority), (older, True))
+        self.bucket.created.clear()
+        self.shards("100", COMMIT_A, NOW - 14 * HOUR)
+        self.shards("300", COMMIT_B, NOW - 2 * HOUR, shards=self.SHARDS[:1])
+        self.assertNotIn("no_majority", self.main()[2], "a night of most shards: nothing to say")
+
+    def test_missing_jobs_are_the_windows_not_only_the_chosen_nights(self):
+        # Tonight graded six of eight and is chosen; a rerun of one shard came
+        # after. The rerun lacks seven of the window's eight jobs, two of
+        # which tonight lacks too.
+        self.shards("100", COMMIT_A, NOW - 25 * HOUR)
+        self.shards("200", COMMIT_B, NOW - 10 * HOUR, shards=self.SHARDS[:6])
+        self.shards("300", COMMIT_C, NOW - 1 * HOUR, shards=self.SHARDS[:1])
+        chosen = self.chosen()
+        self.assertEqual((chosen.commit, chosen.passed_over_builds, chosen.missing_jobs),
+                         (COMMIT_B, ["300"], list(self.SHARDS[1:])))
 
     def test_a_builds_job_comes_from_its_newest_record_only(self):
-        # Build 302's older record names the third shard, its newest the
-        # second: tonight then lacks the third shard and last night stays, in
-        # --print-commit and --night-out alike.
+        # Tonight's builds 300-303 name four of the eight shards, and build
+        # 304's newest record names one of those again. Its older record names
+        # a fifth, which would make most of them, but only the newest counts.
         last = self.shards("100", COMMIT_A, NOW - 25 * HOUR)
-        self.shards("300", COMMIT_B, NOW - 3 * HOUR, shards=self.SHARDS[:2])
-        self.record("302", 1, {}, created=NOW - 2 * HOUR, job=self.job(COMMIT_B, name=self.SHARDS[2]))
-        self.record("302", 2, {}, created=NOW - 1 * HOUR, job=self.job(COMMIT_B, name=self.SHARDS[1]))
-        chosen = self.fetcher(max_age_hours=30).night_commit()
-        self.assertEqual((chosen.builds, chosen.missing_jobs), (last, [self.SHARDS[2]]))
-        self.assertEqual(self.night_file(max_age_hours=30)["builds"], last)
+        self.shards("300", COMMIT_B, NOW - 3 * HOUR, shards=self.SHARDS[:4])
+        self.record("304", 1, {}, created=NOW - 2 * HOUR, job=self.job(COMMIT_B, name=self.SHARDS[4]))
+        self.record("304", 2, {}, created=NOW - 1 * HOUR, job=self.job(COMMIT_B, name=self.SHARDS[3]))
+        chosen = self.chosen()
+        self.assertEqual((chosen.builds, chosen.missing_jobs), (last, list(self.SHARDS[4:])))
+
+    def test_a_full_night_after_a_passed_over_one_leaves_the_summary_silent(self):
+        self.shards("100", COMMIT_A, NOW - 25 * HOUR)
+        self.shards("200", COMMIT_B, NOW - 18 * HOUR, shards=self.SHARDS[1:2])
+        tonight = self.shards("300", COMMIT_C, NOW - 5 * HOUR)
+        chosen = self.chosen()
+        self.assertEqual((chosen.builds, chosen.passed_over_builds, chosen.missing_jobs), (tonight, [], []))
+        _, _, err = self.main("--max-age-hours", "30")
+        self.assertNotIn("passed_over_builds", err)
 
     def test_a_night_that_adds_a_shard_takes_over(self):
-        self.shards("100", COMMIT_A, NOW - 25 * HOUR, shards=self.SHARDS[:2])
+        self.shards("100", COMMIT_A, NOW - 25 * HOUR, shards=self.SHARDS[:7])
         tonight = self.shards("200", COMMIT_B, NOW - 5 * HOUR)
-        chosen = self.fetcher(max_age_hours=30).night_commit()
-        self.assertEqual((chosen.commit, chosen.builds), (COMMIT_B, tonight))
+        self.assertEqual(self.chosen().builds, tonight)
 
     def test_a_build_naming_no_job_counts_for_no_job(self):
-        # A newer night of builds whose records name no job covers nothing, so
-        # it does not replace a night of named shards; nameless builds alone still form a night.
+        # A newer night of builds whose records name no job names none of the
+        # window's jobs, so it does not take over; nameless builds alone still
+        # form a night, and the newest wins.
         last = self.shards("100", COMMIT_A, NOW - 14 * HOUR)
         self.record("300", 1, {}, created=NOW - 2 * HOUR, job={**self.job(COMMIT_B), "name": ""})
-        chosen = self.fetcher().night_commit()
-        self.assertEqual((chosen.commit, chosen.builds), (COMMIT_A, last))
+        self.assertEqual(self.chosen().builds, last)
         self.bucket.created.clear()
+        self.record("100", 1, {}, created=NOW - 14 * HOUR, job={**self.job(COMMIT_A), "name": ""})
         self.record("300", 1, {}, created=NOW - 2 * HOUR, job={**self.job(COMMIT_B), "name": ""})
-        self.assertEqual(self.fetcher().night_commit().commit, COMMIT_B)
-        # A nameless build in the chosen night asks nothing of the next one.
+        self.assertEqual(self.chosen().commit, COMMIT_B)
+        # A nameless build adds nothing to the jobs a night is measured against.
         self.bucket.created.clear()
         self.record("100", 1, {}, created=NOW - 14 * HOUR, job={**self.job(COMMIT_A), "name": ""})
         self.record("101", 1, {}, created=NOW - 14 * HOUR, job=self.job(COMMIT_A, name=self.SHARDS[0]))
         tonight = self.shards("300", COMMIT_B, NOW - 2 * HOUR, shards=self.SHARDS[:1])
-        self.assertEqual(self.fetcher().night_commit().builds, tonight)
+        self.assertEqual(self.chosen().builds, tonight)
 
     def test_shards_join_a_night_while_each_starts_within_the_span_of_the_one_before(self):
         # The third shard waited for a pool project: 7 hours after the first,
@@ -757,7 +818,7 @@ class PrintCommitTest(FetchTest):
         for i, offset in enumerate((0, 3.5, 7)):
             self.record(str(200 + i), 1, {}, created=NOW - (12 - offset) * HOUR,
                         job=self.job(COMMIT_B, name=self.SHARDS[i]))
-        self.assertEqual(self.fetcher().night_commit().builds, ["200", "201", "202"])
+        self.assertEqual(self.chosen().builds, ["200", "201", "202"])
         # A rerun of one shard exactly the span after the last start joins the
         # night; a second later it is a night of its own, passed over.
         last = NOW - 5 * HOUR
@@ -766,7 +827,7 @@ class PrintCommitTest(FetchTest):
                 ("past the span", last + FC.NIGHT_SPAN_HOURS * HOUR + 1, ["200", "201", "202"], ["300"])):
             with self.subTest(name):
                 self.record("300", 1, {}, created=created, job=self.job(COMMIT_B, name=self.SHARDS[0]))
-                night = self.fetcher().night_commit()
+                night = self.chosen()
                 self.assertEqual((night.builds, night.passed_over_builds), (builds, passed))
 
     def test_the_summary_names_a_newer_night_passed_over_and_the_jobs_it_lacked(self):
@@ -776,7 +837,7 @@ class PrintCommitTest(FetchTest):
         self.assertEqual((status, out), (0, COMMIT_A + "\n"))
         summary = json.loads(err.splitlines()[0])
         self.assertEqual((summary["passed_over_builds"], summary["missing_jobs"]),
-                         (["300"], [self.SHARDS[0], self.SHARDS[2]]))
+                         (["300"], sorted(set(self.SHARDS) - {self.SHARDS[1]})))
         self.bucket.created.clear()
         self.shards("100", COMMIT_A, NOW - 14 * HOUR)
         _, _, err = self.main()

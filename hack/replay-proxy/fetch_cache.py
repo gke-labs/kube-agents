@@ -97,16 +97,18 @@ enough to fetch, of the lane's mode and forge, at any normalizer version
 run of the nightly schedule: its builds all start together from the same main
 and publish over the next hours. A build's start is the creation time of its
 first record, and graded builds whose starts are no more than NIGHT_SPAN_HOURS
-apart, one after another, are one night. Nights are taken from the oldest in
-the window, and one replaces the night chosen so far only when its builds name
-every job that night's builds name (each record's `job.name`, one per shard).
-So a rerun of one shard later in the day never takes over from the night that
-ran every shard, while tonight's shards do once each has graded a run (by
-about 01:30 UTC on 2026-12-07 and -08), and so does a rerun of every shard.
-The cost: a night missing a shard (one that never grades, or one dropped from
-the schedule) waits until the night that ran it leaves the window, and the
-summary names the builds passed over and the jobs they lacked
-(`passed_over_builds`, `missing_jobs`). A build whose newest record lists no
+apart, one after another, are one night. The night chosen is the newest whose
+builds name more than half of the jobs the window's graded builds name (each
+record's `job.name`, one per shard; NIGHT_ROSTER_SHARE). So a rerun of one
+shard later in the day never takes over from the night that ran every shard,
+while tonight's shards do once most of them have graded a run (every shard
+had by about 01:30 UTC on 2026-12-07 and -08), a night missing a shard or two
+included, and so does a rerun of most shards. When a newer night is passed
+over, the summary names its builds and the jobs it lacked
+(`passed_over_builds`, `missing_jobs`). With no night of most shards in the
+window (tonight not graded yet, the last full night aged down to a shard or
+two), it takes the night with the most jobs, the older on a tie, and the
+summary says `no_majority`. A build whose newest record lists no
 graded run (`runs` empty: one not yet past its first verdict, or a lane that
 grades no case on this matrix, such as the Slack nightly) never sets the
 night, here or in `--night-out`; its objects and runs are fetched as before.
@@ -130,9 +132,10 @@ newest night (a presubmit's base) anchors on the newest night it descends
 from, among the builds with a record within `--max-age-hours`: the search is
 no deeper than the window, so a base older than every night in it finds none,
 and a caller with older bases needs a wider window. The filter comes before
-the night and before the tie-break: nights are made of the remaining builds,
-chosen among as above, and the most-confirmed rule picks among ancestors only,
-so a non-ancestor neither wins, nor joins a night, nor counts toward its jobs.
+the night and before the tie-break: nights and the jobs they are measured
+against are made of the remaining builds, and the most-confirmed rule picks
+among ancestors only, so a non-ancestor neither wins, nor joins a night, nor
+counts toward any night's jobs.
 A build naming no commit cannot be shown to be an ancestor and is left out. A
 commit git cannot read in that repository (absent from a shallow clone)
 counts as unknown, never as an ancestor: this reads the
@@ -194,10 +197,15 @@ DEFAULT_MAX_AGE_HOURS = 30.0
 # -08), a shard that waited for a pool project somewhat later. Four hours keeps
 # those shards together and splits them from the night before. A build with no
 # graded run never joins a night (graded()). A Deck rerun of one nightly shard
-# later in the day is a night of its own, but a newer night replaces the one
-# chosen so far only when its graded builds name every job the chosen night's
-# do (newest_night(), gke-labs/kube-agents#8230).
+# later in the day is a night of its own, and is passed over: the night chosen
+# is the newest whose graded builds name more than NIGHT_ROSTER_SHARE of the
+# jobs the window's graded builds name (newest_night(), gke-labs/kube-agents#8230).
 NIGHT_SPAN_HOURS = 4.0
+# More than this share of the window's shards (jobs) makes a night the one the
+# lane anchors on. Half: a night missing a shard or two still takes over (7 of
+# the 29 nights from 2026-11-11 to 12-09 UTC had one with no graded run), and a
+# rerun of one shard does not while a night of most shards is in the window.
+NIGHT_ROSTER_SHARE = 0.5
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
 NIGHT_RECORDS_DIR = "night"
@@ -275,6 +283,8 @@ class NightCommit:
     # Newer nights' builds passed over for lacking a job the chosen night ran, and those jobs.
     passed_over_builds: List[str] = field(default_factory=list)
     missing_jobs: List[str] = field(default_factory=list)
+    # No night named most of the window's jobs, so the night with the most was taken.
+    no_majority: bool = False
 
 
 Ancestry = Callable[[str], Optional[bool]]
@@ -434,54 +444,64 @@ def graded(record: Dict[str, object]) -> bool:
 
 
 def newest_night(started: Dict[str, float], commits: Dict[str, str],
-                 names: Dict[str, str]) -> Tuple[List[str], Dict[str, List[str]], int, List[str], List[str]]:
-    """The newest full night among `commits`' builds (module docstring, --print-commit).
+                 names: Dict[str, str]) -> Tuple[List[str], Dict[str, List[str]], int, List[str], List[str], bool]:
+    """The newest night that ran most of the window's shards (module docstring, --print-commit).
 
     `started` is each build's first record's creation time; `commits` the
     commit each graded build (graded()) of the lane's mode and forge names,
-    empty for none; `names` the job each of them names (its record's job
-    name), empty for none.
+    empty for none; `names` the job each of them names (its newest record's
+    job name, one per shard of the schedule), empty for none.
 
     The builds, by start, split into nights wherever two starts are more than
-    NIGHT_SPAN_HOURS apart. From the oldest, a night replaces the one chosen so
-    far only when its builds name every job the chosen night's builds name, so
-    a rerun of some of a night's shards later in the day never takes over from
-    the night that ran them all (gke-labs/kube-agents#8230), while the next
-    scheduled night does once each of its shards has graded a run, as does a
-    rerun of every shard. A night missing a job the chosen one ran (a shard
-    that never graded, or one dropped from the schedule) waits until the
-    chosen night's builds leave the window. A build naming no job counts for
-    no job.
+    NIGHT_SPAN_HOURS apart; graded reruns that each start within the span of
+    the one before chain into one night, which can then name several commits
+    (night_commit()'s most-confirmed rule decides). The window's roster is
+    every job any of these builds names. The night chosen is the newest whose
+    builds name more than half of the roster, so a rerun of one shard later in
+    the day never takes over from the night that ran them all
+    (gke-labs/kube-agents#8230), while tonight's shards do once most of them
+    have graded a run, a night missing a shard or two included. A rerun of
+    most shards does too. The roster is the whole window's, never only the
+    older night's builds still in it, so a night aging out shard by shard
+    never lets a one-shard rerun count as most of it while a night of most
+    shards is in the window. With no such night (tonight has graded nothing
+    yet, and the last full night has aged out down to a shard or two), the
+    night with the most jobs, the oldest of those tied, so a rerun does not
+    displace what is left of the night before it; the caller reports that no
+    night had most. With no job named at all, the newest night. A build
+    naming no job counts for no job.
     Returns the night's builds, those by the commit they name, how many name
-    none, and the builds of newer nights passed over with the jobs they lacked,
-    so a lane held on an older night says why.
+    none, the builds of newer nights passed over with the roster's jobs they
+    lacked, so a lane held on an older night says why, and whether no night
+    had most of the roster.
     """
     if not commits:
-        return [], {}, 0, [], []
+        return [], {}, 0, [], [], False
     nights: List[List[str]] = []
     for build in sorted(commits, key=lambda b: (started[b], b)):
         if nights and started[build] - started[nights[-1][-1]] <= NIGHT_SPAN_HOURS * SECONDS_PER_HOUR:
             nights[-1].append(build)
         else:
             nights.append([build])
-    chosen: List[str] = []
-    chosen_jobs: Set[str] = set()
-    # Newer nights passed over since the last replacement, and the jobs they lacked.
-    passed: List[str] = []
-    lacked: Set[str] = set()
-    for night in nights:
-        jobs = {names.get(b, "") for b in night} - {""}
-        if not chosen or jobs >= chosen_jobs:
-            chosen, chosen_jobs, passed, lacked = night, jobs, [], set()
-        else:
-            passed.extend(night)
-            lacked |= chosen_jobs - jobs
+    jobs = [{names.get(b, "") for b in night} - {""} for night in nights]
+    roster: Set[str] = set().union(*jobs)
+    most = [i for i, night_jobs in enumerate(jobs) if len(night_jobs) > NIGHT_ROSTER_SHARE * len(roster)]
+    if most:
+        pick = most[-1]
+    elif roster:
+        pick = max(range(len(nights)), key=lambda i: (len(jobs[i]), -i))
+    else:
+        pick = len(nights) - 1
+    chosen = nights[pick]
+    passed = [b for night in nights[pick + 1:] for b in night]
+    lacked: Set[str] = set().union(*(roster - night_jobs for night_jobs in jobs[pick + 1:]))
     builds = sorted(chosen)
     commit_builds: Dict[str, List[str]] = {}
     for build in builds:
         if commits[build]:
             commit_builds.setdefault(commits[build], []).append(build)
-    return builds, commit_builds, sum(1 for b in builds if not commits[b]), sorted(passed), sorted(lacked)
+    return (builds, commit_builds, sum(1 for b in builds if not commits[b]), sorted(passed), sorted(lacked),
+            bool(roster) and not most)
 
 
 class Fetcher:
@@ -701,7 +721,7 @@ class Fetcher:
             if not commits:
                 return result
             (result.builds, result.commit_builds, result.uncommitted_builds, result.passed_over_builds,
-             result.missing_jobs) = newest_night(started, commits, names)
+             result.missing_jobs, result.no_majority) = newest_night(started, commits, names)
             if len(result.commit_builds) == 1:
                 result.commit = next(iter(result.commit_builds))
             if len(result.commit_builds) <= 1:
@@ -960,7 +980,7 @@ class Fetcher:
             shutil.rmtree(stage, ignore_errors=True)
         if self.ancestry is not None:
             commits = ancestor_builds(commits, self.ancestry)[0]
-        result.night_builds, result.night_commit_builds, _, _, _ = newest_night(started, commits, names)
+        result.night_builds, result.night_commit_builds, *_ = newest_night(started, commits, names)
         if runs_out:
             with open(runs_out, "w", encoding=TEXT_ENCODING) as handle:
                 json.dump(result.runs, handle, sort_keys=True)
@@ -1045,6 +1065,8 @@ def print_commit(fetcher: Fetcher) -> int:
                    answers=night.answers)
     if night.passed_over_builds:
         summary.update(passed_over_builds=night.passed_over_builds, missing_jobs=night.missing_jobs)
+    if night.no_majority:
+        summary["no_majority"] = True
     ancestry = fetcher.ancestry
     if ancestry is not None:
         summary.update(ancestor_of=getattr(ancestry, "target", ""), not_ancestor_builds=night.not_ancestor_builds,
