@@ -1082,8 +1082,10 @@ Consequences:
   pass runs before its masking too, so the token's mask can't take the
   credential key and leave its value (#8561).
   The same redaction, on every string value and object key of the JSON
-  answer, applies to these roles' MCP relay replies, their audit-report reads
-  and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
+  answer, applies to the MCP relay replies of these roles and of the
+  gateway's `chat` role (`REDACTED_MCP_RELAY_ROLES`): Hermes's patch masks
+  terminal output, but not an MCP tool's result. It applies to these roles'
+  audit-report reads and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
   to chat; `REDACTED_REPORT_READ_ROLES`), and the version-control reads whose answer is a forge's text
   (`REDACTED_VCS_READ_VERBS`: proposal and issue views and lists, proposal
   commits, branch view), and to the A2A MCP server's one verb,
