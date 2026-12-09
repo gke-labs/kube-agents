@@ -1828,12 +1828,18 @@ def init_db() -> None:
             # ._conversation_route), which the hermes-bridge sends (#4381).
             # Nullable and added in place, so a row the hook wrote, and every
             # row from before the columns, still matches on the thread alone.
+            # Each ALTER TABLE stays a string literal so check_sqlite_query_plans.py
+            # does not count it as an unreadable dynamic statement.
             apply_columns = {row[1] for row in conn.execute("PRAGMA table_info(incident_applies)")}
-            for column in INCIDENT_APPLY_CARD_COLUMNS:
-                if column in apply_columns:
-                    continue
+            if "card_chat_id" not in apply_columns:
                 try:
-                    conn.execute(f"ALTER TABLE incident_applies ADD COLUMN {column} TEXT")
+                    conn.execute("ALTER TABLE incident_applies ADD COLUMN card_chat_id TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "card_thread_id" not in apply_columns:
+                try:
+                    conn.execute("ALTER TABLE incident_applies ADD COLUMN card_thread_id TEXT")
                 except sqlite3.OperationalError as exc:
                     if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
                         raise
