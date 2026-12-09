@@ -239,11 +239,38 @@ class TestSave(CarryCase):
         old = (datetime.now(timezone.utc) - timedelta(days=61)).strftime("%Y-%m-%dT%H:%M:%SZ")
         recent = (datetime.now(timezone.utc) - timedelta(days=6)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.current(carry_bytes("task-prev", {report_status.CARRY_READINESS_LAST_RUN: {
-            "proj-gone": {"a/1": old}, "proj-kept": {"b/1": recent}, "example.com:legacy": {"c/1": recent},
+            "proj-gone": {"a/1": old}, "proj-kept": {"b/1": recent}, "example.com:legacy": {"c/1": recent}, "../escape": {"d/1": recent},
         }}))
         audit_report._save_carry(AUDIT, self.published())
         carry = json.loads(store.records[store.writes[0]])["carry"]
-        self.assertEqual({"proj-kept": {"b/1": recent}}, carry[report_status.CARRY_READINESS_LAST_RUN])
+        self.assertEqual({"proj-kept": {"b/1": recent}, "example.com:legacy": {"c/1": recent}}, carry[report_status.CARRY_READINESS_LAST_RUN])
+
+    def test_a_domain_scoped_project_is_restored(self):
+        store = FakeStore()
+        self.on_profile(store)
+        self.current(carry_bytes("task-prev", {report_status.CARRY_READINESS_LAST_RUN: {"example.com:legacy": {"c/1": "t"}}}))
+        audit_report._restore_carry(AUDIT)
+        self.assertEqual({"c/1": "t"}, json.loads(self.last_run_path("example.com:legacy").read_text()))
+
+    def test_finish_uses_what_start_read_not_the_store_after_publishing(self):
+        # After `finish` publishes, `latest` is this run's, and the store's
+        # current record would take a slow path to reach the previous one.
+        store = FakeStore()
+        self.on_profile(store)
+        recent = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.current(carry_bytes("task-prev", {report_status.CARRY_READINESS_LAST_RUN: {"proj-beta": {"b/1": recent}}}))
+        audit_report._restore_carry(AUDIT)
+
+        def unexpected(*args):
+            raise AssertionError("finish read the store")
+
+        with mock.patch.object(report_status, "current_run_record", unexpected):
+            audit_report._save_carry(AUDIT, self.published())
+            # A `finish` again in the same task: the record is written once.
+            audit_report._save_carry(AUDIT, self.published())
+        self.assertEqual(1, len(store.writes))
+        carry = json.loads(store.records[store.writes[0]])["carry"]
+        self.assertEqual({"proj-beta": {"b/1": recent}}, carry[report_status.CARRY_READINESS_LAST_RUN])
 
     def test_a_refused_write_never_fails_finish(self):
         store = FakeStore()

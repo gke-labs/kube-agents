@@ -340,7 +340,8 @@ any project not served for 60 days. Only a published scheduled run of the stream
 a `finish` again in the same task finds its own record current and writes nothing. A canary is a
 shadow run and keeps no carry, and the upgrade retrospective's streams never do: their state
 records are the retrospective's own ledger and guards. The next run's `start` reads the current record back into the same scratch files,
-leaving any file the task already has, so `precheck` and patch_readiness read scratch as they do in
+leaving any file the task already has, and keeps what it read for its own `finish`, which merges
+over that rather than reading the store after it has published, so `precheck` and patch_readiness read scratch as they do in
 the shell. A stream with no carry record, or one of another version, is a first run, as every
 profile run was before; so is a store that can't answer at `start`, unlike the ledger's lost memory
 (§3), because losing the carry costs one full run and hides nothing. At `finish`, a store that can't

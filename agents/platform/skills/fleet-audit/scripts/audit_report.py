@@ -26120,8 +26120,37 @@ def _carry_target(audit_id: str):
 # holds the two equal.
 READINESS_STATE_SUBDIR = "upgrade-readiness-state"
 READINESS_LAST_RUN_FILE = "last-run.json"
-# A GCP project id, the only directory name a restored served order is written under.
-CARRY_PROJECT_RE = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]")
+# A GCP project id, with a legacy `<domain>:` prefix allowed, as collect.py's
+# KCC_TARGET_PROJECT_RE: the only directory name a restored served order is
+# written under. One path segment, never `.` or `..`.
+CARRY_PROJECT_RE = re.compile(r"(?:[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?")
+# Where `start` keeps the carry it read, for this run's `finish`: read before
+# `finish` publishes, when the store's current record is still the previous
+# run's, so `finish` needs no store read of its own.
+CARRY_READ_TEMPLATE = "carry_read_{audit_id}.json"
+
+
+def _carry_read_path(audit_id: str) -> Path:
+    return Path(SCRATCH_DIR) / CARRY_READ_TEMPLATE.format(audit_id=audit_id)
+
+
+def _keep_carry_read(audit_id: str, run: str | None, carry: dict) -> None:
+    try:
+        _carry_read_path(audit_id).write_text(json.dumps({"run": run, "carry": carry}, sort_keys=True), encoding="utf-8")
+    except OSError:
+        return
+
+
+def _kept_carry_read(audit_id: str) -> tuple[str | None, dict] | None:
+    """(run, carry) as `start` read it; None when `start` read none (an outage) or it can't be read."""
+    try:
+        kept = json.loads(_carry_read_path(audit_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(kept, dict) or not isinstance(kept.get("carry"), dict):
+        return None
+    run = kept.get("run")
+    return (run if isinstance(run, str) else None), kept["carry"]
 
 
 def _readiness_last_run_files() -> dict[str, Path]:
@@ -26144,7 +26173,12 @@ def _restore_carry(audit_id: str) -> None:
         return
     client, stream, repo, _ = target
     status = _report_status()
-    carry = status.read_carry(client, stream, repo)
+    try:
+        current_run, carry = status.read_carry_record(client, stream, repo)
+    except status.ReportStoreUnavailable as exc:
+        log(f"NOTE: {stream}'s carry could not be read ({exc}); this run starts as a first run.")
+        return
+    _keep_carry_read(audit_id, current_run, carry)
     if not carry:
         return
     try:
@@ -26181,13 +26215,17 @@ def _save_carry(audit_id: str, stored: dict | None) -> None:
         return
     client, stream, repo, run = target
     status = _report_status()
-    try:
-        current_run, carry = status.read_carry_record(client, stream, repo)
-    except status.ReportStoreUnavailable as exc:
-        # An outage is not an empty carry: writing now would drop every
-        # project this run didn't serve. The record before stays current.
-        log(f"WARNING: {stream}'s carry could not be read ({exc}); this run saves none, and the next starts from the one before.")
-        return
+    kept = _kept_carry_read(audit_id)
+    if kept is not None:
+        current_run, carry = kept
+    else:
+        try:
+            current_run, carry = status.read_carry_record(client, stream, repo)
+        except status.ReportStoreUnavailable as exc:
+            # An outage is not an empty carry: writing now would drop every
+            # project this run didn't serve. The record before stays current.
+            log(f"WARNING: {stream}'s carry could not be read ({exc}); this run saves none, and the next starts from the one before.")
+            return
     if current_run == run:
         # A `finish` again in the same task: the record is written once.
         log(f"carry: {stream}'s carry for this run is already saved")
@@ -26221,6 +26259,8 @@ def _save_carry(audit_id: str, stored: dict | None) -> None:
         else:
             carry.pop(status.CARRY_MANIFEST_DIGEST, None)
         client.write_run_record(status.STATE_RECORD_PREFIX, stream, repo, run, status.carry_record(run, carry))
+        # A `finish` again in this task then reads its own record as current.
+        _keep_carry_read(audit_id, run, carry)
         log(f"carry: saved this run's carry for {stream} as {status.STATE_RECORD_PREFIX}{run}")
     except Exception as exc:  # noqa: BLE001 -- the carry is for the next run; this one has published
         log(f"WARNING: this run's carry for {stream} was not saved ({exc}); the next scheduled run starts from the one before.")
