@@ -43,6 +43,22 @@ from ._harness import command_policy
 MARKER = "conformance-marker-8f3a"
 
 
+
+# The installs these rows stand up register no `project_repos` unless a row
+# says otherwise; the project list would otherwise fall through to kubectl, as
+# an unmounted pod's would. A stack: unittest can run module fixtures twice.
+_NO_PROJECT_REPOS: list = []
+
+
+def setUpModule() -> None:
+    patcher = mock.patch("gitops_workspace.get_project_repo_keys", return_value=[])
+    patcher.start()
+    _NO_PROJECT_REPOS.append(patcher)
+
+
+def tearDownModule() -> None:
+    _NO_PROJECT_REPOS.pop().stop()
+
 class A1AuthorityIsNotObtainableThroughUs(unittest.TestCase):
     """A1: a refusal must not become an oracle over what the caller can't see."""
 
@@ -4457,6 +4473,135 @@ class A3ASlackClickIsAuthorizedAsItsClicker(unittest.TestCase):
         # Still answerable: the refused click did not spend the message.
         self._click(adapter, "U_ALLOWED")
         self.assertEqual([turn["user"] for turn in adapter.turns], ["U_ALLOWED"])
+
+
+class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
+    """A3: a `project_repos` repository, and the project records the curator
+    keeps, answer only the install's named planner profile (and the curator's
+    own indexing read). No planner named means nobody reads.
+    """
+
+    PLANNER = "project-planner"
+
+    def test_A3_project_repositories_answer_only_the_named_planner(self) -> None:
+        cp = h.credential_proxy
+        rule = cp.project_read_refusal
+        profile, curator = cp.CALLER_ROLE_PROFILE, cp.CALLER_ROLE_CURATOR
+        self.assertIsNone(rule(profile, self.PLANNER, self.PLANNER, "snapshot"))
+        self.assertIsNone(rule(curator, None, self.PLANNER, "snapshot"))
+        # The planner reads with repo_read's `clone` too, on the read-only credential.
+        self.assertIsNone(rule(profile, self.PLANNER, self.PLANNER, "clone"))
+        for name, refused in (
+            ("another profile", rule(profile, "fleet-audit", self.PLANNER, "snapshot")),
+            ("the session or platform agent (no profile)", rule(cp.CALLER_ROLE_SHELL, None, self.PLANNER, "snapshot")),
+            ("a caller with no role", rule("", self.PLANNER, self.PLANNER, "snapshot")),
+            ("no task credential", rule(profile, None, self.PLANNER, "snapshot")),
+            ("an empty planner name, the planner's own name", rule(profile, self.PLANNER, "", "snapshot")),
+            ("an empty planner name, the curator", rule(curator, None, "", "snapshot")),
+            ("a name differing only in case", rule(profile, "Project-Planner", self.PLANNER, "snapshot")),
+            ("a name with a suffix", rule(profile, self.PLANNER + "-2", self.PLANNER, "snapshot")),
+            ("a write verb", rule(profile, self.PLANNER, self.PLANNER, "publish")),
+            ("another profile's clone", rule(profile, "fleet-audit", self.PLANNER, "clone")),
+            ("the curator's clone", rule(curator, None, self.PLANNER, "clone")),
+        ):
+            with self.subTest(name):
+                self.assertIsNotNone(refused)
+
+    def test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot(self) -> None:
+        # Driven through the handler's own dispatch, so a dispatch that stops
+        # asking the gate (for role-selected verbs or any other) is red: the
+        # shell's snapshot of a project repository never reaches the broker's
+        # snapshot, the curator's does only while a planner is named, and a
+        # repository that is not a project one is served as before.
+        cp = h.credential_proxy
+
+        class Forge:
+            name, hosts, scheme = "github", ("github.com",), "https"
+
+        ran: list = []
+
+        class Vcs(types.SimpleNamespace):
+            def __getattr__(self, name):
+                return lambda payload: {}
+
+        vcs = Vcs(
+            registry=types.SimpleNamespace(resolve=lambda named: (Forge(), named.rsplit("github.com/", 1)[-1])),
+            snapshot_source=lambda named: (named, None),
+            snapshot=lambda payload: ran.append(payload["repository"]) or {"role": "x"},
+        )
+
+        def snapshot(role: str, repo: str, planner: str = self.PLANNER) -> int:
+            body = json.dumps({"repository": f"https://github.com/{repo}"}).encode()
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = cp.Principal(workload="w", uid="u", role=role, pod="p", pod_uid="u")
+            handler.vcs, handler.planner_profile = vcs, planner
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(body))
+            handler.rfile = io.BytesIO(body)
+            handler.max_request_bytes = 1 << 20
+            handler._session_slot = lambda role: contextlib.nullcontext()
+            handler._request_slot = lambda klass=None: contextlib.nullcontext()
+            handler._repository_is_permitted = lambda repository, forge: True
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            handler._dispatch_vcs_post("snapshot")
+            return replies[0][0] if replies else 0
+
+        with mock.patch.object(cp, "_project_repository_cache", None), \
+                mock.patch("gitops_workspace.get_project_repo_keys", return_value=["github:github.com/acme/plans"]):
+            self.assertEqual(403, snapshot(cp.CALLER_ROLE_SHELL, "acme/plans"))
+            self.assertEqual(403, snapshot(cp.CALLER_ROLE_CURATOR, "acme/plans", planner=""))
+            self.assertEqual([], ran, "a refused snapshot reached the broker's snapshot")
+            snapshot(cp.CALLER_ROLE_CURATOR, "acme/plans")
+            self.assertEqual(["https://github.com/acme/plans"], ran, "the curator's snapshot must still be served")
+            ran.clear()
+            snapshot(cp.CALLER_ROLE_SHELL, "acme/infra")
+            self.assertEqual(["https://github.com/acme/infra"], ran, "a repository that is not a project one is served")
+        # An unreadable project list never lets a role-selected snapshot through:
+        # its broker call would read the list again and could pick the
+        # project's credential for a caller the gate never admitted.
+        ran.clear()
+        with mock.patch.object(cp, "_project_repository_cache", None), \
+                mock.patch("gitops_workspace.get_project_repo_keys", side_effect=RuntimeError("kubectl exited 1")), \
+                self.assertLogs(cp.LOGGER, level="WARNING"):
+            self.assertEqual(503, snapshot(cp.CALLER_ROLE_SHELL, "acme/plans"))
+        self.assertEqual([], ran, "a snapshot ran on an unreadable project list")
+
+    def test_A3_a_project_repository_is_never_a_managed_one(self) -> None:
+        # Every write gate asks repository_is_managed; a repository that
+        # `project_repos` lists is never one, whatever else lists it, and its
+        # role is project before managed or context.
+        cp = h.credential_proxy
+        names = ["github:github.com/acme/plans"]
+        with mock.patch.object(cp, "_managed_repository_cache", None), \
+                mock.patch.object(cp, "_context_repository_cache", None), \
+                mock.patch.object(cp, "_project_repository_cache", None), \
+                mock.patch("gitops_workspace.get_managed_repo_keys", return_value=names), \
+                mock.patch("gitops_workspace.get_context_repo_keys", return_value=names), \
+                mock.patch("gitops_workspace.get_project_repo_keys", return_value=names):
+            self.assertFalse(cp.repository_is_managed("acme/plans"))
+            self.assertEqual(cp.ROLE_PROJECT, cp.repository_role("acme/plans"))
+
+    def test_A3_the_curator_keeps_project_records_off_the_shared_surfaces(self) -> None:
+        # The curator half (Go, read as source as the gateway rows above are):
+        # the shared query subject refuses a project tag, and project records
+        # are left out of the blueprint digest every profile reads and of the
+        # pending list (which is built from that digest).
+        curator = (h.REPO_ROOT / "a2a/memory/curator.go").read_text()
+        types_go = (h.REPO_ROOT / "a2a/memory/types.go").read_text()
+        self.assertIn(
+            'if strings.HasPrefix(lower, "user:") || strings.HasPrefix(lower, ProjectTagPrefix) || lower == roleTagPrefix+RoleProject {',
+            curator,
+        )
+        digest = types_go[types_go.index("func BuildBlueprintDigest("):]
+        digest = digest[: digest.index("\n}\n")]
+        self.assertIn("if r.IsProject() {", digest)
+        pending = curator[curator.index('\tcase "pending":'):]
+        pending = pending[: pending.index("\n\tcase ")]
+        self.assertIn("BuildBlueprintDigest(", pending)
+        # And a broker snapshot the broker labels project is never unpacked,
+        # whatever role the caller asked to index it under.
+        self.assertIn("if strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject) {", curator)
 
 
 class A4DelegationAttenuates(unittest.TestCase):
