@@ -514,14 +514,37 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 
 	// A namespace target (#3009, docs/designs/profile-namespace-bound.md):
 	// the three keys of a cluster target with the key namespace beside them,
-	// and the near shapes. Neither verifier knows the key, and both refuse a
-	// key that comes twice, which is the reason for the duplicate, so both
-	// refuse every one of these. The last case differs from "a builtin
-	// schedule trigger naming a script", which both accept, by the key alone.
-	// A later change makes the four-key target valid; the names stay.
-	add(refused("a namespace target",
-		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"}`)))
+	// and the near shapes. Verify reads the four-key target, with a DNS label
+	// as the value of the key; the proxy's verifier does not know the key yet
+	// and refuses each of these (proxy_ok false), and a later change makes
+	// the four-key target valid there. Each other key set with the key is
+	// refused by both, and so is a key that is empty, null, in another case
+	// or twice. The case with the trigger differs from "a builtin schedule
+	// trigger naming a script", which both accept, by the key alone.
+	namespaceClaims := *wantClaims
+	namespaceClaims.Target = &Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a", Namespace: "team-a"}
+	add(proxyFixture{Name: "a namespace target",
+		Token: projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"}`),
+		Now:   fixtureNow, GoOK: true, Claims: &namespaceClaims})
 	add(refused("a namespace target with no location and no cluster", projectTarget(`{"project":"proj-a","namespace":"team-a"}`)))
+	add(refused("a namespace target with a location and no cluster",
+		projectTarget(`{"project":"proj-a","location":"us-central1","namespace":"team-a"}`)))
+	add(refused("a namespace target with a cluster and no location",
+		projectTarget(`{"project":"proj-a","cluster":"cluster-a","namespace":"team-a"}`)))
+	for _, c := range []struct{ name, namespace string }{
+		{"a namespace target with an uppercase letter in the namespace", "Team-A"},
+		{"a namespace target with a dot in the namespace", "team.a"},
+		{"a namespace target with a hyphen at the end of the namespace", "team-a-"},
+		{"a namespace target with a namespace of 64 bytes", strings.Repeat("a", 64)},
+		{"a namespace target with a slash in the namespace", "team-a/pods"},
+	} {
+		add(refused(c.name, projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"`+c.namespace+`"}`)))
+	}
+	longNamespaceClaims := *wantClaims
+	longNamespaceClaims.Target = &Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a", Namespace: strings.Repeat("a", 63)}
+	add(proxyFixture{Name: "a namespace target with a namespace of 63 bytes",
+		Token: projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"` + strings.Repeat("a", 63) + `"}`),
+		Now:   fixtureNow, GoOK: true, Claims: &longNamespaceClaims})
 	add(refused("a namespace target with an empty namespace",
 		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":""}`)))
 	add(refused("a namespace target with a null namespace",
@@ -530,8 +553,11 @@ func buildProxyFixtures(t *testing.T) proxyFixtureFile {
 		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","Namespace":"team-a"}`)))
 	add(refused("a namespace target with a duplicate namespace key",
 		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-b","namespace":"team-a"}`)))
-	add(refused("a namespace target, a builtin schedule trigger naming a script",
-		projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"},"trigger":{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`)))
+	namespaceScriptClaims := namespaceClaims
+	namespaceScriptClaims.Trigger = &scripted
+	add(proxyFixture{Name: "a namespace target, a builtin schedule trigger naming a script",
+		Token: projectTarget(`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"},"trigger":{"name":"schedule/compliance-audit","origin":"builtin","stream":"compliance-audit","script":"compliance-audit"}`),
+		Now:   fixtureNow, GoOK: true, Claims: &namespaceScriptClaims})
 
 	// The run claims (#4685, Track 7): optional, read by both verifiers, and
 	// refused when present and malformed.

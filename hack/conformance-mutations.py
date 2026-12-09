@@ -5483,6 +5483,19 @@ Mutation(
         "the row is what holds the call here",
     ),
     Mutation(
+        "A3-kube-proxy-request-rule-unwired",
+        "kube-proxy/taskgate/taskgate.go",
+        ("\tif claims.Target.HasNamespace() {\n",
+         "\tif false {\n"),
+        "test_A3_kube_proxy_holds_a_namespace_target_to_the_request_rule",
+        "switch off the gate's call to the request rule of a namespace target, "
+        "since the verifier reads the key and the credential already holds the "
+        "worker to its task's cluster -- the namespace of the credential is "
+        "then a claim that nothing applies. The Go tests beside the gate go "
+        "red on this edit too; this suite runs no Go, so the row is what holds "
+        "the call here",
+    ),
+    Mutation(
         "A3-profile-kubectl-rule-on-the-broker-alone",
         "agents/platform/scripts/task_confinement.py",
         ('RULE_PROFILE_LOG_READ = "caller.profile-log-read"\n',

@@ -226,6 +226,16 @@ SOURCES: dict[str, Source] = {
         "kube-proxy/taskgate/logrule.go",
         ("func checkLogRead(", "PlatformNamespaceEnv", "ReasonProfileLogRead"),
     ),
+    # A3 reads the gate's call to the request rule of a namespace target, the
+    # rule's id, and in the verifier HasNamespace and the refusal of Mint.
+    "kube_proxy_namespacerule_go": Source(
+        "kube-proxy/taskgate/namespacerule.go",
+        ("func checkNamespaceRequest(", "ReasonTaskNamespace"),
+    ),
+    "a2a_taskcred_go": Source(
+        "a2a/taskcred/taskcred.go",
+        ("func Mint(", "func (t Target) HasNamespace("),
+    ),
     # A3 holds each rule the broker applies to a profile caller's kubectl to an
     # entry of this file: its kube-proxy counterpart, an exemption or a gap.
     # The row derives the broker's side from the three policy modules; the

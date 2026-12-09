@@ -222,11 +222,13 @@ func TestAScriptRunsOnlyWithAVerifiedCredentialNamingIt(t *testing.T) {
 	}
 }
 
-// The script check reads the credential with taskcred.Verify and nothing of
-// its target, so it takes each target shape the verifier takes: a cluster,
-// and a project (#6667, docs/designs/profile-reads-with-no-cluster.md row 2),
-// which nothing mints yet, so the case is the shared fixture's hand-signed one.
-func TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes(t *testing.T) {
+// The script check reads the credential with taskcred.Verify, and of its
+// target only whether it has a namespace, so it takes a cluster target and
+// a project target (#6667, docs/designs/profile-reads-with-no-cluster.md
+// row 2), which nothing mints yet, so the case is the shared fixture's
+// hand-signed one. TestTheScriptCheckRefusesATargetWithANamespaceKey has
+// the third shape.
+func TestTheScriptCheckTakesAClusterTargetAndAProjectTarget(t *testing.T) {
 	raw, err := os.ReadFile("../taskcred/testdata/credential_proxy_fixtures.json")
 	if err != nil {
 		t.Fatal(err)
@@ -260,13 +262,13 @@ func TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes(t *testing.T) {
 	}
 }
 
-// The script check's half of the state "The worker adapter is below A" of
-// docs/designs/profile-namespace-bound.md (#3009): it refuses a credential
-// whose target has the key namespace, because taskcred.Verify knows no such
-// field and refuses the whole credential. The control is the shared fixtures'
-// case "a builtin schedule trigger naming a script": it differs from this one
-// by that key alone, and
-// TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes holds that it passes.
+// The script check refuses a credential whose target has the key namespace
+// (docs/designs/profile-namespace-bound.md, #3009), by a line of its own:
+// taskcred.Verify reads such a target, a profile with a namespace target has
+// no scripts, and a script's requests are not held to the namespace. The
+// control is the shared fixtures' case "a builtin schedule trigger naming a
+// script": it differs from this one by that key alone, and
+// TestTheScriptCheckTakesAClusterTargetAndAProjectTarget holds that it passes.
 func TestTheScriptCheckRefusesATargetWithANamespaceKey(t *testing.T) {
 	raw, err := os.ReadFile("../taskcred/testdata/credential_proxy_fixtures.json")
 	if err != nil {
@@ -291,8 +293,8 @@ func TestTheScriptCheckRefusesATargetWithANamespaceKey(t *testing.T) {
 		}
 		found = true
 		err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit")
-		if err == nil || !strings.Contains(err.Error(), "doesn't verify") || !strings.Contains(err.Error(), "unknown field") {
-			t.Errorf("%s: %v; want a credential that doesn't verify, for an unknown field", name, err)
+		if err == nil || !strings.Contains(err.Error(), "has a namespace target") || strings.Contains(err.Error(), "doesn't verify") {
+			t.Errorf("%s: %v; want the refusal of a namespace target, for a credential that verifies", name, err)
 		}
 	}
 	if !found {

@@ -17,6 +17,10 @@
 // namespace, which a fifth variable names, as the broker refuses a worker's `kubectl logs`
 // there.
 //
+// A credential whose target has a namespace is held to the request rule of a namespace
+// target first (namespacerule.go): its task gets, lists and watches the namespaced
+// resources of that one namespace and reads the API discovery paths, and nothing else.
+//
 // The gate is off unless the identity map is set. A caller the map does not name is never
 // asked for a credential and passes untouched.
 //
@@ -525,6 +529,13 @@ func (g *gate) authorize(attrs k8sapiproxy.AuthorizeAttributes) error {
 	}
 	if target != attrs.ClusterID {
 		return refuseTarget("the task credential confines task %s to %s; the request addresses %q (jti %s)", claims.Task, target, attrs.ClusterID, claims.ID)
+	}
+	if claims.Target.HasNamespace() {
+		// A namespace target (docs/designs/profile-namespace-bound.md): the request
+		// rule holds each request to the namespace. The log read rule below applies too.
+		if err := checkNamespaceRequest(attrs, claims.Target.Namespace); err != nil {
+			return err
+		}
 	}
 	if err := checkLogRead(attrs, g.cfg.PlatformNamespace); err != nil {
 		return err

@@ -16,8 +16,9 @@ checked in the code and what was not. Nothing here is a proposal.
   #7278 turns them on and removes `kubectl` from the profile role on `/v1/exec`; it is not
   merged. [The proxy and its gate](#the-proxy-and-its-gate) has the facts of the proxy.
 - The task credential names the target as project, location and cluster, or as a project alone
-  (#6667). Both verifiers refuse another key and any other key set, and nothing mints a project
-  target yet; every consumer of the target refuses one.
+  (#6667). The Python verifier refuses another key and any other key set. The Go verifier also
+  reads the three keys of a cluster target with the key `namespace`, and refuses each other set.
+  Nothing mints a project target yet; every consumer of the target refuses one.
 - The profile role reaches four routes: `/v1/exec`, the documentation relay, the audit-report
   store and the version-control verbs. The Cloud API relay is closed to the role today.
 - On `/v1/exec` the role runs `kubectl` and `gcloud` only. A flag must be on a fixed list.

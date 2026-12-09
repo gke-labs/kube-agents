@@ -323,14 +323,14 @@ func TestMalformedClaimsAreRefused(t *testing.T) {
 		"no token type":       func(gc *jwt.GenericClaims) { delete(gc.Data, "type") },
 		"no expiry":           func(gc *jwt.GenericClaims) { gc.Expires = 0 },
 		"a future not-before": func(gc *jwt.GenericClaims) { gc.NotBefore = now.Add(time.Hour).Unix() },
-		"a target under nats": func(gc *jwt.GenericClaims) { gc.Data["target"] = Target{"p", "l", "c"} },
+		"a target under nats": func(gc *jwt.GenericClaims) { gc.Data["target"] = Target{Project: "p", Location: "l", Cluster: "c"} },
 		"an empty target": func(gc *jwt.GenericClaims) {
 			gc.Audience = string(AudienceCredentialProxy)
 			gc.Data["target"] = Target{}
 		},
 		"a spaced target name": func(gc *jwt.GenericClaims) {
 			gc.Audience = string(AudienceCredentialProxy)
-			gc.Data["target"] = Target{"p", "l", "c d"}
+			gc.Data["target"] = Target{Project: "p", Location: "l", Cluster: "c d"}
 		},
 	} {
 		aud := AudienceNATS
@@ -864,7 +864,7 @@ func TestMintRefusesAProjectTargetThatValidateAdmits(t *testing.T) {
 	}
 }
 
-// checkTargetKeys holds the raw target claim to its two key sets on its own,
+// checkTargetKeys holds the raw target claim to its three key sets on its own,
 // whatever validate would also refuse after it.
 func TestCheckTargetKeys(t *testing.T) {
 	for name, c := range map[string]struct {
@@ -879,6 +879,13 @@ func TestCheckTargetKeys(t *testing.T) {
 		"a cluster and no location":     {map[string]any{"project": "p", "cluster": "c"}, false},
 		"an empty location and cluster": {map[string]any{"project": "p", "location": "", "cluster": ""}, false},
 		"a null cluster":                {map[string]any{"project": "p", "location": "l", "cluster": nil}, false},
+		"a namespace target":            {map[string]any{"project": "p", "location": "l", "cluster": "c", "namespace": "n"}, true},
+		"a namespace and no cluster":    {map[string]any{"project": "p", "namespace": "n"}, false},
+		"a namespace and one location":  {map[string]any{"project": "p", "location": "l", "namespace": "n"}, false},
+		"a namespace and no project":    {map[string]any{"location": "l", "cluster": "c", "namespace": "n"}, false},
+		"an empty namespace":            {map[string]any{"project": "p", "location": "l", "cluster": "c", "namespace": ""}, false},
+		"a null namespace":              {map[string]any{"project": "p", "location": "l", "cluster": "c", "namespace": nil}, false},
+		"a number as the namespace":     {map[string]any{"project": "p", "location": "l", "cluster": "c", "namespace": 7}, false},
 	} {
 		nats := map[string]interface{}{}
 		if c.target != nil {
@@ -890,38 +897,131 @@ func TestCheckTargetKeys(t *testing.T) {
 	}
 }
 
-// The Go verifier's half of the state "The proxy or the broker is below A,
-// and a bound credential exists" of docs/designs/profile-namespace-bound.md
-// (#3009): Verify refuses a target with the key namespace, and each near
-// shape, for the key: the decode knows no such field, in any case and with
-// any value, and the strict walk refuses the key twice. Each variant below is
-// validly signed by a trusted key, and the base payload, which differs by
-// that key (the second variant by its location and cluster too), verifies.
-func TestATargetWithANamespaceKeyIsRefusedForTheKey(t *testing.T) {
+// A namespace target (docs/designs/profile-namespace-bound.md, #3009): Verify
+// reads the three keys of a cluster target with the key namespace, whose value
+// is a DNS label of 1 to 63 bytes. It refuses each other key set with the
+// key, and a key that is empty, null, in another case, twice, or no label.
+// Each variant below is validly signed by a trusted key, and the base payload,
+// which differs by the target alone, verifies.
+func TestVerifyReadsANamespaceTarget(t *testing.T) {
 	kp, pub := signingKey(t)
 	now := time.Now()
 	const clusterTarget = `"target":{"project":"proj-a","location":"us-central1","cluster":"cluster-a"}`
 	base := fmt.Sprintf(`{"jti":"J","iat":%d,"iss":%q,"sub":"nonce","aud":"credential-proxy","exp":%d,`+
 		`"nats":{"type":"kube-agents-task","version":2,"task":"task-1","profile":"auditor","tier":"read","pod":"auditor-read-x7k2p","pod_uid":"uid-1",`+
 		clusterTarget+`}}`, now.Unix(), pub, now.Add(10*time.Minute).Unix())
-	if _, err := Verify(signRaw(t, kp, jwt.AlgorithmNkey, base), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew); err != nil {
-		t.Fatalf("the base payload was refused, so the variants prove nothing: %v", err)
-	}
-	for name, c := range map[string]struct{ target, want string }{
-		"a namespace target": {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"}`, "unknown field"},
-		"a namespace target with no location and no cluster":   {`{"project":"proj-a","namespace":"team-a"}`, "unknown field"},
-		"a namespace target with an empty namespace":           {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":""}`, "unknown field"},
-		"a namespace target with a null namespace":             {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":null}`, "unknown field"},
-		"a namespace target with a case-variant namespace key": {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","Namespace":"team-a"}`, "unknown field"},
-		"a namespace target with a duplicate namespace key":    {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-b","namespace":"team-a"}`, "appears twice"},
-	} {
-		payload := strings.Replace(base, clusterTarget, `"target":`+c.target, 1)
+	verify := func(name, target string) (Claims, error) {
+		t.Helper()
+		payload := strings.Replace(base, clusterTarget, `"target":`+target, 1)
 		if payload == base {
 			t.Fatalf("%s: the edit did not apply", name)
 		}
-		_, err := Verify(signRaw(t, kp, jwt.AlgorithmNkey, payload), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
+		return Verify(signRaw(t, kp, jwt.AlgorithmNkey, payload), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
+	}
+	if _, err := Verify(signRaw(t, kp, jwt.AlgorithmNkey, base), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew); err != nil {
+		t.Fatalf("the base payload was refused, so the variants prove nothing: %v", err)
+	}
+
+	for name, namespace := range map[string]string{
+		"a label":             "team-a",
+		"one letter":          "a",
+		"a digit at each end": "0team0",
+		"63 bytes":            strings.Repeat("a", 63),
+	} {
+		c, err := verify(name, `{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"`+namespace+`"}`)
+		if err != nil {
+			t.Errorf("%s: Verify = %v, want the target", name, err)
+			continue
+		}
+		want := Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a", Namespace: namespace}
+		if c.Target == nil || *c.Target != want {
+			t.Errorf("%s: target = %+v, want %+v", name, c.Target, want)
+		}
+		if !c.Target.IsCluster() || !c.Target.HasNamespace() || c.Target.IsProject() {
+			t.Errorf("%s: IsCluster %v, HasNamespace %v, IsProject %v; want true, true, false", name, c.Target.IsCluster(), c.Target.HasNamespace(), c.Target.IsProject())
+		}
+	}
+
+	for name, c := range map[string]struct{ target, want string }{
+		"no location and no cluster":   {`{"project":"proj-a","namespace":"team-a"}`, "a namespace and no cluster"},
+		"a location and no cluster":    {`{"project":"proj-a","location":"us-central1","namespace":"team-a"}`, "one of location and cluster"},
+		"a cluster and no location":    {`{"project":"proj-a","cluster":"cluster-a","namespace":"team-a"}`, "one of location and cluster"},
+		"no project":                   {`{"location":"us-central1","cluster":"cluster-a","namespace":"team-a"}`, "names no project"},
+		"an empty namespace":           {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":""}`, "namespace is present but empty"},
+		"a null namespace":             {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":null}`, "namespace is present but empty"},
+		"a number as the namespace":    {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":7}`, "cannot unmarshal"},
+		"a list as the namespace":      {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":["team-a"]}`, "cannot unmarshal"},
+		"a case-variant namespace key": {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","Namespace":"team-a"}`, "wrong case"},
+		"a duplicate namespace key":    {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-b","namespace":"team-a"}`, "appears twice"},
+		"a plural key":                 {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespaces":["team-a"]}`, "unknown field"},
+		"an uppercase letter":          {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"Team-A"}`, "not a DNS-1123 label"},
+		"a dot":                        {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team.a"}`, "not a DNS-1123 label"},
+		"an underscore":                {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team_a"}`, "not a DNS-1123 label"},
+		"a hyphen at the start":        {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"-team"}`, "not a DNS-1123 label"},
+		"a hyphen at the end":          {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-"}`, "not a DNS-1123 label"},
+		"a slash":                      {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a/pods"}`, "not a DNS-1123 label"},
+		"a space":                      {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team a"}`, "not a DNS-1123 label"},
+		"a star":                       {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"*"}`, "not a DNS-1123 label"},
+		"64 bytes":                     {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"` + strings.Repeat("a", 64) + `"}`, "not a DNS-1123 label"},
+	} {
+		_, err := verify(name, c.target)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: Verify = %v, want a refusal that names %q", name, err, c.want)
 		}
+	}
+}
+
+// A namespace target is a target of the credential-proxy audience alone, as
+// each target is.
+func TestANamespaceTargetIsRefusedOnTheNATSAudience(t *testing.T) {
+	c := Claims{Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p", PodUID: "uid-1", Audience: AudienceNATS,
+		Target: &Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a", Namespace: "team-a"}}
+	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "may not carry a target") {
+		t.Errorf("validate = %v, want the refusal of a target on this audience", err)
+	}
+}
+
+// Mint refuses a namespace target until the release that mints it: the
+// verifiers read the key one release before the dispatcher writes it. The
+// control is the same claims with a cluster target, which Mint signs.
+func TestMintRefusesANamespaceTarget(t *testing.T) {
+	kp, _ := signingKey(t)
+	claims := Claims{Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p", PodUID: "uid-1", Audience: AudienceCredentialProxy,
+		Expires: time.Now().Add(10 * time.Minute), Target: &Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"}}
+	if _, err := Mint(kp, claims); err != nil {
+		t.Fatalf("Mint refused the cluster target, so the refusal below proves nothing: %v", err)
+	}
+	for name, target := range map[string]Target{
+		"a namespace target":            {Project: "proj-a", Location: "us-central1", Cluster: "cluster-a", Namespace: "team-a"},
+		"a namespace and no cluster":    {Project: "proj-a", Namespace: "team-a"},
+		"a namespace that is no label":  {Project: "proj-a", Location: "us-central1", Cluster: "cluster-a", Namespace: "Team-A"},
+		"a namespace and no project":    {Location: "us-central1", Cluster: "cluster-a", Namespace: "team-a"},
+		"a namespace with one location": {Project: "proj-a", Location: "us-central1", Namespace: "team-a"},
+	} {
+		bound := claims
+		bound.Target = &target
+		if token, err := Mint(kp, bound); err == nil {
+			t.Errorf("%s: Mint signed %d bytes, want a refusal", name, len(token))
+		}
+	}
+	bound := claims
+	bound.Target = &Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a", Namespace: "team-a"}
+	if _, err := Mint(kp, bound); err == nil || !strings.Contains(err.Error(), "a namespace target is not minted yet") {
+		t.Errorf("Mint = %v, want the refusal that names the namespace target", err)
+	}
+}
+
+// A target with a namespace and no cluster is no project target, so validate
+// checks its location and its cluster and refuses it for the empty location.
+// This catches an IsProject that reads only the location and the cluster.
+func TestANamespaceWithNoClusterIsNoProjectTarget(t *testing.T) {
+	target := Target{Project: "proj-a", Namespace: "team-a"}
+	if target.IsProject() {
+		t.Errorf("%+v.IsProject() = true, want false", target)
+	}
+	c := Claims{Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p", PodUID: "uid-1", Audience: AudienceCredentialProxy,
+		Expires: time.Now().Add(10 * time.Minute), Target: &target}
+	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "target location") {
+		t.Errorf("validate = %v, want the refusal of the empty location", err)
 	}
 }
