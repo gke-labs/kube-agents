@@ -982,12 +982,12 @@ const (
 	// an existing stream. The safe wording is for a stream holding under half
 	// the new cap, where the lower evicts nothing. Format arguments, both
 	// forms: Job name, stream, live, this render's cap, held, then the edit's
-	// stream and cap.
+	// stream and its cap as the nats CLI takes it (a2aNATSCLIBytes).
 	reasonStreamCapAboveRender = "A2ABusStreamCapAboveRender"
 	streamCapSafeMessage       = "provision Job %s found stream %s at max_bytes %s, above this render's %d bytes; it holds %d bytes, under half the new cap, " +
-		"so lowering it evicts nothing. Provisioning does not edit an existing stream; to apply it: nats stream edit %s --max-bytes=%d"
+		"so lowering it evicts nothing. Provisioning does not edit an existing stream; to apply it: nats stream edit %s --max-bytes=%s"
 	streamCapUnsafeMessage = "provision Job %s found stream %s at max_bytes %s, above this render's %d bytes; it holds %d bytes, half the new cap or more, " +
-		"and a lower that close to what a stream holds can evict. Provisioning does not edit an existing stream; once it holds less: nats stream edit %s --max-bytes=%d"
+		"and a lower that close to what a stream holds can evict. Provisioning does not edit an existing stream; once it holds less: nats stream edit %s --max-bytes=%s"
 	topicsStateSubjectEventMessage = "provision Job %s found the TOPICS-STATE stream without subject %s; " +
 		"this render creates the stream with it and provisioning does not change an existing stream's subjects, so nothing can publish to that topic " +
 		"until an operator appends it to the stream's current subject list (read it with nats stream info TOPICS-STATE): " +
@@ -1454,6 +1454,18 @@ const (
 	a2aTopicsJournalMaxBytes int64 = 1 << 30
 )
 
+// The nats CLI reads a stream's --max-bytes at 32 bits: the digits must fit,
+// bare or before a unit (B, or K, M, G, T with an optional B or iB, each a
+// power of 1024). It refuses 8589934592 ("invalid bytes specification") and
+// takes 8388608K. That holds from natscli v0.3.0, where stream_command.go
+// first calls ParseStringAsBytes(..., 32); v0.2.4 has no bit size. natscli
+// v0.1.5 takes both spellings and sends the same max_bytes. a2aNATSCLIBytes
+// writes K, M and G only, which both take.
+const (
+	a2aNATSCLIByteUnits       = "KMG"
+	a2aNATSCLIByteUnit  int64 = 1 << 10
+)
+
 // a2aGatewayMetricsPort is the A2A gateway's metrics-only listener
 // (a2a/gateway/metrics.go), the gateway's copy of credentialProxyMetricsPort:
 // its own port, so the managed-Prometheus collector is admitted to a listener
@@ -1524,6 +1536,24 @@ var a2aGatewayProxyEnvNames = map[string]bool{
 	"http_proxy":  true,
 	"https_proxy": true,
 	"no_proxy":    true,
+}
+
+// a2aNATSCLIBytes spells a byte count for the nats CLI's --max-bytes, on a
+// create line or in an edit an operator is told to run: the bare count where
+// it fits 32 bits, else the count in the smallest unit that makes it fit. A
+// count no unit divides stays bare, which the CLI refuses;
+// TestTheProvisionScriptSpellsByteCapsTheCLITakes holds the script and the
+// Event to spellings it takes.
+func a2aNATSCLIBytes(n int64) string {
+	unit := ""
+	for _, next := range a2aNATSCLIByteUnits {
+		if n <= math.MaxInt32 || n%a2aNATSCLIByteUnit != 0 {
+			break
+		}
+		n /= a2aNATSCLIByteUnit
+		unit = string(next)
+	}
+	return strconv.FormatInt(n, 10) + unit
 }
 
 func a2aNATSImage() string {
@@ -4360,7 +4390,7 @@ NATS="nats --server ` + a2aNATSTLSScheme + server + ` --tlsca ` + a2aNATSCAFile(
 # fetchOriginAtSeq and docs/designs/spec-nats-deployment.md.
 $NATS stream info TASKS >/dev/null 2>&1 || $NATS stream add TASKS --allow-direct \
   --subjects='a2a.tasks.>' --storage=file --retention=limits \
-  --max-age=72h --max-bytes=` + strconv.FormatInt(a2aTasksMaxBytes, 10) + ` --discard=old --replicas="${STREAM_REPLICAS}" \
+  --max-age=72h --max-bytes=` + a2aNATSCLIBytes(a2aTasksMaxBytes) + ` --discard=old --replicas="${STREAM_REPLICAS}" \
   --max-msgs-per-subject=` + strconv.Itoa(a2aTasksMaxMsgsPerSubject) + ` \
   --max-consumers=` + strconv.Itoa(a2aTasksMaxConsumers(agent)) + ` --defaults
 
@@ -4427,7 +4457,7 @@ $NATS stream info TOPICS-STATE >/dev/null 2>&1 || $NATS stream add TOPICS-STATE 
 # Journal-class topics: annotations.
 $NATS stream info TOPICS-JOURNAL >/dev/null 2>&1 || $NATS stream add TOPICS-JOURNAL --allow-direct \
   --subjects='a2a.topics.shared.annotations' --storage=file --retention=limits \
-  --max-age=720h --max-bytes=` + strconv.FormatInt(a2aTopicsJournalMaxBytes, 10) + ` --discard=old --replicas="${STREAM_REPLICAS}" --max-consumers=64 --defaults
+  --max-age=720h --max-bytes=` + a2aNATSCLIBytes(a2aTopicsJournalMaxBytes) + ` --discard=old --replicas="${STREAM_REPLICAS}" --max-consumers=64 --defaults
 
 # Heartbeats (agents.hb.>) are core NATS, outside JetStream — no stream.
 
@@ -4825,7 +4855,7 @@ if [ "${cap_over}" = "1" ]; then
     echo "NOTE: ` + stream + ` carries max_bytes=${cap_live}, above this render's ` + w + `. It holds ${cap_held} bytes, half the" >&2
     echo "  new cap or more, and a lower that close to what it holds could evict. Once it holds less:" >&2
   fi
-  echo "    nats stream edit ` + stream + ` --max-bytes=` + w + `" >&2
+  echo "    nats stream edit ` + stream + ` --max-bytes=` + a2aNATSCLIBytes(want) + `" >&2
   report_findings="${report_findings}${report_findings:+,}\"` + key + `\":{\"` + a2aProvisionReportLiveKey + `\":${cap_live},\"` +
 		a2aProvisionReportHeldKey + `\":${cap_held},\"` + a2aProvisionReportWantKey + `\":` + w + `,\"` + a2aProvisionReportSafeKey + `\":${cap_safe}}"
 fi
@@ -5235,7 +5265,7 @@ func (f *streamCapFinding) event(jobName string) (string, string, string) {
 	if f.safe {
 		format = streamCapSafeMessage
 	}
-	return corev1.EventTypeWarning, reasonStreamCapAboveRender, fmt.Sprintf(format, jobName, f.stream, live, f.render, f.held, f.stream, f.render)
+	return corev1.EventTypeWarning, reasonStreamCapAboveRender, fmt.Sprintf(format, jobName, f.stream, live, f.render, f.held, f.stream, a2aNATSCLIBytes(f.render))
 }
 
 // parseStreamCapFinding reads one byte-cap finding: every field present, a
