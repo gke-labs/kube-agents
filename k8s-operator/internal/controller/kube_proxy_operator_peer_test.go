@@ -15,6 +15,7 @@
 package controller
 
 import (
+	"context"
 	"slices"
 	"testing"
 
@@ -22,8 +23,10 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -80,6 +83,57 @@ func TestKubeProxyPolicyAdmitsTheOperatorOnTheMetricsPortOnly(t *testing.T) {
 		for _, ns := range []string{"", policyTestMalformedNamespace, policyTestNonDNS1123Namespace} {
 			if got := kubeProxyNetworkPolicyWithOperatorPeer(agent, ns); !equality.Semantic.DeepEqual(got, built) {
 				t.Errorf("%s: under namespace %q the policy changes, want the builder's:\n got %+v", name, ns, got.Spec.Ingress)
+			}
+		}
+	}
+}
+
+// Reconciled with the operator in a namespace of its own, kube-proxy's and the
+// broker's applied policies admit the operator's pods in the operator's
+// namespace, not pods in the agent's that carry the operator's label. Every
+// golden renders the agent in the operator's namespace, so only a reconcile
+// with the two apart tells which namespace the call site passes.
+func TestTheProxyPoliciesNameTheOperatorsOwnNamespace(t *testing.T) {
+	ctx := context.Background()
+	agent := a2aTestAgent()
+	if agent.Namespace == policyTestOperatorNamespace {
+		t.Fatalf("the agent's namespace is the operator's (%s); the test needs them apart", agent.Namespace)
+	}
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).
+		WithInterceptorFuncs(fakeServerSideApplyInterceptors()).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: policyTestOperatorNamespace}
+	if _, err := r.reconcileKubeProxy(ctx, agent, "", true, credentialProxyProfileRead{}); err != nil {
+		t.Fatalf("reconcileKubeProxy: %v", err)
+	}
+	if _, err := r.reconcileCredentialProxy(ctx, agent, brokerTestPolicyHash, nil, allBrokerCallersOwned, credentialProxyProfileRead{}); err != nil {
+		t.Fatalf("reconcileCredentialProxy: %v", err)
+	}
+	for name, port := range map[string]int32{
+		kubeProxyName(agent):       kubeProxyMetricsPort,
+		credentialProxyName(agent): credentialProxyMetricsPort,
+	} {
+		var np networkingv1.NetworkPolicy
+		if err := cl.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: name}, &np); err != nil {
+			t.Fatalf("%s NetworkPolicy: %v", name, err)
+		}
+		rules := operatorRules(&np, policyTestOperatorNamespace)
+		if len(rules) != 1 {
+			t.Errorf("%s: %d rules admit the operator's namespace, want 1: %+v", name, len(rules), np.Spec.Ingress)
+			continue
+		}
+		if got := operatorPeerRules(&np)[port]; got.NamespaceSelector == nil || got.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != policyTestOperatorNamespace {
+			t.Errorf("%s: the operator peer on %d is %+v, want the operator's namespace %s", name, port, got, policyTestOperatorNamespace)
+		}
+		// A peer with the operator's pod label and no namespace selector, or one
+		// naming another namespace, admits labelled pods outside the operator's.
+		for _, rule := range np.Spec.Ingress {
+			for _, peer := range rule.From {
+				if peer.PodSelector == nil || peer.PodSelector.MatchLabels[operatorPodNameLabel] != operatorPodNameValue {
+					continue
+				}
+				if peer.NamespaceSelector == nil || !equality.Semantic.DeepEqual(peer.NamespaceSelector.MatchLabels, map[string]string{"kubernetes.io/metadata.name": policyTestOperatorNamespace}) {
+					t.Errorf("%s: an operator-labelled peer outside the operator's namespace: %+v", name, peer)
+				}
 			}
 		}
 	}
