@@ -1246,21 +1246,20 @@ class DeferredUnitsTest(unittest.TestCase):
 
     def launcher(self, states: list[str], *, started_ago: int = 0, wait: int | None = None, owner: str = "$$",
                  abandoned: bool = False, cancelled: bool = False,
-                 abandon_after_first: bool = False, stop_in_pause: bool = False) -> subprocess.CompletedProcess:
+                 abandon_after_first: bool = False) -> subprocess.CompletedProcess:
         """run_deferred_units with own_stage_state answering `states` in turn (the last one
         repeats), launch_units and the not-run path stubbed to log what they were given."""
         body = "\n".join(
             [
                 self.constants(writable=True),
                 lifted("deferred_launcher_may_go"),
+                lifted("deferred_launcher_gate"),
                 lifted("run_deferred_units"),
                 f"STATES=({' '.join(states)})",
                 # A file, not a variable: run_deferred_units reads the state in $(...).
                 'own_stage_state() { local i; i="$(cat "${TMPDIR}/n" 2>/dev/null || echo 0)"; '
                 'echo $((i + 1)) > "${TMPDIR}/n"; [ "${i}" -lt "${#STATES[@]}" ] || i=$((${#STATES[@]} - 1)); echo "${STATES[i]}"; }',
                 "sleep() { :; }",
-                ('minter_budget_pause() { echo "PAUSE $1"; touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"; }'
-                 if stop_in_pause else 'minter_budget_pause() { echo "PAUSE $1"; }'),
                 'launch_units() { echo "LAUNCH parallelism=$2 pause=$3 seq=${UNIT_SEQ} env=${IN_DEFERRED_LAUNCHER:-}"; '
                 'printf "%s\\n" "$1" | sed "s/^/  QUEUED /"; '
                 + ('touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"; ' if abandon_after_first else "") + '}',
@@ -1293,9 +1292,8 @@ class DeferredUnitsTest(unittest.TestCase):
         self.assertIn("POLLS=4\n", out.stdout)
         # Numbered past the main shell's units, whose local ports derive from the same counter, one
         # repetition per launch, each marked as the launcher's.
-        # The launcher pauses before its last check, so launch_units gets no pause of its own.
-        self.assertEqual(out.stdout.count("LAUNCH parallelism=1 pause=0 seq=40 env=1\n"), 3)
-        self.assertEqual(out.stdout.count("PAUSE oobe-first-run-audits rep "), 3)
+        # launch_units does the stagger itself and checks the launcher's gate after it.
+        self.assertEqual(out.stdout.count("LAUNCH parallelism=1 pause=5 seq=40 env=1\n"), 3)
         self.assertEqual(out.stdout.count("QUEUED "), 3)
         self.assertNotIn("NOT-RUN", out.stdout)
 
@@ -1328,11 +1326,47 @@ class DeferredUnitsTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.count("LAUNCH "), 1)
 
-    def test_a_stop_during_the_minter_pause_starts_nothing(self):
-        out = self.launcher(["clear"], stop_in_pause=True)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn("PAUSE oobe-first-run-audits rep 1", out.stdout)
-        self.assertNotIn("LAUNCH", out.stdout)
+    def test_a_stop_during_launch_units_own_pause_starts_nothing(self):
+        """lapis2002's repro, with the real launch_units: a stop that lands during its minter budget
+        pause, after the launcher's own check, must still start nothing (LAUNCH_GATE)."""
+        with tempfile.TemporaryDirectory() as state:
+            for stop, started in ((True, False), (False, True)):
+                with self.subTest(stop=stop):
+                    marker = pathlib.Path(state, "deferred-launcher.abandoned")
+                    marker.unlink(missing_ok=True)
+                    body = "\n".join([
+                        self.constants(),
+                        lifted("deferred_launcher_may_go"),
+                        lifted("deferred_launcher_gate"),
+                        lifted("launch_units"),
+                        f"STATE_DIR={state}",
+                        "TASK_NAMES=(oobe-first-run-audits)",
+                        "TASKS=(./tasks/oobe-first-run-audits/task.yaml)",
+                        'TASK_REUSE=("")', 'TASK_HAS_STACK=("")', 'TASK_STREAMS=("")',
+                        "INFRA_IN_FLIGHT_MAX=2",
+                        "unit_counts_toward_infra_limit() { return 1; }",
+                        "unit_takes_infra_lock() { return 1; }",
+                        "infra_lock_exempt() { return 0; }",
+                        "case_repetitions() { echo 3; }",
+                        "fence_live_cards() { :; }",
+                        ('minter_budget_pause() { touch "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"; }'
+                         if stop else "minter_budget_pause() { :; }"),
+                        'run_one_unit() { echo "STARTED $2 rep $3"; }',
+                        "DEFERRED_LAUNCHER_OWNER=$$",
+                        "LAUNCH_GATE=deferred_launcher_gate",
+                        'launch_units "1 3000 0" 1 0',
+                        "wait",
+                    ])
+                    out = run_bash(body)
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertEqual("STARTED oobe-first-run-audits rep 1" in out.stdout, started, out.stdout + out.stderr)
+
+    def test_launch_units_without_a_gate_launches_as_before(self):
+        body = lifted("launch_units")
+        gate = body.index('if [ -n "${LAUNCH_GATE:-}" ]')
+        self.assertLess(body.index('sleep "${pause}"'), gate, "the gate runs after the pauses")
+        self.assertLess(body.index("minter_budget_pause"), gate)
+        self.assertLess(gate, body.index("run_one_unit "))
 
     def test_a_cancelled_run_launches_and_records_nothing(self):
         for states, ago, wait in ((["clear"], 0, None), (["pending"], 100, 50)):

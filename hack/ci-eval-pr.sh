@@ -3004,6 +3004,11 @@ deferred_launcher_may_go() { # <owner pid>
     && [ ! -e "${STATE_DIR}/${EVAL_CANCEL_MARKER}" ]
 }
 
+# LAUNCH_GATE for the launcher's own launch_units calls (run_deferred_units sets the owner).
+deferred_launcher_gate() {
+  deferred_launcher_may_go "${DEFERRED_LAUNCHER_OWNER}"
+}
+
 run_deferred_units() { # <owner pid>
   local owner="$1" state elapsed line REP _COST IDX finished
   [ -n "${UNIT_QUEUE_DEFERRED:-}" ] || return 0
@@ -3046,15 +3051,13 @@ run_deferred_units() { # <owner pid>
   while IFS= read -r line; do
     [ -z "${line}" ] || lines+=("${line}")
   done <<<"${UNIT_QUEUE_DEFERRED}"
-  # The minter budget pause and the stagger happen here, before the last check, and launch_units
-  # gets no pause of its own: a stop that lands during either pause still starts nothing.
+  # launch_units pauses (the minter budget, the stagger) before each start; LAUNCH_GATE makes it
+  # check again after them, so a stop that lands during a pause starts nothing.
+  DEFERRED_LAUNCHER_OWNER="${owner}"
+  LAUNCH_GATE=deferred_launcher_gate
   for line in "${lines[@]}"; do
     deferred_launcher_may_go "${owner}" || break
-    read -r REP _COST IDX <<<"${line}"
-    minter_budget_pause "${TASK_NAMES[IDX]} rep ${REP}"
-    sleep "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
-    deferred_launcher_may_go "${owner}" || break
-    launch_units "${line}" 1 0
+    launch_units "${line}" 1 "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
     wait
   done
 }
@@ -7222,6 +7225,12 @@ EOF_UNIT_QUEUE
       if [ -z "${FENCE_UNFENCED_DIR:-}" ] || [ ! -s "${FENCE_UNFENCED_DIR}/${TASK_NAMES[IDX]}.rep${REP}" ]; then
         sleep "${pause}"
       fi
+    fi
+    # LAUNCH_GATE, when set, is a command run after the pauses above and right before the start:
+    # the deferred launcher's, so a stop that lands during any of them starts nothing (#5570).
+    if [ -n "${LAUNCH_GATE:-}" ] && ! "${LAUNCH_GATE}"; then
+      echo "<<< [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] ${TASK_NAMES[IDX]} rep ${REP} not launched: ${LAUNCH_GATE} said stop" >&2
+      continue
     fi
     echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] launching ${TASK_NAMES[IDX]} rep ${REP}/$(case_repetitions "${TASK_NAMES[IDX]}")"
     UNIT_SEQ=$((${UNIT_SEQ:-0} + 1))

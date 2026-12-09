@@ -295,7 +295,9 @@ Admitted on the record since the split:
   on a dev install at fac89ec3: `first-run-audits-started` failed on an image that shipped no
   `oobe` job. The record is the base nightly
   (`ci-kube-agents-eval-nightly`): clean on every night that graded it from 2026-11-21 to
-  12-08, with no miss in its last 20 repetitions; the record is on the domain scorecard. It is the
+  12-08, no miss among its last 20 runs at the current version key, and the store reading
+  `would-admit`; the record is on the domain scorecard. The replay lane takes its matrix from the
+  presubmit file, so it gains the case too, deferred there as well. It is the
   first deferred seat (`deferred_case_rep_seconds` in `hack/ci-eval-pr.sh`): its first repetition
   used to wait out the chain holding a lane, so it now launches once the install's first-run
   stage is done, outside the lanes, beside both phases, and records its repetitions as
