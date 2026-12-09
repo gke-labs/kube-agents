@@ -3812,6 +3812,49 @@ class SurgeQuotaCheckTest(unittest.TestCase):
         self.assertIn(pr.SURGE_QUOTA_CHECK, uneval)
         self.assertIn("PERMISSION_DENIED", uneval[pr.SURGE_QUOTA_CHECK])
 
+    def test_n4_and_c4_pools_are_noted_not_passed_and_not_a_coverage_gap(self):
+        # `regions describe` lists no N4_CPUS or C4_CPUS: the check runs on the
+        # pools' other quotas and names the unmeasured family in `notes`.
+        def surge_pool(name, machine_type, **config):
+            return pool(name, initialNodeCount=1, config={"imageType": "COS_CONTAINERD", "machineType": machine_type, **config}, upgradeSettings={"strategy": "SURGE", "maxSurge": 1})
+
+        c = cluster(
+            name="prod",
+            location="us-central1-a",
+            node_pools=[
+                surge_pool("n4-pool", "n4-standard-8"),
+                surge_pool("c4-pool", "c4-standard-4"),
+                surge_pool("n2-pool", "n2-standard-8"),
+                surge_pool("e2-pool", "e2-standard-4"),
+                surge_pool("n1-pool", "n1-standard-4"),
+                surge_pool("g2-pool", "g2-standard-8", accelerators=[{"acceleratorType": "nvidia-l4", "acceleratorCount": 1}]),
+            ],
+        )
+        quotas = [
+            {"metric": "CPUS", "limit": 1000.0, "usage": 0.0},
+            {"metric": "N2_CPUS", "limit": 100.0, "usage": 0.0},
+            {"metric": "NVIDIA_L4_GPUS", "limit": 8.0, "usage": 0.0},
+        ]
+        [entry] = self._collect([c], quotas=quotas)
+        self.assertEqual([cand for cand in entry["candidates"] if cand["check"] == pr.SURGE_QUOTA_CHECK], [])
+        self.assertIn(pr.SURGE_QUOTA_CHECK, {cmd["check"] for cmd in entry["commands"]})
+        self.assertNotIn("checks_unevaluated", entry)
+        self.assertNotIn("limitations", entry)
+        notes = entry[pr.SURGE_QUOTA_NOTES_KEY]
+        # One note for the cluster, pools sorted, the reason said once.
+        self.assertIn(
+            "per-family CPU quota of node pool(s) c4-pool (c4-standard-4), n4-pool (n4-standard-8) in us-central1: "
+            "`gcloud compute regions describe` lists no C4_CPUS, N4_CPUS metric there",
+            notes,
+        )
+        self.assertEqual(notes.count("cpus_per_vm_family"), 1)
+        for measured in ("n2-pool", "e2-pool", "n1-pool", "g2-pool"):
+            self.assertNotIn(measured, notes)
+
+        autopilot = cluster(name="ap", location="us-central1", autopilot=True, node_pools=[surge_pool("n4-pool", "n4-standard-8")])
+        [ap_entry] = self._collect([autopilot], quotas=quotas)
+        self.assertNotIn(pr.SURGE_QUOTA_NOTES_KEY, ap_entry)
+
     def test_upgrade_blocked_defers_surge_quota_blocks_and_unknowns_to_check_3_12(self):
         # 3.11 must not duplicate a surge-capacity quota finding already owned by 3.12.
         readiness = {

@@ -1,15 +1,16 @@
-# The fleet-audit lane's cases: what hack/ci-eval-pr.sh runs under
-# EVAL_FLEET_AUDIT_LANE=true, in place of the nightly matrix (#7832).
+# The fleet-audit lane's cases: what hack/ci-eval-pr.sh adds under
+# EVAL_FLEET_AUDIT_LANE=true to the nightly's main-c shard (#7832).
 #
 # These are the scheduled-audit canaries. Each needs an install with the
-# fleet-audit profile on (profiles.fleetAudit.enabled), the schedule
-# reconciler on (A2A_AGENT_SCHEDULES on the operator) and `unattended` on the
-# cluster profile's card, which hack/ci-deploy.sh sets only on this lane. So
-# a case here is in no other roster: presubmit-cases.txt and nightly-cases.txt
-# refuse it, the script refuses it here if either has it, and running it here
-# shifts no other shard's results. Its nightly record is this lane's.
-#
-# The lane is its own periodic, ci-kube-agents-eval-nightly-fleet-audit, at
-# 03:30 UTC, off the midnight and 09:00 bursts that share the forge App
-# installation the canaries file their ledgers through.
+# fleet-audit profile on (profiles.fleetAudit.enabled) and `unattended` on the
+# cluster profile's card, which hack/ci-deploy.sh sets only on that shard's
+# install (hack/ci-env.sh picks the shard). So a case here is in no other
+# roster: presubmit-cases.txt and nightly-cases.txt refuse it, the script
+# refuses it here if either has it, and it runs on main-c alone, after the
+# nightly part's split. Main-c was chosen because no case of its matrix (on
+# 2026-12-08) read schedules, AgentProfiles, the fleet-audit profile or the
+# cluster card's tiers, and its nights ran well inside the shard's timeout; two
+# held twins with the lane on matched its nights case by case (#7832). The
+# install suspends the canaries' built-in crons (compliance and drift), which
+# a case fires by run-now.
 ./tasks/fleet-audit-canary-shadow-run-stores-only/task.yaml

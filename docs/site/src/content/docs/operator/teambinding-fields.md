@@ -16,7 +16,7 @@ Every field of the `TeamBinding` resource's `spec` and `status`, generated from 
 | Field | Type | Required | Default | Constraints | Description |
 | ----- | ---- | -------- | ------- | ----------- | ----------- |
 | `members` | `[]object` | yes |  | min items `1`; max items `200` | Members lists the people of the team, in the form of spec.tiers.membership of a PlatformAgent without the tier: a backend and the person's id on it. A person can be in more than one binding. |
-| `members[].backend` | `string` | yes |  | one of `gchat`, `slack`, `discord`, `a2a-google`, `a2a-entra` | Backend is the surface the person writes from: one whose requester is one verified person, as for a tier member. |
+| `members[].backend` | `string` | yes |  | one of `gchat`, `slack`, `discord`, `a2a-google`, `a2a-entra` | Backend is the surface the person writes from: one whose requester is one verified person, as for a tier member. The a2a door's eval class isn't one: its callers name themselves under a shared token; its Google and Entra sign-in classes are. |
 | `members[].user` | `string` | yes |  | min length `1`; max length `128`; pattern `^[^,=\s]+$` | User is the person's id on that backend, as for a tier member: their email on Google Chat and on a2a-google, their Entra object id on a2a-entra, their user id on Slack or Discord. |
 | `clusters` | `[]object` | yes |  | min items `1`; max items `8` | Clusters lists the clusters of the team, each with the namespaces of the team on it. |
 | `clusters[].name` | `string` | yes |  | min length `1`; max length `63`; pattern `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$` | Name is a name for the cluster in this binding, a DNS label. |

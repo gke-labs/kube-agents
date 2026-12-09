@@ -228,6 +228,36 @@ func TestAttacker_ForgedSupervisorTerminalOnTheExecutorsOwnSubject(t *testing.T)
 			t.Errorf("a writer named nowhere passed (%v)", err)
 		}
 	})
+
+	t.Run("only_the_dispatchers_submitted_hold_notice_may_be_non_final", func(t *testing.T) {
+		// #4362: the dispatcher says once that it holds a task queued, a
+		// non-final submitted status. Nothing else on a supervisor subject
+		// may be non-final: not another state, not another session, and
+		// not the dispatcher on a policy that doesn't name it.
+		sup := TaskSupervisorSubject(addressee, taskID)
+		p := AgreementPolicy{Supervisor: agreementSupervisor, OtherSupervisors: []string{DispatcherSession}}
+		as := func(session string, state TaskState) *Envelope {
+			env := supervisorTerminal(t, taskID, state, false)
+			env.From = Party{Session: session, AgentType: "a2a-dispatcher"}
+			return env
+		}
+		if err := CheckSubjectAgreement(sup, as(DispatcherSession, StateSubmitted), p); err != nil {
+			t.Errorf("the dispatcher's hold notice disagreed: %v", err)
+		}
+		for name, c := range map[string]struct {
+			env *Envelope
+			p   AgreementPolicy
+		}{
+			"the dispatcher, working":               {as(DispatcherSession, StateWorking), p},
+			"the gateway, submitted":                {as(agreementSupervisor, StateSubmitted), p},
+			"another session, submitted":            {as("someone-else", StateSubmitted), p},
+			"the dispatcher, unnamed by the policy": {as(DispatcherSession, StateSubmitted), AgreementPolicy{Supervisor: agreementSupervisor}},
+		} {
+			if err := CheckSubjectAgreement(sup, c.env, c.p); err == nil || IsAdvisoryDisagreement(err) {
+				t.Errorf("%s: a non-final supervisor status passed (%v)", name, err)
+			}
+		}
+	})
 }
 
 // Condition 2, per class, closed-world on kind. Every row is an envelope

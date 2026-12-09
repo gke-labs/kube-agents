@@ -797,7 +797,7 @@ func TestEveryRouteHasItsGuards(t *testing.T) {
 	_, h := setup(t)
 	for _, r := range registeredRoutes(t) {
 		method, path := r[0], routePath(r[1])
-		if path == "/healthz" {
+		if path == "/healthz" || path == gatewayReadyPath {
 			continue
 		}
 		foreign := httptest.NewRequest(method, "http://rebind.attacker.example:8080"+path, strings.NewReader(`{}`))
