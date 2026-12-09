@@ -581,8 +581,9 @@ class GcloudPinTest(unittest.TestCase):
 APT_UPDATE = "apt-get update"
 APT_UPGRADE = "apt-get upgrade"
 APT_INSTALL = "apt-get install"
-# An install however its options are placed: `apt-get -y install` is one too.
-APT_INSTALL_RE = re.compile(r"apt-get(?:\s+-\S+)*\s+install\b")
+# An install however its options are placed, an option with its argument as a
+# second word included: `apt-get -o Key=Value install` is one too.
+APT_INSTALL_RE = re.compile(r"apt-get(?:\s+[^&|;\s]+)*\s+install(?=\s|$)")
 STEP_END = " && \\\n"
 # The upgrade as the RUN must write it: answered yes, and the next command
 # only on its success.
@@ -662,6 +663,9 @@ class DebianUpgradeTest(unittest.TestCase):
             "no upgrade": stage.replace(APT_UPGRADE, "apt-get check"),
             "upgrade after install": moved_to_the_end,
             "upgrade after a first install with its options first": moved_between_the_installs,
+            "upgrade after a first install with a two-word option first": without_upgrade.replace(
+                APT_INSTALL + " -y", "apt-get -o APT::Get::Assume-Yes=true install", 1
+            ).replace(SECOND_UPDATE, guarded_upgrade + "    " + SECOND_UPDATE),
             "upgrade before the update": stage.replace(
                 APT_UPDATE + STEP_END + "    " + APT_UPGRADE_STEP,
                 APT_UPGRADE_STEP + "    " + APT_UPDATE + STEP_END,
