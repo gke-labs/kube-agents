@@ -31,7 +31,7 @@ spec:
         - payments
 ```
 
-- `members` lists the people of the team. Each is a backend and the person's id on it, the same form as a member of `spec.tiers.membership` ([Mapping people to a tier](/kube-agents/operator/tier-crd/#mapping-people-to-a-tier)) without the tier. A binding can't list the same backend and user twice. The API server compares the two texts as they are written, so it takes `Ana@example.com` and `ana@example.com` in one binding. A person can be in more than one binding.
+- `members` lists the people of the team. Each is a backend and the person's id on it, the same form as a member of `spec.tiers.membership` ([Mapping people to a tier](/kube-agents/operator/tier-crd/#mapping-people-to-a-tier)) without the tier. A binding can't list the same backend and user twice. The API server compares the two texts as they are written, so it takes `Ana@example.com` and `ana@example.com` on `gchat` in one binding. A tier's membership compares the ids of `gchat` and `a2a-entra` without case, so there the two are one person. A person can be in more than one binding.
 - `clusters` lists the clusters of the team. Each has a `name` (a DNS label), the `cluster` it stands for (`projectId`, `location` and `clusterName`) and its `namespaces`, each a DNS label.
 - A binding can't list the `default`, `kube-system`, `kube-public` or `kube-node-lease` namespace: the API server refuses it.
 
