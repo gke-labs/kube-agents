@@ -90,11 +90,31 @@ class FleetAuditLaneMatrixTest(unittest.TestCase):
         self.assertEqual(proc.stdout.splitlines(), ["./tasks/d/task.yaml", "./tasks/c/task.yaml"])
 
 
+# The steps that read the matrix for each case, in the script's order: a lane
+# case appended after any of them would run without what it gives (the lane
+# safeguards' copies, inject-lane-safeguards.yaml's github_writes guard among
+# them; the requesting count; the stop-hook and writes-alone scans; main's
+# grader read check) or be dropped by the split.
+_MATRIX_READERS = (
+    ("the lane safeguards' copies", "python -m kube_agents_bench.lane"),
+    ("the requesting count", 'INJECT_LANE_REQUESTING="$(printf'),
+    ("the stop-hook scan", "python -m kube_agents_bench.stop_hook"),
+    ("the writes-alone scan", 'if ! WRITES_ALONE_CASES="$('),
+    ("main's grader read check", "GRADER_CHECKED=()"),
+    ("the nightly part's split, which keeps it", "NIGHTLY_PART_KEPT=()"),
+)
+
+
+def _assert_appended_before_the_matrix_readers(text, start):
+    for what, marker in _MATRIX_READERS:
+        assert marker in text, f"{marker!r} is gone from hack/ci-eval-pr.sh; update _MATRIX_READERS"
+        assert start < text.index(marker), f"the fleet-audit lane must append before {what}"
+
+
 def _lane_block():
     text = _CI_EVAL.read_text()
     start = text.index('EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"')
-    assert start < text.index("python -m kube_agents_bench.lane"), "the lane must append before the lane safeguards' copies"
-    assert start < text.index("NIGHTLY_PART_KEPT=()"), "the lane must append before the nightly part's split, which keeps it"
+    _assert_appended_before_the_matrix_readers(text, start)
     return text[start:text.index("\nesac\n", start) + 6]
 
 
@@ -149,6 +169,11 @@ class FleetAuditLaneBlockTest(unittest.TestCase):
     def test_the_script_names_the_lane_file_the_block_is_run_with(self):
         self.assertIn('readonly EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"\n', _CI_EVAL.read_text())
         self.assertEqual(_LANE, _ROOT / "hack" / "eval" / "fleet-audit-lane-cases.txt")
+
+    def test_the_lane_appends_before_every_step_that_reads_the_matrix(self):
+        text = _CI_EVAL.read_text()
+        start = text.index('EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"')
+        _assert_appended_before_the_matrix_readers(text, start)
 
     def test_the_nightly_split_keeps_a_lane_case(self):
         # The lane appends before the split, so the split must keep its cases
