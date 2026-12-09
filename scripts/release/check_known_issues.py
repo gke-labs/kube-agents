@@ -31,7 +31,10 @@ KNOWN_ISSUES_HEADING = "### Known Issues"
 _ATX_RE = re.compile(r"^\s{0,3}#{1,6}[ \t]+(.*?)[ \t#]*$")
 _BOLD_RE = re.compile(r"^\s{0,3}(?:\*\*|__)(.+?)(?:\*\*|__)\s*:?\s*$")
 _HTML_RE = re.compile(r"^\s{0,3}<h[1-6][^>]*>(.*?)</h[1-6]>\s*$", re.IGNORECASE)
-_FENCE_RE = re.compile(r"^\s{0,3}(```|~~~)")
+# A fence line as CommonMark reads it: 0-3 spaces, then three or more of one
+# fence character, then an info string, which for a backtick fence holds no
+# backtick (so ```code``` at a line's start is an inline span, not a fence).
+_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 # The heading text that opens the subsection, case and trailing punctuation
 # aside. `Known Issues & Security`, the section that holds it, is not it.
 _KNOWN_ISSUES_TEXT = "known issues"
@@ -54,11 +57,22 @@ def known_issues(body: str) -> str:
 
     A heading inside a code fence is text, so it does not end the subsection.
     """
-    out, inside, fenced = [], False, False
+    out, inside = [], False
+    fence = ""  # the open fence's run of characters, or "" outside one
     for line in body.splitlines():
-        if _FENCE_RE.match(line):
-            fenced = not fenced
-        heading = None if fenced else _heading_text(line)
+        match = _FENCE_RE.match(line)
+        if match:
+            run, info = match.group(1), match.group(2)
+            if not fence:
+                if not (run[0] == "`" and "`" in info):
+                    fence = run
+            elif run[0] == fence[0] and len(run) >= len(fence) and not info.strip():
+                # Only the same character, at least as long, with nothing after it, closes a fence.
+                fence = ""
+            if inside:
+                out.append(line)
+            continue
+        heading = None if fence else _heading_text(line)
         if heading is not None:
             inside = heading.strip().rstrip(":").strip().casefold() == _KNOWN_ISSUES_TEXT
             continue

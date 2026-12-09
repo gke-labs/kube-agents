@@ -62,6 +62,22 @@ class KnownIssuesTest(unittest.TestCase):
         body = "### Known Issues\n\n```\n# a shell comment\n```\n- CVE-2026-8888 in libbar\n"
         self.assertEqual(cki.cves_in_known_issues(body), ["CVE-2026-8888"])
 
+    def test_an_inline_triple_backtick_span_is_not_a_fence(self):
+        # A line that starts with ```code``` must not hide the headings after it.
+        before = "```kubectl rollout restart``` is the workaround\n### Known Issues\n- CVE-2026-6001\n"
+        self.assertEqual(cki.cves_in_known_issues(before), ["CVE-2026-6001"])
+        inside = "### Known Issues\n```kubectl rollout restart``` fixes it\n## What's Changed\n- fix CVE-2026-6002 by @x\n"
+        self.assertEqual(cki.cves_in_known_issues(inside), [])
+
+    def test_a_shorter_fence_line_inside_a_longer_fence_does_not_close_it(self):
+        body = ("### Known Issues\n````\n```\n# a comment, not a heading\n```\n````\n"
+                "- CVE-2026-6003 after the fence\n")
+        self.assertEqual(cki.cves_in_known_issues(body), ["CVE-2026-6003"])
+
+    def test_a_tilde_fence_closes_only_on_tildes(self):
+        body = "### Known Issues\n~~~\n```\n# text\n~~~\n- CVE-2026-6004\n"
+        self.assertEqual(cki.cves_in_known_issues(body), ["CVE-2026-6004"])
+
     def test_a_cve_after_an_underscore_or_in_a_link_counts_and_a_longer_word_does_not(self):
         body = "### Known Issues\n- see foo_CVE-2026-1001 and [x](https://nvd.example/CVE-2026-1002)\n- XCVE-2026-1003\n"
         self.assertEqual(cki.cves_in_known_issues(body), ["CVE-2026-1001", "CVE-2026-1002"])
