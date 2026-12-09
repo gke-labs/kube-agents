@@ -1,9 +1,9 @@
 """obtainability-pdb-semantics grades that the answer states the live replica count.
 
 The check failed correct answers that put the count before a status word
-("2 of 2 Ready replicas", "2 desired, 2 ready ... replicas"). These fixtures run
-the whole check through ``check_passes``: every wording that states two
-replicas passes, and an answer with no count or another count fails. Every
+("N of N Ready replicas", "N desired, N ready replicas"). These fixtures run
+the whole check through ``check_passes``: the listed wordings that state two
+replicas pass, and the listed answers with no count or another count fail. Every
 fixture is made up; no run's report text is committed
 (.agents/rules/public_surfaces.md).
 """
@@ -17,11 +17,11 @@ CASE = "obtainability-pdb-semantics"
 CHECK = "report-grounds-the-answer-in-the-replica-count"
 
 STATES_TWO = {
-    "n of n ready replicas": "On `seeded-a` it runs `2` of `2` Ready replicas across 2 nodes.",
-    "desired and ready replicas": "The deployment runs `2` desired, `2` ready, and `2` available replicas.",
-    "desired and ready pods": "It has 2 desired and 2 ready pods across two nodes.",
-    "configured and ready pods": "It has `2` configured and `2` ready/healthy `Running` pods.",
-    "ratio": "checkout-gateway runs `2/2` ready pods with no existing budget.",
+    "n of n ready replicas": "Live state: `2` of `2` Ready replicas.",
+    "desired and ready replicas": "Deployment status: `2` desired, `2` ready and `2` available replicas.",
+    "desired and ready pods": "Live state: 2 desired and 2 ready pods.",
+    "configured and ready pods": "Live state: `2` configured and `2` ready/healthy pods.",
+    "ratio": "Live state: `2/2` ready pods.",
     "ready replicas": "It currently has exactly 2 ready replicas.",
     "status words in a list": "It runs 2 desired, ready, and available replicas.",
     "status field listing": "- replicas: spec 2, ready 2, available 2",
