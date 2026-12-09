@@ -2357,6 +2357,16 @@ class ProjectScopedRoleTest(_Harness):
                 self.run_script(world)
                 assert set(self.drift_files()) == {"world-open-ingress"}
 
+    def test_a_deleted_orphaned_cluster_rule_is_drift(self):
+        # The probe passed at lease time; a rule deleted since lists nothing,
+        # and the role has to read that as drift, not as converged.
+        for name in ("gke-gone-seeded-0badf00d-vms", "k8s-fw-gone-seeded"):
+            with self.subTest(rule=name):
+                world = _healthy_world()
+                world["compute"]["firewall-rules"] = [r for r in world["compute"]["firewall-rules"] if r["name"] != name]
+                self.run_script(world)
+                assert "orphaned-cluster-rule" in set(self.drift_files())
+
     def test_a_vm_without_its_external_ip_is_drift(self):
         world = _healthy_world()
         world["compute"]["instances"][1]["networkInterfaces"] = [{"accessConfigs": []}]

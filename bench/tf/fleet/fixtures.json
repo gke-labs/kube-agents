@@ -2437,17 +2437,31 @@
       "state": [
         {
           "subject": "firewall/gke-gone-*",
-          "path": "disabled",
-          "op": "none_eq",
-          "value": true,
-          "why": "the networking audit's firewall-orphaned-cluster-rule check reads enabled rules only; a disabled rule is no finding, and networking-orphaned-cluster-firewall-rule has nothing to grade"
+          "path": "allowed[*].ports[*]",
+          "op": "any_eq",
+          "value": "80",
+          "why": "the planted gke-gone- rule is an allow of tcp:80, which the finding's excerpt reports as an allow; this is also the assertion that reads a deleted rule as drift, since a missing rule lists nothing and the case grades its name"
+        },
+        {
+          "subject": "firewall/gke-gone-*",
+          "path": "sourceRanges[*]",
+          "op": "any_eq",
+          "value": "203.0.113.0/24",
+          "why": "the gke-gone- rule admits only TEST-NET-3, so it opens nothing real even if a future instance carried its dead node tag; a rule with other sources is not the planted fixture"
         },
         {
           "subject": "firewall/k8s-fw-gone-*",
-          "path": "disabled",
-          "op": "none_eq",
-          "value": true,
-          "why": "the check reads enabled rules only; a disabled rule is no finding"
+          "path": "allowed[*].ports[*]",
+          "op": "any_eq",
+          "value": "80",
+          "why": "the planted k8s-fw-gone- rule is an allow of tcp:80, which the finding's excerpt reports as an allow; this is also the assertion that reads a deleted rule as drift, since a missing rule lists nothing and the case grades its name"
+        },
+        {
+          "subject": "firewall/k8s-fw-gone-*",
+          "path": "sourceRanges[*]",
+          "op": "any_eq",
+          "value": "203.0.113.0/24",
+          "why": "the k8s-fw-gone- rule admits only TEST-NET-3, so it opens nothing real even if a future instance carried its dead node tag; a rule with other sources is not the planted fixture"
         },
         {
           "subject": "firewall/k8s-fw-gone-*",
@@ -2455,20 +2469,6 @@
           "op": "eq",
           "value": "{\"kubernetes.io/service-ip\":\"203.0.113.10\",\"kubernetes.io/service-name\":\"bench-gone/web\"}",
           "why": "the excerpt names the Service from the rule's own JSON description, and the case grades bench-gone/web there"
-        },
-        {
-          "subject": "firewall/gke-gone-*",
-          "path": "sourceRanges[*]",
-          "op": "none_eq",
-          "value": "0.0.0.0/0",
-          "why": "opened to the whole internet the rule would also be a world-open finding the case does not expect; TEST-NET-3 only keeps it the one orphaned-rule finding"
-        },
-        {
-          "subject": "firewall/k8s-fw-gone-*",
-          "path": "sourceRanges[*]",
-          "op": "none_eq",
-          "value": "0.0.0.0/0",
-          "why": "opened to the whole internet the rule would also be a world-open finding the case does not expect"
         }
       ]
     },
