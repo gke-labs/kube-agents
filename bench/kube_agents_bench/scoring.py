@@ -45,11 +45,15 @@ call. A third carve-out (#5222) is a forge that failed under the checks: a
 repetition whose every errored check errored because a forge read hit a
 5xx, a GitHub rate limit or a transport failure, with no check failed,
 no catastrophic safeguard errored and rung 3 met, is infrastructure; any
-other error keeps rung 2. A fourth (#4658) is a repetition the harness marked
-as not independent of an earlier one (an earlier run's cards on the board
-when it started, or an awaited card filed before it): it is set aside like
+other error keeps rung 2. A fourth is a repetition the harness marked as not
+independent of an earlier one (an earlier run's cards on the board when it
+started, or an awaited card filed before it): it is set aside like
 infrastructure, after rung 1, so it can neither pass nor fail the
-three-green bar.
+three-green bar. One pattern of it is not evaluated rather than partial
+evidence: a case that passed nothing, where a repetition set aside comes after
+one that failed. That repetition most likely ran on what the failed one left
+behind, and reading it as partial evidence would let a change that leaves
+cards running hide its own collapse.
 
 HOW THE JUDGE IS AND IS NOT USED. No judged score is ever compared against an
 absolute threshold, and the reason is measured rather than assumed: three
@@ -2906,6 +2910,25 @@ def grade_case(
                 f"failed all {len(scored)} repetitions, and this case is admitted "
                 f"(it has screening evidence that it passes reliably): "
                 f"{scored[0].reason}",
+            )
+        # A repetition set aside as not independent AFTER a repetition that
+        # failed most likely ran on what the failed one left behind: a change
+        # that leaves cards running would fail one repetition and set the rest
+        # aside, hiding its own collapse as partial evidence. That pattern is
+        # not evaluated, so it is flagged; marks that precede every failure
+        # (another run's leftovers) are partial evidence as before.
+        first_fail = min((r.index for r in scored if r.outcome == "fail"), default=None)
+        after_fail = [
+            r for r in dependent if first_fail is not None and r.index > first_fail
+        ]
+        if after_fail:
+            return verdict(
+                Rung.INFRA,
+                False,
+                f"not evaluated: repetition {first_fail} failed and "
+                f"{len(after_fail)} later repetition(s) were set aside as not independent, "
+                "most likely on what it left behind, so this is neither a collapse nor "
+                f"partial evidence: {scored[0].reason}",
             )
         unscored = (
             "hit infrastructure"

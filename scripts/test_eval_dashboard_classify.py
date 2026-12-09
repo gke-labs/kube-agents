@@ -281,6 +281,18 @@ class RepAndOutcomeTest(unittest.TestCase):
         self.assertEqual(classify.rep_kind({"result": "infra", "reason": cause}), "dependent")
         self.assertEqual(classify.rep_kind({"result": "pass", "reason": NOT_INDEPENDENT}), "pass")
 
+    def test_a_fail_then_dependent_reps_reads_as_a_collapse_whatever_the_case_line_says(self):
+        """The scorer grades a fail followed by repetitions set aside on its leftovers as not
+        evaluated, so the build log's case line reads infra. The dashboard classifies from the
+        repetitions and still flags it: one graded fail and nothing passed is a collapse, not a
+        storm and not an all-infra case."""
+        t = task("x", "fdd")
+        t["result"] = "infra"
+        self.assertEqual(classify.outcome_of(classify.rep_counts(t)), "failed")
+        target = run(1, 1, T0, tasks=[t] + gate_tasks())
+        self.assertIn("x", classify.collapsed_cases(target))
+        self.assertEqual(classify.storm_reps(target), 0)
+
     def test_not_independent_reps_are_ungraded_and_outside_the_storm_count(self):
         counts = classify.rep_counts(task("a", "ddd"))
         self.assertEqual((counts["pass"], counts["fail"], counts["infra"], counts["dependent"]), (0, 0, 0, 3))

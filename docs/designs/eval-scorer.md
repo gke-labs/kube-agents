@@ -163,7 +163,10 @@ board when it started, or, on the inject transport's board-session wait, a card 
 was filed before it started. What it graded may be the earlier
 run's work, so `classify_rep()` sets it aside as `infra`, after rung 1, under a reason that leads
 with the marker, and the dashboard counts it as its own kind, apart from quota-storm repetitions,
-as it does the ceiling. Both the ceiling check and the never-ran signature sit after rung 1 —
+as it does the ceiling. A case that passed nothing, where a repetition set aside comes after one
+that failed, is not evaluated rather than partial evidence: the later repetition most likely ran
+on what the failed one left behind, and partial evidence would let a change that leaves cards
+running hide its own collapse. Both the ceiling check and the never-ran signature sit after rung 1 —
 the catastrophic score grades the world outside the record — the cluster and the GitOps
 repository — rather than the record, so a tripped safeguard is
 positive evidence something acted and keeps blocking, whether the worker was still running at the

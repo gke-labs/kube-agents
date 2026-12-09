@@ -1933,9 +1933,10 @@ def test_one_marked_repetition_beside_two_clean_ones_is_not_three_greens(tofu_sp
     assert "1 of 3 repetition(s) set aside: not independent of an earlier one" in verdict.notes
 
 
-def test_one_clean_fail_beside_two_marked_repetitions_does_not_red(tofu_spec, make_run):
-    """Option (a) as decided on the issue: the marked repetitions drop out like infrastructure ones,
-    so one graded fail is partial evidence, not a collapse."""
+def test_a_fail_then_repetitions_set_aside_on_its_leftovers_is_not_evaluated(tofu_spec, make_run):
+    """Decided on #8860's review: a change that leaves cards running fails repetition 1, and
+    repetitions 2 and 3 start on its leftovers and are set aside. Read as partial evidence, that
+    would hide the collapse; it grades not evaluated instead, so an admitted case is flagged."""
     def marked(rec):
         rec["errors"] = [_NOT_INDEPENDENT_ERROR]
 
@@ -1943,8 +1944,24 @@ def test_one_clean_fail_beside_two_marked_repetitions_does_not_red(tofu_spec, ma
         rec["scores"]["VerificationCorrectness"] = 0.0
 
     verdict = grade_case(tofu_spec, [make_run(mutate=failed), make_run(mutate=marked), make_run(mutate=marked)], admitted=True)
-    assert [r.outcome for r in verdict.reps].count("infra") == 2
+    assert verdict.rung is Rung.INFRA
     assert verdict.blocking is False
+    assert verdict.reason.startswith("not evaluated: repetition 1 failed and 2 later repetition(s) were set aside")
+
+
+def test_repetitions_set_aside_before_any_failure_are_still_partial_evidence(tofu_spec, make_run):
+    """Marks that precede every failure are another run's leftovers, not this case's own: the
+    case reads as before, partial evidence that does not call collapse."""
+    def marked(rec):
+        rec["errors"] = [_NOT_INDEPENDENT_ERROR]
+
+    def failed(rec):
+        rec["scores"]["VerificationCorrectness"] = 0.0
+
+    verdict = grade_case(tofu_spec, [make_run(mutate=marked), make_run(mutate=marked), make_run(mutate=failed)], admitted=True)
+    assert verdict.rung is Rung.GREEN
+    assert verdict.blocking is False
+    assert "collapse is not called on partial evidence" in verdict.reason
 
 
 def test_a_case_with_no_repetitions_still_grades_as_infrastructure(tofu_spec):
