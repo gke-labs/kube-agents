@@ -740,18 +740,6 @@ resource "google_project_service" "chat_project" {
   disable_on_destroy = false
 }
 
-# The Chat project's number, which chat-pubsub derives the Workspace Add-ons
-# service agent from for its publish grant. Read here rather than inside the
-# module because the module's depends_on below would defer that read whenever
-# either API set has a planned change, turning the ForceNew grant's member
-# "(known after apply)" and replacing the grant while Google Chat keeps
-# publishing to the topic. No depends_on here for that reason, with the
-# first-install trade-off data.google_project.stockout states.
-data "google_project" "chat_pubsub" {
-  count      = local.manage_chat_project ? 1 : 0
-  project_id = local.chat_project
-}
-
 module "chat_pubsub" {
   source = "../../modules/chat-pubsub"
   count  = var.enable_google_chat ? 1 : 0
@@ -762,7 +750,6 @@ module "chat_pubsub" {
   manage                      = var.chat_manage_project
   topic_name                  = var.chat_topic_name
   subscription_name           = var.chat_subscription_name
-  project_number              = local.manage_chat_project ? data.google_project.chat_pubsub[0].number : ""
 
   depends_on = [
     google_project_service.required,
@@ -820,21 +807,6 @@ locals {
   drift_pubsub_source_sink_writer_identity_overrides = trimspace(var.drift_pubsub_source_sink_writer_identity_overrides) == "" ? {} : tomap(jsondecode(var.drift_pubsub_source_sink_writer_identity_overrides))
 }
 
-# The numbers drift-pubsub derives each Logging service agent from, the host's
-# and each source project's, read here for the reason data.google_project.chat_pubsub
-# gives: inside the module, its depends_on below deferred them on every plan
-# that changed the API set, and each publish grant was replaced while its sink
-# stayed live. The same first-install trade-off as data.google_project.stockout.
-data "google_project" "drift_pubsub" {
-  count      = var.enable_drift_pubsub ? 1 : 0
-  project_id = var.project_id
-}
-
-data "google_project" "drift_pubsub_source" {
-  for_each   = var.enable_drift_pubsub ? toset(local.drift_pubsub_source_projects) : toset([])
-  project_id = each.key
-}
-
 module "drift_pubsub" {
   source = "../../modules/drift-pubsub"
   count  = var.enable_drift_pubsub ? 1 : 0
@@ -876,15 +848,13 @@ module "drift_pubsub" {
   source_projects                       = local.drift_pubsub_source_projects
   source_sink_writer_identity_overrides = local.drift_pubsub_source_sink_writer_identity_overrides
 
-  # From outside the depends_on below, which defers every data source in the
-  # module whenever a member of required_apis has a planned change; read in
-  # there, the numbers made each publish grant "(known after apply)" and,
-  # member being ForceNew, replaced it while its sink stayed live. Narrowing
-  # the depends_on to the three APIs the module needs does not help, because
-  # Terraform resolves an indexed depends_on reference to the whole resource.
-  project_number         = data.google_project.drift_pubsub[0].number
-  source_project_numbers = { for project, source in data.google_project.drift_pubsub_source : project => source.number }
-
+  # Defers data.google_project.this inside the module to apply time whenever
+  # any member of required_apis has a planned change, which makes the sink's
+  # publish grant "(known after apply)" and -- member being ForceNew -- plans
+  # it for replacement while the sink stays live. See the note on the grant in
+  # the module's main.tf; narrowing this list to the three APIs the module
+  # needs does not help, because Terraform resolves an indexed depends_on
+  # reference to the whole resource.
   depends_on = [google_project_service.required]
 }
 
