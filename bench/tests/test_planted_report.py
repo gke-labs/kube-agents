@@ -550,6 +550,12 @@ class _KeptFake(_Fake):
         return self.attached
 
 
+def test_a_session_reply_is_read_as_the_gateway_reads_it():
+    # The gateway reads /session case-insensitively.
+    got = planted_report.parse(KEPT_PROMPT.replace("reply: /session ", "reply: /Session "))
+    assert got.reply.startswith("/Session ")
+
+
 def test_the_kept_report_fields_parse():
     got = planted_report.parse(KEPT_PROMPT)
     assert got.report == "" and got.opening.startswith("File a card")
@@ -570,6 +576,11 @@ def test_the_kept_report_fields_parse():
         f"{DIRECTIVE}\nopening: file a card\nreply: /session is np-quartz-7 full?\nfact1: np-quartz-7\nfact2: 92%",
         # With an opening, a reply that doesn't start /session would run on the platform agent that filed the card.
         f"{DIRECTIVE}\nopening: file a card\nreply: which pool?\nfact1: np-quartz-7\nfact2: 92%",
+        # A /session the gateway answers without a task, or a word that only begins with /session.
+        f"{DIRECTIVE}\nopening: file a card\nreply: /session off\nfact1: np-quartz-7\nfact2: 92%",
+        f"{DIRECTIVE}\nopening: file a card\nreply: /session stop\nfact1: np-quartz-7\nfact2: 92%",
+        f"{DIRECTIVE}\nopening: file a card\nreply: /sessions which pool?\nfact1: np-quartz-7\nfact2: 92%",
+        f"{DIRECTIVE}\nopening: file a card\nreply: /session-check which pool?\nfact1: np-quartz-7\nfact2: 92%",
     ],
 )
 def test_a_malformed_kept_report_case_is_refused(prompt):

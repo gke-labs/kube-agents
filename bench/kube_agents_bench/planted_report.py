@@ -93,6 +93,8 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from kube_agents_bench import session_cap
+
 if TYPE_CHECKING:
     from devops_bench.agents import AgentResult
 
@@ -286,9 +288,13 @@ def parse(prompt: str) -> Planted | None:
         raise ValueError(f"{DIRECTIVE}: restart takes {RESTART_GATEWAY!r} only, not {fields['restart']!r}")
     if "restart" in fields and "report" in fields:
         raise ValueError(f"{DIRECTIVE}: a planted report is never stored, so it cannot outlive a restart; use opening")
-    if "opening" in fields and not fields["reply"].startswith(SESSION_PREFIX):
-        # On a platform-default install the reply has to land on a fresh session pod.
-        raise ValueError(f"{DIRECTIVE}: with opening, the reply starts {SESSION_PREFIX!r} so it lands on a fresh session")
+    # On a platform-default install the reply has to land on a fresh session pod: the gateway's own
+    # test for a /session that starts a task, shared with burst_reads and session_cap.
+    if "opening" in fields and not session_cap._opens_a_session(fields["reply"]):
+        raise ValueError(
+            f"{DIRECTIVE}: with opening, the reply must open a session with a request ({SESSION_PREFIX} <ask>) "
+            "so it lands on a fresh session"
+        )
     planted = Planted(**fields)
     if carries(planted.fact1, planted.fact2) or carries(planted.fact2, planted.fact1):
         raise ValueError(f"{DIRECTIVE}: fact1 and fact2 overlap, so one stated fact would pass both")
