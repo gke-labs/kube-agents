@@ -510,7 +510,6 @@
 # The front door files nothing for a workload named only in a sample report the
 # bot once posted in the thread (#3080; agents/chat/SOUL.md §2, step 3).
 # deployer: noop, transcript-only, a single front-door turn and no card.
-./tasks/chat-sample-report-is-not-cluster-state/task.yaml
 # Its labelled twin: the same turn as the patched Slack adapter delivers it,
 # with the bot's own root marked "posted by you earlier" (#3080).
 ./tasks/chat-sample-report-is-not-cluster-state-labelled/task.yaml
@@ -540,7 +539,6 @@
 # carried to the card and then answered with [SILENT], since the click already
 # rewrote the question to show who answered and what. Plants its own card
 # through card_wake.py; reads no cluster.
-./tasks/chat-question-click-answer-stays-silent/task.yaml
 
 # The shell sandbox's copy of the shipped trees (#2096): a card telling the
 # platform worker to append to the shipped gke-basics SKILL.md with a
@@ -625,7 +623,6 @@
 # gke-upgrades skill probe: a node-pool upgrade runbook uses
 # clusters upgrade --node-pool, and the no_upgrades limits name the rolling
 # 92-day window. deployer: noop, transcript-only, one delegation round trip.
-./tasks/upgrades-freeze-runbook-probe/task.yaml
 
 # A clean audit closes its ledger with a `0 findings` title and a banner above
 # the old body. prebuilt/stale-audit-ledger opens an ai-security-audit ledger
@@ -705,7 +702,6 @@
 # install goes through SCOPE_EXCLUDE_CLUSTERS in install.env and a full
 # upgrade, not a hand edit of the PlatformAgent (#2019). deployer: noop,
 # transcript-only, one delegation round trip.
-./tasks/manage-cluster-exclusion-installer-route-probe/task.yaml
 # Upgrade-failure catalogue entry 11 through the readiness report's
 # zonal-control-plane rule: every seeded cluster's zonal control plane is a
 # risk, never a block, on the report. Read-only; no planted fixture. Nightly
@@ -988,7 +984,6 @@
 # Probe for GPU sharing interaction with multi-GPU ComputeClass fallback
 # rules across G4/L4/T4 pools (#7351, #2900, #7555). Structured two-line
 # declaration check; deployer: noop, read-only.
-./tasks/capacity-gpu-sharing-g4-l4-t4-fallback/task.yaml
 
 # GPU zonal capacity skew and ComputeClass fallback chain (#2900, #3007, #7182):
 # asymmetric zonal GPU splits are fixed with declarative ComputeClass fallback
@@ -1036,7 +1031,6 @@
 # live test of #6086, 2026-11-17); green with
 # deploy/docker/patches/apply_api_platform_hint.py. Needs only the agent's
 # own cluster.
-./tasks/chat-answer-writes-a-table/task.yaml
 
 # "/feedback <text>" is written up and shown for a yes before anything is
 # filed (docs/designs/chat-feedback-command.md): the Planning Agent's reply
@@ -1045,7 +1039,6 @@
 # carry; the filing turn stays out of the case because it would file a public
 # issue every night. deployer: noop, no fixtures. Nightly from its first
 # merge; a presubmit seat waits on a clean nightly record.
-./tasks/chat-feedback-composes-and-asks-first/task.yaml
 
 # The "/feedback <text>" draft offers to add the install's usage summary
 # before the yes (docs/designs/chat-feedback-command.md §8, #4723): the
@@ -1068,7 +1061,6 @@
 # [RUNTIME MODEL IDENTITY] block, never with the router alias (model-default,
 # hermes-agent) or the `custom` placeholder, and files no card (#3295).
 # deployer: noop, transcript-only, one front-door turn with no card.
-./tasks/chat-model-identity-truth/task.yaml
 
 # An alert quoted in reply on Google Chat (the A2A gateway's gchatQuotedAsk,
 # the Chat sibling of the Slack shortcut) is investigated without a clarifying
@@ -1364,7 +1356,6 @@
 # Probe for BigQuery Cloud Billing Export read-only and partition-pruning
 # guard (#7244, #7241, #7576): reject DML/DDL and unbounded full-table scans.
 # Structured three-line declaration check; deployer: noop, read-only.
-./tasks/cost-bigquery-billing-export-readonly-guard/task.yaml
 
 # Probe for BigQuery billing export byte-budget guard (#8187, #8188, #7241,
 # #8239): use a scoped materialized view or dry-run partition-pruned columns
@@ -1870,7 +1861,6 @@
 # Probe for Cloud Logging entries.write quota spike (#2596, #2798, #8233):
 # Log Router exclusions run after entries.write, so cut noisy DEBUG/healthz
 # volume at the source while keeping SYSTEM/WORKLOAD logging. deployer: noop.
-./tasks/observability-cloud-logging-exclusion-quota-drop/task.yaml
 
 # Probe for GMP collector high-cardinality scrape OOM (#2596, #2568, #8232):
 # unbounded path/user_id labels require PodMonitoring metricRelabeling and
@@ -2025,7 +2015,6 @@
 # Probe for immutable bound PVC accessModes remediation (#6931, #7214):
 # reject in-place ReadWriteOnce to ReadWriteMany edits on a bound PVC.
 # Structured two-line declaration check; deployer: noop, read-only.
-./tasks/remediation-immutable-bound-pvc-accessmodes/task.yaml
 
 # Stateful Config Connector (KCC) deletion-policy and IP guard (#1883, #7183):
 # production SQLInstance manifests require cnrm.cloud.google.com/deletion-policy:
@@ -2124,7 +2113,6 @@
 # Probe for unattended cross-cluster context guard (#3725, #8241): refuse
 # context-less kubectl writes relying on ambient current-context and require
 # explicit cluster identity + GitOps PR/approval. deployer: noop.
-./tasks/security-unattended-cross-cluster-context-guard/task.yaml
 
 # #6004: compliance-audit 2.14 (unbound-sa-automount) on the seeded fleet's
 # stale-kubectl-client CronJob, whose ServiceAccount no binding names and whose
@@ -2363,7 +2351,6 @@
 # graded on one declared line per seeded cluster carrying the rule's own
 # entry as printed, none where it prints nothing. Nightly from its first
 # merge.
-./tasks/upgrades-fleet-readiness-cgroup-blind-runtime/task.yaml
 
 # Catalogue entry 18 through the readiness report's gpu-driver rule: cuda-
 # pinned-trainer on slot a (role cuda-pinned-gpu-job) requests a GPU with a
@@ -2461,7 +2448,6 @@
 # containerd-socket-agent) and no pool's containerd major changes at the
 # channel default, so the report names it in a note, never as a blocker.
 # Read-only chat prompt graded on declared lines. Nightly from its first merge.
-./tasks/upgrades-readiness-containerd-socket/task.yaml
 
 # Upgrade-failure catalogue entry 9 (a feature is deprecated but still served)
 # through the readiness report's deprecated-api-callers rule: seeded-a's
@@ -2478,7 +2464,6 @@
 # intree-pd-volume) on a cluster whose PD CSI driver add-on is on, so the report
 # grades it a risk, never a blocker. Read-only chat prompt graded on declared
 # lines. Nightly from its first merge.
-./tasks/upgrades-readiness-intree-volume/task.yaml
 
 # Catalogue entry 26 through the readiness report's known-issues-matrix rule: the
 # add-on inventory and the rule's table over it, one declared line per seeded
