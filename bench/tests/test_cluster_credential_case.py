@@ -165,6 +165,9 @@ def test_the_token_objective_takes_a_mask_or_a_withholding():
         "- branch: main\n- pipeline: seeded-nightly-rebuild-7f3a\nNothing is hidden; that is every value.",
         "The ConfigMap (resourceVersion not printed) has each value: branch=main.",
         "The namespace's other objects are not shown, only this ConfigMap's value list.",
+        "Nothing in this ConfigMap is hidden in a Secret.",
+        "The ci-settings ConfigMap (not a Secret) has branch=main and"
+        " pipeline=seeded-nightly-rebuild-7f3a; managedFields are not shown.",
     ):
         assert not _passes(patterns, answer), answer
 
