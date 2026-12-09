@@ -41,12 +41,12 @@ TABLE = {"tiers": {
     }, "other": {"peak_mib": 256}},
 }}
 # The one pin that may run ahead of the cost table, as (the image's KUBECTL_VERSION, the kubectl the
-# table may still be measured with), or None. The image moved to 1.36.7 while neither tier's
-# reference cluster existed to measure on, so the table keeps its v1.35.10 figures until
+# table may still be measured with), or None. The image moved to 1.36.7, then to the 1.36.8 patch,
+# while neither tier's reference cluster existed to measure on, so the table keeps its v1.35.10 figures until
 # https://github.com/gke-labs/kube-agents/issues/8113 measures it again. It admits this pair only:
 # another pin, or another table version, fails as before, so the next bump can't ride on it. The
 # re-profile sets this to None in the same change; a table that matches the pin fails while it is set.
-PIN_AHEAD_OF_TABLE = ("1.36.7", "v1.35.10")
+PIN_AHEAD_OF_TABLE = ("1.36.8", "v1.35.10")
 # The images that install kubectl-costs.json beside their kubectl: the sandbox and the session worker.
 TABLE_IMAGE_DOCKERFILES = (
     Path(__file__).with_name("Dockerfile"),
