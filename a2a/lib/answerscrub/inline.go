@@ -439,9 +439,11 @@ func isAllDigits(s string) bool {
 // credential's (a token prefix, a URL's password, a password flag, an
 // Authorization header pair; a wrapped token, as its head, as the token
 // joined without its line breaks, and as each of its lines that is a whole
-// token by its own shape), so the seen-values set can track what a
-// tool's result held; nil drops them. The other rules hand it nothing: a
-// value caught after an auth scheme word, a pgpass line, a YAML data block
+// token by its own shape; a credential after an auth scheme word wrapped
+// past its line, joined when token-shaped, and each prefixed token in it),
+// so the seen-values set can track what a tool's result held; nil drops
+// them. The other rules hand it nothing: a value caught after an auth
+// scheme word on one line, a pgpass line, a YAML data block
 // or a weak or ambiguous key may be an ordinary word, which the set would
 // redact everywhere in the answer.
 type secretSink func(value string)
@@ -852,8 +854,8 @@ func backtickRuns(s string) int {
 // Bearer or Basic, pieces that are each a plain word are prose ("Basic
 // auth-" then "entication"). One that isn't wrapped is left to the other
 // rules. A joined credential that is token-shaped goes to sink, as the
-// token-wrapped rule hands over the values it joins, and so does a prefixed
-// token in its first piece.
+// token-wrapped rule hands over the values it joins, and so does each
+// prefixed token in any of its pieces.
 func scrubWrappedAuthSchemeCredentials(s string, sink secretSink) string {
 	ms := authSchemeCredentialPattern.FindAllStringSubmatchIndex(s, -1)
 	if ms == nil {
@@ -897,9 +899,12 @@ func scrubWrappedAuthSchemeCredentials(s string, sink secretSink) string {
 		if valueTokenShaped(trimValueEdges(cred)) {
 			sink.emit(cred)
 		}
-		// A prefixed token in the first piece goes to sink on its own, as the
-		// token-prefix rule, which no longer sees it, would hand it over.
-		sink.emit(inlineTokenValuePattern.FindString(s[lo:hi]))
+		// A prefixed token in any piece goes to sink on its own, as the
+		// token-prefix rule, which no longer sees the span, would hand it
+		// over (the pattern matches within a line only).
+		for _, tok := range inlineTokenValuePattern.FindAllString(s[lo:end], -1) {
+			sink.emit(tok)
+		}
 		last = end
 	}
 	if last == 0 {

@@ -120,3 +120,14 @@ func TestSeenSecrets_APrefixedTokenStartingAWrappedSchemeCredentialIsTracked(t *
 		t.Fatalf("the prefixed token was not tracked; tracked: %q", s.Values())
 	}
 }
+
+// A prefixed token on a continuation line of a wrapped credential after a
+// scheme word is tracked on its own, as the token-prefix rule would track it.
+func TestSeenSecrets_APrefixedTokenOnAContinuationLineIsTracked(t *testing.T) {
+	var s Seen
+	tok := "ghp_" + strings.Repeat("b", 36)
+	s.CollectToolResult(terminalResult(t, "Authorization: Bearer prefix-\n"+tok+"\nnext\n"))
+	if !s.Has(tok) {
+		t.Fatalf("the prefixed token on a continuation line was not tracked; tracked: %q", s.Values())
+	}
+}
