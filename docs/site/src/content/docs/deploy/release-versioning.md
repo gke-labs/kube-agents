@@ -157,7 +157,7 @@ jq '.packages[] | {name: .name, version: .versionInfo}' k8s-operator-<VERSION>.s
 
 ### Using the OpenVEX document
 
-Each release's notes have a **Known Issues & Security** section that summarises the OpenVEX statements for that release and links the document, or says that no statement applies. Older releases have none. A statement records that an image is `not_affected` by a vulnerability, with the justification, or `affected` with no upstream fix, with the action to take. The [security policy](https://github.com/gke-labs/kube-agents/blob/main/SECURITY.md#remediation-targets) has the remediation targets.
+Each release's notes have a **Known Issues & Security** section that summarises the OpenVEX statements for that release and links the document, or says that no statement applies. Older releases have none. A statement covers a Critical vulnerability with no upstream fix, and records that an image is `not_affected` by it, with the justification, or `affected`, with the action to take. Known Issues lists functional or operational regressions only, never CVEs. The [security policy](https://github.com/gke-labs/kube-agents/blob/main/SECURITY.md#remediation-targets) has the remediation targets.
 
 The document has a Cosign signature of its own, `kube-agents-<VERSION>.openvex.json.bundle`. Verify the document with it:
 

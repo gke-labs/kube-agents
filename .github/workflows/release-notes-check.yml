@@ -1,0 +1,51 @@
+name: Release Notes Check
+
+# Fails when a release's notes list a CVE under Known Issues (#8899). Known
+# Issues is for functional or operational regressions only; a Critical CVE with
+# no upstream fix goes in the OpenVEX statements, and others are not listed
+# (SECURITY.md, .agents/rules/third_party_cves.md). Maintainers edit Known
+# Issues after a release, so the check runs on every published or edited
+# release, and by hand for any tag.
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release tag to check, for example 0.60.0"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  known-issues:
+    name: Known Issues lists no CVE
+    if: github.repository == 'gke-labs/kube-agents'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The body is text a maintainer wrote, so it reaches the script through
+      # the environment and a file, never the shell command line.
+      - name: Read the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_BODY: ${{ github.event.release.body }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
+            printf '%s' "${EVENT_BODY}" > "${RUNNER_TEMP}/notes.md"
+          else
+            gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json body --jq .body > "${RUNNER_TEMP}/notes.md"
+          fi
+          echo "TAG=${TAG}" >> "${GITHUB_ENV}"
+
+      - name: Check Known Issues
+        run: python3 scripts/release/check_known_issues.py --body-file "${RUNNER_TEMP}/notes.md" --release "${TAG}"

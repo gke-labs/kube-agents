@@ -9,7 +9,10 @@ behind **Report a vulnerability** on the repository's
 request or discussion for it, and do not use the feedback form, which files a public issue.
 
 A report is easier to act on when it names the release or commit, the component, the steps that
-reproduce the problem, and the impact you expect.
+reproduce the problem, and the impact you expect. A vulnerability in kube-agents' own code is
+handled through Google's vulnerability process (g.co/vulnz) and published as a GitHub Security
+Advisory; one in a third-party component of an image follows
+[Remediation targets](#remediation-targets).
 [Security & IAM](https://gke-labs.github.io/kube-agents/reference/security-and-iam/) sets out what
 the agent is and is not permitted to do; a way around one of those limits is a vulnerability.
 
@@ -50,16 +53,18 @@ no backport by default.
 Dependabot waits 7 days before it proposes a new version of a dependency. A fix for a Critical or
 High vulnerability does not wait for that time: a maintainer opens the pull request for the update.
 
-| Vulnerability                | Target                                              |
-| ---------------------------- | --------------------------------------------------- |
-| Critical severity, fixable   | A release contains the fix in 7 days.               |
-| High severity, fixable       | A release contains the fix in 30 days.              |
-| Under active exploitation    | An emergency release as soon as a fix is available. |
-| No fix is available upstream | An OpenVEX statement and the release notes show it. |
+| Vulnerability              | Target                                              |
+| -------------------------- | --------------------------------------------------- |
+| Critical severity, fixable | A release contains the fix in 7 days.               |
+| High severity, fixable     | A release contains the fix in 30 days.              |
+| Under active exploitation  | An emergency release as soon as a fix is available. |
+| Critical, no fix upstream  | An OpenVEX statement and the release notes show it. |
 
-When no fix is available upstream, the maintainers assess the vulnerability. The assessment says
-that the image is not affected, with the reason, or that the image is affected, with the action to
-take until a fix is available.
+When no fix is available upstream for a Critical vulnerability, the maintainers assess it. The
+assessment says that the image is not affected, with the reason, or that the image is affected,
+with the action to take until a fix is available. A High, Medium or Low vulnerability with no
+upstream fix is not listed in the release notes or the OpenVEX document: the software bill of
+materials of each image lists its packages, and the targets above start once a fix exists.
 [`openvex_statements.json`](https://github.com/gke-labs/kube-agents/blob/main/scripts/release/openvex_statements.json)
 holds these assessments. Each assessment names the first release that it applies to. An earlier
 release, such as a patch of an older release line, does not get the statement. A release gets a
@@ -75,8 +80,9 @@ The section has:
   that says that no statement applies. The section gives no scanner counts.
 - Links to the OpenVEX document and its Cosign signature, to the software bill of materials of
   each image, and to `checksums.txt` and its Cosign signature.
-- A subsection **Known Issues**. The maintainers add a problem there when they find it after the
-  release.
+- A subsection **Known Issues**. The maintainers add a functional or operational regression there
+  when they find it after the release. It lists no CVEs: a check fails a release whose Known Issues
+  name one.
 
 A release that has a statement attaches the [OpenVEX](https://openvex.dev/) document
 `kube-agents-<VERSION>.openvex.json` and its Cosign signature
