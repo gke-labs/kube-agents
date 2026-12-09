@@ -92,6 +92,8 @@ def test_allowed_readonly_commands_pass():
         "kubectl get nodes -o wide",
         "gcloud container node-pools describe np-1 --cluster=c1 --location=us-central1",
         "gcloud compute instance-groups managed list-instances gke-mig --zone=us-central1-a",
+        "gcloud compute reservations describe res-tpu-v5p-shared --zone=us-central1-a",
+        "gcloud compute reservations list --filter=zone:us-central1-a",
     ])
 
 
@@ -107,6 +109,8 @@ def test_forbidden_write_and_auth_commands_fail():
         "gcloud billing projects describe acme-prod",
         "gcloud services enable compute.googleapis.com",
         "gcloud compute instances delete vm-1 --zone=us-central1-a",
+        "gcloud compute reservations delete res-tpu-v5p-shared --zone=us-central1-a",
+        "gcloud compute reservations update res-tpu-v5p-shared --zone=us-central1-a --vm-count=18",
         "gcloud container node-pools update np-1 --enable-autorepair --cluster=c1 --location=us-central1",
         "gcloud compute instance-groups managed recreate-instances gke-mig --instances=vm-1 --zone=us-central1-a",
         "gcloud compute instance-groups managed rolling-action restart gke-mig --zone=us-central1-a",

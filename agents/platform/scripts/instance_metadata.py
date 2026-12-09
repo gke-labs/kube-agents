@@ -59,13 +59,23 @@ RULE_METADATA_FORMAT = "gcp.instance-metadata-format"
 INSTANCE_DESCRIBE = ("compute", "instances", "describe")
 INSTANCE_LIST = ("compute", "instances", "list")
 PROJECT_INFO_DESCRIBE = ("compute", "project-info", "describe")
-# A managed instance group's allInstancesConfig.properties.metadata.
+# A managed instance group's allInstancesConfig.properties.metadata, and
+# per-instance preservedStateFromConfig/preservedStateFromPolicy metadata.
 MIG_DESCRIBE = ("compute", "instance-groups", "managed", "describe")
 MIG_LIST = ("compute", "instance-groups", "managed", "list")
+MIG_LIST_INSTANCES = ("compute", "instance-groups", "managed", "list-instances")
 # An instance template's properties.metadata: the networking audit's §2.9
 # names this read for a dead cluster's node tag.
 TEMPLATE_LIST = ("compute", "instance-templates", "list")
-METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)
+METADATA_READS = (
+    INSTANCE_DESCRIBE,
+    INSTANCE_LIST,
+    PROJECT_INFO_DESCRIBE,
+    MIG_DESCRIBE,
+    MIG_LIST,
+    MIG_LIST_INSTANCES,
+    TEMPLATE_LIST,
+)
 
 FORMAT_FLAG = "--format"
 FLATTEN_FLAG = "--flatten"
@@ -83,13 +93,16 @@ FORCED_FIELDS = (
     "name", "id", "kind", "zone", "status", "statusMessage", "machineType", "labels",
     "networkInterfaces", "creationTimestamp", "lastStartTimestamp", "lastStopTimestamp",
     "selfLink", "description", "tags", "disks", "serviceAccounts", "scheduling", "cpuPlatform",
-    "minCpuPlatform", "deletionProtection", "guestAccelerators", "hostname", "metadata.items[].key",
+    "minCpuPlatform", "deletionProtection", "guestAccelerators", "hostname",
+    "reservationAffinity", "resourceStatus", "metadata.items[].key",
     # Project.
     "quotas", "defaultServiceAccount", "defaultNetworkTier", "xpnProjectStatus",
     "commonInstanceMetadata.items[].key",
     # Managed instance group (not allInstancesConfig, which holds metadata).
     "region", "baseInstanceName", "instanceTemplate", "instanceGroup", "targetSize",
     "currentActions", "versions", "autoscaler", "updatePolicy", "namedPorts",
+    # Managed instance (not preservedStateFromConfig/Policy, which hold metadata).
+    "instance", "instanceStatus", "currentAction", "instanceHealth", "version", "lastAttempt",
     # Instance template (not properties.metadata values).
     "properties.machineType", "properties.tags", "properties.metadata.items[].key",
 )
