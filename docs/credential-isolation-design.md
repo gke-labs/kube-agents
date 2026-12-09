@@ -1070,7 +1070,17 @@ Consequences:
   the flags and `bytesWritten` (the command's own stdout bytes the cap kept)
   are the same as for any caller; the log records how many shapes were
   replaced and nothing of what they were. The shell's output is returned as
-  captured: the Hermes runtime behind it redacts tool results on its side.
+  captured: the Hermes runtime behind it redacts tool results on its side,
+  with its own redactor. Before that redactor's masking, and after its
+  exact-match scrub of registered vault values and its own join of a token
+  split over lines, the shared module's wrapped-token pass runs
+  (`AuditRedactor._redact_wrapped_tokens`, applied by
+  `deploy/docker/patches/credential_redaction.py` whenever Hermes masks). So a
+  token wrapped once past a line break goes whole there too; one wrapped
+  across three or more lines can still keep its last line (#8321). On a line
+  where a `ya29.` token runs straight into `=` or `:`, Hermes's assignment
+  pass runs before its masking too, so the token's mask can't take the
+  credential key and leave its value (#8561).
   The same redaction, on every string value and object key of the JSON
   answer, applies to these roles' MCP relay replies, their audit-report reads
   and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
@@ -1095,7 +1105,11 @@ Consequences:
   ([`fleet-audit-report-store.md`](designs/fleet-audit-report-store.md)). The
   listener checks the writer stamp's sha256 against the stored bytes before
   it answers; the broker redacts after that, passes `X-Report-Writer` on
-  unchanged, and passes a report with nothing to replace byte for byte.
+  unchanged, and passes a UTF-8 report with nothing to replace byte for byte.
+  The redaction of an MCP relay reply and of an audit-report read takes the
+  body as UTF-8 text and decodes no other encoding: a body that is not valid
+  UTF-8, or that has a zero byte, is the route's 502 with no content of the
+  body.
   What the redaction is: a guard against a credential the model reads by
   accident in output. It is not an exfiltration control against a model that
   reshapes output on purpose; the broker's read-only gates and the

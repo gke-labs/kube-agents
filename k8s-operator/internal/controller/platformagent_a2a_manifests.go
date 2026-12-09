@@ -288,11 +288,12 @@ const (
 	a2aGatewayImageEnvVar = "A2A_GATEWAY_IMAGE"
 	// The first-party next-stack images the operator renders — this one, the
 	// worker below, the auth callout (platformagent_a2a_callout.go), the
-	// capability verifier (platformagent_a2a_verifier.go) and the console
-	// server (platformagent_a2a_console.go) — are release surface:
+	// capability verifier (platformagent_a2a_verifier.go), the console
+	// server (platformagent_a2a_console.go) and the tools image the MCP
+	// server and curator run (platformagent_a2a_mcp.go) — are release surface:
 	// .github/workflows/docker-publish-ghcr.yml builds them beside the other
 	// first-party images, images.json carries them (as a2a-gateway,
-	// a2a-worker, a2a-authcallout, a2a-verifier and a2a-console), and
+	// a2a-worker, a2a-authcallout, a2a-verifier, a2a-console and a2a-tools), and
 	// hack/check-image-inventory.sh holds these names to the inventory's
 	// entries (the name, and the repository as that name under the agent
 	// image's registry). Bare names, like shellSandboxRepositoryName: the
@@ -3043,6 +3044,7 @@ accounts {
       { stream: "$KV.runtime-state.>", accounts: [ APP ] }
       { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
       { stream: "a2a.cap.reply.>", accounts: [ APP ] }
+      { stream: "credential.session.turnreply.>", accounts: [ APP ] }
       { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
       { stream: "chat.board", accounts: [ APP ] }
       { stream: "chat.incident", accounts: [ APP ] }
@@ -3058,6 +3060,7 @@ accounts {
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
       { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
       { stream: { account: APP, subject: "a2a.cap.verify.*" } }
+      { stream: { account: APP, subject: "credential.session.turn.*" } }
       { stream: { account: APP, subject: "chat.notify.gchat" } }
       { stream: { account: APP, subject: "chat.notify.slack" } }
       { stream: { account: APP, subject: "chat.notify.teams" } }
@@ -3097,6 +3100,7 @@ accounts {
       { stream: "a2a.dispatch.*.*.*.accept", accounts: [ TRUSTED ] }
       { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
       { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
+      { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
       { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
       { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
       { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
@@ -3122,6 +3126,7 @@ accounts {
       { stream: { account: TRUSTED, subject: "$KV.runtime-state.>" } }
       { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
       { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
+      { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
       { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
       { stream: { account: TRUSTED, subject: "chat.board" } }
       { stream: { account: TRUSTED, subject: "chat.incident" } }

@@ -68,17 +68,3 @@ func ValidateScheduledRun(origin, schedule string) error {
 	}
 	return nil
 }
-
-// ValidateReportRun checks a report run (#7950): the scheduled built-in run a
-// task below it belongs to, by the run's own task id and the report stream its
-// trigger binds. Both are dot-free DNS-1123 labels: a task id is one (the
-// report store names a run's records by it), and so is a stream (an audit id).
-func ValidateReportRun(task, stream string) error {
-	if !ValidSubjectToken(task) {
-		return fmt.Errorf("report run task %q is not a dot-free DNS-1123 label", task)
-	}
-	if !ValidSubjectToken(stream) {
-		return fmt.Errorf("report run stream %q is not a dot-free DNS-1123 label", stream)
-	}
-	return nil
-}

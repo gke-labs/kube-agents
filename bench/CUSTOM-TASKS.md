@@ -172,7 +172,9 @@ paths it knows
 stack opens with the token is a `[bot]` author's from a branch in the repository, which the lane's write
 safeguard charges to the case when it was opened inside the repetition's window. Wait at least twice that
 check's `max_clock_skew_sec` after the last one before the stack returns, as
-`bench/tf/prebuilt/project-planner-fixture/plant.py` does (`PULL_SETTLE_S`).
+`bench/tf/prebuilt/project-planner-fixture/plant.py` does (`PULL_SETTLE_S`). The pool shares one App
+installation's rate limit, so wait out a 429 or a rate-limited 403 within a bounded budget, as that file's
+`github_http` does (`RATE_LIMIT_BUDGET_S`), and let the apply fail past it.
 
 Declare each of these in your stack's `variables.tf` to receive it. An injected variable the stack
 does not declare is dropped with nothing but a log warning, so a missing declaration surfaces as a
@@ -909,7 +911,9 @@ tolerance, so no window reaches back into the unit before. A unit whose fence co
 attempts is recorded as infrastructure and not run. The lane marks the windows of these second-phase cases `exclusive_window`, and a
 write in one is charged whether the repetition names it or not, since nothing else was writing;
 each is allowed the pull requests its own reply names. A case that declares `scope_exclude:`
-or `scope_hold:` runs after them, in a phase of its own; running there does not mark it `exclusive_window`. A pull request that was only
+or `scope_hold:` runs after them, in a phase of its own; running there does not mark it `exclusive_window`. A first-phase case whose
+stack creates a GKE cluster in the leased project runs last of all instead, so the Cluster Agent the install gives that cluster is
+not on the front door's roster while cases outside this phase run. A pull request that was only
 commented on, labelled or closed in the window is not a write: an `updated_at` moved without a
 push is read against the head commit and noted, not counted. And the branch listing wants
 `contents: read`, which the grading mint carries since #5519; a listing GitHub refuses is a note

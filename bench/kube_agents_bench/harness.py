@@ -204,7 +204,7 @@ from devops_bench.agents.result import empty_tokens
 
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench import slack_transport as slack
-from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
+from kube_agents_bench import a2a_door, board, burst_reads, card_wake, chat_shape, delegating_profile, fleet, gateway_restart, github_writes, gitops, idle_reply, model_time, planted_report, profile_hook, pushed_report, session_cap, session_trajectory, stop_hook, transcript, worker_trajectory
 from kube_agents_bench.gateway_silence import is_intentional_silence_response
 from kube_agents_bench.parsing import (
     DELEGATION_TOOL,
@@ -432,6 +432,13 @@ _QUESTION_SECTION = "Question from delegated task {tid}:\n{text}"
 # chunk reopens it with a bare fence), and a pipe table's delimiter row, which
 # with its header row heads the next chunk of a table cut across posts.
 _ASK_MARK = "❓ "
+#: The working note a profile task's worker publishes while its children run
+#: (worker-adapter childwait.go, waitingNote), as the relay posts it: the
+#: status-note prefix (relay.go, applyStatus) and "waiting on N delegated
+#: task(s)". Only that note: the relay prefixes every non-final status text
+#: the same way, a steer refusal included, and an answer may open with the
+#: same emoji.
+_WAITING_NOTE = re.compile(re.escape(slack.STATUS_NOTE_PREFIX) + r"waiting on \d+ delegated tasks?")
 _CHUNK_FENCE = "```"
 _CHUNK_FENCE_CLOSE = "\n```"
 _TABLE_DELIMITER_ROW = re.compile(r"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
@@ -1566,14 +1573,19 @@ def _append_delivered(
     _append_final(result, all_sections)
 
 
-def _session_child_sections(fold: inject.Fold) -> list[str]:
-    """The delegated-task sections of a session-routed turn (:func:`_session_child_fold`)."""
-    return _session_child_fold(fold)[0]
+def _session_child_sections(fold: inject.Fold, *, profile: bool = False) -> list[str]:
+    """The delegated-task sections of a session-routed or profile-addressed
+    turn (:func:`_session_child_fold`)."""
+    return _session_child_fold(fold, profile=profile)[0]
 
 
-def _session_child_fold(fold: inject.Fold, *, cards_found: bool = False) -> tuple[list[str], set[int]]:
-    """The delegated-task sections of a session-routed turn, from its children (#8119),
-    and the posts each was read from.
+def _session_child_fold(
+    fold: inject.Fold, *, cards_found: bool = False, profile: bool = False
+) -> tuple[list[str], set[int]]:
+    """The delegated-task sections of a session-routed or profile-addressed
+    turn, from its children (#8119, #7904), and the positions of the posts to
+    take out of its text: each folded child's, and a profile task's working
+    notes.
 
     On the session front door a turn delegates through the gateway's child
     tasks, not Kanban cards, so :func:`_append_delivered` finds nothing of
@@ -1619,12 +1631,24 @@ def _session_child_fold(fold: inject.Fold, *, cards_found: bool = False) -> tupl
     A child's text the door cut to its bound ends in "…" and never matches,
     so that child is left out (a known gap: its answer was over any check's
     length anyway).
+
+    A turn addressed to a profile (``profile``, a ``[bench:profile ...]``
+    case) delegates through child tasks on either front door, so its
+    children are folded the same way on the platform door too (#7904). Its
+    working notes are lifted with them: while its children run, a profile
+    task's worker says it is waiting, and the relay posts that as a note
+    (:data:`_WAITING_NOTE`). The note is progress, not the answer, and left in
+    the text it would read as the answer still waiting. It is lifted even
+    when no child's text was shown, so the turn's text is its own answer
+    alone. Any other status note (a steer refusal) stays.
     """
-    if fold.route != inject.ROUTE_SESSION or not fold.children:
+    if not fold.children or (fold.route != inject.ROUTE_SESSION and not profile):
         return [], set()
     posts = fold.shown_posts
     sections: list[str] = []
     lifted: set[int] = set()
+    if profile:
+        lifted.update(i for i, post in enumerate(posts) if _WAITING_NOTE.fullmatch(post.strip()))
     for child in fold.children:
         if child.question and (run := _posted_run(posts, _ASK_MARK + child.question, lifted)):
             sections.append(_QUESTION_SECTION.format(tid=child.task_id, text=child.question))
@@ -3483,6 +3507,55 @@ def _plant_on_inject_door(
     return root
 
 
+#: How long a kept report may take to arrive after the opening turn ends: the
+#: card it filed may still be running when the turn answers. The gateway's
+#: default delegation timeout.
+_KEPT_REPORT_WAIT_SECONDS = 1800
+#: The prefix the gateway puts on an inject conversation's key (``injectKeyPrefix``
+#: in ``a2a/gateway/inject.go``): the session key a session pod is annotated with.
+_INJECT_KEY_PREFIX = "inject:"
+#: The opening turn's message-id suffix, so it never shares the reply's id.
+_OPENING_SUFFIX = "-opening"
+_KEPT_REPORT_POLL_SECONDS = 5
+#: How long the inject door may take to answer after the restart.
+_DOOR_BACK_WAIT_SECONDS = 120
+#: The worker's log line when it put the gateway's report ahead of a reply
+#: (``withPushedReport`` in ``a2a/worker-adapter/adapter.go``).
+_REPORT_ATTACHED_LOG = "pushed report attached from the gateway's relay"
+
+
+def _kubectl_in_namespace(args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    """``kubectl <args>`` in the agent's namespace and context (:data:`gateway_restart.Kubectl`)."""
+    cmd = ["kubectl", *args, "-n", os.environ.get("AGENT_NAMESPACE", _DEFAULT_AGENT_NAMESPACE)]
+    context = os.environ.get("AGENT_CLUSTER_CONTEXT")
+    if context:
+        cmd.extend(["--context", context])
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _read_conversation(base_url: str, token: str, conversation: str, respawn: Callable[..., None]) -> dict[str, Any]:
+    """One read of ``conversation``'s whole transcript through the inject door,
+    with a standby's 503 retried through a respawned tunnel."""
+    url = base_url + inject.CONVERSATIONS_PATH + urllib.parse.quote(conversation, safe="") + "?after=0&wait=0"
+    return _transport_retrying(
+        lambda: inject._request(url, inject.SUBMIT_TIMEOUT_SECONDS, token), what="the conversation read", respawn=respawn
+    )
+
+
+def _last_kept_report(body: dict[str, Any]) -> tuple[str, str] | None:
+    """The root and text of the newest report the gateway kept on the
+    conversation (an entry marked ``report`` and ``kept`` with a ``replyTo``), or ``None``."""
+    for entry in reversed(body.get("entries") or []):
+        if (
+            isinstance(entry, dict)
+            and entry.get(inject.ENTRY_REPORT_FIELD) is True
+            and entry.get("kept") is True
+            and entry.get(inject.ENTRY_REPLY_TO_FIELD)
+        ):
+            return str(entry[inject.ENTRY_REPLY_TO_FIELD]), str(entry.get("text") or "")
+    return None
+
+
 class _InjectPlantTransport:
     """The inject door as a :class:`planted_report.PlantTransport`: the plant
     goes to the door's eval-only route, and the reply is the conversation's
@@ -3491,12 +3564,123 @@ class _InjectPlantTransport:
 
     name = TRANSPORT_INJECT
 
-    def __init__(self, harness: KubeAgentsHarness, run_id: str, case_id: str, repetition: str) -> None:
+    def __init__(
+        self,
+        harness: KubeAgentsHarness,
+        run_id: str,
+        case_id: str,
+        repetition: str,
+        *,
+        kubectl: gateway_restart.Kubectl | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._harness = harness
         self._identity = (run_id, case_id, repetition)
+        self._kubectl = kubectl or _kubectl_in_namespace
+        self._sleep = sleep
+        self._clock = clock
         # The conversation's A2A contextId, from the reply's read, for the
         # card cleanup after the run (KubeAgentsHarness._clean_session_cards).
         self.context_id = ""
+        # From the opening turn (kept_report): the conversation key as the door
+        # answered it (``inject:``-prefixed, the session pods' session-key
+        # annotation), and the session pod the door said ran it ("" for none).
+        self._door_conversation = ""
+        self._opening_pod: str | None = None
+
+    def _follow_up(self, conversation: str, reply_to: str, suffix: str = "") -> _InjectFollowUp:
+        run_id, case_id, repetition = self._identity
+        return _InjectFollowUp(
+            conversation=conversation,
+            run_id=run_id,
+            case_id=case_id,
+            repetition=repetition,
+            suffix=suffix,
+            reply_to=reply_to,
+            opening=True,
+        )
+
+    def kept_report(self, conversation: str, opening: str) -> tuple[str, str]:
+        """Send ``opening`` as the conversation's first turn, then read the
+        conversation until the gateway keeps a relayed report on it (the entry
+        the door marks ``kept``) and return its root and text."""
+        # Its own message id: the door answers a repeated id from the first
+        # submission, so a reply sharing it would be folded as the opening.
+        result = self._harness._execute_inject(
+            opening, follow_up=self._follow_up(conversation, "", suffix=_OPENING_SUFFIX)
+        )
+        self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
+        if result.metadata.get("infra_failure") is not None:
+            raise planted_report.PlantUnavailable(f"the opening failed: {result.metadata['infra_failure']}")
+        self._door_conversation = str(result.metadata.get("conversation") or "")
+        if "session_pod" in result.metadata:
+            self._opening_pod = "" if result.metadata["session_pod"] is None else str(result.metadata["session_pod"])
+        base_url, token, respawn = _inject_door_access()
+        deadline = self._clock() + _KEPT_REPORT_WAIT_SECONDS
+        while True:
+            try:
+                body = _read_conversation(base_url, token, conversation, respawn)
+            except inject.InjectUnavailable as exc:
+                raise planted_report.PlantUnavailable(f"the conversation could not be read for its kept report: {exc}") from exc
+            kept = _last_kept_report(body)
+            if kept is not None:
+                return kept
+            if self._clock() >= deadline:
+                raise planted_report.PlantUnavailable(
+                    f"no kept report arrived on {conversation} within {_KEPT_REPORT_WAIT_SECONDS}s of the opening"
+                )
+            self._sleep(_KEPT_REPORT_POLL_SECONDS)
+
+    def restart_gateway(self, conversation: str) -> dict[str, Any]:
+        """Roll the gateway (:func:`gateway_restart.restart`), reopen the tunnel
+        to the new Lease holder, and read ``conversation`` until the door answers."""
+        agent_service = os.environ.get("AGENT_SERVICE_NAME", _DEFAULT_AGENT_SERVICE_NAME)
+        deployment = agent_service + _GATEWAY_LEASE_SUFFIX
+        lease = os.environ.get("AGENT_GATEWAY_LEASE") or deployment
+        try:
+            restarted = gateway_restart.restart(self._kubectl, deployment, lease, sleep=self._sleep, clock=self._clock)
+        except gateway_restart.RestartFailed as exc:
+            raise planted_report.PlantUnavailable(str(exc)) from exc
+        base_url, token, respawn = _inject_door_access()
+        deadline = self._clock() + _DOOR_BACK_WAIT_SECONDS
+        while True:
+            try:
+                respawn(reset=True)
+                _read_conversation(base_url, token, conversation, respawn)
+                break
+            except (RuntimeError, inject.InjectUnavailable) as exc:
+                if self._clock() >= deadline:
+                    raise planted_report.PlantUnavailable(
+                        f"the inject door did not answer within {_DOOR_BACK_WAIT_SECONDS}s of the restart: {exc}"
+                    ) from exc
+                self._sleep(_KEPT_REPORT_POLL_SECONDS)
+        return restarted
+
+    def session_pod(self, conversation: str) -> str:
+        """A session pod that ran or runs ``conversation``: the one the door said
+        ran the opening (which covers a claimed warm pod, whose claim lives only
+        in the gateway's KV), else a live pod annotated with the conversation's
+        key as the door spells it (``inject:``-prefixed)."""
+        if self._opening_pod:
+            return self._opening_pod
+        key = self._door_conversation or _INJECT_KEY_PREFIX + conversation
+        pod = _session_pod_of(key)
+        if pod is None:
+            raise planted_report.PlantUnavailable(f"the session pods for {key} could not be read")
+        return pod
+
+    def report_attached(self, turn: planted_report.PlantedTurn) -> bool | None:
+        pod = _turn_session_pod(turn.result, turn.conversation)
+        if not pod:
+            return None
+        logs = _kubectl_read(
+            ["logs", pod, "-c", session_trajectory.WORKER_CONTAINER], f"session pod {pod}'s worker log"
+        )
+        if logs is None:
+            return None
+        # The reply's own line: the worker logs the task it framed the report for.
+        return any(_REPORT_ATTACHED_LOG in line and turn.task_id in line for line in logs.splitlines())
 
     def plant_report(self, conversation: str, text: str) -> str:
         base_url, token, respawn = _inject_door_access()
@@ -3510,19 +3694,7 @@ class _InjectPlantTransport:
         return _plant_on_inject_door(base_url, token, conversation, text, respawn)
 
     def reply(self, conversation: str, text: str, reply_to: str) -> planted_report.PlantedTurn:
-        run_id, case_id, repetition = self._identity
-        result = self._harness._execute_inject(
-            text,
-            follow_up=_InjectFollowUp(
-                conversation=conversation,
-                run_id=run_id,
-                case_id=case_id,
-                repetition=repetition,
-                suffix="",
-                reply_to=reply_to,
-                opening=True,
-            ),
-        )
+        result = self._harness._execute_inject(text, follow_up=self._follow_up(conversation, reply_to))
         self.context_id = self.context_id or str(result.metadata.get("context_id") or "")
         if result.metadata.get("infra_failure") is not None:
             raise planted_report.PlantUnavailable(str(result.metadata["infra_failure"]))
@@ -6705,7 +6877,9 @@ class KubeAgentsHarness(AgentHarness):
             # executor), falls through to the wait below.
             # A session-routed turn delegates through child tasks, which the
             # door's chain read lists; their sections are folded from that,
-            # only where the room showed them (#8119). The session itself
+            # only where the room showed them (#8119). So does a turn addressed
+            # to a profile, on either door, whose working notes are lifted too
+            # (#7904). The session itself
             # files no card, but a child addressed to the platform agent can:
             # it files its cards and ends its turn on an acknowledgement, the
             # session answers that the work is still running, and its task
@@ -6720,16 +6894,20 @@ class KubeAgentsHarness(AgentHarness):
             # went to profiles can have filed none, and the store is not read
             # for it. A door older than the list reports no child, and the
             # turn falls through.
-            folds: list[list[str]] = []
+            # Whether each fold changed the turn's text: a section, or a
+            # lifted working note with no section (#7904).
+            folds: list[bool] = []
 
             def _fold_children(cards_found: bool) -> None:
-                sections, lifted = _session_child_fold(exchange.fold, cards_found=cards_found)
-                if sections:
+                sections, lifted = _session_child_fold(
+                    exchange.fold, cards_found=cards_found, profile=target is not None
+                )
+                if sections or lifted:
                     posts = exchange.fold.shown_posts
                     result.output = _fold_sections(_lift_posts(result.output, posts, lifted), sections)
                     final = str(result.metadata.get("final_message") or "")
                     result.metadata["final_message"] = _fold_sections(_lift_posts(final, posts, lifted), sections)
-                folds.append(sections)
+                folds.append(bool(sections or lifted))
 
             context_id = exchange.probe.context_id if exchange.probe else ""
             session_id = board.api_session_id(context_id) if context_id else ""

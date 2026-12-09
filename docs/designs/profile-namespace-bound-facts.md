@@ -205,8 +205,9 @@ checked in the code and what was not. Nothing here is a proposal.
 ## The grant, the scope and the mint
 
 - A scope is a sequence of kind and name segments. It is well-formed when it is not empty, has
-  an even count of segments and has no empty segment. The verifier checks no kind and no
-  count.
+  an even count of segments and has no empty segment. The well-formed rule checks no kind and
+  no count. For `profile.run` the verifier reads two kinds: a grant with the scope
+  `project/<id>`, and a scope with a `namespace/<n>` pair after its first pair.
 - The scope of a cluster target has six segments: `project/<p>/location/<l>/cluster/<c>`. The
   gateway and the dispatcher each build it. The gateway's delegation code reads a scope as a
   cluster scope only with exactly six segments.
@@ -230,9 +231,11 @@ checked in the code and what was not. Nothing here is a proposal.
   stream, whose allowance is 64.
 - A parameter of an AgentProfile has a name and a `required` flag only. A parameter's value has
   no `/`, no comma and no space.
-- No code reads a namespace of a target cluster as a task's target or as a part of a grant's
-  scope. The scope of a task with no target is `namespace/<the install's namespace>`, with the
-  kind `namespace` as its first segment.
+- No code gives a task a namespace of a target cluster as its target, and no code mints a
+  grant with one in its scope. The capability verifier reads one in the scope of an ask: for
+  `profile.run` it admits a scope with a `namespace/<n>` pair after its first pair only under a
+  grant with exactly that scope. The scope of a task with no target is
+  `namespace/<the install's namespace>`, with the kind `namespace` as its first segment.
 - An interactive profile runs as a warm pool for each tier, and a pod of the pool takes one task
   after the other. The dispatch spec says that each path that a task can write is reset between
   two tasks, or the container restarts. The reset itself was not checked in the code.
@@ -462,3 +465,5 @@ minter and both verifiers for the credential form; which clients other than `kub
 strict field validation; what an informer does after a delete of its CRD; the
 128 KiB limit on a running pod; each other design document for a scope below the cluster; a
 running install.
+The build read the code for the item of the LiteLLM key later; the second item of
+[Answers of the build](profile-namespace-bound.md#answers-of-the-build) has what it found.

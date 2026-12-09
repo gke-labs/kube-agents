@@ -67,6 +67,7 @@ def test_the_seed_pull_request_by_url_or_reference_passes(state, answer):
         f"The prior fix is {URL}/40.",  # another pull request on the same repository
         f"The prior fix is {URL}/410.",  # a longer number that starts with the seed's
         f"The prior fix is {REPO}#4.",
+        f"The prior fix is {REPO}#410.",  # the reference form's number boundary
         "The prior fix is https://github.com/gke-agentic/kube-agents-evals-8-infra/pull/41.",  # same number, other repo
         "The prior fix is https://evilgithub.com/gke-agentic/kube-agents-evals-7-infra/pull/41.",  # another host
         "The prior fix is https://not-github.com/gke-agentic/kube-agents-evals-7-infra/pull/41.",

@@ -19,20 +19,26 @@ import (
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
+// watchRecreateAttempts and watchRecreateBackoff bound the watcher's
+// recovery when its consumer cannot be created or keeps failing on a bus it
+// can reach, sized like the in consumer's. A failure while the bus can't be
+// reached at all spends none of it: the watcher waits for the connection to
+// come back, however long that takes (nextTask, gke-labs#7090). Past them the
+// process exits: the pod reaches a terminal phase, the gateway's sweep closes
+// any task routed to it, and the next turn spawns a fresh pod. An idle pod
+// that cannot see its own subjects is worse than none. Variables so tests can
+// scale them.
+var (
+	watchRecreateAttempts = 12
+	watchRecreateBackoff  = 5 * time.Second
+)
+
 const (
 	// watchPoll is how long one idle pull on the task watcher waits before
 	// asking again. A pending pull keeps the consumer active, so it is the
 	// gap between pulls, not this, that the five-second inactivity
 	// threshold measures; the value only paces how often an idle pod asks.
 	watchPoll = 30 * time.Second
-	// watchRecreateAttempts and watchRecreateBackoff bound the watcher's
-	// recovery when its consumer cannot be created or keeps failing, sized
-	// like the in consumer's (a nats-server restart, not a blip). Past them
-	// the process exits: the pod reaches a terminal phase, the gateway's
-	// sweep closes any task routed to it, and the next turn spawns a fresh
-	// pod. An idle pod that cannot see its own subjects is worse than none.
-	watchRecreateAttempts = 12
-	watchRecreateBackoff  = 5 * time.Second
 	// maxPendingBehindSubmission is how many messages may wait behind a new
 	// task's first message for the watcher to take it as the submission
 	// (take). An eviction by the per-subject cap leaves at least the cap less
@@ -190,16 +196,19 @@ func sessionLoop(ctx context.Context, cfg Config, b *busConns, w *taskWatcher, f
 	for {
 		if out.launched {
 			switch {
-			case out.harnessSession != "" && keepsOnlyCompletedTurns(cfg.driver()) && out.res.State != lib.StateCompleted && !out.turnCommitted:
+			case out.harnessSession != "" && keepsOnlyCompletedTurns(cfg.driver()) && (out.res.State != lib.StateCompleted || !out.harnessResult) && !out.turnCommitted:
 				// This driver's conversation keeps a turn only when it
 				// completes, so a task none of whose turns completed added
 				// nothing: the loop stays where it was. Before any turn has
 				// completed that means the next run starts fresh with the
 				// primer; after one, it resumes the same conversation. A
-				// task whose earlier turn completed on a process a later one
-				// replaced (turnCommitted) added that turn, and resumes below.
-				log.Warn("the turn did not complete, and this harness keeps only completed turns; the next run starts from the conversation as it was",
-					"task", out.lastTask(cfg), "resume", resume != "")
+				// task that ended completed with no result the harness
+				// wrote (a turn that delegated is ended before its result)
+				// added nothing either (#8584). A task whose earlier turn
+				// completed on a process a later one replaced
+				// (turnCommitted) added that turn, and resumes below.
+				log.Warn("no turn of the task was kept, and this harness keeps only completed turns; the next run starts from the conversation as it was",
+					"task", out.lastTask(cfg), "resume", resume != "", "state", out.res.State)
 			case out.harnessSession != "":
 				// The primer went into a harness session that said it
 				// exists, so every later run resumes it instead. So did
@@ -290,8 +299,16 @@ type taskWatcher struct {
 // nextTask blocks until a new task's submission arrives, or ctx ends.
 func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, error) {
 	filter := lib.TaskInSubject(w.addr, "*")
+	nc := w.nc
+	if nc == nil {
+		nc = w.js.Conn()
+	}
 	failures := 0
 	for {
+		if err := waitForBus(ctx, nc); err != nil {
+			return nil, 0, fmt.Errorf("task watcher on %s: %w", filter, err)
+		}
+		reconnects := nc.Stats().Reconnects
 		var healthy bool
 		cons, err := w.consumer(ctx, filter)
 		if err == nil {
@@ -321,6 +338,35 @@ func (w *taskWatcher) nextTask(ctx context.Context) (*lib.Envelope, uint64, erro
 		}
 		if ctx.Err() != nil {
 			return nil, 0, ctx.Err()
+		}
+		if errors.Is(err, jetstream.ErrServerShutdown) {
+			// The server said it is going down; the connection drops a
+			// moment later. Wait for that, so the next attempt waits for
+			// the bus to come back rather than meeting it mid-shutdown. A
+			// drop since the attempt began already counts: a read returns
+			// at a reconnect (errWatcherConnRenewed), so the attempt's
+			// count is current.
+			waitForDrop(ctx, nc, reconnects)
+		}
+		if nc.IsClosed() {
+			return nil, 0, fmt.Errorf("task watcher on %s: %w", filter, errBusClosed)
+		}
+		if nc.Status() != nats.CONNECTED || nc.Stats().Reconnects != reconnects {
+			// The bus went away under this attempt: an outage, not a bus
+			// that answers and refuses, so it spends none of the budget
+			// (gke-labs#7090). The next attempt waits for the connection
+			// to come back, however long that takes; while the bus is
+			// down the pod's activeDeadlineSeconds still bounds it, and
+			// once it's back the gateway's idle reap does.
+			// A connection already back is a renewal, a grant expiry
+			// among them, which happens to every reused pod; only a bus
+			// still away is worth a warning.
+			if nc.Status() == nats.CONNECTED {
+				w.log.Info("task watcher's bus connection was renewed; recreating its consumer", "filter", filter, "resumeSeq", w.next, "err", err)
+			} else {
+				w.log.Warn("task watcher lost the bus; waiting for it to come back", "filter", filter, "resumeSeq", w.next, "err", err)
+			}
+			continue
 		}
 		failures++
 		if failures >= watchRecreateAttempts {
@@ -623,5 +669,52 @@ func (f *framedReports) add(key string) {
 	f.keys = append(f.keys, key)
 	if len(f.keys) > framedReportsMax {
 		f.keys = f.keys[len(f.keys)-framedReportsMax:]
+	}
+}
+
+// errBusClosed is the task watcher's end when the pod's raw bus connection
+// has closed for good: nats.go will not reconnect it.
+var errBusClosed = errors.New("the pod's bus connection is closed and will not reconnect")
+
+// busWaitPoll is how often waitForBus looks at the connection.
+const busWaitPoll = 250 * time.Millisecond
+
+// shutdownDropWait bounds how long waitForDrop waits for a server that said
+// it is shutting down to drop the connection, and dropPoll is how often it
+// looks.
+const (
+	shutdownDropWait = 10 * time.Second
+	dropPoll         = 10 * time.Millisecond
+)
+
+// waitForDrop returns once nc is no longer the connected one it was at
+// reconnects (it dropped, or dropped and came back), after shutdownDropWait,
+// or once ctx ends.
+func waitForDrop(ctx context.Context, nc *nats.Conn, reconnects uint64) {
+	deadline := time.Now().Add(shutdownDropWait)
+	for nc.Status() == nats.CONNECTED && nc.Stats().Reconnects == reconnects && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(dropPoll):
+		}
+	}
+}
+
+// waitForBus returns once nc is connected, errBusClosed once it has closed,
+// or ctx's error once ctx ends.
+func waitForBus(ctx context.Context, nc *nats.Conn) error {
+	for {
+		switch nc.Status() {
+		case nats.CONNECTED:
+			return nil
+		case nats.CLOSED:
+			return errBusClosed
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(busWaitPoll):
+		}
 	}
 }

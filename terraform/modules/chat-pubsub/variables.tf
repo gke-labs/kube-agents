@@ -44,8 +44,15 @@ variable "manage" {
   nullable    = false
 }
 
+variable "read_project_number" {
+  description = "Whether the module reads project_id's number itself, with a data \"google_project\" of its own, to name the Workspace Add-ons service agent it grants publish on the topic. Set it false and pass project_number when the module has a depends_on, as full-install does: a module-level depends_on defers every data source in the module while a target has a planned change, which leaves the grant's member unknown and, member being ForceNew, replaces the grant while Google Chat keeps publishing to the topic. It decides whether the read exists, so give it a literal or a plain variable, never a value derived from a data source: `terraform import` leaves a data source it has not read unknown, and a count that turns on an unknown value fails every import."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
 variable "project_number" {
-  description = "project_id's number, from which the module derives the Workspace Add-ons service agent it grants publish on the topic. Empty (the default) makes the module read it with a data \"google_project\" of its own. A caller that gives the module a depends_on should pass it from a read outside that depends_on, as full-install does: a module-level depends_on defers every data source in the module while a target has a planned change, which leaves the grant's member unknown and, member being ForceNew, replaces the grant while Google Chat keeps publishing to the topic. The value has to be known at plan time; one that is not (a project created in the same apply) cannot decide whether the module reads the number itself, so leave it empty there. Unused when manage is false."
+  description = "project_id's number, used when read_project_number is false and required then; ignored otherwise and when manage is false. Pass it from a read outside the module's depends_on (read_project_number says why)."
   type        = string
   default     = ""
   nullable    = false
