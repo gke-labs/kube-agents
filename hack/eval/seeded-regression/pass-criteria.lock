@@ -1,0 +1,4 @@
+file: pass-criteria.md (version 2)
+sha256: 0005b66cd37b265c72c1c7b6b8e78a7dfdeb3692d21e2b05c985788345faa0b3
+locked_at_utc: 2026-12-09T01:46:00Z
+adopted: all nine fixes in pass-criteria-review.md, non-inferiority pass rule (Talha, via planner)
