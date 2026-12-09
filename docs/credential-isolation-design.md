@@ -1069,7 +1069,21 @@ Consequences:
   broker appends. The exit code,
   the flags and `bytesWritten` (the command's own stdout bytes the cap kept)
   are the same as for any caller; the log records how many shapes were
-  replaced and nothing of what they were. The shell's output is returned as
+  replaced and nothing of what they were. In the exec reply, a stream that
+  holds a NUL character gets the note `EXEC_OUTPUT_WITHHELD` in the place of
+  the command's output when a credential shape shows in a copy of the stream
+  without its NUL characters (`_withheld_exec_stream`). A NUL character
+  counts in three forms (`EXEC_OUTPUT_NUL_FORMS`): the character, the JSON
+  escape `\u0000` and the YAML escape `\0`; no other escape is read. The cut
+  is carried to its place in the copy, and an escape the cut left short at
+  the end of the stream goes from the copy too. A line break with its indent
+  directly before the escape `\0` counts in the copy as one space
+  (`EXEC_OUTPUT_FOLD`). A `[credential-proxy]` line
+  after the cut stays behind the note, and the copy's shapes are in the
+  logged count. A stream in whose copy no shape shows keeps its NUL
+  characters and is redacted as any other; a stream of plain text with a
+  shape and one of the two escapes in it is the note, not the text with the
+  shape replaced. The shell's output is returned as
   captured: the Hermes runtime behind it redacts tool results on its side,
   with its own redactor. Before that redactor's masking, and after its
   exact-match scrub of registered vault values and its own join of a token

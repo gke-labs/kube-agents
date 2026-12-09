@@ -2983,6 +2983,15 @@ Mutation(
         "printed it",
     ),
     Mutation(
+        "C1-broker-exec-output-nul-characters-kept-in-the-read",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not EXEC_OUTPUT_NUL_FORMS.search(text):\n", "    if True:\n"),
+        "test_C1_the_exec_reply_sends_a_profile_or_session_caller_no_credential_shape_among_nul_characters",
+        "skip the second read of a profile or session caller's exec stream "
+        "with NUL characters to save a pass over binary output, where the "
+        "reply reads such a stream once more without them",
+    ),
+    Mutation(
         "C1-broker-mcp-reply-unredacted",
         "agents/platform/scripts/credential_proxy.py",
         ("    if role not in roles or not body:\n",
