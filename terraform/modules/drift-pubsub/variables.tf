@@ -31,26 +31,25 @@ variable "source_projects" {
   }
 }
 
+variable "read_project_numbers" {
+  description = "Whether the module reads the project numbers it derives each Logging service agent from itself, project_id's and each source project's, with data \"google_project\" reads of its own. Set it false and pass project_number and source_project_numbers when the module has a depends_on, as full-install does: a module-level depends_on defers every data source in the module while a target has a planned change, which leaves each publish grant's member unknown and, member being ForceNew, replaces the grant while its sink stays live. It decides how many reads exist, so give it a literal or a plain variable, never a value derived from a data source: `terraform import` leaves a data source it has not read unknown, and a count or for_each that turns on an unknown value fails every import."
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
 variable "project_number" {
-  description = "project_id's number, from which the module derives the Logging service agent its publish grant names. Empty (the default) makes the module read it with a data \"google_project\" of its own. A caller that gives the module a depends_on should pass it from a read outside that depends_on, as full-install does: a module-level depends_on defers every data source in the module while a target has a planned change, which leaves the grant's member unknown and, member being ForceNew, replaces the grant while the sink stays live. The value has to be known at plan time; one that is not (a project created in the same apply) cannot decide whether the module reads the number itself, so leave it empty there."
+  description = "project_id's number, used when read_project_numbers is false and required then; ignored otherwise. Pass it from a read outside the module's depends_on (read_project_numbers says why)."
   type        = string
   default     = ""
   nullable    = false
 }
 
 variable "source_project_numbers" {
-  description = "Per source project, keyed by its project ID, the project's number: project_number for a project in source_projects, for the same reason. A project in source_projects with no entry here has its number read inside the module; a key naming a project outside source_projects is ignored. The keys have to be known at plan time. Leave a project out, rather than giving it an empty value, to have the module read its number."
+  description = "Per source project, keyed by its project ID, the project's number: what project_number is for project_id, used when read_project_numbers is false, and then required for every project in source_projects. Ignored otherwise; a key naming a project outside source_projects is ignored too."
   type        = map(string)
   default     = {}
   nullable    = false
-
-  # Unlike project_number, an empty value cannot mean "read it here": the keys
-  # decide which projects the module reads, and filtering on the values would
-  # make that set unknown whenever a value is.
-  validation {
-    condition     = alltrue([for number in values(var.source_project_numbers) : number != ""])
-    error_message = "source_project_numbers must not hold an empty value; leave the project out to have the module read its number."
-  }
 }
 
 variable "source_sink_writer_identity_overrides" {
