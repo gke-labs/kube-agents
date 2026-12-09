@@ -1439,3 +1439,45 @@ func waitDetached(t *testing.T, mark string) {
 	}
 	t.Fatal("the harness's child never left its process group")
 }
+
+// An abandoned task's held tail stays unpublished when its stream ends: the
+// dispatcher writes its terminal, and nothing of the task goes out after the
+// abandon.
+func TestAnAbandonedTaskPublishesNoHeldTail(t *testing.T) {
+	url := startServer(t)
+	d := newFakeDispatcher(t, url)
+	harness := stub(t, `
+echo '{"type":"init","session":"pw-tail","model":"m"}'
+read first || exit 1
+echo '{"type":"text","text":"Checking the pods.\n[ne"}'
+sleep 30
+`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startProfileWorker(t, ctx, profileWorkerConfig(t, url, harness), false)
+
+	const task = "task-abandon-tail"
+	c := testClient(t, url)
+	d.offer(task, profileSubmission(t, task, "long job", nil), 5)
+	d.nextAccept(5 * time.Second)
+	d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
+	waitState(t, c, pwProfile, task, lib.StateWorking)
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(artifactText(foldTask(t, c, pwProfile, task), lib.ArtifactProgress), "Checking the pods.") {
+		if time.Now().After(deadline) {
+			t.Fatal("the prose ahead of the held tail never reached progress")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	d.send(lib.DispatchMessage{Type: lib.DispatchAbandon, TaskID: task, Reason: "lease-expired - test"})
+	// The abandon stops the harness; the pod is free again once its stream
+	// has ended and the task is let go.
+	drainLeases(d, task, 3*time.Second)
+	d.offer("task-next", profileSubmission(t, "task-next", "next", nil), 2)
+	if a := d.nextAccept(10 * time.Second); a.TaskID != "task-next" || !a.Accepted {
+		t.Fatalf("an offer after the abandon = %+v, want an accept", a)
+	}
+	if got := artifactText(foldTask(t, c, pwProfile, task), lib.ArtifactProgress); strings.Contains(got, "[ne") {
+		t.Errorf("progress %q carries an abandoned task's held tail", got)
+	}
+}

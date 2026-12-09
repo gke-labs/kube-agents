@@ -197,6 +197,10 @@ func TestHeldStepTail(t *testing.T) {
 		"Up.\n\n[next: a] b":               {"Up.\n\n[next: a] b", ""},
 		"Up.\n\n[next: a] [b":              {"Up.\n\n[next: a] [b", ""},
 		"Up. [next":                        {"Up. [next", ""},
+		"Up.\n[next: a]\n[":                {"Up.\n", "[next: a]\n["},
+		"Up.\n[next: a]\n\n[next: b":       {"Up.\n", "[next: a]\n\n[next: b"},
+		"Up.\n[next: a]\n[next: b]\n":      {"Up.\n", "[next: a]\n[next: b]\n"},
+		"Up.\n\n[next: a]\r\n[ne":          {"Up.\n\n", "[next: a]\r\n[ne"},
 		"Up.\n":                            {"Up.\n", ""},
 		"Up.":                              {"Up.", ""},
 		"":                                 {"", ""},
@@ -208,6 +212,36 @@ func TestHeldStepTail(t *testing.T) {
 		if head+tail != in {
 			t.Errorf("heldStepTail(%q) loses text: %q + %q", in, head, tail)
 		}
+	}
+}
+
+// A step line held above an open one stays with it: the head would drop it
+// at its end (visibleText), and the next piece can still show it isn't the
+// answer's last line. Progress joined from the two pieces keeps both lines.
+func TestHeldStepTailKeepsAStepLineAboveTheHeldLine(t *testing.T) {
+	var progress string
+	tail := ""
+	for _, piece := range []string{"Up.\n[next: a]\n[", "next: b]\nMore."} {
+		var head string
+		head, tail = heldStepTail(tail + piece)
+		progress += visibleText(head)
+	}
+	progress += visibleText(tail)
+	if want := "Up.\n[next: a]\n[next: b]\nMore."; progress != want {
+		t.Errorf("progress %q, want %q", progress, want)
+	}
+}
+
+// An open line longer than heldStepTailMax goes out as text, so a line that
+// never closes is not joined and rescanned on every delta.
+func TestHeldStepTailReleasesALongOpenLine(t *testing.T) {
+	short := "Up.\n[next: " + strings.Repeat("x", heldStepTailMax-len("[next: "))
+	if head, tail := heldStepTail(short); head != "Up.\n" || tail != short[len("Up.\n"):] {
+		t.Errorf("an open line of %d bytes: (%q, %d-byte tail), want it held", heldStepTailMax, head, len(tail))
+	}
+	long := short + "x"
+	if head, tail := heldStepTail(long); head != long || tail != "" {
+		t.Errorf("an open line of %d bytes: %d-byte tail, want none", heldStepTailMax+1, len(tail))
 	}
 }
 

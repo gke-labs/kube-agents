@@ -709,17 +709,52 @@ func heldStepTail(text string) (string, string) {
 	body := strings.TrimRightFunc(text, isPySpace)
 	cut := strings.LastIndexByte(body, '\n') + 1
 	if body[cut:] != "" && stepShaped(body[cut:]) {
+		cut = stepLinesAbove(text, cut)
 		return text[:cut], text[cut:]
 	}
 	cut = strings.LastIndexByte(text, '\n') + 1
+	if len(text)-cut > heldStepTailMax {
+		return text, ""
+	}
 	last := strings.ToLower(strings.TrimLeftFunc(text[cut:], isPySpace))
 	if last == "" {
 		return text, ""
 	}
 	if strings.HasPrefix(stepLineOpen, last) || (strings.HasPrefix(last, stepLineOpen) && bracketsOpen(last)) {
+		cut = stepLinesAbove(text, cut)
 		return text[:cut], text[cut:]
 	}
 	return text, ""
+}
+
+// heldStepTailMax is the longest open line heldStepTail holds, in bytes. A
+// step line the presenter takes has a label of at most buttonTextMax runes,
+// so this leaves room for a longer one that still comes off as a step, and
+// it bounds the rescan of a line that never closes: the caller joins the
+// tail to each new piece and scans it again, so an unbounded tail made a run
+// of small deltas cost time quadratic in the line's length. A longer open
+// line goes out as text.
+const heldStepTailMax = 1024
+
+// stepLinesAbove moves cut, the start of a held line, back over any whole
+// step lines and blank lines directly above it, so they're held with it.
+// Left in the head, a step line at its end comes off when the head is
+// published (visibleText), and it's lost from progress if the held line
+// then turns out not to end the answer. Blank lines move with it only when
+// a step line is above them.
+func stepLinesAbove(text string, cut int) int {
+	for at := cut; at > 0; {
+		start := strings.LastIndexByte(text[:at-1], '\n') + 1
+		line := text[start : at-1]
+		switch {
+		case stepShaped(line):
+			cut = start
+		case strings.TrimFunc(line, isPySpace) != "":
+			return cut
+		}
+		at = start
+	}
+	return cut
 }
 
 // bracketsOpen is whether line, read left to right, has its first "[" still
