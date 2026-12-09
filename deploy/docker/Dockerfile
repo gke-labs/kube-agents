@@ -335,8 +335,8 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # directory survives under /opt/hermes or /root, or if either built file is
 # missing. mcp-remote's own tree is built in mcp-remote-builder and copied into
 # agent-base. agent-base's installs write no cache back (uv runs with
-# --no-cache), and the last RUN of `platform` and of `credential-proxy` fails the
-# build if /root/.cache or /root/.npm is there again.
+# --no-cache), and the last RUN of `platform` fails the build if /root/.cache or
+# /root/.npm is there again.
 FROM hermes-upstream AS hermes-cleaned
 ARG DEBIAN_SNAPSHOT
 ARG DEBIAN_SNAPSHOT_URL
@@ -3299,19 +3299,23 @@ ARG GH_SHA256_ARM64=8951c515bd53f48b5b98803441d88673651beac96cebbc07a04c33118671
 # install, so both take the newest version the base's sources (trixie,
 # trixie-updates and trixie-security) offer when the layer is built.
 # `upgrade` installs no new package, so it says nothing about an update that
-# needs one and leaves it out: the two commands after it fail the build if a
-# package is on hold or kept back, as hermes-cleaned does.
+# needs one and leaves it out: the commands after it fail the build if a
+# package is on hold or kept back, as hermes-cleaned does. The simulation is
+# captured first, so that one which fails stops the RUN and is not read as
+# "nothing kept back".
 #
-# The layer reads the live archive, not the DEBIAN_SNAPSHOT day. The date is
-# named in the first command only so that a build which reuses layers from a
-# cache runs this one again when the date moves: the edit that takes newer
-# security fixes into the agent image takes them into this image too.
+# The layer reads the live archive, not the DEBIAN_SNAPSHOT day. The ARG is
+# declared so that a build which reuses layers from a cache runs this one
+# again when the date moves: the edit that takes newer security fixes into
+# the agent image takes them into this image too. The first command only
+# puts the date in the build log.
 ARG DEBIAN_SNAPSHOT
 RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSHOT (${DEBIAN_SNAPSHOT}) moves" && \
     apt-get update && \
     apt-get upgrade -y --no-install-recommends && \
     test -z "$(apt-mark showhold)" && \
-    if apt-get -s dist-upgrade | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi && \
+    simulated="$(apt-get -s dist-upgrade)" && \
+    if printf '%s\n' "${simulated}" | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi && \
     apt-get install -y --no-install-recommends \
       curl \
       git \

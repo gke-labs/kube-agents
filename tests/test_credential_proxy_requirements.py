@@ -592,7 +592,8 @@ APT_UPGRADE_STEP = "apt-get upgrade -y --no-install-recommends" + STEP_END
 # guard that prints and does not exit holds nothing.
 HOLD_CHECK = 'test -z "$(apt-mark showhold)"' + STEP_END
 KEPT_BACK_CHECK = (
-    "if apt-get -s dist-upgrade | grep -q '^Inst'; "
+    'simulated="$(apt-get -s dist-upgrade)"' + STEP_END + "    "
+    "if printf '%s\\n' \"${simulated}\" | grep -q '^Inst'; "
     'then echo "the upgrade kept a package back" >&2; exit 1; fi' + STEP_END
 )
 KEPT_BACK_EXIT = "exit 1; "
@@ -600,6 +601,8 @@ SNAPSHOT_ARG = "DEBIAN_SNAPSHOT"
 SNAPSHOT_REFERENCE = "${" + SNAPSHOT_ARG + "}"
 NOT_FOUND = -1
 LAST_COMMAND = "mkdir -p /etc/envoy"
+# The update before the RUN's second install, of the Google Cloud CLI.
+SECOND_UPDATE = "apt-get update && apt-get install"
 
 
 def _apt_layer_problems(stage: str) -> list[str]:
@@ -644,14 +647,28 @@ class DebianUpgradeTest(unittest.TestCase):
             APT_UPGRADE_STEP + "    " + HOLD_CHECK + "    " + KEPT_BACK_CHECK
         )
         self.assertIn(guarded_upgrade, stage)
-        moved_to_the_end = stage.replace(guarded_upgrade + "    ", "").replace(
+        without_upgrade = stage.replace(guarded_upgrade + "    ", "")
+        moved_to_the_end = without_upgrade.replace(
             LAST_COMMAND, guarded_upgrade + "    " + LAST_COMMAND
         )
+        # After the first install, written with its options first, and before
+        # the second: only a search that reads `apt-get -y install` as an
+        # install sees that the upgrade is late.
+        self.assertIn(SECOND_UPDATE, without_upgrade)
+        moved_between_the_installs = without_upgrade.replace(
+            APT_INSTALL + " -y", "apt-get -y install", 1
+        ).replace(SECOND_UPDATE, guarded_upgrade + "    " + SECOND_UPDATE)
         broken = {
             "no upgrade": stage.replace(APT_UPGRADE, "apt-get check"),
             "upgrade after install": moved_to_the_end,
-            "upgrade after a first install with its options first": moved_to_the_end.replace(
-                APT_INSTALL + " -y", "apt-get -y install", 1
+            "upgrade after a first install with its options first": moved_between_the_installs,
+            "upgrade before the update": stage.replace(
+                APT_UPDATE + STEP_END + "    " + APT_UPGRADE_STEP,
+                APT_UPGRADE_STEP + "    " + APT_UPDATE + STEP_END,
+            ),
+            "hold check after the kept-back check": stage.replace(
+                HOLD_CHECK + "    " + KEPT_BACK_CHECK,
+                KEPT_BACK_CHECK + "    " + HOLD_CHECK,
             ),
             "upgrade that cannot fail the RUN": stage.replace(
                 APT_UPGRADE_STEP, "{ apt-get upgrade -y || true; }" + STEP_END
