@@ -1374,15 +1374,22 @@ def active_task_names(repo_root: pathlib.Path = REPO_ROOT) -> set[str]:
 
 
 def nightly_task_names(repo_root: pathlib.Path = REPO_ROOT) -> set[str]:
-    """Case names the nightly runs: the presubmit file plus hack/eval/nightly-cases.txt.
+    """Case names the nightly runs: the presubmit file plus hack/eval/nightly-cases.txt,
+    plus hack/eval/fleet-audit-lane-cases.txt when the tree has it.
 
     EVAL_TIER=nightly appends the nightly file to the presubmit one in
     hack/ci-eval-pr.sh, so the nightly matrix is the presubmit's superset by
-    construction.
+    construction. The fleet-audit lane's cases run on the nightly's main-c
+    shard (#7832), on no other roster, so they are nightly cases too; a tree
+    without the file (a test fixture) has none.
     """
-    return active_task_names(repo_root) | _case_file_names(
+    names = active_task_names(repo_root) | _case_file_names(
         repo_root / "hack" / "eval" / "nightly-cases.txt"
     )
+    lane = repo_root / "hack" / "eval" / "fleet-audit-lane-cases.txt"
+    if lane.exists():
+        names |= _case_file_names(lane)
+    return names
 
 
 def coverage(repo_root: pathlib.Path = REPO_ROOT) -> dict:

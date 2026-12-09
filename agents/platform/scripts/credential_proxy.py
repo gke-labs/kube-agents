@@ -1108,6 +1108,36 @@ API_RELAY_RESOURCE_LOG_SUFFIX = " resource={}"
 # names the same resource, which the check held to the route's grammar, and it
 # carries no audit mapping: the audit fields stay identifiers and outcomes.
 API_RELAY_BODY_CHECKED_LOG = "api body checked request_id=%s rule=%s resource=%s"
+# The one coding a `Content-Encoding` header can name that leaves the body as
+# the upstream wrote it. The relay sends no `Accept-Encoding` header and
+# decodes no body, so an answer in another coding is one it did not ask for.
+API_RELAY_IDENTITY_CODING = "identity"
+# The verdict line and the answer of the Cloud API relay for such an answer
+# with a body, for a caller of REDACTED_OUTPUT_ROLES: a 502 with the code of a
+# body that a projection cannot read. The line has identifiers and outcomes.
+API_RELAY_REPLY_CODED_LOG = "api reply coded request_id=%s host=%s rule=%s status=%d"
+API_RELAY_REPLY_CODED_MESSAGE = "the upstream answered with a content coding, which the relay does not ask for"
+API_RELAY_REPLY_CODED_CODE = "UPSTREAM_UNEXPECTED"
+# The MCP relay's refusal for a reply with a body in a content coding, for a
+# caller of REDACTED_OUTPUT_ROLES.
+MCP_RELAY_REPLY_CODED = (
+    "UPSTREAM_CONTENT_CODING",
+    "the upstream answered in a content coding, which the relay does not ask for",
+)
+# The MCP relay's refusal for a reply that `redact_reply_body` cannot process:
+# the code of its other replies that the relay cannot read, and a line of its
+# own with the exception type, never its message.
+MCP_RELAY_REPLY_UNREADABLE = ("UPSTREAM_UNREADABLE", "the upstream reply could not be read")
+MCP_RELAY_REPLY_UNREADABLE_LOG = "mcp reply unreadable request_id=%s type=%s"
+# The audit-report routes' lines for a redacted answer, and their refusal for
+# an answer that `redact_reply_body` cannot process: a 502 with no content of
+# the store, and a line with the exception type, never its message.
+AUDIT_REPORT_READ_REDACTED_LOG = "audit-report read redacted shapes=%d"
+AUDIT_REPORT_DECLARED_REDACTED_LOG = "audit-report declared redacted shapes=%d"
+AUDIT_REPORT_UNREADABLE_LOG = "audit-report answer unreadable type=%s"
+AUDIT_REPORT_UNREADABLE_OUTCOME = "unreadable"
+AUDIT_REPORT_UNREADABLE_CODE = "AUDIT_REPORT_UNREADABLE"
+AUDIT_REPORT_UNREADABLE_MESSAGE = "the report could not be read for this caller"
 # The line of a read that the profile check refused (profile_api_relay_refusal),
 # and the status word of its answer. The audit mapping carries `blocked` and
 # the rule, as on the policy's own refusal.
@@ -9785,6 +9815,19 @@ class ApiRelayResponse:
     # or the family's own); `body` is then empty, because a truncated JSON page is
     # worse than no page.
     over_cap: bool = False
+    # The codings that the answer's `Content-Encoding` header names
+    # (`named_content_coding`), "" for none: `body` is then in that coding,
+    # because the relay decodes nothing.
+    content_coding: str = ""
+
+
+def named_content_coding(header: str) -> str:
+    """The codings a `Content-Encoding` header names, lower-cased and comma-joined; "" for none.
+
+    An empty header and `identity` name no coding: the body is as the upstream wrote it.
+    """
+    codings = (part.strip().lower() for part in header.split(","))
+    return ",".join(coding for coding in codings if coding and coding != API_RELAY_IDENTITY_CODING)
 
 
 class ApiRelayConnectTimeout(OSError):
@@ -9956,7 +9999,10 @@ class GoogleApiRelay:
                 # Only the chunked path raises this on its own.
                 raise http.client.IncompleteRead(b"".join(chunks), response.length)
             return ApiRelayResponse(
-                response.status, response.getheader("Content-Type", ""), b"".join(chunks)
+                response.status,
+                response.getheader("Content-Type", ""),
+                b"".join(chunks),
+                content_coding=named_content_coding(response.getheader("Content-Encoding", "")),
             )
         finally:
             connection.close()
@@ -19735,7 +19781,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         read under the own-stream rule, is checked against can't be read); the
         store must be configured (else 503); a PUT body must fit AUDIT_REPORT_MAX_BYTES (else
         413). Only then is anything sent to the listener, whose status and body
-        come back. Nothing is relayed on any refusal.
+        come back. Nothing is relayed on any refusal. A read's body goes back
+        redacted for REDACTED_REPORT_READ_ROLES; one that `redact_reply_body`
+        cannot process is the broker's own 502 (`_redacted_report`).
         """
         method, path = self.command, self.path
         # A caller's own writer header, in any case, is never the stamp: it is
@@ -19886,9 +19934,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # tool output, and the a2a-reports relay posts to chat
             # (REDACTED_REPORT_READ_ROLES); the writer stamp still names who
             # wrote the stored one.
-            payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
-            if redacted:
-                LOGGER.info("audit-report read redacted shapes=%d", redacted)
+            payload = self._redacted_report(payload, role, AUDIT_REPORT_READ_REDACTED_LOG)
+            if payload is None:
+                return
         self._log_audit_report(status, "relayed")
         self._write_audit_report_answer(status, payload, answered_writer)
 
@@ -19950,7 +19998,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         task says reaches it, and a body is refused (400). A record the store
         already holds is answered as it is and not searched again. A search
         that fails writes nothing, so the run's `finish` finds no record and
-        withholds every declarable posture. The answer is the stored record.
+        withholds every declarable posture. The answer is the stored record,
+        redacted as a read is (`_redacted_report`).
         """
         body = self._read_audit_report_body()
         if body is None:
@@ -20039,11 +20088,33 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
 
     def _answer_declared_intent(self, status: int, payload: bytes, role: Any, outcome: str) -> None:
         # Redacted as a read is: the record carries note excerpts.
-        payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
-        if redacted:
-            LOGGER.info("audit-report declared redacted shapes=%d", redacted)
+        payload = self._redacted_report(payload, role, AUDIT_REPORT_DECLARED_REDACTED_LOG)
+        if payload is None:
+            return
         self._log_audit_report(status, outcome)
         self._write_audit_report_answer(status, payload)
+
+    def _redacted_report(self, payload: bytes, role: Any, redacted_log: str) -> bytes | None:
+        """`payload` as a caller of REDACTED_REPORT_READ_ROLES receives it, or None once a 502 is answered.
+
+        A payload that `redact_reply_body` cannot process is answered 502 with
+        no content of the store, as the routes' other refusals are: the
+        outcome on the route's line, never a body.
+        """
+        try:
+            payload, redacted = redact_reply_body(payload, role, REDACTED_REPORT_READ_ROLES)
+        except Exception as exc:  # noqa: BLE001 - every failure is the one answer
+            # The type alone: the message can carry text of the report.
+            LOGGER.warning(AUDIT_REPORT_UNREADABLE_LOG, type(exc).__name__)
+            self._log_audit_report(HTTPStatus.BAD_GATEWAY, AUDIT_REPORT_UNREADABLE_OUTCOME)
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": AUDIT_REPORT_UNREADABLE_MESSAGE, "code": AUDIT_REPORT_UNREADABLE_CODE},
+            )
+            return None
+        if redacted:
+            LOGGER.info(redacted_log, redacted)
+        return payload
 
     def _read_audit_report_body(self) -> bytes | None:
         """A PUT's body, whole and within AUDIT_REPORT_MAX_BYTES, or None once answered."""
@@ -21282,6 +21353,28 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return
+        if (
+            upstream.content_coding
+            and upstream.body
+            and principal is not None
+            and principal.role in REDACTED_OUTPUT_ROLES
+        ):
+            # The relay asks the upstream for no content coding and decodes
+            # none. For the callers whose model reads the answer, an answer
+            # with a body in a coding is answered 502 rather than relayed.
+            LOGGER.warning(
+                API_RELAY_REPLY_CODED_LOG,
+                request_id,
+                host,
+                decision.rule_id,
+                upstream.status,
+                extra=audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms),
+            )
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": API_RELAY_REPLY_CODED_MESSAGE, "code": API_RELAY_REPLY_CODED_CODE},
+            )
+            return
         projection = api_policy.response_projection(decision.rule_id)
         if projection is not None and HTTPStatus.OK <= upstream.status < HTTPStatus.MULTIPLE_CHOICES:
             # The route hands back only what its projection keeps (the GKE cluster
@@ -21620,6 +21713,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 "UPSTREAM_NOT_JSON",
                 "the upstream answered with something other than one JSON message",
             )
+        elif (
+            upstream.body
+            and upstream.content_coding
+            and principal is not None
+            and principal.role in REDACTED_OUTPUT_ROLES
+        ):
+            # The relay asks the upstream for no content coding and decodes
+            # none. For the callers whose model reads the reply, a reply with
+            # a body in a coding is refused rather than relayed.
+            refused = MCP_RELAY_REPLY_CODED
         reply_body = upstream.body
         if (
             refused is None
@@ -21655,6 +21758,17 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         reply_body = filtered
             except scope_exclude.ExcludedCluster:
                 refused = ("UPSTREAM_UNREADABLE", "the install's scope file can't be read, so the listing isn't relayed")
+        redacted = 0
+        if refused is None:
+            # A profile caller's reply loses its credential shapes here
+            # (REDACTED_OUTPUT_ROLES); the log carries the count alone. A reply
+            # that the function cannot process is refused, not relayed.
+            try:
+                reply_body, redacted = redact_reply_body(reply_body, principal.role if principal else None)
+            except Exception as exc:  # noqa: BLE001 - every failure is the one answer
+                # The type alone: the message can carry text of the reply.
+                LOGGER.warning(MCP_RELAY_REPLY_UNREADABLE_LOG, request_id, type(exc).__name__)
+                refused = MCP_RELAY_REPLY_UNREADABLE
         if refused is not None:
             code, reason = refused
             LOGGER.warning(
@@ -21666,9 +21780,6 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             )
             self._json(HTTPStatus.BAD_GATEWAY, {"error": reason, "code": code})
             return
-        # A profile caller's reply loses its credential shapes here
-        # (REDACTED_OUTPUT_ROLES); the log carries the count alone.
-        reply_body, redacted = redact_reply_body(reply_body, principal.role if principal else None)
         if redacted:
             LOGGER.info("mcp reply redacted request_id=%s shapes=%d", request_id, redacted)
         LOGGER.info(
