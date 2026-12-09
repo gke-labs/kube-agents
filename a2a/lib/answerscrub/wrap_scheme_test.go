@@ -87,6 +87,11 @@ func TestScrubRedactsACredentialWrappedAfterASchemeWord(t *testing.T) {
 			want: "Authorization`: Bearer [redacted]\nnext line",
 		},
 		{
+			name: "a plain first piece and a token after it, after Bearer",
+			in:   "Use Bearer prefix-\nSyNTh3t1cT0k3nV4lue0\nnext line",
+			want: "Use Bearer [redacted]\nnext line",
+		},
+		{
 			name: "the last line closed by a bracket",
 			in:   "(Bearer SYNTHETIC-SCHEME-WRAP-\n00-NOT-A-TOKEN)\nok",
 			want: "(Bearer [redacted])\nok",
@@ -116,6 +121,8 @@ func TestSchemeWordCredentialKeepsALineThatIsNotItsRest(t *testing.T) {
 		{"a word wrapped after a scheme word", "Ask for a Token re-\nnewal\nnext\n", "Ask for a Token re-\nnewal\nnext\n"},
 		// After Bearer or Basic, pieces that are each a plain word are prose.
 		{"Basic, then a word broken at its hyphen", "Use Basic auth-\nentication\n", "Use Basic auth-\nentication\n"},
+		// Only when every piece is a plain word is it prose: a plain first
+		// piece and a token after it is a credential, and its later line goes.
 		{"Bearer, then two words", "Use Bearer tokens-\nonly\n", "Use Bearer tokens-\nonly\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -170,5 +177,15 @@ func TestSeenSecrets_APrefixedTokenOnAContinuationLineIsTracked(t *testing.T) {
 	s.CollectToolResult(terminalResult(t, "Authorization: Bearer prefix-\n"+tok+"\nnext\n"))
 	if !s.Has(tok) {
 		t.Fatalf("the prefixed token on a continuation line was not tracked; tracked: %q", s.Values())
+	}
+}
+
+// A joined value that is not token-shaped is not tracked: the seen set
+// redacts what it tracks wherever a later answer repeats it.
+func TestSeenSecrets_AJoinedValueThatIsNotTokenShapedIsNotTracked(t *testing.T) {
+	var s Seen
+	s.CollectToolResult(terminalResult(t, "Authorization: Bearer abcdefgh-\nijklmnop\nnext\n"))
+	if s.Has("abcdefgh-ijklmnop") {
+		t.Fatalf("a joined value that is not token-shaped was tracked; tracked: %q", s.Values())
 	}
 }
