@@ -1344,12 +1344,14 @@ func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *htt
 		// path (indexProjectRepoLocked) accepts this label.
 		return resp.StatusCode, nil, brokerSnapshotResponse{}, errProjectSnapshot
 	}
-	if expectProject && !isProject && (resp.StatusCode == http.StatusOK || strings.TrimSpace(parsed.Role) != "") {
+	if expectProject && !isProject {
 		// The curator's project_repos lists this repository but the broker
-		// served it unlabelled: the two lists disagree, so nothing is indexed
-		// as project. Only an archive-carrying answer is labelled; a
-		// too-large or path-not-found answer carries no role, and the
-		// narrowed request that follows it is checked here in turn.
+		// answered it unlabelled: the two lists disagree, so nothing is
+		// indexed as project. The broker labels every answer it gives a
+		// project repository once its role is known, the too-large and
+		// path-not-found refusals included, so an unlabelled refusal is a
+		// repository the broker doesn't list as project, and is not indexed
+		// as an empty one.
 		return resp.StatusCode, nil, brokerSnapshotResponse{}, errNotProjectSnapshot
 	}
 	return resp.StatusCode, rawResp, parsed, nil
