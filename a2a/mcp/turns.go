@@ -1916,9 +1916,10 @@ type TurnOutcome struct {
 	// ChainPending: a streamed turn whose root delegated settled on
 	// delegationFollowGrace with no answer from its chain (chainAnswered)
 	// and no result frame for its root heard, as when the child waits
-	// queued at the dispatcher. The root's own result is only its
-	// delegation step; the chain's answer comes later, as the root's
-	// result frame, which poll_events returns.
+	// queued at the dispatcher; or settled with no answer in view because
+	// its watch closed or a followed task is too large to read. The
+	// root's own result is only its delegation step; the chain's answer
+	// comes later, as the root's result frame, which poll_events returns.
 	ChainPending bool
 	// ChainResult is the root's result frame, when it was kept by the
 	// time a turn that reached the grace read the conversation's buffer:
@@ -2141,6 +2142,9 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 		}
 	}
 
+	if chainSettled && st.watch == nil && out.ChainPending {
+		b.pendingWithoutWatch(st.token, &out)
+	}
 	if chainSettled && st.watch != nil {
 		gatherBudget := reportGatherBudget
 		if wait > 0 && wait < gatherBudget {
@@ -2208,10 +2212,10 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 	st.lastReportedActs = nextActs
 
 	if !stillRunning {
-		// The settled turn returns its answer, unless its chain is still
-		// to answer or this re-read did not follow it: then the root's
-		// result frame is the answer poll_events still owes.
-		if !out.ChainPending && !out.Unfollowed {
+		// Only a turn that returned its chain's answer marks its root
+		// answered; otherwise the root's result frame is the answer
+		// poll_events still owes.
+		if turnAnswered(out, st.rootResultHeardLocked()) {
 			b.events.MarkAnswered(root.TaskID)
 		}
 		if st.token != "" && !st.superseded.Load() {
@@ -2376,6 +2380,10 @@ func (b *NATSBus) pollTurnStepSnapshotLocked(ctx context.Context, convs *Convers
 			st.settledDelegationsAt = time.Now()
 		}
 		if time.Since(st.settledDelegationsAt) >= delegationSettle {
+			// Ended with no answer in view (the watch closed, or a
+			// followed task is unreadable): the chain may still answer,
+			// as the root's result frame, so the turn settles pending.
+			out.ChainPending = !chainAnswered(out) && !st.rootResultHeardLocked()
 			return out, true, waitedAny, nil
 		}
 	} else {
@@ -2383,6 +2391,37 @@ func (b *NATSBus) pollTurnStepSnapshotLocked(ctx context.Context, convs *Convers
 		st.settledDelegationsAt = time.Time{}
 	}
 	return out, false, waitedAny, nil
+}
+
+// turnAnswered reports whether a settled streamed turn returned its whole
+// answer: a finished root that delegated nothing, or a delegated chain that
+// answered (chainAnswered), whose root's result frame was heard, or whose
+// result was in hand (ChainResult).
+func turnAnswered(out TurnOutcome, rootResultHeard bool) bool {
+	if out.Task == nil || !out.Task.Final {
+		return false
+	}
+	return !delegated(out.Task) || chainAnswered(out) || rootResultHeard || out.ChainResult != nil
+}
+
+// pendingWithoutWatch finishes a pending settle that has no watch to
+// gather with: a root result this server kept is the answer after all;
+// otherwise the turn points at poll_events from the buffer's cursor, which
+// any later result comes after.
+func (b *NATSBus) pendingWithoutWatch(token string, out *TurnOutcome) {
+	page, _ := b.events.snapshot(token)
+	out.ReportCursor = page.Cursor
+	for _, f := range page.Frames {
+		if f.Kind == frameKindResult && f.TaskID == out.Root.TaskID {
+			r := f
+			out.ChainResult = &r
+		}
+	}
+	if out.ChainResult != nil {
+		out.ChainPending = false
+		return
+	}
+	out.ReportsEnd = reportsChainUnanswered
 }
 
 // rootResultHeardLocked reports whether the state's watch heard the
