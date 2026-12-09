@@ -80,6 +80,47 @@ func (d *Dispatcher) noteWaiting(hk holdKey, queued time.Time, why string) {
 	d.waiting[hk] = w
 }
 
+// Slot holders by kind and side, as overCapReport names them (#8864).
+const (
+	holdingInteractive      = "interactive"
+	holdingUnattended       = "unattended"
+	holdingChildInteractive = "child of an interactive chain"
+	holdingChildUnattended  = "child of an unattended chain"
+)
+
+// overCapReport is, for the over-cap stalled durables, the cap each one's
+// waiting submissions were last refused by (reserve's names: profile
+// concurrency, install ceiling, or the free slots reserved for other kinds),
+// and the tasks holding slots, counted by kind and side.
+func (d *Dispatcher) overCapReport(durables []string) (map[string]string, map[string]int) {
+	stalled := make(map[string]bool, len(durables))
+	for _, durable := range durables {
+		stalled[durable] = true
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	caps := map[string]string{}
+	for _, w := range d.waiting {
+		if stalled[w.durable] && w.why != "" && w.why != ReasonNoWorker && w.why != waitHandOffFailed && w.why != waitBreaker {
+			caps[w.durable] = w.why
+		}
+	}
+	held := map[string]int{}
+	for _, h := range d.active {
+		switch {
+		case h.kind == lib.SubmitKindChild && h.unattendedChain:
+			held[holdingChildUnattended]++
+		case h.kind == lib.SubmitKindChild:
+			held[holdingChildInteractive]++
+		case h.unattended:
+			held[holdingUnattended]++
+		default:
+			held[holdingInteractive]++
+		}
+	}
+	return caps, held
+}
+
 // offeringWaiting is a reserved submission's waiting entry as its offer
 // round starts. Waiting over a cap ends there: the slot is taken. Waiting
 // for a worker doesn't, nor waiting on a hand-off that keeps failing: until a
@@ -174,8 +215,12 @@ func (d *Dispatcher) logHealth() {
 		}
 	}
 	if len(overCap) > 0 {
-		d.log.Warn("admission stalled: submissions waiting over a cap with no admission; a cross-chain cycle holds until the parents' deadlines",
-			"durables", overCap, "stallAfter", d.cfg.StallAfter)
+		// Which cap holds each, and what holds the slots: the operator reads
+		// whether one chain is holding them while it works, or something is
+		// stuck. Nothing here detects a cycle, so the line doesn't claim one.
+		caps, held := d.overCapReport(overCap)
+		d.log.Warn("admission stalled: submissions waiting over a cap with no admission; the tasks holding the slots must end first",
+			"durables", overCap, "caps", caps, "holding", held, "stallAfter", d.cfg.StallAfter)
 	}
 	if len(noWorker) > 0 {
 		d.log.Warn("admission stalled: no ready worker took a submission; check the pool's pods",

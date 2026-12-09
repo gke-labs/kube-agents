@@ -55,7 +55,7 @@ const (
 	// triggerRequesterBackend and triggerRequesterVerifiedBy are the
 	// requester stamp's backend and how the source was verified: the
 	// callout bound the subject to an unattended source's ServiceAccount.
-	triggerRequesterBackend    = "trigger"
+	triggerRequesterBackend    = capability.TriggerRequesterBackend
 	triggerRequesterVerifiedBy = "unattended-ksa"
 	// triggerAudienceKind is the audience kind of a trigger's task: no
 	// conversation reads it as it runs.
