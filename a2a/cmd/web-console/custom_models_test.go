@@ -23,6 +23,8 @@ func TestValidateEndpointURL_SSRFProtection(t *testing.T) {
 		"http://metadata.google.internal/computeMetadata/v1",
 		"http://user:pass@10.0.0.5:8000/v1",
 		"http://0.0.0.0:8000/v1",
+		"http://10.0.0.5:8000/v1?foo=bar",
+		"http://10.0.0.5:8000/v1#frag",
 	}
 	for _, raw := range blocked {
 		if _, _, err := validateEndpointURL(raw); err == nil {
@@ -290,6 +292,61 @@ func TestHandleModelsCustom_RegisterStoresKeyInSecretAndNeverEchoes(t *testing.T
 	}
 	if len(resp.CustomModels) != 1 || !resp.CustomModels[0].HasAPIKey {
 		t.Errorf("unexpected CustomModels: %+v", resp.CustomModels)
+	}
+}
+
+func TestHandleModelsCustom_FailsClosedOnMissingKubeOrGetError(t *testing.T) {
+	vllm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"pong"}}]}`))
+	}))
+	defer vllm.Close()
+
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = "http"
+		clone.URL.Host = strings.TrimPrefix(vllm.URL, "http://")
+		return http.DefaultTransport.RoundTrip(clone)
+	})
+
+	// 1. s.kube == nil must return 503 on non-dry-run save.
+	sNoKube := newServer(config{})
+	sNoKube.customEndpointClient = &http.Client{Transport: rt}
+	body := `{"model_id":"gemma-4-26b","api_base":"http://10.20.0.5:8000/v1","switch_active":true}`
+	req := httptest.NewRequest(http.MethodPost, "/api/models/custom", strings.NewReader(body))
+	req.Host = "localhost:8080"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(consoleHeader, consoleHeaderValue)
+	rec := httptest.NewRecorder()
+	sNoKube.routes().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing kube status = %d, want 503", rec.Code)
+	}
+
+	// 2. Transient K8s GET failure must abort with 500 without patching Secret or PlatformAgent.
+	patched := false
+	k8sErr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPatch {
+			patched = true
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer k8sErr.Close()
+
+	sErr := newServer(config{PodNamespace: "kube-agents", PlatformAgentName: "platform-agent"})
+	sErr.kube = &kubeClient{base: k8sErr.URL, token: "sa-token", client: k8sErr.Client()}
+	sErr.customEndpointClient = &http.Client{Transport: rt}
+	req2 := httptest.NewRequest(http.MethodPost, "/api/models/custom", strings.NewReader(`{"model_id":"gemma-4-26b","api_base":"http://10.20.0.5:8000/v1","api_key":"k","switch_active":true}`))
+	req2.Host = "localhost:8080"
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set(consoleHeader, consoleHeaderValue)
+	rec2 := httptest.NewRecorder()
+	sErr.routes().ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusInternalServerError {
+		t.Fatalf("K8s GET error status = %d, want 500", rec2.Code)
+	}
+	if patched {
+		t.Fatal("must not patch Secret or PlatformAgent when existing custom models GET fails")
 	}
 }
 

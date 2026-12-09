@@ -346,3 +346,155 @@ func TestReconcileLiteLLMActiveModel_NoOpWithoutAnnotationsOrLiteLLM(t *testing.
 		t.Fatalf("missing litellm reconcile error = %v", err)
 	}
 }
+
+func TestReconcileLiteLLMActiveModel_StandaloneReasoningLevelAndDynamicRestore(t *testing.T) {
+	ns := "kube-agents"
+	dep, cm := makeTestLiteLLMObjects(ns)
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "platform-agent",
+			Namespace: ns,
+			Annotations: map[string]string{
+				reasoningLevelAnnotation: "high",
+			},
+		},
+	}
+	r, _ := newTestLiteLLMReconciler(t, dep, cm, agent)
+
+	if err := r.reconcileLiteLLMActiveModel(context.Background(), agent); err != nil {
+		t.Fatalf("standalone reasoning level reconcile error = %v", err)
+	}
+	gotCM := &corev1.ConfigMap{}
+	_ = r.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: litellmConfigMapName}, gotCM)
+	var parsed map[string]any
+	_ = yaml.Unmarshal([]byte(gotCM.Data[litellmConfigKey]), &parsed)
+	byName := map[string]map[string]any{}
+	for _, item := range parsed[yamlKeyModelList].([]any) {
+		m := item.(map[string]any)
+		byName[m[yamlKeyModelName].(string)] = m[yamlKeyLitellmParams].(map[string]any)
+	}
+	for _, alias := range []string{agentModelName, hermesAgentModelAlias} {
+		if byName[alias][yamlKeyReasoningEffort] != "high" {
+			t.Errorf("%s reasoning_effort = %v, want high", alias, byName[alias][yamlKeyReasoningEffort])
+		}
+		if _, hasThinking := byName[alias][yamlKeyThinking]; hasThinking {
+			t.Errorf("%s should remove thinking when reasoning_effort=high", alias)
+		}
+	}
+
+	// Switch back to dynamic on Gemini: must remove reasoning_effort AND restore thinking: {type: enabled}.
+	agent.Annotations[reasoningLevelAnnotation] = reasoningLevelDynamic
+	if err := r.reconcileLiteLLMActiveModel(context.Background(), agent); err != nil {
+		t.Fatalf("dynamic reasoning reconcile error = %v", err)
+	}
+	_ = r.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: litellmConfigMapName}, gotCM)
+	parsed = nil
+	_ = yaml.Unmarshal([]byte(gotCM.Data[litellmConfigKey]), &parsed)
+	byName = map[string]map[string]any{}
+	for _, item := range parsed[yamlKeyModelList].([]any) {
+		m := item.(map[string]any)
+		byName[m[yamlKeyModelName].(string)] = m[yamlKeyLitellmParams].(map[string]any)
+	}
+	for _, alias := range []string{agentModelName, hermesAgentModelAlias} {
+		if _, hasEffort := byName[alias][yamlKeyReasoningEffort]; hasEffort {
+			t.Errorf("%s still has reasoning_effort after switching to dynamic", alias)
+		}
+		if !hasThinkingEnabled(byName[alias]) {
+			t.Errorf("%s did not restore thinking: {type: enabled} on Gemini dynamic", alias)
+		}
+	}
+}
+
+func TestReconcileLiteLLMActiveModel_CrossProviderCleanupAndSSRFRejection(t *testing.T) {
+	ns := "kube-agents"
+	dep, cm := makeTestLiteLLMObjects(ns)
+
+	// SSRF URLs and query strings must be rejected by validCustomModelAPIBase.
+	for _, badURL := range []string{
+		"http://169.254.169.254/computeMetadata/v1",
+		"http://127.0.0.1:8080/v1",
+		"http://localhost:8000/v1",
+		"http://metadata.google.internal/v1",
+		"http://10.10.0.5:8000/v1?foo=bar",
+	} {
+		if validCustomModelAPIBase(badURL) {
+			t.Errorf("validCustomModelAPIBase(%q) = true, want false", badURL)
+		}
+	}
+
+	// Switching from Gemini (with thinking) to Claude must strip thinking and add additional_drop_params.
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "platform-agent",
+			Namespace: ns,
+			Annotations: map[string]string{
+				activeModelAnnotation:  "claude-opus-5",
+				activeTargetAnnotation: "vertex_ai/claude-opus-5",
+			},
+		},
+	}
+	r, _ := newTestLiteLLMReconciler(t, dep, cm, agent)
+	if err := r.reconcileLiteLLMActiveModel(context.Background(), agent); err != nil {
+		t.Fatalf("claude switch error = %v", err)
+	}
+	gotCM := &corev1.ConfigMap{}
+	_ = r.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: litellmConfigMapName}, gotCM)
+	var parsed map[string]any
+	_ = yaml.Unmarshal([]byte(gotCM.Data[litellmConfigKey]), &parsed)
+	byName := map[string]map[string]any{}
+	for _, item := range parsed[yamlKeyModelList].([]any) {
+		m := item.(map[string]any)
+		byName[m[yamlKeyModelName].(string)] = m[yamlKeyLitellmParams].(map[string]any)
+	}
+	if _, hasThinking := byName[agentModelName][yamlKeyThinking]; hasThinking {
+		t.Error("Claude switch left stale thinking param on model-default")
+	}
+	if _, hasDrop := byName[agentModelName][yamlKeyAdditionalDropParam]; !hasDrop {
+		t.Error("Claude switch did not add additional_drop_params on model-default")
+	}
+}
+
+func TestLiteLLMCustomModelEgressRules(t *testing.T) {
+	customJSON, _ := json.Marshal([]customModelEntry{
+		{
+			ID:          "svc-vllm",
+			ModelTarget: "hosted_vllm/qwen3-32b",
+			APIBase:     "http://vllm.ml-serving.svc.cluster.local:8000/v1",
+		},
+		{
+			ID:          "vpc-vllm",
+			ModelTarget: "hosted_vllm/gemma-4-26b",
+			APIBase:     "http://10.10.0.5:8080/v1",
+		},
+		{
+			ID:          "blocked-metadata",
+			ModelTarget: "hosted_vllm/bad",
+			APIBase:     "http://169.254.169.254/v1",
+		},
+	})
+	agent := &agentv1alpha1.PlatformAgent{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "platform-agent",
+			Namespace: "kube-agents",
+			Annotations: map[string]string{
+				customModelsAnnotation: string(customJSON),
+			},
+		},
+	}
+	rules := litellmCustomModelEgressRules(agent)
+	if len(rules) != 2 {
+		t.Fatalf("got %d egress rules, want 2 (metadata must be rejected): %+v", len(rules), rules)
+	}
+	if rules[0].To[0].NamespaceSelector == nil || rules[0].To[0].NamespaceSelector.MatchLabels[labelMetadataName] != "ml-serving" {
+		t.Errorf("rule 0 peer = %+v, want namespace ml-serving", rules[0].To[0])
+	}
+	if rules[0].Ports[0].Port.IntVal != 8000 {
+		t.Errorf("rule 0 port = %d, want 8000", rules[0].Ports[0].Port.IntVal)
+	}
+	if rules[1].To[0].IPBlock == nil || rules[1].To[0].IPBlock.CIDR != "10.10.0.5/32" {
+		t.Errorf("rule 1 peer = %+v, want 10.10.0.5/32", rules[1].To[0])
+	}
+	if rules[1].Ports[0].Port.IntVal != 8080 {
+		t.Errorf("rule 1 port = %d, want 8080", rules[1].Ports[0].Port.IntVal)
+	}
+}

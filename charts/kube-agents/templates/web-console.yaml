@@ -28,8 +28,10 @@ namespace on 8080, and the console's own NetworkPolicy governs ingress only, so
 the fetch is allowed both ways. Install-time model and agent identity defaults
 are passed in as env; when `webConsole.environment.enabled` is true, the
 console also reads and patches the `PlatformAgent` resource (for repository
-topology, preferred model annotations, applied PR annotations, and the
-status.usage block behind the banner's totals and the feedback attachment).
+topology, preferred model annotations, custom OpenAI-compatible model metadata,
+applied PR annotations, and the status.usage block behind the banner's totals
+and the feedback attachment), and when `litellm.enabled` is true may patch
+(write-only) the dedicated `litellm-custom-model-keys` Secret.
 The console has no credentials to read cloud IAM.
 */ -}}
 {{- if .Values.webConsole.enabled }}

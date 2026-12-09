@@ -45,12 +45,14 @@ const (
 	secretsAPIPath            = "/api/v1/namespaces/%s/secrets/%s"
 
 	customModelEnvPrefix       = "CUSTOM_MODEL_KEY_"
+	customModelDefaultSlug     = "MODEL"
 	customModelSlugMaxLen      = 40
 	customModelHashBytes       = 4
 	customModelDisplayMaxLen   = 128
 	maxCustomModels            = 20
 	customModelDiscoverTimeout = 10 * time.Second
 	customModelProbeTimeout    = 15 * time.Second
+	customModelPersistTimeout  = 10 * time.Second
 	customModelDialTimeout     = 5 * time.Second
 	maxDiscoverResponseBytes   = 1 << 20
 	customModelTestFailedCode  = "custom_model_test_failed"
@@ -58,12 +60,16 @@ const (
 	customModelCompletionsPath = "/chat/completions"
 	customModelDescription     = "Self-hosted OpenAI-compatible endpoint"
 	officialOpenAIHost         = "api.openai.com"
+	vertexAIProviderName       = "vertex_ai"
 	vertexAIHostMarker         = "aiplatform."
 	providerOllama             = "ollama"
 	providerVLLM               = "vllm"
 	switchStatusSynced         = "synced"
 	switchStatusReconciling    = "reconciling"
 	switchStatusManual         = "manual"
+	probePingRole              = "user"
+	probePingContent           = "ping"
+	probePingMaxTokens         = 1
 )
 
 var (
@@ -157,6 +163,9 @@ func validateEndpointURL(rawURL string) (*url.URL, string, error) {
 	if u.User != nil {
 		return nil, "", errors.New("endpoint URL must not include embedded credentials; use the API Key field instead")
 	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return nil, "", errors.New("endpoint URL must not include a query string or fragment")
+	}
 	host := strings.ToLower(u.Hostname())
 	if blockedEndpointHosts[host] || strings.HasSuffix(host, ".localhost") {
 		return nil, "", errBlockedEndpointAddress
@@ -190,7 +199,15 @@ func newCustomEndpointHTTPClient() *http.Client {
 					return nil, errBlockedEndpointAddress
 				}
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			var lastErr error
+			for _, ipAddr := range ips {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
 		},
 	}
 	return &http.Client{
@@ -222,7 +239,7 @@ func isCustomOpenAIEndpoint(provider, apiBase string) bool {
 	if host == officialOpenAIHost {
 		return false
 	}
-	if p == "vertex_ai" && strings.Contains(host, vertexAIHostMarker) {
+	if p == vertexAIProviderName && strings.Contains(host, vertexAIHostMarker) {
 		return false
 	}
 	return true
@@ -244,7 +261,7 @@ func customModelCredentialEnvName(modelID string) string {
 	}
 	slug := strings.Trim(b.String(), "_")
 	if slug == "" {
-		slug = "MODEL"
+		slug = customModelDefaultSlug
 	}
 	sum := sha256.Sum256([]byte(modelID))
 	suffix := strings.ToUpper(hex.EncodeToString(sum[:customModelHashBytes]))
@@ -391,9 +408,9 @@ func (s *server) probeCustomEndpoint(ctx context.Context, normalizedBase, modelI
 	payload := map[string]any{
 		"model": modelID,
 		"messages": []map[string]string{
-			{"role": "user", "content": "ping"},
+			{"role": probePingRole, "content": probePingContent},
 		},
-		"max_tokens": 1,
+		"max_tokens": probePingMaxTokens,
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
@@ -418,9 +435,9 @@ func (s *server) probeCustomEndpoint(ctx context.Context, normalizedBase, modelI
 	return http.StatusOK, nil
 }
 
-func (s *server) readCustomModelsFromCluster(ctx context.Context) []CustomModelRecord {
+func (s *server) readCustomModelsFromCluster(ctx context.Context) ([]CustomModelRecord, error) {
 	if s.kube == nil || s.cfg.PodNamespace == "" {
-		return nil
+		return nil, nil
 	}
 	var pa struct {
 		Metadata struct {
@@ -429,17 +446,17 @@ func (s *server) readCustomModelsFromCluster(ctx context.Context) []CustomModelR
 	}
 	path := fmt.Sprintf(platformAgentsAPIPath, s.cfg.PodNamespace, s.cfg.PlatformAgentName)
 	if err := s.kube.get(ctx, path, &pa); err != nil {
-		return nil
+		return nil, err
 	}
 	raw := strings.TrimSpace(pa.Metadata.Annotations[customModelsAnnotation])
 	if raw == "" {
-		return nil
+		return nil, nil
 	}
 	var records []CustomModelRecord
 	if err := json.Unmarshal([]byte(raw), &records); err != nil {
-		return nil
+		return nil, err
 	}
-	return records
+	return records, nil
 }
 
 func isRegisteredCustomModel(rawAnnotation, model, target string) bool {
@@ -523,32 +540,54 @@ func (s *server) handleModelsCustom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read existing custom models so we preserve other registrations and
-	// existing credential env var bindings when updating without a new key.
-	records := s.readCustomModelsFromCluster(ctx)
+	if s.kube == nil || s.cfg.PodNamespace == "" {
+		writeError(w, http.StatusServiceUnavailable, "persistence_unavailable",
+			"Cluster API access is unavailable (enable webConsole.environment.enabled to register custom models).")
+		return
+	}
+
+	// Use a dedicated persistence context so a slow upstream probe never
+	// starves the Kubernetes GET / Secret PATCH / PlatformAgent PATCH.
+	persistCtx, persistCancel := context.WithTimeout(r.Context(), customModelPersistTimeout)
+	defer persistCancel()
+
+	// Read existing custom models strictly; abort on transient API error rather
+	// than overwriting existing registrations.
+	records, err := s.readCustomModelsFromCluster(persistCtx)
+	if err != nil {
+		log.Printf(logPrefix+"could not read existing custom models from PlatformAgent: %v", err)
+		writeError(w, http.StatusInternalServerError, "read_failed",
+			fmt.Sprintf("Failed to read existing custom models from PlatformAgent: %v", err))
+		return
+	}
+
 	credentialEnv := ""
-	for _, existing := range records {
+	existingIndex := -1
+	for i, existing := range records {
 		if existing.ID == modelID {
 			credentialEnv = existing.CredentialEnv
+			existingIndex = i
 			break
 		}
+	}
+	if existingIndex < 0 && len(records) >= maxCustomModels {
+		writeError(w, http.StatusBadRequest, "custom_models_limit", fmt.Sprintf("At most %d custom models can be registered.", maxCustomModels))
+		return
 	}
 
 	if apiKey != "" {
 		credentialEnv = customModelCredentialEnvName(modelID)
-		if s.kube != nil && s.cfg.PodNamespace != "" {
-			secretPatch := map[string]any{
-				"stringData": map[string]string{
-					credentialEnv: apiKey,
-				},
-			}
-			secretPath := fmt.Sprintf(secretsAPIPath, s.cfg.PodNamespace, customModelKeysSecretName)
-			if _, err := s.kube.doJSON(ctx, http.MethodPatch, secretPath, secretPatch, nil); err != nil {
-				log.Printf(logPrefix+"could not store custom model API key in Secret %s for model %s: %v", customModelKeysSecretName, modelID, err)
-				writeError(w, http.StatusInternalServerError, "secret_persist_failed",
-					fmt.Sprintf("Failed to store API key in Secret %s: %v", customModelKeysSecretName, err))
-				return
-			}
+		secretPatch := map[string]any{
+			"stringData": map[string]string{
+				credentialEnv: apiKey,
+			},
+		}
+		secretPath := fmt.Sprintf(secretsAPIPath, s.cfg.PodNamespace, customModelKeysSecretName)
+		if _, err := s.kube.doJSON(persistCtx, http.MethodPatch, secretPath, secretPatch, nil); err != nil {
+			log.Printf(logPrefix+"could not store custom model API key in Secret %s for model %s: %v", customModelKeysSecretName, modelID, err)
+			writeError(w, http.StatusInternalServerError, "secret_persist_failed",
+				fmt.Sprintf("Failed to store API key in Secret %s: %v", customModelKeysSecretName, err))
+			return
 		}
 	}
 
@@ -561,19 +600,9 @@ func (s *server) handleModelsCustom(w http.ResponseWriter, r *http.Request) {
 		CredentialEnv: credentialEnv,
 		UpdatedAt:     now,
 	}
-	replaced := false
-	for i := range records {
-		if records[i].ID == modelID {
-			records[i] = updated
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		if len(records) >= maxCustomModels {
-			writeError(w, http.StatusBadRequest, "custom_models_limit", fmt.Sprintf("At most %d custom models can be registered.", maxCustomModels))
-			return
-		}
+	if existingIndex >= 0 {
+		records[existingIndex] = updated
+	} else {
 		records = append(records, updated)
 	}
 
@@ -583,25 +612,26 @@ func (s *server) handleModelsCustom(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.kube != nil && s.cfg.PodNamespace != "" {
-		annotations := map[string]string{
-			customModelsAnnotation: string(encodedRecords),
-		}
-		if req.SwitchActive {
-			annotations[activeModelAnnotation] = modelID
-			annotations[activeTargetAnnotation] = target
-		}
-		patch := map[string]any{
-			"metadata": map[string]any{
-				"annotations": annotations,
-			},
-		}
-		paPath := fmt.Sprintf(platformAgentsAPIPath, s.cfg.PodNamespace, s.cfg.PlatformAgentName)
-		if _, err := s.kube.doJSON(ctx, http.MethodPatch, paPath, patch, nil); err != nil {
-			log.Printf(logPrefix+"could not persist custom model annotations on PlatformAgent: %v", err)
-			writeError(w, http.StatusInternalServerError, "persist_failed", fmt.Sprintf("Failed to update PlatformAgent annotations: %v", err))
-			return
-		}
+	annotations := map[string]string{
+		customModelsAnnotation: string(encodedRecords),
+	}
+	if req.SwitchActive {
+		annotations[activeModelAnnotation] = modelID
+		annotations[activeTargetAnnotation] = target
+		// Clear any prior provider-specific reasoning level (e.g. Gemini "high")
+		// so it does not leak onto a custom OpenAI-compatible model.
+		annotations[reasoningLevelAnnotation] = ""
+	}
+	patch := map[string]any{
+		"metadata": map[string]any{
+			"annotations": annotations,
+		},
+	}
+	paPath := fmt.Sprintf(platformAgentsAPIPath, s.cfg.PodNamespace, s.cfg.PlatformAgentName)
+	if _, err := s.kube.doJSON(persistCtx, http.MethodPatch, paPath, patch, nil); err != nil {
+		log.Printf(logPrefix+"could not persist custom model annotations on PlatformAgent: %v", err)
+		writeError(w, http.StatusInternalServerError, "persist_failed", fmt.Sprintf("Failed to update PlatformAgent annotations: %v", err))
+		return
 	}
 
 	probeCache.mu.Lock()
@@ -618,6 +648,6 @@ func (s *server) handleModelsCustom(w http.ResponseWriter, r *http.Request) {
 		s.model.mu.Unlock()
 	}
 
-	resp := s.getModelsResponse(ctx)
+	resp := s.getModelsResponse(persistCtx)
 	writeJSON(w, http.StatusOK, resp)
 }

@@ -8887,13 +8887,17 @@
           select.appendChild(optgroup);
         }
 
-        // Add custom model option
+        // Add custom model options
         const customGroup = document.createElement("optgroup");
         customGroup.label = "Custom Target";
         const customOpt = document.createElement("option");
         customOpt.value = "__custom__";
         customOpt.textContent = "+ Connect On-Prem / Custom Endpoint…";
         customGroup.appendChild(customOpt);
+        const customTargetOpt = document.createElement("option");
+        customTargetOpt.value = "__custom_target__";
+        customTargetOpt.textContent = "+ Custom Model Target…";
+        customGroup.appendChild(customTargetOpt);
         select.appendChild(customGroup);
 
         // Update reasoning level dropdown and wrapper
@@ -9255,6 +9259,16 @@
         if (modelID === "__custom__") {
           openCustomModelModal();
           return;
+        }
+        if (modelID === "__custom_target__") {
+          const customTarget = prompt(
+            "Enter custom model target (e.g. vertex_ai/gemini-3.8-flash or openai/gpt-5.4):",
+          );
+          if (!customTarget || !customTarget.trim()) {
+            if (lastModels && select) select.value = lastModels.active_model;
+            return;
+          }
+          modelID = customTarget.trim();
         }
 
         if (spinner) spinner.hidden = false;

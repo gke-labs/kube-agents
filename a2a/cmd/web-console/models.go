@@ -720,7 +720,7 @@ func (s *server) getModelsResponse(ctx context.Context, probeAll ...bool) Models
 	// Merge custom OpenAI-compatible models registered on PlatformAgent so they
 	// appear immediately in the On-Prem / Open-Weight group even while LiteLLM
 	// is rolling out, and build the key-free CustomModels summary.
-	customRecords := s.readCustomModelsFromCluster(ctx)
+	customRecords, _ := s.readCustomModelsFromCluster(ctx)
 	var customSummaries []CustomModelSummary
 	if len(customRecords) > 0 {
 		customSummaries = make([]CustomModelSummary, 0, len(customRecords))

@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -68,6 +69,32 @@ const (
 
 	reasoningLevelDynamic = "dynamic"
 	reasoningLevelOff     = "off"
+
+	// YAML field keys in LiteLLM's config.yaml.
+	yamlKeyModelList           = "model_list"
+	yamlKeyModelName           = "model_name"
+	yamlKeyLitellmParams       = "litellm_params"
+	yamlKeyModel               = "model"
+	yamlKeyAPIBase             = "api_base"
+	yamlKeyAPIKey              = "api_key"
+	yamlKeySSLVerify           = "ssl_verify"
+	yamlKeyReasoningEffort     = "reasoning_effort"
+	yamlKeyThinking            = "thinking"
+	yamlKeyThinkingType        = "type"
+	yamlValThinkingEnabled     = "enabled"
+	yamlKeyAdditionalDropParam = "additional_drop_params"
+
+	providerPrefixVertexAI  = "vertex_ai/"
+	providerPrefixGemini    = "gemini/"
+	providerPrefixAnthropic = "anthropic/"
+	claudeModelNamePrefix   = "claude-"
+	localhostDomainSuffix   = ".localhost"
+	schemeHTTP              = "http"
+	schemeHTTPS             = "https"
+	defaultPortHTTP         = 80
+	defaultPortHTTPS        = 443
+	minTCPPort              = 1
+	maxTCPPort              = 65535
 )
 
 var (
@@ -80,10 +107,27 @@ var (
 	// unrelated env var such as LITELLM_MASTER_KEY or OPENAI_API_KEY.
 	validCustomModelEnvName = regexp.MustCompile(`^CUSTOM_MODEL_KEY_[A-Z0-9_]{1,80}$`)
 
+	// geminiThinkingModelPattern matches charts/kube-agents/templates/_helpers.tpl.
+	geminiThinkingModelPattern = regexp.MustCompile(`^gemini-(2[.]5|[3-9]|(pro|flash|flash-lite)-latest$)`)
+
 	allowedExplicitReasoningEfforts = map[string]bool{
 		"low":    true,
 		"medium": true,
 		"high":   true,
+	}
+
+	// carriedLitellmParamKeys are per-endpoint parameters copied onto active
+	// aliases when switching to a custom endpoint and cleared when switching away.
+	carriedLitellmParamKeys = []string{yamlKeyAPIBase, yamlKeyAPIKey, yamlKeySSLVerify}
+
+	// claudeDroppedSamplingParams matches charts/kube-agents/templates/_helpers.tpl.
+	claudeDroppedSamplingParams = []any{"temperature", "top_p", "top_k"}
+
+	blockedCustomEndpointHosts = map[string]bool{
+		"localhost":                true,
+		"metadata.google.internal": true,
+		"metadata.goog":            true,
+		"metadata":                 true,
 	}
 )
 
@@ -100,10 +144,11 @@ type customModelEntry struct {
 	UpdatedAt     string `json:"updated_at,omitempty"`
 }
 
-// reconcileLiteLLMActiveModel reconciles the Web Console's live model switching
-// and custom model annotations on PlatformAgent into the mounted LiteLLM
-// ConfigMap (config.yaml) and triggers a RollingUpdate of Deployment/litellm
-// whenever the effective config or credential revision changes.
+// reconcileLiteLLMActiveModel reconciles the Web Console's live model switching,
+// reasoning level, and custom model annotations on PlatformAgent into the
+// mounted LiteLLM ConfigMap (config.yaml) and triggers a RollingUpdate of
+// Deployment/litellm whenever the effective config or credential revision
+// changes.
 //
 // It preserves all unrelated entries in model_list and all top-level LiteLLM
 // settings (general_settings, router_settings, litellm_settings). When no live
@@ -121,7 +166,7 @@ func (r *PlatformAgentReconciler) reconcileLiteLLMActiveModel(ctx context.Contex
 	reasoningLevel := strings.ToLower(strings.TrimSpace(anns[reasoningLevelAnnotation]))
 	rawCustomModels := strings.TrimSpace(anns[customModelsAnnotation])
 
-	if activeTarget == "" && rawCustomModels == "" {
+	if activeTarget == "" && rawCustomModels == "" && reasoningLevel == "" {
 		return nil
 	}
 
@@ -135,7 +180,12 @@ func (r *PlatformAgentReconciler) reconcileLiteLLMActiveModel(ctx context.Contex
 		activeTarget = ""
 		activeModel = ""
 	}
-	if activeTarget == "" && len(customModels) == 0 {
+	if reasoningLevel != "" && !allowedExplicitReasoningEfforts[reasoningLevel] &&
+		reasoningLevel != reasoningLevelDynamic && reasoningLevel != reasoningLevelOff {
+		log.Info("ignoring invalid reasoning-level annotation on PlatformAgent", "reasoningLevel", reasoningLevel)
+		reasoningLevel = ""
+	}
+	if activeTarget == "" && len(customModels) == 0 && reasoningLevel == "" {
 		return nil
 	}
 
@@ -196,7 +246,7 @@ func (r *PlatformAgentReconciler) reconcileLiteLLMActiveModel(ctx context.Contex
 		if err := r.Update(ctx, depCopy); err != nil {
 			return fmt.Errorf("updating LiteLLM Deployment for live model switch: %w", err)
 		}
-		log.Info("reconciled live model switch onto LiteLLM", "activeModel", activeModel, "activeTarget", activeTarget, "customModels", len(customModels))
+		log.Info("reconciled live model switch onto LiteLLM", "activeModel", activeModel, "activeTarget", activeTarget, "reasoningLevel", reasoningLevel, "customModels", len(customModels))
 	}
 	return nil
 }
@@ -209,13 +259,41 @@ func validActiveModelTarget(target string) bool {
 	return found && provider != "" && model != ""
 }
 
+func isBlockedCustomEndpointIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
+}
+
+// validCustomModelAPIBase enforces the same SSRF and URL hygiene rules as
+// a2a/cmd/web-console/custom_models.go so a direct PlatformAgent annotation
+// patch can never point LiteLLM at loopback, link-local/metadata, multicast,
+// or malformed URLs.
 func validCustomModelAPIBase(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" || u.User != nil {
+	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil {
+		return false
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)
-	return scheme == "http" || scheme == "https"
+	if scheme != schemeHTTP && scheme != schemeHTTPS {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if blockedCustomEndpointHosts[host] || strings.HasSuffix(host, localhostDomainSuffix) {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && isBlockedCustomEndpointIP(ip) {
+		return false
+	}
+	return true
 }
 
 func parseCustomModelsAnnotation(raw string) ([]customModelEntry, error) {
@@ -247,9 +325,9 @@ func parseCustomModelsAnnotation(raw string) ([]customModelEntry, error) {
 	return valid, nil
 }
 
-// reconcileLiteLLMConfigYAML applies custom model registrations and the active
-// model/reasoning switch onto config.yaml while preserving all other entries in
-// model_list and all top-level settings.
+// reconcileLiteLLMConfigYAML applies custom model registrations, active model
+// switches, and reasoning-level updates onto config.yaml while preserving all
+// other entries in model_list and all top-level settings.
 func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoningLevel string, customModels []customModelEntry) (string, bool, error) {
 	var doc map[string]any
 	if err := yaml.Unmarshal([]byte(existingYAML), &doc); err != nil {
@@ -259,7 +337,7 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 		return existingYAML, false, fmt.Errorf("empty LiteLLM config")
 	}
 
-	rawList, _ := doc["model_list"].([]any)
+	rawList, _ := doc[yamlKeyModelList].([]any)
 	entries := make([]map[string]any, 0, len(rawList))
 	for _, item := range rawList {
 		if m, ok := item.(map[string]any); ok {
@@ -276,7 +354,9 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 		}
 	}
 
-	// 2. Switch model-default and hermes-agent if activeTarget is set.
+	// 2. Switch model-default and hermes-agent if activeTarget is set, or update
+	// reasoning level in-place on existing model-default and hermes-agent when
+	// only reasoningLevel was changed on a fresh install.
 	if activeTarget != "" {
 		if activeModel == "" {
 			if _, m, found := strings.Cut(activeTarget, inferenceProviderSeparator); found {
@@ -294,7 +374,7 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 		hasHermes := false
 		hasDirect := false
 		for _, entry := range entries {
-			name, _ := entry["model_name"].(string)
+			name, _ := entry[yamlKeyModelName].(string)
 			switch name {
 			case agentModelName:
 				hasDefault = true
@@ -325,6 +405,21 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 			entries = append(entries, entry)
 			mutated = true
 		}
+	} else if reasoningLevel != "" {
+		for _, entry := range entries {
+			name, _ := entry[yamlKeyModelName].(string)
+			if name != agentModelName && name != hermesAgentModelAlias {
+				continue
+			}
+			params, _ := entry[yamlKeyLitellmParams].(map[string]any)
+			if params == nil {
+				continue
+			}
+			existingTarget, _ := params[yamlKeyModel].(string)
+			if applyReasoningLevelToParams(params, existingTarget, reasoningLevel) {
+				mutated = true
+			}
+		}
 	}
 
 	if !mutated {
@@ -335,7 +430,7 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 	for i, e := range entries {
 		outList[i] = e
 	}
-	doc["model_list"] = outList
+	doc[yamlKeyModelList] = outList
 
 	encoded, err := yaml.Marshal(doc)
 	if err != nil {
@@ -347,47 +442,47 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 
 func upsertCustomModelEntry(entries *[]map[string]any, cm customModelEntry) bool {
 	desiredParams := map[string]any{
-		"model":    cm.ModelTarget,
-		"api_base": cm.APIBase,
+		yamlKeyModel:   cm.ModelTarget,
+		yamlKeyAPIBase: cm.APIBase,
 	}
 	if cm.CredentialEnv != "" {
-		desiredParams["api_key"] = litellmOSVarPrefix + cm.CredentialEnv
+		desiredParams[yamlKeyAPIKey] = litellmOSVarPrefix + cm.CredentialEnv
 	}
 
 	for _, entry := range *entries {
-		name, _ := entry["model_name"].(string)
+		name, _ := entry[yamlKeyModelName].(string)
 		if name != cm.ID {
 			continue
 		}
-		params, _ := entry["litellm_params"].(map[string]any)
+		params, _ := entry[yamlKeyLitellmParams].(map[string]any)
 		if params == nil {
 			params = map[string]any{}
-			entry["litellm_params"] = params
+			entry[yamlKeyLitellmParams] = params
 		}
 		changed := false
-		if params["model"] != desiredParams["model"] {
-			params["model"] = desiredParams["model"]
+		if params[yamlKeyModel] != desiredParams[yamlKeyModel] {
+			params[yamlKeyModel] = desiredParams[yamlKeyModel]
 			changed = true
 		}
-		if params["api_base"] != desiredParams["api_base"] {
-			params["api_base"] = desiredParams["api_base"]
+		if params[yamlKeyAPIBase] != desiredParams[yamlKeyAPIBase] {
+			params[yamlKeyAPIBase] = desiredParams[yamlKeyAPIBase]
 			changed = true
 		}
-		if desiredKey, ok := desiredParams["api_key"]; ok {
-			if params["api_key"] != desiredKey {
-				params["api_key"] = desiredKey
+		if desiredKey, ok := desiredParams[yamlKeyAPIKey]; ok {
+			if params[yamlKeyAPIKey] != desiredKey {
+				params[yamlKeyAPIKey] = desiredKey
 				changed = true
 			}
-		} else if _, hadKey := params["api_key"]; hadKey {
-			delete(params, "api_key")
+		} else if _, hadKey := params[yamlKeyAPIKey]; hadKey {
+			delete(params, yamlKeyAPIKey)
 			changed = true
 		}
 		return changed
 	}
 
 	*entries = append(*entries, map[string]any{
-		"model_name":     cm.ID,
-		"litellm_params": desiredParams,
+		yamlKeyModelName:     cm.ID,
+		yamlKeyLitellmParams: desiredParams,
 	})
 	return true
 }
@@ -396,27 +491,27 @@ func findSourceLitellmParams(entries []map[string]any, activeModel, activeTarget
 	for _, cm := range customModels {
 		if cm.ModelTarget == activeTarget || cm.ID == activeModel {
 			p := map[string]any{
-				"api_base": cm.APIBase,
+				yamlKeyAPIBase: cm.APIBase,
 			}
 			if cm.CredentialEnv != "" {
-				p["api_key"] = litellmOSVarPrefix + cm.CredentialEnv
+				p[yamlKeyAPIKey] = litellmOSVarPrefix + cm.CredentialEnv
 			}
 			return p
 		}
 	}
 	for _, entry := range entries {
-		name, _ := entry["model_name"].(string)
+		name, _ := entry[yamlKeyModelName].(string)
 		if name == agentModelName || name == hermesAgentModelAlias {
 			continue
 		}
-		params, _ := entry["litellm_params"].(map[string]any)
+		params, _ := entry[yamlKeyLitellmParams].(map[string]any)
 		if params == nil {
 			continue
 		}
-		model, _ := params["model"].(string)
+		model, _ := params[yamlKeyModel].(string)
 		if model == activeTarget || name == activeModel {
 			copied := map[string]any{}
-			for _, k := range []string{"api_base", "api_key", "ssl_verify"} {
+			for _, k := range carriedLitellmParamKeys {
 				if v, ok := params[k]; ok {
 					copied[k] = v
 				}
@@ -427,20 +522,99 @@ func findSourceLitellmParams(entries []map[string]any, activeModel, activeTarget
 	return nil
 }
 
+func isGeminiThinkingTarget(target string) bool {
+	if !strings.HasPrefix(target, providerPrefixVertexAI) && !strings.HasPrefix(target, providerPrefixGemini) {
+		return false
+	}
+	baseName := target
+	if idx := strings.LastIndex(target, inferenceProviderSeparator); idx >= 0 {
+		baseName = target[idx+1:]
+	}
+	return geminiThinkingModelPattern.MatchString(baseName)
+}
+
+func isClaudeDropTarget(target string) bool {
+	if strings.HasPrefix(target, providerPrefixAnthropic) {
+		return true
+	}
+	if strings.HasPrefix(target, providerPrefixVertexAI) {
+		model := strings.TrimPrefix(target, providerPrefixVertexAI)
+		return strings.HasPrefix(model, claudeModelNamePrefix)
+	}
+	return false
+}
+
+func applyReasoningLevelToParams(params map[string]any, target, reasoningLevel string) bool {
+	changed := false
+	isGemini := isGeminiThinkingTarget(target)
+
+	if !isGemini {
+		if _, hasThinking := params[yamlKeyThinking]; hasThinking {
+			delete(params, yamlKeyThinking)
+			changed = true
+		}
+	}
+
+	switch {
+	case allowedExplicitReasoningEfforts[reasoningLevel]:
+		if params[yamlKeyReasoningEffort] != reasoningLevel {
+			params[yamlKeyReasoningEffort] = reasoningLevel
+			changed = true
+		}
+		if _, hasThinking := params[yamlKeyThinking]; hasThinking {
+			delete(params, yamlKeyThinking)
+			changed = true
+		}
+	case reasoningLevel == reasoningLevelOff:
+		if _, hasEffort := params[yamlKeyReasoningEffort]; hasEffort {
+			delete(params, yamlKeyReasoningEffort)
+			changed = true
+		}
+		if _, hasThinking := params[yamlKeyThinking]; hasThinking {
+			delete(params, yamlKeyThinking)
+			changed = true
+		}
+	case reasoningLevel == reasoningLevelDynamic:
+		if _, hasEffort := params[yamlKeyReasoningEffort]; hasEffort {
+			delete(params, yamlKeyReasoningEffort)
+			changed = true
+		}
+		if isGemini && !hasThinkingEnabled(params) {
+			params[yamlKeyThinking] = map[string]any{yamlKeyThinkingType: yamlValThinkingEnabled}
+			changed = true
+		}
+	case reasoningLevel == "" && !isGemini:
+		if _, hasEffort := params[yamlKeyReasoningEffort]; hasEffort {
+			delete(params, yamlKeyReasoningEffort)
+			changed = true
+		}
+	}
+	return changed
+}
+
+func hasThinkingEnabled(params map[string]any) bool {
+	tm, ok := params[yamlKeyThinking].(map[string]any)
+	if !ok {
+		return false
+	}
+	v, _ := tm[yamlKeyThinkingType].(string)
+	return v == yamlValThinkingEnabled
+}
+
 func applyActiveTargetToEntry(entry map[string]any, activeTarget, reasoningLevel string, sourceParams map[string]any) bool {
-	params, _ := entry["litellm_params"].(map[string]any)
+	params, _ := entry[yamlKeyLitellmParams].(map[string]any)
 	if params == nil {
 		params = map[string]any{}
-		entry["litellm_params"] = params
+		entry[yamlKeyLitellmParams] = params
 	}
 	changed := false
 
-	if params["model"] != activeTarget {
-		params["model"] = activeTarget
+	if params[yamlKeyModel] != activeTarget {
+		params[yamlKeyModel] = activeTarget
 		changed = true
 	}
 
-	for _, k := range []string{"api_base", "api_key", "ssl_verify"} {
+	for _, k := range carriedLitellmParamKeys {
 		if v, ok := sourceParams[k]; ok {
 			if params[k] != v {
 				params[k] = v
@@ -452,28 +626,19 @@ func applyActiveTargetToEntry(entry map[string]any, activeTarget, reasoningLevel
 		}
 	}
 
-	if reasoningLevel != "" {
-		if allowedExplicitReasoningEfforts[reasoningLevel] {
-			if params["reasoning_effort"] != reasoningLevel {
-				params["reasoning_effort"] = reasoningLevel
-				changed = true
-			}
-			if _, hasThinking := params["thinking"]; hasThinking {
-				delete(params, "thinking")
-				changed = true
-			}
-		} else if reasoningLevel == reasoningLevelOff || reasoningLevel == reasoningLevelDynamic {
-			if _, hasEffort := params["reasoning_effort"]; hasEffort {
-				delete(params, "reasoning_effort")
-				changed = true
-			}
-			if reasoningLevel == reasoningLevelOff {
-				if _, hasThinking := params["thinking"]; hasThinking {
-					delete(params, "thinking")
-					changed = true
-				}
-			}
+	if applyReasoningLevelToParams(params, activeTarget, reasoningLevel) {
+		changed = true
+	}
+
+	// Reconcile Claude sampling parameter drops when switching to/from Claude.
+	if isClaudeDropTarget(activeTarget) {
+		if _, hasDrop := params[yamlKeyAdditionalDropParam]; !hasDrop {
+			params[yamlKeyAdditionalDropParam] = append([]any(nil), claudeDroppedSamplingParams...)
+			changed = true
 		}
+	} else if _, hasDrop := params[yamlKeyAdditionalDropParam]; hasDrop {
+		delete(params, yamlKeyAdditionalDropParam)
+		changed = true
 	}
 
 	return changed
@@ -481,8 +646,8 @@ func applyActiveTargetToEntry(entry map[string]any, activeTarget, reasoningLevel
 
 func newAliasEntry(alias, activeTarget, reasoningLevel string, sourceParams map[string]any) map[string]any {
 	entry := map[string]any{
-		"model_name":     alias,
-		"litellm_params": map[string]any{},
+		yamlKeyModelName:     alias,
+		yamlKeyLitellmParams: map[string]any{},
 	}
 	applyActiveTargetToEntry(entry, activeTarget, reasoningLevel, sourceParams)
 	return entry

@@ -21,7 +21,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
+	"net/url"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -269,6 +271,9 @@ func buildLiteLLMNetworkPolicy(agent *agentv1alpha1.PlatformAgent, profile netpo
 	if upstreamRule := litellmUpstreamEgressRule(agent); upstreamRule != nil {
 		egressRules = append(egressRules, *upstreamRule)
 	}
+	if customRules := litellmCustomModelEgressRules(agent); len(customRules) > 0 {
+		egressRules = append(egressRules, customRules...)
+	}
 
 	// 7. The outbound proxy (spec.proxy.egress): the chart gives LiteLLM the
 	// proxy variables, and the model provider is then reached through it
@@ -358,6 +363,80 @@ func litellmUpstreamEgressRule(agent *agentv1alpha1.PlatformAgent) *networkingv1
 		return nil
 	}
 	return rule
+}
+
+// litellmCustomModelEgressRules derives scoped TCP egress rules from validated
+// Web Console custom-models annotations so LiteLLM can reach in-cluster
+// Services (<svc>.<ns>.svc[.cluster.local]) and literal private/VPC IPs
+// without opening broad RFC1918 egress. Blocked loopback, link-local, metadata,
+// multicast, and unspecified addresses are rejected by parseCustomModelsAnnotation.
+func litellmCustomModelEgressRules(agent *agentv1alpha1.PlatformAgent) []networkingv1.NetworkPolicyEgressRule {
+	raw := trimmedAnnotation(agent, customModelsAnnotation)
+	if raw == "" {
+		return nil
+	}
+	entries, err := parseCustomModelsAnnotation(raw)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var rules []networkingv1.NetworkPolicyEgressRule
+	for _, entry := range entries {
+		peer, port, key, ok := customModelEgressPeer(entry.APIBase)
+		if !ok || seen[key] {
+			continue
+		}
+		seen[key] = true
+		rules = append(rules, networkingv1.NetworkPolicyEgressRule{
+			Ports: []networkingv1.NetworkPolicyPort{tcpPort(int32(port))},
+			To:    []networkingv1.NetworkPolicyPeer{peer},
+		})
+	}
+	return rules
+}
+
+func customModelEgressPeer(apiBase string) (networkingv1.NetworkPolicyPeer, int, string, bool) {
+	u, err := url.Parse(apiBase)
+	if err != nil || u.Hostname() == "" {
+		return networkingv1.NetworkPolicyPeer{}, 0, "", false
+	}
+	port := defaultPortHTTP
+	if strings.EqualFold(u.Scheme, schemeHTTPS) {
+		port = defaultPortHTTPS
+	}
+	if rawPort := u.Port(); rawPort != "" {
+		var parsed int
+		if _, err := fmt.Sscanf(rawPort, "%d", &parsed); err != nil || parsed < minTCPPort || parsed > maxTCPPort {
+			return networkingv1.NetworkPolicyPeer{}, 0, "", false
+		}
+		port = parsed
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedCustomEndpointIP(ip) {
+			return networkingv1.NetworkPolicyPeer{}, 0, "", false
+		}
+		cidr := ip.String() + "/32"
+		if ip.To4() == nil {
+			cidr = ip.String() + "/128"
+		}
+		key := fmt.Sprintf("ip:%s:%d", cidr, port)
+		return networkingv1.NetworkPolicyPeer{
+			IPBlock: &networkingv1.IPBlock{CIDR: cidr},
+		}, port, key, true
+	}
+	// In-cluster Service DNS: <service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local
+	parts := strings.Split(host, ".")
+	if len(parts) >= 3 && parts[2] == "svc" && len(validation.IsDNS1123Label(parts[1])) == 0 {
+		ns := parts[1]
+		key := fmt.Sprintf("ns:%s:%d", ns, port)
+		return networkingv1.NetworkPolicyPeer{
+			NamespaceSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{labelMetadataName: ns},
+			},
+		}, port, key, true
+	}
+	return networkingv1.NetworkPolicyPeer{}, 0, "", false
 }
 
 // parseLiteLLMUpstreamEgress decodes and validates one AnnotationLiteLLMUpstreamEgress
