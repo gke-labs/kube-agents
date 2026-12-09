@@ -4721,8 +4721,7 @@ class A3AnExcludedClustersNodesAreLeftOutOfLogReads(unittest.TestCase):
     def test_A3_a_describe_of_an_excluded_clusters_node_disk_or_group_is_refused(self) -> None:
         """GKE names a node's boot disk and its pool's instance group as it names
         the node, so a describe of any of them by name is refused, for every
-        caller. A numeric id passes: the instance and group describes return no
-        metadata values (A3ComputeReadsReturnNoMetadataValues)."""
+        caller. A numeric id names no node to check, and it passes (#8391)."""
         zone = "projects/proj-a/zones/us-central1-a"
         with tempfile.TemporaryDirectory() as directory:
             exclusions = self._exclusions(directory)

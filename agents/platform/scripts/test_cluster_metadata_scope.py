@@ -461,8 +461,7 @@ class MetadataScopeTest(unittest.TestCase):
         check_cluster_reads(["gcloud", "compute", "instances", "describe", self.OTHER_NODE], self.exclusions(EXCLUDED))
 
     def test_a_describe_by_numeric_id_passes(self):
-        # The instance and group describes return no metadata values whatever
-        # they name (instance_metadata), and an id names no node to check.
+        # An id names no node to check, and it runs (#8391).
         for words in (("instances", "describe"), ("disks", "describe"), ("instance-groups", "managed", "describe")):
             for name in ("4518279911203456789", "projects/p/zones/z/instances/4518279911203456789"):
                 with self.subTest(words=words, name=name):

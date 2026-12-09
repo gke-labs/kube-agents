@@ -39,9 +39,8 @@ include_holds).
     instance-groups managed describe` are refused, for every caller, when the
     name (or the last segment of a URL or resource name) is named as an
     excluded cluster's node: GKE names a node's boot disk and its pool's
-    instance group as it names the node. A numeric id passes; the instance
-    and group describes return no metadata values whatever they are asked
-    for (instance_metadata). Another spelling the broker can't read is
+    instance group as it names the node. A numeric id names no node to
+    check and passes (#8391). Another spelling the broker can't read is
     refused while anything is excluded.
 
   - `container clusters list` and `container operations list`, for the callers
