@@ -1070,7 +1070,14 @@ Consequences:
   the flags and `bytesWritten` (the command's own stdout bytes the cap kept)
   are the same as for any caller; the log records how many shapes were
   replaced and nothing of what they were. The shell's output is returned as
-  captured: the Hermes runtime behind it redacts tool results on its side.
+  captured: the Hermes runtime behind it redacts tool results on its side,
+  with its own redactor. Before that redactor's masking, and after its
+  exact-match scrub of registered vault values and its own join of a token
+  split over lines, the shared module's wrapped-token pass runs
+  (`AuditRedactor._redact_wrapped_tokens`, applied by
+  `deploy/docker/patches/credential_redaction.py` whenever Hermes masks). So a
+  token wrapped once past a line break goes whole there too; one wrapped
+  across three or more lines can still keep its last line (#8321).
   The same redaction, on every string value and object key of the JSON
   answer, applies to these roles' MCP relay replies, their audit-report reads
   and the `a2a-reports` role's (the A2A gateway's relay, which posts a report

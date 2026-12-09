@@ -247,7 +247,7 @@ opens submit-suggestion branches. The roster edit of 2026-10-14 (step 4) took `r
 the `docs/designs/domains.yaml` allowlist, where it had sat beside fleet-audits since 2026-09-22;
 the demotion of 2026-10-17 (#3120) put it back, and the return of 2026-10-26 took it off again.
 
-Every case that is not in the presubmit runs in the nightly (or, for the scheduled-audit canaries that need its install, on the fleet-audit lane, `hack/eval/fleet-audit-lane-cases.txt`), since 2026-09-15 including
+Every case that is not in the presubmit runs in the nightly (or, for the scheduled-audit canaries that need its install, on the nightly's main-c shard, from `hack/eval/fleet-audit-lane-cases.txt`), since 2026-09-15 including
 the nine that used to wait commented out in the script (the reasons each cannot take a
 presubmit seat yet are beside its line in `hack/eval/nightly-cases.txt`;
 `scripts/test_eval_rosters.py` holds every roster comment to

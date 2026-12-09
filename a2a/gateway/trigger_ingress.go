@@ -328,6 +328,31 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			return g.triggerRefused(s.Trigger.Name, reason, detail)
 		}
 	}
+	// A pending run (recorded, its publish unmarked) is published again as
+	// its first submission asked, with the profile, request and route its
+	// grant was minted for: a retry naming another profile is refused, and
+	// the rest of a retry's request is replaced by the pinned one before the
+	// checks below. A retry from another origin is refused below, where a
+	// user run's creator and tier are checked against the run's. A run
+	// recorded before the request was pinned is refused: nothing says what
+	// its grant was minted for.
+	if run := rec.triggerRun(s.IdempotencyKey); run != nil {
+		if run.Request == nil {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the key's pending run was recorded before its request was kept, so it is not published again; resubmit under a new idempotency key")
+		}
+		if s.Profile != run.Request.Profile {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the key's pending run was minted for another profile")
+		}
+		s = run.Request.apply(s)
+		// With the schedule check on, the schedule must still say what the
+		// run was minted from: a schedule edited since refuses the pending
+		// run, and its next slot runs what it says now.
+		if !event && g.cfg.ScheduleCheck {
+			if reason, detail := scheduleCheck(g.schedules, s, time.Now()); reason != "" {
+				return g.triggerRefused(s.Trigger.Name, reason, "the key's pending run no longer matches its schedule: "+detail)
+			}
+		}
+	}
 	// The tier the run goes at: unattended for a built-in schedule or an
 	// event, and for a user schedule (#5624) its creator's, resolved now by
 	// the lookup that person's own turn takes (tierFor), never unattended.
@@ -410,6 +435,12 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 		if user && (run.Tier != string(tier) || *run.Creator != *creator) {
 			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedTierNotAllowed, "the schedule's creator or their tier changed since this run was minted")
 		}
+		// The route, resolved again from the pinned request, is the one the
+		// grant was minted for, or the run isn't sent: the task's record
+		// holds its children to the scope it names.
+		if route.Profile != run.Request.Profile || string(route.Scope) != run.Request.Scope {
+			return g.triggerRefused(s.Trigger.Name, lib.TriggerRefusedInvalid, "the key's pending run no longer routes to the profile and scope its grant was minted for")
+		}
 		return g.publishTriggerRun(ctx, rec, s, route, *run)
 	}
 
@@ -483,7 +514,7 @@ func (g *Gateway) handleTriggerSubmit(ctx context.Context, subject string, data 
 			ScheduledRun: claims.ScheduledRun,
 		})
 		if err == nil {
-			run = TriggerRun{Key: s.IdempotencyKey, Task: taskID, Capability: &minted, CorrelationID: "corr-" + randHex(contextIDHexWidth), Trigger: trigger}
+			run = TriggerRun{Key: s.IdempotencyKey, Task: taskID, Capability: &minted, CorrelationID: "corr-" + randHex(contextIDHexWidth), Trigger: trigger, Request: triggerRunRequest(s, route)}
 			if user {
 				run.Tier, run.Creator, run.ScheduledRun, run.RunClaims = string(tier), creator, scheduledRun, authorityRunClaims(claims)
 			}
@@ -532,7 +563,8 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	taskID := run.Task
 	trigger := run.Trigger
 	// A user schedule's run (run.Creator) binds no trigger. A built-in run
-	// recorded before Trigger was kept rebuilds it from the retry.
+	// recorded before Trigger was kept has no Request either and is
+	// refused before here; the rebuild from the submission is a fallback.
 	if trigger == nil && run.Creator == nil {
 		trigger = &capability.Trigger{Name: s.Trigger.Name, Origin: s.Trigger.Origin, Stream: s.Trigger.Stream, Script: s.Trigger.Script}
 	}
@@ -559,14 +591,22 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 	// accept from this entry and the width (profileTargetsParts, #6789), as
 	// a profile task started from a turn does; any other run is submitted
 	// as it was.
+	// The profile and scope the record holds the task's children to are
+	// the ones its grant was minted for: the pinned route. Every run that
+	// reaches here has one (a new run pins it at mint, and a pending run
+	// without one is refused); the route is the fallback all the same.
+	addressee, scope := route.Profile, string(route.Scope)
+	if run.Request != nil {
+		addressee, scope = run.Request.Profile, run.Request.Scope
+	}
 	entry := TaskRef{
-		ID: taskID, Addressee: route.Profile, CorrelationID: run.CorrelationID, Capability: run.Capability,
+		ID: taskID, Addressee: addressee, CorrelationID: run.CorrelationID, Capability: run.Capability,
 		Requester: &requester, Attribution: authority.Attribution(), StartedAt: now.UTC(),
 		RootTaskID: taskID, Tier: string(tier), Request: capAsk(s.Prompt), ScheduledRun: run.ScheduledRun,
 		Delivery: &delivery, TriggerStream: s.Trigger.Stream, TriggerOrigin: s.Trigger.Origin,
 		// Its scope, recorded as a profile task's is: the scope its
 		// children are held to when it fans out (#6744).
-		Scope: string(route.Scope),
+		Scope: scope,
 	}
 	// The schedule's cap on the run's model turns rides the task, for the
 	// worker to apply below its own (#8121).
@@ -997,6 +1037,16 @@ func (rec *SessionRecord) triggerRun(key string) *TriggerRun {
 
 // addTriggerRun records a run, keeping the newest triggerRunsKept.
 func (rec *SessionRecord) addTriggerRun(r TriggerRun) {
+	// A published run's retry is answered with its task before Request is
+	// read, so only an unpublished run keeps it. A run marked published by
+	// an earlier write still carries it, so it is dropped here as well as
+	// at the mark: kept on every run, the record grows by up to a prompt
+	// per run and can outgrow the bus's message size.
+	for i := range rec.TriggerRuns {
+		if rec.TriggerRuns[i].Published {
+			rec.TriggerRuns[i].Request = nil
+		}
+	}
 	rec.TriggerRuns = append(rec.TriggerRuns, r)
 	if n := len(rec.TriggerRuns) - triggerRunsKept; n > 0 {
 		rec.TriggerRuns = append([]TriggerRun(nil), rec.TriggerRuns[n:]...)
@@ -1007,6 +1057,9 @@ func (rec *SessionRecord) addTriggerRun(r TriggerRun) {
 func (rec *SessionRecord) markTriggerRunPublished(key string) {
 	if r := rec.triggerRun(key); r != nil {
 		r.Published = true
+		// On the bus: its retry is answered with its task, so its pinned
+		// request is no longer read (addTriggerRun).
+		r.Request = nil
 	}
 }
 

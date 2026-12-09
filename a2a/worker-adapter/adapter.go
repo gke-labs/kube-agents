@@ -308,6 +308,12 @@ type Config struct {
 	// child, named in the delivery turn. Empty writes none.
 	DelegationResultDir string
 
+	// VerbatimResults is the allowlist of collector commands whose record a
+	// delegated child returns as its command printed it (verbatimresult.go).
+	// A profile worker sets it on a child task's Config only; nil returns
+	// every result as the model wrote it.
+	VerbatimResults *VerbatimResults
+
 	// TaskStem names the consumers of a profile worker's task connection
 	// (lib.TaskConsumerStem), which the callout grants instead of the pod's.
 	// Empty for every other run.
@@ -522,13 +528,16 @@ const steerEchoCap = 200
 
 // adapter is one task's run state.
 type adapter struct {
-	cfg  Config
-	log  *slog.Logger
-	c    *lib.Client
-	nc   *nats.Conn
-	js   jetstream.JetStream
-	from lib.Party
-	exec *lib.TaskExecution
+	cfg Config
+	// credFetcher fetches a due turn's credential (turnCredentialFetcherFor);
+	// nil is the bus's.
+	credFetcher turnCredentialFetcher
+	log         *slog.Logger
+	c           *lib.Client
+	nc          *nats.Conn
+	js          jetstream.JetStream
+	from        lib.Party
+	exec        *lib.TaskExecution
 	// Identifiers bound from the originating message (assertions 14/15);
 	// the TaskExecution carries them too, but hand-built artifact and
 	// status payloads need them directly.
@@ -554,6 +563,10 @@ type adapter struct {
 	// tools writes the task's per-tool log lines (Config.ToolLines), or is
 	// nil and writes none.
 	tools *toolLog
+	// verbatim follows a child task's allowlisted collector calls and
+	// returns the record its command printed (Config.VerbatimResults,
+	// verbatimresult.go). Nil-safe, and nil outside a child task.
+	verbatim *verbatimCapture
 	// askKind is the mark.ask token for the task's prompt (lib/askkind),
 	// carried on every progress line as the hermes-bridge carries it, so the
 	// gateway's reaction follows a profile task as it follows a platform one
@@ -822,6 +835,7 @@ func newTaskAdapter(cfg Config, b *busConns) *adapter {
 		from:     lib.Party{Session: cfg.Addressee(), AgentType: string(cfg.driver().Harness()), Profile: cfg.Profile},
 		appended: map[string]bool{},
 		tools:    newToolLog(cfg.Logger, cfg.TaskID, cfg.ToolLines),
+		verbatim: newVerbatimCapture(cfg.VerbatimResults),
 	}
 }
 
@@ -878,7 +892,7 @@ type turnOutcome struct {
 func (a *adapter) execute(ctx context.Context, origin *lib.Envelope, originSeq uint64, plan turnPlan) turnOutcome {
 	// Removed after the run however it ends, a panic included: a later turn
 	// or a wake never sees this one's credential.
-	defer a.beginTurnCredential(origin)()
+	defer a.beginTurnCredential(ctx, origin)()
 	var out turnOutcome
 	if perr := taskguard.Guard(a.log, "task", []any{"task", a.cfg.TaskID}, func() {
 		out = a.run(ctx, origin, originSeq, plan)
@@ -1576,6 +1590,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 					switch ev.Kind {
 					case EventToolResult:
 						a.tools.ended(ev)
+						a.verbatim.ended(ev)
 						// A tool step's result is in. Its content, when the
 						// driver carries one, feeds the seen-values set for the
 						// answer's scrub and is never published. And the call
@@ -1636,6 +1651,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						a.flushProgressTail(ctx)
 						a.seam(seamActivity, ev.Tool)
 						a.tools.started(ev)
+						a.verbatim.started(ev)
 						a.cfg.Trajectory.Record(a.taskID, ev.Tool, ev.Input, nil, time.Now())
 						a.publishActivity(ctx, ev)
 					case EventResult:
@@ -2116,7 +2132,9 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
 	case sawResult && resultErr == "":
-		return a.completeWith(resultText)
+		// A child that ran an allowlisted collector command returns the
+		// record that command printed, at the head of its result.
+		return a.completeWith(a.verbatim.compose(resultText))
 	case sawResult:
 		state := lib.StateFailed
 		// The token is the driver's: a reason word, but a driver may

@@ -1831,6 +1831,127 @@ class C1IsolationIsStructural(unittest.TestCase):
                     with self.subTest(role=role, case=case["id"], reply=reply):
                         self.assertEqual(case["text"], text)
 
+    def test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub(self) -> None:
+        """A collector record a child's worker returns verbatim is scrubbed on both sides.
+
+        A delegated child's worker takes an allowlisted collector's record from
+        the tool's own stdout, not from the model's reply (verbatimresult.go).
+        That stdout can carry a credential shape the collector printed, and
+        it's the text a parent saves as a file. So the record must take the
+        same road as any child's result:
+
+        - the child: its composed result goes out only as the task's result
+          (completeWith), whose publish reads the text through the answer
+          scrub before anything is chunked;
+        - the parent: the file it saves holds the scrubbed text, and an end
+          the scrub changed gets no file at all;
+        - and the capture itself publishes and writes nothing.
+        """
+        verbatim = re.sub(r"//[^\n]*", "", h.text("a2a_worker_adapter_verbatim"))
+        for forbidden in ("publish", "Publish(", "os.WriteFile", "os.Create", "os.OpenFile", "writeDelegationFile"):
+            with self.subTest(capture_writes=forbidden):
+                self.assertNotIn(forbidden, verbatim, "the verbatim capture publishes or writes on its own")
+
+        adapter = h.text("a2a_worker_adapter")
+        code = re.sub(r"//[^\n]*", "", adapter)
+        self.assertEqual(
+            re.findall(r"[^\n]*\bverbatim\.compose\([^\n]*", code),
+            ["\t\treturn a.completeWith(a.verbatim.compose(resultText))"],
+            "the composed result is used somewhere other than the task's result",
+        )
+        uses = [" ".join(line.split()) for line in code.splitlines() if "a.verbatim" in line or "verbatim:" in line]
+        self.assertEqual(
+            uses,
+            [
+                "verbatim: newVerbatimCapture(cfg.VerbatimResults),",
+                "a.verbatim.ended(ev)",
+                "a.verbatim.started(ev)",
+                "return a.completeWith(a.verbatim.compose(resultText))",
+            ],
+            "the adapter reads the capture somewhere other than its event hooks and the task's result",
+        )
+        self.assertIn("a.publishResult(resultText, layout)", _go_code(adapter, "completeWithLayout"))
+        publish = _go_code(adapter, "publishResult")
+        self.assertIn("shown, chat := a.resultParts(text, layout)", publish)
+        self.assertIn("chunkString(shown, resultChunkSize)", publish)
+        parts = _go_code(adapter, "resultParts")
+        self.assertIn("scrubbed := a.scrub(text)", parts)
+        self.assertNotRegex(parts, r"return\s+text\b", "the result's text goes out unscrubbed")
+
+        files = _go_code(h.text("a2a_worker_adapter_delegationfiles"), "saveResults")
+        self.assertIn("text := scrub(cut)", files)
+        self.assertRegex(files, r"case text != cut:\s*why = unsavedScrubbed", "an end the scrub changed is saved anyway")
+        self.assertIn("writeDelegationFile(dirfd, dir, c.ChildTaskID, text)", files)
+
+    def test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_in_a_content_coding(self) -> None:
+        """The MCP relay answers 502 for a profile caller's reply with a body in a content coding.
+
+        The relay asks the upstream for no content coding and decodes none.
+        The handler is driven with an upstream that stands in: for a caller of
+        REDACTED_OUTPUT_ROLES a reply with a body in a coding is answered 502 on
+        the relay's own account with no byte of that body, and the same reply
+        with no coding is relayed.
+        """
+        import email.message
+        import types
+
+        proxy = h.credential_proxy
+        plain = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "a page of the upstream"}]}}
+        ).encode()
+        marker = "a body in a content coding"
+        coded = b"\x1f\x8b " + marker.encode()
+        message = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "search_documents", "arguments": {"query": "a page"}}}
+        ).encode()
+
+        def answer_for(upstream_answer: object) -> tuple[dict, bytes]:
+            class Upstream:
+                def authorization_header(self) -> str:
+                    return "Bearer broker-token"
+
+                def project_id(self) -> str:
+                    return ""
+
+                def fetch(self, *args: object, **kwargs: object) -> object:
+                    return upstream_answer
+
+            handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+            handler.principal = proxy.Principal(
+                workload="system:serviceaccount:ns:profile", role=proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u",
+                task=types.SimpleNamespace(report_only=False, repo_read_only=False),
+            )
+            handler.command = "POST"
+            handler.path = proxy.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"
+            handler.headers = email.message.Message()
+            handler.headers["Content-Length"] = str(len(message))
+            handler.rfile = io.BytesIO(message)
+            handler.max_request_bytes = len(message)
+            handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+            handler.api_relay = Upstream()
+            sent: dict = {"refused": None, "status": None}
+            handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
+            handler.send_response = lambda status: sent.update(status=int(status))
+            handler.send_header = lambda name, value: None
+            handler._end_headers = lambda: None
+            handler.wfile = io.BytesIO()
+            handler._handle_mcp_relay()
+            return sent, handler.wfile.getvalue()
+
+        self.assertIn(proxy.CALLER_ROLE_PROFILE, proxy.REDACTED_OUTPUT_ROLES)
+        sent, body = answer_for(
+            proxy.ApiRelayResponse(status=200, content_type="application/json", body=coded, content_coding="gzip")
+        )
+        self.assertIsNotNone(sent["refused"], "a reply with a body in a content coding was relayed")
+        status, answer = sent["refused"]
+        self.assertEqual((502, proxy.MCP_RELAY_REPLY_CODED[0]), (status, answer.get("code")), answer)
+        self.assertEqual((None, b""), (sent["status"], body))
+        self.assertNotIn(marker, json.dumps(answer))
+        # The same reply with no coding is relayed, so the refusal reads the coding.
+        sent, body = answer_for(proxy.ApiRelayResponse(status=200, content_type="application/json", body=plain))
+        self.assertEqual((None, 200, plain), (sent["refused"], sent["status"], body))
+
     # The env var the operator renders into the agent container to name the bus
     # principal it authenticated that container as. This is the literal both
     # sides must agree on, and each module holds its own copy because neither

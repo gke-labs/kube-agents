@@ -17,6 +17,9 @@ name: Bus nats-server Version Tests
 #     is the named binary at its version (#8660);
 #   - Kill sending SIGKILL and no graceful stop: version-independent (a fake
 #     server), run here because the #7104 shape needs an abrupt loss;
+#   - the bus version walk's gate reading three real servers' /varz and
+#     /jsz (#8445). That one has no embedded form: it skips unless the
+#     binary is set, so this workflow is the only place it runs.
 #   - in a2a, through its copy of bustest (#8505): an ephemeral consumer
 #     create with one of three servers killed (the #7104 shape, which can hang
 #     on any version before 2.14.8 without lib's bounded retry), a server
@@ -51,6 +54,10 @@ on:
       - "k8s-operator/internal/bustest/**"
       - "k8s-operator/internal/busmigrate/**"
       - "k8s-operator/internal/controller/platformagent_a2a_*nats*"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
+      - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
       - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
       - "k8s-operator/go.mod"
       - "k8s-operator/go.sum"
@@ -101,6 +108,10 @@ jobs:
               - "k8s-operator/internal/bustest/**"
               - "k8s-operator/internal/busmigrate/**"
               - "k8s-operator/internal/controller/platformagent_a2a_*nats*"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_walk*"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_running.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_meta_repair.go"
+              - "k8s-operator/internal/controller/platformagent_a2a_bus_version.go"
               - "k8s-operator/internal/controller/platformagent_a2a_manifests.go"
               - "k8s-operator/go.mod"
               - "k8s-operator/go.sum"
@@ -207,8 +218,13 @@ jobs:
       - name: Run the operator's bus tests
         if: env.RUN == 'true'
         working-directory: k8s-operator
+        env:
+          # Set here, not with the binary above, so a step that stops
+          # exporting the binary fails the real-server-only test instead of
+          # letting it skip while the job stays green (#8614).
+          A2A_BUS_REAL_SERVER_REQUIRED: "1"
         run: |
-          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken)$' \
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestKillSendsOneSIGKILLAndNoGracefulStop|TestStartFormsAClusterWithOneMetaLeader|TestARestartedServerKeepsItsAddressAndItsStreams|TestOneToThreeKeepsTheBus|TestAppendMissingSubjectsOnARealServer|TestTheRenderedClusterFormsOverVerifiedRoutes|TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken|TestTheGateReadsARealServerAtItsVersion)$' \
             ./internal/bustest/ ./internal/busmigrate/ ./internal/controller/
 
       # Runs after a red operator step too, so one run shows both modules, but

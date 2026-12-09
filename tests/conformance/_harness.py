@@ -436,6 +436,20 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
         ("credentialProxyA2AChatAudienceEnvVar: true,",),
     ),
+    # The rendered nats.conf's cross-account wiring: the exports and imports
+    # that carry each subject between TRUSTED, APP and CONSOLE (#7878's
+    # turn-credential pair among them).
+    "a2a_nats_conf_accounts": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('{ stream: "a2a.cap.reply.>", accounts: [ APP ] }',),
+    ),
+    # The gateway's answer to a session pod's turn-credential ask (#7878):
+    # whose turn it mints for, how often, and that the record precedes the
+    # answer.
+    "a2a_gateway_session_credential_ask": Source(
+        "a2a/gateway/session_credential_fetch.go",
+        ("func (g *Gateway) handleSessionCredentialAsk", "func (g *Gateway) startSessionCredentialAsks"),
+    ),
     # The exec tier's Secret-backed volumes: every one is dropped by source
     # except the two it keeps by name.
     "exec_tier_volumes_go": Source(
@@ -526,6 +540,17 @@ SOURCES: dict[str, Source] = {
     "a2a_capability_verb": Source(
         "a2a/capability/verb.go",
         ("func PermitsProfile(", "func PermitsProfileScript(", "func Permits("),
+    ),
+    # The one non-final status a task's supervisor subject admits: the
+    # profile dispatcher's hold notice (#4362), recognised in lib and let
+    # through the subject agreement by that recognition alone.
+    "a2a_lib_hold_notice": Source(
+        "a2a/lib/dispatch.go",
+        ("func IsDispatcherHoldNotice(",),
+    ),
+    "a2a_lib_agreement": Source(
+        "a2a/lib/agreement.go",
+        ("func checkTaskAgreement(", "case TaskClassSupervisor:"),
     ),
     "a2a_capability_entry": Source(
         "a2a/capability/entry.go",
@@ -855,7 +880,18 @@ SOURCES: dict[str, Source] = {
     # ask becomes the reserved artifact on the bus.
     "a2a_worker_adapter": Source(
         "a2a/worker-adapter/adapter.go",
-        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart("),
+        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts("),
+    ),
+    # A delegated child's verbatim collector record (#5620) and the parent's
+    # saved copy of a child's end (#8359): C1's "a child's verbatim record
+    # reaches its parent only through the scrub".
+    "a2a_worker_adapter_verbatim": Source(
+        "a2a/worker-adapter/verbatimresult.go",
+        ("func (c *verbatimCapture) compose(", "func (c *verbatimCapture) ended("),
+    ),
+    "a2a_worker_adapter_delegationfiles": Source(
+        "a2a/worker-adapter/delegationfiles.go",
+        ("func (w *childWait) saveResults(", "func writeDelegationFile("),
     ),
     # The worker-adapter's own share of the delegate-request check: the
     # length cap, read through the shared constant rather than a hand-copied

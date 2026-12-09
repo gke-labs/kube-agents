@@ -1714,6 +1714,14 @@ class TestRepoDerivedFacts(unittest.TestCase):
         self.assertIn("obtainability-planted-pdb", nightly)
         self.assertIn("gpu-stress-test-diagnosis", nightly)
 
+    def test_the_fleet_audit_lane_cases_are_nightly_cases(self):
+        # They run on the nightly's main-c shard (#7832), on no other roster:
+        # without them the dashboard reads a lane case as retired.
+        nightly = collect.nightly_task_names()
+        lane = set(collect.eval_rosters.fleet_audit_lane_cases())
+        self.assertTrue(lane)
+        self.assertTrue(lane <= nightly)
+
     def test_coverage_matches_domains_yaml(self):
         cov = collect.coverage()
         self.assertEqual(cov["domains_total"], 14)
