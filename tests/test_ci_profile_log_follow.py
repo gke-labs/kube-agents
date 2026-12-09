@@ -138,16 +138,17 @@ class ProfileLogFollowTest(unittest.TestCase):
 
     def wait_for(self, cond, what: str) -> None:
         deadline = time.monotonic() + _DEADLINE_S
+        last: Exception | None = None
         while time.monotonic() < deadline:
             # The loop writes its files on its own schedule: one not created
             # yet, or a pid caught mid-write, is "not yet", not a failure.
             try:
                 if cond():
                     return
-            except (FileNotFoundError, ValueError):
-                pass
+            except (FileNotFoundError, ValueError) as e:
+                last = e
             time.sleep(0.05)
-        self.fail(f"timed out waiting for {what}")
+        self.fail(f"timed out waiting for {what}" + (f" (last error: {last!r})" if last else ""))
 
     def stream_calls(self) -> list[str]:
         return [c for c in self.calls.read_text().splitlines() if " logs -f " in f" {c} "]
