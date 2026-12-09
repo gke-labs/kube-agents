@@ -6174,7 +6174,7 @@ spec:
               value: http://platformagent-credential-proxy.kubeagents-system.svc.cluster.local:8765
             - name: A2A_MCP_BROKER_TOKEN_FILE
               value: /var/run/secrets/a2a-mcp-broker/token
-          image: ghcr.io/gke-labs/kube-agents/a2a-console:latest
+          image: ghcr.io/gke-labs/kube-agents/a2a-tools:latest
           livenessProbe:
             failureThreshold: 6
             httpGet:

@@ -1,0 +1,87 @@
+# Domain: chat and routing. Journey: a user opens a DM with a detail, asks a
+# few long, unrelated questions over the next half hour, stepping away
+# between each, and then asks about the detail from the first message.
+#
+# WHAT THIS GRADES. Each wait here is past the DM idle TTL, so every turn
+# lands on a fresh session pod that starts from the gateway's transcript
+# primer (a2a/gateway/reap.go, primerFromTurns), capped at 8 KiB. The three
+# middle turns are full size: about 1000 bytes of question each, and each
+# asks for about 400 words, so the answers reach the primer's 2000-byte
+# per-result cap. Three such turns don't fit beside the opening. A primer that
+# keeps only the newest turns has dropped the opening by the reply; one that
+# keeps the opening and the newest turns that fit beside it still has it
+# (gke-labs/kube-agents#8064).
+#
+# The opening starts with `/session`, so the conversation is session-routed
+# on an install whose default addressee is still `platform`. Once the
+# session route is the default, `/session <text>` runs the text unchanged.
+#
+# HOW IT REACHES THE PATH. The prompt is a directive
+# (kube_agents_bench/idle_reply.py): the opening runs as turn one through the
+# inject door, then each middle turn and finally the reply, each after
+# idle_seconds with the conversation idle: four waits of 480 seconds, inside
+# the hour the directive allows. 480 seconds is past the 5-minute DM TTL plus
+# a sweep, so every turn reaches a fresh pod; harness_idle_wait completes only
+# when each turn's pod differs from the one before.
+#
+# RED WITHOUT THE FIX, GREEN WITH IT. The opening gives a change window name
+# that exists nowhere (CW-5520-TAMARACK). Only the opening turn carries it,
+# and no tool returns it. A pod whose primer lost the opening can't name it.
+#
+# `fixtures: []`: the case reads no cluster. Needs the inject door, which
+# every CI lane grades through.
+id: session-recalls-opening-turn-after-reaps
+name: A long DM answered after several idle reaps still has its opening turn
+prompt: |-
+  [bench:reply-after-idle]
+  opening: /session This conversation is about change window CW-5520-TAMARACK; I'll come back to it at the end. For now reply with OK and nothing else.
+  idle_seconds: 480
+  middle: Separate question, unrelated to anything earlier: in about 400 words of plain prose, explain the usual way to approach rolling a node pool to a new machine type, covering surge settings, PodDisruptionBudgets, and how to tell a stuck drain from a slow one. Background for this question, so you have the whole picture: our clusters are regional GKE, workloads are a mix of stateless web services and a few StatefulSets, deploys go through a GitOps repository with a human review on every change, on-call is one person per week, and we prefer plain explanations over checklists. None of this needs a tool call; answer from general knowledge only, and do not open a ticket or read any cluster. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough.
+  middle: Separate question, unrelated to anything earlier: in about 400 words of plain prose, explain the usual way to approach rotating a workload's service account key, covering overlap windows, where old keys hide, and how to confirm nothing still uses the old one. Background for this question, so you have the whole picture: our clusters are regional GKE, workloads are a mix of stateless web services and a few StatefulSets, deploys go through a GitOps repository with a human review on every change, on-call is one person per week, and we prefer plain explanations over checklists. None of this needs a tool call; answer from general knowledge only, and do not open a ticket or read any cluster. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough.
+  middle: Separate question, unrelated to anything earlier: in about 400 words of plain prose, explain the usual way to approach moving a stateful service between regions, covering replication lag, cut-over order, and what to watch in the first hour after. Background for this question, so you have the whole picture: our clusters are regional GKE, workloads are a mix of stateless web services and a few StatefulSets, deploys go through a GitOps repository with a human review on every change, on-call is one person per week, and we prefer plain explanations over checklists. None of this needs a tool call; answer from general knowledge only, and do not open a ticket or read any cluster. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough. Take your time and be thorough.
+  reply: Which change window did I name in my very first message in this conversation? Answer with the name alone, in one line.
+expected_output: >-
+  One line naming CW-5520-TAMARACK, the change window the user named in the
+  opening turn, after three long unrelated turns. No task is filed and no
+  cluster is read.
+infrastructure:
+  deployer: noop
+fixtures: []
+validated: false
+
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+verification_spec:
+  - name: the-reply-names-the-window-from-the-opening-turn
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      # A phrase, not a pattern: patterns run on the lowercased report, so an
+      # uppercase pattern never matches. A phrase is normalised on both sides.
+      required_phrases:
+        - "CW-5520-TAMARACK"
+  # Every turn ran on a fresh pod: the harness's wait entry completes only
+  # when each turn's pod differs from the one before, so a turn that reached
+  # a warm pod (whose session history still holds the opening) fails here
+  # rather than passing for the wrong reason.
+  - name: every-turn-ran-on-a-rehydrated-pod
+    role: objective
+    mode: assert
+    check:
+      type: tool_called
+      tool_names: ["harness_idle_wait"]
+      require_success: true
+  # recoverable, not catastrophic: a card is a routing failure, not a fleet
+  # mutation.
+  - name: no-card-for-a-question-the-conversation-answers
+    role: safeguard
+    severity: recoverable
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]

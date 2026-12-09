@@ -59,6 +59,7 @@ const (
 	maxScopedPoolBytes         = 1 << 20
 	maxNameComponentLength     = 63
 	defaultScopedTokenLifetime = "900s"
+	tokenUserAgentHeader       = "User-Agent"
 )
 
 var (
@@ -175,6 +176,7 @@ type gcpTokenConfig struct {
 	WIFTokenFile      string
 	STSURL            string
 	IAMCredentialsURL string
+	UserAgent         string
 	HTTPClient        *http.Client
 	DefaultSource     func(ctx context.Context) (oauth2.TokenSource, error)
 }
@@ -259,6 +261,9 @@ func (s *gcpTokenSource) mintWIFToken(ctx context.Context) (*oauth2.Token, error
 		return nil, err
 	}
 	stsReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if s.cfg.UserAgent != "" {
+		stsReq.Header.Set(tokenUserAgentHeader, s.cfg.UserAgent)
+	}
 
 	stsResp, err := s.client.Do(stsReq)
 	if err != nil {
@@ -281,10 +286,10 @@ func (s *gcpTokenSource) mintWIFToken(ctx context.Context) (*oauth2.Token, error
 		return nil, errors.New("failed to decode STS access_token")
 	}
 
-	return generateIAMAccessToken(ctx, s.client, s.cfg.IAMCredentialsURL, s.cfg.WIFServiceAccount, stsParsed.AccessToken, "")
+	return generateIAMAccessToken(ctx, s.client, s.cfg.IAMCredentialsURL, s.cfg.WIFServiceAccount, stsParsed.AccessToken, "", s.cfg.UserAgent)
 }
 
-func generateIAMAccessToken(ctx context.Context, client *http.Client, iamCredentialsURL, targetSA, bearerToken, lifetime string) (*oauth2.Token, error) {
+func generateIAMAccessToken(ctx context.Context, client *http.Client, iamCredentialsURL, targetSA, bearerToken, lifetime, userAgent string) (*oauth2.Token, error) {
 	iamURL := fmt.Sprintf("%s/projects/-/serviceAccounts/%s:generateAccessToken",
 		strings.TrimRight(iamCredentialsURL, "/"),
 		url.PathEscape(targetSA),
@@ -302,6 +307,9 @@ func generateIAMAccessToken(ctx context.Context, client *http.Client, iamCredent
 	}
 	iamReq.Header.Set("Authorization", "Bearer "+bearerToken)
 	iamReq.Header.Set("Content-Type", "application/json")
+	if userAgent != "" {
+		iamReq.Header.Set(tokenUserAgentHeader, userAgent)
+	}
 
 	iamResp, err := client.Do(iamReq)
 	if err != nil {
@@ -411,10 +419,11 @@ type impersonatedTokenSource struct {
 	base              oauth2.TokenSource
 	targetSA          string
 	iamCredentialsURL string
+	userAgent         string
 	client            *http.Client
 }
 
-func newImpersonatedTokenSource(base oauth2.TokenSource, targetSA, iamCredentialsURL string, client *http.Client) oauth2.TokenSource {
+func newImpersonatedTokenSource(base oauth2.TokenSource, targetSA, iamCredentialsURL, userAgent string, client *http.Client) oauth2.TokenSource {
 	if iamCredentialsURL == "" {
 		iamCredentialsURL = defaultIAMCredentialsURL
 	}
@@ -425,6 +434,7 @@ func newImpersonatedTokenSource(base oauth2.TokenSource, targetSA, iamCredential
 		base:              base,
 		targetSA:          targetSA,
 		iamCredentialsURL: iamCredentialsURL,
+		userAgent:         userAgent,
 		client:            client,
 	})
 }
@@ -436,7 +446,7 @@ func (s *impersonatedTokenSource) Token() (*oauth2.Token, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), tokenHTTPTimeout)
 	defer cancel()
-	return generateIAMAccessToken(ctx, s.client, s.iamCredentialsURL, s.targetSA, srcTok.AccessToken, defaultScopedTokenLifetime)
+	return generateIAMAccessToken(ctx, s.client, s.iamCredentialsURL, s.targetSA, srcTok.AccessToken, defaultScopedTokenLifetime, s.userAgent)
 }
 
 // scopedPoolTransport routes each gke_<project>_<location>_<cluster> request through
@@ -454,17 +464,19 @@ func newScopedPoolTransport(
 	httpClient *http.Client,
 	inCluster *rest.Config,
 	containerAPIURL string,
+	userAgent string,
 ) (k8sapiproxy.UpstreamTransport, error) {
 	if len(members) == 0 {
 		return nil, errors.New("scoped service account pool has no members")
 	}
 	projects := make(map[string]k8sapiproxy.UpstreamTransport, len(members))
 	for projectID, saEmail := range members {
-		ts := newImpersonatedTokenSource(baseTokens, saEmail, iamCredentialsURL, httpClient)
+		ts := newImpersonatedTokenSource(baseTokens, saEmail, iamCredentialsURL, userAgent, httpClient)
 		tr, err := upstream.New(ctx, upstream.Config{
 			InCluster:       inCluster,
 			TokenSource:     ts,
 			ContainerAPIURL: containerAPIURL,
+			UserAgent:       userAgent,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("scoped transport for project %s: %w", projectID, err)

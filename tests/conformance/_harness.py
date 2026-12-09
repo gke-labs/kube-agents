@@ -418,6 +418,12 @@ SOURCES: dict[str, Source] = {
         "a2a/gateway/session_credential_fetch.go",
         ("func (g *Gateway) handleSessionCredentialAsk", "func (g *Gateway) startSessionCredentialAsks"),
     ),
+    # The exec tier's Secret-backed volumes: every one is dropped by source
+    # except the two it keeps by name.
+    "exec_tier_volumes_go": Source(
+        "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
+        ("if volumeHoldsSecret(v) && v.Name != ",),
+    ),
     "a2a_session_fence": Source(
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ("func buildA2ASessionNetworkPolicy", "a2aSessionComponent", "a2aPartOf ="),
@@ -502,6 +508,17 @@ SOURCES: dict[str, Source] = {
     "a2a_capability_verb": Source(
         "a2a/capability/verb.go",
         ("func PermitsProfile(", "func PermitsProfileScript(", "func Permits("),
+    ),
+    # The one non-final status a task's supervisor subject admits: the
+    # profile dispatcher's hold notice (#4362), recognised in lib and let
+    # through the subject agreement by that recognition alone.
+    "a2a_lib_hold_notice": Source(
+        "a2a/lib/dispatch.go",
+        ("func IsDispatcherHoldNotice(",),
+    ),
+    "a2a_lib_agreement": Source(
+        "a2a/lib/agreement.go",
+        ("func checkTaskAgreement(", "case TaskClassSupervisor:"),
     ),
     "a2a_capability_entry": Source(
         "a2a/capability/entry.go",
@@ -831,7 +848,18 @@ SOURCES: dict[str, Source] = {
     # ask becomes the reserved artifact on the bus.
     "a2a_worker_adapter": Source(
         "a2a/worker-adapter/adapter.go",
-        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart("),
+        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts("),
+    ),
+    # A delegated child's verbatim collector record (#5620) and the parent's
+    # saved copy of a child's end (#8359): C1's "a child's verbatim record
+    # reaches its parent only through the scrub".
+    "a2a_worker_adapter_verbatim": Source(
+        "a2a/worker-adapter/verbatimresult.go",
+        ("func (c *verbatimCapture) compose(", "func (c *verbatimCapture) ended("),
+    ),
+    "a2a_worker_adapter_delegationfiles": Source(
+        "a2a/worker-adapter/delegationfiles.go",
+        ("func (w *childWait) saveResults(", "func writeDelegationFile("),
     ),
     # The worker-adapter's own share of the delegate-request check: the
     # length cap, read through the shared constant rather than a hand-copied
@@ -870,6 +898,26 @@ SOURCES: dict[str, Source] = {
     "a2a_gateway_delegation_chain": Source(
         "a2a/gateway/delegation_chain.go",
         ("func (g *Gateway) profileChildRefusal(", "func (g *Gateway) parentScopeHolds("),
+    ),
+    # A builtin run's stored report (#5618): the store is read by the run's
+    # own trigger stream, and an envelope naming another audit is refused
+    # unless it is a shadow canary of that audit whose stream the schedule
+    # watch shows is a built-in dry-run canary row (#8623). The operator half
+    # names the canary suffix and dry-run parameter the gateway copies; two
+    # modules, so only this suite compares the two.
+    "a2a_gateway_report_store": Source(
+        "a2a/gateway/report_store.go",
+        (
+            "func (g *Gateway) storedReportFor(",
+            "func (g *Gateway) envelopeMismatch(",
+            "func (g *Gateway) shadowCanaryMismatch(",
+            "reportStoreCanarySuffix = ",
+            "reportStoreDryRunParameter = ",
+        ),
+    ),
+    "operator_builtin_schedules": Source(
+        "k8s-operator/internal/controller/platformagent_builtin_schedules.go",
+        ("const builtinCanarySuffix = ", "const builtinDryRunParameter = "),
     ),
     # The callout's reader of the static principal list and the fixed-name
     # addressee list the operator renders into its Deployment. The operator

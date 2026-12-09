@@ -170,6 +170,16 @@ It prints the table, appends it to the job summary, and writes into `results/` a
 request counts by outcome, exit-code counts and one sample of an unclassified failure; the
 calibration timings) and one proxy log per cell and for the calibration.
 
+Each cell's row is appended to `<stem>-rows.jsonl` when the cell ends, and the JSON file is built
+from it. A sweep that stops after its first cell and before its last, when the script receives
+SIGINT or SIGTERM or because a cell could not be measured, still writes the JSON file and the
+table from the rows it has: the table carries an `Interrupted` line under its heading naming the
+reason and the last cell with a row, and the JSON carries the same under `sweep.interrupted`. A
+line of the rows file that cannot be read, such as a row cut short, is left out and counted
+there. The rows file is removed once the JSON file holds its rows, so it is left only by a run
+that was killed outright or whose JSON could not be built. The cell that was running when the
+sweep stopped has no row.
+
 | Column                        | What it is                                                                                                                                                                                                                                                                                                             |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | N, cap                        | callers and `--max-in-flight` of the cell                                                                                                                                                                                                                                                                              |
@@ -182,7 +192,7 @@ calibration timings) and one proxy log per cell and for the calibration.
 | of them 429 after retries     | failures whose stderr matches `TooManyRequests` or `too many requests`, which is what `kubectl` prints once client-go's retries of a `429` are spent; the rest are in the JSON by exit code                                                                                                                            |
 | cut off                       | invocations ended by their deadline 15 seconds after the cell's end, or that failed once the cell was being stopped or the proxy was gone; neither a run nor a failure                                                                                                                                                 |
 | peak RSS MiB, VmHWM MiB       | the highest `VmRSS` a sample saw, and `VmHWM` at the last reading (after the callers; for a proxy that died, up to half a second before)                                                                                                                                                                               |
-| MiB per slot                  | peak RSS less the RSS before the callers started, over the peak slots in use                                                                                                                                                                                                                                           |
+| RSS growth MiB per slot used  | peak RSS less the RSS before the callers started, over the peak slots in use, on the profile's pages (small ones on `smoke`); what the run showed, not what a slot costs, and not a figure to size the cap or the memory limit with                                                                                    |
 | proxy CPU, average cores used | the proxy's CPU time over the cell divided by the cell's length: `usage_usec` of its cgroup's `cpu.stat` in `cgroup` mode, else user plus system time from `/proc/<pid>/stat`; the window opens after the warm-up read and closes when the callers have ended; for a proxy that died outside a cgroup, the last sample |
 | whole-host CPU busy %         | the share of all CPUs' time over the same window that was not idle or waiting on I/O, from `/proc/stat`: the callers, the proxy and the kwok control plane together                                                                                                                                                    |
 | limit mode                    | `cgroup` or `none`, below                                                                                                                                                                                                                                                                                              |
@@ -237,6 +247,10 @@ What the sweep does not say:
 - The response cache is in the binary's default configuration, which
   [`k8s-api-proxy/README.md`](../../../k8s-api-proxy/README.md) describes.
 - Each cell's counters include the one warm-up read made before the callers start.
+- How a caller's read is classified (success, 429 after retries, other failure, cut off) is
+  checked by `tests/test_scale_lane_wiring.py`, which reads the script's `classify_read` function
+  and evaluates its branches in Python. No test runs the function in bash, nor the stop file and
+  the proxy liveness check that feed it; only the sweep does.
 - A runner is a shared machine. Compare rows within one run before comparing runs.
 
 ## Known limits

@@ -382,6 +382,30 @@ class ReadRedactionTest(RoutesTestCase):
         self.assertEqual(200, status, answer)
         self.assertEqual(json.loads(stored), answer)
 
+    def test_a_report_that_the_redaction_cannot_process_is_a_502_with_no_content(self):
+        # A stand-in for the function raises: whatever makes it fail, the
+        # route answers on its own account and sends nothing of the store.
+        self.store.answer = (200, json.dumps({"summary": "a line of the stored report"}).encode())
+        failure = mock.patch.object(
+            credential_proxy, "redact_reply_body", side_effect=RuntimeError("the stand-in does not process this body")
+        )
+        with failure:
+            status, answer = self.request("GET", f"{STREAM}/latest", token=REPORT["token"])
+        self.assertEqual((502, credential_proxy.AUDIT_REPORT_UNREADABLE_CODE), (status, answer.get("code")), answer)
+        text = json.dumps(answer) + "\n".join(self.records)
+        self.assertNotIn("a line of the stored report", text)
+        # The exception type is in a line of its own; its message is in no line.
+        self.assertNotIn("the stand-in", text)
+        self.assertTrue(
+            any("audit-report answer unreadable type=RuntimeError" in record for record in self.records),
+            self.records,
+        )
+        self.assertTrue(
+            any(f"status=502 outcome={credential_proxy.AUDIT_REPORT_UNREADABLE_OUTCOME}" in r for r in self.records),
+            self.records,
+        )
+        self.assertFalse(any("outcome=relayed" in record for record in self.records), self.records)
+
     def _a2a_reports_read(self, stored, writer):
         # The A2A gateway's relay posts the report to chat. A profile worker's
         # raw store PUT skips `finish`'s redaction, so the read is redacted here.
@@ -454,6 +478,23 @@ class RefusalTest(RoutesTestCase):
         trigger = task_credential.TaskTrigger(name=f"schedule/{OTHER_AUDIT}", origin="builtin", stream=OTHER_AUDIT)
         CredentialProxyHandler.profile_gate = _StandInGate("auditor", trigger)
         self.assert_refused(self.request("PUT", f"{STREAM}/runs/{RUN}", token="t"), credential_proxy.RULE_REPORT_TRIGGER_STREAM)
+
+    def test_a_canarys_envelope_is_stored_under_its_own_stream_never_its_audits(self):
+        # #8623: a canary of AUDIT runs on AUDIT-canary, and its envelope's
+        # audit_id is AUDIT. The stream a write lands on is the path's, held
+        # to the verified trigger's stream; the body's audit_id is never read,
+        # so a canary can't overwrite its audit's latest or ring.
+        canary = f"{AUDIT}-canary"
+        trigger = task_credential.TaskTrigger(name=f"schedule/{canary}", origin="builtin", stream=canary)
+        CredentialProxyHandler.profile_gate = _StandInGate("auditor", trigger)
+        body = json.dumps({"audit_id": AUDIT, "shadow": True, "shadow_stream": canary}).encode("utf-8")
+        for method, path in (("PUT", f"{STREAM}/runs/{RUN}"), ("PUT", f"{STREAM}/latest"), ("DELETE", f"{STREAM}/latest")):
+            with self.subTest(base=(method, path)):
+                self.assert_refused(self.request(method, path, token="t", body=body if method == "PUT" else None),
+                                    credential_proxy.RULE_REPORT_TRIGGER_STREAM)
+        path = f"/v1/audit-reports/{canary}/{GITOPS_KEY}/runs/{RUN}"
+        self.assert_relayed("PUT", path, self.request("PUT", path, token="t", body=body), body)
+        self.assertEqual([f"builtin-schedule:{canary}:task-1"], self.store.seen[-1]["writer"])
 
     def test_a_user_or_unknown_origin(self):
         # The verifier admits only builtin today (task_credential.TRIGGER_ORIGINS);
@@ -1764,6 +1805,29 @@ class DeclaredRouteTest(RoutesTestCase):
         self.assertEqual((200, json.loads(stored)), (status, answer))
         self.assertEqual([], self.search.calls)
         self.assertEqual(["GET"], [seen["method"] for seen in self.store.seen])
+
+    def test_a_record_that_the_redaction_cannot_process_is_a_502_with_no_content(self):
+        # A stand-in for the function raises: the route answers on its own
+        # account and sends nothing of the record.
+        stored = json.dumps({"run_id": self.RUN_TASK, "searched": [], "note": "a note of the run"}).encode("utf-8")
+        self.store.queue = [(200, stored)]
+        failure = mock.patch.object(
+            credential_proxy, "redact_reply_body", side_effect=RuntimeError("the stand-in does not process this body")
+        )
+        with failure:
+            status, answer = self.ask()
+        self.assertEqual((502, credential_proxy.AUDIT_REPORT_UNREADABLE_CODE), (status, answer.get("code")), answer)
+        text = json.dumps(answer) + "\n".join(self.records)
+        self.assertNotIn("a note of the run", text)
+        self.assertNotIn("the stand-in", text)
+        self.assertTrue(
+            any("audit-report answer unreadable type=RuntimeError" in record for record in self.records),
+            self.records,
+        )
+        self.assertTrue(
+            any(f"status=502 outcome={credential_proxy.AUDIT_REPORT_UNREADABLE_OUTCOME}" in r for r in self.records),
+            self.records,
+        )
 
     def test_a_body_is_refused_before_anything_is_read(self):
         for body in (BODY, b"{}", b" "):
