@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Synthetic values only.
@@ -254,12 +253,12 @@ func TestEmbeddedObjectsAreReadInLinearTime(t *testing.T) {
 		"values that decode, then a long tail":                                        "Secret\n" + strings.Repeat("{},\n", 250) + strings.Repeat("x,\n", 1<<20),
 	} {
 		t.Run(name, func(t *testing.T) {
-			start := time.Now()
+			// The whole path runs too; a quadratic read fails the package's
+			// timeout. No wall-clock bound here: under -race on a loaded CI
+			// runner these take longer than any bound that would catch a
+			// regression, and the byte count below is the deterministic check.
 			var s Seen
 			s.CollectToolResult(stdoutResult(t, text))
-			if d := time.Since(start); d > 30*time.Second {
-				t.Errorf("a %d-byte result took %v", len(text), d)
-			}
 			// What the retries' decoders take from the text is bounded by a
 			// multiple of its length: twice past their stretches, once more
 			// for the stretches themselves, and the decoder's buffering.
