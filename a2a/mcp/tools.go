@@ -436,6 +436,9 @@ func writeEventPage(sb *strings.Builder, page EventPage, heard bool, since uint6
 	if page.ResultsDropped > 0 {
 		fmt.Fprintf(sb, "%d chain results of this conversation were dropped: this server keeps the newest %d per conversation, "+
 			"each for %s.\n", page.ResultsDropped, maxResultsPerConversation, resultRetention)
+		if page.ResultsDroppedNewest > since {
+			fmt.Fprintf(sb, "Some of the dropped chain results were newer than since %d.\n", since)
+		}
 	}
 	if page.Rejected > 0 {
 		fmt.Fprintf(sb, "%d malformed frames were ignored.\n", page.Rejected)
@@ -513,6 +516,13 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 				}
 				if err != nil {
 					return "", err
+				}
+				// A finished task that delegated nothing is its own
+				// whole answer, now returned: its result frame is no
+				// news to poll_events. A delegating root's text is not
+				// its chain's answer, so its result stays owed.
+				if task != nil && task.Final && !delegated(task) && convs != nil {
+					convs.events.MarkAnswered(ref.TaskID)
 				}
 				var sb strings.Builder
 				writeTask(&sb, ref, task)
@@ -645,6 +655,20 @@ func writeTask(sb *strings.Builder, ref TaskRef, t *lib.Task) {
 // writeOutcome renders a turn: its task, the tasks delegated from it, and the
 // answer from whichever of them holds it.
 func writeOutcome(sb *strings.Builder, out TurnOutcome) {
+	if r := out.ChainResult; r != nil {
+		// The chain answered as the turn settled: its result frame is
+		// the answer, the root's own text only the delegation step. The
+		// frame's state is a subject token or unset (parseEventFrame).
+		state := r.State
+		if state == "" {
+			state = string(lib.StateCompleted)
+		}
+		fmt.Fprintf(sb, "Task `%s`: **%s**; the answer is the delegated chain's result.\n\n", out.Root, state)
+		sb.WriteString(capText(r.Text))
+		sb.WriteString("\n")
+		writeFollowed(sb, out.Followed)
+		return
+	}
 	if out.ChainPending {
 		// The root's own text ("delegated to <profile>") is the step that
 		// handed the work on, not the answer: shown as such, on one line.

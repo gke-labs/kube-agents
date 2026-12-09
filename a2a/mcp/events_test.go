@@ -1269,18 +1269,34 @@ func TestAPendingChainSaysWhereItsAnswerComes(t *testing.T) {
 		mustNotContain(t, sb.String(), "no handoff or card subtask seen", "said no cards were left pending")
 	}
 
-	// The root's result kept between the settle and the read stays newer
-	// than the cursor the turn points poll_events at.
+	// With nothing of the root's in the buffer, the cursor handed out is
+	// the buffer's: what the turn showed does not come again, and the
+	// root's result, when it comes, is newer.
 	if _, err := b.events.Watch("tok", true); err != nil {
 		t.Fatal(err)
 	}
 	put(b.events, "tok", notifyFrame("n-other", "task-other", "another turn's report"))
-	put(b.events, "tok", resultFrame(root.TaskID, false))
 	out := TurnOutcome{Root: root, Task: plain, ChainPending: true}
 	b.gatherStepReports(t.Context(), w, &out, nil)
-	if out.ReportCursor != 1 {
-		t.Errorf("ReportCursor %d, want 1: the root's result is cursor 2", out.ReportCursor)
+	if !out.ChainPending || out.ReportCursor != 1 {
+		t.Errorf("pending %v, ReportCursor %d; want pending at the buffer's cursor 1", out.ChainPending, out.ReportCursor)
 	}
+
+	// The root's result kept between the settle and the read is the
+	// chain's answer after all: the turn is not pending and returns it.
+	answer := resultFrame(root.TaskID, false)
+	answer.Text = "the chain answered at the last moment"
+	put(b.events, "tok", answer)
+	out = TurnOutcome{Root: root, Task: plain, ChainPending: true}
+	b.gatherStepReports(t.Context(), w, &out, nil)
+	if out.ChainPending || out.ChainResult == nil || out.ReportsEnd != reportsNoCards {
+		t.Fatalf("pending %v, result %v, ReportsEnd %d; want the result as the answer and reportsNoCards", out.ChainPending, out.ChainResult, out.ReportsEnd)
+	}
+	var sb strings.Builder
+	writeOutcome(&sb, out)
+	writeReports(&sb, out, "tok")
+	mustContain(t, sb.String(), "Task `"+root.String()+"`: **completed**; the answer is the delegated chain's result.\n\nthe chain answered at the last moment\n")
+	mustNotContain(t, sb.String(), "**pending**", "has not answered yet")
 }
 
 // Chain results are kept for poll_events within bounds of their own: a
@@ -1341,7 +1357,8 @@ func TestChainResultsAreKeptWithinTheirBounds(t *testing.T) {
 	var sb strings.Builder
 	writeEventPage(&sb, p, true, 0)
 	mustContain(t, sb.String(), "Chain result for root `task-r0` (message `r-task-r0`, task `task-r0`, `completed`)", "Report from a card (message `n-1`",
-		fmt.Sprintf("2 chain results of this conversation were dropped: this server keeps the newest %d per conversation", maxResultsPerConversation))
+		fmt.Sprintf("2 chain results of this conversation were dropped: this server keeps the newest %d per conversation", maxResultsPerConversation),
+		"Some of the dropped chain results were newer than since 0.")
 
 	clock = clock.Add(resultRetention + time.Second)
 	p = e.Since(t.Context(), "tok", 0, 0)
@@ -1357,6 +1374,85 @@ func TestChainResultsAreKeptWithinTheirBounds(t *testing.T) {
 		t.Errorf("byte counts log %d, total %d; frames hold %d", e.logs["tok"].bytes, e.bytes, sum)
 	}
 	e.mu.Unlock()
+}
+
+// A result for a root whose answer was returned is not kept: one kept is
+// removed when the answer goes out, and one heard after is dropped. So an
+// ordinary turn's own result does not come back from poll_events, and any
+// number of answered turns does not push out a pending root's result. A
+// report's edit never replaces a result with the same message id.
+func TestAnAnsweredRootsResultIsNotKept(t *testing.T) {
+	e := NewEvents(&fakeSubscriber{})
+	clock := time.Unix(1_000_000, 0)
+	e.now = func() time.Time { return clock }
+	if _, err := e.Watch("tok", true); err != nil {
+		t.Fatal(err)
+	}
+	put(e, "tok", resultFrame("task-pending", false))
+	for i := range 2*maxResultsPerConversation + 1 {
+		root := fmt.Sprintf("task-o%d", i)
+		if i%2 == 0 {
+			// Heard before the answer went out: removed with it.
+			put(e, "tok", resultFrame(root, false))
+			e.MarkAnswered(root)
+		} else {
+			// Heard after: dropped.
+			e.MarkAnswered(root)
+			put(e, "tok", resultFrame(root, false))
+		}
+	}
+	p := e.Since(t.Context(), "tok", 0, 0)
+	if len(p.Frames) != 1 || p.Frames[0].TaskID != "task-pending" || p.ResultsDropped != 0 {
+		t.Fatalf("kept %+v, %d results dropped; want only task-pending's result", p.Frames, p.ResultsDropped)
+	}
+	e.mu.Lock()
+	if n := frameSize(p.Frames[0].ConsoleOutFrame); e.bytes != n || e.logs["tok"].bytes != n {
+		t.Errorf("byte counts log %d, total %d; the frame holds %d", e.logs["tok"].bytes, e.bytes, n)
+	}
+	e.mu.Unlock()
+
+	edit := notifyFrame("r-task-pending", "task-a", "an edit under a result's id")
+	edit.Edit = true
+	put(e, "tok", edit)
+	p = e.Since(t.Context(), "tok", 0, 0)
+	if len(p.Frames) != 2 || p.Frames[0].Kind != frameKindResult || p.Frames[0].Text != "the chain's answer" {
+		t.Errorf("a report's edit touched a result: %+v", p.Frames)
+	}
+
+	// A mark expires with the results it guards, and the marks are bounded.
+	clock = clock.Add(answeredRetention + time.Second)
+	put(e, "tok", resultFrame("task-o1", false))
+	if p = e.Since(t.Context(), "tok", 0, 0); !slices.ContainsFunc(p.Frames, func(f EventFrame) bool { return f.TaskID == "task-o1" }) {
+		t.Error("a result was dropped for a mark past answeredRetention")
+	}
+	for i := range maxAnsweredRoots + 10 {
+		e.MarkAnswered(fmt.Sprintf("task-m%d", i))
+	}
+	if n := len(e.answered); n > maxAnsweredRoots {
+		t.Errorf("%d answered marks, cap %d", n, maxAnsweredRoots)
+	}
+}
+
+// An ordinary turn's own result, heard before or after send_message
+// returns, does not come back from poll_events as a chain result.
+func TestAnOrdinaryTurnsResultIsNotPolledAgain(t *testing.T) {
+	setReportQuiet(t, 300*time.Millisecond)
+	for _, delay := range []time.Duration{0, time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			s, _, _, _ := turnServer(t, gatewayScenario{finish: true, after: func(nc *nats.Conn, token string, turn int32) {
+				time.Sleep(delay)
+				end := resultFrame(fmt.Sprintf("task-root%d", turn), false)
+				end.Text = "the turn's own answer again"
+				publishNotify(nc, token, end)
+			}})
+			mustContain(t, send(t, s, map[string]any{"text": "restart checkout", "wait_seconds": turnWaitSecs}), answerText)
+			time.Sleep(delay + reportDelay)
+			got := poll(t, s, map[string]any{"wait_seconds": 1})
+			// (The fake gateway posts an earlier turn's result too: that one is
+			// no answer this server returned, so it stays.)
+			mustNotContain(t, got, "Chain result for root `task-root", "the turn's own answer again")
+		})
+	}
 }
 
 // The root's result with cardsPending gathers the card's report that comes

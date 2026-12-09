@@ -281,6 +281,8 @@ The other tools are `read_topics` (the install's standing topics and agent cards
 
 A question the install hands to a card, which is common for anything that reads a cluster, can come back first as a short acknowledgement such as "checking namespaces on the host cluster." The card's report arrives after `send_message` has returned. The answer ends with the `conversation_token` and `since` cursor to read it with: call `poll_events` with those two, and it returns the reports posted since that cursor. Set `wait_seconds` (60 at most) to have it wait for a report when none has arrived yet, and pass the cursor it returns on the next call. A `status` message on the same conversation lists the cards and whether each is done, but not what they found.
 
+A streamed turn that delegates can settle before the delegated work answers, for example while the child task waits at the dispatcher. Its status is then `pending`, not `completed`, and the answer says to poll. `poll_events` returns that answer when it comes, labelled as the chain result for the turn's root task.
+
 To answer a report, send the next message with `reply_to` set to the task its heading gave as `on task`; the agent then reads that report before answering, on either route.
 
 ## Troubleshooting

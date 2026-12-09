@@ -26,11 +26,14 @@ import (
 // terminal result (kind "result", under the chain's root task) is posted
 // there too, and kept, within bounds of its own, for poll_events: a streamed
 // turn that settles before its delegated chain answers (a child queued at
-// the dispatcher) points its caller there for the answer. Every result is
-// kept, not only those of turns that settled pending: a filter set at the
-// settle would race the frame it waits for, a non-streamed turn whose wait
-// ran out wants the same answer, and a result for a turn that already
-// returned is harmless and bounded. Live only: a frame published before the
+// the dispatcher) points its caller there for the answer. The gateway posts
+// a result at the end of every console turn, not only a delegated chain's,
+// so a result is kept only for a root whose answer this server has not
+// returned: once a turn hands its answer back (MarkAnswered), any result
+// kept for its root is removed and a later one is not kept. Results of
+// pending settles, and of non-streamed waits that ran out, stay, and
+// ordinary turns neither repeat their answers on poll_events nor push a
+// pending answer out of the cap. Live only: a frame published before the
 // server heard of the conversation, or before a restart, is lost.
 const (
 	frameKindNotify = "notify"
@@ -51,6 +54,12 @@ const (
 	// resultRetention is how long a chain result is kept after it was
 	// heard; an older one is no longer returned, and is removed uncounted.
 	resultRetention = eventRetention
+	// maxAnsweredRoots bounds the roots whose answer was returned
+	// (MarkAnswered), across every conversation; past it the oldest mark
+	// goes. answeredRetention is how long a mark is kept: as long as a
+	// result would be.
+	maxAnsweredRoots  = 4096
+	answeredRetention = resultRetention
 	// maxEventIDBytes bounds a frame's message id, and maxEventStateBytes its
 	// state; a frame whose id is past it is refused, a state past it unset.
 	maxEventIDBytes    = 256
@@ -103,8 +112,10 @@ type EventPage struct {
 	DroppedNewest uint64
 	Rejected      uint64
 	// ResultsDropped counts the conversation's chain results dropped for
-	// maxResultsPerConversation.
-	ResultsDropped uint64
+	// maxResultsPerConversation, and ResultsDroppedNewest is the newest
+	// cursor among them.
+	ResultsDropped       uint64
+	ResultsDroppedNewest uint64
 }
 
 // Events holds every known conversation's listener and buffer. Its cursor is
@@ -119,6 +130,9 @@ type Events struct {
 	bytes int
 	// now is the clock retention is measured by; tests set it.
 	now func() time.Time
+	// answered holds the roots whose answer a turn returned, by task id
+	// (task ids are unique across conversations), and when.
+	answered map[string]time.Time
 }
 
 // eventLog is one conversation's listener and buffer. frames is in arrival
@@ -141,6 +155,8 @@ type eventLog struct {
 	droppedNewest  uint64
 	rejected       uint64
 	resultsDropped uint64
+	// resultsDroppedNewest is the newest cursor among resultsDropped.
+	resultsDroppedNewest uint64
 	// active is the last use or the last frame, which retention counts from.
 	active time.Time
 	// changed is closed, and replaced, on every frame kept.
@@ -149,7 +165,51 @@ type eventLog struct {
 
 // NewEvents returns an empty set of listeners on client.
 func NewEvents(client coreSubscriber) *Events {
-	return &Events{client: client, logs: map[string]*eventLog{}, now: time.Now}
+	return &Events{client: client, logs: map[string]*eventLog{}, now: time.Now, answered: map[string]time.Time{}}
+}
+
+// MarkAnswered records that a turn returned root's answer to its client:
+// any result kept for root is removed, uncounted, and a result for it heard
+// later is not kept. The marks are bounded (maxAnsweredRoots, the oldest
+// going) and expire after answeredRetention.
+func (e *Events) MarkAnswered(root string) {
+	if e == nil || !lib.ValidSubjectToken(root) {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.now()
+	for id, at := range e.answered {
+		if now.Sub(at) > answeredRetention {
+			delete(e.answered, id)
+		}
+	}
+	if _, ok := e.answered[root]; !ok && len(e.answered) >= maxAnsweredRoots {
+		oldest := ""
+		for id, at := range e.answered {
+			if oldest == "" || at.Before(e.answered[oldest]) {
+				oldest = id
+			}
+		}
+		delete(e.answered, oldest)
+	}
+	e.answered[root] = now
+	for _, l := range e.logs {
+		for i := 0; i < len(l.frames); {
+			if b := l.frames[i]; b.Kind == frameKindResult && b.TaskID == root {
+				e.bytes -= l.remove(i)
+				continue
+			}
+			i++
+		}
+	}
+}
+
+// answeredLocked reports whether root's answer was returned within
+// answeredRetention.
+func (e *Events) answeredLocked(root string) bool {
+	at, ok := e.answered[root]
+	return ok && e.now().Sub(at) <= answeredRetention
 }
 
 // Watch listens to the conversation's frames, if it does not already, and
@@ -367,7 +427,7 @@ func parseEventFrame(data []byte) (f ConsoleOutFrame, keep, valid bool) {
 		if len(f.MessageID) > maxEventIDBytes || !utf8.ValidString(f.MessageID) {
 			f.MessageID = ""
 		}
-		f.Edit, f.CardsPending, f.InReplyTo = false, false, ""
+		f.Edit, f.InReplyTo = false, ""
 	default:
 		return f, false, true
 	}
@@ -403,6 +463,9 @@ func (e *Events) addLocked(l *eventLog, f ConsoleOutFrame) {
 	before := l.bytes
 	var heard time.Time
 	if f.Kind == frameKindResult {
+		if e.answeredLocked(f.TaskID) {
+			return
+		}
 		heard = e.now()
 	}
 	if !l.addHeard(f, e.cursor+1, heard) {
@@ -439,7 +502,11 @@ func (l *eventLog) add(f ConsoleOutFrame, cursor uint64) bool {
 // addHeard is add, with heard the time a chain result was kept at. A result
 // past maxResultsPerConversation drops the oldest result, never a report.
 func (l *eventLog) addHeard(f ConsoleOutFrame, cursor uint64, heard time.Time) bool {
-	at := slices.IndexFunc(l.frames, func(b EventFrame) bool { return b.MessageID == f.MessageID })
+	// Only a report is ever an edit, and only of a report: a result never
+	// matches, nor is matched, by message id.
+	at := slices.IndexFunc(l.frames, func(b EventFrame) bool {
+		return f.Kind == frameKindNotify && b.Kind == frameKindNotify && b.MessageID == f.MessageID
+	})
 	if !f.Edit && at >= 0 && l.frames[at].Edited {
 		return false
 	}
@@ -465,6 +532,7 @@ func (l *eventLog) addHeard(f ConsoleOutFrame, cursor uint64, heard time.Time) b
 			if i < 0 {
 				break
 			}
+			l.resultsDroppedNewest = max(l.resultsDroppedNewest, l.frames[i].Cursor)
 			l.remove(i)
 			l.resultsDropped++
 			if i < at {
@@ -551,7 +619,7 @@ func (e *Events) snapshot(token string) (EventPage, <-chan struct{}) {
 	}
 	e.expireLocked(l)
 	return EventPage{Frames: slices.Clone(l.frames), Cursor: e.cursor, Dropped: l.dropped, DroppedNewest: l.droppedNewest,
-		Rejected: l.rejected, ResultsDropped: l.resultsDropped}, l.changed
+		Rejected: l.rejected, ResultsDropped: l.resultsDropped, ResultsDroppedNewest: l.resultsDroppedNewest}, l.changed
 }
 
 // Cursor is the latest cursor across every conversation: 0 before the first

@@ -867,6 +867,9 @@ func FormatTurnCustomToolEnvelope(stepOut TurnStepOutcome) (title, markdown, res
 	if answerText == "" && out.Task != nil {
 		answerText = taskResultText(out.Task)
 	}
+	if out.ChainResult != nil {
+		answerText = out.ChainResult.Text
+	}
 	progressText := ""
 	if activeTask != nil {
 		progressText = artifactText(activeTask, lib.ArtifactProgress)

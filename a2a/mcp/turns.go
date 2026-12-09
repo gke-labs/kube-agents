@@ -1920,6 +1920,10 @@ type TurnOutcome struct {
 	// delegation step; the chain's answer comes later, as the root's
 	// result frame, which poll_events returns.
 	ChainPending bool
+	// ChainResult is the root's result frame, when it was kept by the
+	// time a turn that reached the grace read the conversation's buffer:
+	// the chain answered after all, and its text is the turn's answer.
+	ChainResult *EventFrame
 }
 
 // cardsSignal is what the gateway's result frame for a turn's root said
@@ -2017,6 +2021,11 @@ func (b *NATSBus) WaitForTurn(ctx context.Context, w *turnWatch, root TaskRef, w
 	out, ended, err := b.waitForChain(ctx, w, root)
 	if err != nil {
 		return out, err
+	}
+	// An ended chain's answer is returned now: its root's result frame,
+	// kept or still to come, is no news to poll_events.
+	if ended {
+		b.events.MarkAnswered(root.TaskID)
 	}
 	b.gatherReports(ctx, w, &out, ended)
 	return out, nil
@@ -2199,6 +2208,12 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 	st.lastReportedActs = nextActs
 
 	if !stillRunning {
+		// The settled turn returns its answer, unless its chain is still
+		// to answer or this re-read did not follow it: then the root's
+		// result frame is the answer poll_events still owes.
+		if !out.ChainPending && !out.Unfollowed {
+			b.events.MarkAnswered(root.TaskID)
+		}
 		if st.token != "" && !st.superseded.Load() {
 			convs.setRunning(st.token, nil)
 		}
@@ -2499,19 +2514,33 @@ func (b *NATSBus) gatherStepReports(ctx context.Context, w *turnWatch, out *Turn
 				out.Reports = append(out.Reports, f)
 			}
 		}
+		// A turn that reached the grace may have had the root's result
+		// arrive since the settle looked: then the chain answered, and
+		// that result is the answer. Otherwise nothing of the root's is
+		// in the buffer yet, so its result comes after the cursor handed
+		// out, and no report shown comes again.
+		if out.ChainPending {
+			for _, f := range page.Frames {
+				if f.Kind == frameKindResult && f.TaskID == out.Root.TaskID && f.Cursor > w.since {
+					r := f
+					out.ChainResult = &r
+				}
+			}
+			if r := out.ChainResult; r != nil {
+				seen, pending = true, pending || r.CardsPending
+			}
+			out.ChainPending = !seen
+		}
 		// The step poll often sees the root end before the gateway's
 		// result frame arrives: name that frame only when it was heard.
 		switch {
 		case out.ChainPending:
 			out.ReportsEnd = reportsChainUnanswered
-			// A root result kept after the settle looked for one, but
-			// before this read, must stay newer than the cursor the turn
-			// points poll_events at.
-			for _, f := range page.Frames {
-				if f.Kind == frameKindResult && f.TaskID == out.Root.TaskID && f.Cursor > w.since && f.Cursor <= out.ReportCursor {
-					out.ReportCursor = min(out.ReportCursor, f.Cursor-1)
-				}
-			}
+		case seen && pending:
+			// Only a chain that answered at the last moment gets here:
+			// its result handed work to cards, so their reports are
+			// gathered as for any such turn.
+			b.gatherReports(ctx, w, out, true)
 		case seen:
 			out.Cards, out.ReportsEnd = cardsNone, reportsNoCards
 		default:
