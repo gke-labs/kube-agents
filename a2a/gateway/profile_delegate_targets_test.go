@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -281,7 +282,7 @@ func TestAProfileSubmissionWithoutAListIsAsBefore(t *testing.T) {
 		if _, ok, _ := lib.ScopeClustersOf(parts); ok {
 			t.Fatalf("%s carries a scopeClusters part", what)
 		}
-		route, err := r.g.profileRouteFor("prod-east", params, tier, kind)
+		route, err := r.g.profileRouteFor("prod-east", params, tier, kind, routeAuthors{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -420,6 +421,44 @@ func TestAScheduledRunListsWhatItsDelegationAccepts(t *testing.T) {
 	}
 }
 
+// TestAScheduledRunWithNoClusterChildIsLogged is #8398's shape: the chart's
+// fleet-audit (unattended alone) beside a cluster profile at read alone. A
+// scheduled run is offered no profile to hand its clusters to, which its
+// worker's tool reads as nobody, so the gateway says so in its log, naming
+// the task and the profile.
+func TestAScheduledRunWithNoClusterChildIsLogged(t *testing.T) {
+	t.Parallel()
+	logs := &lockedBuffer{}
+	tr := startTriggerRigWithLogger(t, func(c *Config) { c.DelegationWidthMax = 4 }, slog.New(slog.NewTextHandler(logs, nil)))
+	tr.g.profiles.put("fleet-audit", &lib.AgentCard{Name: "fleet-audit", Tiers: []string{"unattended"}, Delegates: true})
+	tr.g.profiles.put("cluster", &lib.AgentCard{Name: "cluster", Tiers: []string{"read"}, Parameters: clusterParams})
+	origin, _ := startScheduledParent(t, tr)
+	if names := targetNames(targetsOn(t, &origin)); slices.ContainsFunc(names, func(n string) bool { return n != "fleet-audit" }) {
+		t.Fatalf("the scheduled run's targets = %v, want none but its own profile", names)
+	}
+	const want = "may delegate to no other profile"
+	got := logs.String()
+	if !strings.Contains(got, want) || !strings.Contains(got, "taskId="+origin.TaskID) || !strings.Contains(got, "profile=fleet-audit") ||
+		!strings.Contains(got, "belowSchedule=true") {
+		t.Fatalf("the gateway's log has no line saying %q for task %s:\n%s", want, origin.TaskID, got)
+	}
+}
+
+// TestAScheduledRunWithAClusterChildLogsNothing: with the cluster profile at
+// unattended (the rig's), the list has it and the gateway says nothing.
+func TestAScheduledRunWithAClusterChildLogsNothing(t *testing.T) {
+	t.Parallel()
+	logs := &lockedBuffer{}
+	tr := startTriggerRigWithLogger(t, func(c *Config) { c.DelegationWidthMax = 4 }, slog.New(slog.NewTextHandler(logs, nil)))
+	origin, _ := startScheduledParent(t, tr)
+	if names := targetNames(targetsOn(t, &origin)); !slices.Contains(names, "cluster") {
+		t.Fatalf("precondition: the scheduled run's targets = %v, want cluster on it", names)
+	}
+	if got := logs.String(); strings.Contains(got, "may delegate to no other profile") {
+		t.Fatalf("the gateway logged a missing child with cluster on the list:\n%s", got)
+	}
+}
+
 // TestAScheduledRunOfANonDelegatingProfileIsAsBefore: a run of a profile
 // whose card doesn't delegate carries no delegateTargets part, and its
 // submission is byte for byte what publishTriggerRun built before the list
@@ -438,7 +477,7 @@ func TestAScheduledRunOfANonDelegatingProfileIsAsBefore(t *testing.T) {
 		t.Fatal("a non-delegating profile's scheduled run carries a scopeClusters part")
 	}
 	s := goodScheduleSubmit()
-	route, err := tr.g.profileRouteFor(s.Profile, s.Parameters, capability.TierUnattended, lib.SubmitKindTop)
+	route, err := tr.g.profileRouteFor(s.Profile, s.Parameters, capability.TierUnattended, lib.SubmitKindTop, routeAuthors{})
 	if err != nil {
 		t.Fatal(err)
 	}

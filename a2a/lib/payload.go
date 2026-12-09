@@ -299,6 +299,15 @@ type TaskParameters struct {
 	// record. Both rules are the gateway's to keep (#4457): the dispatcher
 	// can't tell a parent's value from a raised one. Absent means false.
 	ChangeRequested bool `json:"changeRequested,omitempty"`
+	// MaxTurns caps each of the task's turns' model calls below the worker's
+	// own per-turn budget:
+	// a schedule's spec.maxTurns, set by the gateway from the trigger
+	// submission (#8121). The worker runs the task with the lower of the
+	// two, so a submission can lower the profile's cap and never raise it.
+	// Zero, or absent, is none: the worker's budget stands. A worker or a
+	// dispatcher from before the field ignores it, and the run keeps the
+	// profile's cap. A child task carries none: it keeps its own profile's.
+	MaxTurns int32 `json:"maxTurns,omitempty"`
 }
 
 // The bounds ValidateTaskParameters holds a parameter set to. A name is a
@@ -341,9 +350,24 @@ func ValidateTaskParameters(params map[string]string) error {
 
 const taskParametersKey = "taskParameters"
 
+// validateTaskMaxTurns holds a task's MaxTurns to the bounds a trigger
+// submission's is held to: 0 (none) to TriggerSubmitMaxTurnsMax.
+func validateTaskMaxTurns(n int32) error {
+	if n < 0 || n > TriggerSubmitMaxTurnsMax {
+		return fmt.Errorf("task max turns %d is outside 0-%d", n, TriggerSubmitMaxTurnsMax)
+	}
+	return nil
+}
+
 // TaskParametersPart is p as a data part, refused when p breaks the bounds.
+// Its parameters object is written even when empty, never null: a reader
+// refuses a part without one (TaskParametersOf), so a part carried only for
+// MaxTurns stays one a reader from before that field accepts.
 func TaskParametersPart(p TaskParameters) (Part, error) {
 	if err := ValidateTaskParameters(p.Parameters); err != nil {
+		return Part{}, err
+	}
+	if err := validateTaskMaxTurns(p.MaxTurns); err != nil {
 		return Part{}, err
 	}
 	if p.Parameters == nil {
@@ -382,6 +406,9 @@ func TaskParametersOf(parts []Part) (TaskParameters, bool, error) {
 			return TaskParameters{}, true, errors.New("task parameters: the part carries no parameters object")
 		}
 		if err := ValidateTaskParameters(tp.Parameters); err != nil {
+			return TaskParameters{}, true, err
+		}
+		if err := validateTaskMaxTurns(tp.MaxTurns); err != nil {
 			return TaskParameters{}, true, err
 		}
 		found = &tp
@@ -1367,6 +1394,12 @@ type AgentCard struct {
 	// ClusterRef pins a profile to one cluster; absent on a profile that
 	// takes its target as task parameters.
 	ClusterRef *ClusterRef `json:"clusterRef,omitempty"`
+	// TargetShape is the target-shape mark of a bound profile:
+	// TargetShapeNamespace, or empty and absent on a profile with no mark.
+	// The gateway reads it into the card and does not act on it.
+	// ValidTargetShape says whether the mark is one this build knows; a card
+	// with another mark decodes and is kept in the directory with that mark.
+	TargetShape TargetShape `json:"targetShape,omitempty"`
 	// Parameters are the task parameters the profile's persona declares.
 	Parameters []ProfileParameter `json:"parameters,omitempty"`
 	// Delegates says the profile's tasks may delegate (AgentProfile

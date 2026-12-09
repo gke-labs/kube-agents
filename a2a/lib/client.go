@@ -229,6 +229,14 @@ func fullJitterBackoff(attempt int) time.Duration {
 	return rand.N(ceil) // #nosec G404 -- backoff jitter, not a secret
 }
 
+// ReconnectDelay is the library's jittered reconnect delay option (NR-6),
+// exported for a caller that opens a raw nats.Conn beside its Client.
+func ReconnectDelay(o *nats.Options) error {
+	return nats.CustomReconnectDelay(func(attempts int) time.Duration {
+		return fullJitterBackoff(attempts)
+	})(o)
+}
+
 // msgIDHeaderOverhead is the wire cost of the Nats-Msg-Id header beyond the
 // id itself: "NATS/1.0\r\n" + "Nats-Msg-Id: " + "\r\n\r\n".
 var msgIDHeaderOverhead = len("NATS/1.0\r\n") + len(nats.MsgIdHdr) + len(": ") + len("\r\n\r\n")
@@ -395,9 +403,7 @@ func (c *Client) dial(extra ...nats.Option) (*nats.Conn, jetstream.JetStream, er
 		// like the callbacks below. A caller's reconnect timing is refused
 		// first, since this delay would silently override it.
 		refuseReconnectTiming,
-		nats.CustomReconnectDelay(func(attempts int) time.Duration {
-			return fullJitterBackoff(attempts)
-		}),
+		ReconnectDelay,
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			// Transient (NR-1): nats.go reconnects; tear nothing down.
 			if c.closing.Load() {
