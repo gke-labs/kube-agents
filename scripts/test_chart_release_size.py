@@ -56,7 +56,7 @@ class EncodingTest(unittest.TestCase):
 
     def test_the_threshold_is_the_limit_less_the_margin(self) -> None:
         self.assertEqual(crs.RECORD_LIMIT, 1048576)
-        self.assertEqual(crs.THRESHOLD, crs.RECORD_LIMIT - 96 * 1024)
+        self.assertEqual(crs.THRESHOLD, crs.RECORD_LIMIT - 92 * 1024)
 
 
 if __name__ == "__main__":
