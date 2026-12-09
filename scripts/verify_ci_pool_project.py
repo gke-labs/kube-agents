@@ -196,6 +196,7 @@ CHECK_TOKEN_MINTER = "token_minter"
 # api.github.com who it is, which needs a signer grant on the key and the
 # network; the scan holds neither and asks for this id instead.
 CHECK_TOKEN_MINTER_KMS = "token_minter_kms"
+CHECK_DRIFT_INGRESS = "drift_audit_ingress"
 CHECK_IDS = (
     CHECK_CODEBASE_MAPPING,
     CHECK_PROJECT_AND_APIS,
@@ -215,6 +216,7 @@ CHECK_IDS = (
     CHECK_POST_MERGE_SYNC,
     CHECK_TOKEN_MINTER,
     CHECK_TOKEN_MINTER_KMS,
+    CHECK_DRIFT_INGRESS,
 )
 # What a run without --checks does: every check but the KMS half of the
 # minter check, which CHECK_TOKEN_MINTER covers. The one definition, read by
@@ -247,6 +249,7 @@ CHECK_DISPLAY_NAMES = {
     CHECK_GITLAB_WORKLOAD_MANIFEST: "GitLab Workload Declaration",
     CHECK_LEDGER_READ_CREDENTIAL: "Ledger Read Credential",
     CHECK_GEMINI_KEY: "Gemini Developer API Key",
+    CHECK_DRIFT_INGRESS: "Drift Audit Ingress",
     CHECK_POST_MERGE_SYNC: "Post-merge Sync Deploy Key & Seeds",
     CHECK_TOKEN_MINTER: "Token Minter KMS & GSA",
     CHECK_TOKEN_MINTER_KMS: "Token Minter KMS & GSA",
@@ -284,7 +287,9 @@ GCP_CHECKS = (frozenset(CHECK_IDS) - {CHECK_CODEBASE_MAPPING, CHECK_GITOPS_DEFAU
 # GitOps default-branch read is in: one metadata call the job makes with whatever GitHub credential it
 # carries (GITOPS_READ_TOKEN_ENV), and records as not checked when it carries
 # none.
-POOL_STATE_CHECKS = (CHECK_PROJECT_AND_APIS, CHECK_IAM, CHECK_ARTIFACT_REGISTRY, CHECK_GKE_AND_STATE, CHECK_FORGE_PIECES, CHECK_GITOPS_DEFAULT_BRANCH, CHECK_GEMINI_KEY, CHECK_TOKEN_MINTER_KMS)
+# The drift ingress is in: securityReviewer carries its list reads and the
+# topic's policy read (GCLOUD_SURFACE_READ_ROLES).
+POOL_STATE_CHECKS = (CHECK_PROJECT_AND_APIS, CHECK_IAM, CHECK_ARTIFACT_REGISTRY, CHECK_GKE_AND_STATE, CHECK_FORGE_PIECES, CHECK_GITOPS_DEFAULT_BRANCH, CHECK_GEMINI_KEY, CHECK_TOKEN_MINTER_KMS, CHECK_DRIFT_INGRESS)
 # --report's document (docs/ci-health.md, "The pool-state scan").
 REPORT_SCHEMA_VERSION = 1
 REPORT_STATUS_PASS = "pass"
@@ -989,6 +994,41 @@ NIGHTLY_RUNNER_MEMBER = "serviceAccount:eval-baseline-recorder@kube-agents-prow.
 # The two runners read the eval nightlies' Gemini key secret, so each holds
 # GEMINI_KEY_ACCESSOR_ROLE on it.
 GEMINI_KEY_SECRET_ACCESSORS = (PROW_RUNNER_MEMBER, NIGHTLY_RUNNER_MEMBER)
+# The drift-audit ingress the composition's drift-pubsub module makes when
+# scripts/provision_ci_pool_project.sh sets enable_drift_pubsub: the topic,
+# the drift detector's subscription on it, and the Log Router sink that
+# publishes the project's audit records there, under the composition's
+# defaults (terraform/examples/full-install/variables.tf drift_pubsub_topic,
+# drift_pubsub_subscription, drift_pubsub_sink; hack/ci-deploy.sh points the
+# detector at the same subscription, EVAL_DRIFT_SUBSCRIPTION).
+DRIFT_INGRESS_TOPIC = "platform-agent-drift-audit"
+DRIFT_INGRESS_SUBSCRIPTION = "platform-agent-drift-audit-sub"
+DRIFT_INGRESS_SINK = "platform-agent-drift-audit-sink"
+DRIFT_INGRESS_PUBLISHER_ROLE = "roles/pubsub.publisher"
+FINDING_DRIFT_INGRESS_TOPIC_MISSING = "drift-ingress/topic/missing"
+FINDING_DRIFT_INGRESS_SUBSCRIPTION_MISSING = "drift-ingress/subscription/missing"
+FINDING_DRIFT_INGRESS_SUBSCRIPTION_TOPIC = "drift-ingress/subscription/topic"
+FINDING_DRIFT_INGRESS_SINK_MISSING = "drift-ingress/sink/missing"
+FINDING_DRIFT_INGRESS_SINK_DESTINATION = "drift-ingress/sink/destination"
+FINDING_DRIFT_INGRESS_SINK_WRITER = "drift-ingress/sink/writer-grant"
+# Every finding check_drift_audit_ingress emits. All lease-silent: no case on
+# the blocking roster reads the ingress (the drift cases run in the nightly),
+# so a presubmit that leases such a project passes, and the nightly drift
+# case is what it reds.
+DRIFT_INGRESS_FINDINGS = frozenset(
+    {
+        FINDING_DRIFT_INGRESS_TOPIC_MISSING,
+        FINDING_DRIFT_INGRESS_SUBSCRIPTION_MISSING,
+        FINDING_DRIFT_INGRESS_SUBSCRIPTION_TOPIC,
+        FINDING_DRIFT_INGRESS_SINK_MISSING,
+        FINDING_DRIFT_INGRESS_SINK_DESTINATION,
+        FINDING_DRIFT_INGRESS_SINK_WRITER,
+    }
+)
+LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | DRIFT_INGRESS_FINDINGS
+# How much of a refusal's text a detail line carries.
+DRIFT_INGRESS_ERR_EXCERPT = 200
+
 # Every finding check_gemini_api_key emits. None is lease-silent: the health
 # bot classes a run that leased a project with one as the pool's. The runs whose
 # eval-model pair names provider gemini read the key (docs/ci-pool-projects.md
@@ -1156,6 +1196,11 @@ GCLOUD_SURFACE_READ_ROLES = {
     "dns": ("roles/dns.reader",),
     "iam": ("roles/iam.securityReviewer",),
     "kms": ("roles/cloudkms.viewer",),
+    # check_drift_audit_ingress: pubsub.topics.list, pubsub.subscriptions.list
+    # and pubsub.topics.getIamPolicy, then logging.sinks.list, all carried by
+    # securityReviewer (verified on a pool project by the pool owner).
+    "logging": ("roles/iam.securityReviewer",),
+    "pubsub": ("roles/iam.securityReviewer",),
     "projects": ("roles/iam.securityReviewer", "roles/container.clusterViewer"),
     "secrets": ("roles/iam.securityReviewer",),
     "services": ("roles/iam.securityReviewer",),
@@ -4955,6 +5000,130 @@ def check_gemini_api_key(project_id: str) -> CheckResult:
     return CheckResult(name, passed, message, details, warnings, findings, read=True)
 
 
+def check_drift_audit_ingress(project_id: str) -> CheckResult:
+    """The drift detector's input in this project: the topic, the subscription
+    on that topic, the Log Router sink publishing to it, and the sink's writer
+    holding DRIFT_INGRESS_PUBLISHER_ROLE on the topic (DRIFT_INGRESS_TOPIC and
+    the names beside it). Without all four a nightly drift case leases a
+    project whose detector pulls a subscription that is missing or never fed,
+    and reports the agent as having failed to triage.
+
+    Read with list calls and the topic's IAM policy, all within
+    roles/iam.securityReviewer, so the hourly pool-state scan can run it. The
+    subscription is read even when the topic is missing, since a partial apply
+    can leave it, and the sink likewise: each missing piece is its own finding.
+    A refused read leaves its piece unverified rather than missing.
+    """
+    name = CHECK_DISPLAY_NAMES[CHECK_DRIFT_INGRESS]
+    details: List[str] = []
+    warnings: List[str] = []
+    findings: List[Finding] = []
+    passed = True
+    read_any = False
+    topic_path = f"projects/{project_id}/topics/{DRIFT_INGRESS_TOPIC}"
+    destination = f"pubsub.googleapis.com/{topic_path}"
+    repair = (
+        f"re-apply terraform/examples/full-install against {project_id} with enable_drift_pubsub = true, "
+        "carrying its current api_server_key forward (docs/ci-pool-projects.md, section 3)"
+    )
+
+    def read(cmd: List[str], what: str) -> Tuple[Optional[object], bool]:
+        """(parsed JSON, read). read False when the command could not tell."""
+        nonlocal read_any
+        rc, out, err = run_cmd(cmd)
+        if rc != 0:
+            if _record_unreadable(err, f"{what}: {(err or '').strip()[:DRIFT_INGRESS_ERR_EXCERPT]}", f"Could not read {what} in {project_id}", details, warnings):
+                return None, False
+            read_any = True
+            return None, True
+        try:
+            parsed = json.loads(out or "null")
+        except ValueError as exc:
+            warnings.append(Unread(f"Could not read {what} in {project_id}: gcloud printed no JSON ({exc})"))
+            return None, False
+        read_any = True
+        return parsed, True
+
+    def drift(finding_id: str, observed: str) -> None:
+        nonlocal passed
+        passed = False
+        _drift(details, findings, finding_id, observed, repair)
+
+    topics, topics_checked = read(["gcloud", "pubsub", "topics", "list", f"--project={project_id}", "--format=json"], "the Pub/Sub topics")
+    topic_present = False
+    if topics_checked:
+        topic_present = any(isinstance(t, dict) and t.get("name") == topic_path for t in (topics or []))
+        if topic_present:
+            details.append(f"✓ topic {DRIFT_INGRESS_TOPIC}")
+        else:
+            drift(FINDING_DRIFT_INGRESS_TOPIC_MISSING, f"No Pub/Sub topic {DRIFT_INGRESS_TOPIC} in {project_id}; the drift sink has nowhere to publish")
+
+    subs, subs_checked = read(["gcloud", "pubsub", "subscriptions", "list", f"--project={project_id}", "--format=json"], "the Pub/Sub subscriptions")
+    if subs_checked:
+        sub_path = f"projects/{project_id}/subscriptions/{DRIFT_INGRESS_SUBSCRIPTION}"
+        sub = next((x for x in (subs or []) if isinstance(x, dict) and x.get("name") == sub_path), None)
+        if sub is None:
+            drift(FINDING_DRIFT_INGRESS_SUBSCRIPTION_MISSING, f"No subscription {DRIFT_INGRESS_SUBSCRIPTION} in {project_id}; the drift detector pulls a subscription that does not exist")
+        elif sub.get("topic") != topic_path:
+            drift(
+                FINDING_DRIFT_INGRESS_SUBSCRIPTION_TOPIC,
+                f"Subscription {DRIFT_INGRESS_SUBSCRIPTION} in {project_id} reads {sub.get('topic') or 'no topic'}, not {topic_path}",
+            )
+        else:
+            details.append(f"✓ subscription {DRIFT_INGRESS_SUBSCRIPTION} on {DRIFT_INGRESS_TOPIC}")
+
+    sinks, sinks_checked = read(["gcloud", "logging", "sinks", "list", f"--project={project_id}", "--format=json"], "the Log Router sinks")
+    writer = ""
+    if sinks_checked:
+        sink = next((x for x in (sinks or []) if isinstance(x, dict) and x.get("name") == DRIFT_INGRESS_SINK), None)
+        if sink is None:
+            drift(FINDING_DRIFT_INGRESS_SINK_MISSING, f"No Log Router sink {DRIFT_INGRESS_SINK} in {project_id}; no audit record reaches the drift detector")
+        elif sink.get("destination") != destination:
+            drift(
+                FINDING_DRIFT_INGRESS_SINK_DESTINATION,
+                f"Sink {DRIFT_INGRESS_SINK} in {project_id} exports to {sink.get('destination') or 'nowhere'}, not {destination}",
+            )
+        else:
+            writer = str(sink.get("writerIdentity") or "")
+            details.append(f"✓ sink {DRIFT_INGRESS_SINK} exporting to {DRIFT_INGRESS_TOPIC}")
+
+    # The writer's grant, read only when both ends exist: with either missing,
+    # its finding already names the repair, which makes the grant too.
+    grant_checked = not (topic_present and writer)
+    if topic_present and writer:
+        policy, grant_checked = read(
+            ["gcloud", "pubsub", "topics", "get-iam-policy", topic_path, "--format=json"], f"topic {DRIFT_INGRESS_TOPIC}'s IAM policy"
+        )
+        if grant_checked:
+            members = {
+                member
+                for binding in ((policy or {}).get("bindings") or [])
+                if isinstance(binding, dict) and binding.get("role") == DRIFT_INGRESS_PUBLISHER_ROLE
+                for member in (binding.get("members") or [])
+            }
+            if writer in members:
+                details.append(f"✓ sink writer holds {DRIFT_INGRESS_PUBLISHER_ROLE} on {DRIFT_INGRESS_TOPIC}")
+            else:
+                drift(
+                    FINDING_DRIFT_INGRESS_SINK_WRITER,
+                    f"Sink {DRIFT_INGRESS_SINK}'s writer {writer} lacks {DRIFT_INGRESS_PUBLISHER_ROLE} on topic {DRIFT_INGRESS_TOPIC} "
+                    f"in {project_id}; the sink's exports are refused",
+                )
+
+    if not read_any:
+        return CheckResult(name, True, "Not checked", details, warnings, findings, read=False)
+    partial = _partial_summary(
+        [("the topic", topics_checked), ("the subscription", subs_checked), ("the sink", sinks_checked), ("the sink's publish grant", grant_checked)]
+    )
+    if not passed:
+        message = f"{len(findings)} drift ingress piece(s) missing or wrong ({repair})"
+    elif partial:
+        message = partial
+    else:
+        message = "Topic, subscription, sink and its publish grant in place"
+    return CheckResult(name, passed, message, details, warnings, findings, read=True)
+
+
 def check_post_merge_sync(project_id: str) -> CheckResult:
     """The post-merge sync's repository side: an enabled latest version of the
     deploy key's secret, the fleet reconciler's accessor grant on it, and the
@@ -5661,6 +5830,7 @@ def run_checks(
     run(CHECK_LEDGER_READ_CREDENTIAL, lambda: check_ledger_read_credential(project_id))
     run(CHECK_GEMINI_KEY, lambda: check_gemini_api_key(project_id))
     run(CHECK_POST_MERGE_SYNC, lambda: check_post_merge_sync(project_id))
+    run(CHECK_DRIFT_INGRESS, lambda: check_drift_audit_ingress(project_id))
     if CHECK_TOKEN_MINTER in wanted:
         run(CHECK_TOKEN_MINTER, lambda: check_token_minter(project_id, app_id, location, key_version=key_version))
     elif CHECK_TOKEN_MINTER_KMS in wanted:
