@@ -224,6 +224,25 @@ class TestTheRelaySendsATaskCredentialThatNamesATarget(RelayTaskCredentialTestCa
             self.session(http_).get(self.URL)
         self.assertEqual([first_token, second_token], [request["headers"][_HEADER] for request in http_.sent])
 
+    def test_the_second_send_has_no_header_when_the_file_is_empty_by_then(self):
+        token = fixture_token(_CLUSTER_TARGET_CASE)
+        self.task_file.write_text(token, encoding="utf-8")
+        task_file = self.task_file
+
+        class EmptiesTheFileThenFails(RecordingHttp):
+            def get(self, url, *, params=None, headers=None, timeout=None):
+                if not self.sent:
+                    task_file.write_text("", encoding="utf-8")
+                return super().get(url, params=params, headers=headers, timeout=timeout)
+
+        http_ = EmptiesTheFileThenFails(unreachable_hosts={"exec-tier:8765"})
+        with patch.dict(os.environ, {"CREDENTIAL_PROXY_EXEC_URL": self.EXEC}), patch("sys.stderr", new=io.StringIO()):
+            self.session(http_).get(self.URL)
+        first, second = http_.sent
+        self.assertEqual(token, first["headers"][_HEADER])
+        self.assertNotIn(_HEADER, second["headers"])
+        self.assertEqual("Bearer caller-token", second["headers"]["Authorization"])
+
 
 class TestTheRelaySendsNoHeaderWithoutATaskCredential(RelayTaskCredentialTestCase):
     def assert_no_header_on_each_request(self):
