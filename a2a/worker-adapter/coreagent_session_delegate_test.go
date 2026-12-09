@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -330,7 +331,9 @@ func TestADelegatingCoreAgentProfileWorkerGivesEachTaskItsOwnDelegateServerAndGr
 	cfg := profileWorkerConfig(t, url, recordingCoreAgentStub(t, dir))
 	cfg.Driver = NewCoreAgentDriver(coreagentwire.Policy{Tools: []string{"read_file", "write_file"}, Allow: []string{"write_file:/scratch/*"}}, nil)
 	cfg.DelegateSocket = sock
-	cfg.DelegateMCP = delegateTemplate(sock)
+	tmpl := delegateTemplate(sock)
+	tmplEnv := maps.Clone(tmpl.Env)
+	cfg.DelegateMCP = tmpl
 	ln, addr := readyListener(t)
 	go func() {
 		_ = RunProfileWorker(ctx, cfg, ProfileWorkerConfig{
@@ -393,5 +396,10 @@ func TestADelegatingCoreAgentProfileWorkerGivesEachTaskItsOwnDelegateServerAndGr
 	if len(second.MCP) != len(first.MCP) || len(second.Policy.Allow) != len(first.Policy.Allow) {
 		t.Errorf("the second task's servers (%d) or allow rules (%d) differ from the first's (%d, %d)",
 			len(second.MCP), len(second.Policy.Allow), len(first.MCP), len(first.Policy.Allow))
+	}
+	// Each turn's server is a copy: no task's targets reach the worker's
+	// template, which the next task's server is built from.
+	if !maps.Equal(tmpl.Env, tmplEnv) {
+		t.Errorf("the delegate template's env changed under the tasks: %v, was %v", tmpl.Env, tmplEnv)
 	}
 }

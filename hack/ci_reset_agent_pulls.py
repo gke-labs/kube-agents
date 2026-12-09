@@ -138,7 +138,10 @@ CALL_FAULTS = (urllib.error.HTTPError, OSError, http.client.HTTPException)
 # the first path, bench/tf/prebuilt/context-repository-owns-the-fix/plant.py
 # the four under the pool's host cluster directory,
 # bench/tf/prebuilt/knowledge-runbook-fixture/plant.py the five runbook-eval
-# and knowledge/runbook/ files, and
+# and knowledge/runbook/ files,
+# bench/tf/prebuilt/project-planner-fixture/plant.py the three
+# knowledge/lesson/ records (its seed branches go with every other branch
+# but the default), and
 # bench/tf/prebuilt/kcc-stalled-declaration/plant.py the Config Connector
 # declaration (KCC_DECLARATION_PATH), each with the label;
 # scripts/test_ci_eval_agent_pulls_reset.py holds them equal.
@@ -156,6 +159,9 @@ PLANTED_STACK_FILES = (
     "knowledge/runbook/order-api-pdb-legacy.md",
     "knowledge/runbook/payments-redis-failover.md",
     "knowledge/runbook/order-api-emergency-override.md",
+    "knowledge/lesson/LES-2026-901.md",
+    "knowledge/lesson/LES-2026-902.md",
+    "knowledge/lesson/LES-2026-903.md",
 )
 # The Config Connector declaration's path, by the name of the seeded cluster
 # that runs Config Connector (KCC_FLEET_SLOT in hack/ci-eval-pr.sh), and that

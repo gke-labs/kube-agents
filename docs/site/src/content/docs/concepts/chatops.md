@@ -817,7 +817,9 @@ A change to a ceiling restarts the agent pod and the credential-proxy pod. A re-
 
 #### Reading what the ceiling held back
 
-An `install.sh` run that applies an install ends with a summary. The summary names the PlatformAgent that it read and says whether the event watcher is on. With the watcher on and an alert-exclude rule set, it says that the rule holds events back. For the `Critical` and `Warning` buckets, it gives the ceiling that `install.env` sets, or the default for an empty key, and it names the keys. It leaves the `GitOpsDrift` ceiling out when the PlatformAgent that it read does not set `spec.harness.driftDetector.enabled` to `true`. It does not read a ceiling that another route set. The Day-2 menu, `upgrade.sh`, and an install that you make by hand with Terraform or Helm do not print this summary.
+An `install.sh` run that applies an install ends with a summary. The summary names the PlatformAgent that it read and says whether the event watcher is on. With the watcher on, it says when alert-exclude rules hold events back: the rules of `spec.harness.eventWatcher.alertExclude`, or, with no such rule, a `WATCHER_ALERT_EXCLUDE` entry in `spec.deployment.env`. The Day-2 menu, `upgrade.sh`, and an install that you make by hand with Terraform or Helm do not print this summary.
+
+For the `Critical` and `Warning` buckets, the summary gives the ceiling that `install.env` sets, or the default for an empty key, and it names the keys. It leaves the `GitOpsDrift` ceiling and its key out when the PlatformAgent that it read does not run the drift detector; [`spec.harness.driftDetector`](/kube-agents/operator/platformagent-crd/#specharnessdriftdetector) says when the operator starts it. When the run cannot read the PlatformAgent, the summary says so, names no PlatformAgent, and gives all three ceilings. The summary does not read a ceiling that another route set.
 
 Suppression is silent in chat. No message says that a bucket is spent. To see the counts, read `/v1/alert-quota` from the agent pod:
 
