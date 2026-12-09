@@ -597,6 +597,13 @@ jobs:
             exit 1
           fi
 
+      # Helm stores each release revision in a Secret, which Kubernetes caps at
+      # 1 MiB; an upgrade whose record passes it fails (#8800). The script
+      # builds the record offline from helm package and helm template, as
+      # Helm encodes it, and says why its threshold is where it is.
+      - name: The stored Helm release record stays under its threshold
+        run: make chart-release-size
+
       # terraform_wrapper: false for the same reason deploy-environment.yml
       # gives: the tfvar check below captures `terraform console` stdout
       # through lifecycle.sh, and the wrapper re-prints it.
