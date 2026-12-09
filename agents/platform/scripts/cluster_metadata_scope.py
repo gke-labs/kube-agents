@@ -594,20 +594,39 @@ def scoped_listing_argv(argv: list[str], exclusions: scope_exclude.Exclusions) -
     refused while any cluster is excluded; a repeated `--filter` keeps its last
     value, as gcloud reads it. Returns argv itself when nothing applies.
     """
-    walked = _gcloud_walk(argv)
-    if walked is None:
-        return argv
-    flags, _, words = walked
-    if _is_help(argv):
-        return argv
-    clause = _listing_clause(words, exclusions)
+    clause = listing_clause(argv, exclusions)
     if clause is None:
         return argv
+    flags, _, _ = _gcloud_walk(argv)
     caller_filter = flags.get(FILTER_FLAG, "")
     if caller_filter.strip() and not gcloud_filter_is_appendable(caller_filter):
         raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_LISTING_FILTER)
     combined = f"({caller_filter}){LISTING_FILTER_JOIN}{clause}" if caller_filter.strip() else clause
     return [*_without_flag(argv, FILTER_FLAG), f"{FILTER_FLAG}={combined}"]
+
+
+def listing_clause(argv: list[str], exclusions: scope_exclude.Exclusions) -> str | None:
+    """The clause scoped_listing_argv ANDs onto argv's `--filter`, or None
+    when it leaves argv as it is. The proxy keeps it so the compute metadata
+    rule can tell the broker's clause from the caller's filter
+    (instance_metadata.check_argv)."""
+    walked = _gcloud_walk(argv)
+    if walked is None or _is_help(argv):
+        return None
+    return _listing_clause(walked[2], exclusions)
+
+
+def caller_part_of_filter(value: str, clause: str) -> str | None:
+    """The caller's part of a `--filter` value that scoped_listing_argv built
+    with exactly `clause`: None when the caller passed no filter, the caller's
+    text when the value is `(<text>) AND <clause>`, and the value itself
+    otherwise, so a filter the broker didn't build is judged whole."""
+    if value == clause:
+        return None
+    suffix = f"){LISTING_FILTER_JOIN}{clause}"
+    if value.startswith("(") and value.endswith(suffix):
+        return value[1:-len(suffix)]
+    return value
 
 
 def _listing_clause(words: tuple[str, ...], exclusions: scope_exclude.Exclusions) -> str | None:

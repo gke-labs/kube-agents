@@ -118,6 +118,35 @@ class CheckArgvTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 check_argv(argv)
 
+    CLAUSE = 'NOT name~"^gk[e3]-(scratch)-"'
+
+    def test_the_brokers_own_listing_clause_is_set_aside(self):
+        # The proxy passes the clause it ANDed on for an excluded cluster
+        # (cluster_metadata_scope.listing_clause): alone, or after a pinned
+        # filter of the caller's, the listing passes.
+        pinned = sorted(instance_metadata.PINNED_FILTERS)[0]
+        for words in (("instances", "list"), ("instance-groups", "managed", "list")):
+            for value in (self.CLAUSE, f"({pinned}) AND {self.CLAUSE}"):
+                with self.subTest(words=words, value=value):
+                    check_argv(["gcloud", "compute", *words, f"--filter={value}"], self.CLAUSE)
+
+    def test_only_the_recorded_clause_is_set_aside(self):
+        # The same words written by the caller, a clause other than the one
+        # the proxy recorded, or a caller filter ahead of the recorded clause
+        # that isn't pinned, are all judged as the caller's filter.
+        other = 'NOT name~"^gk[e3]-(other)-"'
+        for value, recorded in (
+            (self.CLAUSE, None),
+            (f"(status=RUNNING) AND {self.CLAUSE}", None),
+            (self.CLAUSE, other),
+            (f"(status=RUNNING) AND {self.CLAUSE}", self.CLAUSE),
+            (f"{self.CLAUSE} AND status=RUNNING", self.CLAUSE),
+            (f"({self.CLAUSE}) AND {self.CLAUSE}", self.CLAUSE),
+        ):
+            with self.subTest(value=value, recorded=recorded):
+                with self.assertRaises(MetadataRefusal):
+                    check_argv(["gcloud", "compute", "instances", "list", f"--filter={value}"], recorded)
+
 
 class ForcedJsonTest(unittest.TestCase):
     def test_a_callers_format_never_reaches_gcloud(self):

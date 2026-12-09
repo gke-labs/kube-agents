@@ -4807,6 +4807,34 @@ class A3AnExcludedClustersNodesAreLeftOutOfComputeAndAssetReads(unittest.TestCas
             with self.subTest(kept=name):
                 self.assertFalse(self._dropped(argv, name), argv)
 
+    def test_A3_a_node_listing_with_the_brokers_clause_passes_the_metadata_rule(self) -> None:
+        """The instance and instance group listings are metadata reads too, whose
+        filters the broker pins (instance_metadata.check_argv). The proxy passes
+        the clause it added, and only that exact text is set aside."""
+        im = h.instance_metadata
+        pinned = sorted(im.PINNED_FILTERS)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            exclusions = self._exclusions(directory)
+            for words in (("instances", "list"), ("instance-groups", "managed", "list")):
+                for caller in ([], [f"--filter={pinned}"]):
+                    asked = ["gcloud", "compute", *words, "--project=proj-a", *caller]
+                    clause = h.cluster_metadata_scope.listing_clause(asked, exclusions)
+                    argv = im.forced_json(h.cluster_metadata_scope.scoped_listing_argv(asked, exclusions))
+                    with self.subTest(words=words, caller=caller):
+                        self.assertIsNotNone(clause)
+                        im.check_argv(argv, clause)
+                        # The same argv, its clause written by the caller.
+                        with self.assertRaises(im.MetadataRefusal):
+                            im.check_argv(argv)
+                        # A clause other than the recorded one is the caller's.
+                        other = [*asked[:-len(caller) or None], f'--filter=NOT name~"^{self.OTHER_NODE}$"']
+                        with self.assertRaises(im.MetadataRefusal):
+                            im.check_argv(im.forced_json(other), clause)
+        source = h.text("credential_proxy")
+        recorded = source.index("listing_clause = cluster_metadata_scope.listing_clause(argv, exclusions)\n")
+        self.assertLess(recorded, source.index("argv = cluster_metadata_scope.scoped_listing_argv(argv, exclusions)\n", recorded))
+        self.assertIn("instance_metadata.check_argv(exec_argv, listing_clause)\n", source)
+
 
 class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
     """A3: no caller's compute read returns an instance's or a project's

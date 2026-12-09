@@ -1327,6 +1327,24 @@ MUTATIONS: list[Mutation] = [
         "is left out and its nodes' Compute resources are not",
     ),
     Mutation(
+        "A3-listing-clause-not-passed-to-the-metadata-rule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                instance_metadata.check_argv(exec_argv, listing_clause)\n",
+         "                instance_metadata.check_argv(exec_argv)\n"),
+        "test_A3_a_node_listing_with_the_brokers_clause_passes_the_metadata_rule",
+        "judge the broker's own listing clause as the caller's filter, so an "
+        "excluded cluster refuses every session's instance listing",
+    ),
+    Mutation(
+        "A3-listing-clause-set-aside-by-pattern",
+        "agents/platform/scripts/cluster_metadata_scope.py",
+        ("    if value == clause:\n",
+         "    if value.startswith(\"NOT name~\"):\n"),
+        "test_A3_a_node_listing_with_the_brokers_clause_passes_the_metadata_rule",
+        "set aside any filter shaped like a listing clause, not the one the "
+        "proxy recorded, so a caller's own name filter passes",
+    ),
+    Mutation(
         'A3-metadata-values-kept',
         'agents/platform/scripts/instance_metadata.py',
         ('    return REDACTED, 1\n',

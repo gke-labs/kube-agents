@@ -918,6 +918,56 @@ class ProfileRouteTest(unittest.TestCase):
             status, body = self.post({"argv": ["gcloud", "compute", "instances", "list"]}, token=project)
             self.assertEqual(200, status, body)
 
+    def test_a_compute_node_listing_runs_with_the_brokers_clause_and_no_other_filter(self):
+        # The listing clause for an excluded cluster lands on the same
+        # listings whose filters the compute metadata rule pins: the broker's
+        # own clause passes it, alone or after a pinned filter, and the same
+        # words from the caller, with nothing excluded, are the caller's filter.
+        import scope_exclude
+        import tempfile
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        scope_file = Path(directory.name) / "scope.json"
+        excluded = {"projectId": "proj-a", "location": "us-east1", "clusterName": "scratch"}
+
+        def write(document):
+            text = json.dumps(document)
+            scope_file.write_text(text, encoding="utf-8")
+            stamp = scope_file.stat().st_mtime_ns + 1_000_000 * (1 + len(text))
+            os.utime(scope_file, ns=(stamp, stamp))
+
+        write({"exclude": {"projects": [], "clusters": [excluded]}})
+        self.addCleanup(self._restore, "exclusions", "exclusions" in CredentialProxyHandler.__dict__,
+                        CredentialProxyHandler.__dict__.get("exclusions"))
+        CredentialProxyHandler.exclusions = scope_exclude.Exclusions(
+            path=lambda: str(scope_file), holds=scope_exclude.Holds(path=lambda: ""),
+        )
+        pinned = sorted(instance_metadata.PINNED_FILTERS)[0]
+        clauses = {}
+        for token in (VALID["token"], CASES["a project target"]["token"]):
+            for words in (("instances", "list"), ("instance-groups", "managed", "list")):
+                for caller in ([], [f"--filter={pinned}"]):
+                    with self.subTest(words=words, caller=caller, project_task=token != VALID["token"]):
+                        self.executor.calls.clear()
+                        status, body = self.post({"argv": ["gcloud", "compute", *words, *caller]}, token=token)
+                        self.assertEqual(200, status, body)
+                        ran = [arg for arg in self.executor.calls[-1][0] if arg.startswith("--filter=")]
+                        self.assertEqual(1, len(ran), self.executor.calls[-1][0])
+                        self.assertIn("scratch", ran[0])
+                        if caller:
+                            self.assertTrue(ran[0].startswith(f"--filter=({pinned}) AND "), ran[0])
+                        else:
+                            clauses[words] = ran[0].removeprefix("--filter=")
+
+        write({"exclude": {"projects": [], "clusters": []}})
+        for words, clause in clauses.items():
+            for value in (clause, f"({pinned}) AND {clause}"):
+                with self.subTest(written_by_the_caller=value, words=words):
+                    self.executor.calls.clear()
+                    status, body = self.post({"argv": ["gcloud", "compute", *words, f"--filter={value}"]})
+                    self.assert_refused(status, body, instance_metadata.RULE_METADATA_FORMAT)
+
     def test_a_kubeconfig_context_outside_the_target_is_refused(self):
         status, body = self.post({"argv": ["kubectl", "get", "pods"], "kubeconfigContext": OTHER_CONTEXT})
         self.assert_refused(status, body, task_confinement.RULE_TASK_TARGET)
