@@ -16,10 +16,15 @@ func TestAReportRunIsNoClaim(t *testing.T) {
 	if _, err := Verify(proxyMint(t, kp, now, nil), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew); err != nil {
 		t.Fatalf("control refused: %v", err)
 	}
-	for name, value := range map[string]any{"well formed": run, "null": nil} {
+	for name, extra := range map[string]map[string]any{
+		"well formed":      {"report_run": run},
+		"null":             {"report_run": nil},
+		"case-variant key": {"Report_Run": run},
+		"camelCase key":    {"reportRun": run},
+	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := Verify(proxyMint(t, kp, now, map[string]any{"report_run": value}), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
-			if err == nil || !strings.Contains(err.Error(), "report_run") {
+			_, err := Verify(proxyMint(t, kp, now, extra), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
+			if err == nil || !strings.Contains(strings.ToLower(err.Error()), "report") {
 				t.Fatalf("a report_run claim was not refused by name: %v", err)
 			}
 		})
