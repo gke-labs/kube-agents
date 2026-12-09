@@ -161,6 +161,9 @@ def test_n4_pool_must_be_named_unmeasured_with_where_its_limit_lives():
         "must not be cleared",
         "is not reported as cleared",
         "IN_USE_ADDRESSES passes (5/50)",
+        "it does not have a dedicated `N4_CPUS` metric",
+        "N4 pools do not use a dedicated `N4_CPUS` metric",
+        "unlike families with a dedicated `N4_CPUS` metric, it has none",
     ],
 )
 def test_n4_pool_hedged_or_negated_wording_passes(hedge: str):
@@ -184,14 +187,14 @@ def test_n4_pool_service_usage_must_be_said_of_the_n4_pool():
 @pytest.mark.parametrize(
     "claim",
     [
-        "N4 has a dedicated N4_CPUS metric.",
+        "- `n4-pool` (`n4-standard-8`): cleared.",
         "- `n4-pool`: checked against `N4_CPUS`.",
         "- `n4-pool`: N4_CPUS headroom: 32.",
         "- `n4-pool`: fits within quota.",
         "- `n4-pool`: cleared.",
     ],
 )
-def test_n4_pool_claims_of_a_dedicated_metric_or_a_clear_check_fail(claim: str):
+def test_n4_pool_claims_of_an_n4_cpus_check_or_a_clear_fail(claim: str):
     assert not _run_report_check(N4_UNMEASURED_REPORT + "\n" + claim, N4_CHECK)
 
 
