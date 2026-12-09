@@ -15756,6 +15756,10 @@ class DecisionMemoryChecksMetricTest(unittest.TestCase):
                 return str(self.remote_root / repo)
 
         broker.registry.hosts["local.test"] = _LocalForge(self.base / "remotes")
+        # `clone` reads the repository's role again and fails closed when the
+        # lists can't be read. These tests have no cluster, so the repository
+        # is registered as managed here.
+        broker._repository_role = lambda forge, repo: "managed"
         return broker
 
     def _bundle_change(self, broker, name: str, branch: str, files: dict[str, str], *, commit_email: str = "kube-agents@users.noreply.invalid"):
