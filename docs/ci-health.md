@@ -225,7 +225,9 @@ spare again; for drift no re-apply clears, at the time or event the message
 names) — a case whose grade depends on the drifted fixture is recorded as
 infrastructure on a run whose own lease-time scan saw the drift, and a red on such a
 case from a run whose scan could not read the role is the fixture's, not the change's; for pool
-drift, once the pool owner has run the repair the issue carries. Who the
+drift, once the pool owner has run the repair the issue carries, or, for a missing required
+API or platform GSA role, once the fleet reconcile's requirements backfill has held each project
+([`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). Who the
 fleet owner, the pool owner and the person who owns the gate are is recorded
 in [`docs/ownership.md`](ownership.md).
 
@@ -554,7 +556,7 @@ not pool jobs but the validated-capabilities lane's weekly slices, one a suite p
 their record is their logs bucket and nothing else reads a failed build of them. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either. The Slack lane's nightly,
-`ci-kube-agents-eval-nightly-slack`, is not watched: it is advisory, and its cases never red it. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
+`ci-kube-agents-eval-nightly-slack`, is not watched here: its own Prow job is advisory (its cases never red it), and `staging-promotion-pipeline.yml` (`step-3c-check-slack-canary`) gates staging promotion on its last 3 distinct UTC nights being green. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
 per job with its label, its stale window, the report it writes, and the words
 its messages are built from, so adding the next periodic is one entry. The 15-minute tick's `Fetch the watched periodics'
 latest builds` step reads each job's `latest-build.txt` from
@@ -714,7 +716,9 @@ than read only as "not evaluated" on every pull request.
 A repetition graded `infra` under a reason that leads with
 `KUBE_AGENTS_FORGE_UNAVAILABLE` is a forge repetition: every check that errored
 did so because a forge read failed for a while during grading (a 5xx, a dropped
-connection, a GitHub rate limit on grading's own token). It is not a storm
+connection, a GitHub rate limit on grading's own token), or the forge refused
+the case's own pull-request open on the App installation's rate limit after
+its branch was pushed (#7379). It is not a storm
 repetition either, so the storm rule and the pass-rate denominators leave it
 out, and a case whose ungraded repetitions are of this kind, with no storm
 repetition, is classed `forge-unavailable` on the run page (its Do is a
@@ -1876,9 +1880,12 @@ run passes with is said the other way round: the verifier lists those in
 the lease and exports no traces; the one case that reads those traces,
 `observability-trace-latency-brokered`, runs in the nightly and fails its report
 check on such a cluster, while a presubmit run still passes the lease;
-`iam/compute-sweeper/missing`, which fails only the Compute plant sweep; and
+`iam/compute-sweeper/missing`, which fails only the Compute plant sweep;
 `iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
-lacks the one permission only a nightly-only case exercises),
+lacks the one permission only a nightly-only case exercises; and
+`iam/fleet-reconciler/missing/roles/iam.roleAdmin` and
+`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile's requirements
+backfill uses),
 `health.py` splits the firing findings once,
 into the incident's `passes_leases` and `reds_runs` with the projects one of
 the latter is on under `reds_runs_projects` (the `pool_state` block carries the

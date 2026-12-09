@@ -3,7 +3,7 @@
 
 Run by ``deploy/docker/Dockerfile``, with the interpreter of Hermes' venv. The
 override file raises Python packages past the version Hermes pins. The build
-has to hold five things about it, and each is one subcommand here so that the
+has to hold six things about it, and each is one subcommand here so that the
 Dockerfile's shell holds none of the logic and the tests beside this file hold
 all of it:
 
@@ -15,6 +15,17 @@ all of it:
     raised and an epoch is not read as a small number. No line at all is not an
     error: it is the file's end state, when Hermes has caught up with every fix,
     and the build then installs nothing.
+
+``unfiltered OVERRIDES``
+    Print the ``uv pip install`` options that take the file's packages out of
+    uv's release-age filter. Hermes sets ``exclude-newer`` in its
+    ``pyproject.toml``, and uv then refuses a release younger than that age,
+    a line of this file included. A line is one exact version that a pull
+    request names and a review reads, so the filter only stops a fix that is
+    a few days old. The age gate that stays on a line is the cooldown of
+    Dependabot (``.github/dependabot.yml``); a line a person raises has none.
+    The options name the file's packages and no other, so a package the
+    install resolves on its own stays filtered.
 
 ``closed OVERRIDES BEFORE AFTER``
     Compare the venv before and after the install. The packages that moved
@@ -118,6 +129,11 @@ EXPECTED_CONFLICTS = frozenset({("msal", "cryptography")})
 
 EXIT_USAGE = 2
 
+# uv's per-package form of `exclude-newer`; the value turns the filter off for
+# that one package (uv 0.13 reads it; the build holds uv at that floor).
+UNFILTERED_OPTION = "--exclude-newer-package"
+UNFILTERED_VALUE = "false"
+
 
 def fail(detail: str) -> SystemExit:
     return SystemExit(f"{PATCH_PREFIX}: {detail}")
@@ -188,6 +204,17 @@ def plan(overrides: dict[str, str], shipped: dict[str, str]) -> list[str]:
             raise fail(f"Hermes ships {name} {have}, newer than the line {name}=={wanted}: drop the line")
         specs.append(f"{name}=={wanted}")
     return specs
+
+
+# -- unfiltered ---------------------------------------------------------------
+
+
+def unfiltered(overrides: dict[str, str]) -> list[str]:
+    """The uv options that exempt each line's package from the release-age filter."""
+    options = []
+    for name in overrides:
+        options += [UNFILTERED_OPTION, f"{name}={UNFILTERED_VALUE}"]
+    return options
 
 
 # -- closed -------------------------------------------------------------------
@@ -404,6 +431,8 @@ def main(argv: list[str]) -> int:
             print(f"{PATCH_PREFIX}: the override file has no line, so no Python package is raised", file=sys.stderr)
         else:
             print("\n".join(specs))
+    elif command == "unfiltered" and len(arguments) == 1:
+        print(" ".join(unfiltered(overrides)))
     elif command == "closed" and len(arguments) == 3:
         closed(overrides, parse_freeze(_read(arguments[1])), parse_freeze(_read(arguments[2])))
     elif command == "pins" and len(arguments) == 2:

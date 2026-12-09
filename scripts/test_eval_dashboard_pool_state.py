@@ -231,6 +231,8 @@ class OneProject(ScanHarness):
             + tuple(verifier.FORGE_FINDINGS)
             + tuple(verifier.GEMINI_KEY_FINDINGS)
             + (verifier.FINDING_CONFIG_MANAGEMENT_API, verifier.FINDING_FLEET_RECONCILER_GKEHUB)
+            + tuple(verifier.FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in verifier.FLEET_RECONCILER_BACKFILL_ROLES)
+            + ("iam/fleet-reconciler/missing/roles/container.admin",)
         )
         self.assertEqual(frozenset(f for f in candidates if pool_state.passes_leases(f)), verifier.LEASE_SILENT_FINDINGS)
 

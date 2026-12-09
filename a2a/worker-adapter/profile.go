@@ -53,16 +53,15 @@ type ProfileWorkerConfig struct {
 	// worker that isn't listening yet. Empty disables the listener.
 	ReadyAddr string
 	// PersonaDir is the profile's persona, mounted read-only (/persona,
-	// #3662). It is loaded once, at start, and rendered for the harness into
-	// a fresh CLAUDE_CONFIG_DIR under ConfigRoot for each task, so nothing a
-	// task leaves in its config reaches the next. Empty runs the harness as
-	// configured, which only tests do.
+	// #3662). It is loaded once, at start, for the profile's tool grant and
+	// MCP servers; the harness reads its own sealed rendering. Empty runs the
+	// harness as configured, which only tests do.
 	PersonaDir string
 	// RequirePersonaIntegrity refuses a persona that carries no build-time
 	// content manifest (lib.EnvPersonaIntegrity). A manifest that is
 	// present is checked either way.
 	RequirePersonaIntegrity bool
-	// Harness is the persona adapter to render with (persona.ClaudeCode).
+	// Harness is the persona adapter to render with (persona.CoreAgent).
 	Harness persona.Harness
 	// Workdir is the harness's working directory, the workspace a
 	// core-agent grant's file tools are confined to. A persona that grants
@@ -70,18 +69,9 @@ type ProfileWorkerConfig struct {
 	// anywhere it can reach anyway), and grants no file write.
 	Workdir string
 	// Relay is how the rendered persona's MCP servers reach the broker's
-	// relay (ProfileRelay, #5495). Empty drops every MCP server the persona
-	// declares, and the render says so.
+	// relay (ProfileRelay, #5495). Empty refuses a persona that declares a
+	// broker server.
 	Relay persona.Relay
-	// Delegate is the delegate tool's MCP server (ProfileDelegate), for a
-	// profile that delegates (lib.EnvProfileDelegates) and a Config with a
-	// delegate socket. It is rendered beside the persona's servers for a
-	// task the tool is on for; a child or a wake (a task with via) gets the
-	// persona without it. Zero renders no tool.
-	Delegate persona.Delegate
-	// ConfigRoot is where each task's config directory is made: its own
-	// emptyDir, not the harness's working directory.
-	ConfigRoot string
 	// TaskTokenFile is where the confirm's proxy token is written for the
 	// task's lifetime (CREDENTIAL_PROXY_TASK_TOKEN_FILE, a tmpfs emptyDir),
 	// for the kubectl and gcloud shims to send to the broker. Empty skips it.
@@ -139,6 +129,11 @@ const resetTimeout = 30 * time.Second
 // its view lagged.
 const declineBusy = "busy: this pod already holds a task"
 
+// errNoTaskCredential ends a task whose confirm carries no task credential.
+// The pod connection holds no grant on a task subject (#3889), so the task's
+// events and input have no connection to go on.
+var errNoTaskCredential = errors.New("the confirm carries no task credential, and a task runs on a task connection only")
+
 // RunProfileWorker serves dispatched tasks until ctx ends or, with OneShot,
 // after the first. A SIGTERM during a task is the eviction path execute
 // already has: the task fails as worker-evicted and the final renewal goes
@@ -161,6 +156,10 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 	}
 	// Before the bus: a kube-proxy the pod names but can't be reached
 	// through stops the worker before it can be offered a task.
+	pw.KubeProxy.ActiveSkillFile = strings.TrimSpace(pw.KubeProxy.ActiveSkillFile)
+	if pw.KubeProxy.ActiveSkillFile == "" {
+		pw.KubeProxy.ActiveSkillFile = ActiveSkillPathForTokenFile(pw.TaskTokenFile)
+	}
 	kubeProxy, err := startKubeProxyLoopback(pw.KubeProxy, cfg.Logger)
 	if err != nil {
 		return err
@@ -182,19 +181,10 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 		return err
 	}
 	if pw.PersonaDir != "" {
-		if w.persona, w.skills, err = renderPersona(pw, persona.Delegate{}, cfg.Logger); err != nil {
+		if w.persona, w.skills, err = renderPersona(pw, cfg.Logger); err != nil {
 			return err
 		}
 		logPersonaWarnings(cfg.Logger, w.persona)
-		// A harness that takes its delegate tool from the persona render
-		// (Claude Code) gets a second rendering with it. core-agent takes it
-		// from the per-turn delegate server instead (Config.DelegateMCP), so
-		// it needs none.
-		if cfg.DelegateSocket != "" && pw.Delegate.Command != "" && pw.Harness != persona.CoreAgent {
-			if w.personaDelegate, _, err = renderPersona(pw, pw.Delegate, nil); err != nil {
-				return err
-			}
-		}
 	}
 	// core-agent takes its tool grant in each turn's envelope, from the
 	// driver: the persona's replaces the empty grant a profile pod's driver
@@ -246,10 +236,6 @@ type profileWorker struct {
 	// kubeProxy is the loopback in front of the pod's kube-proxy, nil when
 	// the pod names none.
 	kubeProxy *KubeProxyLoopback
-	// personaDelegate is the same persona rendered with the delegate tool,
-	// for a profile that delegates on a harness whose render carries it; nil
-	// otherwise, and always on core-agent (Config.DelegateMCP carries it).
-	personaDelegate *persona.Output
 }
 
 // renderPersona loads the profile's persona and renders it for the harness,
@@ -259,8 +245,9 @@ type profileWorker struct {
 // takes a task. That includes a persona whose files don't match its
 // build-time content manifest, and, under RequirePersonaIntegrity, one with
 // no manifest. Which of verified or unverified it loaded as is logged, when
-// log is set: the delegate render of the same persona passes nil.
-func renderPersona(pw ProfileWorkerConfig, delegate persona.Delegate, log *slog.Logger) (*persona.Output, []string, error) {
+// log is set. The delegate tool isn't rendered: a core-agent turn gets it
+// from the delegate server (Config.DelegateMCP).
+func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, []string, error) {
 	// The persona loads, and its files are checked, before the harness is
 	// looked at: the check is the same for every harness, and a persona that
 	// differs from its build is refused as that, whichever driver the
@@ -278,7 +265,7 @@ func renderPersona(pw ProfileWorkerConfig, delegate persona.Delegate, log *slog.
 	if log != nil {
 		logPersonaIntegrity(log, pw.PersonaDir, p)
 	}
-	out, err := adapter.Render(p, persona.Target{Relay: pw.Relay, Delegate: delegate})
+	out, err := adapter.Render(p, persona.Target{Relay: pw.Relay})
 	if err != nil {
 		return nil, nil, fmt.Errorf("rendering the persona: %w", err)
 	}
@@ -328,75 +315,6 @@ func logPersonaWarnings(log *slog.Logger, out *persona.Output) {
 	for _, w := range out.Warnings {
 		log.Warn("persona render left something out", "warning", w)
 	}
-}
-
-// userSettingsFile is the harness's user settings, the only settings source
-// it reads (--setting-sources user). Settings can carry hooks, which run
-// commands, so the worker owns this file and the model never writes it.
-const userSettingsFile = "settings.json"
-
-// taskConfigDir writes the rendered persona into a fresh config directory
-// for one task and returns it, with what removes it.
-//
-// What keeps the model from configuring its own harness is that no harness
-// ever reads a config directory after a model could have touched it: each
-// task gets a fresh one, written before that task's only harness start
-// (the profile worker never resumes or restarts a harness on it) and
-// removed after, and the harness takes its hooks and instructions at
-// startup. Everything the worker writes here is also made read-only, with
-// an empty settings.json, as defence in depth. That stops an in-place
-// overwrite, not an unlink or a rename, since the directory itself stays
-// writable for the harness's own session state.
-func (w *profileWorker) taskConfigDir(task string) (string, func(), error) {
-	dir, err := os.MkdirTemp(w.pw.ConfigRoot, "config-"+task+"-")
-	if err != nil {
-		return "", nil, err
-	}
-	remove := func() {
-		// Give the owner back write on the read-only tree so it can be
-		// removed.
-		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-			if err == nil && d.IsDir() {
-				_ = os.Chmod(p, 0o755) // #nosec G122 G302 -- gives the owner write back on the worker's own temp tree so it can be removed
-			}
-			return nil
-		})
-		_ = os.RemoveAll(dir)
-	}
-	files := append(append([]persona.File(nil), w.persona.Files...), persona.File{Path: userSettingsFile, Data: []byte("{}\n")})
-	if err := render.WriteFiles(dir, files); err != nil {
-		remove()
-		return "", nil, err
-	}
-	if err := lockRendered(dir); err != nil {
-		remove()
-		return "", nil, err
-	}
-	return dir, remove, nil
-}
-
-// lockRendered makes everything under dir read-only (files 0444, or 0555
-// when executable; directories 0555), leaving dir itself writable. A
-// directory is chmodded after WalkDir has listed it, so the walk still
-// reaches what's inside.
-func lockRendered(dir string) error {
-	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || p == dir {
-			return err
-		}
-		if d.IsDir() {
-			return os.Chmod(p, 0o555) // #nosec G122 G302 -- 0555 locks the worker's own rendered tree read-only; that is the point
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		mode := os.FileMode(0o444)
-		if info.Mode()&0o100 != 0 {
-			mode = 0o555
-		}
-		return os.Chmod(p, mode) // #nosec G122 -- the worker's own rendered tree, as above
-	})
 }
 
 // held is the task the worker has accepted: pending until the confirm, then
@@ -652,9 +570,10 @@ func (w *profileWorker) publish(subject string, v any) error {
 }
 
 // start runs the confirmed task through execute and returns where its
-// outcome arrives. With a task credential, the task's events and input go
-// on a task connection that reaches only that task; without one (a
-// dispatcher with no signing key), on the pod connection.
+// outcome arrives. The task's events and input go on a task connection that
+// reaches only that task, which the confirm's task credential opens. A
+// confirm with no credential (a dispatcher with no signing key) runs
+// nothing: the pod connection reaches no task subject.
 func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	cfg := w.cfg
 	cfg.TaskID = h.offer.TaskID
@@ -662,53 +581,33 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	cfg.HarnessEnv = append([]string(nil), w.cfg.HarnessEnv...)
 	// A profile task's tool calls go on the worker's log (toollog.go).
 	cfg.ToolLines = &ToolLines{Skills: w.skills}
+	cfg.VerbatimResults = verbatimFor(h.offer.Kind, w.cfg.VerbatimResults)
 	h.done = make(chan turnOutcome, 1)
-	bus, closeTaskBus := w.b, func() {}
-	if h.taskCredential != "" {
-		cfg.TaskStem = lib.TaskConsumerStem(cfg.PodName, cfg.TaskID)
-		tb, closeTB, err := dialTaskBus(ctx, cfg, h.taskCredential)
-		if err != nil {
-			// Fail closed: nothing runs on the pod connection's wider
-			// grants, renewals stop when the loop releases the task, and
-			// the dispatcher fails it as lease-expired.
-			w.cfg.Logger.Error("the task connection was refused; not running the task", "task", cfg.TaskID, "err", err)
-			h.done <- turnOutcome{err: err}
-			return h.done
-		}
-		bus, closeTaskBus = tb, closeTB
+	if h.taskCredential == "" {
+		// Fail closed, as for a refused task connection below: nothing
+		// runs on the pod connection, renewals stop when the loop
+		// releases the task, and the dispatcher fails it as lease-expired.
+		w.cfg.Logger.Error("the confirm carries no task credential; not running the task", "task", cfg.TaskID)
+		h.done <- turnOutcome{err: errNoTaskCredential}
+		return h.done
 	}
-	removeConfig := func() {}
+	cfg.TaskStem = lib.TaskConsumerStem(cfg.PodName, cfg.TaskID)
+	bus, closeTaskBus, err := dialTaskBus(ctx, cfg, h.taskCredential)
+	if err != nil {
+		// Fail closed: nothing runs on the pod connection, renewals stop
+		// when the loop releases the task, and the dispatcher fails it as
+		// lease-expired.
+		w.cfg.Logger.Error("the task connection was refused; not running the task", "task", cfg.TaskID, "err", err)
+		h.done <- turnOutcome{err: err}
+		return h.done
+	}
 	var plan turnPlan
+	// The persona's MCP servers go in each turn's envelope (core-agent
+	// takes them in-process); its grant is the driver's (coreAgentProfileDriver).
+	// The harness reads the persona itself, sealed by the operator's
+	// persona-render init, so the worker writes no per-task copy of it.
 	if w.persona != nil {
-		dir, remove, err := w.taskConfigDir(cfg.TaskID)
-		if err != nil {
-			// The config root is the pod's: every task would fail the same
-			// way. The run publishes this task's failed terminal and runs
-			// nothing, and the pod then ends rather than taking the next.
-			w.cfg.Logger.Error("could not write the task's persona config; not running the task", "task", cfg.TaskID, "err", err)
-			plan.setupErr = err
-		} else {
-			removeConfig = remove
-			// The persona's flags (its tool allowlist and denylist, MCP and
-			// setting sources) after the base argv, which carries none. A
-			// harness that takes MCP in-process (core-agent) has no flags
-			// for it; its servers go in PersonaMCP, for each turn's envelope.
-			// A profile that delegates runs with the delegate tool rendered
-			// in, and without it for a task the tool is off for
-			// (delegateOffForTask).
-			base := cfg.HarnessCommand
-			cfg.HarnessCommand = append(append([]string(nil), base...), w.persona.Args...)
-			cfg.HarnessCommandNoDelegate = nil
-			if w.personaDelegate != nil {
-				cfg.HarnessCommandNoDelegate = cfg.HarnessCommand
-				cfg.HarnessCommand = append(append([]string(nil), base...), w.personaDelegate.Args...)
-			}
-			// A harness that reads no config dir names none.
-			if kv := cfg.driver().ConfigDirEnv(dir); kv != "" {
-				cfg.HarnessEnv = append(cfg.HarnessEnv, kv)
-			}
-			cfg.PersonaMCP = w.persona.MCPServers
-		}
+		cfg.PersonaMCP = w.persona.MCPServers
 	}
 	removeToken := w.writeTaskToken(h.proxyToken)
 	endKubeProxy := w.beginKubeProxyTask(&cfg, h)
@@ -740,6 +639,9 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		}
 	}
 	cfg.HarnessEnv = append(cfg.HarnessEnv, taskParameterEnv(h.origin, cfg.Logger)...)
+	// The task's own cap on its model turns, below the worker's budget
+	// (#8121), in this task's copy of the driver only.
+	cfg.Driver = taskTurnBudget(cfg.driver(), taskMaxTurns(h.origin), cfg.Logger, cfg.TaskID)
 	// After the parameters, so that even a name they could spell can't stand
 	// in for the trigger's (they can't: their prefix is PROFILE_TASK_).
 	cfg.HarnessEnv = append(withoutTriggerEnv(cfg.HarnessEnv), taskTriggerEnv(h.origin, cfg.Logger)...)
@@ -753,10 +655,9 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		out := a.execute(ctx, h.origin, 0, plan)
 		// Cleaned up before the outcome is reported, so the final renewal,
 		// and with it the next task, never overlaps this task's token,
-		// config or connections to kube-proxy. The connections go first:
-		// a watch a leftover process still holds ends here.
+		// or connections to kube-proxy. The connections go first: a watch a
+		// leftover process still holds ends here.
 		endKubeProxy()
-		removeConfig()
 		removeToken()
 		removeRefusals()
 		removeActiveSkill()
@@ -819,9 +720,8 @@ func (w *profileWorker) resetTimeout() time.Duration {
 }
 
 // removeAllWritable removes path and everything under it, first making
-// directories writable again: the persona's rendered files are locked
-// read-only (lockRendered), and a directory without its write bit can't
-// have its entries removed.
+// directories writable again: a task can leave a directory without its write
+// bit, and such a directory can't have its entries removed.
 func removeAllWritable(path string) error {
 	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
@@ -900,9 +800,10 @@ func (w *profileWorker) makeWriteRefusalFile(cfg *Config) func() {
 }
 
 // makeActiveSkillFile binds the per-task active-skill file beside
-// TaskTokenFile (outside the model's writable workdir) so core-agent-harness
-// can record loaded skills for mcp-relay and credential_proxy_client. Any
-// leftover file from an earlier task is removed first and again on task exit.
+// TaskTokenFile (on the task-token tmpfs off /scratch) so core-agent-harness
+// can record loaded skills for mcp-relay, credential_proxy_client, and
+// KubeProxyLoopback. Any leftover file from an earlier task is removed first
+// and again on task exit.
 func (w *profileWorker) makeActiveSkillFile(cfg *Config) func() {
 	path := ActiveSkillPathForTokenFile(w.pw.TaskTokenFile)
 	if path == "" {
@@ -1002,6 +903,21 @@ func taskParameterEnv(origin *lib.Envelope, log interface{ Warn(string, ...any) 
 		env = append(env, "PROFILE_TASK_"+strings.ToUpper(name)+"="+value)
 	}
 	return env
+}
+
+// taskMaxTurns is the submission's cap on the task's model turns, zero
+// (none) when it carries none or its task parameters can't be read (which
+// taskParameterEnv logs).
+func taskMaxTurns(origin *lib.Envelope) int32 {
+	var msg lib.Message
+	if err := json.Unmarshal(origin.Payload, &msg); err != nil {
+		return 0
+	}
+	params, ok, err := lib.TaskParametersOf(msg.Parts)
+	if err != nil || !ok {
+		return 0
+	}
+	return params.MaxTurns
 }
 
 // taskParameters is the submission's declared parameters, none when it

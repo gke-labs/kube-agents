@@ -15,8 +15,9 @@ checked in the code and what was not. Nothing here is a proposal.
   token of a profile worker, and no worker pod gets the proxy's address. The operator's part of
   #7278 turns them on and removes `kubectl` from the profile role on `/v1/exec`; it is not
   merged. [The proxy and its gate](#the-proxy-and-its-gate) has the facts of the proxy.
-- The task credential names the target as project, location and cluster. Both verifiers refuse
-  another key, and both need all three.
+- The task credential names the target as project, location and cluster, or as a project alone
+  (#6667). Both verifiers refuse another key and any other key set, and nothing mints a project
+  target yet; every consumer of the target refuses one.
 - The profile role reaches four routes: `/v1/exec`, the documentation relay, the audit-report
   store and the version-control verbs. The Cloud API relay is closed to the role today.
 - On `/v1/exec` the role runs `kubectl` and `gcloud` only. A flag must be on a fixed list.
@@ -116,7 +117,8 @@ checked in the code and what was not. Nothing here is a proposal.
   chart refuses a render when the AgentProfile CRD lacks a field that the chart needs.
 - An apply of a CRD set does not prune. It does not change a CRD that the set does not have.
 - The operator writes a profile's card on the bus directory. The gateway reads the card with a
-  tolerant parse. A card has no field for a target shape today.
+  tolerant parse. The operator writes no target shape on a card today. The gateway's card type
+  can hold one, and the gateway does not act on it.
 - The ServiceAccount of a profile at one tier has a fixed prefix, the profile's name and the
   tier in its name, unless `spec.identity.serviceAccountName` names one. The operator refuses a
   named one with that prefix, with a reserved name, with the name of a bus principal or of
@@ -203,8 +205,9 @@ checked in the code and what was not. Nothing here is a proposal.
 ## The grant, the scope and the mint
 
 - A scope is a sequence of kind and name segments. It is well-formed when it is not empty, has
-  an even count of segments and has no empty segment. The verifier checks no kind and no
-  count.
+  an even count of segments and has no empty segment. The well-formed rule checks no kind and
+  no count. For `profile.run` the verifier reads two kinds: a grant with the scope
+  `project/<id>`, and a scope with a `namespace/<n>` pair after its first pair.
 - The scope of a cluster target has six segments: `project/<p>/location/<l>/cluster/<c>`. The
   gateway and the dispatcher each build it. The gateway's delegation code reads a scope as a
   cluster scope only with exactly six segments.
@@ -228,9 +231,11 @@ checked in the code and what was not. Nothing here is a proposal.
   stream, whose allowance is 64.
 - A parameter of an AgentProfile has a name and a `required` flag only. A parameter's value has
   no `/`, no comma and no space.
-- No code reads a namespace of a target cluster as a task's target or as a part of a grant's
-  scope. The scope of a task with no target is `namespace/<the install's namespace>`, with the
-  kind `namespace` as its first segment.
+- No code gives a task a namespace of a target cluster as its target, and no code mints a
+  grant with one in its scope. The capability verifier reads one in the scope of an ask: for
+  `profile.run` it admits a scope with a `namespace/<n>` pair after its first pair only under a
+  grant with exactly that scope. The scope of a task with no target is
+  `namespace/<the install's namespace>`, with the kind `namespace` as its first segment.
 - An interactive profile runs as a warm pool for each tier, and a pod of the pool takes one task
   after the other. The dispatch spec says that each path that a task can write is reset between
   two tasks, or the container restarts. The reset itself was not checked in the code.
@@ -445,6 +450,8 @@ namespaces, for a cluster-scoped read, for a read of a namespace object and for 
 path; what the worker adapter does with a target key that it does not know, past its routing;
 what the delegation code does with a scope of eight segments; the proxy's server wiring from
 its environment to its policy.
+The build checked the item of the worker adapter later; the third item of
+[Answers of the build](profile-namespace-bound.md#answers-of-the-build) has the answer.
 
 Not checked: the behaviour of `gcloud` and `kubectl` for a kubeconfig with no default
 namespace; what each confined `gcloud` command returns; what the API server answers to a field
@@ -458,3 +465,5 @@ minter and both verifiers for the credential form; which clients other than `kub
 strict field validation; what an informer does after a delete of its CRD; the
 128 KiB limit on a running pod; each other design document for a scope below the cluster; a
 running install.
+The build read the code for the item of the LiteLLM key later; the second item of
+[Answers of the build](profile-namespace-bound.md#answers-of-the-build) has what it found.

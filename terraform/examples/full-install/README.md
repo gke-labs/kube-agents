@@ -189,9 +189,11 @@ install without the interview.
 > themselves — but not in `helm_release.kube_agents`'s `metadata` attribute,
 > which repeats every chart value and which the helm provider does not mark
 > sensitive. `lifecycle.sh` hides that block from `plan`, `apply` and
-> `destroy`, except for an `apply` that will ask for approval at a terminal, so
+> `destroy`, and from `install.sh --dry-run`'s plan, except for an `apply` that
+> will ask for approval at a terminal, so
 > that its prompt shows; a raw `terraform plan`, `apply`, `destroy` or `show`
-> prints it.
+> prints it. It also hides the release values quoted in the helm provider's
+> error diagnostics (on stderr), including that asking `apply`'s.
 > Like every secret passed through Terraform, they are also stored **in
 > plaintext in the Terraform state**.
 > The two generated `SESSION_KV_*` values live in state for the same reason.
@@ -603,6 +605,8 @@ It exists because the chart is installed from this checkout, and a checkout's `C
 carries an `appVersion` placeholder that never matches a published image tag — so the
 chart's usual tag defaulting cannot work here (see the [chart README](../../../charts/kube-agents/README.md)).
 For production, always pin a validated numeric SemVer release tag or full commit SHA.
+`latest` is the newest release, not the tip of `main`: from a `main` checkout, set `image_tag` to
+a commit whose images your registry holds.
 
 ### Installing the charts from a separate pipeline (`install_helm_releases`)
 
@@ -1094,9 +1098,8 @@ each listed project (`roles/owner` carries them). The installer's front doors
 probe the first in each `SCOPE_PROJECTS` entry the sinks will cover before an apply
 and refuse naming
 the project ([`scripts/installer/README.md`](../../../scripts/installer/README.md));
-a hand-driven apply, and a selector's members on any route, have no probe: a number it cannot read fails the plan, or the apply at
-that read when the plan deferred it (a first install, or any apply that
-enables an API), and an agent or grant it cannot make stops the apply with
+a hand-driven apply, and a selector's members on any route, have no probe: a number it cannot read fails the plan,
+which reads every number outside the module's `depends_on`, and an agent or grant it cannot make stops the apply with
 the host's trio untouched and every source sink held back until the next
 apply, as
 [the module's README](../../modules/drift-pubsub/README.md#exporting-the-scopes-other-projects)

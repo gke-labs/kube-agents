@@ -1905,7 +1905,7 @@ _UNSHOWN_MARKUP = re.compile(r"\*\*|`")
 # A ``[next: ...]`` step line (``slack_moments.NEXT_STEP_LINE``): plumbing the presenters draw
 # as a button and no surface shows as text, so the step lines that end a result are taken off
 # before it is measured, as ``slack_moments.visible_text`` takes them off.
-_STEP_LINE = re.compile(r"\[next:[^\]\n]*\]", re.IGNORECASE)
+_STEP_LINE = re.compile(r"\[next:(?:[^\[\]\n]|\[[^\[\]\n]*\])*\]", re.IGNORECASE)
 
 
 def _delivered_results(final_message: str) -> list[str]:

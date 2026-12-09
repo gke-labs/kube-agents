@@ -229,6 +229,14 @@ func fullJitterBackoff(attempt int) time.Duration {
 	return rand.N(ceil) // #nosec G404 -- backoff jitter, not a secret
 }
 
+// ReconnectDelay is the library's jittered reconnect delay option (NR-6),
+// exported for a caller that opens a raw nats.Conn beside its Client.
+func ReconnectDelay(o *nats.Options) error {
+	return nats.CustomReconnectDelay(func(attempts int) time.Duration {
+		return fullJitterBackoff(attempts)
+	})(o)
+}
+
 // msgIDHeaderOverhead is the wire cost of the Nats-Msg-Id header beyond the
 // id itself: "NATS/1.0\r\n" + "Nats-Msg-Id: " + "\r\n\r\n".
 var msgIDHeaderOverhead = len("NATS/1.0\r\n") + len(nats.MsgIdHdr) + len(": ") + len("\r\n\r\n")
@@ -319,10 +327,28 @@ func WithAgreementPolicy(p AgreementPolicy) ClientOption {
 	return func(o *clientOptions) { o.agreement = p }
 }
 
-// WithNATSOptions appends raw nats.go options (reconnect tuning in tests).
-// Connection callbacks are owned by the library and cannot be overridden.
+// WithNATSOptions appends raw nats.go options. Connection callbacks are owned
+// by the library and cannot be overridden. The reconnect delay is the
+// library's too (NR-6): an option that sets nats.go's ReconnectWait or
+// ReconnectJitter, which that delay would silently override, is refused at
+// Connect (refuseReconnectTiming).
 func WithNATSOptions(opts ...nats.Option) ClientOption {
 	return func(o *clientOptions) { o.natsOpts = append(o.natsOpts, opts...) }
+}
+
+// refuseReconnectTiming is a nats.go option dial applies after the caller's
+// options and before its own reconnect delay. The CustomReconnectDelay dial
+// always sets (NR-6) makes nats.go ignore ReconnectWait and ReconnectJitter,
+// so a caller's option that set them would be accepted and never used. The
+// dial fails instead, naming them. A value equal to nats.go's default can't
+// be told apart from no option, which is harmless: it asks for nothing
+// different.
+func refuseReconnectTiming(o *nats.Options) error {
+	def := nats.GetDefaultOptions()
+	if o.ReconnectWait != def.ReconnectWait || o.ReconnectJitter != def.ReconnectJitter || o.ReconnectJitterTLS != def.ReconnectJitterTLS {
+		return errors.New("nats.ReconnectWait and nats.ReconnectJitter have no effect on an a2a client; the library sets the reconnect delay (NR-6)")
+	}
+	return nil
 }
 
 // WithFirstDialNATSOptions adds nats.go options to Connect's first dial
@@ -374,10 +400,10 @@ func (c *Client) dial(extra ...nats.Option) (*nats.Conn, jetstream.JetStream, er
 	opts = append(opts, extra...)
 	opts = append(opts,
 		// NR-6: jittered backoff on every reconnection attempt, library-owned
-		// like the callbacks below.
-		nats.CustomReconnectDelay(func(attempts int) time.Duration {
-			return fullJitterBackoff(attempts)
-		}),
+		// like the callbacks below. A caller's reconnect timing is refused
+		// first, since this delay would silently override it.
+		refuseReconnectTiming,
+		ReconnectDelay,
 		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
 			// Transient (NR-1): nats.go reconnects; tear nothing down.
 			if c.closing.Load() {
@@ -611,9 +637,10 @@ func (c *Client) conn() (*nats.Conn, jetstream.JetStream) {
 
 // Publish validates env, enforces the server's max message size client-side
 // (assertion 8 — the alternative is a silent drop at the server), and
-// publishes to subject with the envelopeId as the JetStream dedup id.
-func (c *Client) Publish(ctx context.Context, subject string, env *Envelope) error {
-	_, err := c.PublishSeq(ctx, subject, env)
+// publishes to subject with the envelopeId as the JetStream dedup id. opts
+// are as for PublishAck: with none, one attempt.
+func (c *Client) Publish(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) error {
+	_, err := c.PublishSeq(ctx, subject, env, opts...)
 	return err
 }
 
@@ -625,9 +652,9 @@ func (c *Client) Publish(ctx context.Context, subject string, env *Envelope) err
 // silently answer with a steer. A duplicate publish (same envelopeId inside
 // the dedup window) returns the ORIGINAL message's sequence with no second
 // copy stored, so a retried submission names the same message rather than a
-// sequence that does not exist.
-func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope) (uint64, error) {
-	seq, _, err := c.PublishAck(ctx, subject, env)
+// sequence that does not exist. opts are as for PublishAck.
+func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) (uint64, error) {
+	seq, _, err := c.PublishAck(ctx, subject, env, opts...)
 	return seq, err
 }
 
@@ -638,7 +665,31 @@ func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope) 
 // write landing only when no other writer could have stored a message under
 // that id first: the dispatcher's six-token terminal draws its id at random
 // for that reason (#6883).
-func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope) (uint64, bool, error) {
+//
+// Without options PublishAck is one attempt. With WithResend, a
+// publish whose ack is lost is sent again under the same envelopeId
+// (publishResending): once per renewed connection, or after a short pause
+// when the stream answers that the first copy is still being replicated. No
+// responders is returned at once unless the caller also passes
+// ResendOnNoResponders. The stream stores one copy and acks a resend as a
+// duplicate, so after a resend a duplicate can be this call's own earlier
+// attempt landing. WithResend has a precondition the caller checks (see its
+// doc): nobody who sees the subject before storage may publish into the
+// stream (#6883).
+//
+// A resending publish is bounded by the caller's deadline or
+// publishResendLimit (60s), whichever is sooner, and that bound includes any
+// wait for a connection: a publish with no caller deadline can wait up to
+// 60s for one, where a single attempt failed after about 5s. Each attempt of
+// such a publish gets jetstream's 5s default. An attempt begins
+// only on a connected connection, so nothing is put in the reconnect buffer
+// on purpose; a connection that drops between that check and the write can
+// still take one copy into it, as a single publish always could.
+func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope, opts ...PublishOption) (uint64, bool, error) {
+	var o publishOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	if err := env.ValidateEmit(); err != nil {
 		return 0, false, err
 	}
@@ -696,7 +747,10 @@ func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope) 
 	if err != nil {
 		return 0, false, fmt.Errorf("marshal envelope: %w", err)
 	}
-	nc, js := c.conn()
+	nc, _ := c.conn()
+	if nc == nil {
+		return 0, false, fmt.Errorf("publish %s: %w", subject, nats.ErrConnectionClosed)
+	}
 	// The server counts headers against max message size, so the gate must
 	// too, or an envelope inside the header-width window would pass here and
 	// fail inside nats.go with a non-A2A error.
@@ -707,9 +761,11 @@ func (c *Client) PublishAck(ctx context.Context, subject string, env *Envelope) 
 			Message: fmt.Sprintf("envelope is %d bytes on the wire; bus max message size is %d", wire, max),
 		}
 	}
-	ack, err := js.Publish(ctx, subject, data, jetstream.WithMsgID(env.EnvelopeID))
+	ack, err := c.publishResending(ctx, subject, o, func(ctx context.Context, js jetstream.JetStream) (*jetstream.PubAck, error) {
+		return js.Publish(ctx, subject, data, jetstream.WithMsgID(env.EnvelopeID))
+	})
 	if err != nil {
-		return 0, false, fmt.Errorf("publish %s: %w", subject, err)
+		return 0, false, err
 	}
 	return ack.Sequence, ack.Duplicate, nil
 }

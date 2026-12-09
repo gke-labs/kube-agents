@@ -1832,12 +1832,62 @@ class TestTaskCredential(SubmittedPayloadTestCase):
                 self.token_path.write_text(self.jwt_shaped(nats), encoding="utf-8")
                 self.assertEqual({}, self.headers_for(credential_proxy_client.SCHEDULE_ROUTE))
 
+    def test_a_repo_read_credential_is_sent_only_on_the_version_control_read_verbs(self):
+        # No target, repo_read: the broker admits it on the seven read verbs
+        # alone, so on any other call the task goes without it.
+        token = self.jwt_shaped({"type": "task", "tier": "read", "repo_read": True})
+        self.token_path.write_text(token, encoding="utf-8")
+        for verb in sorted(credential_proxy_client.REPO_READ_VCS_VERBS):
+            with self.subTest(verb=verb):
+                self.assertEqual(
+                    {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for("/v1/vcs/" + verb)
+                )
+        for path in (
+            "/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports", "/v1/vcs/publish",
+            "/v1/vcs/proposal-create", "/v1/vcs/proposal-update", "/v1/vcs/proposal-commits",
+            "/v1/vcs/capabilities", "/v1/vcs/", "/v1/vcs/clone/x", "/v1/vcsclone", "/",
+            "/v1/vcs/clone?x=1", "/v1/vcs/issue_list",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual({}, self.headers_for(path))
+        # repo_read anything but true is no repository-read credential, so it
+        # goes where a report credential goes.
+        token = self.jwt_shaped({"type": "task", "tier": "read", "repo_read": "true"})
+        self.token_path.write_text(token, encoding="utf-8")
+        self.assertEqual({}, self.headers_for("/v1/vcs/clone"))
+
+    def test_the_repo_read_verbs_are_the_brokers(self):
+        import credential_proxy
+
+        self.assertEqual(credential_proxy.REPO_READ_VCS_VERBS, credential_proxy_client.REPO_READ_VCS_VERBS)
+        self.assertEqual(credential_proxy.VCS_ROUTE_PREFIX, credential_proxy_client.VCS_ROUTE)
+
     def test_a_targeted_credential_is_sent_on_every_route(self):
         token = self.jwt_shaped({"type": "task", "target": {"cluster": "c"}})
         self.token_path.write_text(token, encoding="utf-8")
         for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports", credential_proxy_client.SCHEDULE_ROUTE):
             with self.subTest(path=path):
                 self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
+
+    def test_a_project_target_credential_is_a_tasks_and_goes_to_exec(self):
+        # #6667: a target naming a project alone is still a target, so the
+        # credential isn't a report's and goes on every route; the broker
+        # decides what a project task may run. The token is the shared
+        # hand-signed fixture's, since nothing mints one yet.
+        fixtures = json.loads(
+            (Path(__file__).resolve().parents[3] / "a2a" / "taskcred" / "testdata" / "credential_proxy_fixtures.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        token = next(c["token"] for c in fixtures["cases"] if c["name"] == "a project target")
+        self.assertIsNone(credential_proxy_client._targetless_nats(token))
+        self.token_path.write_text(token, encoding="utf-8")
+        for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports"):
+            with self.subTest(path=path):
+                self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
+        sent = self.run_shim(["kubectl", "get", "pods"], self.task_env())
+        self.assertEqual("/v1/exec", urllib.parse.urlsplit(sent["request"].full_url).path)
+        self.assertEqual(token, sent["request"].get_header("X-kube-agents-task-credential"))
 
     def test_a_credential_whose_claims_cannot_be_read_is_sent_as_before(self):
         # The broker refuses a bad one loudly; leaving it off would hide that.

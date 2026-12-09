@@ -464,7 +464,7 @@ func relayCredentials(server string) (map[string]string, error) {
 // withholds alike except on the schedule server), read without verifying: it
 // decides only whether to send it, and the broker verifies whatever is sent.
 // A token whose claims can't be read is not called one, so it is sent and the
-// broker refuses it loudly (credential_proxy_client._is_report_credential).
+// broker refuses it loudly (credential_proxy_client._targetless_nats).
 func isReportCredential(token string) bool {
 	nats := credentialNATSClaims(token)
 	if nats == nil {
@@ -477,7 +477,7 @@ func isReportCredential(token string) bool {
 // isClaimsOnlyCredential is whether a task credential reads as claims-only
 // (taskcred's ClaimsOnly), unverified: no target and no trigger, a
 // requester, and interactive true. A report credential carries a trigger, so
-// it never reads as one (credential_proxy_client._is_claims_only_credential).
+// it never reads as one (credential_proxy_client._is_claims_only).
 func isClaimsOnlyCredential(token string) bool {
 	nats := credentialNATSClaims(token)
 	if nats == nil {

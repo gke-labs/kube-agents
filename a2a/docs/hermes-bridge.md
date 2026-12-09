@@ -156,7 +156,7 @@ opt-out is tracked in [#2623](https://github.com/gke-labs/kube-agents/issues/262
 ordinary `corev1.Container` entries, so a declared bridge's shape is CR-authored and
 reconcile leaves it alone: it has to carry its own `NATS_URL` and creds, and, for the `api`
 executor, `API_SERVER_KEY`, `A2A_ACTIVITY_SECRET` and `SESSION_KV_API_KEY` (without the last,
-every chat answer carries a note that background work's result won't be posted back, and a
+the answer of a chat task that filed a card, or every answer without `A2A_ACTIVITY_SECRET` as well, carries a note that background work's result won't be posted back, and a
 console, MCP or A2A-door turn ends at its own text without waiting on its cards, since the
 bridge has no bearer to ask session-kv for them). The one thing the operator adds is the
 bus CA: `NATS_CA_FILE` and the bundle mount at `/etc/a2a-nats-ca`, overriding any value of the entry's own,
@@ -267,8 +267,13 @@ in, so a reply there is answered with it: the bridge subscribes `chat.incident`,
 request names a channel this install's chat backend serves (the CR's Slack or Google Chat home
 channel, or the Slack or Google Chat home a gateway learned, read from its projected file:
 `A2A_BRIDGE_SLACK_HOME_CHANNEL`, `A2A_BRIDGE_GCHAT_HOME_CHANNEL`, `A2A_BRIDGE_SLACK_HOME_FILE`,
-`A2A_BRIDGE_GCHAT_HOME_FILE`), stores it with session-kv's `POST /v1/incidents` under the address its own lookup reads, and
+`A2A_BRIDGE_GCHAT_HOME_FILE`; or a channel the operator's schedule destinations table names for
+the request's platform), stores it with session-kv's `POST /v1/incidents` under the address its own lookup reads, and
 answers under `chat.incident.reply.gateway.`. A request naming any other channel is refused.
+The bridge reads the table at `/etc/kube-agents/schedule-destinations/destinations.json`, a fixed
+path that no environment variable changes, on each request for a channel that is not the home
+channel. A table that is missing or does not parse names no channel, and neither does a value
+that fails the platform's home-channel shape check.
 It is bound on the same condition as the board route. The route stores Slack and Google Chat posts only, so the gateway doesn't ask it to keep a Teams post: a reply there has only the gateway's in-memory copy, which a gateway restart loses.
 
 Two of those grants are the capability check's: publish `a2a.cap.verify.platform` and
@@ -456,7 +461,7 @@ user and disable personal memory in group conversations) in the pod's session-kv
 `PUT /v1/sessions/{id}/route` on `BRIDGE_ROUTE_URL` (default `http://127.0.0.1:8699`) and the
 `SESSION_KV_API_KEY` (inherited from the agent container on a rendered bridge). The card's report then goes back to that conversation through the
 gateway's chat.notify route (`docs/designs/spec-chatops-gateway.md`). The PUT is best effort: the
-turn runs either way, and when it fails the answer carries a note that the result of work still
+turn runs either way, and when it fails the answer of a task that filed a card (every answer on a bridge the activity hook does not reach) carries a note that the result of work still
 running won't be posted back on its own. A refused connection is retried every second for up to two minutes, the window the
 turn's own call to the API server uses, since session-kv runs in the agent container and is not listening yet when the bridge takes a task
 queued while the pod rolled, or one taken while that container restarts; the session's origin
@@ -494,8 +499,15 @@ turn) or one thread the reply carries the newest. This is how a card filed in a 
 child's turn is answered: its row is in the child's pod's session-kv, which the pod answering the
 reply never reads, and the relay carries the report across. The relay rides a human turn on every
 route; this executor frames it on the platform route (the install's default), and a conversation
-on its own session pod (the a2a-worker) does not read it yet. Then, with no relayed part (the gateway restarted
-since the post, or the post was one it does not keep), the bridge asks session-kv for the row the poster stored
+on its own session pod (the a2a-worker) frames it the same way (`lib.FrameReport`, the frame below),
+with no lookup behind it. There the gateway does not forget the report once a turn is on the bus:
+every opening turn in the thread carries its newest report within the 14 days below, and the pod
+frames it once per context. The gateway also stores each report it keeps in its
+session-state bucket for 14 days (a thread's newest at the thread's `(chat_id, thread_id)`, a console report at
+`(key, key#root)`, the addresses below), so a gateway restart or failover does not lose it: the first opening turn in
+a thread after one carries the thread's newest report once more. A report the inject door's eval-only plant route
+planted is kept in memory alone and never stored. Then, with no relayed part (the post was one
+the gateway does not keep, the thread's turn already carried it, or the gateway could not read its bucket), the bridge asks session-kv for the row the poster stored
 (`GET /v1/incidents/by-thread`, same URL and key; this read alone, not the hook's recent-reports
 index or its Google Chat first-reply recovery): first, when the submission carries a `replyTo`
 part, by the Hermes session and `<conversation key>#<task>`, which is how the notifier keys a
@@ -881,6 +893,14 @@ a status message is the bridge's own text. There are two passes:
 
 2. **Shape rules.** `answerscrub.ScrubInline` runs over the answer (the classes are listed under
    "Activity" below).
+   A credential-shaped value that a line break splits is redacted whole when each break falls
+   after a joiner (`-`, `_` or `.`) at the end of the line, across any number of lines
+   (`scrubWrappedTokens`). Each further line must be one run alone on its line, and the last may
+   end at its line's end or a closing bracket. The limit: a value folded at a fixed width, such as
+   base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
+   joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
+   token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,
+   are read as more of the value, and so is the lone word after them.
 
 The bridge sees a tool's result only through the activity door. Hermes's `post_tool_call`
 delivery carries the tool's whole result (`extra.result`). Under `cli` that comes from the
@@ -898,7 +918,8 @@ What the set does not cover:
   front of it.
 - An exact match misses a transformed copy of a tracked value: JSON-escaped (a value holding a
   quote or a backslash, shown in a JSON block), HTML- or percent-encoded, base64 wrapped across
-  lines, or split across lines.
+  lines, or split across lines anywhere but after a joiner (a value split after a joiner at each
+  line end is tracked joined, as the shape rules read it).
 - The door reads a delivery before its publish lock, so a delivery that arrives after the answer
   was published scrubs nothing. Hermes sends the hook from a background queue, which normally
   drains well before the model's next answer, but nothing orders the two.

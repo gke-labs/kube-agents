@@ -173,7 +173,7 @@ values.yaml.
 {{- define "kube-agents.a2aBusImageDefaults" -}}
 nats:
   repository: docker.io/library/nats
-  tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+  tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 natsBox:
   repository: docker.io/natsio/nats-box
   tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -199,6 +199,47 @@ prometheusExporter)}.
 {{- $images := (.root.Values.a2aBus | default dict).images | default dict -}}
 {{- $image := index $images .key | default dict -}}
 {{- include "kube-agents.thirdPartyImage" (dict "repository" ($image.repository | default $defaults.repository) "tag" ($image.tag | default $defaults.tag) "root" .root) -}}
+{{- end }}
+
+{{/*
+The NATS server versions a bus upgrade steps through, the same as values.yaml's
+a2aBus.hopImages: what kube-agents.a2aBusHopImages falls back to when the release's
+values carry none (a `helm upgrade --reuse-values` from before the key). Keep it in step
+with values.yaml and images.json; hack/check-image-inventory.sh holds this copy to
+images.json through a render without a2aBus.
+*/}}
+{{- define "kube-agents.a2aBusHopImageDefaults" -}}
+- version: "2.11.17"
+  name: nats-hop-2-11-17
+  repository: docker.io/library/nats
+  tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+- version: "2.12.15"
+  name: nats-hop-2-12-15
+  repository: docker.io/library/nats
+  tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
+- version: "2.14.10"
+  name: nats-hop-2-14-10
+  repository: docker.io/library/nats
+  tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
+{{- end }}
+
+{{/*
+A2A_NATS_HOP_IMAGES: comma-separated version=image pairs, one per a2aBus.hopImages entry
+(kube-agents.a2aBusHopImageDefaults where the values carry none), each image rendered
+through kube-agents.thirdPartyImage with the entry's images.json name, so a mirrored
+install pulls <prefix>/<name>:<tag>, the copy `make mirror-images` writes, and an
+unmirrored one the full pin.
+*/}}
+{{- define "kube-agents.a2aBusHopImages" -}}
+{{- $hops := (.Values.a2aBus | default dict).hopImages -}}
+{{- if not $hops -}}
+{{- $hops = include "kube-agents.a2aBusHopImageDefaults" . | fromYamlArray -}}
+{{- end -}}
+{{- $pairs := list -}}
+{{- range $hops -}}
+{{- $pairs = append $pairs (printf "%s=%s" .version (include "kube-agents.thirdPartyImage" (dict "repository" .repository "tag" .tag "name" .name "root" $))) -}}
+{{- end -}}
+{{- join "," $pairs -}}
 {{- end }}
 
 {{/*
@@ -268,6 +309,11 @@ operator.profileDispatcher.
 {{- $dispatcher := (.Values.operator.profileDispatcher | default dict) -}}
 {{- if and (hasKey $dispatcher "enabled") (eq (toString $dispatcher.enabled) "false") (not (hasKey $named "A2A_PROFILE_DISPATCHER")) }}
 - name: A2A_PROFILE_DISPATCHER
+  value: "false"
+{{- end -}}
+{{- $schedules := (.Values.operator.agentSchedules | default dict) -}}
+{{- if and (hasKey $schedules "enabled") (eq (toString $schedules.enabled) "false") (not (hasKey $named "A2A_AGENT_SCHEDULES")) }}
+- name: A2A_AGENT_SCHEDULES
   value: "false"
 {{- end -}}
 {{- if and (.Values.operator.cardStop | default dict).enabled (not (hasKey $named "A2A_CARD_STOP")) }}
@@ -2514,9 +2560,10 @@ render rather than be refused, so the count bounds it from above. Takes a dict w
   {{- $w = append $w (dict "name" "github-minter" "standing" true "values" .Values.githubMinter "pods" (include "kube-agents.replicaCount" .Values.githubMinter.replicaCount | int64) "surges" true "maxSurge" 1) -}}
 {{- end -}}
 {{- if .Values.webConsole.enabled -}}
-  {{- /* templates/web-console.yaml renders exactly one replica; see the note there. It sets no
-         strategy, so it rolls with Kubernetes' default maxSurge of 25%. */ -}}
-  {{- $w = append $w (dict "name" "web-console" "standing" true "values" .Values.webConsole "pods" 1 "surges" true "maxSurge" "25%") -}}
+  {{- /* templates/web-console.yaml renders exactly one replica; see the note there. Without
+         webConsole.gateway it sets no strategy and rolls with Kubernetes' default maxSurge of
+         25%; with webConsole.gateway set it rolls with Recreate and adds no surge pod. */ -}}
+  {{- $w = append $w (dict "name" "web-console" "standing" true "values" .Values.webConsole "pods" 1 "surges" (not .Values.webConsole.gateway) "maxSurge" "25%") -}}
 {{- end -}}
 {{- if and .Values.platformAgent.enabled .Values.platformAgent.cleanupHook.enabled -}}
   {{- /* Pre-delete hook Job in templates/platform-agent-cr-cleanup.yaml: runs at helm uninstall

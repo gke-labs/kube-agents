@@ -28,6 +28,8 @@
 # And templates/agentschedule-builtin-admission-policy.yaml: only the operator may
 # make or unmake a built-in AgentSchedule (its origin: builtin label and controller
 # reference) or change a built-in's spec (spec.suspend excepted).
+# And templates/operator-rbac-admission-policy.yaml: the operator's own RBAC writes
+# are held to the names and labels it renders, bindings to its own roles.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -188,6 +190,15 @@ operator:
   # dispatcher's identity and config fit, leaves newer ones unbound, and says
   # so in the PlatformAgent's DispatcherCeiling condition.
   profileDispatcher:
+    enabled: true
+  # The AgentSchedule reconciler: the operator runs each AgentSchedule's due
+  # runs, submitting them to the A2A gateway as unattended tasks, and renders
+  # the built-in schedules (today only the compliance-audit canary, where
+  # profiles.fleetAudit is enabled). false sets
+  # A2A_AGENT_SCHEDULES=false on the controller manager: schedules are then
+  # stored and nothing fires, and the operator holds no trigger grant on the
+  # bus. An A2A_AGENT_SCHEDULES entry in extraEnv wins.
+  agentSchedules:
     enabled: true
   # Whether a chat `stop`, or Slack's Stop button, also stops the kanban cards
   # the conversation filed. true sets A2A_CARD_STOP=true on the controller
@@ -1051,7 +1062,7 @@ a2aBus:
   images:
     nats:
       repository: docker.io/library/nats
-      tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
     natsBox:
       repository: docker.io/natsio/nats-box
       tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
@@ -1061,6 +1072,30 @@ a2aBus:
     prometheusExporter:
       repository: docker.io/natsio/prometheus-nats-exporter
       tag: "0.20.3@sha256:4b8ddc1c86fec360b5cd3d5e1fbc6fb52bdafd5805bba3901cc52926538af255"
+  # The NATS server versions a bus upgrade steps through on its way to
+  # images.nats, passed to the operator as A2A_NATS_HOP_IMAGES: comma-separated
+  # version=image pairs, each image rendered like images.nats (under
+  # global.thirdPartyImageRegistry as <prefix>/<name>:<tag>, the digest dropped).
+  # name is the images.json entry, which is what `make mirror-images` names the
+  # copy. Same pins as images.json and templates/_helpers.tpl's
+  # kube-agents.a2aBusHopImageDefaults; hack/check-image-inventory.sh holds the
+  # three in step. An unset or empty list takes the template's pins. The
+  # operator walks the bus through them, in order, to images.nats (#8031); a
+  # list that leaves out or adds a version, or whose tag says another, isn't
+  # used, and the operator's own hops are.
+  hopImages:
+    - version: "2.11.17"
+      name: nats-hop-2-11-17
+      repository: docker.io/library/nats
+      tag: "2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00"
+    - version: "2.12.15"
+      name: nats-hop-2-12-15
+      repository: docker.io/library/nats
+      tag: "2.12.15-alpine@sha256:b270f5e2428354c0335612694d7dd2fb588148e567a5757fdff325ef9c9332e6"
+    - version: "2.14.10"
+      name: nats-hop-2-14-10
+      repository: docker.io/library/nats
+      tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
 
 # The shell sandbox StatefulSet the operator renders beside every agent pod.
 # Same shape as fluentBit above and for the same reason: the chart never renders
@@ -2411,6 +2446,41 @@ webConsole:
   releaseCheck:
     enabled: true
     repo: gke-labs/kube-agents
+  # Reaching the console through an internal ingress gateway the install runs,
+  # as well as through kubectl port-forward. Unset (the default) the console is
+  # port-forward only. The console has no login of its own: with this set, the
+  # ingress gateway is the access control, and it must authenticate every
+  # request. The block must be whole:
+  #
+  # gateway:
+  #   # The exact names the console answers through the ingress gateway, served
+  #   # on port 443: lowercase, no port, no wildcard, no IP address. At most 4.
+  #   hosts:
+  #     - console.agents.internal.example
+  #   # The namespaces the ingress gateway's pods run in. At most 4. Only pods
+  #   # there that carry the label kubeagents.x-k8s.io/console-ingress: "true"
+  #   # may connect; add it to the ingress gateway's pod template.
+  #   ingressFrom:
+  #     - namespace: istio-ingress
+  #   # States that the ingress gateway signs every person in. Required.
+  #   gatewayAuthenticates: true
+  #   # Optional. The console checks the ingress gateway's signed login token
+  #   # on each request to a listed host itself, and refuses a request without
+  #   # a valid one. The ingress gateway must pass the token on in the named
+  #   # header. Set exactly one of jwksUri (the console fetches the issuer's
+  #   # keys) and jwks (the issuer's key set document, written in as one JSON
+  #   # string: jwks: '{"keys":[...]}'). Where the
+  #   # issuer is a general login system, set requiredClaims to what marks the
+  #   # install's own people: each named claim must equal one listed value.
+  #   identityToken:
+  #     header: Authorization
+  #     issuer: https://login.example.com
+  #     audiences:
+  #       - kube-agents-console
+  #     jwksUri: https://login.example.com/.well-known/jwks.json
+  #     requiredClaims:
+  #       hd:
+  #         - example.com
   image:
     repository: ghcr.io/gke-labs/kube-agents/web-console
     tag: "" # defaults to platformAgent.deployment.image.tag, then Chart.appVersion
@@ -2527,7 +2597,11 @@ profiles:
     # Tier is authority, so it lives here and never in the persona. The cluster
     # agent is read-only on its cluster; unattended runs it as a Job per task,
     # and so does a task that asks for a change, whose pull request the broker
-    # admits only under that task's permit.
+    # admits only under that task's permit. With profiles.fleetAudit on, keep
+    # read and add unattended: a scheduled audit's delegate tool offers only
+    # profiles that list unattended, and its children run at read. Without
+    # both, the audit has nobody to hand its clusters to and stores no report
+    # (the install notes warn of this).
     allowedTiers:
       - read
     lifecycle:
@@ -2548,7 +2622,8 @@ profiles:
   # (`agents/fleet-audit/persona`). It reads no cluster itself: each cluster's
   # checks run as a delegated `cluster` task, so the cluster profile must list
   # `unattended` for a scheduled run's children. Off by default; while on, the
-  # operator runs the compliance-audit-canary built-in (a shadow run) on it.
+  # operator runs the compliance-audit-canary and fleet-consistency-drift-canary
+  # built-ins (shadow runs) on it.
   fleetAudit:
     enabled: false
     description: >-
@@ -2588,6 +2663,45 @@ profiles:
       limits:
         cpu: "1"
         memory: 2Gi
+  # The helpers profile (#5622): runs the install's deterministic helper
+  # scripts as script-run tasks, each one script from the profile's allowlist,
+  # with no model turn (`agents/helpers/persona` grants no tools). It ships
+  # with an empty allowlist, so it runs nothing yet. Off until the first
+  # helper schedule runs on it.
+  helpers:
+    enabled: false
+    description: >-
+      Deterministic helper-script runner: each task runs one script from the
+      profile's allowlist, with no model turn.
+    persona:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/persona-helpers
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+    harness:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+      model: model-default
+      maxTurns: 1
+    # Helper schedules run at unattended, as a Job per task. No read tier: a
+    # read tier on the card would make the profile a delegate target of chat
+    # sessions, and it has nothing to answer them with.
+    allowedTiers:
+      - unattended
+    # The task deadline is the longest helper script's: each script's own
+    # spec.scripts[].timeoutSeconds bounds its run below this, and may not
+    # exceed it (leeway-watch, the longest, needs 3000 s).
+    lifecycle:
+      activeDeadlineSeconds: 3000
+      ttlSecondsAfterFinished: 600
+    concurrency: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
   # Profiles of your own, one AgentProfile per entry. name is the profile's
   # name, its address on the bus. An entry sets what the cluster profile above
   # lets you set, plus parameters; only name, description and persona.image
@@ -2598,7 +2712,7 @@ profiles:
   # the design has the worker refuse a task when the profile's list and the
   # persona's differ, and nothing checks a custom profile's list for you.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
-  # tse, cluster, fleet-audit, platform or session. Off unless
+  # tse, cluster, fleet-audit, helpers, platform or session. Off unless
   # platformAgent.enabled, like the built-ins.
   #
   #   custom:

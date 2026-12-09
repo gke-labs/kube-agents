@@ -100,8 +100,10 @@ func ValidateScheduleDelivery(d ScheduleDelivery) error {
 	return nil
 }
 
-// ScheduleRef names the AgentSchedule a submission is for, for the record
-// and the audit log: the gateway does not read it back from Kubernetes.
+// ScheduleRef names the AgentSchedule a submission is for: the record and the
+// audit log carry it, and with the schedule check on (A2A_SCHEDULE_CHECK) the
+// gateway holds the submission to the AgentSchedule of that name, read from
+// its own watch of the install's namespace.
 type ScheduleRef struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
@@ -130,9 +132,15 @@ type TriggerSubmit struct {
 	Skills []string `json:"skills,omitempty"`
 	// Parameters are the task's parameters, as any submission's.
 	Parameters map[string]string `json:"parameters,omitempty"`
-	// ActiveDeadlineSeconds bounds the run; zero takes the profile's.
+	// ActiveDeadlineSeconds is validated and not yet applied: the run has
+	// the profile's deadline (#8276). Applying it needs the schedule
+	// reconciler's Lost deadline to follow first, or an older operator
+	// records a shorter run Lost while it still runs.
 	ActiveDeadlineSeconds int64 `json:"activeDeadlineSeconds,omitempty"`
-	// MaxTurns bounds the run's turns; zero takes the profile's.
+	// MaxTurns caps each of the run's turns' model calls below its profile's
+	// per-turn budget: the
+	// gateway carries it on the task (TaskParameters.MaxTurns), and the
+	// worker runs the task with the lower of the two (#8121).
 	MaxTurns int32 `json:"maxTurns,omitempty"`
 	// Delivery is where the result goes.
 	Delivery ScheduleDelivery `json:"delivery"`
@@ -551,6 +559,9 @@ const (
 	// ScheduleReportOutcomeLost: a post started and its outcome was never
 	// recorded, as when the gateway stopped mid-post (post_unknown).
 	ScheduleReportOutcomeLost = "outcome_lost"
+	// ScheduleReportNoTime: the batch the run's terminal came in had no time
+	// left to post, and the try could not go back for another (post_failed).
+	ScheduleReportNoTime = "no_time"
 	// ScheduleReportRecordUnavailable: the gateway could not read or write
 	// the report's record, so it posted nothing more.
 	ScheduleReportRecordUnavailable = "record_unavailable"
@@ -564,6 +575,6 @@ func ScheduleReportReasons() []string {
 	return []string{
 		ScheduleReportChannelRefused, ScheduleReportCredentialRefused, ScheduleReportRateLimited, ScheduleReportPlatformUnavailable,
 		ScheduleReportRouteUnavailable, ScheduleReportNoAnswer, ScheduleReportOutcomeLost,
-		ScheduleReportRecordUnavailable, ScheduleReportOther,
+		ScheduleReportNoTime, ScheduleReportRecordUnavailable, ScheduleReportOther,
 	}
 }

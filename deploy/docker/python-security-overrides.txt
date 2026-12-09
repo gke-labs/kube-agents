@@ -5,14 +5,17 @@
 # packages in Hermes' venv, and agent-base's install passes the file to uv as
 # `--override`, so that a Hermes extra's exact pin does not bring an old
 # version back. One `name==version` per line, the name in lower case with
-# hyphens, as `uv pip freeze` prints it.
+# hyphens, as `uv pip freeze` prints it. Hermes sets a release-age filter for
+# uv, and the build takes the packages of this file out of it, so a line can
+# name a release that is a few days old.
 #
 # A line raises a package that Hermes' venv holds. The build fails on a name
 # the venv does not hold, on a line whose version Hermes already ships or has
 # passed (drop the line; a Hermes bump is when that happens), and when the
 # install moves a package that has no line here. That last rule is why yarl
-# has a line: aiohttp 3.14.4 needs a newer yarl than Hermes ships, and without
-# the line the build would take whichever yarl is newest that day.
+# has a line: aiohttp 3.14.5 needs a newer yarl than Hermes ships, and without
+# the line the build would take whichever yarl is newest that day. typing-extensions
+# has a line for the same reason: anyio 4.16.0 needs 4.16.0 or later.
 #
 # Hermes pins certifi, pillow and pyjwt exactly in its core requirements, and
 # aiohttp, brotlicffi, httpx2, mcp and pyasn1 in its extras, so `uv pip check`
@@ -21,19 +24,22 @@
 # exact pins in its own source (tools/lazy_deps.py and two Google helpers) and
 # reports a feature as not installed when they differ; the build rewrites
 # those pins to the versions here, and fails if one is left.
-aiohttp==3.14.4
-anyio==4.14.2
+aiohttp==3.14.5
+anyio==4.16.0
 brotlicffi==1.2.1.0
-certifi==2026.10.18
-httpcore2==2.12.0
-httpx2==2.12.0
-mcp==2.2.0
-mcp-types==2.2.0
-multidict==6.9.1
+certifi==2026.11.20
+grpcio==1.86.0
+grpcio-status==1.86.0
+httpcore2==2.17.0
+httpx2==2.17.0
+mcp==2.3.0
+mcp-types==2.3.0
+multidict==7.2.1
 oauthlib==4.0.1
 pillow==13.0.0
 pyasn1==0.6.5
-pyjwt==2.15.0
+pyjwt==2.15.1
 tornado==6.6.1
+typing-extensions==4.16.0
 urllib3==2.8.0
 yarl==1.25.1

@@ -25,7 +25,9 @@ const (
 	OutcomeAuthUnavailable Outcome = "auth_unavailable"
 	// OutcomeRefused is a request the route or the policy refused; Reason says why.
 	OutcomeRefused Outcome = "refused"
-	// OutcomeUpstreamError is a request the upstream transport failed to answer.
+	// OutcomeUpstreamError is a request the upstream transport failed to answer, or, with
+	// the reason ReasonUpstreamFailFast, one the handler answered for it without a
+	// connection attempt because the last ones to that cluster failed.
 	OutcomeUpstreamError Outcome = "upstream_error"
 	// OutcomeAborted is a response that failed mid-copy while the caller was still
 	// connected, such as an upstream that failed mid-stream, or an upgrade whose 101 could not
@@ -33,7 +35,8 @@ const (
 	// stream, so a session that breaks off later is recorded as forwarded.
 	OutcomeAborted Outcome = "aborted"
 	// OutcomeCanceled is a request the caller gave up on, by closing the connection or
-	// stopping a watch, before the response was complete.
+	// stopping a watch, before the response was complete, or a long-running request
+	// Streams.Close ended (Err is ErrStreamClosed).
 	OutcomeCanceled Outcome = "canceled"
 	// OutcomeThrottled is a request answered 429 because MaxInFlight requests were already
 	// in flight, or because its caller was at a limit of its own (Config.CallerLimits);
@@ -101,7 +104,7 @@ type AuditEvent struct {
 	// how long the stream stayed open.
 	Duration time.Duration
 	// Err is why authentication or the upstream failed, or the panic, as the authenticator or
-	// transport returned it. It can name the upstream endpoint or carry the outgoing URL, query
+	// transport returned it, or ErrStreamClosed for a stream Streams.Close ended. It can name the upstream endpoint or carry the outgoing URL, query
 	// included, so it goes to the operator's log and never to the caller.
 	Err error
 }

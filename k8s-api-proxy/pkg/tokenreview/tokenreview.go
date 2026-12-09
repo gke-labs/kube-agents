@@ -67,9 +67,11 @@ type Config struct {
 	// set as it is then. The audiences themselves are fixed at construction. A caller that
 	// AllowedCallers, AudienceCallers or another reloadable set admits is refused for a
 	// reloadable audience, checked per request, since a set that changes can't be checked
-	// once: a caller is admitted for one audience. An empty set admits no one. A key is one
-	// audience, not a comma-separated list, and must not repeat an audience Audience,
-	// Audiences or AudienceCallers binds to callers. The check is made when a request is
+	// once: a caller is admitted for one audience. An empty set admits no one, and so does
+	// one set bound to two audiences, since each audience's check finds the caller in the
+	// other's set. A key is one audience, not a comma-separated list, and must not repeat an
+	// audience Audience, Audiences or AudienceCallers binds to callers. A nil set, including a
+	// nil *CallerList, is refused at construction. The check is made when a request is
 	// authenticated, so a long-running request (a watch, an exec stream) admitted before
 	// its caller left the set runs on until it ends; closing those is the set owner's job.
 	ReloadableAudienceCallers map[string]CallerSet
@@ -189,7 +191,7 @@ func NewAuthenticator(cfg Config) (k8sapiproxy.CallerAuthenticator, error) {
 			return nil, fmt.Errorf("tokenreview: ReloadableAudienceCallers audience %q duplicates an already configured audience", aud)
 		}
 		set := cfg.ReloadableAudienceCallers[aud]
-		if set == nil {
+		if IsNilCallerSet(set) {
 			return nil, fmt.Errorf("tokenreview: ReloadableAudienceCallers audience %q has no caller set", aud)
 		}
 		seenAudiences.Insert(aud)

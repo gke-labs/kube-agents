@@ -507,6 +507,9 @@ SURGE_QUOTA_CHECK = "upgrade-surge-quota-insufficient"
 SURGE_CAPACITY_RULE_ID = "surge-capacity"
 SURGE_QUOTA_FINDING_KEY = "finding"
 SURGE_QUOTA_FINDING_KIND = "quota"
+# Where a pool whose family's CPU quota went unmeasured is named: the target's
+# non-gap `notes`, the field the DiagnosisInsight caveats share.
+SURGE_QUOTA_NOTES_KEY = DIAGNOSIS_INSIGHT_NOTES_KEY
 IN_FLIGHT_POOL_STATUSES = (STATUS_RECONCILING, STATUS_PROVISIONING)
 AUTOPILOT_SURGE_QUOTA_NA_REASON = (
     "Autopilot cluster: Google manages node pools and surge quota capacity, so user node-pool surge quota headroom does not apply."
@@ -658,6 +661,8 @@ fetch_region_quotas = collector_run.fetch_region_quotas
 index_region_quotas = collector_run.index_region_quotas
 parse_mig_sizes = collector_run.parse_mig_sizes
 evaluate_pool_surge_quota = collector_run.evaluate_pool_surge_quota
+pool_surge_quota_unmeasured = collector_run.pool_surge_quota_unmeasured
+surge_quota_unmeasured_note = collector_run.surge_quota_unmeasured_note
 format_surge_quota_shortfall = collector_run.format_surge_quota_shortfall
 MIG_LIST_ARGV = collector_run.MIG_LIST_ARGV
 MIG_LIST_FORMAT = collector_run.MIG_LIST_FORMAT
@@ -1243,6 +1248,7 @@ def check_surge_quota(
     *,
     region: str = "",
     mig_sizes: dict[tuple[str, str], int] | None = None,
+    notes_out: list[str] | None = None,
 ) -> list[dict]:
     """§3.12: cross-check each Standard node pool's surge or blue-green quota
     requirement against regional GCE quota headroom.
@@ -1250,6 +1256,9 @@ def check_surge_quota(
     Autopilot clusters return nothing (declared inapplicable at the project
     driver). Pools currently `RECONCILING` or `PROVISIONING` are skipped
     because their surge node is already allocated and counted in quota usage.
+    The pools whose family's CPU quota the read has no metric for are named
+    in one note appended to `notes_out` (`collector_run.surge_quota_unmeasured_note`),
+    never passed silently.
     """
     if (cluster.get("autopilot") or {}).get("enabled"):
         return []
@@ -1258,11 +1267,17 @@ def check_surge_quota(
         return []
     resolved_region = region or region_of(cluster.get("location") or cluster.get("zone") or "")
     hits = []
+    unmeasured_pools: list[dict] = []
+    unmeasured_metrics: list[str] = []
     for pool in cluster.get("nodePools") or []:
         if not isinstance(pool, dict):
             continue
         if (pool.get("status") or "") in IN_FLIGHT_POOL_STATUSES:
             continue
+        metric = pool_surge_quota_unmeasured(pool, cluster, quota_map, mig_sizes=mig_sizes)
+        if metric:
+            unmeasured_pools.append(pool)
+            unmeasured_metrics.append(metric)
         shortfall = evaluate_pool_surge_quota(
             pool,
             cluster,
@@ -1285,6 +1300,9 @@ def check_surge_quota(
                 ),
             }
         )
+    note = surge_quota_unmeasured_note(cluster, unmeasured_pools, unmeasured_metrics, region=resolved_region)
+    if note and notes_out is not None:
+        notes_out.append(note)
     return hits
 
 
@@ -2988,6 +3006,7 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
         is_autopilot = bool((c.get("autopilot") or {}).get("enabled"))
         not_applicable_checks: list[dict] = []
         unevaluated_checks: list[dict] = []
+        surge_quota_notes: list[str] = []
         if is_autopilot:
             not_applicable_checks.append({"check": SURGE_QUOTA_CHECK, "reason": AUTOPILOT_SURGE_QUOTA_NA_REASON})
         else:
@@ -3000,7 +3019,7 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
                     unevaluated_checks.append({"check": SURGE_QUOTA_CHECK, "reason": q_error or UNEVALUATED_SURGE_QUOTA_NO_REGION})
                 else:
                     commands[SURGE_QUOTA_CHECK] = q_record
-                    for hit in check_surge_quota(c, q_map, region=region, mig_sizes=mig_sizes):
+                    for hit in check_surge_quota(c, q_map, region=region, mig_sizes=mig_sizes, notes_out=surge_quota_notes):
                         candidates.append(_emit(SURGE_QUOTA_CHECK, hit))
         entry = {
             "name": target_name(project, location, c["name"]),
@@ -3041,6 +3060,11 @@ def collect_project(project: str, *, run: RunFn, now: datetime) -> list[dict]:
             entry["checks_not_applicable"] = not_applicable_checks
         if unevaluated_checks:
             entry["checks_unevaluated"] = unevaluated_checks
+        for note in surge_quota_notes:
+            # A note, not `checks_unevaluated`: the check ran on the pool's
+            # other quotas, and `regions describe` will never list the
+            # family's metric, so a gap would mark every such run partial.
+            _append_entry_text(entry, SURGE_QUOTA_NOTES_KEY, note)
         if kcc_health.addon_enabled(c):
             # Read first by the Config Connector read after the sweep.
             entry[kcc_health.ADDON_FIELD] = True

@@ -17,6 +17,7 @@ rather than the object assertion being allowed to stand in for it.
 from __future__ import annotations
 
 import ast
+import io
 import json
 import re
 import shutil
@@ -500,6 +501,52 @@ class C1IsolationIsStructural(unittest.TestCase):
         proxy = h.credential_proxy
         for prefix in (h.watcher_policy.WATCHER_GCP_PREFIX, h.watcher_policy.WATCHER_K8S_PREFIX):
             self.assertEqual(proxy.required_roles(prefix + "x"), (proxy.CALLER_ROLE_WATCHER,), prefix)
+
+    def test_C1_a_relay_with_a_query_key_list_forwards_no_raw_semicolon(self) -> None:
+        # The watcher routes and the platform Pub/Sub relay hold a query to a
+        # list of keys, with `&` as its only separator. Each route answers a
+        # raw `;` with a 400 before any upstream step, and a percent-encoded
+        # `;` goes on as a part of a value.
+        proxy = h.credential_proxy
+        policy = h.watcher_policy
+        subscription = "projects/kagents-dev/subscriptions/platform-agent-drift-audit-sub"
+        cluster = "container.googleapis.com/v1/projects/kagents-dev/locations/us-east4/clusters/fleet-a"
+        pull = f"pubsub.googleapis.com/v1/{subscription}:pull"
+        events = "kagents-dev/us-east4/fleet-a/api/v1/events"
+        routes = (
+            ("_handle_watcher_gcp", proxy.CALLER_ROLE_WATCHER, "GET", policy.WATCHER_GCP_PREFIX + cluster, "alt=json"),
+            ("_handle_platform_pubsub", proxy.CALLER_ROLE_CHAT, "POST", policy.PLATFORM_PUBSUB_PREFIX + pull, "alt=json"),
+            ("_handle_watcher_k8s", proxy.CALLER_ROLE_WATCHER, "GET", policy.WATCHER_K8S_PREFIX + events, "limit=5"),
+        )
+
+        def answer(route: str, role: str, method: str, target: str) -> tuple[list, list]:
+            body = b'{"maxMessages":1}' if method == "POST" else b""
+            handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+            handler.command, handler.path, handler.headers = method, target, {"Content-Length": str(len(body))}
+            handler.rfile, handler.max_request_bytes = io.BytesIO(body), len(body)
+            handler.principal = proxy.Principal(workload="system:serviceaccount:ns:caller", role=role)
+            handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+            handler.watcher_subscription = subscription
+            handler.platform_pubsub_subscriptions = frozenset({subscription})
+            handler.api_relay = object()
+            replies: list = []
+            upstream_steps: list = []
+            handler._json = lambda status, payload, headers=None: replies.append((int(status), payload.get("code")))
+            # The first step toward an upstream: the broker's credential, or the cluster's address.
+            handler._relay_authorization = lambda *args: upstream_steps.append(args)
+            handler._watcher_cluster_endpoint = lambda *args: upstream_steps.append(args)
+            getattr(handler, route)()
+            return replies, upstream_steps
+
+        for route, role, method, target, allowed in routes:
+            with self.subTest(route=route, query="a raw `;`"):
+                replies, upstream_steps = answer(route, role, method, f"{target}?{allowed};x=y")
+                self.assertEqual([(400, proxy.API_RELAY_BAD_QUERY)], replies)
+                self.assertEqual([], upstream_steps)
+            with self.subTest(route=route, query="an encoded `;`"):
+                replies, upstream_steps = answer(route, role, method, f"{target}?{allowed}%3Bx=y")
+                self.assertEqual([], replies)
+                self.assertEqual(1, len(upstream_steps))
 
     def test_C1_the_watcher_reads_by_name_only_the_reconciler_kinds_the_agent_can_read(self) -> None:
         """The drift join's custom-resource kinds are the agent's own grant.
@@ -1724,6 +1771,172 @@ class C1IsolationIsStructural(unittest.TestCase):
                     with self.subTest(role=role, case=case["id"], reply=reply):
                         self.assertEqual(case["text"], text)
 
+    def test_C1_a_childs_verbatim_record_reaches_its_parent_only_through_the_scrub(self) -> None:
+        """A collector record a child's worker returns verbatim is scrubbed on both sides.
+
+        A delegated child's worker takes an allowlisted collector's record from
+        the tool's own stdout, not from the model's reply (verbatimresult.go).
+        That stdout can carry a credential shape the collector printed, and
+        it's the text a parent saves as a file. So the record must take the
+        same road as any child's result:
+
+        - the child: its composed result goes out only as the task's result
+          (completeWith), whose publish reads the text through the answer
+          scrub before anything is chunked;
+        - the parent: the file it saves holds the scrubbed text, and an end
+          the scrub changed gets no file at all;
+        - and the capture itself publishes and writes nothing.
+        """
+        verbatim = re.sub(r"//[^\n]*", "", h.text("a2a_worker_adapter_verbatim"))
+        for forbidden in ("publish", "Publish(", "os.WriteFile", "os.Create", "os.OpenFile", "writeDelegationFile"):
+            with self.subTest(capture_writes=forbidden):
+                self.assertNotIn(forbidden, verbatim, "the verbatim capture publishes or writes on its own")
+
+        adapter = h.text("a2a_worker_adapter")
+        code = re.sub(r"//[^\n]*", "", adapter)
+        self.assertEqual(
+            re.findall(r"[^\n]*\bverbatim\.compose\([^\n]*", code),
+            ["\t\treturn a.completeWith(a.verbatim.compose(resultText))"],
+            "the composed result is used somewhere other than the task's result",
+        )
+        uses = [" ".join(line.split()) for line in code.splitlines() if "a.verbatim" in line or "verbatim:" in line]
+        self.assertEqual(
+            uses,
+            [
+                "verbatim: newVerbatimCapture(cfg.VerbatimResults),",
+                "a.verbatim.ended(ev)",
+                "a.verbatim.started(ev)",
+                "return a.completeWith(a.verbatim.compose(resultText))",
+            ],
+            "the adapter reads the capture somewhere other than its event hooks and the task's result",
+        )
+        self.assertIn("a.publishResult(resultText, layout)", _go_code(adapter, "completeWithLayout"))
+        publish = _go_code(adapter, "publishResult")
+        self.assertIn("shown, chat := a.resultParts(text, layout)", publish)
+        self.assertIn("chunkString(shown, resultChunkSize)", publish)
+        parts = _go_code(adapter, "resultParts")
+        self.assertIn("scrubbed := a.scrub(text)", parts)
+        self.assertNotRegex(parts, r"return\s+text\b", "the result's text goes out unscrubbed")
+
+        files = _go_code(h.text("a2a_worker_adapter_delegationfiles"), "saveResults")
+        self.assertIn("text := scrub(cut)", files)
+        self.assertRegex(files, r"case text != cut:\s*why = unsavedScrubbed", "an end the scrub changed is saved anyway")
+        self.assertIn("writeDelegationFile(dirfd, dir, c.ChildTaskID, text)", files)
+
+    def test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_in_a_content_coding(self) -> None:
+        """The MCP relay answers 502 for a profile caller's reply with a body in a content coding.
+
+        The relay asks the upstream for no content coding and decodes none.
+        The handler is driven with an upstream that stands in: for a caller of
+        REDACTED_OUTPUT_ROLES a reply with a body in a coding is answered 502 on
+        the relay's own account with no byte of that body, and the same reply
+        with no coding is relayed.
+        """
+        proxy = h.credential_proxy
+        plain = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "a page of the upstream"}]}}
+        ).encode()
+        marker = "a body in a content coding"
+        coded = b"\x1f\x8b " + marker.encode()
+        answer_for = self._mcp_relay_answer_for_a_profile_caller
+
+        self.assertIn(proxy.CALLER_ROLE_PROFILE, proxy.REDACTED_OUTPUT_ROLES)
+        sent, body = answer_for(
+            proxy.ApiRelayResponse(status=200, content_type="application/json", body=coded, content_coding="gzip")
+        )
+        self.assertIsNotNone(sent["refused"], "a reply with a body in a content coding was relayed")
+        status, answer = sent["refused"]
+        self.assertEqual((502, proxy.MCP_RELAY_REPLY_CODED[0]), (status, answer.get("code")), answer)
+        self.assertEqual((None, b""), (sent["status"], body))
+        self.assertNotIn(marker, json.dumps(answer))
+        # The same reply with no coding is relayed, so the refusal reads the coding.
+        sent, body = answer_for(proxy.ApiRelayResponse(status=200, content_type="application/json", body=plain))
+        self.assertEqual((None, 200, plain), (sent["refused"], sent["status"], body))
+
+    def _mcp_relay_answer_for_a_profile_caller(self, upstream_answer: object) -> tuple[dict, bytes]:
+        """What `_handle_mcp_relay` sends a profile caller for one `tools/call`, with an upstream that stands in.
+
+        The mapping holds the relay's own refusal (`refused`: its status and
+        payload) or the relayed status (`status`); the bytes are the body.
+        """
+        import email.message
+        import types
+
+        proxy = h.credential_proxy
+        message = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "search_documents", "arguments": {"query": "a page"}}}
+        ).encode()
+
+        class Upstream:
+            def authorization_header(self) -> str:
+                return "Bearer broker-token"
+
+            def project_id(self) -> str:
+                return ""
+
+            def fetch(self, *args: object, **kwargs: object) -> object:
+                return upstream_answer
+
+        handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+        handler.principal = proxy.Principal(
+            workload="system:serviceaccount:ns:profile", role=proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u",
+            task=types.SimpleNamespace(report_only=False, repo_read_only=False),
+        )
+        handler.command = "POST"
+        handler.path = proxy.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"
+        handler.headers = email.message.Message()
+        handler.headers["Content-Length"] = str(len(message))
+        handler.rfile = io.BytesIO(message)
+        handler.max_request_bytes = len(message)
+        handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        handler.api_relay = Upstream()
+        sent: dict = {"refused": None, "status": None}
+        handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
+        handler.send_response = lambda status: sent.update(status=int(status))
+        handler.send_header = lambda name, value: None
+        handler._end_headers = lambda: None
+        handler.wfile = io.BytesIO()
+        handler._handle_mcp_relay()
+        return sent, handler.wfile.getvalue()
+
+    def test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_that_is_not_utf8_text(self) -> None:
+        """The MCP relay answers 502 for a profile caller's reply whose body is not UTF-8 text.
+
+        The redaction reads a reply as UTF-8 text and decodes no other
+        encoding. The handler is driven with an upstream that stands in: for
+        a caller of REDACTED_OUTPUT_ROLES a reply in UTF-16 or UTF-32, with a
+        byte order mark or with none, and UTF-8 text after a byte that no
+        UTF-8 has, are answered 502 on the relay's own account with nothing
+        of that body, and the same reply in UTF-8 is relayed.
+        """
+        import codecs
+
+        proxy = h.credential_proxy
+        page = "a page of the upstream"
+        text = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": page}]}})
+        answer_for = self._mcp_relay_answer_for_a_profile_caller
+        code, reason = proxy.MCP_RELAY_REPLY_UNREADABLE
+
+        self.assertIn(proxy.CALLER_ROLE_PROFILE, proxy.REDACTED_OUTPUT_ROLES)
+        for name, reply in (
+            ("UTF-16 with a byte order mark", codecs.BOM_UTF16_LE + text.encode("utf-16-le")),
+            ("UTF-16 with no byte order mark", text.encode("utf-16-le")),
+            ("UTF-32 with a byte order mark", codecs.BOM_UTF32_LE + text.encode("utf-32-le")),
+            ("UTF-32 with no byte order mark", text.encode("utf-32-le")),
+            ("UTF-8 text after a byte that no UTF-8 has", b"\xff" + text.encode()),
+        ):
+            with self.subTest(body=name):
+                sent, body = answer_for(proxy.ApiRelayResponse(status=200, content_type="application/json", body=reply))
+                self.assertIsNotNone(sent["refused"], "a reply that is not UTF-8 text was relayed")
+                # The whole answer: the relay's own words and nothing of the reply.
+                self.assertEqual((502, {"error": reason, "code": code}), sent["refused"])
+                self.assertEqual((None, b""), (sent["status"], body))
+        # The same reply in UTF-8 is relayed, so the refusal reads the bytes.
+        plain = text.encode()
+        sent, body = answer_for(proxy.ApiRelayResponse(status=200, content_type="application/json", body=plain))
+        self.assertEqual((None, 200, plain), (sent["refused"], sent["status"], body))
+
     # The env var the operator renders into the agent container to name the bus
     # principal it authenticated that container as. This is the literal both
     # sides must agree on, and each module holds its own copy because neither
@@ -2148,6 +2361,126 @@ class C1IsolationIsStructural(unittest.TestCase):
                 '"delegate"', hand_spelled,
                 f"{what} spells the reserved artifact name by hand instead of through lib.ArtifactDelegate",
             )
+
+    def test_C_the_gateways_delegation_checks_read_no_script(self) -> None:
+        """A script run fans out through the same checks as a prompt run.
+
+        A script run (an AgentSchedule's `spec.script`) is a trigger run whose
+        task record is shaped like a prompt run's. The gateway takes its
+        delegation on the same path, and no check on it reads the script:
+        not the scope, exclusion, width, rounds, depth, tier or
+        parent-scope rule (#8282). A branch keyed on the script (the trigger
+        run's `Script`, the record's `TriggerRuns`, a script route) would
+        give a script parent a check a prompt parent doesn't get, or skip
+        one it does. The script name stays in the trigger run's grant, where
+        the worker adapter reads it.
+
+        A tripwire, not a proof: it reads the two files the delegation path
+        lives in, with comments stripped, for any mention of a script, the
+        record's trigger runs or the authority's trigger. Neither file names
+        one today. A branch behind a helper elsewhere, under a name that
+        mentions none of them, gets past it; the Go test
+        TestAScriptParentsDelegationMeetsTheChecksAPromptParentsDoes compares
+        what a script parent's delegation comes to with a prompt parent's.
+        """
+        code = {
+            key: "\n".join(line.split("//", 1)[0] for line in h.text(key).splitlines())
+            for key in ("a2a_gateway_delegation", "a2a_gateway_delegation_chain")
+        }
+        for key, src in code.items():
+            for pattern in (r"(?i)script", r"\bTriggerRuns\b", r"\.Trigger\b"):
+                self.assertIsNone(
+                    re.search(pattern, src),
+                    f"{h.path_of(key).name} reads {pattern!r}: the delegation checks must not tell a script parent from a prompt parent",
+                )
+
+    def test_C_every_profile_parents_child_meets_the_parent_scope_rule(self) -> None:
+        """No child is wider than its parent's target, script parent or not.
+
+        `delegateEntryCheck` runs `profileChildRefusal` on every entry of a
+        profile parent's request, before anything is minted.
+        `profileChildRefusal` refuses a child whose scope `parentScopeHolds`
+        doesn't hold, and `parentScopeHolds` holds only what the parent's
+        scope path-contains (the install-scope parent aside, whose children
+        the install's scope check already bounds). A fan-out from a scheduled
+        run, whether a model turn or a script (#8282), rests on this rule.
+        """
+        entry = h.go_function_body(h.text("a2a_gateway_delegation"), "delegateEntryCheck")
+        self.assertRegex(
+            entry,
+            r"if profileParent \{\s*if rule, notice := g\.profileChildRefusal\(rec, parent, route\); rule != \"\" \{",
+            "delegateEntryCheck no longer runs profileChildRefusal on every profile parent's entry",
+        )
+        chain = h.text("a2a_gateway_delegation_chain")
+        self.assertIn(
+            "if !g.parentScopeHolds(capability.Scope(parent.Scope), route.Scope) {",
+            h.go_function_body(chain, "profileChildRefusal"),
+            "profileChildRefusal no longer refuses a child outside its parent's scope",
+        )
+        holds = h.go_function_body(chain, "parentScopeHolds")
+        self.assertIn("return parent.Contains(child)", holds, "parentScopeHolds no longer holds a child to what its parent's scope contains")
+        self.assertEqual(holds.count("return true"), 1, "parentScopeHolds holds a child in a case besides the install-scope parent")
+
+    def test_C_a_canarys_stored_report_is_read_from_its_stream_and_held_to_its_schedule(self) -> None:
+        """Another audit's stored envelope posts only as that audit's own canary's.
+
+        A builtin run posts the newest envelope on its own trigger stream
+        when the broker's writer stamp names this run's task
+        (`envelopeMismatch`). A canary of audit A runs on stream A-canary,
+        and its envelope's `audit_id` stays A (#8623). So an `audit_id`
+        other than the stream passes only for a shadow envelope whose
+        `shadow_stream` is the stream, whose stream is its audit's name with
+        the canary suffix, and whose stream the gateway's AgentSchedule
+        watch holds as a built-in row with `dry_run` "true"; a watch not
+        armed or not synced refuses. The store is read under the run's
+        stream alone, never the audit the body names: so a canary posts only
+        what its own stream holds. The gateway copies the operator's suffix
+        and parameter name, two modules, so this compares the literals. The
+        Go test TestAShadowCanarysStoredReportIsItsRunsOnlyFromItsOwnCanarySchedule
+        drives each refusal.
+        """
+        src = h.text("a2a_gateway_report_store")
+        read = _go_code(src, "storedReportFor")
+        self.assertIn(
+            "env, err := g.reportStore.latest(ctx, ref.TriggerStream)",
+            read,
+            "storedReportFor no longer reads the store under the run's own trigger stream",
+        )
+        self.assertEqual(read.count(".latest("), 1, "storedReportFor reads the store more than once, or not at all")
+        mismatch = _go_code(src, "envelopeMismatch")
+        self.assertRegex(
+            mismatch,
+            r"if env\.AuditID != ref\.TriggerStream \{\s*if !env\.Shadow \{\s*return \"another audit's envelope\"\s*\}\s*"
+            r"if why := g\.shadowCanaryMismatch\(env, ref\); why != \"\" \{\s*return [^\n]*why\s*\}\s*\}",
+            "envelopeMismatch passes an envelope of another audit without shadowCanaryMismatch",
+        )
+        self.assertIn(
+            "env.Writer != reportStoreWriterSchedule+ref.TriggerStream+\":\"+ref.ID",
+            mismatch,
+            "envelopeMismatch no longer ties the envelope to this run's task on this run's stream",
+        )
+        canary = _go_code(src, "shadowCanaryMismatch")
+        for check, what in (
+            ("if env.ShadowStream != ref.TriggerStream {", "the shadow_stream must be the run's stream"),
+            ('if env.AuditID == "" || ref.TriggerStream != env.AuditID+reportStoreCanarySuffix {',
+             "the run's stream must be the audit's canary"),
+            ("if g.schedules == nil || !g.schedules.synced() {", "no watch, or none synced, refuses"),
+            ("sched, ok := g.schedules.get(ref.TriggerStream)\n\tif !ok {", "the canary's AgentSchedule must exist"),
+            ("if !sched.Builtin {", "the canary's AgentSchedule must be a built-in"),
+            ('if sched.Parameters[reportStoreDryRunParameter] != "true" {', "the canary's AgentSchedule must be a dry run"),
+        ):
+            self.assertIn(check, canary, f"shadowCanaryMismatch dropped a check: {what}")
+        self.assertEqual(canary.count('return ""'), 1, "shadowCanaryMismatch passes a shadow envelope on another path")
+        operator = h.text("operator_builtin_schedules")
+        for gateway_const, operator_const in (
+            ("reportStoreCanarySuffix", "builtinCanarySuffix"),
+            ("reportStoreDryRunParameter", "builtinDryRunParameter"),
+        ):
+            ours = re.search(rf"\b{gateway_const}\s*=\s*(\"[^\"]*\")", src)
+            theirs = re.search(rf"\bconst {operator_const} = (\"[^\"]*\")", operator)
+            self.assertIsNotNone(ours, f"the gateway's {gateway_const} moved")
+            self.assertIsNotNone(theirs, f"the operator's {operator_const} moved")
+            self.assertEqual(ours.group(1), theirs.group(1), f"the gateway's {gateway_const} no longer matches the operator's {operator_const}")
 
     def test_C1_the_delegate_text_cap_is_spelled_once(self) -> None:
         """Both halves of the length check reference the one constant.
@@ -2722,6 +3055,251 @@ class C1IsolationIsStructural(unittest.TestCase):
                     peer,
                     "a peer other than the hindsight-api pod reaches the passwordless database",
                 )
+
+    # The web console and its ingress gateway setting (webConsole.gateway).
+    # The names are the chart's for the harness release; the hosts and
+    # namespaces are two of each, so a `range` that renders one is seen.
+    _WEB_CONSOLE_NAME = "kube-agents-web-console"
+    _WEB_CONSOLE_CONTAINER = "web-console"
+    _WEB_CONSOLE_PORT = 8080
+    _WEB_CONSOLE_HOSTS_ENV = "GATEWAY_HOSTS"
+    _WEB_CONSOLE_GATEWAY_ENV_PREFIX = "GATEWAY_"
+    _WEB_CONSOLE_INGRESS_LABEL = {"kubeagents.x-k8s.io/console-ingress": "true"}
+    _WEB_CONSOLE_NAMESPACE_LABEL = "kubernetes.io/metadata.name"
+    _WEB_CONSOLE_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+    _WEB_CONSOLE_UNGUARDED_ROUTES = {"GET /healthz", "GET /healthz/gateway"}
+    _WEB_CONSOLE_CLOSED_SETS = ("webConsole.enabled=true",)
+    _WEB_CONSOLE_HOSTS = ("console.agents.internal.example", "console-next.agents.internal.example")
+    _WEB_CONSOLE_PEER_NAMESPACES = ("istio-ingress", "istio-ingress-next")
+    _WEB_CONSOLE_OPEN_SETS = (
+        *_WEB_CONSOLE_CLOSED_SETS,
+        *(f"webConsole.gateway.hosts[{i}]={host}" for i, host in enumerate(_WEB_CONSOLE_HOSTS)),
+        *(
+            f"webConsole.gateway.ingressFrom[{i}].namespace={namespace}"
+            for i, namespace in enumerate(_WEB_CONSOLE_PEER_NAMESPACES)
+        ),
+        "webConsole.gateway.gatewayAuthenticates=true",
+    )
+
+    def _web_console_render(self, sets: tuple) -> tuple:
+        """The console's Deployment, Service and NetworkPolicy in a render, its
+        container's env by name, and the render's (kind, name) pairs.
+
+        Also holds what both forms owe: the Service is ClusterIP, the console
+        listens on one port, and the console's own NetworkPolicy is the only
+        one in the chart that selects its pod, so no second policy admits a
+        peer the first refuses.
+        """
+        documents = h.helm_rendered(*sets)
+
+        def named(kind: str) -> dict:
+            found = [d for d in h.objects_of_kind(documents, kind) if d["metadata"]["name"] == self._WEB_CONSOLE_NAME]
+            self.assertEqual(len(found), 1, f"the render holds no single {kind} named {self._WEB_CONSOLE_NAME}")
+            return found[0]
+
+        deployment, service, policy = named("Deployment"), named("Service"), named("NetworkPolicy")
+        self.assertEqual("ClusterIP", service["spec"].get("type"), "the console's Service is published past the cluster")
+        pod_labels = deployment["spec"]["template"]["metadata"].get("labels") or {}
+        self.assertTrue(pod_labels, "the console's pod carries no label, so no selector can be checked")
+        selecting = []
+        for candidate in h.objects_of_kind(documents, "NetworkPolicy"):
+            selector = candidate["spec"].get("podSelector") or {}
+            self.assertLessEqual(set(selector), {"matchLabels"}, "a policy's podSelector is not plain matchLabels")
+            required = selector.get("matchLabels") or {}
+            if all(pod_labels.get(key) == value for key, value in required.items()):
+                selecting.append(candidate["metadata"]["name"])
+        self.assertEqual(
+            [self._WEB_CONSOLE_NAME], selecting,
+            "the console's own policy does not select its pod, or a second policy does and can admit a peer",
+        )
+        self.assertIn("Ingress", policy["spec"].get("policyTypes") or [], "the console's policy governs no ingress")
+        containers = [c for c in h.containers_of(deployment) if c["name"] == self._WEB_CONSOLE_CONTAINER]
+        self.assertEqual(len(containers), 1, "the console's Deployment holds no single console container")
+        self.assertEqual(
+            [self._WEB_CONSOLE_PORT], [p["containerPort"] for p in containers[0].get("ports") or []],
+            "the console listens on a port the policy's rule does not name",
+        )
+        env = {e["name"]: e for e in containers[0].get("env") or []}
+        kinds = sorted((d.get("kind"), d["metadata"]["name"]) for d in documents)
+        return policy, env, kinds
+
+    def test_C1_the_web_console_admits_no_pod_and_lists_no_host_without_the_gateway_setting(self) -> None:
+        """An install that does not set webConsole.gateway keeps the console
+        port-forward only.
+
+        The console holds the agent's API key and has no login. Its policy
+        admits no pod, so a port-forward, which enters from the node, is the
+        only way to its port; and its Deployment carries no GATEWAY_ env, so
+        the binary lists no host and answers loopback names alone (the next
+        row but one holds the binary to that). The refusal asserted: the
+        default render's policy has an empty ingress list, and no env that
+        opens the binary to another host.
+        """
+        policy, env, _ = self._web_console_render(self._WEB_CONSOLE_CLOSED_SETS)
+        self.assertIn("ingress", policy["spec"], "the policy states no ingress list; the closed form is an empty one")
+        self.assertEqual([], policy["spec"]["ingress"], "the console admits a pod on an install that set no ingress gateway")
+        opened = sorted(name for name in env if name.startswith(self._WEB_CONSOLE_GATEWAY_ENV_PREFIX))
+        self.assertEqual([], opened, "the console is handed ingress gateway settings on an install that set none")
+
+    def test_C1_the_web_console_gateway_setting_admits_exactly_the_peers_and_hosts_set(self) -> None:
+        """webConsole.gateway opens the console to the pods and hosts it names
+        and to nothing else.
+
+        For a pod the policy admits, the policy is the only control unless the
+        install also sets identityToken: a program in a pod writes any Host it
+        likes. So the rule is held to its exact form. One rule; one peer per
+        named namespace, each with both selectors, the namespace by the name
+        the API server sets and the pod by the label kube-agents fixes; the
+        console's port alone. A peer with one selector is a whole namespace or
+        the labelled pods of every namespace, and a rule with no port is every
+        port. The hosts the binary is handed are the ones set, and the setting
+        adds no object to the render: no Service, no route, no second policy.
+        """
+        policy, env, kinds = self._web_console_render(self._WEB_CONSOLE_OPEN_SETS)
+        _, _, closed_kinds = self._web_console_render(self._WEB_CONSOLE_CLOSED_SETS)
+        self.assertEqual(
+            [{
+                "from": [
+                    {
+                        "namespaceSelector": {"matchLabels": {self._WEB_CONSOLE_NAMESPACE_LABEL: namespace}},
+                        "podSelector": {"matchLabels": self._WEB_CONSOLE_INGRESS_LABEL},
+                    }
+                    for namespace in self._WEB_CONSOLE_PEER_NAMESPACES
+                ],
+                "ports": [{"protocol": "TCP", "port": self._WEB_CONSOLE_PORT}],
+            }],
+            policy["spec"].get("ingress"),
+            "the console's policy admits something other than the labelled pods of the named namespaces on its port",
+        )
+        opened = {name: e.get("value") for name, e in env.items() if name.startswith(self._WEB_CONSOLE_GATEWAY_ENV_PREFIX)}
+        self.assertEqual(
+            {self._WEB_CONSOLE_HOSTS_ENV: ",".join(self._WEB_CONSOLE_HOSTS)}, opened,
+            "the console is handed hosts other than the ones set, or a setting the install did not write",
+        )
+        self.assertEqual(closed_kinds, kinds, "the setting adds or removes an object; it changes the console's own three only")
+
+    def test_C1_the_web_console_binary_answers_loopback_hosts_alone_with_no_host_listed(self) -> None:
+        """With no host listed the console answers localhost, 127.0.0.1 and ::1,
+        and every route but the two health checks takes that check.
+
+        The binary half of the closed default. A page on a rebinding DNS name
+        reaches a forwarded port with its own name in Host, and is refused
+        because that name is not loopback. The refusal asserted: the loopback
+        set is those three; requireLocalHost refuses a Host outside it before
+        the handler runs, and leaves that path only when hosts are listed;
+        hosts are listed only from the env the chart renders under the
+        setting, and an empty value lists none; and no route but the health
+        checks is registered outside requireLocalHost. This suite runs no Go:
+        a2a/cmd/web-console/main_test.go holds the behaviour.
+        """
+        main = h.text("web_console_main_go")
+        gateway = h.text("web_console_gateway_go")
+        literal = self._one_match(r"loopbackHosts = map\[string\]bool\{([^}]*)\}", main, "the loopback host set")
+        self.assertEqual(
+            self._WEB_CONSOLE_LOOPBACK_HOSTS, set(re.findall(r'"([^"]+)":\s*true', literal)),
+            "the console answers a name that is not loopback on every install",
+        )
+        self.assertEqual(
+            len(self._WEB_CONSOLE_LOOPBACK_HOSTS), len([entry for entry in literal.split(",") if entry.strip()]),
+            "the loopback host set holds an entry this row did not read",
+        )
+
+        check = _go_code(main, "requireLocalHost")
+        listed = check.find("if len(s.cfg.GatewayHosts) > 0 {")
+        refusal = check.find("if !loopbackHosts[hostOnly(r.Host)] {")
+        served = check.rfind("next.ServeHTTP(w, r)")
+        self.assertTrue(
+            -1 < listed < refusal < served,
+            "requireLocalHost no longer refuses a Host that is not loopback before it serves, "
+            "or leaves the loopback check on some condition other than hosts being listed",
+        )
+        self.assertRegex(
+            check[listed:refusal], r"^if len\(s\.cfg\.GatewayHosts\) > 0 \{\s*s\.serveGateway\(w, r, next\)\s*return\s*\}\s*$",
+            "with hosts listed requireLocalHost does something other than hand the request to serveGateway",
+        )
+        self.assertRegex(
+            check[refusal:served], r"^if !loopbackHosts\[hostOnly\(r\.Host\)\] \{\s*writeError\(w, http\.StatusForbidden,[^}]*return\s*\}\s*$",
+            "a Host that is not loopback is no longer answered 403 and nothing else",
+        )
+
+        self.assertEqual(
+            ["cfg.GatewayHosts = gatewayHosts"], re.findall(r"[\w.]*GatewayHosts\s*=[^=\n][^\n]*", re.sub(r"//[^\n]*", "", main)),
+            "the host list is assigned somewhere other than once, at start",
+        )
+        self.assertIn("gatewayHosts, err := parseGatewayHosts(os.Getenv(envGatewayHosts))", main,
+                      "the host list is read from somewhere other than the env the chart renders")
+        self.assertEqual(
+            self._WEB_CONSOLE_HOSTS_ENV,
+            self._one_match(r'envGatewayHosts\s*=\s*"([^"]+)"', gateway, "the host list's env name"),
+            "the binary reads its host list from an env the closed-default row does not look for",
+        )
+        self.assertRegex(
+            _go_code(gateway, "parseGatewayHosts"), r"if len\(entries\) == 0 \{\s*return nil, nil\s*\}",
+            "an empty host list no longer lists no host",
+        )
+
+        registrations = re.findall(r'mux\.Handle(?:Func)?\("([^"]+)",([^\n]*)', _go_code(main, "routes"))
+        self.assertGreater(len(registrations), len(self._WEB_CONSOLE_UNGUARDED_ROUTES), "the route table failed to parse")
+        unguarded = {route for route, handler in registrations if not handler.lstrip().startswith("s.requireLocalHost(")}
+        self.assertEqual(self._WEB_CONSOLE_UNGUARDED_ROUTES, unguarded, "a route other than the health checks skips the Host check")
+
+    def test_C1_the_web_console_binary_answers_each_address_on_its_own_kind_of_connection(self) -> None:
+        """With hosts listed, a listed host is answered from the pod network
+        alone and a loopback name from a port-forward alone.
+
+        The peer-address rule, which keeps an opened port from being used
+        under a loopback name: an ingress gateway that rewrites Host to
+        localhost, or an admitted pod that sends it, is refused, and a
+        port-forward cannot use the ingress gateway's name. The refusal
+        asserted, on serveGateway's three branches in order: a loopback name
+        off a loopback peer is refused before the handler; a listed host on a
+        loopback peer is refused before anything else; every other Host is
+        refused. The peer is the connection's address and no header, loopback
+        means 127.0.0.1 or ::1 and not the rest of 127/8, and a listed host is
+        the whole Host value. This suite runs no Go:
+        a2a/cmd/web-console/gateway_test.go holds the behaviour.
+        """
+        gateway = h.text("web_console_gateway_go")
+        serve = _go_code(gateway, "serveGateway")
+        self.assertIn("fromLoopback := loopbackPeer(r.RemoteAddr)", serve, "the peer is read from something other than the connection")
+        self.assertEqual(1, serve.count("fromLoopback :="), "the peer verdict is computed twice")
+        self.assertNotIn("fromLoopback =", serve.replace("fromLoopback :=", ""), "the peer verdict is reassigned")
+        branches = re.split(r"\n\tcase |\n\tdefault:", serve)
+        self.assertEqual(len(branches), 4, "serveGateway is no longer a switch of two cases and a default")
+        _, loopback_name, listed_host, other = branches
+
+        self.assertTrue(loopback_name.startswith("loopbackHosts[hostOnly(r.Host)]:\n"), "the first branch is not the loopback names'")
+        self.assertRegex(
+            loopback_name,
+            r"^[^\n]*\n\s*if !fromLoopback \{\s*s\.refuseGateway\([^}]*return\s*\}\s*next\.ServeHTTP\(w, r\)\s*$",
+            "a loopback name is served to a peer that is not a port-forward",
+        )
+        self.assertTrue(listed_host.startswith("s.listedHost(r.Host):\n"), "the second branch is not the listed hosts'")
+        self.assertRegex(
+            listed_host,
+            r"^[^\n]*\n\s*w\.Header\(\)\.Set\(headerHSTS, hstsOneDay\)\s*if fromLoopback \{\s*s\.refuseGateway\([^}]*return\s*\}",
+            "a listed host is served on a loopback connection, or checked for it after something else",
+        )
+        self.assertRegex(
+            other, r"^\s*s\.refuseGateway\(w, r, \"host_not_allowed\"[^}]*\}\s*\}\s*$",
+            "a Host that is neither loopback nor listed is not refused outright",
+        )
+        self.assertEqual(
+            "return s.cfg.GatewayHosts[strings.ToLower(host)]",
+            self._one_match(r"\{\s*(return [^\n]*)\s*\}", _go_code(gateway, "listedHost"), "listedHost's one statement"),
+            "a listed host is matched on something other than the whole Host value",
+        )
+        peer = _go_code(gateway, "loopbackPeer")
+        self.assertEqual(
+            ["false", "v4.String() == loopbackPeerV4", "ip.String() == loopbackPeerV6"],
+            re.findall(r"return ([^\n]+)", peer),
+            "a peer other than the two loopback addresses counts as a port-forward",
+        )
+        for const, value in (("loopbackPeerV4", "127.0.0.1"), ("loopbackPeerV6", "::1")):
+            self.assertEqual(
+                value, self._one_match(rf'{const}\s*=\s*"([^"]+)"', gateway, const),
+                f"{const} is no longer the address a port-forward arrives from",
+            )
 
     def test_C1_default_install_sandboxes_model_executing_workloads_under_gvisor(self) -> None:
         """Default installs sandbox every model-executing workload under gVisor.
@@ -3833,7 +4411,11 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
         Deployment by name (the ownerReference UID); its own PlatformAgent by
         name (/feedback summary); the home-channel ConfigMap by name
         (get/patch); its own election Lease by name (get/update, created by
-        the operator); the resolved-scope ConfigMap by name (get). The Role is
+        the operator); the resolved-scope ConfigMap by name (get). A seventh,
+        AgentSchedules get/list/watch in the namespace, rides with the
+        schedule check the operator arms while AgentSchedules are on: it is
+        the one rule the set may hold besides, and only in exactly that
+        read-only shape. The Role is
         bound to exactly one subject, the ServiceAccount of the same name in
         the agent's namespace; the admission policy that holds the pod creates
         to the session shape is C5's `kube-agents-a2a-gateway-pod` tests.
@@ -3862,6 +4444,15 @@ class C5PrivilegedControllersAreBounded(unittest.TestCase):
                 )
             )
             got = sorted(self._rule_shape(rule) for rule in role.get("rules") or [])
+            # The AgentSchedule read the schedule check makes (the operator
+            # renders it with the check, while AgentSchedules are on): a
+            # namespaced Role, so the install's schedules only, and read
+            # only. Any other shape of it, a write verb or another kind
+            # beside it, still falls off the audited set below.
+            schedule_read = self._rule_shape(
+                {"apiGroups": ["kubeagents.x-k8s.io"], "resources": ["agentschedules"], "verbs": ["get", "list", "watch"]})
+            if schedule_read in got:
+                expected = sorted(expected + [schedule_read])
             self.assertEqual(expected, got, f"{fixture}: the spawner Role's rules moved off the audited set")
             bindings = [
                 binding

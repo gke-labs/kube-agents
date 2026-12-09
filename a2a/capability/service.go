@@ -86,6 +86,10 @@ const (
 	ReplyPrefix = "a2a.cap.reply."
 	// ReplyPublish is the verifier's whole publish grant on this path.
 	ReplyPublish = ReplyPrefix + ">"
+
+	// askConnPoll paces the check for a dropped or reconnected connection
+	// while one ask waits for its reply.
+	askConnPoll = 20 * time.Millisecond
 )
 
 // ReplySubject is where one request's answer goes. The caller's own name is
@@ -143,6 +147,10 @@ type Request struct {
 	// which must equal the grant's (nil only against a grant with none).
 	// Refused on any other verb, like Profile and Tier.
 	Trigger *Trigger `json:"trigger,omitempty"`
+	// ChildScript is profile.run's too (#8282): the child script the
+	// submission claims, which must equal the grant's ("" only against a
+	// grant with none). Refused on any other verb, like Profile and Tier.
+	ChildScript string `json:"childScript,omitempty"`
 	// Requester, Interactive and ScheduledRun are profile.run's run claims
 	// (#4685, Track 7), each of which must equal the grant's, as Trigger
 	// must. Refused on any other verb, like Profile and Tier.
@@ -236,6 +244,12 @@ type Response struct {
 	// sets this: a caller that would mint the claims into a credential mints
 	// them only when it is set, and fails closed on an older verifier.
 	RunClaimsChecked bool `json:"runClaimsChecked,omitempty"`
+	// ChildScriptChecked says this verifier compared the request's child
+	// script (#8282) with the grant's and found them equal: set on a
+	// profile.run it allows that names one. A verifier from before the claim
+	// decodes the field leniently, drops it unchecked and never sets this, so
+	// a caller puts a child script on a credential only when it is set.
+	ChildScriptChecked bool `json:"childScriptChecked,omitempty"`
 }
 
 // Service answers verification requests. It holds the only Store in the
@@ -319,7 +333,7 @@ func (s *Service) decide(ctx context.Context, caller string, req Request) Respon
 	}
 	if req.Verb == VerbProfileRun {
 		claims := RunClaims{Requester: req.Requester, Interactive: req.Interactive, ScheduledRun: req.ScheduledRun}
-		checked, err := PermitsProfile(leaf, req.Profile, req.Tier, req.Resource, req.Trigger, claims)
+		checked, err := PermitsProfileScript(leaf, req.Profile, req.Tier, req.Resource, req.Trigger, req.ChildScript, claims)
 		if err != nil {
 			return Response{Reason: Reason(err)}
 		}
@@ -330,10 +344,11 @@ func (s *Service) decide(ctx context.Context, caller string, req Request) Respon
 			s.Log.Info("profile.run permitted without the grant's run claims: the request carries none, so the task runs without them",
 				"caller", caller, "key", clip(req.Ref.Key), "revision", req.Ref.Revision)
 		}
-		return Response{Allowed: true, RunClaimsChecked: checked}
+		// PermitsProfileScript held a named script equal to the grant's.
+		return Response{Allowed: true, RunClaimsChecked: checked, ChildScriptChecked: req.ChildScript != ""}
 	}
-	if req.Profile != "" || req.Tier != "" || req.Trigger != nil {
-		return Response{Reason: "profile, tier and trigger are only read for profile.run"}
+	if req.Profile != "" || req.Tier != "" || req.Trigger != nil || req.ChildScript != "" {
+		return Response{Reason: "profile, tier, trigger and child script are only read for profile.run"}
 	}
 	if req.Requester != nil || req.Interactive || req.ScheduledRun != nil {
 		return Response{Reason: "the run claims are only read for profile.run"}
@@ -565,14 +580,23 @@ func (c *Client) CheckProfileRun(ctx context.Context, ref Ref, profile string, t
 // empty against a grant binding some (PermitsProfile's downgrade), so a
 // caller mints the claims into a credential only when claimsChecked is set.
 func (c *Client) CheckProfileRunClaims(ctx context.Context, ref Ref, profile string, tier Tier, target Scope, trigger *Trigger, claims RunClaims) (claimsChecked bool, err error) {
-	resp, err := c.check(ctx, Request{
-		Ref: ref, Verb: VerbProfileRun, Resource: target, Profile: profile, Tier: tier, Trigger: trigger,
+	answer, err := c.CheckProfileRunScript(ctx, ref, profile, tier, target, trigger, "", claims)
+	return answer.RunClaimsChecked, err
+}
+
+// CheckProfileRunScript is CheckProfileRunClaims with the child script the
+// submission claims (ChildScriptFromAuthority, "" for none) on the request,
+// which the verifier holds equal to the grant's both ways (#8282). It
+// returns the permitting answer, the zero Response with the error that
+// denied it otherwise. A caller copies the child script into a credential
+// only when the answer's ChildScriptChecked is set, as it does the run
+// claims on RunClaimsChecked: a verifier from before the claim permits
+// without comparing it.
+func (c *Client) CheckProfileRunScript(ctx context.Context, ref Ref, profile string, tier Tier, target Scope, trigger *Trigger, childScript string, claims RunClaims) (Response, error) {
+	return c.check(ctx, Request{
+		Ref: ref, Verb: VerbProfileRun, Resource: target, Profile: profile, Tier: tier, Trigger: trigger, ChildScript: childScript,
 		Requester: claims.Requester, Interactive: claims.Interactive, ScheduledRun: claims.ScheduledRun,
 	})
-	if err != nil {
-		return false, err
-	}
-	return resp.RunClaimsChecked, nil
 }
 
 // check asks req and returns the permitting answer, or the zero Response and
@@ -673,18 +697,43 @@ func (c *Client) check(ctx context.Context, req Request) (Response, error) {
 // errUnreachable and, once the window is spent, a refusal. A reply with no id
 // is dropped the same way (acceptUnechoedReply).
 func (c *Client) ask(ctx context.Context, timeout time.Duration, reply string, sub *nats.Subscription, body []byte, id string) (Response, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	if !c.nc.IsConnected() {
+		return Response{}, errUnreachable
+	}
+	reconnects := c.nc.Stats().Reconnects
+	askCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if err := c.nc.PublishRequest(c.subject, reply, body); err != nil {
 		return Response{}, errUnreachable
 	}
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		tick := time.NewTicker(askConnPoll)
+		defer tick.Stop()
+		for {
+			select {
+			case <-askCtx.Done():
+				return
+			case <-tick.C:
+				if !c.nc.IsConnected() || c.nc.Stats().Reconnects != reconnects {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	defer func() {
+		cancel()
+		<-watched
+	}()
 	for {
 		// No responders arrives here as nats.ErrNoResponders, within a
 		// millisecond: the server answers a request on a subject nobody is
 		// subscribed to with a 503 status. That is the shape of the gap after
 		// a bus restart, and the reason it was refused at once before the
 		// retry.
-		msg, err := sub.NextMsgWithContext(ctx)
+		msg, err := sub.NextMsgWithContext(askCtx)
 		if err != nil {
 			return Response{}, errUnreachable
 		}
