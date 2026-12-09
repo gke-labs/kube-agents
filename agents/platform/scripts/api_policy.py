@@ -102,6 +102,22 @@ CLOUDBILLING_SERVICE_ID = r"[A-Za-z0-9-]+"
 CLOUDBILLING_SERVICES_LIST_RULE = "gcp.api.cloudbilling.services-list"
 CLOUDBILLING_SKUS_LIST_RULE = "gcp.api.cloudbilling.skus-list"
 
+# Cluster Director ML Diagnostics (`hypercomputecluster.googleapis.com/v1alpha`):
+# location is `global`, `-` (all locations), or a standard GCP region/zone; each
+# resource id starts with an alphanumeric character and admits only alphanumerics,
+# hyphens, underscores, and dots (no `/`, `:`, or leading `.`, so child paths,
+# path traversal, and custom `:methods` stay refused).
+MLDIAG_LOCATION = rf"(?:global|{GKE_LOCATION})"
+MLDIAG_RESOURCE_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+HYPERCOMPUTE_MLRUNS_LIST_RULE = "gcp.api.hypercomputecluster.mlruns-list"
+HYPERCOMPUTE_MLRUNS_GET_RULE = "gcp.api.hypercomputecluster.mlruns-get"
+HYPERCOMPUTE_EVENTS_LIST_RULE = "gcp.api.hypercomputecluster.monitored-events-list"
+HYPERCOMPUTE_EVENTS_GET_RULE = "gcp.api.hypercomputecluster.monitored-events-get"
+HYPERCOMPUTE_TARGETS_LIST_RULE = "gcp.api.hypercomputecluster.profiler-targets-list"
+HYPERCOMPUTE_TARGETS_GET_RULE = "gcp.api.hypercomputecluster.profiler-targets-get"
+HYPERCOMPUTE_SESSIONS_LIST_RULE = "gcp.api.hypercomputecluster.profiler-sessions-list"
+HYPERCOMPUTE_SESSIONS_GET_RULE = "gcp.api.hypercomputecluster.profiler-sessions-get"
+
 # What a host may look like, in the table and in a request: a lower-case DNS
 # name with at least one dot. No scheme, no port, no path, no user info, no
 # percent-encoding. Exact-match at lookup. Public because the broker's handler
@@ -335,6 +351,80 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         API_READ_METHOD,
         re.compile(rf"^v1/services/{CLOUDBILLING_SERVICE_ID}/skus$"),
         CLOUDBILLING_SKUS_LIST_RULE,
+    ),
+    # Cluster Director ML Diagnostics reads (for TPU performance degradation and
+    # MXLA hang troubleshooting skills, #6971): list/describe machine learning
+    # runs, monitored events, profiler targets, and profiler sessions. Writes
+    # (including `POST .../profilerSessions` capture), cluster mutations,
+    # operations, and every other path stay refused.
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/machineLearningRuns$"),
+        HYPERCOMPUTE_MLRUNS_LIST_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}$"
+        ),
+        HYPERCOMPUTE_MLRUNS_GET_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/monitoredEvents$"
+        ),
+        HYPERCOMPUTE_EVENTS_LIST_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/monitoredEvents/{MLDIAG_RESOURCE_ID}$"
+        ),
+        HYPERCOMPUTE_EVENTS_GET_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/profilerTargets$"
+        ),
+        HYPERCOMPUTE_TARGETS_LIST_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/profilerTargets/{MLDIAG_RESOURCE_ID}$"
+        ),
+        HYPERCOMPUTE_TARGETS_GET_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/profilerSessions$"
+        ),
+        HYPERCOMPUTE_SESSIONS_LIST_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/profilerSessions/{MLDIAG_RESOURCE_ID}$"
+        ),
+        HYPERCOMPUTE_SESSIONS_GET_RULE,
     ),
 )
 

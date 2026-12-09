@@ -283,7 +283,7 @@ func TestAPendingTriggerRunIsPublishedWithItsMintedTrigger(t *testing.T) {
 	if err != nil || rec == nil {
 		t.Fatalf("record: %v", err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -311,16 +311,16 @@ func TestAPendingTriggerRunIsPublishedWithItsMintedTrigger(t *testing.T) {
 	}
 }
 
-// markPending flips a recorded run back to not yet published, the state a
-// failed publish or a gateway restart leaves it in.
-func markPending(t *testing.T, tr *triggerRig, key string) {
+// markPending flips a recorded run of s back to not yet published, the state a
+// failed publish or a gateway restart leaves it in, with its pinned request.
+func markPending(t *testing.T, tr *triggerRig, key string, s lib.TriggerSubmit) {
 	t.Helper()
 	ctx := context.Background()
 	rec, err := tr.g.reg.Get(ctx, key)
 	if err != nil || rec == nil || len(rec.TriggerRuns) == 0 {
 		t.Fatalf("record %s: %+v, %v", key, rec, err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestAPendingPromptRunOfAProfileThatTurnedScriptsOnlyIsRefused(t *testing.T)
 		t.Fatalf("the prompt run: %+v", first)
 	}
 	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
-	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit")
+	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit", s)
 
 	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}, ScriptsOnly: true})
 	retry := s
@@ -368,7 +368,7 @@ func TestAPendingScriptRunOfAScriptsOnlyProfileIsPublishedAgain(t *testing.T) {
 		t.Fatalf("the script run: %+v", first)
 	}
 	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
-	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit")
+	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit", s)
 
 	retry := s
 	retry.Trigger.Script = ""
@@ -645,7 +645,7 @@ func TestAPendingTriggerRunIsPublishedAgainNotMintedAgain(t *testing.T) {
 	if err != nil || rec == nil {
 		t.Fatalf("record: %v", err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}

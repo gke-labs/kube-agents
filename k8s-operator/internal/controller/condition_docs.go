@@ -230,6 +230,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Reasons: builtinSchedulesConditionReasons,
 	},
 	{
+		Type:    profileNamespaceConditionType,
+		Written: "While a failure confined to the AgentProfile namespace (`<namespace>-profiles`) keeps happening: a refused fence, quota, key or kube-proxy Role write, a refused delete, or a failed read",
+		Meaning: "`status: False`, `Reason: ProfileNamespaceFailed`, with the pass's first failure (and how many more it had) as the message, beside the `ProfileNamespaceFailed` Warning event each failure writes. The profile namespace is optional, so the agent's own namespace carries on; profile workers may not run until it clears. Fix what refused the operator there (RBAC, an admission policy, a quota). Removed by the next full reconcile pass that hits no such failure. A pass that parks early writes a failure it hit but never clears one, and a pass that ends in an error leaves it as it stands. A full pass that skips a site behind its own gate can clear it for one pass until the next failure sets it again. Failures while the PlatformAgent is being deleted don't surface here.",
+	},
+	{
 		Type:    hostPathDroppedConditionType,
 		Written: "Only after a pass that rendered the Pod template around a `hostPath` on `spec.deployment.extraVolumes` or `.sidecarVolumes`, or a volume or mount that would hand a container the credential proxy's watcher token",
 		Meaning: "`status: True`, `Reason: HostPathVolumeDropped` or `WatcherTokenVolumeDropped`. The render leaves the named `hostPath` or watcher-token entries and every mount naming them out of the Pod template the operator applies, and the message lists them by field and index. Not `Degraded`: the Pod runs without them. [What `VolumesDropped` reports](#what-volumesdropped-reports) says which passes write it and which leave it as it stands. Remove the entries to clear it.",
