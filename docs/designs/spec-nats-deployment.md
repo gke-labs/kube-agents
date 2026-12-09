@@ -89,13 +89,14 @@ StatefulSet image newer than the record doesn't decide where the walk starts; th
 The hold rule: a server that answers with a version above the record raises the record, which the
 operator never lowers. Any change of the bus image waits for every server to answer, except a roll
 back to the recorded version, a repair that goes ahead unless an unanswering server started on an
-image above the record (or one with no version tag) or its pod is missing. The image
-must be no older than the record and at most one released minor line above every server (2.13 was
+image above the record (or one with no version tag), its pod is missing or can't be read, or no
+server can be listed. The image must be no older than the newest of the record and every server
+that answers, and at most one released minor line above every server (2.13 was
 never released, so 2.12 to 2.14 is one line). Otherwise the bus is held, decided again on every
-reconcile. A hold offers a safe image when there is one, on the StatefulSet's server container
-rather than `A2A_NATS_IMAGE`, which pins. When servers are more than a line apart it says no image
+reconcile. A hold offers a safe image when there is one. When servers are more than a line apart it says no image
 is safe and names the ways out, removing the annotation (which loses the bus's data) among them.
-A steady bus is read again only when a bus pod changes. So the walk never renders below what has
+A steady bus on the operator's own image is read again only when a bus pod changes; a pinned bus
+is read on every reconcile. So the walk never renders below what has
 run. The
 last step is gated before `Current`, except after an operator restart during its roll. The walk's
 progress is in the operator's memory; after a restart it resumes on the recorded hop and counts

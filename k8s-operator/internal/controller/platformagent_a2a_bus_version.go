@@ -227,8 +227,9 @@ const (
 	// a2aBusRecordUnreadable: the record annotation can't be read, so nothing
 	// can be checked against it.
 	a2aBusRecordUnreadable = "UnreadableRecord"
-	// a2aBusServersUnread: the StatefulSet names a newer image than the
-	// record, and not every server's version can be read.
+	// a2aBusServersUnread: a server's version can't be read, and the change
+	// the bus would take waits on it (a roll above the record, a repair an
+	// unread server blocks, or the walk's own hold).
 	a2aBusServersUnread = "ServersUnread"
 )
 
@@ -453,8 +454,8 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	// image waits for every server to answer, and the image the bus would
 	// run must be no older than what has run on the stores and at most one
 	// released line above every server. Keeping the StatefulSet as it is
-	// never waits on a read; a kept image that breaks the rule is still
-	// held, which leaves the StatefulSet as it is.
+	// never waits on a read; a kept image that breaks the rule is held
+	// when every server answered, which leaves the StatefulSet as it is.
 	if recErr == nil && d.Refused == "" && d.Image != "" && live != "" {
 		if x, ok := a2aBusImageVersion(d.Image); ok {
 			roll := d.Image != live
@@ -604,8 +605,9 @@ func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersi
 	}
 	if d.Refused == a2aBusRecordAhead {
 		// A record hold: the recorded version is the newest a server has
-		// run (the guard writes it), and not every server runs it, so no
-		// image is safe for every server. Whatever the
+		// run (the guard writes it), and not every server runs it. An image
+		// at the record is safe for every server that answered (otherwise
+		// the hold became UnsafeRoll above). Whatever the
 		// StatefulSet's tag says, the safe way on is an image at the recorded
 		// version: lowering the record would put an older server on stores a
 		// newer one has written, and raising it to a version no server has

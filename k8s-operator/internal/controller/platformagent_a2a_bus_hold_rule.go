@@ -103,8 +103,9 @@ func (r *PlatformAgentReconciler) readA2ABusServers(ctx context.Context, agent *
 	return out
 }
 
-// a2aBusPodsSignature is each bus pod's name, UID, start time and server
-// image, so a pod restarted or edited by hand shows as a change.
+// a2aBusPodsSignature is each bus pod's name, UID, start time, server image,
+// phase and server restart count, so a pod restarted or edited by hand shows
+// as a change.
 func (r *PlatformAgentReconciler) a2aBusPodsSignature(ctx context.Context, agent *agentv1alpha1.PlatformAgent) string {
 	pods := &corev1.PodList{}
 	if err := r.podReader().List(ctx, pods, client.InNamespace(agent.Namespace), client.MatchingLabels{"app": a2aNATSName(agent)}); err != nil {
@@ -174,11 +175,11 @@ func a2aBusUnsafeRollMessage(kept string, x, n a2aBusServerVersion, bad, atNewes
 			kept, x, n, a2aBusVersionAnnotation, n)
 	}
 	if len(atNewest) == 0 {
-		return fmt.Sprintf("%s: NATS server %s is more than one released minor line above a server (%s), which upstream doesn't support in one step. The operator holds the bus; set an image at most one released line above every server, or leave the image to the operator, which steps one line at a time.",
+		return fmt.Sprintf("%s: NATS server %s is more than one released minor line above a server (%s), which upstream doesn't support in one step. The operator holds the bus; set an image at most one released line above every server, and the operator steps the bus on from there, one line at a time.",
 			kept, x, strings.Join(bad, ", "))
 	}
-	return fmt.Sprintf("%s: NATS server %s has run on the stores (the %s annotation records it), and %s, more than one released minor line behind it, so no image is safe for every server: one below %s would start a server older than the stores, and one at or above it would take those servers past a released line in one step. The operator holds the bus. Bring each lagging server forward one released line at a time by hand, or remove the %s annotation, which loses the bus's data.",
-		kept, n, a2aBusVersionAnnotation, strings.Join(bad, ", "), n, a2aBusVersionAnnotation)
+	return fmt.Sprintf("%s: NATS server %s has run on the stores, and %s, more than one released minor line behind it, so no image is safe for every server: one below %s would start a server older than the stores, and one at or above it would take those servers past a released line in one step. The operator holds the bus. Bring each lagging server forward one released line at a time by hand, or remove the %s annotation, which loses the bus's data.",
+		kept, n, strings.Join(bad, ", "), n, a2aBusVersionAnnotation)
 }
 
 // a2aBusContainerStarted reports whether the pod's server container has ever
