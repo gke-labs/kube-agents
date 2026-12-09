@@ -2141,20 +2141,66 @@ class ShapeTest(unittest.TestCase):
         backed = copy.deepcopy(config)
         backed["webhooks"][0]["clientConfig"]["service"] = {"namespace": "gmp-system", "name": "gmp-operator"}
         self.assertEqual(ur.webhook_shapes([backed], READS["seeded-a"]["endpointslices"]), [])
-        # The captured gmp-operator hooks reach monitoring resources, not pods: screened out by their rules.
+        # The captured fail-closed hooks call gmp-operator, which has a ready endpoint, or a URL: no shape.
         self.assertEqual(ur.webhook_shapes(READS["seeded-a"]["webhooks"], READS["seeded-a"]["endpointslices"]), [])
         # Without the endpoint read the check cannot run.
         self.assertEqual(ur.webhook_shapes([config], None), [])
-        # Rules decide whether the hook can stop a drain at all: the fleet's planted
-        # seeded-fail-closed-gate (configmaps CREATE) matches no pod and is not entry 7.
+        # Rules decide the confidence: rules that reach no pod creation are the lesser shape
+        # whatever the timeout and selector, and a hook with no rules matches nothing.
         gate = copy.deepcopy(config)
+        gate["webhooks"][0].pop("namespaceSelector")
         gate["webhooks"][0]["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "operations": ["CREATE"]}]
-        self.assertEqual(ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"]), [])
+        [shape] = ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["entry"], shape["confidence"]), (7, ur.MEDIUM))
+        self.assertTrue(shape["evidence"].endswith("timeout 30s, no namespaceSelector; Service apps/gate has no ready endpoint; its rules match no pod CREATE"), shape["evidence"])
         gate["webhooks"][0].pop("rules")
         self.assertEqual(ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"]), [])
         gate["webhooks"][0]["rules"] = [{"apiGroups": ["*"], "apiVersions": ["*"], "resources": ["*"], "operations": ["*"]}]
-        self.assertEqual(len(ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])), 1)
+        [shape] = ur.webhook_shapes([gate], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.HIGH)
+        self.assertNotIn("its rules match no pod CREATE", shape["evidence"])
         self.assertTrue(all(w.get("rules") for i in READS["seeded-a"]["webhooks"] for w in i["webhooks"]), "the fixture carries the real rules")
+        # One shape per configuration, on a hook whose rules reach pod creation when one
+        # qualifies, whatever the hook order.
+        on_pods = copy.deepcopy(gate["webhooks"][0])
+        on_pods["name"] = "pods.example.io"
+        off_pods = copy.deepcopy(on_pods)
+        off_pods["name"] = "configmaps.example.io"
+        off_pods["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"], "operations": ["CREATE"]}]
+        two = {"kind": "MutatingWebhookConfiguration", "metadata": {"name": "two"}, "webhooks": [off_pods, on_pods]}
+        [shape] = ur.webhook_shapes([two], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["object"], shape["confidence"], shape["detail"]), ("MutatingWebhookConfiguration/two", ur.HIGH, "webhook pods.example.io"))
+        # A hook that reaches no pod creation and calls a Service with a ready endpoint: no shape.
+        off_pods["clientConfig"]["service"] = {"namespace": "gmp-system", "name": "gmp-operator"}
+        self.assertEqual(ur.webhook_shapes([{**two, "webhooks": [off_pods]}], READS["seeded-a"]["endpointslices"]), [])
+
+    def test_entry_7_planted_fail_closed_gate_is_a_medium_risk(self):
+        # The fleet's seeded-fail-closed-gate (bench/tf/fleet/defects-b.tf) as the API serves it: one
+        # rule, configmaps CREATE in the core group, the API's maximum timeout, namespace and object
+        # selectors, and a Service that does not exist. Its guard is the line
+        # upgrades-retrospective-failclosed-webhook reads.
+        planted = {
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": {"name": "seeded-fail-closed-gate", "labels": {"managed-by": "kube-agents-seeded-fleet"}},
+            "webhooks": [{
+                "name": "gate.seeded.invalid",
+                "failurePolicy": "Fail",
+                "timeoutSeconds": 30,
+                "sideEffects": "None",
+                "admissionReviewVersions": ["v1"],
+                "matchPolicy": "Equivalent",
+                "clientConfig": {"service": {"namespace": "seeded-upgrade", "name": "nonexistent-admission-gate", "path": "/validate", "port": 443}},
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "seeded-upgrade"}},
+                "objectSelector": {"matchLabels": {"managed-by": "kube-agents-seeded-fleet"}},
+                "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"], "scope": "Namespaced"}],
+            }],
+        }
+        reads = {**READS["seeded-a"], "webhooks": READS["seeded-a"]["webhooks"] + [planted]}
+        [shape] = [s for s in ur.collect_shapes(cluster_doc("seeded-a"), reads) if s["entry"] == 7]
+        self.assertEqual((shape["object"], shape["confidence"]), ("ValidatingWebhookConfiguration/seeded-fail-closed-gate", ur.MEDIUM))
+        self.assertEqual(shape["evidence"], "webhook gate.seeded.invalid failurePolicy Fail, timeout 30s; Service seeded-upgrade/nonexistent-admission-gate has no ready endpoint; its rules match no pod CREATE")
+        [guard] = ur.risk_guards_for(SEEDED, [shape], "2026-10-08T18:00:00Z")
+        self.assertEqual((guard["kind"], f"{guard['cluster']}/{guard['object']}: entry {guard['entry']}"), (ur.GUARD_KIND_RISK, f"{SEEDED}/ValidatingWebhookConfiguration/seeded-fail-closed-gate: entry 7"))
 
     def test_shapes_from_a_bare_pod_and_affinity_and_local_ssd(self):
         bare = pod("edge", images=["gcr.io/google-containers/pause:3.2"])

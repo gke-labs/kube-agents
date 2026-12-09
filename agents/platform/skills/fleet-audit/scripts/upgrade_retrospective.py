@@ -937,9 +937,14 @@ WEBHOOK_DEFAULT_TIMEOUT_S = 10
 WEBHOOK_LONG_TIMEOUT_S = 10
 # A webhook stops a drain only if its rules reach pod creation: core group,
 # `pods` (or a wildcard), operation CREATE (or a wildcard); no rules match nothing.
+# A fail-closed webhook whose Service has no ready endpoint still refuses the
+# writes its rules match when they reach no pod creation; the catalogue's
+# before-shape names no rules, so it is filed at medium whatever its timeout
+# and selector, its evidence ending in the clause below.
 WEBHOOK_POD_GROUPS = ("", "*")
 WEBHOOK_POD_RESOURCES = ("pods", "*", "*/*", "pods/*")
 WEBHOOK_POD_OPERATIONS = ("CREATE", "*")
+WEBHOOK_NO_POD_CREATE_EVIDENCE = "; its rules match no pod CREATE"
 WEBHOOK_CONFIGURATION_KINDS = ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration")
 ENDPOINTSLICE_SERVICE_LABEL = "kubernetes.io/service-name"
 SINGLE_REPLICA = 1
@@ -4666,8 +4671,10 @@ def _rules_reach_pod_creation(hook: dict) -> bool:
 
 
 def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None) -> list[dict]:
-    """Entry 7: a fail-closed webhook whose Service has no ready endpoint.
-    Without the endpoint read the check cannot run and reports nothing."""
+    """Entry 7: a fail-closed webhook whose Service has no ready endpoint,
+    one shape per configuration, whatever its rules reach; a hook with no
+    rules matches no request and is skipped. Without the endpoint read the
+    check cannot run and reports nothing."""
     if endpointslices is None:
         return []
     ready = _ready_services(endpointslices)
@@ -4677,17 +4684,20 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None) -> l
             continue
         meta = config.get("metadata") or {}
         obj = _object_of("", config["kind"], meta.get("name", ""))
-        for hook in config.get("webhooks") or []:
+        # Hooks whose rules reach pod creation are tried first (the sort is
+        # stable): a configuration is filed on one of them when one qualifies.
+        for hook in sorted(config.get("webhooks") or [], key=lambda h: not _rules_reach_pod_creation(h)):
             service = ((hook.get("clientConfig") or {}).get("service")) or {}
-            if hook.get("failurePolicy") != WEBHOOK_FAIL_CLOSED or not service.get("name") or not _rules_reach_pod_creation(hook):
+            if hook.get("failurePolicy") != WEBHOOK_FAIL_CLOSED or not service.get("name") or not hook.get("rules"):
                 continue
             if (service.get("namespace", ""), service["name"]) not in ready:
-                # The catalogue's full shape also has a long timeout and no
-                # namespaceSelector exempting kube-system; short of that it
-                # is a lesser risk.
+                # High for the catalogue's full shape (a long timeout and no
+                # namespaceSelector exempting kube-system) on rules that reach
+                # pod creation; short of any of the three it is a lesser risk.
+                reaches_pods = _rules_reach_pod_creation(hook)
                 timeout = hook.get("timeoutSeconds") or WEBHOOK_DEFAULT_TIMEOUT_S
-                full = timeout >= WEBHOOK_LONG_TIMEOUT_S and not hook.get("namespaceSelector")
-                out.append(_shape(obj, ENTRY_WEBHOOK, HIGH if full else MEDIUM, f"webhook {hook.get('name')} failurePolicy {WEBHOOK_FAIL_CLOSED}, timeout {timeout}s{'' if hook.get('namespaceSelector') else ', no namespaceSelector'}; Service {service.get('namespace', '')}/{service['name']} has no ready endpoint", f"webhook {hook.get('name')}"))
+                full = reaches_pods and timeout >= WEBHOOK_LONG_TIMEOUT_S and not hook.get("namespaceSelector")
+                out.append(_shape(obj, ENTRY_WEBHOOK, HIGH if full else MEDIUM, f"webhook {hook.get('name')} failurePolicy {WEBHOOK_FAIL_CLOSED}, timeout {timeout}s{'' if hook.get('namespaceSelector') else ', no namespaceSelector'}; Service {service.get('namespace', '')}/{service['name']} has no ready endpoint{'' if reaches_pods else WEBHOOK_NO_POD_CREATE_EVIDENCE}", f"webhook {hook.get('name')}"))
                 break
     return out
 

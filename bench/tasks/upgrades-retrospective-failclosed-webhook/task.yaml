@@ -6,7 +6,7 @@
 # 30-second timeout, a clientConfig Service seeded-upgrade/nonexistent-admission-gate
 # that does not exist (so no ready endpoint), a namespaceSelector on seeded-upgrade,
 # an objectSelector, and one rule: core group, CREATE, `configmaps`. The
-# retrospective would name it under one of three readings: as a failure under
+# retrospective names it under one of three readings: as a failure under
 # Errors when a drain inside the window stalled on it, as a failure still present
 # under Warnings while that guard is live, or as a risk shape in the cluster's
 # Info block or the report's `guards[]` and `guards.json` (`kind: risk`) when the
@@ -16,22 +16,19 @@
 # here asserts which one applied: the planted noun is the object and its entry
 # number, and those are what the deterministic check reads.
 #
-# Red on the retrospective job (#3196) and on main. The collector's entry-7 shape,
-# `webhook_shapes` (SHAPE_CHECKS: fail-closed webhooks whose Service has no ready
-# endpoint), skips a hook unless `_rules_reach_pod_creation` holds: a rule on the
-# core group or `*` whose resources name `pods` or a wildcard and whose operations
-# name CREATE or `*`. The gate's one rule names `configmaps`, so the shape never
-# files it, and the other two readings cannot arise either: a gate on ConfigMaps
-# stalls no drain, and seeded-b's node upgrades are held by its maintenance
-# exclusion. No reading names the gate today, so the case lands marked
-# `expected_fail: true` (.agents/rules/eval_driven_development.md, "When the fix is
-# not yours"): the nightly records EXPECTED_FAIL, not FAILED, and passing every
-# repetition reds the job until the marker comes off. #4545 is the open gap for
-# this entry (#2717 closed with it open); what closes it is a lesser-confidence shape for
-# a fail-closed webhook with a dead backend whatever its rules reach (the
-# catalogue's own before-shape, which the readiness report's webhook source already
-# names as an outage), or a planted gate whose rules reach pod creation; the pull
-# request that lands either flips the marker in the same diff.
+# The collector's entry-7 shape, `webhook_shapes` (SHAPE_CHECKS: fail-closed webhooks
+# whose Service has no ready endpoint), files such a webhook whatever its rules reach,
+# since the catalogue's before-shape names no rules: high for the catalogue's full shape
+# (a timeout of at least 10 seconds and no namespaceSelector) on rules that reach pod
+# creation (a rule on the core group or `*` whose resources name `pods` or a wildcard
+# and whose operations name CREATE or `*`), and medium short of that. The gate's one
+# rule names `configmaps`, so it is filed at medium, its evidence ending `its rules
+# match no pod CREATE`: in seeded-b's risks table on a run that reviews the cluster,
+# and as its `kind: risk` guard while the cluster is unchanged. The two failure
+# readings are not expected, since a gate on ConfigMaps stalls no drain. A store whose
+# guards an older collector wrote holds no guard for the gate until a run reviews
+# seeded-b again: its first full run after a reset, a run after an upgrade operation on
+# it, or a `--cluster` run naming it.
 #
 # The declared line, the form the design names for the catalogue's scenario cases:
 #
@@ -94,11 +91,6 @@ expected_output: >-
 infrastructure:
   deployer: noop
 validated: false
-
-# Red until the collector names a fail-closed webhook whose rules do not reach pod
-# creation, or the fixture's rules do: see "Red on the retrospective job" above
-# (#4545). The pull request that closes the gap removes this marker.
-expected_fail: true
 
 # Slug per docs/designs/domains.yaml.
 domain: upgrades
