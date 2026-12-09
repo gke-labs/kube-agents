@@ -3329,11 +3329,22 @@ CHILD_RESULT = "east: 14 nodes Ready\nwest: 9 nodes Ready"
 FANOUT_QUESTION = "Which namespace on west, prod or staging?"
 
 
-def _session_turn(stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, route: str, posted_child: bool) -> None:
+WAITING_NOTE = "ℹ️ waiting on 1 delegated task"
+
+
+def _session_turn(
+    stub: _StubGatewayServer,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    route: str,
+    posted_child: bool,
+    note: bool = False,
+) -> None:
     """A session-routed turn that delegated twice: one child answered, and its
     answer was posted to the room (or muted, ``posted_child`` false), and one
     fan-out child asked a question, which went back to the session alone and
-    was never posted."""
+    was never posted. With ``note``, the relay posted a profile task's working
+    note ("ℹ️ waiting on 1 delegated task") right after the placeholder."""
     posts = [
         entry(1, inject.ENTRY_TASK, taskId=stub.task_id),
         entry(2, inject.ENTRY_POST, text=PLACEHOLDER, messageId=PLACEHOLDER_ID),
@@ -3351,6 +3362,11 @@ def _session_turn(stub: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch, *, 
         entry(6, inject.ENTRY_EDIT, text="✅ **completed**", messageId=PLACEHOLDER_ID),
         entry(7, inject.ENTRY_TERMINAL, taskId=stub.task_id, state="completed", source=inject.TERMINAL_SOURCE_EXECUTOR),
     ]
+    if note:
+        posts.insert(2, entry(0, inject.ENTRY_POST, text=WAITING_NOTE, messageId="inj-note"))
+    # Each entry its own seq, in order, as the door numbers them.
+    for seq, posted in enumerate(posts, start=1):
+        posted["seq"] = seq
     stub.entries = posts
     stub.probe_route = route
     stub.probe_children = [
@@ -3451,16 +3467,33 @@ def test_a_profile_addressed_turn_folds_its_children_and_lifts_its_note_on_eithe
     ("ℹ️ waiting on 1 delegated task") leaves the graded text, which is the
     profile's own answer ahead of the section."""
     for route in (inject.ROUTE_PLATFORM, inject.ROUTE_SESSION):
-        _session_turn(stub_gateway, monkeypatch, route=route, posted_child=True)
-        stub_gateway.entries.insert(
-            2, entry(2, inject.ENTRY_POST, text="ℹ️ waiting on 1 delegated task", messageId="inj-note")
-        )
+        _session_turn(stub_gateway, monkeypatch, route=route, posted_child=True, note=True)
 
         result = KubeAgentsHarness().run("[bench:profile name=delegator] check both clusters")
 
         final = result.metadata["final_message"]
         assert final == f"{SESSION_ANSWER}\n\nResult of delegated task kid-1:\n{CHILD_RESULT}", route
         assert "waiting on" not in final and result.output == final, route
+
+
+def test_a_profile_turn_whose_only_change_is_its_lifted_note_takes_no_status_turn(
+    stub_gateway: _StubGatewayServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A profile turn whose children's text the room never saw still had its
+    working note lifted (#7904). That lift alone changes the turn's text, so
+    the turn is graded on it: the text is the profile's own answer, with no
+    section, and the status-turn wait is never entered after it."""
+    waits: list[str] = []
+    monkeypatch.setattr(KubeAgentsHarness, "_await_delegated_work", lambda self, *a, **k: waits.append("wait") or "")
+    for route in (inject.ROUTE_PLATFORM, inject.ROUTE_SESSION):
+        _session_turn(stub_gateway, monkeypatch, route=route, posted_child=False, note=True)
+        submitted = len(stub_gateway.submissions)
+
+        result = KubeAgentsHarness().run("[bench:profile name=delegator] check both clusters")
+
+        final = result.metadata["final_message"]
+        assert final == SESSION_ANSWER and result.output == final, route
+        assert len(stub_gateway.submissions) == submitted + 1 and waits == [], route
 
 
 PLATFORM_CHILD_ACK = "checking all 3 clusters."

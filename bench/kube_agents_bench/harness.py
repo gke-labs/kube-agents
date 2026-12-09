@@ -6937,9 +6937,10 @@ class KubeAgentsHarness(AgentHarness):
             # fold leaves that child's acknowledgement in the turn's text and
             # the cards' results are the delivered ones, as on the platform
             # door. A turn whose children filed none is graded on the fold
-            # alone, with no status turn, as before; one whose children all
-            # went to profiles can have filed none, and the store is not read
-            # for it. A door older than the list reports no child, and the
+            # alone, with no status turn, as before; a session-routed one
+            # whose children all went to profiles can have filed none, and
+            # the store is not read for it (a profile-addressed turn on the
+            # platform door still reads it). A door older than the list reports no child, and the
             # turn falls through.
             # Whether each fold changed the turn's text: a section, or a
             # lifted working note with no section (#7904).
