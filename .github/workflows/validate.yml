@@ -601,6 +601,14 @@ jobs:
       # 1 MiB; an upgrade whose record passes it fails (#8800). The script
       # builds the record offline from helm package and helm template, as
       # Helm encodes it, and says why its threshold is where it is.
+      # The size check encodes the release as Helm's storage driver does, with
+      # Go's gzip (hack/chart-release-size), which sets the exact size.
+      - name: Set up Go for the release-record encoder
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: hack/chart-release-size/go.mod
+          cache: false
+
       - name: The stored Helm release record stays under its threshold
         run: make chart-release-size
 

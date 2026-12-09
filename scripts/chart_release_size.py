@@ -10,12 +10,15 @@ its values, the install's own values and the rendered manifest, as JSON with
 every file's bytes base64-encoded, gzipped at best compression, then
 base64-encoded again (Helm's storage driver, `encodeRelease`).
 
-This builds that record from `helm package` and `helm template` alone, with no
-cluster and nothing read from one, and fails (`--check`) when the worst case
-passes THRESHOLD. Checked against Helm's own client-only install and storage
-encoding, it comes out about 1 KB under; zlib and Go's flate compress a
-little differently, and it leaves out the rendered notes, which helm template
-doesn't print, and what Helm adds around each file and hook.
+This measures that record exactly, offline: `helm package` the chart (so
+`.helmignore` applies), `helm install --dry-run=client -o json` it for each
+case, which prints the release as Helm marshals it and reads no cluster,
+then encode those bytes as the storage driver does, with Go's gzip
+(hack/chart-release-size). A dry-run install differs from a stored upgrade
+only in its info strings and version, tens of bytes. The Helm that runs an
+upgrade writes the record, so a different Helm major version can differ by
+the fields it adds (v4's file times); this measures with the Helm on PATH,
+v4.2.3 in CI. It fails (`--check`) when the worst case passes THRESHOLD.
 
 The worst case is the two default-off settings that add the most to the
 render, request redaction and the LLM trace log (each mounts its Python
@@ -33,10 +36,10 @@ The margin, 92 KiB, covers what this doesn't measure:
   this script put about 9 KB under, and fit with redaction off, which it put
   about 55 KB under;
 - the other default-off switches, about 16 KB;
-- this script's own shortfall and the capabilities an offline render lacks
-  (the Tier CRD, managed Prometheus), about 3 KB.
-That is about 74 KB, which leaves about 20 KB to spare. It was 96 KiB until
-the chart grew past it on main before this check landed; 92 KiB keeps the
+- the capabilities an offline render lacks (the Tier CRD, managed
+  Prometheus), under 1 KB.
+That is about 72 KB, which leaves about 20 KB to spare. It was 96 KiB until
+the chart grew past it on main before the check landed; 92 KiB keeps the
 same budget with less to spare. The threshold stays there; revisit it if
 content moves out of the chart (#8856).
 
@@ -48,10 +51,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import base64
-import gzip
-import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -81,10 +82,9 @@ WORST_CASE = {
 
 CASES = {"required values only": REQUIRED, "worst case": WORST_CASE}
 
-# A template that prints the chart's values and metadata as Helm parses them,
-# so this needs no YAML parser of its own and reads YAML exactly as Helm does.
-PARSED_TEMPLATE = "templates/zz-chart-release-size.json"
-PARSED_SOURCE = '{"values": {{ .Values | toJson }}, "metadata": {{ .Chart | toJson }}}\n'
+# The encoder: Helm's storage encoding, in Go, since its gzip is what sets
+# the size.
+ENCODER = REPO / "hack" / "chart-release-size"
 
 
 def package(chart: Path, out: Path) -> Path:
@@ -106,25 +106,6 @@ def chart_files(tgz: Path) -> dict[str, bytes]:
     return files
 
 
-def parsed(tgz: Path, work: Path) -> tuple[dict, dict]:
-    """The chart's values and metadata as Helm parses them. The values are
-    read with the required values set, which is all a render needs, and
-    coalesced, so they lack the keys values.yaml sets to null (a few hundred
-    bytes) and carry those three strings."""
-    with tarfile.open(tgz) as tar:
-        try:
-            tar.extractall(work, filter="data")
-        except TypeError:  # a Python older than 3.12 (or 3.9.17); the archive is our own package
-            tar.extractall(work)
-    (root,) = [p for p in work.iterdir() if p.is_dir()]
-    (root / PARSED_TEMPLATE).write_text(PARSED_SOURCE)
-    out = subprocess.run(["helm", "template", "kube-agents", str(root), "--namespace", "kubeagents-system",
-                          "--show-only", PARSED_TEMPLATE, *set_flags(REQUIRED)],
-                         check=True, capture_output=True, text=True).stdout
-    body = json.loads(out[out.index("{"):])
-    return body["values"], body["metadata"]
-
-
 def set_flags(values: dict[str, str]) -> list[str]:
     flags = []
     for key, value in values.items():
@@ -132,71 +113,24 @@ def set_flags(values: dict[str, str]) -> list[str]:
     return flags
 
 
-def render(tgz: Path, values: dict[str, str]) -> str:
-    """The manifest, rendered offline. It holds hooks too, which Helm keeps
-    beside the manifest in the same record, so the size is the same."""
-    return subprocess.run(["helm", "template", "kube-agents", str(tgz), "--namespace", "kubeagents-system",
-                           *set_flags(values)],
-                          check=True, capture_output=True, text=True).stdout
+def release_json(tgz: Path, values: dict[str, str]) -> bytes:
+    """The release as Helm marshals it, from a client-only dry-run install:
+    no cluster is read (KUBECONFIG points nowhere)."""
+    return subprocess.run(["helm", "install", "kube-agents", str(tgz), "--dry-run=client", "-o", "json",
+                           "--namespace", "kubeagents-system", *set_flags(values)],
+                          check=True, capture_output=True, env={**os.environ, "KUBECONFIG": os.devnull}).stdout
 
 
-def nested(values: dict[str, str]) -> dict:
-    """--set values as the nested map Helm stores as the release's config."""
-    out: dict = {}
-    for key, value in values.items():
-        node = out
-        *parents, leaf = key.split(".")
-        for p in parents:
-            node = node.setdefault(p, {})
-        node[leaf] = {"true": True, "false": False}.get(value, value)
-    return out
+def encoder(out: Path) -> Path:
+    """The Go encoder, built once into out."""
+    binary = out / "chart-release-size"
+    subprocess.run(["go", "build", "-o", str(binary), "."], cwd=ENCODER, check=True, capture_output=True, text=True)
+    return binary
 
 
-def go_json(obj) -> bytes:
-    """JSON as Go's encoding/json writes it: no spaces, and <, > and & escaped."""
-    text = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
-    for raw, escaped in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"),
-                         ("\u2028", "\\u2028"), ("\u2029", "\\u2029")):
-        text = text.replace(raw, escaped)
-    return text.encode()
-
-
-def b64(data: bytes) -> str:
-    return base64.b64encode(data).decode()
-
-
-def release_record(files: dict[str, bytes], values: dict, metadata: dict, manifest: str, config: dict) -> bytes:
-    """The release as Helm's Secret driver stores it.
-
-    The chart is split as Helm's loader splits it: Chart.yaml is the metadata,
-    values.yaml the values, values.schema.json the schema, templates/ the
-    templates, and every other file, crds/ included, the chart's files.
-    """
-    templates = [{"name": n, "data": b64(d)} for n, d in sorted(files.items()) if n.startswith("templates/")]
-    other = [{"name": n, "data": b64(d)} for n, d in sorted(files.items())
-             if not n.startswith("templates/") and n not in ("Chart.yaml", "values.yaml", "values.schema.json")]
-    schema = files.get("values.schema.json")
-    release = {
-        "name": "kube-agents",
-        "info": {"first_deployed": "2026-01-01T00:00:00Z", "last_deployed": "2026-01-01T00:00:00Z",
-                 "deleted": "", "description": "Upgrade complete", "status": "deployed"},
-        "chart": {
-            "metadata": metadata,
-            "lock": None,
-            "templates": templates,
-            "values": values,
-            "schema": b64(schema) if schema is not None else None,
-            "files": other,
-        },
-        "config": config,
-        "manifest": manifest,
-        "version": 1,
-        "namespace": "kubeagents-system",
-    }
-    buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9, mtime=0) as gz:
-        gz.write(go_json(release))
-    return base64.b64encode(buf.getvalue())
+def stored_size(binary: Path, release: bytes) -> int:
+    """The Secret data Helm stores for release."""
+    return int(subprocess.run([str(binary)], input=release, check=True, capture_output=True).stdout)
 
 
 def measure(chart: Path = CHART) -> tuple[dict[str, int], list[tuple[str, int]]]:
@@ -206,13 +140,11 @@ def measure(chart: Path = CHART) -> tuple[dict[str, int], list[tuple[str, int]]]
     with tempfile.TemporaryDirectory() as tmp:
         tgz = package(chart, Path(tmp))
         files = chart_files(tgz)
-        work = Path(tmp) / "unpacked"
-        work.mkdir()
-        chart_values, metadata = parsed(tgz, work)
-        manifests = {name: render(tgz, values) for name, values in CASES.items()}
-        stored = {name: len(release_record(files, chart_values, metadata, manifests[name], nested(values)))
-                  for name, values in CASES.items()}
-    parts: dict[str, int] = {"the rendered manifest (worst case)": len(manifests["worst case"].encode())}
+        binary = encoder(Path(tmp))
+        releases = {name: release_json(tgz, values) for name, values in CASES.items()}
+        stored = {name: stored_size(binary, release) for name, release in releases.items()}
+        manifest = json.loads(releases["worst case"])["manifest"]
+    parts: dict[str, int] = {"the rendered manifest (worst case)": len(manifest.encode())}
     for name, data in files.items():
         parts[name] = len(data)
         top = name.split("/", 1)[0]
@@ -243,6 +175,8 @@ def main(argv: list[str] | None = None) -> int:
               "compression:", file=sys.stderr)
         for name, size in largest:
             print(f"  {size:>10,}  {name}", file=sys.stderr)
+        print("Base64 alignment inside Helm's gzip can swing a delta by about 1 KB; it depends on how a "
+              "change's hunks are laid out, so measure exactly rather than pad on assumption.", file=sys.stderr)
         return 1
     if args.check:
         print(f"ok: the worst case is {THRESHOLD - worst:,} bytes under the {THRESHOLD:,}-byte threshold")
