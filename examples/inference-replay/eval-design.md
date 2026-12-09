@@ -474,11 +474,8 @@ long as a recording really gave it ("The same lookup called two ways" has the ru
 The second column is the first replay pass of the second trial. Its other two passes reused
 nothing, for the midnight reason below. Of its 63%, 10 points (26 of the fleet case's 80) were six
 requests of one conversation served through the second key described under "The same lookup called
-two ways". The trial ran that key with the earlier answers' tool calls blanked whole; the key as
-it now stands, with only `kanban_show`'s arguments blanked, serves the same six requests (checked
-offline against the trial's saved requests, with each recorded answer noted and checked the way the
-proxy did before it timed that check by the whole prefix rather than its last message). That check
-predates the rule that an earlier answer with words or thinking is never served through it.
+two ways". The trial ran that key with the earlier answers' tool calls blanked whole, before the
+rules it serves by today.
 
 Every run passed, recordings and replays. And every replayed conversation that was served saved
 answers got the same pass or fail as the run it reused them from: 33 of 33 conversations in the
@@ -497,8 +494,8 @@ What the trials taught us:
   every worker, so a case whose recording took the other answer never matched again. Every fork
   the second trial served through the second key was this one: the same tool, different arguments,
   no words on either side. None differed in words alone. `kanban_show` only reads, so the second key
-  ignores its arguments and still serves this fork; for any other tool, arguments count ("Different
-  words for the same answer").
+  ignores its arguments and still serves this fork; for any other tool, arguments count ("The same
+  lookup called two ways").
 - **The day changes the key.** Every system prompt says which day the conversation started. The
   second trial's last two passes ran after midnight UTC and reused nothing, because every request
   now said Thursday where the recording said Wednesday. In CI the nightly records one day and
@@ -723,11 +720,16 @@ still be served from the second one, but only if:
 - no earlier answer has words or thinking, in this request or in the recorded request the saved
   answer replied to, at the same positions: its text (a string or a list of parts) is empty or
   whitespace, and so is any reasoning or thinking field. A thought signature is an id, not
-  thinking. The recorded side is read from the scrubbed messages record mode saves beside the
-  answer; when they are not in the cache, the slot is refused rather than assumed silent. Either
-  refusal sends the request to the model, as a miss on both keys does, and its line's `refused`
-  guard says `answer_has_text` or `recorded_history_unknown`. Record mode still files every answer
-  under the second key;
+  thinking. Record mode reads the recorded side from the raw request and notes it in the saved
+  answer (`earlier_answers_silent`, never part of a key). An answer saved before that note is read
+  from the scrubbed messages record mode saves beside it, where an empty field the scrubber wrote
+  as `"null"`, `"[]"` or `"{}"` counts as blank; when those messages are not in the cache, the slot
+  is refused rather than assumed silent. Either refusal sends the request to the model, as a miss on
+  both keys does, and its line's `refused` guard says `answer_has_text` or
+  `recorded_history_unknown`. Record mode still files every answer under the second key. A slot
+  points at the first recording filed under it (a later one replaces it only when that answer is
+  gone), so when the first had words, the slot is refused even if a later silent recording shares
+  it;
 - every earlier answer in it is one the model really gave to that same point in a recording, and
   that the proxy itself recorded and could have stored: never one the client wrote into the history,
   and never an answer from a fallback. That point is read as of when the proxy first saw it whole

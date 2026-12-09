@@ -678,50 +678,116 @@ class SlotWordsTest(SlotCacheCase):
 
 
 class SlotBothSidesTest(SlotCacheCase):
-    """The slot rule holds on both sides: this request's earlier answers and the recording's, at the same positions."""
+    """The slot rule holds on both sides: this request's earlier answers and the recording's, at the same positions.
+
+    The recording's side is read from the entry's earlier_answers_silent bit,
+    and, as an entry recorded before the bit (old=True), from messages/.
+    """
 
     OPENING = [{"role": "user", "content": "Work on card t_bbbbbbbb"}]
     CARD = '{"task": "t_bbbbbbbb", "status": "running"}'
+    SERVED = ({"role": "assistant", "content": "Commenting."}, "answer_slots")
+    HAS_TEXT = (None, {"via": "answer_slots", "guard": "answer_has_text"})
+    UNKNOWN = (None, {"via": "answer_slots", "guard": "recorded_history_unknown"})
 
-    def conversation(self, answer):
-        return {"model": "m", "messages": self.OPENING + [answer, shown(self.CARD)]}
+    def conversation(self, *answers):
+        messages = list(self.OPENING)
+        for index, answer in enumerate(answers):
+            call = f"call_{index}"
+            messages += [dict(answer, tool_calls=[dict(answer["tool_calls"][0], id=call)]), shown(self.CARD, call)]
+        return {"model": "m", "messages": messages}
 
-    def saved(self, answer, today):
-        """Record `answer` at the fork and the answer after it, and note `today` as a recorded answer to the opening."""
-        self.record(self.conversation(answer), {"role": "assistant", "content": "Commenting."},
-                    others=[{"model": "m", "messages": self.OPENING + [today, shown('{"other": 1}')]}])
-        return self.proxy().lookup(self.conversation(today), time.time())
+    def entries(self):
+        return list(Path(self.cache_dir, replay_cache.ALTS_DIR).rglob("*.json"))
+
+    def make_old(self):
+        """Every saved entry as one recorded before earlier_answers_silent."""
+        for path in self.entries():
+            entry = json.loads(path.read_text())
+            entry.pop(replay_cache.ENTRY_EARLIER_ANSWERS_SILENT)
+            path.write_text(json.dumps(entry))
+
+    def saved(self, answers, today, old=False):
+        """Record the conversation of `answers` and the answer after it, note `today`'s answers too, and look `today` up."""
+        self.record(self.conversation(*answers), {"role": "assistant", "content": "Commenting."},
+                    others=[self.conversation(*today)])
+        if old:
+            self.make_old()
+        hit, refused = self.proxy().lookup(self.conversation(*today), time.time())
+        return ((hit[0], hit[3]), None) if hit else (None, refused)
+
+    def both_paths(self, answers, today, expected):
+        for old in (False, True):
+            with self.subTest(old=old):
+                self.setUp()
+                self.assertEqual(self.saved(answers, today, old), expected)
+
+    def test_record_mode_notes_whether_earlier_answers_were_silent(self):
+        for answer, silent in ((show({}), True), (show({}, said="Let me check."), False),
+                               (dict(show({}), reasoning_content="look it up"), False)):
+            with self.subTest(silent=silent):
+                self.setUp()
+                self.record(self.conversation(answer), {"role": "assistant", "content": "Commenting."})
+                bits = {json.loads(p.read_text())[replay_cache.ENTRY_EARLIER_ANSWERS_SILENT] for p in self.entries()
+                        if len(json.loads(p.read_text())["message_hashes"]) == 3}
+                self.assertEqual(bits, {silent})
 
     def test_example_2_both_silent_hits(self):
-        hit, refused = self.saved(show({"task_id": "t_bbbbbbbb"}), show({}))
-        self.assertIsNone(refused)
-        self.assertEqual((hit[0]["content"], hit[3]), ("Commenting.", "answer_slots"))
+        self.both_paths([show({"task_id": "t_bbbbbbbb"})], [show({})], (self.SERVED, None))
 
     def test_example_3_saved_side_has_text_misses(self):
-        self.assertEqual(self.saved(show({}, said="Let me check."), show({"task_id": "t_bbbbbbbb"})),
-                         (None, {"via": "answer_slots", "guard": "answer_has_text"}))
+        self.both_paths([show({}, said="Let me check.")], [show({"task_id": "t_bbbbbbbb"})], self.HAS_TEXT)
 
     def test_example_3_reversed_todays_side_has_text_misses(self):
-        self.assertEqual(self.saved(show({}), show({"task_id": "t_bbbbbbbb"}, said="Let me check.")),
-                         (None, {"via": "answer_slots", "guard": "answer_has_text"}))
+        self.both_paths([show({})], [show({"task_id": "t_bbbbbbbb"}, said="Let me check.")], self.HAS_TEXT)
 
     def test_both_sides_with_text_miss(self):
-        self.assertEqual(self.saved(show({}, said="Let me check."),
-                                    show({"task_id": "t_bbbbbbbb"}, said="Checking the card.")),
-                         (None, {"via": "answer_slots", "guard": "answer_has_text"}))
+        self.both_paths([show({}, said="Let me check.")], [show({"task_id": "t_bbbbbbbb"}, said="Checking.")],
+                        self.HAS_TEXT)
 
     def test_saved_side_thinking_misses(self):
-        self.assertEqual(self.saved(dict(show({}), reasoning_content="the id is in the prompt"),
-                                    show({"task_id": "t_bbbbbbbb"})),
-                         (None, {"via": "answer_slots", "guard": "answer_has_text"}))
+        self.both_paths([dict(show({}), reasoning_content="the id is in the prompt")],
+                        [show({"task_id": "t_bbbbbbbb"})], self.HAS_TEXT)
 
-    def test_saved_side_unknown_misses(self):
-        # The recording's messages left out of the cache: refused, never assumed silent.
+    def test_saved_side_text_before_the_last_answer_misses(self):
+        # Words on the recording's first answer only; its last is silent, as are both of today's.
+        self.both_paths([show({}, said="Let me check."), show({})],
+                        [show({"task_id": "t_bbbbbbbb"}), show({"task_id": "t_bbbbbbbb"})], self.HAS_TEXT)
+
+    def test_both_sides_silent_over_two_answers_hits(self):
+        self.both_paths([show({}), show({})], [show({"task_id": "t_bbbbbbbb"}), show({"task_id": "t_bbbbbbbb"})],
+                        (self.SERVED, None))
+
+    def test_a_silent_bit_serves_without_messages(self):
         self.record(self.conversation(show({"task_id": "t_bbbbbbbb"})), {"role": "assistant", "content": "Commenting."},
-                    others=[{"model": "m", "messages": self.OPENING + [show({}), shown('{"other": 1}')]}])
+                    others=[self.conversation(show({}))])
         shutil.rmtree(Path(self.cache_dir, replay_cache.MESSAGES_DIR))
-        self.assertEqual(self.proxy().lookup(self.conversation(show({})), time.time()),
-                         (None, {"via": "answer_slots", "guard": "recorded_history_unknown"}))
+        hit, refused = self.proxy().lookup(self.conversation(show({})), time.time())
+        self.assertEqual(((hit[0], hit[3]), refused), (self.SERVED, None))
+
+    def test_a_non_silent_bit_refuses_whatever_messages_say(self):
+        # The bit decides; messages/ is read only without it.
+        self.record(self.conversation(show({"task_id": "t_bbbbbbbb"})), {"role": "assistant", "content": "Commenting."},
+                    others=[self.conversation(show({}))])
+        for path in self.entries():
+            path.write_text(json.dumps(dict(json.loads(path.read_text()),
+                                            **{replay_cache.ENTRY_EARLIER_ANSWERS_SILENT: False})))
+        self.assertEqual(self.proxy().lookup(self.conversation(show({})), time.time()), self.HAS_TEXT)
+
+    def test_an_old_entry_without_messages_misses(self):
+        # Recorded before the bit, its messages left out of the cache: refused, never assumed silent.
+        self.record(self.conversation(show({"task_id": "t_bbbbbbbb"})), {"role": "assistant", "content": "Commenting."},
+                    others=[self.conversation(show({}))])
+        self.make_old()
+        shutil.rmtree(Path(self.cache_dir, replay_cache.MESSAGES_DIR))
+        self.assertEqual(self.proxy().lookup(self.conversation(show({})), time.time()), self.UNKNOWN)
+
+    def test_an_old_entry_reads_empty_fields_the_scrubber_wrote_as_strings_as_blank(self):
+        self.both_paths([dict(show({"task_id": "t_bbbbbbbb"}), content=None, reasoning_content=[], extra={})],
+                        [show({})], (self.SERVED, None))
+        scrubbed = dict(show({}), content="null", reasoning_content="[]", extra="{}")
+        self.assertTrue(replay_proxy.silent_answer(replay_proxy.scrubbed_blanks_restored(scrubbed)))
+        self.assertFalse(replay_proxy.silent_answer(scrubbed), "today's side reads raw messages, never these")
 
 
 class VariantContextTest(AnalyzeCase):
