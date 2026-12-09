@@ -50,7 +50,7 @@ const (
 	a2aCuratorNetpolSuffix    = "-curator-netpol"
 	a2aCuratorNetpolComponent = a2aCuratorComponent + "-netpol"
 
-	// The curator binary ships in the console image alongside /console and /mcp.
+	// The curator binary ships in the tools image (a2aToolsImage) alongside /mcp.
 	a2aCuratorCommand = "/curator"
 
 	a2aCuratorStatusPort = 8080
@@ -234,7 +234,7 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 					},
 					Containers: []corev1.Container{{
 						Name:       a2aCuratorContainer,
-						Image:      a2aConsoleImage(),
+						Image:      a2aToolsImage(),
 						Command:    []string{a2aCuratorCommand, "daemon", "--repo", a2aCuratorRepoDir},
 						WorkingDir: "/",
 						Env: []corev1.EnvVar{
@@ -245,7 +245,7 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 							{Name: "CURATOR_REPO_DIR", Value: a2aCuratorRepoDir},
 							{Name: a2aCuratorBrokerURLEnvVar, Value: credentialProxyBaseURL(agent)},
 							{Name: a2aCuratorBrokerTokenFileEnvVar, Value: a2aCuratorBrokerTokenMountDir + "/" + a2aCuratorBrokerTokenKey},
-							{Name: "HINDSIGHT_API_URL", Value: fmt.Sprintf("http://hindsight-api.%s.svc.cluster.local:%d", agent.Namespace, a2aCuratorHindsightPort)},
+							{Name: hindsightAPIURLEnv, Value: hindsightAPIURL(agent)},
 							{Name: "LITELLM_BASE_URL", Value: fmt.Sprintf("http://inference-gateway.%s.svc.cluster.local/v1", agent.Namespace)},
 							{Name: a2aCuratorEnvGoMemLimit, Value: a2aCuratorGoMemLimit()},
 						},
@@ -319,15 +319,7 @@ func buildA2ACuratorNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluster
 				namespacedPodPeer(agent.Namespace, map[string]string{"app": "litellm"}),
 			},
 		},
-		{
-			Ports: []networkingv1.NetworkPolicyPort{tcpPort(a2aCuratorHindsightPort)},
-			To: []networkingv1.NetworkPolicyPeer{
-				namespacedPodPeer(agent.Namespace, map[string]string{
-					"app.kubernetes.io/name":      "hindsight",
-					"app.kubernetes.io/component": "api",
-				}),
-			},
-		},
+		hindsightEgressRule(agent),
 		{
 			Ports: []networkingv1.NetworkPolicyPort{tcpPort(credentialProxyPort)},
 			To: []networkingv1.NetworkPolicyPeer{

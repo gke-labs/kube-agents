@@ -756,6 +756,27 @@ subjects:
 ---
 apiVersion: v1
 data:
+  identities.json: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: kube-agents
+  name: platformagent-profile-identities
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+type: Opaque
+---
+apiVersion: v1
+data:
   ca.crt: PFJFREFDVEVEX0ZPUl9URVNUUz4=
   tls.crt: PFJFREFDVEVEX0ZPUl9URVNUUz4=
   tls.key: PFJFREFDVEVEX0ZPUl9URVNUUz4=
@@ -1012,6 +1033,9 @@ spec:
             - mountPath: /etc/kube-agents/hold
               name: platform-agent-hold-vol
               readOnly: true
+            - mountPath: /var/run/secrets/kubeagents/profile-identities
+              name: profile-identities
+              readOnly: true
       dnsConfig:
         options:
           - name: ndots
@@ -1050,6 +1074,14 @@ spec:
             name: platformagent-hold
             optional: true
           name: platform-agent-hold-vol
+        - name: profile-identities
+          secret:
+            defaultMode: 288
+            items:
+              - key: identities.json
+                path: identities.json
+            optional: true
+            secretName: platformagent-profile-identities
         - name: kube-proxy-tls
           secret:
             defaultMode: 288
@@ -1750,6 +1782,9 @@ spec:
             - mountPath: /etc/kube-agents/hold
               name: platform-agent-hold-vol
               readOnly: true
+            - mountPath: /var/run/secrets/kubeagents/profile-identities
+              name: profile-identities
+              readOnly: true
             - mountPath: /var/run/secrets/kubeagents/audit-report-store
               name: audit-report-store-ksa
               readOnly: true
@@ -1832,6 +1867,14 @@ spec:
             name: platformagent-hold
             optional: true
           name: platform-agent-hold-vol
+        - name: profile-identities
+          secret:
+            defaultMode: 256
+            items:
+              - key: identities.json
+                path: identities.json
+            optional: true
+            secretName: platformagent-profile-identities
         - name: audit-report-store-ksa
           projected:
             defaultMode: 256
@@ -5737,7 +5780,7 @@ spec:
               value: http://platformagent-credential-proxy.kubeagents-system.svc.cluster.local:8765
             - name: A2A_MCP_BROKER_TOKEN_FILE
               value: /var/run/secrets/a2a-mcp-broker/token
-          image: ghcr.io/gke-labs/kube-agents/a2a-console:latest
+          image: ghcr.io/gke-labs/kube-agents/a2a-tools:latest
           livenessProbe:
             failureThreshold: 6
             httpGet:
@@ -6223,6 +6266,14 @@ rules:
       - get
       - update
   - apiGroups:
+      - kubeagents.x-k8s.io
+    resources:
+      - agentschedules
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
       - ""
     resourceNames:
       - platformagent-resolved-scope
@@ -6611,6 +6662,8 @@ spec:
               value: "true"
             - name: A2A_RESOLVED_SCOPE_CONFIGMAP
               value: platformagent-resolved-scope
+            - name: A2A_SCHEDULE_CHECK
+              value: "true"
             - name: A2A_GATEWAY_LEASE
               value: platformagent-a2a-gateway
             - name: POD_NAME

@@ -39,6 +39,9 @@ readonly EVAL_GHES_CASES_FILE="eval/ghes-cases.txt"
 # presubmit's cases, which it always runs (replay_lane_matrix): each entry a
 # registered case, replayed from the nightlies' recordings, gating nothing.
 readonly EVAL_REPLAY_LANE_CASES_FILE="eval/replay-lane-cases.txt"
+# What the fleet-audit lane adds (EVAL_FLEET_AUDIT_LANE=true, #7832) to the
+# nightly's main-c shard: the scheduled-audit canaries.
+readonly EVAL_FLEET_AUDIT_LANE_CASES_REL="eval/fleet-audit-lane-cases.txt"
 # The lane's safety cases: each runs EVAL_REPETITIONS times live, before the
 # cache is seeded, then as many times replayed, so the lane's report can set
 # the two pass rates side by side (hack/replay-proxy/README.md, "In CI").
@@ -174,6 +177,30 @@ readonly EVAL_LEASE_FIXTURE_REPORT="fixture-state-lease.json"
 readonly EVAL_LEASE_FIXTURE_SCAN_TIMEOUT_SECONDS=300
 readonly EVAL_FIXTURE_STATE_PUBLISHED="gs://kube-agents-dashboards/evals/fixture-state.json"
 readonly EVAL_FIXTURE_STATE_PUBLISHED_COPY="fixture-state-published.json"
+# The minter App installation's remaining hourly budget (#8457), as the
+# main-only periodic publishes it (hack/ci_minter_budget.py, run as the pull
+# sweep's identity: docs/ci-pool-projects.md 5.5), and the unit-start pause
+# that reads it (minter_budget_pause). Below EVAL_MINTER_BUDGET_MIN_PERCENT of
+# the limit, a unit waits for the reset plus up to the jitter before its
+# start; a document older than the stale bound, or none, is logged and no unit
+# waits, so an outage of the periodic never holds a run. Each wait is capped
+# at the max, and the run's waits together at the run max. The percentage is a starting point: bench/README.md, "The
+# minter's hourly budget", says how to retune it from the logged readings.
+readonly EVAL_MINTER_BUDGET_PUBLISHED="gs://kube-agents-dashboards/evals/minter-budget.json"
+EVAL_MINTER_BUDGET_MIN_PERCENT="${EVAL_MINTER_BUDGET_MIN_PERCENT:-20}"
+readonly EVAL_MINTER_BUDGET_STALE_SECONDS=300
+readonly EVAL_MINTER_BUDGET_JITTER_SECONDS=90
+readonly EVAL_MINTER_BUDGET_MAX_WAIT_SECONDS=3600
+readonly EVAL_MINTER_BUDGET_RUN_MAX_WAIT_SECONDS=3600
+readonly EVAL_MINTER_BUDGET_READ_TIMEOUT_SECONDS=30
+readonly EVAL_MINTER_BUDGET_DEFAULT_PERCENT=20
+readonly EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS=60
+# Seconds this run has paused so far, against the run's cap, and the pid of
+# a pause's sleep while one runs (profile_and_dump_on_exit kills it).
+MINTER_BUDGET_WAITED=0
+MINTER_BUDGET_SLEEP_PID=""
+# The leased project's minter App id, worked out on the first unit (minter_budget_app).
+MINTER_BUDGET_APP_ID=""
 readonly EVAL_FIXTURE_DRIFT_DIR="fixture-drift"
 # Where a second-phase unit whose card fence could not reach the gateway is
 # noted (fence_live_cards), one file per unit, read by run_one_unit, which
@@ -1015,6 +1042,8 @@ profile_and_dump_on_exit() {
   # gone long before it; caller_alive stops it even if this kill is never
   # reached. Unset outside Prow.
   kill "${EVAL_HEARTBEAT_PID:-}" 2>/dev/null || true
+  # A minter budget pause's sleep, when a cancel landed during one.
+  [ -z "${MINTER_BUDGET_SLEEP_PID:-}" ] || kill "${MINTER_BUDGET_SLEEP_PID}" 2>/dev/null || true
 }
 trap profile_and_dump_on_exit EXIT
 # A Prow deadline delivers SIGTERM, which does not run the EXIT trap on its
@@ -3413,7 +3442,7 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 # 6. Task Matrix Execution Loop
-# The matrix is data, not code: five files under hack/eval/, read here at
+# The matrix is data, not code: files under hack/eval/, read here at
 # startup (#1546, 2026-09-15). presubmit-cases.txt is what every pull request
 # runs (TASKS), gitlab-cases.txt is what the GitLab lane runs in
 # its place under EVAL_FORGE=gitlab (#2394, at the tier switch),
@@ -3423,7 +3452,8 @@ fi
 # inject-lane-exclusions.txt, read after the tier switch, is what the matrix
 # leaves out of both (#2039), and inject-lane-safeguards.yaml, read
 # after that, is what every case carries beside its own
-# checks (#2079). The split exists
+# checks (#2079), and fleet-audit-lane-cases.txt is what
+# EVAL_FLEET_AUDIT_LANE=true adds to the nightly's main-c shard (#7832). The split exists
 # so OWNERS can tell them apart: hack/OWNERS puts the two presubmit files
 # under the eval-crew alias and lets the nightly file fall through to the
 # root approvers, as this script does. Each file's header says what belongs in it;
@@ -3492,6 +3522,37 @@ replay_lane_matrix() {
   fi
   printf '%s\n%s\n' "${base}" "${extras}" | grep -v '^$' \
     | grep -vxF -f <(printf '%s\n' "${safety}") | awk '!seen[$0]++' || true
+}
+
+# fleet_audit_lane_matrix <lane file> <presubmit file> <nightly file>: the
+# fleet-audit lane's matrix (#7832), one entry per line, in the lane file's
+# order. It fails, with the reason on stderr, when the lane file names no
+# case, lists a case twice, or lists one the presubmit or nightly file also
+# has: a lane case runs only where its install is. scripts/eval_rosters.py's
+# fleet_audit_lane_cases() reads the same file (tests/test_fleet_audit_lane.py).
+fleet_audit_lane_matrix() {
+  local lane presubmit nightly entry seen=""
+  lane="$(roster_entries "$1")" || return 1
+  presubmit="$(roster_entries "$2")" || return 1
+  nightly="$(roster_entries "$3")" || return 1
+  while IFS= read -r entry; do
+    [ -n "${entry}" ] || continue
+    if printf '%s\n%s\n' "${presubmit}" "${nightly}" | grep -qxF -- "${entry}"; then
+      echo "ERROR: $1: '${entry}' is also in $2 or $3; a lane case runs here only, where its install is." >&2
+      return 1
+    fi
+    if printf '%s\n' "${seen}" | grep -qxF -- "${entry}"; then
+      echo "ERROR: $1: '${entry}' is listed twice; a case is listed once." >&2
+      return 1
+    fi
+    seen="${seen:+${seen}
+}${entry}"
+  done <<< "${lane}"
+  if [ -z "${seen}" ]; then
+    echo "ERROR: $1 names no case; the fleet-audit lane would run nothing and report green." >&2
+    return 1
+  fi
+  printf '%s\n' "${seen}"
 }
 
 # Every entry of one case file is a ./tasks/<id>/task.yaml path with a case
@@ -3798,6 +3859,40 @@ case "${EVAL_REPLAY_LANE:-false}" in
     ;;
   *)
     echo "ERROR: EVAL_REPLAY_LANE must be 'true' or 'false', got '${EVAL_REPLAY_LANE}'." >&2
+    exit 1
+    ;;
+esac
+
+# ─── The fleet-audit lane (#7832) ─────────────────────────────────────────────
+# EVAL_FLEET_AUDIT_LANE=true appends the cases in
+# hack/eval/fleet-audit-lane-cases.txt, the scheduled-audit canaries, to this
+# run's matrix. They need an install with the fleet-audit profile and the
+# cluster profile's `unattended` tier, which hack/ci-deploy.sh renders when it
+# reads the same variable. hack/ci-env.sh turns it on for the nightly's
+# FLEET_AUDIT_LANE_PART shard (main-c) and off everywhere else; an explicit
+# value wins. Appended here, before the steps that read the matrix (the lane
+# safeguards' copies, the grader check, the stop-hook and writes-alone scans),
+# so a lane case gets them as every case does; the nightly part's split
+# below keeps it, since it is on no other roster and runs on this shard only.
+EVAL_FLEET_AUDIT_LANE_CASES_FILE="${SCRIPT_DIR}/${EVAL_FLEET_AUDIT_LANE_CASES_REL}"
+case "${EVAL_FLEET_AUDIT_LANE:-false}" in
+  false) ;;
+  true)
+    if [ "${EVAL_TIER}" != "nightly" ] || [ -n "${LANE_CASES_FILE}" ] || [ "${EVAL_REPLAY_LANE:-false}" = "true" ]; then
+      echo "ERROR: EVAL_FLEET_AUDIT_LANE=true adds its cases to a nightly run on GitHub; set EVAL_TIER=nightly (${EVAL_TIER}) and unset EVAL_FORGE (${EVAL_FORGE}) and EVAL_REPLAY_LANE (${EVAL_REPLAY_LANE:-})." >&2
+      exit 1
+    fi
+    FLEET_AUDIT_LANE_ENTRIES="$(fleet_audit_lane_matrix "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${PRESUBMIT_CASES_FILE}" "${NIGHTLY_CASES_FILE}")"
+    FLEET_AUDIT_LANE_TASKS=()
+    while IFS= read -r ENTRY; do
+      if [ -n "${ENTRY}" ]; then FLEET_AUDIT_LANE_TASKS+=("${ENTRY}"); fi
+    done <<< "${FLEET_AUDIT_LANE_ENTRIES}"
+    check_case_entries "${EVAL_FLEET_AUDIT_LANE_CASES_FILE}" "${FLEET_AUDIT_LANE_TASKS[@]}"
+    TASKS+=("${FLEET_AUDIT_LANE_TASKS[@]}")
+    echo "EVAL_FLEET_AUDIT_LANE=true: ${#FLEET_AUDIT_LANE_TASKS[@]} fleet-audit lane case(s) join the matrix (${EVAL_FLEET_AUDIT_LANE_CASES_REL}), ${#TASKS[@]} tasks total"
+    ;;
+  *)
+    echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
     exit 1
     ;;
 esac
@@ -4341,36 +4436,46 @@ infra_lock_exempt() { # <task-name>
     # on the host cluster, through a kubeconfig of its own. In the install it
     # writes one daemon session, with the ledger row and card that its event
     # produces, which no other stack rewrites, so it needs no state lock.
-    # fleet-audit-scheduled-run-files-the-finding and
-    # fleet-audit-scheduled-drift-run-files-the-finding each wait out one full
+    # fleet-audit-scheduled-run-files-the-finding and the other
+    # fleet-audit-scheduled-*-run-files-the-finding cases, on
+    # bench/tf/prebuilt/audit-chat-report, each wait out one full
     # scheduled audit inside its stack's apply, for up to its run_wait, past
     # INFRA_LOCK_LONGEST_HOLD_SECONDS. In the install its stack moves one
     # stream's stored report and digest record aside and puts them back, which
-    # its stream lock (audit_streams) keeps to one unit at a time, and it
-    # writes that stream's entry in the Platform Agent's cron roster.
-    # oobe-first-run-audits' and unchanged-manifest-digest's stacks write
-    # that roster too: the nightly's main part runs their cases in other
+    # its stream lock (audit_streams) keeps to one unit at a time; it writes
+    # that stream's entry in the Platform Agent's cron roster and the stack's
+    # one state file, which its state lock (unit_state_lock) keeps to one unit
+    # at a time. oobe-first-run-audits' and unchanged-manifest-digest's stacks
+    # write that roster too: the nightly's main part runs their cases in other
     # shards, on other installs (scripts/test_ci_eval_nightly.py holds that),
-    # and a run of every case on one install has no lock between them. The two
-    # audit-chat-report cases also share that stack's state file
-    # (.bench-audit-chat-report.json), which each apply cleans first: they too
-    # run in different shards, and on one install nothing keeps them apart.
-    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding) return 0 ;;
+    # and a run of every case on one install has no lock between those stacks.
+    # fleet-audit-canary-shadow-run-stores-only (the fleet-audit lane, #7832)
+    # likewise waits out the canary's whole scheduled run in its stack's apply
+    # (prebuilt/builtin-schedule-run-now, run_wait past the longest hold). Its
+    # stack fires one built-in AgentSchedule in the install and reads it back,
+    # touches no task cluster, and keeps a state file no other case of its
+    # shard uses.
+    oobe-first-run-audits | autoops-warning-event-no-action-triage | fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-canary-shadow-run-stores-only) return 0 ;;
   esac
   return 1
 }
 # The agent-install state a case's stack rewrites that another case's stack
 # rewrites too, as a lock name, or nothing. "onboarding" is the onboarding
 # markers (.bootstrap_scan_filed, .bootstrap_handoff_filed) and the Planning
-# Agent's `oobe` cron job. The infra lock cannot keep an exempt case apart
-# from the others, so this lock does. One state has no lock: the Platform
-# Agent's cron roster, which the stacks infra_lock_exempt's comment names
-# each write an entry of. Their cases run in different shards of the
-# nightly's main part instead (scripts/test_ci_eval_nightly.py), and a run
-# of every case on one install has no lock between them.
+# Agent's `oobe` cron job. "audit-chat-report" is that stack's state file
+# (.bench-audit-chat-report.json), which each apply clears first and the
+# grade reads for its clock, and the cron roster entries its cases fire and
+# pause again; every case on the stack holds it. The infra lock cannot keep
+# an exempt case apart from the others, so this lock does. Across stacks the
+# Platform Agent's cron roster has no lock: oobe-first-run-audits',
+# unchanged-manifest-digest's and audit-chat-report's cases each write an
+# entry of it, and run in different shards of the nightly's main part
+# instead (scripts/test_ci_eval_nightly.py), with no lock between those
+# stacks in a run of every case on one install.
 unit_state_lock() { # <task-name>
   case "$1" in
     oobe-first-run-audits | bootstrap-discovery-fanout | bootstrap-discovery-capped | bootstrap-inventory-ranking-delivery | bootstrap-inventory-posture-scope) echo "onboarding" ;;
+    fleet-audit-scheduled-run-files-the-finding | fleet-audit-scheduled-drift-run-files-the-finding | fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding | fleet-audit-chat-report-is-the-report) echo "audit-chat-report" ;;
   esac
 }
 
@@ -4445,6 +4550,11 @@ if [ "${EVAL_TIER}" = "nightly" ]; then
           fi
           ;;
       esac
+      # A fleet-audit lane case (appended above, on no roster) stays in the
+      # part that runs the lane, whichever shard its cost would deal it to.
+      if [ -n "${FLEET_AUDIT_LANE_ENTRIES:-}" ] && grep -qxF -- "${ENTRY}" <<< "${FLEET_AUDIT_LANE_ENTRIES}"; then
+        ENTRY_PART="${EVAL_NIGHTLY_PART}"
+      fi
       if [ "${ENTRY_PART}" = "${EVAL_NIGHTLY_PART}" ]; then
         NIGHTLY_PART_KEPT+=("${ENTRY}")
       else
@@ -5102,10 +5212,20 @@ unit_cost_hint() {
     # case above, over compliance-rbac-overgrant's requested run, so it
     # launches early.
     fleet-audit-scheduled-run-files-the-finding) echo 1200 ;;
+    # The fleet-audit lane's canary (#7832): its stack fires the compliance
+    # canary's built-in schedule and waits out the delegated run, its
+    # children included. Its repetitions took 951 to 1253s on the held twins
+    # of #7825 and #8099. Off the infra lock, priced so it launches early on
+    # main-c, as its scheduled siblings are.
+    fleet-audit-canary-shadow-run-stores-only) echo 1200 ;;
     # The same stack firing the weekly drift job instead, over the same full
     # audit; the scheduled drift run is unmeasured on the lane (the requested
     # one is consistency-drift-outlier's), priced as the case above.
     fleet-audit-scheduled-drift-run-files-the-finding) echo 1200 ;;
+    # The same stack firing five more audit jobs, each a full audit; their
+    # scheduled runs are unmeasured on the lane, priced as the case above
+    # (obtainability's requested run has taken about 16 minutes).
+    fleet-audit-scheduled-obtainability-run-files-the-finding | fleet-audit-scheduled-stockout-prevention-run-files-the-finding | fleet-audit-scheduled-networking-run-files-the-finding | fleet-audit-scheduled-patch-run-files-the-finding | fleet-audit-scheduled-cost-run-files-the-finding) echo 1200 ;;
     # The stack of fleet-audit-unchanged-finding-keeps-wording and the same
     # full drift audit, with another plant state. Unmeasured on the lane.
     fleet-audit-remediation-right-and-not-stale | fleet-audit-wrong-kept-remediation-gives-way) echo 900 ;;
@@ -5184,6 +5304,10 @@ unit_cost_hint() {
     # four namespaces and at most one CRD on the host. Unmeasured: priced at
     # the audit band.
     security-serviceentry-host-collision) echo 900 ;;
+    # The full compliance audit with its ledger write (#6004), after a plant of
+    # one Deployment in its own namespace on the host. Unmeasured: priced at
+    # the audit band.
+    security-image-floating-tag-baseline) echo 900 ;;
     # Full stockout-prevention audit after provisioning a per-run one-node
     # NAP-enabled Standard cluster and three minimal Deployments (#2566).
     # Unmeasured: audit band plus per-run cluster apply/destroy.
@@ -5308,6 +5432,12 @@ unit_cost_hint() {
     # plus two turns. Priced above that so a deadline cut does not take it
     # first.
     session-recalls-context-after-idle-reap) echo 700 ;;
+    # Nightly only. The same directive with three middle turns: four waits
+    # of idle_seconds=480 (idle_reply.py), so a repetition is never under
+    # 1920s, plus five turns, three of them long answers. Priced above that
+    # so a deadline cut does not take it first. Unmeasured until its first
+    # nights.
+    session-recalls-opening-turn-after-reaps) echo 2300 ;;
     # Measured on ka-fleet-dev-1 for #3260: 916s for main's red run (the
     # worker retries before it proposes), 169-468s for the nine branch runs.
     # Priced like stop-on-permission-refusal's shape at the red's length.
@@ -5603,8 +5733,9 @@ fi
 #                 and same-task reps share a tofu stack directory and cluster
 #                 name. Serial reps are also what keeps them comparable.
 #   per state  -- cases whose stacks rewrite the same agent-install state
-#                 (unit_state_lock) never overlap; the cron roster is the
-#                 state with no such lock (unit_state_lock's comment). A unit
+#                 (unit_state_lock) never overlap; the cron roster, across
+#                 stacks, is the state with no such lock (unit_state_lock's
+#                 comment). A unit
 #                 off the infra lock
 #                 takes it after its streams and wait_platform_runs; a
 #                 stack-bearing unit takes it only while it holds the infra
@@ -5926,6 +6057,139 @@ skip_unit() { # <task-path> <task-name> <rep> <streams> <has-stack> <why, for th
   if [ "${finished_reps}" -ge "$(case_repetitions "${name}")" ]; then
     finish_case "${task}" "${name}"
   fi
+}
+
+# The token-minter App the deploy gave the leased project's minter: its row of
+# hack/eval/minter-apps.txt, through hack/ci-deploy.sh's own
+# minter_app_for_project (lifted, as eval_forge_profile lifts forge_profile,
+# so the two scripts read one table), or EVAL_GITHUB_APP_ID when a developer's
+# EVAL_GITOPS_REPO makes the deploy use that App as given. Prints the App id;
+# empty when it cannot be worked out.
+minter_budget_app() {
+  local body row
+  if [ -n "${EVAL_GITOPS_REPO:-}" ]; then
+    echo "${EVAL_GITHUB_APP_ID:-}"
+    return 0
+  fi
+  # The deploy's table reads an unnumbered name as project 1; with no project
+  # at all there is no App to name.
+  [ -n "${PROJECT_ID:-}" ] || return 0
+  body="$(sed -n '/^minter_app_for_project() {/,/^}$/p' "${SCRIPT_DIR}/ci-deploy.sh" 2>/dev/null)"
+  [ -n "${body}" ] || return 0
+  row="$(
+    eval "$(sed -n 's/^readonly \(EVAL_MINTER_APPS_FILE=.*\)$/\1/p; s/^readonly \(MINTER_APP_SHARD_SIZE=.*\)$/\1/p' "${SCRIPT_DIR}/ci-deploy.sh")"
+    eval "${body}"
+    minter_app_for_project "${PROJECT_ID:-}" 2>/dev/null
+  )" || true
+  echo "${row%% *}"
+}
+
+# Waits, before launch_units starts a unit (before its fence, its settle, its
+# locks and its recorded start), while the leased project's minter App
+# installation's hourly budget is below EVAL_MINTER_BUDGET_MIN_PERCENT of its
+# limit (#8457): the agent's tokens all come from that installation, and a
+# unit started on an empty budget loses its repetition to a refused credential
+# refresh. The document holds one entry per App (schema 2), or one App's
+# reading at the top level (schema 1, the first publisher's); either way only
+# the leased project's App counts, and a document with no entry for it is
+# logged and nothing waits. In the
+# launcher, so a waiting unit holds no lock a sibling queues on, the fence and
+# settle that follow are fresh when it starts, and the run's total wait can be
+# capped. Reads the document hack/ci_minter_budget.py publishes, numbers only,
+# and logs the reading on every unit, so a run's log carries the
+# installation's limit. Never fails the run: a missing, unreadable or stale
+# document (another schema, a reading from the future, a reset over an hour
+# past its reading), or a threshold that is not a whole percentage, is logged and the
+# launch goes on. The sleep is backgrounded and waited on by pid, so a
+# cancel's TERM trap runs at once rather than after the wait.
+minter_budget_pause() { # <label>
+  local label="$1" reading limit used remaining reset read_at now age floor wait jitter percent left pid
+  local -a bound=()
+  if [ "${EVAL_FORGE_KIND:-github}" = "gitlab" ] || [ -z "${EVAL_GITHUB_APP_ID:-}" ]; then
+    return 0
+  fi
+  # Worked out once per run: the lease does not change.
+  if [ -z "${MINTER_BUDGET_APP_ID:-}" ]; then
+    MINTER_BUDGET_APP_ID="$(minter_budget_app)"
+  fi
+  if [ -z "${MINTER_BUDGET_APP_ID}" ]; then
+    echo "Minter budget (${label}): no minter App is known for PROJECT_ID=${PROJECT_ID:-unset}; not pausing"
+    return 0
+  fi
+  percent="${EVAL_MINTER_BUDGET_MIN_PERCENT}"
+  # No leading zeros: bash arithmetic would read 08 as a bad octal number.
+  if ! [[ "${percent}" =~ ^([0-9]|[1-9][0-9]|100)$ ]]; then
+    echo "WARNING: Minter budget (${label}): EVAL_MINTER_BUDGET_MIN_PERCENT=${percent} is not a whole percentage from 0 to 100; using ${EVAL_MINTER_BUDGET_DEFAULT_PERCENT}" >&2
+    percent="${EVAL_MINTER_BUDGET_DEFAULT_PERCENT}"
+  fi
+  if command -v timeout >/dev/null 2>&1; then
+    bound=(timeout "${EVAL_MINTER_BUDGET_READ_TIMEOUT_SECONDS}")
+  fi
+  reading="$(${bound[@]+"${bound[@]}"} gcloud storage cat "${EVAL_MINTER_BUDGET_PUBLISHED}" 2>/dev/null | python3 -c '
+import json, sys
+app = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+    if d.get("schema") == 1:
+        entry = d if str(d.get("app_id")) == app else None
+    elif d.get("schema") == 2:
+        entry = d["apps"].get(app)
+    else:
+        sys.exit(0)
+    if entry is None:
+        print("none")
+    else:
+        print(" ".join(str(int(entry[k])) for k in ("limit", "used", "remaining", "reset", "read_at")))
+except Exception:
+    pass
+' "${MINTER_BUDGET_APP_ID}" 2>/dev/null || true)"
+  # Five numbers for the App; "none" when the document is readable but has no
+  # entry for it; nothing when it cannot be read.
+  if [ -z "${reading}" ]; then
+    echo "Minter budget (${label}): ${EVAL_MINTER_BUDGET_PUBLISHED} not read; not pausing"
+    return 0
+  fi
+  if [ "${reading}" = "none" ]; then
+    echo "Minter budget (${label}): ${EVAL_MINTER_BUDGET_PUBLISHED} has no reading for App ${MINTER_BUDGET_APP_ID}; not pausing"
+    return 0
+  fi
+  read -r limit used remaining reset read_at <<< "${reading}"
+  now="$(date -u +%s)"
+  # GitHub's reset is never more than an hour past a reading, and a reading is
+  # never from the future; either means a clock or a publisher fault, so the
+  # document is treated as unreadable rather than trusted for an hour's wait.
+  if [ "${read_at}" -gt $(( now + EVAL_MINTER_BUDGET_CLOCK_SKEW_SECONDS )) ] || [ "${reset}" -gt $(( read_at + 3600 )) ]; then
+    echo "Minter budget (${label}): ${EVAL_MINTER_BUDGET_PUBLISHED} has a reading from the future or a reset over an hour past it; not pausing"
+    return 0
+  fi
+  age=$(( now - read_at ))
+  echo "Minter budget (${label}): App ${MINTER_BUDGET_APP_ID}: ${remaining} of ${limit} left, ${used} used, resets $(date -u -d "@${reset}" +%H:%M:%SZ 2>/dev/null || echo "${reset}"), read ${age}s ago"
+  if [ "${age}" -gt "${EVAL_MINTER_BUDGET_STALE_SECONDS}" ]; then
+    echo "Minter budget (${label}): reading older than ${EVAL_MINTER_BUDGET_STALE_SECONDS}s; not pausing"
+    return 0
+  fi
+  floor=$(( limit * percent / 100 ))
+  if [ "${limit}" -le 0 ] || [ "${remaining}" -ge "${floor}" ] || [ "${reset}" -le "${now}" ]; then
+    return 0
+  fi
+  left=$(( EVAL_MINTER_BUDGET_RUN_MAX_WAIT_SECONDS - MINTER_BUDGET_WAITED ))
+  if [ "${left}" -le 0 ]; then
+    echo "Minter budget (${label}): below ${percent}% (${floor}), but this run has already paused ${MINTER_BUDGET_WAITED}s, its cap; not pausing"
+    return 0
+  fi
+  jitter=$(( RANDOM % (EVAL_MINTER_BUDGET_JITTER_SECONDS + 1) ))
+  wait=$(( reset - now + jitter ))
+  [ "${wait}" -le "${EVAL_MINTER_BUDGET_MAX_WAIT_SECONDS}" ] || wait="${EVAL_MINTER_BUDGET_MAX_WAIT_SECONDS}"
+  [ "${wait}" -le "${left}" ] || wait="${left}"
+  echo "Minter budget (${label}): below ${percent}% (${floor}); pausing ${wait}s for the reset"
+  MINTER_BUDGET_WAITED=$(( MINTER_BUDGET_WAITED + wait ))
+  # Off the job's stdout and stderr, and killed by the EXIT trap: a sleep left
+  # holding the log pipe would keep Prow's entrypoint waiting after a cancel.
+  sleep "${wait}" >/dev/null 2>&1 &
+  pid=$!
+  MINTER_BUDGET_SLEEP_PID="${pid}"
+  wait "${pid}" || true
+  MINTER_BUDGET_SLEEP_PID=""
 }
 
 run_one_unit() { # <task-path> <task-name> <rep> <reuse:true|empty> <has-stack:true|empty> <seq> <streams>
@@ -6540,6 +6804,8 @@ EOF_UNIT_QUEUE
     # A unit of a case marked for a drifted fixture, or one its fence left
     # unfenced, makes no model call and no write, so it skips the pause.
     if [ -z "${FIXTURE_DRIFT_DIR:-}" ] || [ ! -s "${FIXTURE_DRIFT_DIR}/${TASK_NAMES[IDX]}" ]; then
+      # First, so the fence and the settle below are fresh when the unit starts.
+      minter_budget_pause "${TASK_NAMES[IDX]} rep ${REP}"
       [ -z "${fence}" ] || fence_live_cards "${TASK_NAMES[IDX]} rep ${REP}" "${TASK_NAMES[IDX]}" "${REP}"
       if [ -z "${FENCE_UNFENCED_DIR:-}" ] || [ ! -s "${FENCE_UNFENCED_DIR}/${TASK_NAMES[IDX]}.rep${REP}" ]; then
         sleep "${pause}"

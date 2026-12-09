@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 
@@ -46,9 +47,10 @@ type coreAgentDriver struct {
 	// turn's envelope (WithInstructions). A profile worker has none: its
 	// persona is its instruction layer.
 	Instructions []string
-	// MaxTurns is the worker's turn budget, sent in each turn's envelope
-	// (WithMaxTurns): the harness refuses the model call past it. Zero is
-	// no cap.
+	// MaxTurns is the turn budget sent in each turn's envelope: the
+	// worker's (WithMaxTurns), or for one task the lower of that and the
+	// task's own cap (taskTurnBudget). The harness refuses the model call
+	// past it. Zero is no cap.
 	MaxTurns int
 
 	conv *coreAgentConversations
@@ -144,6 +146,33 @@ func WithMaxTurns(d Driver, n int) Driver {
 		return c
 	}
 	return d
+}
+
+// taskTurnBudget is d running one task whose submission asked for at most
+// asked model calls in each of its turns (a schedule's spec.maxTurns, #8121),
+// as the worker's own budget counts them: the lower of asked and that
+// budget, so a task can lower the profile's cap and
+// never raise it. Asked zero is none, and leaves d as it is, so the budget
+// never becomes zero (which the envelope reads as no cap). A worker with no
+// budget takes the task's. A task asking more than the budget keeps the
+// budget, which is logged. Any driver but core-agent's is returned as it
+// is. The copy carries the budget into every envelope of the task: each
+// turn's process, a respawn's and a held steer's, is encoded by it.
+func taskTurnBudget(d Driver, asked int32, log *slog.Logger, task string) Driver {
+	c, ok := d.(coreAgentDriver)
+	if !ok || asked <= 0 {
+		return d
+	}
+	switch n := int(asked); {
+	case c.MaxTurns == 0 || n < c.MaxTurns:
+		c.MaxTurns = n
+	case n > c.MaxTurns:
+		if log != nil {
+			log.Info("the task asked for more model turns than the worker's budget; the budget stands",
+				"task", task, "asked", n, "budget", c.MaxTurns)
+		}
+	}
+	return c
 }
 
 // EncodeUser is the turn's envelope: the message, the policy and MCP

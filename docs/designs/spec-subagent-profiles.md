@@ -170,7 +170,7 @@ spec:
 | `bus.publishTopics` / `subscribeTopics` | Topic grants beyond the task subjects every executor gets. The operator renders these into the auth callout's identity-to-permissions map; the deny-by-default posture is the deployment spec's.                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `identity.serviceAccountName`           | The KSA the pod runs as. Optional. Absent means the operator creates a KSA with **zero** RBAC bindings, which is the default posture - the token exists to authenticate to NATS, not to talk to the API server.                                                                                                                                                                                                                                                                                                                                                                                      |
 | `clusterRef`                            | (Cluster agents only.) `{projectId, cluster, location}` as structured fields. The operator renders the scoped read-only kubeconfig from it. This also ends the parse-the-sanitized-name problem: the cluster identity is spec data, not a naming convention.                                                                                                                                                                                                                                                                                                                                         |
-| `yieldToPinned`                         | Optional, default `false`. A task addressed to this profile for a cluster that has a pinned profile (`clusterRef`) goes to the pinned profile. The generic cluster agent sets it; a specialist leaves it unset and keeps tasks addressed to it by name (#5435).                                                                                                                                                                                                                                                                                                                                      |
+| `yieldToPinned`                         | Optional, default `false`. A task addressed to this profile for a cluster that has a pinned profile (`clusterRef`) goes to the pinned profile, unless that profile sets `scriptsOnly`. The generic cluster agent sets it; a specialist leaves it unset and keeps tasks addressed to it by name (#5435).                                                                                                                                                                                                                                                                                              |
 | `lifecycle.activeDeadlineSeconds`       | Hard ceiling on one task's wall clock, enforced by Kubernetes. The clock starts at Job spawn - queue time is bounded separately by `queueTimeoutSeconds`.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `queueTimeoutSeconds`                   | Optional, default 3600. How stale a queued submission may be before the dispatcher refuses to run it: at dequeue, if the message's JetStream server ingest timestamp is older than this, the dispatcher acks and publishes terminal `failed` (`reason: queue-deadline-exceeded`) instead of spawning a Job. A burst past `concurrency` cannot silently execute hours-stale diagnostics. The arbiter is the server ingest time, deliberately - the envelope's `ts` is publisher-asserted, and a freshness guard keyed to a spoofable field is not a guard.                                            |
 | `lifecycle.ttlSecondsAfterFinished`     | How long a finished Job lingers for `kubectl` inspection before GC.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -178,6 +178,7 @@ spec:
 | `delegates`                             | Optional, default `false`. The profile's tasks may delegate; the gateway refuses a delegation from a profile without it (`delegation.profile-not-delegating`, #6789). Rendered onto the card, and onto the worker as `A2A_PROFILE_DELEGATES=true` in place of `A2A_DELEGATE_TOOL=off`, so its worker offers the delegate tool and a task that delegates waits open for its children (`spec-chatops-gateway.md`, "The profile parent's wait").                                                                                                                                                        |
 | `allowedTiers`                          | Optional, default `[read]`. The tiers this profile may run at, `read` and `unattended` (#3660, "Tiers and identity"). A task runs at its requester's tier and the dispatcher refuses one whose tier is not listed; a pinned production profile might allow only `read`. Tier is authority, so it lives on the CR, never in the persona.                                                                                                                                                                                                                                                              |
 | `parameters`                            | Optional. The task parameters the persona declares, `[{name, required}]`, at most 16 (amended 10/28, #3655). The gateway routes cluster work by them and the dispatcher refuses a submission missing a required one, since neither can read the persona image; the worker refuses to run when this list and the persona's differ.                                                                                                                                                                                                                                                                    |
+| `targetShape`                           | Optional, with one value, `namespace`: the mark of a bound profile, as [`profile-namespace-bound.md`](profile-namespace-bound.md) proposes it ("The profile and the binding"). The CRD holds a profile with the mark to the closed list of fields of that proposal. It refuses each other field, the tier name `unattended` (a `Tier` of the mode `unattended` with another name passes the CRD) and a parameter named `project`, `location` or `cluster`, and the profile must declare `namespace` as a required parameter. No component reads the mark yet.                                        |
 | `resources`                             | Pod resources. Default is the demo-proven class: 250m/512Mi requests, 1 CPU/2Gi limits.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 Everything here renders on every install; the `spec.mode` switch that once held it dark
@@ -390,12 +391,17 @@ What the operator renders per profile, as built (amended 10/6):
   shape replaced with `[REDACTED]` first (`REDACTED_OUTPUT_ROLES`;
   [`credential-isolation-design.md`](../credential-isolation-design.md#cli-commands)).
   The operator renders the audience, an identity map from each tier's ServiceAccount to its
-  (profile, tier) (`CREDENTIAL_PROXY_PROFILE_IDENTITIES`, from the callout map's profile
-  entries), those ServiceAccounts on the broker's callers, and the task-signing public key
+  (profile, tier) (from the callout map's profile entries), and the task-signing public key
   (`A2A_TASK_SIGNING_PUBLIC_KEYS`). It newly reserves five names against `spec.deployment.env`:
   `CREDENTIAL_PROXY_PROFILE_AUDIENCE`, `CREDENTIAL_PROXY_PROFILE_IDENTITIES`,
   `A2A_TASK_SIGNING_PUBLIC_KEYS`, `A2A_TASK_CREDENTIAL_MAX_LIFETIME` and
   `A2A_TASK_SIGNING_SEED_FILE`; `CREDENTIAL_PROXY_ALLOWED_CALLERS` was reserved already.
+  **Amended 12/4 (#8155):** the identity map is a file. The operator writes it to its
+  `<agent>-profile-identities` Secret, mounted on the broker and `kube-proxy`, and renders
+  `CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE` and the map's hash,
+  `CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256`, both newly reserved. The profile
+  ServiceAccounts are no longer on the broker's callers: the profile audience admits the map's
+  keys.
   **Amended 11/5 (#4471):** the operator renders the max lifetime, one value for the callout,
   the broker and the dispatcher. The broker's fence admits the profile namespace and
   the profile namespace's fence lets it out to the broker's credentialed port.
@@ -461,14 +467,15 @@ What the operator renders per profile, as built (amended 10/6):
     `capabilities`, which skip the managed list, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report
-    credential, which the broker refuses here), so it reaches no version-control verb at
-    all; and `submit-suggestion` deletes a spent branch with
+    credential, which the broker refuses here, or a repository-read one, below), so it reaches
+    no version-control verb unless its profile sets `spec.repositoryReads`; and `submit-suggestion` deletes a spent branch with
     `branch-delete`, so on a profile worker that one path is refused.
   - A report credential (no target, the `unattended` tier and a trigger; #5619) is refused on
     `/v1/exec` and the MCP relay before any of this runs.
   - A repository-read credential (no target, `repo_read`; #8290) is refused on every route but
     seven version-control read verbs, `/v1/exec` and the MCP relay included, before any of this
-    runs. Nothing mints it yet.
+    runs. The dispatcher mints it for a `read`-tier task naming no cluster of a profile that
+    sets `spec.repositoryReads`.
   - With a credential, every call is held to its target (`task_confinement.py`). Every
     `kubectl --context`, `--kubeconfig` and `kubeconfigContext` must name the target, and a
     call naming none gets the target, not the host cluster; `--cluster`, `--server`, `--user`
@@ -660,7 +667,9 @@ records there and the rule stops a routed worker's task; an unrouted worker's `k
 the broker's, under its two rules.
 
 **Evicted.** Node drains, spot preemptions, and GKE upgrades deliver `SIGTERM` with a
-grace period, and the adapter MUST trap it: flush the pending output buffer, publish
+grace period (a dispatch Job's pod is held by a PodDisruptionBudget against voluntary
+evictions, a scale-down or a drain, for its one task, #8135; a spot preemption still reaches
+it), and the adapter MUST trap it: flush the pending output buffer, publish
 terminal `failed` with `reason: worker-evicted`, exit 143. That keeps an infrastructure
 eviction distinguishable from an agent crash in the audit trail and in the breaker's
 failure classes - the same infra-vs-agent distinction the kanban board's forgiveness
@@ -730,8 +739,8 @@ sweeps its own chat sessions the same way (the ratified 8/24 split - every task'
 supervisor is its janitor). The janitor's grant is publish on its own profiles'
 `…supervisor` subjects (the 9/9 split; before it, `…events`, which made every
 executor's subject two-writer) - subject-level, since NATS permissions cannot see the
-envelope `kind`; that a janitor emits only terminal `status-update` is a conformance
-assertion (payload spec 22), not a connect-time control. The grant is in the
+envelope `kind`; that a janitor emits only terminal `status-update` (the dispatcher's hold
+notice aside) is a conformance assertion (payload spec 22), not a connect-time control. The grant is in the
 identity-to-permissions map like every other. Replay distinguishes "the worker said
 failed" from "the janitor declared it dead" by which subject the terminal is on, and
 consumers check `from` for agreement with that subject rather than trusting it. Until
