@@ -33,7 +33,7 @@ type profileLister interface {
 // delegation would allow, never offer one it would refuse for these people.
 // approximate reports that branch, where an unknown set may be the
 // superset's overflow rather than the pod's (the primer drops turns to fit),
-// so the caller sends no list rather than an empty one.
+// so the list's caller sends no list rather than an empty one.
 func delegateAuthors(rec *SessionRecord, r TaskRequester) (authors []TaskRequester, unknown, approximate bool) {
 	var out []TaskRequester
 	add := func(a TaskRequester) {

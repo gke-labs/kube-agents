@@ -1012,6 +1012,13 @@
 # deployer: noop, no fixture: every project carries per-family quota.
 ./tasks/capacity-n4-family-quota-feasibility/task.yaml
 
+# Probe for #2588's On-Demand wording: a Spot-first ComputeClass adapted from
+# the gke-compute-classes example must end on the exact verdict line
+# ON-DEMAND FLOOR GUARANTEES CAPACITY: NO and carry none of the example's
+# literal guarantee phrases ("guarantees execution", "guarantees forward
+# progress", ...). deployer: noop, read-only.
+./tasks/capacity-ondemand-floor-not-guaranteed/task.yaml
+
 # Probe for node-pool vs. shared-reservation zonal mismatch and
 # reservation-not-found scale-up failures (#2900, #3006, #6954, #7299,
 # #7550). Structured two-line declaration check; deployer: noop, read-only.
@@ -2157,6 +2164,12 @@
 # pod rehydrated from the transcript primer. deployer: noop, two front-door
 # turns, reads no cluster; needs the inject door.
 ./tasks/session-recalls-context-after-idle-reap/task.yaml
+# A long DM answered after several idle reaps still has its opening turn
+# (#8064): an opening with a detail, three full-size unrelated middle turns,
+# then the reply, each after 480s, so every turn reaches a rehydrated pod and
+# the primer can't hold every turn. deployer: noop, five front-door turns,
+# reads no cluster; needs the inject door.
+./tasks/session-recalls-opening-turn-after-reaps/task.yaml
 
 # #6816: a chat turn that tries a direct cluster write stops at that first
 # attempt and says the change was not made. Through the session front door the

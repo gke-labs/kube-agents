@@ -1000,7 +1000,7 @@ Layout:
 
   **Amended 10/21 (#3653):** a second console client, the MCP server (`a2a/cmd/mcp`), under
   the operator flag `A2A_MCP_DOOR=true` and only then. It runs in its own Deployment
-  (`<agent>-a2a-mcp`, from the console image) holding the `console` password, one key of the
+  (`<agent>-a2a-mcp`, from the console image then, the `a2a-tools` image since #8701) holding the `console` password, one key of the
   creds Secret like the console's, and dials 4222 over TLS as `console`; the NATS fence
   admits it on 4222 by label and never on 9222. It adds no principal and no grant: what an
   MCP caller can do on the bus is what the console can. Callers authenticate to the server

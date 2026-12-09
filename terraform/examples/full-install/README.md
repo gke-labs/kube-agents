@@ -1098,8 +1098,9 @@ each listed project (`roles/owner` carries them). The installer's front doors
 probe the first in each `SCOPE_PROJECTS` entry the sinks will cover before an apply
 and refuse naming
 the project ([`scripts/installer/README.md`](../../../scripts/installer/README.md));
-a hand-driven apply, and a selector's members on any route, have no probe: a number it cannot read fails the plan,
-which reads every number outside the module's `depends_on`, and an agent or grant it cannot make stops the apply with
+a hand-driven apply, and a selector's members on any route, have no probe: a number it cannot read fails the plan, or the apply at
+that read when the plan deferred it (a first install, or any apply that
+enables an API), and an agent or grant it cannot make stops the apply with
 the host's trio untouched and every source sink held back until the next
 apply, as
 [the module's README](../../modules/drift-pubsub/README.md#exporting-the-scopes-other-projects)
