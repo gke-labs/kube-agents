@@ -15,7 +15,14 @@ row, and then the findings under the `--group-by` keys.
 `--version`, `--project`, `--location` and `--repository` are required unless
 `--from-json` is given. The image list is `REQUIRED_RELEASE_IMAGES` of
 `scripts/release/common.sh`, of this checkout or of `--release-commit`;
-`--image` names the images instead.
+`--image` names the images instead. The checkout's list can name an image a
+release older than the checkout does not have; that image is `not published`,
+and `--release-commit` with the release's tag or commit reads the list the
+release had. `--release-commit` goes with neither `--image` nor `--from-json`.
+
+It needs `crane` with credentials for the registry host (for Artifact Registry,
+`gcloud auth configure-docker HOST` gives them), a `gcloud` credential that may
+read the repository and its occurrences, and `git` for `--release-commit`.
 
 A finding is one vulnerability in one version of one package of one image. The
 platforms of an image that carry it are kept on the finding, so the same
@@ -23,18 +30,23 @@ finding in two platforms counts once. Its `severity` is the effective severity,
 the distribution's own rating where it has one, which is what the filters, the
 groups and the table count; `note_severity` is the rating of the vulnerability
 note, often higher. `--min-severity` keeps the findings with no severity
-(UNSPECIFIED): an unrated finding is not a low one.
+(UNSPECIFIED): an unrated finding is not a low one. With `--severity` too,
+`--severity` wins: only the severities it names are kept, UNSPECIFIED among
+them only when it names it.
 
 An image with no scan result is not an image with zero findings. Each platform
 has a state: `scanned`, `pending`, `failed`, `unsupported` or `not scanned`
 (Artifact Analysis has no record of it, or gives a status this script does not
 know). An image the registry does not hold at the tag is `not published`. The
 table and the CSV count the findings of `scanned` platforms only. An image with
-no scanned platform shows `-`, not `0`. An image with some platforms scanned is
-`partial`: its counts cover the scanned platforms. Both are named under the
-table and on stderr. `(stale)` after a state means Artifact Analysis stopped
-updating the image's findings (it does so for an image nobody pulled for 30
-days); they are as old as `last_scan`, which the JSON holds for each platform.
+no scanned platform shows `-`, not `0`. An image with some platforms scanned
+and some not is `partial`: its counts, and the severity, fix and platforms of
+each of its findings, cover the scanned platforms only. Both are named under
+the table and on stderr. `(stale)` after a state means Artifact Analysis
+stopped updating the image's findings (it does so for an image nobody pulled
+for 30 days); they are as old as `last_scan`, which the JSON holds for each
+platform. `(analysis errors)` after `scanned` means the scan finished and
+reported errors, so its findings may be incomplete; stderr names the image.
 
 Formats: `table`; `csv`, one row per counted finding the filters keep, with no
 scan state; `json`, everything the script read (every image, platform, state
@@ -47,9 +59,10 @@ It reads only: the registry through `crane`, the API with the access token
 
 Exit codes: 0 with a report, also when an image has no scan result. 1 with no
 report for a missing required argument, an image list that cannot be read (a
-failed `git show` included), an unreadable `--from-json` file, a registry,
-credential or API error, or a registry that holds none of the images. 2 when
-the argument parser refuses an argument.
+failed `git show` included), a `--from-json` file that cannot be read or is
+not a report of this script, an `--image` name the `--from-json` report does
+not hold, a registry, credential or API error, or a registry that holds none
+of the images. 2 when the argument parser refuses an argument.
 
 Standard library only, beside the `crane`, `gcloud` and `git` commands.
 """
@@ -58,6 +71,7 @@ import argparse
 import collections
 import concurrent.futures
 import csv
+import http.client
 import io
 import json
 import pathlib
@@ -81,6 +95,12 @@ IMAGE_LIST_ENTRY_RE = re.compile(r'^\s*"([^"\s]+)"\s*$', re.MULTILINE)
 # directory, and `--end-of-options` so a value that starts with `-` is a
 # revision and not an option.
 GIT_SHOW_COMMAND = ("git", "-C", str(REPOSITORY_ROOT), "show", "--end-of-options")
+
+# How text is read and written, what an undecodable byte of an error body
+# becomes, and the indent of the JSON report.
+ENCODING = "utf-8"
+DECODE_ERRORS = "replace"
+JSON_INDENT = 2
 
 # The commands this script runs, and how long one may take.
 CRANE_MANIFEST_COMMAND = ("crane", "manifest")
@@ -110,6 +130,16 @@ TOKEN_HEADER = "Authorization"
 BEARER_FORMAT = "Bearer {token}"
 # How many platforms are read at once.
 FETCH_WORKERS = 8
+
+# The fields of a manifest and of an API response this script reads in more
+# than one place.
+MANIFEST_ENTRIES = "manifests"
+MANIFEST_OS = "os"
+MANIFEST_ARCHITECTURE = "architecture"
+API_OCCURRENCES = "occurrences"
+API_NEXT_PAGE_TOKEN = "nextPageToken"
+API_EFFECTIVE_SEVERITY = "effectiveSeverity"
+API_FULL_NAME = "fullName"
 
 # An index entry that is not an image: the build attestation of a platform.
 UNKNOWN_PLATFORM_PART = "unknown"
@@ -147,8 +177,20 @@ ANALYSIS_STATUS_STATES = {
 # its findings are then as old as `last_scan`.
 CONTINUOUS_ANALYSIS_INACTIVE = "INACTIVE"
 STALE_SUFFIX = " (stale)"
-# Before the platform states of an image only some platforms of which are scanned.
+# A finished scan whose discovery occurrence lists `analysisError` entries. The
+# API reference describes the field; no image this script was run against had
+# one, so what a real one means for the findings is not verified. The scan
+# stays `scanned` and is marked, and stderr says its counts may be incomplete.
+ERROR_SUFFIX = " (analysis errors)"
+# Before the platform states of an image with scanned and unscanned platforms.
 PARTIAL_PREFIX = "partial: "
+PLATFORM_STATES = (
+    STATE_SCANNED,
+    STATE_PENDING,
+    STATE_FAILED,
+    STATE_UNSUPPORTED,
+    STATE_NOT_SCANNED,
+)
 
 # The keys of the report `--format json` writes: the report, an image, a
 # platform of an image.
@@ -157,12 +199,19 @@ KEY_REGISTRY = "registry"
 KEY_IMAGES = "images"
 KEY_FINDINGS = "findings"
 KEY_FILTERS = "filters"
+# Where the image list of the report came from; only the checkout's can name
+# an image the release never had.
+KEY_IMAGE_LIST = "image_list"
+IMAGE_LIST_CHECKOUT = "checkout"
+IMAGE_LIST_COMMIT = "release-commit"
+IMAGE_LIST_ARGUMENT = "image-argument"
 KEY_PUBLISHED = "published"
 KEY_PLATFORM = "platform"
 KEY_DIGEST = "digest"
 KEY_STATE = "state"
 KEY_LAST_SCAN = "last_scan"
 KEY_STALE = "stale"
+KEY_ANALYSIS_ERROR = "analysis_error"
 # The keys of a finding, which are also the CSV columns.
 FIELD_IMAGE = "image"
 FIELD_CVE = "cve"
@@ -267,7 +316,7 @@ def run_command(command):
             timeout=COMMAND_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as error:
         raise ScanReportError(f"cannot run {command[0]}: {error}") from error
     return done.returncode, done.stdout, done.stderr
 
@@ -289,8 +338,8 @@ def release_images(release_commit, run):
     else:
         path = REPOSITORY_ROOT / IMAGE_LIST_REPOSITORY_PATH
         try:
-            text = path.read_text(encoding="utf-8")
-        except OSError as error:
+            text = path.read_text(encoding=ENCODING)
+        except (OSError, UnicodeDecodeError) as error:
             raise ScanReportError(f"cannot read {path}: {error}") from error
     return parse_image_list(text)
 
@@ -311,28 +360,43 @@ def resolve_platforms(repository, version, run):
             return None
         raise ScanReportError(f"cannot read the manifest of {reference}: {err.strip()}")
     manifest = _parse_json(out, f"the manifest of {reference}")
-    if "manifests" not in manifest:
-        digest = _checked(run, (*CRANE_DIGEST_COMMAND, reference)).strip()
-        config = _parse_json(
-            _checked(run, (*CRANE_CONFIG_COMMAND, reference)),
-            f"the config of {reference}",
-        )
-        return [(_platform_name(config), digest)]
-    platforms = []
-    for entry in manifest["manifests"]:
-        platform = entry.get("platform") or {}
-        if ATTESTATION_ANNOTATION in (entry.get("annotations") or {}):
-            continue
-        if UNKNOWN_PLATFORM_PART in (platform.get("os"), platform.get("architecture")):
-            continue
-        platforms.append((_platform_name(platform), entry["digest"]))
+    try:
+        if MANIFEST_ENTRIES not in manifest:
+            digest = _checked(run, (*CRANE_DIGEST_COMMAND, reference)).strip()
+            config = _parse_json(
+                _checked(run, (*CRANE_CONFIG_COMMAND, reference)),
+                f"the config of {reference}",
+            )
+            return [(_platform_name(config), digest)]
+        platforms = _index_platforms(manifest)
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ScanReportError(
+            f"the manifest of {reference} is not one this script can read: {error!r}"
+        ) from error
     if not platforms:
         raise ScanReportError(f"the index of {reference} lists no platform image")
     return platforms
 
 
+def _index_platforms(index):
+    platforms = []
+    for entry in index[MANIFEST_ENTRIES]:
+        platform = entry.get("platform") or {}
+        if ATTESTATION_ANNOTATION in (entry.get("annotations") or {}):
+            continue
+        named = (platform.get(MANIFEST_OS), platform.get(MANIFEST_ARCHITECTURE))
+        if UNKNOWN_PLATFORM_PART in named:
+            continue
+        platforms.append((_platform_name(platform), entry["digest"]))
+    return platforms
+
+
 def _platform_name(platform):
-    parts = [platform.get("os"), platform.get("architecture"), platform.get("variant")]
+    parts = [
+        platform.get(MANIFEST_OS),
+        platform.get(MANIFEST_ARCHITECTURE),
+        platform.get("variant"),
+    ]
     return PATH_SEPARATOR.join(part for part in parts if part) or UNKNOWN_PLATFORM_PART
 
 
@@ -343,13 +407,13 @@ def http_get_json(url, token):
     )
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-            body = response.read().decode("utf-8")
+            body = response.read()
     except urllib.error.HTTPError as error:
-        detail = error.read().decode("utf-8", errors="replace").strip()
+        detail = error.read().decode(ENCODING, errors=DECODE_ERRORS).strip()
         raise ScanReportError(
             f"the Container Analysis API answered {error.code}: {detail}"
         ) from error
-    except (urllib.error.URLError, OSError) as error:
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
         raise ScanReportError(
             f"cannot reach the Container Analysis API: {error}"
         ) from error
@@ -370,22 +434,33 @@ def list_occurrences(project, location, kind, resource, fetch):
             raise ScanReportError(
                 "the Container Analysis API response is not an object"
             )
-        occurrences.extend(page.get("occurrences") or [])
-        if not page.get("nextPageToken"):
+        found = page.get(API_OCCURRENCES) or []
+        if not isinstance(found, list) or not all(isinstance(o, dict) for o in found):
+            raise ScanReportError(
+                "the Container Analysis API response lists no occurrence objects"
+            )
+        occurrences.extend(found)
+        if not page.get(API_NEXT_PAGE_TOKEN):
             return occurrences
-        query["pageToken"] = page["nextPageToken"]
+        query["pageToken"] = page[API_NEXT_PAGE_TOKEN]
 
 
 def platform_state(discoveries):
-    """The state, last scan time and staleness the discovery occurrences of a platform give."""
-    if not discoveries:
-        return STATE_NOT_SCANNED, "", False
-    newest = max(discoveries, key=lambda occurrence: occurrence.get("updateTime", ""))
-    discovery = newest.get("discovery") or {}
-    status = discovery.get("analysisStatus", "")
-    state = ANALYSIS_STATUS_STATES.get(status, STATE_NOT_SCANNED)
-    stale = discovery.get("continuousAnalysis") == CONTINUOUS_ANALYSIS_INACTIVE
-    return state, discovery.get("lastScanTime", ""), stale
+    """What the discovery occurrences of a platform say of its scan, as the platform's keys."""
+    discovery = {}
+    if discoveries:
+        newest = max(discoveries, key=lambda found: found.get("updateTime", ""))
+        discovery = newest.get("discovery") or {}
+    state = ANALYSIS_STATUS_STATES.get(
+        discovery.get("analysisStatus"), STATE_NOT_SCANNED
+    )
+    return {
+        KEY_STATE: state,
+        KEY_LAST_SCAN: discovery.get("lastScanTime", ""),
+        KEY_STALE: discovery.get("continuousAnalysis") == CONTINUOUS_ANALYSIS_INACTIVE,
+        KEY_ANALYSIS_ERROR: state == STATE_SCANNED
+        and bool(discovery.get("analysisError")),
+    }
 
 
 def _rated(value):
@@ -398,15 +473,15 @@ def occurrence_findings(image, platform, occurrence):
     vulnerability = occurrence.get("vulnerability") or {}
     cve = occurrence.get("noteName", "").rsplit(PATH_SEPARATOR, 1)[-1]
     note_severity = _rated(vulnerability.get("severity"))
-    occurrence_severity = _rated(vulnerability.get("effectiveSeverity"))
+    occurrence_severity = _rated(vulnerability.get(API_EFFECTIVE_SEVERITY))
     findings = []
     for issue in vulnerability.get("packageIssue") or []:
         fixed = issue.get("fixedVersion") or {}
-        fixed_version = fixed.get("fullName", "")
+        fixed_version = fixed.get(API_FULL_NAME, "")
         if fixed.get("kind") == FIXED_VERSION_KIND_NONE:
             fixed_version = ""
         severity = (
-            _rated(issue.get("effectiveSeverity"))
+            _rated(issue.get(API_EFFECTIVE_SEVERITY))
             or occurrence_severity
             or note_severity
             or SEVERITY_UNSPECIFIED
@@ -420,7 +495,9 @@ def occurrence_findings(image, platform, occurrence):
                 FIELD_CVSS: vulnerability.get("cvssScore"),
                 FIELD_FIX: FIX_YES if fixed_version else FIX_NO,
                 FIELD_PACKAGE: issue.get("affectedPackage", ""),
-                FIELD_VERSION: (issue.get("affectedVersion") or {}).get("fullName", ""),
+                FIELD_VERSION: (issue.get("affectedVersion") or {}).get(
+                    API_FULL_NAME, ""
+                ),
                 FIELD_FIXED_VERSION: fixed_version,
                 FIELD_PACKAGE_TYPE: issue.get("packageType", ""),
                 FIELD_PLATFORMS: [platform],
@@ -430,7 +507,10 @@ def occurrence_findings(image, platform, occurrence):
 
 
 def merge_findings(findings):
-    """Joins the copies of a finding that differ only in platform; the worst severity wins."""
+    """Joins the copies of a finding that differ only in platform.
+
+    The worst of each severity, the highest score and a fixed version win.
+    """
     merged = {}
     for finding in findings:
         identity = tuple(finding[field] for field in FINDING_IDENTITY)
@@ -442,8 +522,15 @@ def merge_findings(findings):
         kept[FIELD_PLATFORMS] = sorted(
             set(kept[FIELD_PLATFORMS]) | set(finding[FIELD_PLATFORMS])
         )
-        if _rank(finding[FIELD_SEVERITY]) < _rank(kept[FIELD_SEVERITY]):
-            kept[FIELD_SEVERITY] = finding[FIELD_SEVERITY]
+        for field in (FIELD_SEVERITY, FIELD_NOTE_SEVERITY):
+            if _rank(finding[field]) < _rank(kept[field]):
+                kept[field] = finding[field]
+        scores = [
+            score
+            for score in (kept[FIELD_CVSS], finding[FIELD_CVSS])
+            if isinstance(score, (int, float))
+        ]
+        kept[FIELD_CVSS] = max(scores, default=None)
         if finding[FIELD_FIX] == FIX_YES and kept[FIELD_FIX] == FIX_NO:
             kept[FIELD_FIX] = FIX_YES
             kept[FIELD_FIXED_VERSION] = finding[FIELD_FIXED_VERSION]
@@ -464,8 +551,13 @@ def _finding_order(finding):
     )
 
 
-def collect(args, images, run, fetch):
-    """Reads the registry and the API; returns the report data."""
+def collect(args, images, image_list, run, fetch):
+    """Reads the registry and the API; returns the report data.
+
+    The copies of a finding are joined over an image's scanned platforms, and
+    apart from them over its other platforms, so a finding the report counts
+    takes nothing from a platform with no finished scan.
+    """
     host = REGISTRY_HOST_FORMAT.format(location=args.location)
     registry = f"{host}/{args.project}/{args.repository}"
     image_records = []
@@ -494,42 +586,87 @@ def collect(args, images, run, fetch):
         discoveries = list_occurrences(
             args.project, args.location, KIND_DISCOVERY, resource, fetch
         )
-        entry[KEY_STATE], entry[KEY_LAST_SCAN], entry[KEY_STALE] = platform_state(
-            discoveries
-        )
-        found = []
-        for occurrence in list_occurrences(
+        vulnerabilities = list_occurrences(
             args.project, args.location, KIND_VULNERABILITY, resource, fetch
-        ):
-            found.extend(occurrence_findings(image, entry[KEY_PLATFORM], occurrence))
-        return found
+        )
+        try:
+            entry.update(platform_state(discoveries))
+            found = []
+            for occurrence in vulnerabilities:
+                found.extend(
+                    occurrence_findings(image, entry[KEY_PLATFORM], occurrence)
+                )
+        except (AttributeError, KeyError, TypeError) as error:
+            raise ScanReportError(
+                "the Container Analysis API response for"
+                f" {resource} is not one this script can read: {error!r}"
+            ) from error
+        return entry[KEY_STATE] == STATE_SCANNED, found
 
-    findings = []
+    counted, uncounted = [], []
     with concurrent.futures.ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
-        for found in pool.map(read, jobs):
-            findings.extend(found)
+        for is_scanned, found in pool.map(read, jobs):
+            (counted if is_scanned else uncounted).extend(found)
+    findings = merge_findings(counted) + merge_findings(uncounted)
     return {
         KEY_VERSION: args.version,
         KEY_REGISTRY: registry,
+        KEY_IMAGE_LIST: image_list,
         KEY_IMAGES: image_records,
-        KEY_FINDINGS: merge_findings(findings),
+        KEY_FINDINGS: sorted(findings, key=_finding_order),
     }
 
 
 def load_report(path):
     """A report `--format json` wrote."""
     try:
-        text = pathlib.Path(path).read_text(encoding="utf-8")
-    except OSError as error:
+        text = pathlib.Path(path).read_text(encoding=ENCODING)
+    except (OSError, UnicodeDecodeError) as error:
         raise ScanReportError(f"cannot read {path}: {error}") from error
     data = _parse_json(text, path)
-    if (
-        not isinstance(data, dict)
-        or not isinstance(data.get(KEY_IMAGES), list)
-        or not isinstance(data.get(KEY_FINDINGS), list)
-    ):
-        raise ScanReportError(f"{path} is not a report this script wrote")
-    return data
+    try:
+        _check_report(data)
+    except KeyError as error:
+        problem = f"it has no {error}"
+    except (AttributeError, TypeError, ValueError) as error:
+        problem = str(error)
+    else:
+        return data
+    raise ScanReportError(f"{path} is not a report this script wrote: {problem}")
+
+
+def _check_report(data):
+    """Raises on a report the renderers would fail on or miscount."""
+    if not isinstance(data, dict):
+        raise ValueError("it is not an object")
+    for key in (KEY_VERSION, KEY_REGISTRY):
+        if not isinstance(data[key], str):
+            raise ValueError(f"{key} is not a string")
+    for key in (KEY_IMAGES, KEY_FINDINGS):
+        if not isinstance(data[key], list):
+            raise ValueError(f"{key} is not a list")
+    for record in data[KEY_IMAGES]:
+        image = record[FIELD_IMAGE]
+        if not isinstance(image, str) or not isinstance(record[KEY_PUBLISHED], bool):
+            raise ValueError("an image has no name or no published flag")
+        for entry in record[FIELD_PLATFORMS]:
+            if not isinstance(entry[KEY_PLATFORM], str):
+                raise ValueError(f"a platform of {image} has no name")
+            if entry[KEY_STATE] not in PLATFORM_STATES:
+                raise ValueError(f"{entry[KEY_STATE]!r} of {image} is not a state")
+    for finding in data[KEY_FINDINGS]:
+        for field in FINDING_FIELDS:
+            if field == FIELD_PLATFORMS:
+                if not isinstance(finding[field], list) or not all(
+                    isinstance(platform, str) for platform in finding[field]
+                ):
+                    raise ValueError("the platforms of a finding are not names")
+            elif field != FIELD_CVSS and not isinstance(finding[field], str):
+                raise ValueError(f"the {field} of a finding is not a string")
+        if finding[FIELD_SEVERITY] not in SEVERITIES:
+            raise ValueError(f"{finding[FIELD_SEVERITY]!r} is not a severity")
+        if finding[FIELD_FIX] not in (FIX_YES, FIX_NO):
+            raise ValueError(f"{finding[FIELD_FIX]!r} is not {FIX_YES} or {FIX_NO}")
 
 
 def scanned_platforms(record):
@@ -564,7 +701,10 @@ def counted_findings(report):
 
 
 def filter_findings(findings, filters):
-    """The findings the filters keep. `--min-severity` keeps the unrated ones."""
+    """The findings the filters keep.
+
+    `--min-severity` keeps the unrated ones, unless `--severity` leaves them out.
+    """
     severities = set(filters[FIELD_SEVERITY] or SEVERITIES)
     minimum = filters[ARGUMENT_MIN_SEVERITY]
     if minimum:
@@ -593,7 +733,9 @@ def describe_filters(filters):
             continue
         if isinstance(value, list):
             value = LIST_SEPARATOR.join(value)
-        note = MIN_SEVERITY_NOTE if name == ARGUMENT_MIN_SEVERITY else ""
+        note = ""
+        if name == ARGUMENT_MIN_SEVERITY and not filters[FIELD_SEVERITY]:
+            note = MIN_SEVERITY_NOTE
         words.append(f"{name.replace('_', '-')}={value}{note}")
     return COLUMN_GAP.join(words)
 
@@ -605,6 +747,7 @@ def image_state(record):
     states = {
         entry[KEY_PLATFORM]: entry[KEY_STATE]
         + (STALE_SUFFIX if entry.get(KEY_STALE) else "")
+        + (ERROR_SUFFIX if entry.get(KEY_ANALYSIS_ERROR) else "")
         for entry in record[FIELD_PLATFORMS]
     }
     if len(set(states.values())) == 1:
@@ -612,7 +755,8 @@ def image_state(record):
     each = NAME_SEPARATOR.join(
         f"{platform}: {state}" for platform, state in sorted(states.items())
     )
-    return (PARTIAL_PREFIX if scanned_platforms(record) else "") + each
+    partial = scanned_platforms(record) and unscanned_platforms(record)
+    return (PARTIAL_PREFIX if partial else "") + each
 
 
 def _table(rows):
@@ -644,12 +788,14 @@ def render_image_table(images, findings):
     ]
     totals = collections.Counter()
     fixable_total = 0
+    blank = [NO_COUNT] * (len(SEVERITIES) + 2)
+    any_result = False
     for record in sorted(images, key=lambda record: record[FIELD_IMAGE]):
         image = record[FIELD_IMAGE]
         if not scanned_platforms(record):
-            blank = [NO_COUNT] * (len(SEVERITIES) + 2)
             rows.append((image, image_state(record), *blank))
             continue
+        any_result = True
         by_severity = [counts[image][severity] for severity in SEVERITIES]
         rows.append(
             (image, image_state(record), *by_severity, sum(by_severity), fixable[image])
@@ -657,9 +803,12 @@ def render_image_table(images, findings):
         totals.update(counts[image])
         fixable_total += fixable[image]
     severity_totals = [totals[severity] for severity in SEVERITIES]
-    rows.append(
-        (HEADING_TOTAL, "", *severity_totals, sum(severity_totals), fixable_total)
-    )
+    if any_result:
+        rows.append(
+            (HEADING_TOTAL, "", *severity_totals, sum(severity_totals), fixable_total)
+        )
+    else:
+        rows.append((HEADING_TOTAL, "", *blank))
     return _table(rows)
 
 
@@ -736,7 +885,7 @@ def render_table(report, images, findings, filters, group_by):
 
 def render_json(report, filters):
     """Everything read, filtered or not, with the filters of this run."""
-    return json.dumps({**report, KEY_FILTERS: filters}, indent=2) + "\n"
+    return json.dumps({**report, KEY_FILTERS: filters}, indent=JSON_INDENT) + "\n"
 
 
 def render_csv(findings):
@@ -783,7 +932,8 @@ def build_parser():
     )
     parser.add_argument(
         "--release-commit",
-        help="read the release image list from this commit, not the checkout",
+        help="read the release image list from this commit or tag, not the"
+        " checkout; not with --image or --from-json",
     )
     parser.add_argument(
         "--from-json",
@@ -798,14 +948,17 @@ def build_parser():
     parser.add_argument(
         "--severity",
         type=_list_argument(SEVERITIES, str.upper),
-        help=f"only these effective severities, comma-separated, from: {severities}",
+        help=f"only these effective severities, comma-separated, from: {severities};"
+        " with --min-severity too, this one decides whether"
+        f" {SEVERITY_UNSPECIFIED} is kept",
     )
     parser.add_argument(
         "--min-severity",
         type=str.upper,
         choices=SEVERITIES,
         help="only this effective severity and worse; findings with no severity"
-        f" ({SEVERITY_UNSPECIFIED}) are kept too",
+        f" ({SEVERITY_UNSPECIFIED}) are kept too, unless --severity leaves"
+        " them out",
     )
     parser.add_argument(
         "--fix",
@@ -847,7 +1000,11 @@ def build_report(args, run=run_command, fetch=None):
         raise ScanReportError(
             "missing " + NAME_SEPARATOR.join(f"--{name}" for name in missing)
         )
-    images = args.image or release_images(args.release_commit, run)
+    if args.image:
+        images, image_list = args.image, IMAGE_LIST_ARGUMENT
+    else:
+        images = release_images(args.release_commit, run)
+        image_list = IMAGE_LIST_COMMIT if args.release_commit else IMAGE_LIST_CHECKOUT
     if fetch is None:
         token = _checked(run, ACCESS_TOKEN_COMMAND).strip()
         if not token:
@@ -856,7 +1013,7 @@ def build_report(args, run=run_command, fetch=None):
         def fetch(url):
             return http_get_json(url, token)
 
-    return collect(args, images, run, fetch)
+    return collect(args, images, image_list, run, fetch)
 
 
 def main(argv=None, run=run_command, fetch=None):
@@ -864,8 +1021,16 @@ def main(argv=None, run=run_command, fetch=None):
     args = parser.parse_args(argv)
     if args.group_by and args.format != FORMAT_TABLE:
         parser.error(f"--group-by is for --format {FORMAT_TABLE} only")
+    if args.release_commit and (args.image or args.from_json):
+        parser.error("--release-commit goes with neither --image nor --from-json")
     try:
         report = build_report(args, run, fetch)
+        held = {record[FIELD_IMAGE] for record in report[KEY_IMAGES]}
+        unknown = [image for image in args.image or [] if image not in held]
+        if unknown:
+            raise ScanReportError(
+                f"the report holds no image named {NAME_SEPARATOR.join(unknown)}"
+            )
     except ScanReportError as error:
         print(f"{PROGRAM}: {error}", file=sys.stderr)
         return EXIT_ERROR
@@ -891,6 +1056,20 @@ def main(argv=None, run=run_command, fetch=None):
         )
     for words in partial:
         print(f"{PROGRAM}: partly scanned: {words}", file=sys.stderr)
+    for record in images:
+        if any(entry.get(KEY_ANALYSIS_ERROR) for entry in record[FIELD_PLATFORMS]):
+            print(
+                f"{PROGRAM}: {record[FIELD_IMAGE]}: the scan finished with analysis"
+                " errors; its findings may be incomplete",
+                file=sys.stderr,
+            )
+    unpublished = [record for record in images if not record[KEY_PUBLISHED]]
+    if unpublished and report.get(KEY_IMAGE_LIST) == IMAGE_LIST_CHECKOUT:
+        print(
+            f"{PROGRAM}: the image list is this checkout's; --release-commit with"
+            " the release's tag or commit reads the list the release had",
+            file=sys.stderr,
+        )
     return 0
 
 

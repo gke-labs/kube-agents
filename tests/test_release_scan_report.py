@@ -12,6 +12,7 @@ No test reads a registry or the API: `run` stands in for `crane`, `gcloud` and
 
 import contextlib
 import csv
+import http.client
 import importlib.util
 import io
 import json
@@ -152,11 +153,14 @@ class FakeWorld:
         self.page_size = page_size
         self.urls = []
         self.commands = []
+        self.commit_list = 'REQUIRED_RELEASE_IMAGES=(\n  "alpha"\n  "absent"\n)\n'
 
     def run(self, command):
         self.commands.append(command)
         if command[0] == "gcloud":
             return 0, "mock-token\n", ""
+        if command[0] == "git":
+            return 0, self.commit_list, ""
         image = command[-1].rsplit("/", 1)[-1].split(":")[0]
         answer = self.manifests.get(image)
         if answer is None:
@@ -592,7 +596,8 @@ class PlatformStateTest(unittest.TestCase):
         }
         for status, state in cases.items():
             with self.subTest(status=status):
-                self.assertEqual(report.platform_state([discovery(status)])[0], state)
+                got = report.platform_state([discovery(status)])
+                self.assertEqual(got["state"], state)
         means_scanned = sorted(
             status
             for status, state in report.ANALYSIS_STATUS_STATES.items()
@@ -601,7 +606,14 @@ class PlatformStateTest(unittest.TestCase):
         self.assertEqual(means_scanned, ["COMPLETE", "FINISHED_SUCCESS"])
 
     def test_no_discovery_is_not_scanned(self):
-        self.assertEqual(report.platform_state([]), ("not scanned", "", False))
+        expected = {
+            "state": "not scanned",
+            "last_scan": "",
+            "stale": False,
+            "analysis_error": False,
+        }
+        self.assertEqual(report.platform_state([]), expected)
+        self.assertEqual(report.platform_state([{"kind": "DISCOVERY"}]), expected)
 
     def test_newest_discovery_wins_and_inactive_is_stale(self):
         old = discovery("PENDING", update="2026-01-01T00:00:00Z")
@@ -610,9 +622,27 @@ class PlatformStateTest(unittest.TestCase):
         )
         for order in ([old, new], [new, old]):
             self.assertEqual(
-                report.platform_state(order), ("scanned", "2026-01-03T00:00:00Z", True)
+                report.platform_state(order),
+                {
+                    "state": "scanned",
+                    "last_scan": "2026-01-03T00:00:00Z",
+                    "stale": True,
+                    "analysis_error": False,
+                },
             )
-        self.assertFalse(report.platform_state([discovery()])[2])
+        self.assertFalse(report.platform_state([discovery()])["stale"])
+
+    def test_analysis_errors_of_a_finished_scan_are_marked(self):
+        with_errors = discovery()
+        with_errors["discovery"]["analysisError"] = [{"code": 13, "message": "mock"}]
+        self.assertTrue(report.platform_state([with_errors])["analysis_error"])
+        self.assertEqual(report.platform_state([with_errors])["state"], "scanned")
+        empty = discovery()
+        empty["discovery"]["analysisError"] = []
+        self.assertFalse(report.platform_state([empty])["analysis_error"])
+        failed = discovery("FINISHED_FAILED")
+        failed["discovery"]["analysisError"] = [{"code": 13}]
+        self.assertFalse(report.platform_state([failed])["analysis_error"])
 
 
 class FindingsTest(unittest.TestCase):
@@ -765,6 +795,24 @@ class FindingsTest(unittest.TestCase):
         )
         self.assertEqual(len(report.merge_findings(finding() + finding())), 1)
 
+    def test_merge_keeps_the_worst_note_severity_and_the_highest_score(self):
+        low = vulnerability("CVE-2000-1", "libmock", "1.0", "LOW", note_severity="LOW")
+        high = vulnerability(
+            "CVE-2000-1", "libmock", "1.0", "LOW", note_severity="HIGH"
+        )
+        high["vulnerability"]["cvssScore"] = 9.1
+        unscored = vulnerability("CVE-2000-1", "libmock", "1.0", "LOW")
+        del unscored["vulnerability"]["cvssScore"]
+        copies = [
+            findings_of("alpha", f"linux/{number}", occurrence)
+            for number, occurrence in enumerate((low, high, unscored))
+        ]
+        for order in (copies, copies[::-1]):
+            (finding,) = report.merge_findings(sum(order, []))
+            self.assertEqual((finding["note_severity"], finding["cvss"]), ("HIGH", 9.1))
+        (finding,) = report.merge_findings(copies[2] + copies[2])
+        self.assertIsNone(finding["cvss"])
+
     def test_merge_keeps_the_worst_severity_and_a_fix(self):
         low = findings_of(
             "alpha", "linux/amd64", vulnerability("CVE-2000-1", "libmock", "1.0", "LOW")
@@ -901,7 +949,7 @@ class ReportTest(unittest.TestCase):
                 self.assertEqual(
                     [(row["cve"], row["platforms"]) for row in csv_rows(rows)],
                     [
-                        ("CVE-2000-1", "linux/amd64 linux/arm64"),
+                        ("CVE-2000-1", "linux/amd64"),
                         ("CVE-2000-2", "linux/amd64"),
                     ],
                 )
@@ -1016,8 +1064,10 @@ class ReportTest(unittest.TestCase):
                 "state": "scanned",
                 "last_scan": "2026-01-02T00:00:00Z",
                 "stale": False,
+                "analysis_error": False,
             },
         )
+        self.assertEqual(data["image_list"], "image-argument")
         self.assertEqual(
             data["images"][-1],
             {"image": "absent", "published": False, "platforms": []},
@@ -1285,6 +1335,444 @@ class FailureTest(unittest.TestCase):
             self.assert_fails(
                 None, None, argv=["--from-json", str(path.with_name("absent.json"))]
             )
+
+
+class ReviewedEdgesTest(unittest.TestCase):
+    """Two images with findings, and the edges a final review named."""
+
+    def world(self):
+        manifests = {
+            "alpha": TWO_PLATFORM_INDEX,
+            "beta": index(platform_entry(AMD64, "amd64")),
+        }
+        occurrences = scanned(
+            "alpha",
+            [AMD64, ARM64],
+            {
+                AMD64: [vulnerability("CVE-2000-1", "libmock", "1.0", "LOW")],
+                ARM64: [
+                    vulnerability("CVE-2000-1", "libmock", "1.0", "HIGH", fixed="1.1"),
+                    vulnerability("CVE-2000-6", "mocktool", "2.0", "MEDIUM"),
+                ],
+            },
+        )
+        occurrences.update(
+            scanned(
+                "beta",
+                [AMD64],
+                {AMD64: [vulnerability("CVE-2000-7", "libmock", "1.0", "LOW")]},
+            )
+        )
+        return FakeWorld(manifests, occurrences)
+
+    BOTH = ("alpha", "beta")
+
+    def saved(self, world, images=BOTH):
+        _, out, _ = run_main(world, "--format", "json", images=images)
+        handle = tempfile.NamedTemporaryFile(
+            "w", suffix=".json", delete=False, encoding="utf-8"
+        )
+        with handle:
+            handle.write(out)
+        self.addCleanup(os.unlink, handle.name)
+        return handle.name
+
+    def test_stale_and_fresh_platforms_are_not_partial(self):
+        world = self.world()
+        world.occurrences[("DISCOVERY", "alpha", ARM64)] = [
+            discovery(continuous="INACTIVE")
+        ]
+        _, out, err = run_main(world)
+        self.assertIn("linux/amd64: scanned, linux/arm64: scanned (stale)", out)
+        self.assertNotIn("partial", out)
+        self.assertNotIn("Partly scanned", out)
+        self.assertEqual(table_rows(out)["TOTAL"][-2:], ["2", "1"])
+        self.assertEqual(err, "")
+
+    def test_image_filter_keeps_only_that_images_findings(self):
+        path = self.saved(self.world())
+        _, out, _ = call_main(["--from-json", path, "--format", "csv"])
+        self.assertEqual(
+            [(row["image"], row["cve"]) for row in csv_rows(out)],
+            [
+                ("alpha", "CVE-2000-1"),
+                ("alpha", "CVE-2000-6"),
+                ("beta", "CVE-2000-7"),
+            ],
+        )
+        _, out, _ = call_main(
+            ["--from-json", path, "--format", "csv", "--image", "beta"]
+        )
+        self.assertEqual(
+            [(row["image"], row["cve"]) for row in csv_rows(out)],
+            [("beta", "CVE-2000-7")],
+        )
+        _, out, _ = call_main(["--from-json", path, "--image", "beta"])
+        self.assertEqual(sorted(table_rows(out)), ["TOTAL", "beta"])
+        self.assertEqual(table_rows(out)["TOTAL"][-2:], ["1", "0"])
+
+    def test_image_the_report_does_not_hold_is_an_error(self):
+        path = self.saved(self.world())
+        for form in ("table", "csv", "json"):
+            with self.subTest(form=form):
+                code, out, err = call_main(
+                    [
+                        "--from-json",
+                        path,
+                        "--image",
+                        "beta,gamma,delta",
+                        "--format",
+                        form,
+                    ]
+                )
+                self.assertEqual((code, out), (1, ""))
+                self.assertEqual(
+                    err,
+                    "release_scan_report: the report holds no image named gamma, delta\n",
+                )
+
+    def test_total_row_has_no_count_when_no_shown_image_is_scanned(self):
+        world = self.world()
+        world.occurrences[("DISCOVERY", "beta", AMD64)] = [discovery("PENDING")]
+        _, out, _ = run_main(world, images=("beta", "absent"))
+        self.assertEqual(table_rows(out)["TOTAL"], ["TOTAL", *["-"] * 8])
+        _, out, _ = run_main(world, images=self.BOTH)
+        self.assertEqual(
+            table_rows(out)["TOTAL"], ["TOTAL", "0", "1", "1", "0", "0", "0", "2", "1"]
+        )
+
+    def test_partial_image_takes_severity_and_fix_from_scanned_platforms_only(self):
+        world = self.world()
+        world.occurrences[("DISCOVERY", "alpha", ARM64)] = [discovery("PENDING")]
+        _, out, _ = run_main(world, "--format", "csv")
+        self.assertEqual(
+            out.splitlines()[1:],
+            ["alpha,CVE-2000-1,LOW,LOW,7.5,no,libmock,1.0,,OS,linux/amd64"],
+        )
+        _, out, _ = run_main(world)
+        row = [line for line in out.splitlines() if line.startswith("alpha")][0]
+        self.assertEqual(row.split()[-8:], ["0", "0", "0", "1", "0", "0", "1", "0"])
+        _, out, _ = run_main(world, "--format", "json")
+        kept = [
+            (finding["cve"], finding["severity"], finding["fix"], finding["platforms"])
+            for finding in json.loads(out)["findings"]
+        ]
+        self.assertEqual(
+            kept,
+            [
+                ("CVE-2000-1", "HIGH", "yes", ["linux/arm64"]),
+                ("CVE-2000-6", "MEDIUM", "no", ["linux/arm64"]),
+                ("CVE-2000-1", "LOW", "no", ["linux/amd64"]),
+            ],
+        )
+        path = self.saved(world, images=("alpha",))
+        _, again, _ = call_main(["--from-json", path, "--format", "csv"])
+        self.assertEqual(cves(again), ["CVE-2000-1"])
+
+    def test_fully_scanned_image_merges_over_both_platforms(self):
+        _, out, _ = run_main(self.world(), "--format", "csv")
+        self.assertEqual(
+            out.splitlines()[1],
+            "alpha,CVE-2000-1,HIGH,HIGH,7.5,yes,libmock,1.0,1.1,OS,linux/amd64 linux/arm64",
+        )
+
+    def test_groups_are_ordered_by_severity_rank_not_by_name(self):
+        _, out, _ = run_main(
+            self.world(),
+            "--group-by",
+            "severity",
+            "--severity",
+            "medium,low,high",
+            images=self.BOTH,
+        )
+        headings = [
+            line.split()[0] for line in out.splitlines() if "findings in" in line
+        ]
+        self.assertEqual(headings, ["severity=HIGH", "severity=MEDIUM", "severity=LOW"])
+        _, out, _ = run_main(self.world(), "--format", "csv", images=("beta", "alpha"))
+        self.assertEqual(
+            [(row["image"], row["severity"]) for row in csv_rows(out)],
+            [("alpha", "HIGH"), ("alpha", "MEDIUM"), ("beta", "LOW")],
+        )
+
+    def test_filters_line_says_unrated_are_kept_only_when_they_are(self):
+        world = self.world()
+        world.occurrences[("VULNERABILITY", "beta", AMD64)] = [
+            vulnerability("CVE-2000-8", "libmock", "1.0", "SEVERITY_UNSPECIFIED")
+        ]
+        note = "(findings with no severity are kept)"
+        cases = [
+            (["--min-severity", "HIGH"], True, ["CVE-2000-1", "CVE-2000-8"]),
+            (
+                ["--min-severity", "HIGH", "--severity", "HIGH,LOW"],
+                False,
+                ["CVE-2000-1"],
+            ),
+            (
+                ["--min-severity", "HIGH", "--severity", "HIGH,UNSPECIFIED"],
+                False,
+                ["CVE-2000-1", "CVE-2000-8"],
+            ),
+        ]
+        for extra, noted, expected in cases:
+            with self.subTest(extra=extra):
+                _, out, _ = run_main(world, *extra, images=self.BOTH)
+                self.assertEqual(note in out.splitlines()[1], noted)
+                _, out, _ = run_main(world, "--format", "csv", *extra, images=self.BOTH)
+                self.assertEqual(cves(out), expected)
+
+    def test_analysis_errors_are_marked_and_warned(self):
+        world = self.world()
+        with_errors = discovery()
+        with_errors["discovery"]["analysisError"] = [{"code": 13, "message": "mock"}]
+        world.occurrences[("DISCOVERY", "beta", AMD64)] = [with_errors]
+        _, out, err = run_main(world, images=self.BOTH)
+        self.assertEqual(
+            table_rows(out)["beta"][:6],
+            ["beta", "scanned", "(analysis", "errors)", "0", "0"],
+        )
+        self.assertEqual(
+            err,
+            "release_scan_report: beta: the scan finished with analysis errors;"
+            " its findings may be incomplete\n",
+        )
+
+    def test_unpublished_image_of_the_checkouts_list_gets_a_hint(self):
+        names = parse_required_release_images(_COMMON_SH.read_text(encoding="utf-8"))
+        occurrences = {}
+        for name in names[1:]:
+            occurrences.update(scanned(name, [AMD64]))
+        world = FakeWorld(
+            {name: index(platform_entry(AMD64, "amd64")) for name in names[1:]},
+            occurrences,
+        )
+        hint = (
+            "release_scan_report: the image list is this checkout's; --release-commit"
+            " with the release's tag or commit reads the list the release had"
+        )
+        _, out, err = call_main(BASE_ARGS, world.run, world.fetch)
+        self.assertEqual(err.splitlines()[-1], hint)
+        self.assertEqual(err.count(hint), 1)
+        path = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "r.json"
+        _, saved, _ = call_main(
+            [*BASE_ARGS, "--format", "json"], world.run, world.fetch
+        )
+        path.write_text(saved, encoding="utf-8")
+        self.assertEqual(json.loads(saved)["image_list"], "checkout")
+        _, _, err = call_main(["--from-json", str(path)])
+        self.assertEqual(err.splitlines()[-1], hint)
+        _, _, err = call_main(["--from-json", str(path), "--image", names[1]])
+        self.assertEqual(err, "")
+
+        world = self.world()
+        _, _, err = run_main(world, images=("alpha", "absent"))
+        self.assertNotIn("--release-commit", err)
+        argv = [*BASE_ARGS, "--release-commit", "1.2.3", "--format", "json"]
+        code, saved, err = call_main(argv, world.run, world.fetch)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(saved)["image_list"], "release-commit")
+        self.assertEqual(
+            [record["image"] for record in json.loads(saved)["images"]],
+            ["alpha", "absent"],
+        )
+        self.assertIn("absent has no scan result: not published", err)
+        self.assertNotIn("this checkout's", err)
+
+    def test_release_commit_with_image_or_from_json_is_refused(self):
+        world = self.world()
+        for extra in (["--image", "alpha"], ["--from-json", "report.json"]):
+            with self.subTest(extra=extra), self.assertRaises(SystemExit) as raised:
+                call_main(
+                    [*BASE_ARGS, "--release-commit", "1.2.3", *extra],
+                    world.run,
+                    world.fetch,
+                )
+            self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(world.commands, [])
+
+
+class MalformedInputTest(unittest.TestCase):
+    """Input the script did not write or expect ends in its own one-line error."""
+
+    def assert_one_line_error(self, argv, run=None, fetch=None):
+        code, out, err = call_main(argv, run, fetch)
+        self.assertEqual((code, out), (1, ""))
+        self.assertTrue(err.startswith("release_scan_report: "), err)
+        self.assertEqual(err.count("\n"), 1, err)
+        return err
+
+    def good_report(self):
+        world = FakeWorld(
+            {"alpha": index(platform_entry(AMD64, "amd64"))},
+            scanned(
+                "alpha",
+                [AMD64],
+                {AMD64: [vulnerability("CVE-2000-1", "libmock", "1.0")]},
+            ),
+        )
+        _, out, _ = run_main(world, "--format", "json")
+        return json.loads(out)
+
+    def test_report_files_that_are_not_reports(self):
+        def without(key):
+            def change(data):
+                del data[key]
+
+            return change
+
+        def platform_without_state(data):
+            del data["images"][0]["platforms"][0]["state"]
+
+        def unknown_state(data):
+            data["images"][0]["platforms"][0]["state"] = "finished"
+
+        def unknown_severity(data):
+            data["findings"][0]["severity"] = "SEVERE"
+
+        def unknown_fix(data):
+            data["findings"][0]["fix"] = "maybe"
+
+        def finding_without_image(data):
+            del data["findings"][0]["image"]
+
+        def platforms_as_text(data):
+            data["findings"][0]["platforms"] = "linux/amd64"
+
+        def image_as_text(data):
+            data["images"][0] = "alpha"
+
+        def images_as_object(data):
+            data["images"] = {"alpha": {}}
+
+        changes = {
+            "'version'": without("version"),
+            "'registry'": without("registry"),
+            "'findings'": without("findings"),
+            "'state'": platform_without_state,
+            "'finished' of alpha is not a state": unknown_state,
+            "'SEVERE' is not a severity": unknown_severity,
+            "'maybe' is not yes or no": unknown_fix,
+            "'image'": finding_without_image,
+            "platforms of a finding are not names": platforms_as_text,
+            "is not a report this script wrote": image_as_text,
+            "images is not a list": images_as_object,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "report.json"
+            for message, change in changes.items():
+                data = self.good_report()
+                change(data)
+                path.write_text(json.dumps(data), encoding="utf-8")
+                for form in ("table", "csv", "json"):
+                    with self.subTest(message=message, form=form):
+                        argv = ["--from-json", str(path), "--format", form]
+                        err = self.assert_one_line_error(argv)
+                        self.assertIn(message, err)
+                        self.assertIn("is not a report this script wrote", err)
+            path.write_text(json.dumps(self.good_report()), encoding="utf-8")
+            code, _, _ = call_main(["--from-json", str(path)])
+            self.assertEqual(code, 0)
+
+    def test_report_file_that_is_not_utf8_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "report.json"
+            path.write_bytes(b"\xff\xfe not utf-8")
+            self.assert_one_line_error(["--from-json", str(path)])
+
+    def test_broken_http_bodies_are_errors(self):
+        class Truncated(FakeResponse):
+            def read(self):
+                raise http.client.IncompleteRead(b"{")
+
+        cases = {
+            "cannot reach": Truncated(b""),
+            "not JSON": FakeResponse(b'{"occurrences": "\xff"}'),
+        }
+        for message, response in cases.items():
+            with self.subTest(message=message):
+                with mock.patch.object(
+                    report.urllib.request, "urlopen", return_value=response
+                ):
+                    with self.assertRaisesRegex(report.ScanReportError, message):
+                        report.http_get_json(API_URL, "mock-token")
+                world = FakeWorld({"alpha": index(platform_entry(AMD64, "amd64"))})
+                with mock.patch.object(
+                    report.urllib.request, "urlopen", return_value=response
+                ):
+                    err = self.assert_one_line_error(
+                        [*BASE_ARGS, "--image", "alpha"], world.run
+                    )
+                self.assertIn(message, err)
+
+    def test_api_responses_of_another_shape_are_errors(self):
+        broken_issue = vulnerability("CVE-2000-1", "libmock", "1.0")
+        broken_issue["vulnerability"]["packageIssue"] = ["libmock"]
+        broken_body = vulnerability("CVE-2000-1", "libmock", "1.0")
+        broken_body["vulnerability"] = ["HIGH"]
+        pages = {
+            "occurrences as text": {"occurrences": "none"},
+            "occurrences of text": {"occurrences": ["CVE-2000-1"]},
+            "a package issue as text": {"occurrences": [broken_issue]},
+            "a vulnerability as a list": {"occurrences": [broken_body]},
+            "a discovery as text": {"occurrences": [{"discovery": "FINISHED_SUCCESS"}]},
+        }
+        world = FakeWorld({"alpha": index(platform_entry(AMD64, "amd64"))})
+        for label, page in pages.items():
+            with self.subTest(page=label):
+                self.assert_one_line_error(
+                    [*BASE_ARGS, "--image", "alpha"],
+                    world.run,
+                    lambda url, page=page: page,
+                )
+
+    def single_manifest_run(self, failing):
+        def run(command):
+            if command[1] == failing:
+                return 1, "", f"Error: mock {failing} failure"
+            if command[1] == "manifest":
+                return 0, json.dumps({"config": {}, "layers": []}), ""
+            if command[1] == "digest":
+                return 0, SINGLE + "\n", ""
+            return 0, json.dumps({"os": "linux", "architecture": "amd64"}), ""
+
+        return run
+
+    def test_failed_crane_digest_or_config_is_an_error(self):
+        world = FakeWorld({}, scanned("alpha", [SINGLE]))
+        for failing in ("digest", "config"):
+            with self.subTest(failing=failing):
+                err = self.assert_one_line_error(
+                    [*BASE_ARGS, "--image", "alpha"],
+                    self.single_manifest_run(failing),
+                    world.fetch,
+                )
+                self.assertIn(f"crane {failing} {REGISTRY}/alpha:{VERSION} failed", err)
+                self.assertIn(f"mock {failing} failure", err)
+        code, out, _ = call_main(
+            [*BASE_ARGS, "--image", "alpha"],
+            self.single_manifest_run(None),
+            world.fetch,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(table_rows(out)["alpha"][:2], ["alpha", "scanned"])
+
+    def test_manifests_of_another_shape_are_errors(self):
+        shapes = {
+            "an index of text": json.dumps({"manifests": ["sha256:abc"]}),
+            "an entry with no digest": index(
+                {"platform": {"os": "linux", "architecture": "amd64"}}
+            ),
+            "a list": "[]",
+            "not JSON": "<html>",
+        }
+        for label, manifest in shapes.items():
+            with self.subTest(shape=label):
+                world = FakeWorld({"alpha": manifest})
+                if label == "a list":
+                    world.manifests["alpha"] = (0, "[]", "")
+                self.assert_one_line_error(
+                    [*BASE_ARGS, "--image", "alpha"], world.run, world.fetch
+                )
 
 
 if __name__ == "__main__":
