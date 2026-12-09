@@ -36,8 +36,7 @@ takes the answer's first non-empty line and trims it, including a leading
 byte-order mark or zero-width character. It drops `*`, `_`, `"` and `“` from
 the line's start, and `*` and `_` from the rest, so "**Yes**: …" reads as
 "Yes: …". It refuses the answer when that line starts with none of the
-openings (case-sensitive). An opening therefore can't hold `*` or `_`, or
-start with a quote mark. A refused answer fails the task as a reply that was
+openings (case-sensitive). An opening therefore can't hold `*`, `_` or an invisible character, or start with a quote mark. A refused answer fails the task as a reply that was
 the model's reasoning, with the `hermes-unstructured-reasoning` token and
 notice. None of the text is published, and a failed turn's text that doesn't
 open as declared isn't attached as partial output either. The worker never
