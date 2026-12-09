@@ -14,7 +14,7 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The bus version walk's hold rule (docs/designs/nats-bus-walk-hold-rule.md):
+// The bus version walk's hold rule (docs/designs/spec-nats-deployment.md):
 //  1. no server is started below N, the newest of the record and every
 //     readable server;
 //  2. a server moves at most one released minor line;
