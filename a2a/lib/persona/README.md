@@ -42,9 +42,15 @@ notice. None of the text is published, and a failed turn's text that doesn't
 open as declared isn't attached as partial output either. The worker never
 trims an answer down to a matching line, because a model's working can quote
 the same lines. The check reads the opening only: an answer that opens as
-declared and carries working after it passes. A turn that delegates isn't
-checked, and neither is a persona without the key. Every harness gets the
-same check.
+declared and carries working after it passes. Every reply the persona gives
+is checked, not just verdicts: a question back to the asker, a "could not
+complete" or an empty answer fails the same way unless it opens with a
+declared line, so a persona that declares the key declares an opening for
+those replies too, or accepts that they fail. A profile task that delegates
+waits for its children, and the answer it gives once they report is checked
+like any other. A session turn that delegates ends with its delegation line,
+which isn't checked, and a persona without the key isn't checked at all.
+Every harness gets the same check.
 
 A persona holds no image references, no credentials and no secrets. Every
 MCP server is a server on the credential broker's MCP relay, which

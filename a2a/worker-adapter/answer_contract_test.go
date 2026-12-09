@@ -148,7 +148,8 @@ func TestAnswersThatOpenAsDeclaredPass(t *testing.T) {
 }
 
 // A session turn that delegates ends with its one-line result, which is the
-// delegation and not an answer, so the contract doesn't apply to it.
+// delegation and not an answer, so the contract doesn't apply to it. (A
+// profile task's delegation doesn't end its turn; see the next test.)
 func TestADelegatingTurnIsNotHeldToTheContract(t *testing.T) {
 	url := startServer(t)
 	c := testClient(t, url)
@@ -180,6 +181,51 @@ sleep 60
 	}
 	if r := artifactText(foldTask(t, c, session, taskID), lib.ArtifactResult); r != "delegated to platform" {
 		t.Fatalf("result = %q, want the delegation line", r)
+	}
+}
+
+// A profile task that delegates doesn't end its turn on the delegation: it
+// waits, and the answer it gives once its children report is its answer, so
+// the contract holds it. The leak is withheld; an answer that opens as
+// declared is published.
+func TestAProfileParentsAnswerAfterItsChildrenReportIsHeldToTheContract(t *testing.T) {
+	for _, tc := range []struct {
+		name, final string
+		want        lib.TaskState
+	}{
+		{"leak", leadingWorking(t), lib.StateFailed},
+		{"declared", "Yes: the fleet is healthy.", lib.StateCompleted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			url := startServer(t)
+			c := testClient(t, url)
+			addressee, taskID := "auditor-contract-"+tc.name, "task-wait-contract-"+tc.name
+			submit(t, c, addressee, taskID, "how is the fleet?")
+			p := newParentStub(t, nil, resultLine(t, tc.final))
+			cfg := parentConfig(url, taskID, addressee, p)
+			cfg.AnswerOpensWith = plannerOpenings
+			done := runDispatched(context.Background(), cfg)
+			p.armed(t)
+			if reply := askDelegate(t, p.sock(), lib.DelegateRequest{Addressee: "cluster", Text: "how is the fleet?"}); !reply.OK {
+				t.Fatalf("delegate reply = %+v", reply)
+			}
+			p.delegated(t)
+			waitWorkingNote(t, url, addressee, taskID, "waiting on 1 delegated task")
+			sendChildEnd(t, c, addressee, taskID, childPart(t, lib.ChildResult{ChildTaskID: "child-1", Addressee: "cluster", State: lib.StateCompleted, Text: "healthy"}))
+
+			out := waitOutcome(t, done, 45*time.Second)
+			if out.res.State != tc.want {
+				t.Fatalf("run: state=%q err=%v, want %q", out.res.State, out.err, tc.want)
+			}
+			p.delivery(t)
+			got := artifactText(foldTask(t, c, addressee, taskID), lib.ArtifactResult)
+			if tc.want == lib.StateFailed && got != "" {
+				t.Errorf("a withheld answer was published: %.80q", got)
+			}
+			if tc.want == lib.StateCompleted && got != tc.final {
+				t.Errorf("result = %q, want %q", got, tc.final)
+			}
+		})
 	}
 }
 
@@ -242,7 +288,9 @@ cat `+resultFile+`
 
 // A failed turn's text is the terminal's partial output, which the contract
 // holds too: the leak, ending a turn that ran out of its budget, isn't
-// attached, and a failed turn whose text opens as declared still is.
+// attached, and a failed turn whose text opens as declared still is. The
+// turn keeps its own reason: the contract withholds the text, it doesn't
+// relabel the failure as reasoning.
 func TestTheContractHoldsAFailedTurnsPartialOutput(t *testing.T) {
 	_, final, res := runLinesWith(t, "chat-heron-c5", "task-contract-evidence",
 		func(c *Config) { c.AnswerOpensWith = plannerOpenings },
@@ -251,8 +299,12 @@ func TestTheContractHoldsAFailedTurnsPartialOutput(t *testing.T) {
 	if res.State != lib.StateFailed {
 		t.Fatalf("state %q, want failed", res.State)
 	}
-	if reason := final.Status.Message.Parts[0].Text; strings.Contains(reason, "partial output") || strings.Contains(reason, "answer rules") {
+	reason := final.Status.Message.Parts[0].Text
+	if strings.Contains(reason, "partial output") || strings.Contains(reason, "answer rules") {
 		t.Fatalf("reason = %q, want no partial output", reason)
+	}
+	if !strings.HasPrefix(reason, "reason: error_max_turns - ") || strings.Contains(reason, answerscrub.UnstructuredReasoningToken) {
+		t.Fatalf("reason = %q, want the turn's own error_max_turns reason, not the reasoning token", reason)
 	}
 	_, final, _ = runLinesWith(t, "chat-heron-c6", "task-contract-evidence-ok",
 		func(c *Config) { c.AnswerOpensWith = plannerOpenings },
