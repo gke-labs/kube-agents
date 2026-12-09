@@ -795,9 +795,25 @@ SOURCES: dict[str, Source] = {
     # The other narrowing that starts from executorTaskGrants: an
     # AgentProfile's pods (the A2A profile resource, not a Hermes profile
     # directory), on the task connection a task credential opens (#3889).
+    # The pod's own connection (profileWorkerGrants) derives no task subject.
     "a2a_profile_grants": Source(
         "a2a/authcallout/profile_narrowing.go",
-        ("func profileGrants", "func profileTaskGrants", "executorTaskGrants(profile, task, stem)"),
+        (
+            "func profileGrants",
+            "func profileWorkerGrants",
+            "func profileTaskGrants",
+            "executorTaskGrants(profile, task, stem)",
+        ),
+    ),
+    # Where the callout picks the grant set of a profile pod's connection: the
+    # pod connection gets what profileGrants derived, and nothing is added.
+    "a2a_callout_service": Source(
+        "a2a/authcallout/service.go",
+        (
+            ") authorize(",
+            'if taskToken == "" {',
+            "profileGrants(id.Profile, id.Tier, att.PodName, topics)",
+        ),
     ),
     # What the server actually loads, as opposed to what the Go builders say.
     # The writer-set tests read both and assert they agree: the Go map is what

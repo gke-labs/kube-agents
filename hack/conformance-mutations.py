@@ -586,6 +586,85 @@ MUTATIONS: list[Mutation] = [
         "its schedule never publishes to",
     ),
     Mutation(
+        "A3-project-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not isinstance(profile, str) or profile.strip() != want:\n        return RULE_PROJECT_NOT_PLANNER\n",
+         "    if not isinstance(profile, str):\n        return RULE_PROJECT_NOT_PLANNER\n"),
+        "test_A3_project_repositories_answer_only_the_named_planner",
+        "let any profile task with a credential read a project repository, since "
+        "only the planner is told it exists -- every profile then reads the "
+        "project's records",
+    ),
+    Mutation(
+        "A3-project-empty-planner-opens",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not want:\n        return RULE_PROJECT_NO_PLANNER\n",
+         "    if False:\n        return RULE_PROJECT_NO_PLANNER\n"),
+        "test_A3_project_repositories_answer_only_the_named_planner",
+        "skip the planner check while no planner is configured, since nothing "
+        "is registered yet -- an install that registers the repository first is "
+        "then open to the curator and whoever it indexes for",
+    ),
+    Mutation(
+        "A3-project-gate-not-asked",
+        "agents/platform/scripts/credential_proxy.py",
+        ("                    project = self._project_repository_answer(verb, role, repository, forge, role_selected)\n",
+         "                    project = None\n"),
+        "test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot",
+        "drop the project question from the dispatch, since the rule has its own "
+        "tests -- the shell's snapshot of a project repository then clones it on "
+        "the read-only credential",
+    ),
+    Mutation(
+        "A3-project-unreadable-list-passes",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            if not role_selected:\n                return None\n",
+         "            if True:\n                return None\n"),
+        "test_A3_the_vcs_dispatch_asks_the_project_gate_before_any_snapshot",
+        "leave an unreadable project list to the later gates on every verb, as "
+        "the managed list's gate answers it -- a snapshot then re-reads the list "
+        "and can clone a project repository on its credential unadmitted",
+    ),
+    Mutation(
+        "A3-project-counts-as-managed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("return not repository_is_project(repository, forge) and _repository_key(",
+         "return _repository_key("),
+        "test_A3_a_project_repository_is_never_a_managed_one",
+        "answer the managed list alone, as before, since the operator never lists "
+        "one repository twice -- a project repository also listed as managed is "
+        "then writable by every profile and readable by clone",
+    ),
+    Mutation(
+        "A3-project-tag-on-shared-query",
+        "a2a/memory/curator.go",
+        ('if strings.HasPrefix(lower, "user:") || strings.HasPrefix(lower, ProjectTagPrefix) || lower == roleTagPrefix+RoleProject {',
+         'if strings.HasPrefix(lower, "user:") {'),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "drop the project tag refusal on the shared query subject, since the "
+        "memory plugin sends default tags -- any agent-principal publisher then "
+        "asks for project records by tag",
+    ),
+    Mutation(
+        "A3-project-in-digest",
+        "a2a/memory/types.go",
+        ("\t\t// named planner's alone.\n\t\tif r.IsProject() {\n\t\t\tcontinue\n\t\t}\n",
+         "\t\t// named planner's alone.\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "keep project records in the blueprint digest so the planner sees them "
+        "there too -- every subscribed profile, and pending, then lists them",
+    ),
+    Mutation(
+        "A3-project-snapshot-unpacked",
+        "a2a/memory/curator.go",
+        ("\tif strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject) {\n",
+         "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "unpack whatever the broker returns, since the broker admitted the "
+        "curator -- a caller that names a project repository managed then has "
+        "its records indexed into the shared bank",
+    ),
+    Mutation(
         "A3-report-read-any-role",
         "agents/platform/scripts/credential_proxy.py",
         ("        return report_a2a_reports_read_permitted(route, key)\n    return RULE_REPORT_ROLE\n",
@@ -5444,6 +5523,80 @@ Mutation(
         "publish grant on its profile's in subject. Every pod of the profile "
         "could then steer or cancel any of the profile's tasks as if from the "
         "requester",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-derives-the-executor-grants",
+        "a2a/authcallout/profile_narrowing.go",
+        ('\tg := Grants{Subscribe: []string{"_INBOX." + pod + ".>"}}\n',
+         "\tg := executorGrants(profile, pod)\n"),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "derive an AgentProfile pod's own connection (profileWorkerGrants) "
+        "from the executor grants over every task of its profile, as it was "
+        "before the task connection carried them. The pod connection then "
+        "holds the profile's events publish and three consumers on TASKS "
+        "with no task credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-subscribes-to-its-profiles-events-subject",
+        "a2a/authcallout/profile_narrowing.go",
+        ('\tg := Grants{Subscribe: []string{"_INBOX." + pod + ".>"}}\n',
+         '\tg := Grants{Subscribe: []string{"_INBOX." + pod + ".>", lib.TaskEventsSubject(profile, "*")}}\n'),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "give an AgentProfile pod's own connection (profileWorkerGrants) a "
+        "subscription to its profile's events subject. The pod connection then "
+        "reads the events of every task of the profile with no task credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-formatted-task-subject",
+        "a2a/authcallout/profile_narrowing.go",
+        ("\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n",
+         "\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n"
+         '\tg.Publish = append(g.Publish, fmt.Sprintf("a2a.%s.%s.*.events", "tasks", profile))\n'),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "append to an AgentProfile pod's own connection (profileWorkerGrants) "
+        "a publish on its profile's events subject that is built from a format "
+        "string, so that no task-subject helper and no `a2a.tasks.` literal is "
+        "in the source. The row holds the two functions to a closed list of "
+        "grant expressions, so it sees a grant in any spelling",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-grant-in-authorize",
+        "a2a/authcallout/service.go",
+        ("\t\t\t\tgrants, user = g, att.PodName\n\t\t\t\tbreak\n",
+         '\t\t\t\tg.Publish = append(g.Publish, lib.TaskEventsSubject(id.Profile, "*"))\n'
+         "\t\t\t\tgrants, user = g, att.PodName\n\t\t\t\tbreak\n"),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "add a publish on the profile's events subject to the pod connection "
+        "in Service.authorize, after profileGrants derived the grant set and "
+        "outside the two functions that derive it. The pod connection then "
+        "holds it with no task credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-reassigned-subject",
+        "a2a/authcallout/profile_narrowing.go",
+        ("\t\tg.Publish = append(g.Publish, subject)\n",
+         '\t\tsubject = lib.TaskEventsSubject(profile, "*")\n'
+         "\t\tg.Publish = append(g.Publish, subject)\n"),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "assign the profile's events subject to the topic subject of "
+        "profileGrants a second time, after topicSubject admitted the topic. "
+        "The append is spelled as before, and the pod connection then holds a "
+        "publish on the events of every task of the profile with no task "
+        "credential",
+    ),
+    Mutation(
+        "A3-profile-pod-connection-gains-a-grant-through-a-helper",
+        "a2a/authcallout/profile_narrowing.go",
+        ("\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n\treturn g\n}\n",
+         "\t\tlib.DispatchLeaseSubject(profile, tier, pod),\n\t)\n"
+         "\taddProfileTaskReach(&g, profile)\n\treturn g\n}\n\n"
+         "func addProfileTaskReach(g *Grants, profile string) {\n"
+         '\tg.Publish = append(g.Publish, lib.TaskEventsSubject(profile, "*"))\n}\n'),
+        "test_A3_a_profile_pods_own_connection_holds_no_task_subject",
+        "pass the grant set of profileWorkerGrants to a new helper, which "
+        "appends a publish on the profile's events subject. No write to the "
+        "grant set is in the function itself, and the pod connection then "
+        "holds the publish with no task credential",
     ),
     Mutation(
         "A3-session-gains-publish-on-anothers-in-subject",
