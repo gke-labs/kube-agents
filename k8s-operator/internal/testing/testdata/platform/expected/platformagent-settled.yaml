@@ -3304,7 +3304,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "7e65eec59a34057b",
+      "version": "09d387defd404a16",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3349,7 +3349,6 @@ data:
               "$JS.API.STREAM.INFO.DISPATCH_STOPS",
               "$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
               "$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
-              "$JS.API.STREAM.UPDATE.KV_cap",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
               "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
@@ -3577,7 +3576,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 7e65eec59a34057b
+    kubeagents.x-k8s.io/a2a-authmap-version: 09d387defd404a16
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -6837,7 +6836,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-62b30695
+  name: platformagent-a2a-provision-2eed6fab
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -7059,44 +7058,59 @@ spec:
               >&2\n  exit 1\nfi\n$NATS kv info cap           >/dev/null 2>&1 || $NATS
               kv add cap --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file
               --max-bucket-size=268435456 --ttl=\"${CAP_BUCKET_MAX_AGE_SECONDS}s\"\n#
-              An existing cap bucket keeps every limit it was created with but its age,\n#
-              which is raised to the bound when the bound is longer, or when the bucket\n#
-              has none (0: created before #8910, or put back by an older operator's bus\n#
-              restore). It is never lowered: a lower max_age drops every older entry at\n#
-              once, the in-flight ones with them. The edit changes max_age alone, and\n#
-              the config read back afterwards must match the one read before in every\n#
-              other field and carry the new age, or the run fails. This principal holds\n#
-              STREAM.UPDATE on KV_cap for this edit only (see the provision identity).\n#
-              An empty placement is no placement: nats-server 2.10 reports one on a\n#
-              bucket created without it, and natscli's edit sends it back without, so\n#
-              the comparison drops it too.\ncap_cfg() { # the bucket's config with max_age,
-              the server's metadata and an empty placement cut out, then its max_age\n
-              \ cap_info=\"$($NATS stream info KV_cap --json | tr -d ' \\t\\r\\n')\"\n
-              \ cap_info_cfg=\"$(printf '%s' \"${cap_info}\" | sed -e 's/,\"created\":.*//'
-              -e 's/\"metadata\":{[^}]*}//' -e 's/,\"placement\":{\"cluster\":\"\"}//')\"\n
-              \ cap_info_age=\"$(printf '%s' \"${cap_info_cfg}\" | grep -o '\"max_age\":[0-9]\\{1,\\}'
-              | head -n1 | cut -d: -f2 || true)\"\n  cap_info_cfg=\"$(printf '%s' \"${cap_info_cfg}\"
-              | sed 's/\"max_age\":[0-9]*//')\"\n  if [ -z \"${cap_info_age}\" ] || [
-              \"${cap_info_cfg#\\{\\\"config\\\":}\" = \"${cap_info_cfg}\" ]; then\n    echo
-              \"could not read the config off the KV_cap stream; refusing to report this
-              install as provisioned\" >&2\n    exit 1\n  fi\n}\ncap_cfg\ncap_want_ns=$((CAP_BUCKET_MAX_AGE_SECONDS
-              * 1000000000))\nif [ \"${cap_info_age}\" = \"0\" ] || [ \"${cap_want_ns}\"
-              -gt \"${cap_info_age}\" ]; then\n  cap_before=\"${cap_info_cfg}\"\n  echo
-              \"raising the cap bucket's max age from ${cap_info_age}ns to ${CAP_BUCKET_MAX_AGE_SECONDS}s
-              (0 is none)\"\n  $NATS stream edit KV_cap --max-age=\"${CAP_BUCKET_MAX_AGE_SECONDS}s\"
-              -f >/dev/null\n  cap_cfg\n  if [ \"${cap_info_age}\" != \"${cap_want_ns}\"
-              ] || [ \"${cap_info_cfg}\" != \"${cap_before}\" ]; then\n    echo \"the
-              KV_cap stream read back after its max age edit does not match: max_age ${cap_info_age}ns,
-              want ${cap_want_ns}ns\" >&2\n    echo \"  before: ${cap_before}\" >&2\n
-              \   echo \"  after:  ${cap_info_cfg}\" >&2\n    exit 1\n  fi\nfi\n\n# feedback:
-              the \U0001F44D and \U0001F44E ratings chat users gave the gateway's answers,
-              each with\n# the exchange it rated (a2a/gateway/feedback.go). User content,
-              so the max\n# age is the retention: NATS drops a rating 30 days after it
-              was given, and\n# the gateway refuses to keep ratings in a bucket without
-              one. Only the\n# gateway's user reads or writes its records (provision and
-              seed can list its keys). 64MiB holds about three thousand ratings\n# at
-              their caps (ask, answer and note, about 22KB) and more at a typical\n# size;
-              past it the write is refused, and the rating is counted but not kept.\n$NATS
+              An existing cap bucket keeps the age it was created with: this principal\n#
+              cannot edit a stream (no STREAM.UPDATE; see the provision identity). One\n#
+              created before #8910 has none (0), and one an older operator's bus restore\n#
+              put back has none either, so its entries never age out and it fills. That\n#
+              is reported here with the edit that sets it, which an admin runs, and the\n#
+              operator's A2ACapBucketHealthy condition says the same from the bus.\n#
+              Raising the age is safe at any time; lowering it drops every older entry\n#
+              at once.\n#\n# The limits that make the bucket what it is are held on every
+              run: the deny\n# on deletes, discard=new, its one subject, one value per
+              key, and a byte\n# limit not below this render's (or none). A bucket that
+              lost one fails the\n# run, and every retry, so the Job ends Failed once
+              its backoff is spent\n# (A2AProvisionFailed). Not exit 2: a Job failed by
+              its podFailurePolicy is\n# what the bus reshape reads as the TASKS width
+              refusal\n# (busProvisionRefusedOnlyForWidth), whatever the code. natscli
+              0.1.5's\n# JSON escapes the subject's \">\" as \\u003e, so both spellings
+              count.\ncap_info=\"$($NATS stream info KV_cap --json | tr -d ' \\t\\r\\n')\"\ncap_info_cfg=\"$(printf
+              '%s' \"${cap_info}\" | sed -e 's/,\"created\":.*//' -e 's/\"metadata\":{[^}]*}//')\"\ncap_info_age=\"$(printf
+              '%s' \"${cap_info_cfg}\" | grep -o '\"max_age\":[0-9]\\{1,\\}' | head -n1
+              | cut -d: -f2 || true)\"\nif [ -z \"${cap_info_age}\" ] || [ \"${cap_info_cfg#\\{\\\"config\\\":}\"
+              = \"${cap_info_cfg}\" ]; then\n  echo \"could not read the config off the
+              KV_cap stream; refusing to report this install as provisioned\" >&2\n  exit
+              1\nfi\ncap_bad=\"\"\ncase \"${cap_info_cfg}\" in *'\"deny_delete\":true'*)
+              ;; *) cap_bad=\"${cap_bad} deny_delete\" ;; esac\ncase \"${cap_info_cfg}\"
+              in *'\"discard\":\"new\"'*) ;; *) cap_bad=\"${cap_bad} discard\" ;; esac\ncase
+              \"${cap_info_cfg}\" in *'\"subjects\":[\"$KV.cap.>\"]'*|*'\"subjects\":[\"$KV.cap.\\u003e\"]'*)
+              ;; *) cap_bad=\"${cap_bad} subjects\" ;; esac\ncase \"${cap_info_cfg}\"
+              in *'\"max_msgs_per_subject\":1,'*|*'\"max_msgs_per_subject\":1}'*) ;; *)
+              cap_bad=\"${cap_bad} max_msgs_per_subject\" ;; esac\ncap_bytes=\"$(printf
+              '%s' \"${cap_info_cfg}\" | grep -o '\"max_bytes\":-\\{0,1\\}[0-9]\\{1,\\}'
+              | head -n1 | cut -d: -f2 || true)\"\nif [ -z \"${cap_bytes}\" ] || { [ \"${cap_bytes}\"
+              != \"-1\" ] && [ \"${cap_bytes}\" -lt 268435456 ]; }; then\n  cap_bad=\"${cap_bad}
+              max_bytes\"\nfi\nif [ -n \"${cap_bad}\" ]; then\n  echo \"the KV_cap stream
+              no longer holds the limits this render gives it:${cap_bad}; refusing to
+              report this install as provisioned\" >&2\n  echo \"  config: ${cap_info_cfg}\"
+              >&2\n  echo \"  Put them back with nats stream edit KV_cap, or delete the
+              bucket and let this Job recreate it, which drops every entry.\" >&2\n  exit
+              1\nfi\nif [ \"${cap_info_age}\" = \"0\" ]; then\n  echo \"NOTE: the cap
+              bucket has no max age, so nothing ever leaves it and it fills; this render's
+              is ${CAP_BUCKET_MAX_AGE_SECONDS}s.\" >&2\n  echo \"  An admin sets it with:
+              nats stream edit KV_cap --max-age=${CAP_BUCKET_MAX_AGE_SECONDS}s\" >&2\nelif
+              [ $((CAP_BUCKET_MAX_AGE_SECONDS * 1000000000)) -gt \"${cap_info_age}\" ];
+              then\n  echo \"NOTE: the cap bucket's max age is $((cap_info_age / 1000000000))s,
+              under this render's ${CAP_BUCKET_MAX_AGE_SECONDS}s, so an entry can expire
+              while its task still needs it.\" >&2\n  echo \"  An admin raises it with:
+              nats stream edit KV_cap --max-age=${CAP_BUCKET_MAX_AGE_SECONDS}s\" >&2\nfi\n\n#
+              feedback: the \U0001F44D and \U0001F44E ratings chat users gave the gateway's
+              answers, each with\n# the exchange it rated (a2a/gateway/feedback.go). User
+              content, so the max\n# age is the retention: NATS drops a rating 30 days
+              after it was given, and\n# the gateway refuses to keep ratings in a bucket
+              without one. Only the\n# gateway's user reads or writes its records (provision
+              and seed can list its keys). 64MiB holds about three thousand ratings\n#
+              at their caps (ask, answer and note, about 22KB) and more at a typical\n#
+              size; past it the write is refused, and the rating is counted but not kept.\n$NATS
               kv info feedback      >/dev/null 2>&1 || $NATS kv add feedback --history=1
               --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=67108864
               --ttl=720h\n\n# people: one hashed key and a last-put time per chat person
@@ -7161,39 +7175,38 @@ spec:
               --defaults\n\n# TASKS older than this render: the limits the create above
               could not apply.\n#\n# Provisioning is create-only convergence - the info-then-add
               guards never\n# edit an existing stream, which buildA2AProvisionJob says
-              in terms (the cap\n# bucket's age, raised above, is the one exception) -
-              so an\n# install whose TASKS predates a limit keeps the stream it was created
-              with\n# and gains nothing from a re-run. Both limits this render puts on
-              TASKS are\n# in exactly that position on every install that already has
-              the stream, and\n# the two gaps are not the same kind:\n#\n#   max_consumers
-              short is a capacity shortfall with a load-time failure\n#   attached. A
-              legitimate session's consumer create is refused, surfaced as\n#   a task
-              failure, with nothing in it pointing at the stream. Worth\n#   refusing
-              over here, where the number that caused it is in hand.\n#\n#   max_msgs_per_subject
-              absent is a missing bound, not a broken one: the\n#   install behaves exactly
-              as it did before this render carried the flag.\n#   Applying it would be
-              a TIGHTENING, and a tightening evicts: a\n#   stream edit that lowers max_msgs_per_subject
-              drops every message over\n#   the new limit on every subject the moment
-              it lands. Truncating a running\n#   install's task history as an automatic
-              side effect of an operator\n#   upgrade is not a decision this script takes
-              on an operator's behalf. It\n#   reports, names the edit and what the edit
-              costs, and moves on.\n#\n# This runs LAST, after every other stream and
-              bucket, so the refusal below\n# leaves a fully provisioned bus short one
-              limit rather than a bus missing\n# DIRECTORY, the topic streams and the
-              KV buckets. The refusal is reached on\n# an operator upgrade alone, with
-              no CR edit involved - an install already\n# running maxSessions above what
-              its stream holds has been under-provisioned\n# the whole time, and this
-              is the first thing that says so.\n#\n# Parsed with grep rather than jq:
-              nats-box is the image, and grep is in\n# busybox for certain. An unparseable
-              answer FAILS - a check that silently\n# skips when its extractor stops matching
-              is not a check.\ntasks_json=\"$($NATS stream info TASKS --json | tr -d '
-              \\t\\r\\n')\"\n\nlive_subject_cap=\"$(printf '%s' \"${tasks_json}\" \\\n
-              \ | grep -o '\"max_msgs_per_subject\":-\\{0,1\\}[0-9]\\{1,\\}' | head -n1
-              | cut -d: -f2 || true)\"\nif [ -z \"${live_subject_cap}\" ]; then\n  echo
-              \"could not read max_msgs_per_subject off the TASKS stream; refusing to
-              report this install as provisioned\" >&2\n  exit 1\nfi\n#\n# Unbounded and
-              merely different are not the same report. An unbounded stream\n# is the
-              gap: nothing stops one task evicting another session's history, which\n#
+              in terms - so an\n# install whose TASKS predates a limit keeps the stream
+              it was created with\n# and gains nothing from a re-run. Both limits this
+              render puts on TASKS are\n# in exactly that position on every install that
+              already has the stream, and\n# the two gaps are not the same kind:\n#\n#
+              \  max_consumers short is a capacity shortfall with a load-time failure\n#
+              \  attached. A legitimate session's consumer create is refused, surfaced
+              as\n#   a task failure, with nothing in it pointing at the stream. Worth\n#
+              \  refusing over here, where the number that caused it is in hand.\n#\n#
+              \  max_msgs_per_subject absent is a missing bound, not a broken one: the\n#
+              \  install behaves exactly as it did before this render carried the flag.\n#
+              \  Applying it would be a TIGHTENING, and a tightening evicts: a\n#   stream
+              edit that lowers max_msgs_per_subject drops every message over\n#   the
+              new limit on every subject the moment it lands. Truncating a running\n#
+              \  install's task history as an automatic side effect of an operator\n#
+              \  upgrade is not a decision this script takes on an operator's behalf.
+              It\n#   reports, names the edit and what the edit costs, and moves on.\n#\n#
+              This runs LAST, after every other stream and bucket, so the refusal below\n#
+              leaves a fully provisioned bus short one limit rather than a bus missing\n#
+              DIRECTORY, the topic streams and the KV buckets. The refusal is reached
+              on\n# an operator upgrade alone, with no CR edit involved - an install already\n#
+              running maxSessions above what its stream holds has been under-provisioned\n#
+              the whole time, and this is the first thing that says so.\n#\n# Parsed with
+              grep rather than jq: nats-box is the image, and grep is in\n# busybox for
+              certain. An unparseable answer FAILS - a check that silently\n# skips when
+              its extractor stops matching is not a check.\ntasks_json=\"$($NATS stream
+              info TASKS --json | tr -d ' \\t\\r\\n')\"\n\nlive_subject_cap=\"$(printf
+              '%s' \"${tasks_json}\" \\\n  | grep -o '\"max_msgs_per_subject\":-\\{0,1\\}[0-9]\\{1,\\}'
+              | head -n1 | cut -d: -f2 || true)\"\nif [ -z \"${live_subject_cap}\" ];
+              then\n  echo \"could not read max_msgs_per_subject off the TASKS stream;
+              refusing to report this install as provisioned\" >&2\n  exit 1\nfi\n#\n#
+              Unbounded and merely different are not the same report. An unbounded stream\n#
+              is the gap: nothing stops one task evicting another session's history, which\n#
               is the whole reason the render carries the flag. A stream carrying some
               other\n# finite cap is bounded already, and telling the operator who chose
               it that\n# their stream \"predates the limit\" is telling them something
@@ -7265,15 +7278,15 @@ spec:
               dispatcher is told the longer one, so a finished task's tombstone outlives
               its submission.\" >&2\nfi\n# TASKS and TOPICS-JOURNAL above this render's
               byte caps (#4476). An existing\n# stream keeps the cap it was created with:
-              this principal cannot edit these\n# streams (STREAM.UPDATE on the cap bucket
-              alone; see the provision\n# identity), so the gap is\n# reported with the
-              edit that closes it and whether applying it now is safe.\n# max_bytes with
-              discard=old evicts only what is over it, so a lower is safe\n# while the
-              stream holds under half the new cap, which leaves room for writes\n# between
-              the read and the edit. A stream at or under the cap is left alone,\n# whoever
-              sized it. An unreadable answer FAILS, like the extractors above.\ncap_check()
-              { # stream want\n  cap_stream=$1\n  cap_want=$2\n  cap_over=0\n  cap_json=\"$($NATS
-              stream info \"${cap_stream}\" --json | tr -d ' \\t\\r\\n')\"\n  cap_live=\"$(printf
+              this principal cannot edit a\n# stream (no STREAM.UPDATE; see the provision
+              identity), so the gap is\n# reported with the edit that closes it and whether
+              applying it now is safe.\n# max_bytes with discard=old evicts only what
+              is over it, so a lower is safe\n# while the stream holds under half the
+              new cap, which leaves room for writes\n# between the read and the edit.
+              A stream at or under the cap is left alone,\n# whoever sized it. An unreadable
+              answer FAILS, like the extractors above.\ncap_check() { # stream want\n
+              \ cap_stream=$1\n  cap_want=$2\n  cap_over=0\n  cap_json=\"$($NATS stream
+              info \"${cap_stream}\" --json | tr -d ' \\t\\r\\n')\"\n  cap_live=\"$(printf
               '%s' \"${cap_json}\" | grep -o '\"max_bytes\":-\\{0,1\\}[0-9]\\{1,\\}' |
               head -n1 | cut -d: -f2 || true)\"\n  cap_held=\"$(printf '%s' \"${cap_json}\"
               | grep -o '\"bytes\":[0-9]\\{1,\\}' | head -n1 | cut -d: -f2 || true)\"\n

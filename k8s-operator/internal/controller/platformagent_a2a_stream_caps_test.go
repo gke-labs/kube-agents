@@ -152,32 +152,19 @@ func TestTheProvisionScriptReportsTheJournalCap(t *testing.T) {
 	}
 }
 
-// TestTheProvisionerEditsOnlyTheCapabilityBucket pins option B (#4476) with
-// its one exception (#8910): the provision principal holds no stream delete
-// or purge, and no stream update but the capability bucket's, so it cannot
-// tighten another stream's limit and evict; its script edits no other stream.
-func TestTheProvisionerEditsOnlyTheCapabilityBucket(t *testing.T) {
-	const capUpdate = "$JS.API.STREAM.UPDATE.KV_cap"
-	held := false
+// TestTheProvisionerNeverEditsAStream pins option B (#4476): the provision
+// principal holds no stream update, delete or purge, so it cannot tighten a
+// limit and evict, and its script runs no stream edit.
+func TestTheProvisionerNeverEditsAStream(t *testing.T) {
 	for _, subject := range provisionIdentity(a2aTestAgent(), "test-ns").publish {
-		if subject == capUpdate {
-			held = true
-			continue
-		}
 		for _, verb := range []string{"STREAM.UPDATE", "STREAM.DELETE", "STREAM.PURGE"} {
 			if strings.Contains(subject, verb) || subject == "$JS.API.>" || subject == "$JS.API.STREAM.>" {
 				t.Errorf("the provisioner may %s: %s", verb, subject)
 			}
 		}
 	}
-	if !held {
-		t.Errorf("the provisioner lacks %s, which raising the capability bucket's age needs", capUpdate)
-	}
-	script := a2aProvisionScript(a2aTestAgent())
-	for _, line := range strings.Split(script, "\n") {
-		if strings.Contains(line, "$NATS stream edit") && !strings.Contains(line, "$NATS stream edit KV_cap ") {
-			t.Errorf("the provision script edits a stream other than the capability bucket: %s", strings.TrimSpace(line))
-		}
+	if strings.Contains(a2aProvisionScript(a2aTestAgent()), "$NATS stream edit") {
+		t.Error("the provision script runs a stream edit")
 	}
 }
 

@@ -4903,13 +4903,10 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 			callout: true,
 			// Plus CONSUMER.INFO and CONSUMER.CREATE on TASKS, naming only
 			// the two durables it pre-creates (#4173,
-			// TestProvisionHoldsConsumerGrantsOnlyOnTheFixedDurables), and
-			// STREAM.UPDATE on the cap bucket alone, for the raise of its age
-			// (#8910, TestTheProvisionerEditsOnlyTheCapabilityBucket).
+			// TestProvisionHoldsConsumerGrantsOnlyOnTheFixedDurables).
 			streams: func() map[string][]string {
 				m := a2aSameVerbsOn(a2aProvisionedStreams, "STREAM.CREATE", "STREAM.INFO")
 				m[a2aTasksStream] = append(m[a2aTasksStream], "CONSUMER.INFO", "CONSUMER.CREATE")
-				m["KV_"+a2aCapBucket] = append(m["KV_"+a2aCapBucket], "STREAM.UPDATE")
 				return m
 			}(),
 			accountLevel: []string{"$JS.API.INFO", "$JS.API.STREAM.NAMES", "$JS.API.STREAM.LIST"},
@@ -7216,10 +7213,6 @@ func TestProvisionedJetStreamCapsFitTheStore(t *testing.T) {
 			caps[name] = max(caps[name], n)
 		}
 		if m := edits.FindStringSubmatch(line); m != nil {
-			// The cap bucket's age raise (#8910) changes no byte cap.
-			if m[1] == "stream edit" && m[2] == "KV_"+a2aCapBucket && onlyMaxAge(m[3]) {
-				continue
-			}
 			n, found := capOf(m[2], "--max-bytes=", m[3])
 			if !strings.HasPrefix(m[1], "stream ") || !found {
 				t.Fatalf("unparsed cap-changing command; teach the test: %q", strings.TrimSpace(line))
@@ -8074,20 +8067,4 @@ func TestBuildA2AGatewayDeploymentForwardsLiteralProxyEnv(t *testing.T) {
 			t.Errorf("unexpected proxy env %s rendered without proxy settings", ev.Name)
 		}
 	}
-}
-
-// onlyMaxAge reports whether a natscli edit's flags set a max age and
-// nothing else: --max-age, the -f that skips the prompt, and a redirect.
-func onlyMaxAge(flags string) bool {
-	age := false
-	for _, f := range strings.Fields(flags) {
-		switch {
-		case strings.HasPrefix(f, "--max-age="):
-			age = true
-		case f == "-f" || f == ">/dev/null":
-		default:
-			return false
-		}
-	}
-	return age
 }

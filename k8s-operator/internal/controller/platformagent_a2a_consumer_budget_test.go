@@ -1369,18 +1369,6 @@ for a in "$@"; do
     TASKS|TOPICS-STATE|DIRECTORY|TOPICS-JOURNAL|PROFILE_SUBMITS|KV_cap) stream="$a" ;;
   esac
 done
-# An edit of the cap bucket's age lands in its answer, as the server's would;
-# CAP_EDIT_ALSO is a sed expression a test applies alongside, to stand in for
-# a client that changed more than it was asked to.
-case " $* " in *" stream edit KV_cap "*)
-  for a in "$@"; do
-    case "$a" in
-      --max-age=*s) age="${a#--max-age=}"; age="${age%%s}" ;;
-    esac
-  done
-  sed -i -e "s/\"max_age\":[0-9]*/\"max_age\":${age}000000000/" ${CAP_EDIT_ALSO:+-e "$CAP_EDIT_ALSO"} %q/KV_cap.json
-  exit 0 ;;
-esac
 if [ "$json" = "1" ]; then
   if [ -n "$stream" ] && [ -f %q/"$stream".json ]; then cat %q/"$stream".json; exit 0; fi
   if [ "$stream" = "TOPICS-STATE" ]; then
@@ -1403,7 +1391,7 @@ JSON
   exit 0
 fi
 exit 0
-`, log, streams, streams, streams, topicsStateJSON, submitsJSON, journalJSON, liveJSON)
+`, log, streams, streams, topicsStateJSON, submitsJSON, journalJSON, liveJSON)
 	if err := os.WriteFile(filepath.Join(bin, "nats"), []byte(stub), 0o700); err != nil {
 		t.Fatal(err)
 	}

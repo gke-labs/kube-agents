@@ -946,20 +946,6 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.INFO.DISPATCH_STOPS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
-			// The one stream it may edit: the capability bucket, whose age
-			// the script raises to the bound the operator computes
-			// (a2aCapBucketAge, gke-labs/kube-agents#8910). At the NATS
-			// layer, STREAM.UPDATE.KV_cap permits changing any KV_cap config
-			// field (its limits, its delete and rollup settings, its
-			// subjects); only the provision script's guard holds the edit to
-			// a raise of max_age, changing nothing else and failing the Job
-			// on a read-back that differs. It extends the authority this
-			// principal already has over the bucket, whose whole config it
-			// sets at create. The credential is the provision
-			// ServiceAccount's projected token, so whoever can run a pod or
-			// request a token as that ServiceAccount in the agent's
-			// namespace holds the same grant, as it holds the creates.
-			"$JS.API.STREAM.UPDATE.KV_cap",
 			// The two TASKS durables it makes (#4173), as natscli 0.1.5's
 			// consumer add asks for them: INFO, then CREATE with the filter
 			// token for one filter and without it for two. CREATE is

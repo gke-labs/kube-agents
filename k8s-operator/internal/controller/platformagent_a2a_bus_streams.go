@@ -561,7 +561,7 @@ func (p *BusStreamPoller) streak(agent *agentv1alpha1.PlatformAgent) *busStreamS
 
 // pollAgent is one CR's poll. It writes BusStreamsPresent and, through
 // pollBusMeta and pollCapBucketFill, A2ABusServersCurrent and
-// A2ACapBucketHasRoom, and nothing else of the status, re-runs the provision Job when a loss is confirmed, and
+// A2ACapBucketHealthy, and nothing else of the status, re-runs the provision Job when a loss is confirmed, and
 // restarts TASKS' clients once TASKS is back after a loss (restartTasksClients).
 func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	if agent.DeletionTimestamp != nil || !busProvisioned(agent) {

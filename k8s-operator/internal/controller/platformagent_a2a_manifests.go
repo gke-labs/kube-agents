@@ -4524,67 +4524,51 @@ if [ "${#` + a2aCapBucketMaxAgeEnv + `}" -gt 9 ] || [ "${` + a2aCapBucketMaxAgeE
   exit 1
 fi
 $NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --ttl="${` + a2aCapBucketMaxAgeEnv + `}s"
-# An existing cap bucket keeps every limit it was created with but its age,
-# which is raised to the bound when the bound is longer, or when the bucket
-# has none (0: created before #8910, or put back by an older operator's bus
-# restore). It is never lowered: a lower max_age drops every older entry at
-# once, the in-flight ones with them. The edit changes max_age alone, and
-# the config read back afterwards must match the one read before in every
-# other field and carry the new age, or the run fails. This principal holds
-# STREAM.UPDATE on KV_cap for this edit only (see the provision identity).
-# An empty placement is no placement: nats-server 2.10 reports one on a
-# bucket created without it, and natscli's edit sends it back without, so
-# the comparison drops it too.
-cap_cfg() { # the bucket's config with max_age, the server's metadata and an empty placement cut out, then its max_age
-  cap_info="$($NATS stream info KV_` + a2aCapBucket + ` --json | tr -d ' \t\r\n')"
-  cap_info_cfg="$(printf '%s' "${cap_info}" | sed -e 's/,"created":.*//' -e 's/"metadata":{[^}]*}//' -e 's/,"placement":{"cluster":""}//')"
-  cap_info_age="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_age":[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
-  cap_info_cfg="$(printf '%s' "${cap_info_cfg}" | sed 's/"max_age":[0-9]*//')"
-  if [ -z "${cap_info_age}" ] || [ "${cap_info_cfg#\{\"config\":}" = "${cap_info_cfg}" ]; then
-    echo "could not read the config off the KV_` + a2aCapBucket + ` stream; refusing to report this install as provisioned" >&2
-    exit 1
-  fi
-}
-# The limits that make the bucket what it is, held on every run and not only
-# after an edit: the deny on deletes, discard=new, its one subject, one
-# value per key, and a byte limit not below this render's (or none). The
-# read-back above catches an edit that moved one, but a retry would find
-# the age already raised, skip the edit and pass; this check fails that
-# retry too, and every one after, so the Job ends Failed (A2AProvisionFailed)
-# rather than Complete over a bucket that lost one. natscli 0.1.5's JSON
-# escapes the subject's ">" as \u003e, so both spellings count.
-cap_invariants() {
-  cap_bad=""
-  case "${cap_info_cfg}" in *'"deny_delete":true'*) ;; *) cap_bad="${cap_bad} deny_delete" ;; esac
-  case "${cap_info_cfg}" in *'"discard":"new"'*) ;; *) cap_bad="${cap_bad} discard" ;; esac
-  case "${cap_info_cfg}" in *'"subjects":["$KV.` + a2aCapBucket + `.>"]'*|*'"subjects":["$KV.` + a2aCapBucket + `.\u003e"]'*) ;; *) cap_bad="${cap_bad} subjects" ;; esac
-  case "${cap_info_cfg}" in *'"max_msgs_per_subject":1,'*|*'"max_msgs_per_subject":1}'*) ;; *) cap_bad="${cap_bad} max_msgs_per_subject" ;; esac
-  cap_bytes="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_bytes":-\{0,1\}[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
-  if [ -z "${cap_bytes}" ] || { [ "${cap_bytes}" != "-1" ] && [ "${cap_bytes}" -lt 268435456 ]; }; then
-    cap_bad="${cap_bad} max_bytes"
-  fi
-  if [ -n "${cap_bad}" ]; then
-    echo "the KV_` + a2aCapBucket + ` stream no longer holds the limits this render gives it:${cap_bad}; refusing to report this install as provisioned" >&2
-    echo "  config: ${cap_info_cfg}" >&2
-    echo "  Put them back with nats stream edit KV_` + a2aCapBucket + `, or delete the bucket and let this Job recreate it, which drops every entry." >&2
-    exit 1
-  fi
-}
-cap_cfg
-cap_invariants
-cap_want_ns=$((` + a2aCapBucketMaxAgeEnv + ` * 1000000000))
-if [ "${cap_info_age}" = "0" ] || [ "${cap_want_ns}" -gt "${cap_info_age}" ]; then
-  cap_before="${cap_info_cfg}"
-  echo "raising the cap bucket's max age from ${cap_info_age}ns to ${` + a2aCapBucketMaxAgeEnv + `}s (0 is none)"
-  $NATS stream edit KV_` + a2aCapBucket + ` --max-age="${` + a2aCapBucketMaxAgeEnv + `}s" -f >/dev/null
-  cap_cfg
-  if [ "${cap_info_age}" != "${cap_want_ns}" ] || [ "${cap_info_cfg}" != "${cap_before}" ]; then
-    echo "the KV_` + a2aCapBucket + ` stream read back after its max age edit does not match: max_age ${cap_info_age}ns, want ${cap_want_ns}ns" >&2
-    echo "  before: ${cap_before}" >&2
-    echo "  after:  ${cap_info_cfg}" >&2
-    exit 1
-  fi
-  cap_invariants
+# An existing cap bucket keeps the age it was created with: this principal
+# cannot edit a stream (no STREAM.UPDATE; see the provision identity). One
+# created before #8910 has none (0), and one an older operator's bus restore
+# put back has none either, so its entries never age out and it fills. That
+# is reported here with the edit that sets it, which an admin runs, and the
+# operator's A2ACapBucketHealthy condition says the same from the bus.
+# Raising the age is safe at any time; lowering it drops every older entry
+# at once.
+#
+# The limits that make the bucket what it is are held on every run: the deny
+# on deletes, discard=new, its one subject, one value per key, and a byte
+# limit not below this render's (or none). A bucket that lost one fails the
+# run, and every retry, so the Job ends Failed once its backoff is spent
+# (A2AProvisionFailed). Not exit 2: a Job failed by its podFailurePolicy is
+# what the bus reshape reads as the TASKS width refusal
+# (busProvisionRefusedOnlyForWidth), whatever the code. natscli 0.1.5's
+# JSON escapes the subject's ">" as \u003e, so both spellings count.
+cap_info="$($NATS stream info KV_` + a2aCapBucket + ` --json | tr -d ' \t\r\n')"
+cap_info_cfg="$(printf '%s' "${cap_info}" | sed -e 's/,"created":.*//' -e 's/"metadata":{[^}]*}//')"
+cap_info_age="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_age":[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
+if [ -z "${cap_info_age}" ] || [ "${cap_info_cfg#\{\"config\":}" = "${cap_info_cfg}" ]; then
+  echo "could not read the config off the KV_` + a2aCapBucket + ` stream; refusing to report this install as provisioned" >&2
+  exit 1
+fi
+cap_bad=""
+case "${cap_info_cfg}" in *'"deny_delete":true'*) ;; *) cap_bad="${cap_bad} deny_delete" ;; esac
+case "${cap_info_cfg}" in *'"discard":"new"'*) ;; *) cap_bad="${cap_bad} discard" ;; esac
+case "${cap_info_cfg}" in *'"subjects":["$KV.` + a2aCapBucket + `.>"]'*|*'"subjects":["$KV.` + a2aCapBucket + `.\u003e"]'*) ;; *) cap_bad="${cap_bad} subjects" ;; esac
+case "${cap_info_cfg}" in *'"max_msgs_per_subject":1,'*|*'"max_msgs_per_subject":1}'*) ;; *) cap_bad="${cap_bad} max_msgs_per_subject" ;; esac
+cap_bytes="$(printf '%s' "${cap_info_cfg}" | grep -o '"max_bytes":-\{0,1\}[0-9]\{1,\}' | head -n1 | cut -d: -f2 || true)"
+if [ -z "${cap_bytes}" ] || { [ "${cap_bytes}" != "-1" ] && [ "${cap_bytes}" -lt 268435456 ]; }; then
+  cap_bad="${cap_bad} max_bytes"
+fi
+if [ -n "${cap_bad}" ]; then
+  echo "the KV_` + a2aCapBucket + ` stream no longer holds the limits this render gives it:${cap_bad}; refusing to report this install as provisioned" >&2
+  echo "  config: ${cap_info_cfg}" >&2
+  echo "  Put them back with nats stream edit KV_` + a2aCapBucket + `, or delete the bucket and let this Job recreate it, which drops every entry." >&2
+  exit 1
+fi
+if [ "${cap_info_age}" = "0" ]; then
+  echo "NOTE: the cap bucket has no max age, so nothing ever leaves it and it fills; this render's is ${` + a2aCapBucketMaxAgeEnv + `}s." >&2
+  echo "  An admin sets it with: nats stream edit KV_` + a2aCapBucket + ` --max-age=${` + a2aCapBucketMaxAgeEnv + `}s" >&2
+elif [ $((` + a2aCapBucketMaxAgeEnv + ` * 1000000000)) -gt "${cap_info_age}" ]; then
+  echo "NOTE: the cap bucket's max age is $((cap_info_age / 1000000000))s, under this render's ${` + a2aCapBucketMaxAgeEnv + `}s, so an entry can expire while its task still needs it." >&2
+  echo "  An admin raises it with: nats stream edit KV_` + a2aCapBucket + ` --max-age=${` + a2aCapBucketMaxAgeEnv + `}s" >&2
 fi
 
 # feedback: the 👍 and 👎 ratings chat users gave the gateway's answers, each with
@@ -4661,8 +4645,7 @@ $NATS stream info DISPATCH_STOPS >/dev/null 2>&1 || $NATS stream add DISPATCH_ST
 # TASKS older than this render: the limits the create above could not apply.
 #
 # Provisioning is create-only convergence - the info-then-add guards never
-# edit an existing stream, which buildA2AProvisionJob says in terms (the cap
-# bucket's age, raised above, is the one exception) - so an
+# edit an existing stream, which buildA2AProvisionJob says in terms - so an
 # install whose TASKS predates a limit keeps the stream it was created with
 # and gains nothing from a re-run. Both limits this render puts on TASKS are
 # in exactly that position on every install that already has the stream, and
@@ -4778,9 +4761,8 @@ if [ "${live_submit_max_age_ns}" = "0" ] || [ "${live_submit_max_age}" -gt ` + s
   echo "  The dispatcher is told the longer one, so a finished task's tombstone outlives its submission." >&2
 fi
 # TASKS and TOPICS-JOURNAL above this render's byte caps (#4476). An existing
-# stream keeps the cap it was created with: this principal cannot edit these
-# streams (STREAM.UPDATE on the cap bucket alone; see the provision
-# identity), so the gap is
+# stream keeps the cap it was created with: this principal cannot edit a
+# stream (no STREAM.UPDATE; see the provision identity), so the gap is
 # reported with the edit that closes it and whether applying it now is safe.
 # max_bytes with discard=old evicts only what is over it, so a lower is safe
 # while the stream holds under half the new cap, which leaves room for writes
@@ -4945,10 +4927,9 @@ fi
 
 // a2aProvisionCapLowerBlock is the provision script's report for one
 // stream's byte cap, after cap_check has read it (#4476). Provisioning does
-// not edit an existing stream: the provision principal holds STREAM.UPDATE
-// on the cap bucket alone, for its age (#8910), since UPDATE can tighten any
-// limit and evict, which is the PURGE that principal refuses itself
-// (spec-nats-deployment.md). So a stream
+// not edit an existing stream: the provision principal holds no
+// STREAM.UPDATE, since UPDATE can tighten any limit and evict, which is the
+// PURGE that principal refuses itself (spec-nats-deployment.md). So a stream
 // above this render's cap is reported, and the report says whether lowering
 // it now is safe: under half the new cap held, the lower evicts nothing.
 func a2aProvisionCapLowerBlock(stream, key string, want int64) string {
@@ -5138,8 +5119,8 @@ func a2aProvisionJobForm(agent *agentv1alpha1.PlatformAgent, profileForm bool, c
 						}, {
 							// The cap bucket's age in seconds
 							// (a2aCapBucketAge): what the script creates
-							// the bucket with and raises an existing one
-							// to. An env var rather than script text, so a
+							// the bucket with, and reports an existing one
+							// short of. An env var rather than script text, so a
 							// change of bound is a new Job name and a run,
 							// and a profile change that leaves it at the
 							// floor is neither.
