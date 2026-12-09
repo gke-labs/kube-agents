@@ -28,9 +28,10 @@ request starts, the same refusal in the credential proxy, and metrics.
 container sampler, the pressure guard that fails closed, the headroom cap on a tick's spawns, the
 resident cap per worker, the refusal by queue age, the `capacity` block kind, the four
 `spec.harness.tuning.admission` fields, and the operator's default memory request for the agent
-container raised from 2 GiB to 4 GiB. Not built: the rest of Stage 1 (the front door's reply for
-`capacity`, the cost estimate, hysteresis) and Stage 2. The first change edits no SOUL, prompt or
-SOP. The tracker entries, the measurements and the sibling changes are listed under References.
+container raised from 2 GiB to 4 GiB. The front door's reply for `capacity` is built too. Not
+built: the rest of Stage 1 (the cost estimate, hysteresis) and Stage 2. The first change edits no
+SOUL, prompt or SOP. The tracker entries, the measurements and the sibling changes are listed under
+References.
 
 ## Goals
 
@@ -47,9 +48,8 @@ SOP. The tracker entries, the measurements and the sibling changes are listed un
 - Sizing the container beyond its request. The design takes the resolved request as given and
   derives its budget from it; the one sizing change it carries is the operator's default request,
   2 GiB to 4 GiB, because the presubmit install showed the two cannot be separated (below).
-- A change to what an agent says or decides. The first change edits no SOUL, prompt or SOP. The
-  front door answers a `capacity` block with the rule it already has for a blocked card; the reply
-  written for `capacity` is the next change in Stage 1.
+- A change to what an agent says or decides, other than the front door's reply to a `capacity` block.
+  The first change edits no SOUL, prompt or SOP; that reply came after it.
 - Admission inside the credential proxy. The broker has its slot cap, its child memory budget and
   its resource watermark gate
   ([`credential-proxy-child-memory-budget.md`](credential-proxy-child-memory-budget.md),
@@ -173,7 +173,7 @@ eviction fires at the request.
 - Block kinds. `block_task(conn, task_id, reason=..., kind=...)` in `hermes_cli/kanban_db.py`
   accepts `VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}` and writes
   a `blocked` event whose payload carries the kind and the reason. The notifier's blocked wake
-  relays the reason to the front door, whose rule for a blocked card
+  names the card, and the front door reads the reason from it; its rule for a blocked card
   ([`agents/chat/SOUL.md`](../../agents/chat/SOUL.md), §2 step 5) says what did not happen, why,
   and what would work instead, and ends on a retry question. A worker that spends its retries on
   429s blocks its own card with kind `transient`.
@@ -325,11 +325,13 @@ recurrence count, and a second block of the same kind after an unblock reaches
 
 The reason is one sentence of fact and one of options, in the requester's terms: MiB, seconds,
 clusters. No process id, file name or setting key, because the front door relays it in its own
-voice and must not have to translate it. The notifier's blocked wake carries it to the front door
-unchanged, and the front door's existing rule for a blocked card produces a reply from it with no
-prompt change: what did not happen, why, what would work instead, a question. The reply written for
-`capacity`, which offers no retry and names the three alternatives, is the next change in Stage 1
-and carries its own eval case.
+voice and must not have to translate it. The notifier's blocked wake names the card and its status;
+the front door reads the reason from the card with `kanban_show`. Its rule for a `capacity` block
+(`agents/chat/SOUL.md` §2 step 5) promises no retry: the reply says the install could not take the
+work now and that it will not run again on its own, names the options from the reason that fit the
+request, and ends on one of them as a question. The nightly case
+`chat-capacity-block-names-alternatives` replays that wake for a 47-cluster report and checks that
+the reply names one of the options.
 
 ### 6. The settings and where they are read
 
@@ -380,9 +382,6 @@ spec:
 
 The rest of Stage 1, each with its red-to-green case:
 
-- The front door's reply for a `capacity` block in `agents/chat/SOUL.md`: no retry, the
-  alternatives (the scheduled report, a batch of at most ten clusters, a narrower question), and the
-  `[next: …]` line for the one the user is likeliest to want.
 - The cost estimate (R3): before a request starts, clusters in scope times the per-cluster cost the
   collector reports; a request over its class budget refused at once, not queued. It is the
   mechanism that bounds a cold burst inside one tick (Failure modes, item 3).
@@ -440,13 +439,13 @@ the foreground run cut by the tool-call guard killed with its process tree (R9).
    `/proc/*/stat`, on both runtimes. Where `/proc` itself is unreadable the tree is the worker pid
    alone, about half of the worker's footprint (`hermes chat` is 207 of the 430 MiB), and the sum is
    a floor; the pressure guard, which reads the whole container, still holds.
-7. The refused card comes back. The front door's current rule ends on a retry question; a user who
-   says yes refiles the request, which waits two minutes and is refused again. A card unblocked and
-   refused again, rather than refiled, reaches the recurrence limit and routes to `triage`. Both
-   are the state until the `capacity` reply rule lands, and both tell the user why each time.
-8. The front door's reply. The first change relies on the generic blocked-card rule; the reason text carries the
-   options so that the reply names them; the rule itself is not written for `capacity` until the
-   next change.
+7. The refused card comes back. The front door's reply names the reason's options and ends on one
+   of them as a question, so the same request again is the user's choice; refiled, it can be
+   refused again. A card unblocked and refused again, rather than refiled, reaches the recurrence
+   limit and routes to `triage`. Each refusal tells the user why.
+8. The front door's reply is a model turn, so it can miss its rule: promise a retry, or name no
+   option. The nightly case `chat-capacity-block-names-alternatives` grades the reply to a planted
+   `capacity` block, and its record shows when the reply drifts.
 9. The dashboard's memory banner. It keeps reading `/proc/meminfo` through `sample_memory()` and
    describes the sandbox's 10.25 GiB, not the container; the banner is wrong today and stays wrong
    after the first change (open question 9).
@@ -475,8 +474,9 @@ on every pull request.
   is a deterministic guard: no model call is in its path, and the text it emits is the reason,
   which the front door reads under its existing blocked-card rule as it reads a `transient`
   block's. The unit tests cover each input class it acts on and the pass-through. The cases with a
-  model in the loop are item 3 below; they land with the `capacity` reply rule, the first change to
-  what an agent says, and are graded against a worker the case can grow (open question 5).
+  model in the loop are item 3 below, graded against a worker the case can grow (open question 5).
+  The `capacity` reply rule, the first change to what an agent says, carries its own case, which
+  replays a planted block instead.
 
 ### The plan, from the requirements
 
