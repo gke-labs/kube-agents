@@ -7,6 +7,17 @@ on:
 permissions:
   contents: read
 
+# Publish runs go one at a time (#8791). Two runs that overlapped moved the
+# same `:latest` tags at once, and one of them failed with ALREADY_EXISTS or
+# NOT_FOUND. `queue: max` keeps every waiting run (up to 100) and starts them
+# first in, first out. A group without it keeps one waiting run and cancels it
+# when the next merge arrives, so the commits in the middle of a burst of merges
+# would never get their images. GitHub does not promise the order, so the last
+# step points `:latest` at the head of `main`, not at this run's commit.
+concurrency:
+  group: ${{ github.workflow }}
+  queue: max
+
 jobs:
   publish-gcp:
     runs-on: ubuntu-latest
@@ -60,9 +71,6 @@ jobs:
         run: |
           .github/scripts/cloud_build_submit.sh examples/inference-replay/replay-proxy \
             --tag="$GCP_REGISTRY/replay-proxy:$GITHUB_SHA"
-          gcloud artifacts docker tags add \
-            "$GCP_REGISTRY/replay-proxy:$GITHUB_SHA" \
-            "$GCP_REGISTRY/replay-proxy:latest"
           DIGEST=$(gcloud artifacts docker images describe "$GCP_REGISTRY/replay-proxy:$GITHUB_SHA" --format="value(image_summary.digest)")
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
@@ -101,9 +109,6 @@ jobs:
         run: |
           .github/scripts/cloud_build_submit.sh agentplugins/pubsub-platform \
             --tag="$GCP_REGISTRY/pubsub-platform:$GITHUB_SHA"
-          gcloud artifacts docker tags add \
-            "$GCP_REGISTRY/pubsub-platform:$GITHUB_SHA" \
-            "$GCP_REGISTRY/pubsub-platform:latest"
           DIGEST=$(gcloud artifacts docker images describe "$GCP_REGISTRY/pubsub-platform:$GITHUB_SHA" --format="value(image_summary.digest)")
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
@@ -112,9 +117,6 @@ jobs:
         run: |
           .github/scripts/cloud_build_submit.sh agentplugins/gke-stockout-investigator \
             --tag="$GCP_REGISTRY/gke-stockout-investigator:$GITHUB_SHA"
-          gcloud artifacts docker tags add \
-            "$GCP_REGISTRY/gke-stockout-investigator:$GITHUB_SHA" \
-            "$GCP_REGISTRY/gke-stockout-investigator:latest"
           DIGEST=$(gcloud artifacts docker images describe "$GCP_REGISTRY/gke-stockout-investigator:$GITHUB_SHA" --format="value(image_summary.digest)")
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
@@ -150,3 +152,27 @@ jobs:
           cosign sign --yes "$GCP_REGISTRY/agent-sandbox@$AGENT_SANDBOX_DIGEST"
           cosign sign --yes "$GCP_REGISTRY/pubsub-platform@$PUBSUB_PLATFORM_DIGEST"
           cosign sign --yes "$GCP_REGISTRY/gke-stockout-investigator@$STOCKOUT_INVESTIGATOR_DIGEST"
+
+      # `:latest` follows the head of `main`, whatever order the runs end in.
+      # Each run points it at the head's images, so a run that ends after a
+      # newer one repairs `:latest` instead of moving it back. An image the
+      # head does not have yet is left alone: the head's own run, which waits
+      # in the queue, moves it. The images whose Cloud Build config pushes
+      # `:latest` itself are pointed here too, for the same reason. The
+      # commit-SHA tags are the contract; `:latest` is a convenience.
+      - name: Point the latest tags at the head of main
+        run: |
+          set -euo pipefail
+          head="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ -z "${head}" ]; then
+            echo "::warning title=latest tags::The head of main could not be read; the latest tags were not moved."
+            exit 0
+          fi
+          echo "The head of main is ${head}; this run built ${GITHUB_SHA}."
+          for image in platform-agent replay-proxy credential-proxy kube-proxy agent-sandbox pubsub-platform gke-stockout-investigator; do
+            if ! gcloud artifacts docker images describe "$GCP_REGISTRY/$image:$head" --format="value(image_summary.digest)" > /dev/null 2>&1; then
+              echo "${image}: no image for ${head} yet, so its own run moves latest."
+              continue
+            fi
+            gcloud artifacts docker tags add "$GCP_REGISTRY/$image:$head" "$GCP_REGISTRY/$image:latest"
+          done
