@@ -373,7 +373,11 @@ def redact_output(argv: list[str], stdout: str, cut: bool) -> tuple[str, int]:
 # are untouched. Each method's request, from the Compute Engine REST reference
 # (v1): instances.start, .stop, .reset and .delete say "The request body must
 # be empty"; instances.setLabels takes only labels and labelFingerprint, and
-# instances.setTags only items and fingerprint. Matched on the
+# instances.setTags only items and fingerprint; instances.hostError,
+# .preempted, .automaticRestart, .guestTerminate and
+# .terminateOnHostMaintenance are GCE system events with no caller request;
+# and instances.reportHostAsFaulty takes only disruptionSchedule and
+# faultReasons (no metadata). Matched on the
 # method's last two segments ([.] rather than an escape, which the filter
 # string would also read). An empty list leaves out every compute entry.
 RULE_METADATA_LOG_READ = "gcp.instance-metadata-log-read"
@@ -384,6 +388,12 @@ KEPT_COMPUTE_METHODS = (
     "instances.delete",
     "instances.setLabels",
     "instances.setTags",
+    "instances.hostError",
+    "instances.preempted",
+    "instances.automaticRestart",
+    "instances.guestTerminate",
+    "instances.terminateOnHostMaintenance",
+    "instances.reportHostAsFaulty",
 )
 COMPUTE_SERVICE_TERM = 'protoPayload.serviceName="compute.googleapis.com"'
 

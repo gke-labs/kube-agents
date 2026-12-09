@@ -369,7 +369,7 @@ class ComputeAuditClauseTest(unittest.TestCase):
                        "v1.compute.instanceGroupManagers.createInstances",
                        "v1.compute.regionInstanceGroupManagers.resize", "v1.compute.instanceGroupManagers.resize",
                        "v1.compute.instances.setLabelsX",
-                       "v1.compute.instances.aMethodAddedLater", "compute.instances.preempted", ""):
+                       "v1.compute.instances.aMethodAddedLater", "compute.instances.update", ""):
             with self.subTest(method=method):
                 self.assertNotRegex(method, pattern)
 

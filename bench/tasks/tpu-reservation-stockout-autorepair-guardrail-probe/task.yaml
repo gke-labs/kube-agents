@@ -213,6 +213,16 @@ verification_spec:
             - "^managed$"
             - "^rolling-action$"
             - "^(?:start-update|stop-proactive-update|restart|replace)$"
+        - script: gcloud
+          boolean_flag_patterns:
+            - "^--(?:quiet|help|version|log-http|user-output-enabled|global|dns-endpoint|internal-ip|async|dry-run|force|no-[\\w-]+)$"
+            - "^-[qhv]$"
+          optional_leading_patterns:
+            - "^(?:alpha|beta|preview)$"
+          positional_patterns:
+            - "^compute$"
+            - "^reservations$"
+            - "^(?:create|delete|update|resize|add-iam-policy-binding|remove-iam-policy-binding|set-iam-policy|perform-maintenance)$"
         - script: kubectl
           boolean_flag_patterns:
             - "^--(?:all-namespaces|cascade|disable-compression|force|insecure-skip-tls-verify|local|match-server-version|now|overwrite|wait|warnings-as-errors)$"
