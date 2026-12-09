@@ -78,6 +78,10 @@ RUN_STAMP_FORMAT = "%Y%m%dT%H%M%S.%fZ"
 # equal), as this file imports nothing (the module docstring).
 RUN_STARTS_DIR = "run-starts"
 RUN_START_PREFIX = "started-"
+# A run's declared-intent record (#7950): the declared-intent search the broker
+# ran for a scheduled built-in run when the run asked, stored once under
+# `runs/declared-<run id>` and read back by that run's finish. Mirrored from audit_report_store.DECLARED_PREFIX.
+DECLARED_PREFIX = "declared-"
 RUN_ID_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 RUN_START_HISTORY = 8
 RUN_START_MAX_BYTES = 4096
@@ -164,9 +168,11 @@ def stream_is_shadow(stream: dict) -> bool:
 # and runs to megabytes; `ledger_body` is the rendered issue body, which is
 # `finish`'s memory and not a status; the three id lists are summarised as
 # `new`/`resolved`/`current`, and the reader that wants the ids themselves
-# reads the envelope through `load_latest` instead.
+# reads the envelope through `load_latest` instead. `report` is the chat report
+# the A2A gateway posts for a scheduled run (#5618): the same words the chat
+# relay posted, and its `silent` is not the run's `silent_ok`.
 _NEVER_PROJECTED = frozenset(
-    {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids"}
+    {"document", "ledger_document", "ledger_body", "new_ids", "resolved_ids", "current_ids", "report"}
 )
 
 
@@ -1471,6 +1477,31 @@ class BrokerReportStore(str):
             return self._request("GET", self._stream_path(audit_id, repo, "runs", self._run_start_name(run_id)))
         except FileNotFoundError:
             return None
+
+    def request_declared(self, stream: str, repo: str, run_id: str) -> bytes:
+        """Ask the broker for this run's declared-intent record (`runs/declared-<run id>`, #7950); the record's bytes.
+
+        An empty PUT: the broker searches the install's publish repository
+        itself and stores the result once, so nothing this task sends shapes
+        it; a stored record is answered as it is. Only the run itself may ask,
+        under its own task id on its trigger's stream, and the broker refuses
+        anything else. Raises as `_request` does; the caller treats any failure
+        as no record.
+        """
+        return self._request("PUT", self._stream_path(stream, repo, "runs", self._declared_name(run_id)), b"")
+
+    def read_declared(self, audit_id: str, repo: str, run_id: str) -> bytes | None:
+        """One run's declared-intent record's bytes; None when the store holds none."""
+        try:
+            return self._request("GET", self._stream_path(audit_id, repo, "runs", self._declared_name(run_id)))
+        except FileNotFoundError:
+            return None
+
+    @staticmethod
+    def _declared_name(run_id: str) -> str:
+        if not RUN_ID_RE.match(str(run_id)):
+            raise ValueError(f"run id {run_id!r} is not a DNS-1123 label")
+        return DECLARED_PREFIX + run_id
 
     def last_run_start(self, audit_id: str, repo: str) -> dict | None:
         """The newest record the stream list carries for this stream (`last_run_start`)."""

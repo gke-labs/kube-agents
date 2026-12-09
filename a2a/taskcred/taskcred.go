@@ -364,8 +364,9 @@ type ScheduledRun struct {
 
 // ReportRun is the scheduled built-in run a task below it belongs to (#7950):
 // Task is that run's own task id and Stream the report stream its trigger
-// binds. The broker admits one write to it, the run's declared-intent record
-// (declared-<Task> under Stream), and nothing else. Only
+// binds. Nothing issues it and the broker grants nothing on it: the run's
+// declared-intent record is computed by the broker on the run's own request
+// (#7950), and this reader goes once nothing minted can carry it. Only
 // AudienceCredentialProxy carries one.
 type ReportRun struct {
 	Task   string `json:"task"`
@@ -406,7 +407,8 @@ type Claims struct {
 	Expires  time.Time
 
 	// Target is for AudienceCredentialProxy only, and required there except
-	// on a report credential (ReportOnly) and a claims-only one (ClaimsOnly).
+	// on a report credential (ReportOnly), a claims-only one (ClaimsOnly) and
+	// a repository-read one (RepoReadOnly).
 	// It names a cluster or a project alone (#6667); see Target.
 	Target *Target
 
@@ -450,7 +452,8 @@ type Claims struct {
 	// Permits, a Trigger, Interactive, a ScheduledRun or a ReportRun, and is
 	// never at ReportTier; a Requester may come with it. Mint writes the claim
 	// only when true, and Verify refuses it present and anything but true.
-	// Readers came first: nothing mints it yet.
+	// The dispatcher mints it for a read-tier task naming no cluster of a
+	// profile that set spec.repositoryReads.
 	RepoRead bool
 
 	// IssuedAt, ID (the jti) and Issuer are set by Mint and read back by

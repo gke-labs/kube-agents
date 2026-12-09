@@ -265,7 +265,7 @@ yields no flag from all three.
 - `test_gke_endpoint.py` also pins the `provisional` mark on a failed own describe, that an
   absent identity is cached, and that a private-only cluster in another region names global
   access.
-- `test_credential_proxy.py`: a caller's unflagged `get-credentials` gets the rule's flags
+- `test_credential_proxy_executor.py`: a caller's unflagged `get-credentials` gets the rule's flags
   spliced in, with the target read through gcloud's flag shapes and the project defaulted to
   the broker's own; one that names an endpoint is run as given; a kubeconfig written from a
   provisional decision, or from none, by either writer, is served inside its window and

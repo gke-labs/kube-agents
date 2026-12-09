@@ -151,6 +151,10 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 	}
 	// Before the bus: a kube-proxy the pod names but can't be reached
 	// through stops the worker before it can be offered a task.
+	pw.KubeProxy.ActiveSkillFile = strings.TrimSpace(pw.KubeProxy.ActiveSkillFile)
+	if pw.KubeProxy.ActiveSkillFile == "" {
+		pw.KubeProxy.ActiveSkillFile = ActiveSkillPathForTokenFile(pw.TaskTokenFile)
+	}
 	kubeProxy, err := startKubeProxyLoopback(pw.KubeProxy, cfg.Logger)
 	if err != nil {
 		return err
@@ -571,6 +575,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	cfg.HarnessEnv = append([]string(nil), w.cfg.HarnessEnv...)
 	// A profile task's tool calls go on the worker's log (toollog.go).
 	cfg.ToolLines = &ToolLines{Skills: w.skills}
+	cfg.VerbatimResults = verbatimFor(h.offer.Kind, w.cfg.VerbatimResults)
 	h.done = make(chan turnOutcome, 1)
 	bus, closeTaskBus := w.b, func() {}
 	if h.taskCredential != "" {
@@ -624,6 +629,9 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 		}
 	}
 	cfg.HarnessEnv = append(cfg.HarnessEnv, taskParameterEnv(h.origin, cfg.Logger)...)
+	// The task's own cap on its model turns, below the worker's budget
+	// (#8121), in this task's copy of the driver only.
+	cfg.Driver = taskTurnBudget(cfg.driver(), taskMaxTurns(h.origin), cfg.Logger, cfg.TaskID)
 	// After the parameters, so that even a name they could spell can't stand
 	// in for the trigger's (they can't: their prefix is PROFILE_TASK_).
 	cfg.HarnessEnv = append(withoutTriggerEnv(cfg.HarnessEnv), taskTriggerEnv(h.origin, cfg.Logger)...)
@@ -783,8 +791,9 @@ func (w *profileWorker) makeWriteRefusalFile(cfg *Config) func() {
 
 // makeActiveSkillFile binds the per-task active-skill file beside
 // TaskTokenFile (on the task-token tmpfs off /scratch) so core-agent-harness
-// can record loaded skills for mcp-relay and credential_proxy_client. Any
-// leftover file from an earlier task is removed first and again on task exit.
+// can record loaded skills for mcp-relay, credential_proxy_client, and
+// KubeProxyLoopback. Any leftover file from an earlier task is removed first
+// and again on task exit.
 func (w *profileWorker) makeActiveSkillFile(cfg *Config) func() {
 	path := ActiveSkillPathForTokenFile(w.pw.TaskTokenFile)
 	if path == "" {
@@ -884,6 +893,21 @@ func taskParameterEnv(origin *lib.Envelope, log interface{ Warn(string, ...any) 
 		env = append(env, "PROFILE_TASK_"+strings.ToUpper(name)+"="+value)
 	}
 	return env
+}
+
+// taskMaxTurns is the submission's cap on the task's model turns, zero
+// (none) when it carries none or its task parameters can't be read (which
+// taskParameterEnv logs).
+func taskMaxTurns(origin *lib.Envelope) int32 {
+	var msg lib.Message
+	if err := json.Unmarshal(origin.Payload, &msg); err != nil {
+		return 0
+	}
+	params, ok, err := lib.TaskParametersOf(msg.Parts)
+	if err != nil || !ok {
+		return 0
+	}
+	return params.MaxTurns
 }
 
 // taskParameters is the submission's declared parameters, none when it

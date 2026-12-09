@@ -587,10 +587,11 @@ AUDITS: dict[str, AuditSpec] = {
             "missing-nodelocal-dnscache",
             "firewall-health-check-shadowed",
             "firewall-orphaned-cluster-rule",
+            "firewall-orphaned-service-rule",
         ),
         # SOP §2's target rule: one `<project>/<region>/<subnet>` entry per
         # subnet for the IPAM check, one `project/<id>` entry for the other
-        # eight. This stream enumerates no clusters.
+        # nine. This stream enumerates no clusters.
         scopes=(
             ("subnet", ("subnet-ip-exhaustion",)),
             (
@@ -604,6 +605,7 @@ AUDITS: dict[str, AuditSpec] = {
                     "missing-nodelocal-dnscache",
                     "firewall-health-check-shadowed",
                     "firewall-orphaned-cluster-rule",
+                    "firewall-orphaned-service-rule",
                 ),
             ),
         ),
@@ -611,13 +613,14 @@ AUDITS: dict[str, AuditSpec] = {
         # sets, each peered network's MTU, and reads nothing live, so the only
         # one a repository declaration may keep off the ledger (a jumbo-frame
         # network peered with a 1460 one on purpose). One arm, one object kind
-        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other eight are
+        # (`NetworkPeering/<a>--<b>`), so no arm rule. The other nine are
         # faults no declaration excuses: a range under 15% free, a VM at its
         # NAT port ceiling, a rejected PSC connection, a preview or duplicate
         # Cloud Armor rule on a production backend, a management port open to
         # the internet on a live external address, a Standard cluster without
         # NodeLocal DNSCache, a DENY that blocks the health-check probes of
-        # live backends, a GKE rule left by a deleted cluster.
+        # live backends, a GKE rule left by a deleted cluster, a GKE rule left
+        # by a deleted Service.
         declarable=("mtu-packet-fragmentation",),
     ),
     "gce-compute-fleet-audit": AuditSpec(
@@ -787,7 +790,7 @@ SERVICE_OWNED_RULE_PHRASE = "the rule written by GKE for Service(s) "
 # The checks whose fix for that rule is the Service. §2.8 names the Service
 # behind the shadowed allows, not the finding's own rule (a DENY a person
 # owns); §2.9 carries the same clause, but deleting a confirmed orphan is its
-# fix.
+# fix, as deleting the rule of a Service that is gone is §2.10's.
 SERVICE_OWNED_RULE_CHECKS = ("firewall-world-open-ingress",)
 # The finding object of a firewall rule, and the gcloud words that change one.
 FIREWALL_RULE_OBJECT_PREFIX = "FirewallRule/"
@@ -1540,6 +1543,7 @@ CHECK_PHRASES = {
     "missing-nodelocal-dnscache": "{object} cluster runs without NodeLocal DNSCache",
     "firewall-health-check-shadowed": "{object} firewall rule blocks load-balancer health checks",
     "firewall-orphaned-cluster-rule": "{object} firewall rule outlived its GKE cluster",
+    "firewall-orphaned-service-rule": "{object} firewall rule outlived its Service",
     # GCE Compute Engine and MIG Fleet Audit
     "gce-startup-script-status": "{object} startup script failed",
     "mig-convergence-stalled": "{object} instance group isn't converging",
@@ -1982,9 +1986,11 @@ MAX_COMMAND_CHARS = 2000
 MAX_TEXT_CHARS = 1500
 MAX_NOTE_CHARS = 2000
 # A target's `notes`: what the collector read but could not show, written for
-# the reader and never counted as a coverage gap (`scope_notes`). The GCE
-# collector is the one producer: rotated serial consoles, and what its
-# conntrack check could not see (docs/designs/fleet-audit-collector-manifest.md).
+# the reader and never counted as a coverage gap (`scope_notes`): the GCE
+# collector's rotated serial consoles and what its conntrack check could not
+# see, and the networking collector's unmeasured host ranges and undecided
+# `firewall-orphaned-service-rule` rules
+# (docs/designs/fleet-audit-collector-manifest.md).
 SCOPE_NOTES_KEY = "notes"
 # The key on `finish`'s JSON line that holds the targets' notes as
 # `{target, note}` objects (`notes_payload`). It is on the line only when a
@@ -3181,6 +3187,23 @@ MANIFEST_STARTED_KEY = "started_at"
 # so a reader can tell a report from a run that started before its own window
 # from one this run produced, where `finished_at` alone cannot.
 ENVELOPE_STARTED_KEY = "started_at"
+# The chat-ready report `finish` stores in the envelope for the A2A gateway's
+# relay, which posts it in place of the run's final message (#5618,
+# scheduling-on-profiles.md §4 item 2): the same words the chat record holds,
+# and whether the run was quiet. No `card` yet: its builder
+# (slack_audit_report) is not in the sandbox a profile run uses (#6162). The
+# gateway reads it through the broker and trusts only the broker's writer
+# stamp beside the envelope, never this object, for whose run it is.
+ENVELOPE_REPORT_KEY = "report"
+# STORE_BODY_MAX_BYTES is the report store's cap on one body
+# (audit_report_store.py, REPORT_MAX_BYTES): an envelope over it is refused.
+STORE_BODY_MAX_BYTES = 1 << 20
+ENVELOPE_REPORT_SCHEMA = "kube-agents.report/v1"
+# The bound on what the report adds to the envelope, measured as
+# `write_report` writes it, against the store's 1 MiB cap (the findings
+# `document` is the envelope's unbounded part): the gateway cuts the text at
+# the same 24 KiB, so nothing past it would reach a channel.
+ENVELOPE_REPORT_TEXT_MAX = 24 * 1024
 # `report_envelope`'s default for `started_at`: read the run start when the
 # envelope is built. `_finish` passes the start it read before its checks.
 RUN_START_UNREAD = object()
@@ -3590,6 +3613,13 @@ SHADOW_STREAM_KEY = "shadow_stream"
 SHADOW_SUMMARY_KEY = "shadow_summary"
 # The run record's mark that `start` began a shadow run.
 RUN_RECORD_SHADOW_KEY = "shadow"
+# A delegated declared-intent search (#7950): a fleet-audit profile task's
+# credential reads no repository, so its `start` asks the credential broker to
+# search the install's publish repository (`search_is_delegated`: a scheduled
+# shadow run, decided by the task). This run's record
+# says so: `searched` is empty, the record carries this key, and `finish`
+# joins the broker's record or withholds every declarable posture.
+RUN_RECORD_SEARCH_DELEGATED_KEY = "search_delegated"
 # What reads as "not a shadow run" in SHADOW_TASK_ENV; anything else set reads
 # as one, so a spelling the runtime didn't mean as false can't publish live.
 SHADOW_TASK_FALSE = frozenset({"false", "0", "no", "off"})
@@ -5455,6 +5485,66 @@ def since_scheduled_line(payload: dict, delta_known: bool = True) -> str | None:
     return CHAT_REPORT_SINCE_SCHEDULED_LINE.format(changes=HEADLINE_CLAUSE_SEPARATOR.join(changes))
 
 
+def _encodable(text: str) -> str:
+    """`text` with each lone surrogate (a broken escape in the findings JSON),
+    which has no UTF-8 form, as "?"."""
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+def _clip_as_written(text: str, limit: int) -> str:
+    """The longest prefix of `text` whose JSON string, as `write_report`
+    writes it (ASCII escapes), is at most `limit` bytes, quotes left out.
+
+    An escaped character is never shorter than its UTF-8 form, so the
+    gateway's own UTF-8 cut at the same size leaves the prefix whole.
+    """
+    if len(json.dumps(text)) - 2 <= limit:
+        return text
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if len(json.dumps(text[:mid])) - 2 <= limit:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low]
+
+
+def attach_chat_report(envelope: dict, render: Callable[[], str], silent: bool) -> str | None:
+    """Set the envelope's `report` from `render()`'s text, and return that text. Best-effort.
+
+    Called before `write_report`, so anything that keeps the report from
+    building, a render included, leaves the envelope without one and the
+    store write and the run go on: the gateway then posts the run's final
+    message, as before the report existed. The text is None when the render
+    itself failed, for a caller that needs it to render again after the write.
+    """
+    try:
+        text = render()
+    except Exception as exc:  # noqa: BLE001 -- the report is optional; the store write is not
+        log(f"WARNING: the stored envelope carries no chat report: {exc}")
+        return None
+    try:
+        envelope[ENVELOPE_REPORT_KEY] = envelope_chat_report(text, silent)
+    except Exception as exc:  # noqa: BLE001 -- as above
+        log(f"WARNING: the stored envelope carries no chat report: {exc}")
+    return text
+
+
+def envelope_chat_report(text: str, silent: bool) -> dict:
+    """The envelope's `report` object (ENVELOPE_REPORT_KEY) for `text`.
+
+    `text` is the run's chat report, the words the chat record holds for this
+    repository; `silent` is `finish`'s quiet verdict for it (`silent_ok`).
+    The body's redaction backstop is applied, as to the envelope's document.
+    """
+    return {
+        "schema": ENVELOPE_REPORT_SCHEMA,
+        "text": _clip_as_written(redact_secrets(_encodable(text)), ENVELOPE_REPORT_TEXT_MAX),
+        "silent": bool(silent),
+    }
+
+
 def render_chat_report(
     audit_id: str,
     payload: dict,
@@ -5586,6 +5676,13 @@ def write_report(
         return False
     try:
         text = json.dumps(envelope, indent=2, sort_keys=True) + "\n"
+        if len(text.encode("utf-8")) > STORE_BODY_MAX_BYTES and ENVELOPE_REPORT_KEY in envelope:
+            # The chat report is optional and must never cost the run its
+            # store write: an envelope it would push over the store's body
+            # cap goes without it, and the gateway posts the run's message.
+            log(f"WARNING: the stored envelope for {audit_id} carries no chat report: it would pass the store's size cap")
+            envelope.pop(ENVELOPE_REPORT_KEY)
+            text = json.dumps(envelope, indent=2, sort_keys=True) + "\n"
         stamp = now.astimezone(timezone.utc).strftime(REPORT_STAMP_FORMAT)
         store.write_run(f"{stamp}.json", text)
         # A copy, not a symlink: one fewer behaviour to ask of the mount.
@@ -19064,6 +19161,7 @@ def write_run_record(
     sources: list[dict] | None = None,
     decision: LedgerDecision | None = None,
     shadow: bool = False,
+    search_delegated: bool = False,
 ) -> str:
     """Record which repositories this run's declared-intent step must search.
 
@@ -19098,6 +19196,7 @@ def write_run_record(
                 RUN_RECORD_SOURCES_KEY: list(sources or []),
                 RUN_RECORD_STARTED_KEY: datetime.now(timezone.utc).strftime(RUN_TIMESTAMP_FORMAT),
                 **({RUN_RECORD_SHADOW_KEY: True} if shadow else {}),
+                **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if search_delegated else {}),
                 **(
                     {
                         RUN_RECORD_UNREACHABLE_KEY: {"repo": unreachable[0], "reason": unreachable[1]},
@@ -20006,6 +20105,10 @@ def read_run_record(audit_id: str, repo: str | None = None) -> dict | None:
             if isinstance(sources, list)
             else []
         ),
+        # A delegated search (#7950): the broker computed the record, and it
+        # is joined from the report store. Present only then,
+        # so every other run's record reads as it did.
+        **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if data.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is True else {}),
     }
 
 
@@ -20031,19 +20134,178 @@ def join_harness_declarations(
     derived ones.
     """
     fold_searched_record(data, record)
+    # A delegated search's result, from the report store (#7950): its
+    # `searched` joins as start's own does, and its declarations join start's
+    # file. Nothing joins when the run's record says the search was its own.
+    delegated = delegated_search_result(audit_id, record)
+    if delegated is not None:
+        fold_searched_record(data, {RUN_RECORD_SEARCHED_KEY: delegated[0]})
     # Split once, against the day the run started — the same day the
     # validator holds a hand-written `declaration.expires` to — so one
     # `finish`, or a later `remediate`, gives a date one answer whichever
     # route filed it, and a retry after midnight reads the run as the run.
     # The join reports a lapsed entry against the finding it covered; the
     # manifest route and the shields read only the standing ones.
-    standing, expired = split_expired_declarations(
-        read_declarations(audit_id, repo=repo), today=run_start_day(audit_id)
-    )
+    filed = read_declarations(audit_id, repo=repo) + (delegated[1] if delegated is not None else [])
+    standing, expired = split_expired_declarations(filed, today=run_start_day(audit_id))
     moved = apply_declarations(data, standing, expired=expired)
     from_manifest = declare_collector_candidates(data, standing, manifest)
     shielded = shield_declared_account_siblings(data, standing, manifest)
     return [str(finding.get("id", "")) for finding in moved] + from_manifest, shielded, shield_filed_namespaces(standing)
+
+
+def search_is_delegated(shadow: bool) -> bool:
+    """Whether this `start` leaves its declared-intent search to the credential broker (#7950).
+
+    Decided by the task, not the model's command line, as shadow mode is: a
+    shadow run dispatched from a schedule (SHADOW_TRIGGER_STREAM_ENV set) is a
+    profile task, whose credential reads no repository, so its search is the
+    broker's, which admits a request only under the run's trigger. A shadow
+    run started by hand has no trigger and searches for itself, and a live
+    run's search is always its own.
+    """
+    return shadow and bool((os.environ.get(SHADOW_TRIGGER_STREAM_ENV) or "").strip())
+
+
+def request_delegated_search(audit_id: str) -> bool:
+    """Ask the broker to compute this run's declared-intent record (#7950); whether it answered with one.
+
+    A scheduled shadow run on a profile reads no repository, so its `start`
+    leaves the search to the credential broker (`search_is_delegated`): an empty PUT of
+    `runs/declared-<this task>` on the run's own stream (`shadow_stream`) and
+    the install's store key (`shadow_store_repo`, the key the broker admits),
+    and the broker searches the install's publish repository itself and
+    stores the result. Nothing here raises: a store that can't be reached, a refusal
+    or a failed search leaves no record, and `finish` then withholds every
+    declarable posture, as it does for a search of its own that failed.
+    """
+    # An install with no repository has nothing to search, so the step owes
+    # nothing and nothing is withheld; the broker would only refuse (409).
+    try:
+        store_repo = shadow_store_repo(audit_id)
+    except Exception:  # noqa: BLE001 - a list that can't be read is no request
+        store_repo = None
+    if store_repo == NO_FORGE_REPO:
+        log("Declared intent: the install has no repository to search; nothing is asked or owed.")
+        return False
+    store = _report_store_client()
+    run_id = _report_status().task_id_from_credential()
+    if store is None or run_id is None or store_repo is None:
+        log("Declared intent: the search is delegated, but no report store, task id or store key is available; withheld.")
+        return False
+    try:
+        store.request_declared(shadow_stream(audit_id), store_repo, run_id)
+    except Exception as exc:  # noqa: BLE001 - no record is the one answer
+        log(f"Declared intent: the broker computed no record for this run ({type(exc).__name__}); withheld.")
+        return False
+    log("Declared intent: the broker searched the publish repository for this run; finish reads its record.")
+    return True
+
+
+def delegated_search_result(audit_id: str, record: dict | None) -> tuple[list[str], list[dict]] | None:
+    """`(searched, declarations)` from this run's declared-intent record in the report store, or None.
+
+    Read only when the run's record says its search was delegated
+    (`search_is_delegated`, #7950), and only from the broker store, on
+    the run's own stream (`shadow_stream`) and the install's store key
+    (`shadow_store_repo`), under this task's own run id: the record the broker
+    computed itself when `start` asked for it (`request_delegated_search`).
+    Anything that isn't that record, for this run and repository, is no
+    record, and no record leaves every declarable posture withheld. A
+    `searched` entry is kept only when it names the record's own repository
+    with a commit, so the record can credit nothing else.
+    """
+    if not isinstance(record, dict) or record.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is not True:
+        return None
+    store = _report_store_client()
+    run_id = _report_status().task_id_from_credential()
+    # The install's store key, as `start` asked under and as the broker
+    # names the record's repository: never the run record's word for it.
+    try:
+        repo = shadow_store_repo(audit_id)
+    except Exception:  # noqa: BLE001 - a list that can't be read is no record
+        repo = None
+    if store is None or run_id is None or not isinstance(repo, str) or not repo or repo == NO_FORGE_REPO:
+        log("Declared intent: the search was delegated, but no report store record can be read; withheld.")
+        return None
+    try:
+        raw = store.read_declared(shadow_stream(audit_id), repo, run_id)
+    except Exception as exc:  # noqa: BLE001 — an unreadable record is no record
+        log(f"Declared intent: the delegated search's record could not be read ({type(exc).__name__}); withheld.")
+        return None
+    if raw is None:
+        log("Declared intent: the delegated search wrote no record for this run; withheld.")
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        log("Declared intent: the delegated search's record is not JSON; withheld.")
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("run_id") != run_id
+        or not isinstance(data.get("repo"), str)
+        or _ledger_key(data["repo"].strip()) != _ledger_key(repo.strip())
+    ):
+        log("Declared intent: the delegated search's record names another run or repository; withheld.")
+        return None
+    own = _ledger_key(repo.strip())
+    searched = [
+        entry
+        for entry in data.get(RUN_RECORD_SEARCHED_KEY) or []
+        if isinstance(entry, str)
+        and _ledger_key(entry.partition("@")[0].strip()) == own
+        and _searched_entry(entry.partition("@")[0], entry.partition("@")[2]) == entry
+    ]
+    if not searched:
+        # No search credited: nothing the record declares is joined either.
+        return [], []
+    declarations = _revalidated_delegated_declarations(data.get(DECLARATIONS_KEY), audit_id, repo)
+    return searched, declarations
+
+
+def _revalidated_delegated_declarations(entries: object, audit_id: str, repo: str) -> list[dict]:
+    """The record's declarations, each rebuilt through `parse_declarations`' own rules.
+
+    A declaration silences a finding, and the record comes from outside this
+    run (the broker computed it), so none is taken as written: each is fed back through the parser as a
+    one-item note (a declarable check for this stream, `Kind/name`, no
+    roll-up, a valid cluster and expiry), keeps only the fields that parser
+    files, and must name the record's own repository and a plain
+    repository-relative path. The excerpt is kept as bounded text.
+    """
+    import yaml
+
+    declarable = audit_declarable_checks(audit_id)
+    own = _ledger_key(repo.strip())
+    out: list[dict] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        entry_repo = entry.get("repo")
+        if (
+            not isinstance(entry_repo, str)
+            or _ledger_key(entry_repo.strip()) != own
+            or not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or ".." in Path(path).parts
+        ):
+            continue
+        item = {field: entry.get(field) for field in DECLARATION_ITEM_FIELDS}
+        for optional in (DECLARATION_CLUSTER_FIELD, DECLARATION_EXPIRES_FIELD):
+            if optional in entry:
+                item[optional] = entry[optional]
+        note = "---\n" + yaml.safe_dump({"type": "declaration", DECLARES_KEY: [item]}, sort_keys=True) + "---\n"
+        parsed = parse_declarations(note, repo=repo, path=path, declarable=declarable)
+        if len(parsed) != 1:
+            continue
+        rebuilt = parsed[0]
+        excerpt = entry.get("excerpt")
+        rebuilt["excerpt"] = clip_text(excerpt, MAX_EXCERPT_CHARS) if isinstance(excerpt, str) else ""
+        out.append(rebuilt)
+    return out
 
 
 def run_start_day(audit_id: str) -> date:
@@ -22965,13 +23227,29 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     # `.kube-agents/intent.yaml` names, and each one read completely recorded
     # as `owner/name@sha`. Nothing in it raises; a repository it could not
     # read is left out and `finish` withholds that repository's postures.
-    declarations, searched, sources = discover_declarations(
-        audit_id, repo, root, context_entries
-    )
+    #
+    # A delegated search reads nothing here: the run's credential reads no
+    # repository, so the broker searches, and the record says so.
+    search_delegated = search_is_delegated(shadow)
+    if search_delegated:
+        declarations, searched, sources = [], [], []
+    else:
+        declarations, searched, sources = discover_declarations(
+            audit_id, repo, root, context_entries
+        )
     declarations_path = write_declarations(audit_id, repo, declarations)
     write_run_record(
-        audit_id, repo, context, searched=searched, sources=sources, decision=decision, shadow=shadow
+        audit_id,
+        repo,
+        context,
+        searched=searched,
+        sources=sources,
+        decision=decision,
+        shadow=shadow,
+        search_delegated=search_delegated,
     )
+    if search_delegated:
+        request_delegated_search(audit_id)
 
     print(
         json.dumps(
@@ -25101,14 +25379,43 @@ def _finish_without_forge(
         )
     # A diverted run wrote nothing to the ledger, so when its write fails the
     # stored record of the last published run is still correct.
+    since_scheduled = since_scheduled_line(payload, delta_known)
+
+    def no_forge_summary(held_by_store: bool) -> str:
+        # The store is the only record on this install, so the note says
+        # whether it holds this run rather than promising it.
+        return render_no_forge_summary(
+            audit_id,
+            data,
+            gaps,
+            new_ids,
+            resolved_ids,
+            delta_known,
+            held,
+            unreachable_note(unreachable, stored=held_by_store, probe=probe),
+            len(unpublished),
+            since_scheduled=since_scheduled,
+            unread=unread,
+            stored=held_by_store,
+            # A noted hold has its own line, and an object that is visible
+            # again is named.
+            noted=noted,
+            cleared=payload.get(NOTED_CLEARED_KEY) or [],
+        )
+
+    # The envelope's report is read only once the store holds it, so it is
+    # rendered as stored. A shadow run's report is kept, never posted, so its
+    # envelope carries none for the gateway to post.
+    if not shadow:
+        attach_chat_report(
+            envelope, lambda: no_forge_summary(True), bool(payload["silent_ok"]) and unreachable is None
+        )
     stored = write_report(stream, envelope, now, ledger_unchanged=unreachable is not None)
     if shadow and not stored:
         raise RuntimeError(
             f"the report store did not keep this shadow run's report ({stream}); the "
             "store is its only output, so the run fails."
         )
-    # The store is the only record on this install, so the note says whether
-    # it holds this run rather than promising it.
     note = unreachable_note(unreachable, stored=stored, probe=probe)
     payload["no_forge"] = note
     payload.update(marker)
@@ -25117,22 +25424,7 @@ def _finish_without_forge(
     # every run: the install is set up to publish, and nothing else tells the
     # operator that it does not.
     payload["silent_ok"] = bool(payload["silent_ok"]) and stored and unreachable is None
-    payload["summary"] = render_no_forge_summary(
-        audit_id,
-        data,
-        gaps,
-        new_ids,
-        resolved_ids,
-        delta_known,
-        held,
-        note,
-        len(unpublished),
-        since_scheduled=since_scheduled_line(payload, delta_known),
-        unread=unread,
-        stored=stored,
-        noted=noted,
-        cleared=payload.get(NOTED_CLEARED_KEY) or [],
-    )
+    payload["summary"] = no_forge_summary(stored)
     if shadow:
         payload[SHADOW_KEY] = True
         payload[SHADOW_STREAM_KEY] = stream
@@ -25881,31 +26173,39 @@ def _finish_store_ledger(
     envelope[LEDGER_KEY] = LEDGER_STORE
     if listing_refusal:
         envelope[REMEDIATION_REFUSED_KEY] = listing_refusal
+    since_scheduled = since_scheduled_line(payload, delta_known)
+
+    def store_ledger_summary(held_by_store: bool) -> str:
+        return render_no_forge_summary(
+            audit_id,
+            data,
+            gaps,
+            new_ids,
+            resolved_ids,
+            delta_known,
+            held,
+            store_ledger_note(decision, stored=held_by_store, noun=noun),
+            len(payload.get(UNPUBLISHED_CANDIDATES_KEY) or []),
+            since_scheduled=since_scheduled,
+            unread=sorted(unread_ids),
+            stored=held_by_store,
+            prs=payload,
+            unaccounted=unaccounted_ids,
+            noun=noun,
+            noted=noted,
+            cleared=payload.get(NOTED_CLEARED_KEY) or [],
+        )
+
+    # The envelope's report is read only once the store holds it, so it is
+    # rendered as stored.
+    attach_chat_report(envelope, lambda: store_ledger_summary(True), bool(payload["silent_ok"]))
     stored = write_report(audit_id, envelope, now, ledger_unchanged=held_open)
     note = store_ledger_note(decision, stored=stored, noun=noun)
     payload[LEDGER_NOTE_KEY] = note
     # The store is the only record of this ledger, so a run it does not hold
     # is never quiet.
     payload["silent_ok"] = bool(payload["silent_ok"]) and stored
-    payload["summary"] = render_no_forge_summary(
-        audit_id,
-        data,
-        gaps,
-        new_ids,
-        resolved_ids,
-        delta_known,
-        held,
-        note,
-        len(payload.get(UNPUBLISHED_CANDIDATES_KEY) or []),
-        since_scheduled=since_scheduled_line(payload, delta_known),
-        unread=sorted(unread_ids),
-        stored=stored,
-        prs=payload,
-        unaccounted=unaccounted_ids,
-        noun=noun,
-        noted=noted,
-        cleared=payload.get(NOTED_CLEARED_KEY) or [],
-    )
+    payload["summary"] = store_ledger_summary(stored)
     append_chat_report(
         audit_id, repo, payload["summary"], now, refinish=bool(payload.get(REFINISH_KEY))
     )
@@ -27841,23 +28141,30 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
             not_rechecked=not_rechecked,
             started_at=run_started,
         )
-        stored = write_report(audit_id, envelope, now, ledger_unchanged=body_untouched)
         # A HELD line prints no counts, so it keeps its own label.
         whole_run = baseline.from_entry and payload["status"] == "CLEAN"
         run_resolved = 0 if gaps else len(set(baseline.ids) - retired_ids)
         whole_run_payload = whole_run_chat_payload(
             payload, baseline, scheduled, published_ids, gaps, reported_under_gap, retired_ids
         )
-        append_chat_report(
-            audit_id,
-            repo,
-            render_chat_report(
+        def render_text() -> str:
+            return render_chat_report(
                 audit_id,
                 whole_run_payload if whole_run else payload,
                 data,
                 baseline.known if whole_run else delta_known,
                 (0, run_resolved) if whole_run else None,
-            ),
+            )
+
+        chat_text = attach_chat_report(envelope, render_text, bool(payload["silent_ok"]))
+        stored = write_report(audit_id, envelope, now, ledger_unchanged=body_untouched)
+        # A render that failed above fails here again, after the store write,
+        # as it did before the envelope carried the report.
+        chat_text = render_text() if chat_text is None else chat_text
+        append_chat_report(
+            audit_id,
+            repo,
+            chat_text,
             now,
             refinish=bool(payload.get(REFINISH_KEY)),
             whole_run=whole_run,
@@ -28415,7 +28722,6 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
         not_rechecked=unread_entries,
         started_at=run_started,
     )
-    stored = write_report(audit_id, envelope, now)
     run_counts = None
     if baseline.from_entry and baseline.known:
         # The run's delta, on the yardsticks and filters this run's own took.
@@ -28426,10 +28732,8 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
         if gaps or baseline.stale_scheme:
             run_resolved = []
         run_counts = (len(run_new), len(run_resolved))
-    append_chat_report(
-        audit_id,
-        repo,
-        render_chat_report(
+    def render_text() -> str:
+        return render_chat_report(
             audit_id,
             whole_run_chat_payload(payload, baseline, scheduled, published_ids, gaps, reported_under_gap)
             if baseline.from_entry
@@ -28437,7 +28741,17 @@ def _finish(args: argparse.Namespace, audit_id: str) -> dict | None:
             data,
             baseline.known if baseline.from_entry else delta_known,
             run_counts,
-        ),
+        )
+
+    chat_text = attach_chat_report(envelope, render_text, bool(payload["silent_ok"]))
+    stored = write_report(audit_id, envelope, now)
+    # A render that failed above fails here again, after the store write, as
+    # it did before the envelope carried the report.
+    chat_text = render_text() if chat_text is None else chat_text
+    append_chat_report(
+        audit_id,
+        repo,
+        chat_text,
         now,
         refinish=bool(payload.get(REFINISH_KEY)),
         whole_run=baseline.from_entry,

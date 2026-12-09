@@ -176,7 +176,8 @@ func TestTheMixedVersionKnobLetsAnUncapabledSubmissionThrough(t *testing.T) {
 
 	cfg := adapterConfig(url, taskID, session,
 		stub(t, `read first || exit 1
-echo '{"type":"result","subtype":"success","result":"done"}'`))
+echo '{"type":"init","session":"s-stub","model":"m"}'
+echo '{"type":"result","text":"done"}'`))
 	cfg.CapabilityOptional = true
 	out := waitOutcome(t, runAdapter(context.Background(), cfg), 30*time.Second)
 	if out.res.State != lib.StateCompleted {

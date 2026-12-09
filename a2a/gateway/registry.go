@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -247,9 +248,18 @@ type TriggerRun struct {
 	// Trigger is the trigger the grant was minted with, which a pending
 	// run's publish writes into authority.trigger rather than rebuilding it
 	// from the retry: a retry may name another script, and the verifier
-	// refuses an authority that doesn't equal its grant. Nil on runs
-	// recorded before the field existed, which publish from the retry.
+	// refuses an authority that doesn't equal its grant. Nil on a user
+	// schedule's run, which binds no trigger, and on runs recorded before
+	// the field existed, which have no Request either and are not
+	// published again.
 	Trigger *capability.Trigger `json:"trigger,omitempty"`
+	// Request is what the first submission asked for, and the route its
+	// grant was minted for, pinned like Trigger: a pending run is published
+	// again with them, so the task, and the record that holds its children
+	// to a scope, are the grant's whatever the retry carries. Dropped once
+	// the run is published, whose retry is answered with its task. Nil on
+	// runs recorded before the field existed, which are not published again.
+	Request *TriggerRunRequest `json:"request,omitempty"`
 	// Published says the run's submission is on the bus.
 	Published bool `json:"published,omitempty"`
 	// Tier, Creator, ScheduledRun and RunClaims are a user schedule's run's
@@ -262,6 +272,40 @@ type TriggerRun struct {
 	Creator      *TaskRequester      `json:"creator,omitempty"`
 	ScheduledRun string              `json:"scheduledRun,omitempty"`
 	RunClaims    *AuthorityRunClaims `json:"runClaims,omitempty"`
+}
+
+// TriggerRunRequest is a trigger run's first submission's request and the
+// route its grant was minted for (TriggerRun.Request).
+type TriggerRunRequest struct {
+	// Profile and Scope are the route the grant was minted for.
+	Profile string `json:"profile"`
+	Scope   string `json:"scope"`
+	// The rest is the submission's request, as it named it.
+	Prompt                string            `json:"prompt,omitempty"`
+	Skills                []string          `json:"skills,omitempty"`
+	Parameters            map[string]string `json:"parameters,omitempty"`
+	ActiveDeadlineSeconds int64             `json:"activeDeadlineSeconds,omitempty"`
+	MaxTurns              int32             `json:"maxTurns,omitempty"`
+	Stream                string            `json:"stream,omitempty"`
+}
+
+// triggerRunRequest pins s's request and the route its grant is minted for.
+func triggerRunRequest(s lib.TriggerSubmit, route *profileRoute) *TriggerRunRequest {
+	return &TriggerRunRequest{
+		Profile: route.Profile, Scope: string(route.Scope),
+		Prompt: s.Prompt, Skills: slices.Clone(s.Skills), Parameters: maps.Clone(s.Parameters),
+		ActiveDeadlineSeconds: s.ActiveDeadlineSeconds, MaxTurns: s.MaxTurns,
+		Stream: s.Trigger.Stream,
+	}
+}
+
+// apply returns s asking for the pinned request in place of its own. The
+// origin is not replaced: a retry from another origin is refused.
+func (r *TriggerRunRequest) apply(s lib.TriggerSubmit) lib.TriggerSubmit {
+	s.Prompt, s.Skills, s.Parameters = r.Prompt, slices.Clone(r.Skills), maps.Clone(r.Parameters)
+	s.ActiveDeadlineSeconds, s.MaxTurns = r.ActiveDeadlineSeconds, r.MaxTurns
+	s.Trigger.Stream = r.Stream
+	return s
 }
 
 // idleSince is when the conversation went quiet: its last user message, or,
@@ -1390,28 +1434,37 @@ func readTerm(ctx context.Context, kv jetstream.KeyValue) (uint64, uint64, error
 // Callers at term 0 don't call it: term 0 writes exactly as an unfenced
 // registry did (unfenced).
 func (r *Registry) fencedRecord(ctx context.Context, kv jetstream.KeyValue, sessionKey string, mine uint64) (uint64, error) {
+	_, rev, err := r.fencedKey(ctx, kv, kvKey(sessionKey), "session "+sessionKey, mine)
+	return rev, err
+}
+
+// fencedKey is fencedRecord for any key in the bucket whose value carries
+// the writer's term as "epoch": the stored entry (nil when absent), its
+// revision, and ErrFenced as fencedRecord says. label names the key in an
+// error. The report rows (reportstore.go) are fenced through it too.
+func (r *Registry) fencedKey(ctx context.Context, kv jetstream.KeyValue, key, label string, mine uint64) (jetstream.KeyValueEntry, uint64, error) {
 	term, _, err := readTerm(ctx, kv)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
 	if term > mine {
-		return 0, r.fenced(fmt.Errorf("session %s: term counter %s at %d is past this gateway's term %d: %w", sessionKey, termKey, term, mine, ErrFenced))
+		return nil, 0, r.fenced(fmt.Errorf("%s: term counter %s at %d is past this gateway's term %d: %w", label, termKey, term, mine, ErrFenced))
 	}
 	if r.afterTermRead != nil {
 		r.afterTermRead()
 	}
-	entry, err := kv.Get(ctx, kvKey(sessionKey))
+	entry, err := kv.Get(ctx, key)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return 0, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("session %s: %w", sessionKey, err)
+		return nil, 0, fmt.Errorf("%s: %w", label, err)
 	}
 	var stored struct {
 		Epoch uint64 `json:"epoch"`
 	}
 	if err := json.Unmarshal(entry.Value(), &stored); err != nil {
-		return entry.Revision(), nil
+		return entry, entry.Revision(), nil
 	}
 	if stored.Epoch > mine {
 		if stored.Epoch > term {
@@ -1423,20 +1476,20 @@ func (r *Registry) fencedRecord(ctx context.Context, kv jetstream.KeyValue, sess
 			if rerr != nil {
 				// Unsettled: a new term or a reset. Not a step-down, since a
 				// reset would hand the same refusal to the next replica.
-				return 0, fmt.Errorf("session %s carries term %d, above the term counter %s read a moment ago at %d, and reading the counter again failed (%v): %w",
-					sessionKey, stored.Epoch, termKey, term, rerr, ErrFenced)
+				return nil, 0, fmt.Errorf("%s carries term %d, above the term counter %s read a moment ago at %d, and reading the counter again failed (%v): %w",
+					label, stored.Epoch, termKey, term, rerr, ErrFenced)
 			}
 			if stored.Epoch > now {
 				// Not a newer term, so not a step-down: every replica would
 				// start a term under this record, be refused, and step down
 				// in turn. The write fails, naming the counter to fix.
-				return 0, fmt.Errorf("session %s carries term %d, above the term counter %s at %d (the counter was reset): %w",
-					sessionKey, stored.Epoch, termKey, now, ErrFenced)
+				return nil, 0, fmt.Errorf("%s carries term %d, above the term counter %s at %d (the counter was reset): %w",
+					label, stored.Epoch, termKey, now, ErrFenced)
 			}
 		}
-		return 0, r.fenced(fmt.Errorf("session %s: %w", sessionKey, ErrFenced))
+		return nil, 0, r.fenced(fmt.Errorf("%s: %w", label, ErrFenced))
 	}
-	return entry.Revision(), nil
+	return entry, entry.Revision(), nil
 }
 
 // NewRegistry binds a registry to the client's session-state bucket.

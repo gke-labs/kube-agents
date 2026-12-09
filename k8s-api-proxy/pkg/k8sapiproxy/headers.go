@@ -3,6 +3,7 @@ package k8sapiproxy
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -20,6 +21,15 @@ const (
 	// headerNameSymbols are the characters, besides letters and digits, of an HTTP field
 	// name (RFC 9110 section 5.6.2, tchar).
 	headerNameSymbols = "!#$%&'*+-.^_`|~"
+
+	headerUserAgent = "User-Agent"
+	// maxUserAgentSuffixBytes bounds an embedder's outbound User-Agent suffix.
+	maxUserAgentSuffixBytes = 128
+	userAgentSeparator      = " "
+	asciiSpace              = ' '
+	asciiTab                = '\t'
+	asciiPrintableMin       = 0x20
+	asciiPrintableMax       = 0x7e
 )
 
 // callerHeaders never reach the API server: the caller's own credentials, Audit-ID, which the
@@ -93,6 +103,91 @@ func validHeaderName(name string) bool {
 		}
 	}
 	return true
+}
+
+// ValidateUserAgentSuffix reports whether suffix can be sent safely in an outbound
+// User-Agent header: empty is allowed, and a non-empty value must be at most
+// maxUserAgentSuffixBytes bytes of printable ASCII (0x20..0x7e) with no leading or trailing
+// spaces, so control characters, tabs and newlines are rejected.
+func ValidateUserAgentSuffix(suffix string) error {
+	if suffix == "" {
+		return nil
+	}
+	if len(suffix) > maxUserAgentSuffixBytes {
+		return fmt.Errorf("exceeds %d bytes", maxUserAgentSuffixBytes)
+	}
+	if suffix[0] == asciiSpace || suffix[len(suffix)-1] == asciiSpace {
+		return fmt.Errorf("%q must not have leading or trailing spaces", suffix)
+	}
+	for i := 0; i < len(suffix); i++ {
+		c := suffix[i]
+		if c < asciiPrintableMin || c > asciiPrintableMax {
+			return fmt.Errorf("%q contains a non-printable or non-ASCII byte", suffix)
+		}
+	}
+	return nil
+}
+
+// appendUserAgentSuffix appends suffix (space-separated) to the User-Agent header in h,
+// canonicalizing any non-canonical User-Agent keys and leaving h untouched when suffix is
+// empty. When h carries no non-empty User-Agent, suffix becomes the header value; when the
+// existing User-Agent already contains suffix at whitespace boundaries, it is not
+// duplicated. It runs after sanitizeRequestHeaders so a caller naming User-Agent in
+// Connection cannot strip the suffix.
+func appendUserAgentSuffix(h http.Header, suffix string) {
+	if suffix == "" {
+		return
+	}
+	var matchedKeys []string
+	for key := range h {
+		if strings.EqualFold(key, headerUserAgent) {
+			matchedKeys = append(matchedKeys, key)
+		}
+	}
+	slices.Sort(matchedKeys)
+	var parts []string
+	for _, key := range matchedKeys {
+		for _, v := range h[key] {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		}
+		delete(h, key)
+	}
+	existing := strings.Join(parts, userAgentSeparator)
+	if existing == "" {
+		h.Set(headerUserAgent, suffix)
+		return
+	}
+	if containsUserAgentSegment(existing, suffix) {
+		h.Set(headerUserAgent, existing)
+		return
+	}
+	h.Set(headerUserAgent, existing+userAgentSeparator+suffix)
+}
+
+func isUserAgentWhitespace(c byte) bool {
+	return c == asciiSpace || c == asciiTab
+}
+
+// containsUserAgentSegment reports whether ua already contains segment bounded by the start
+// or end of the string or ASCII whitespace.
+func containsUserAgentSegment(ua, segment string) bool {
+	for start := 0; start <= len(ua)-len(segment); {
+		idx := strings.Index(ua[start:], segment)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(segment)
+		leftOK := pos == 0 || isUserAgentWhitespace(ua[pos-1])
+		rightOK := end == len(ua) || isUserAgentWhitespace(ua[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
 }
 
 // HasUpgradeHeader reports whether r asks for a protocol upgrade (SPDY or WebSocket), through

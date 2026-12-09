@@ -177,6 +177,7 @@ func agentProfileSpecPaths() []string {
 		p.Spec.YieldToPinned = true
 		p.Spec.Delegates = true
 		p.Spec.Harness.Type = agentv1alpha1.AgentProfileHarnessClaudeCode
+		p.Spec.TargetShape = agentv1alpha1.AgentProfileTargetShapeNamespace
 	})
 	raw, _ := json.Marshal(p.Spec)
 	var top map[string]json.RawMessage
@@ -540,6 +541,10 @@ func TestTheOperatorsBusIdentityIsTheDirectoryAndNothingElse(t *testing.T) {
 	// With the dispatcher off: on, the operator also syncs the profiles'
 	// durables, which the dispatcher's tests hold.
 	t.Setenv(a2aProfileDispatcherEnvVar, "false")
+	// And with schedules off: on, the operator is also the schedule source
+	// on trigger ingress, which TestTheTriggerGrantsFollowTheScheduleSwitch
+	// holds.
+	t.Setenv(AgentSchedulesEnvVar, "false")
 	agent := a2aTestAgent()
 	e, ok := renderedMapEntries(t, agent, nil)[a2aOperatorBusUser]
 	if !ok {

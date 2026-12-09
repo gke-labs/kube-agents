@@ -3,11 +3,10 @@
 
 Run: python3 -m unittest discover -s deploy/docker/patches -p 'test_*.py'
 
-The fixtures keep the shape of upstream's two files where the patch touches
-them: the builder's agent-view description, and the adapter's
-``suggested_prompts`` read. The patched modules are
+The fixture keeps the shape of upstream's file where the patch touches
+it: the builder's agent-view description. The patched module is
 imported and driven with the flag off and on, so the tests assert on the
-manifest and prompts they return rather than on inserted text.
+manifest it returns rather than on inserted text.
 ``verify_slack_agent_view.py`` does the same against the real tree in the image.
 """
 
@@ -21,7 +20,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -30,12 +28,10 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(SCRIPTS))
 
 from apply_slack_agent_view import (
-    ADAPTER,
     BUILD_MARKER,
     FLAG_ENV,
     FLAG_ON_VALUES,
     MANIFEST,
-    SUGGESTED_PROMPTS,
     apply,
 )
 
@@ -112,36 +108,10 @@ import os  # noqa: F401,E402
 # ---- END PLUGIN-COMPAT ----
 '''
 
-ADAPTER_SOURCE = '''\
-"""Fixture standing in for plugins/platforms/slack/adapter.py."""
 
-
-class SlackAdapter:
-    def _assistant_suggested_prompts(self):
-        raw = self.config.extra.get("suggested_prompts")
-        title = str(raw.get("title") or "").strip() if isinstance(raw, dict) else ""
-        prompt_rows = raw.get("prompts") if isinstance(raw, dict) else raw
-        if not isinstance(prompt_rows, list):
-            return title, []
-        prompts = []
-        for item in prompt_rows:
-            prompt_title = str(item.get("title") or "").strip()
-            prompt_message = str(item.get("message") or "").strip()
-            if prompt_title and prompt_message:
-                prompts.append({"title": prompt_title[:75], "message": prompt_message})
-            if len(prompts) >= 4:
-                break
-        return title, prompts
-
-
-def register(ctx):
-    ctx.register_platform(name="slack")
-'''
-
-
-def build(manifest=MANIFEST_SOURCE, adapter=ADAPTER_SOURCE):
+def build(manifest=MANIFEST_SOURCE):
     root = Path(tempfile.mkdtemp())
-    for relative, source in ((MANIFEST, manifest), (ADAPTER, adapter)):
+    for relative, source in ((MANIFEST, manifest),):
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(source)
@@ -164,11 +134,6 @@ def manifest(module, **flags):
     return json.loads(out.getvalue())
 
 
-def prompts(module, extra):
-    adapter = SimpleNamespace(config=SimpleNamespace(extra=extra))
-    return module.SlackAdapter._assistant_suggested_prompts(adapter)[1]
-
-
 def flag(value):
     env = {k: v for k, v in os.environ.items() if k != FLAG_ENV}
     if value is not None:
@@ -189,19 +154,6 @@ class FlagOffTest(unittest.TestCase):
             for flags in ({}, {"agent_view": True}, {"no_assistant": True}, {"agent_view": True, "name": "kube-agents"}):
                 with self.subTest(flag=value, args=flags), flag(value):
                     self.assertEqual(manifest(after, **flags), manifest(before, **flags))
-
-    def test_prompts_match_upstream(self):
-        original = build()
-        patched = build()
-        apply(patched)
-        before = load(original, ADAPTER)
-        after = load(patched, ADAPTER)
-        configured = [{"title": "t", "message": "m"}]
-        with flag("false"):
-            for extra in ({}, {"suggested_prompts": configured}):
-                with self.subTest(extra=extra):
-                    self.assertEqual(prompts(after, extra), prompts(before, extra))
-            self.assertEqual(prompts(after, {}), [])
 
 
 class FlagOnTest(unittest.TestCase):
@@ -231,37 +183,8 @@ class FlagOnTest(unittest.TestCase):
 
     def test_flag_unset_is_on(self):
         with flag(None):
-            got = prompts(load(self.root, ADAPTER), {})
-        self.assertEqual([row["message"] for row in got], list(SUGGESTED_PROMPTS))
-
-    def test_unset_prompts_fall_back_to_the_three_asks(self):
-        with flag("true"):
-            got = prompts(load(self.root, ADAPTER), {})
-        self.assertEqual([row["message"] for row in got], list(SUGGESTED_PROMPTS))
-        self.assertEqual([row["title"] for row in got], list(SUGGESTED_PROMPTS))
-        for row in got:
-            self.assertLessEqual(len(row["title"]), 75)
-
-    def test_the_three_asks_are_the_documented_ones(self):
-        # Literals, not SUGGESTED_PROMPTS: these are the strings chatops.md documents.
-        with flag("true"):
-            got = prompts(load(self.root, ADAPTER), {})
-        self.assertEqual(
-            [row["message"] for row in got],
-            [
-                "is anything unhealthy in my clusters right now?",
-                "what's on the board?",
-                "which clusters are behind their release channel?",
-            ],
-        )
-
-    def test_configured_prompts_win(self):
-        configured = [{"title": "t", "message": "m"}]
-        with flag("true"):
-            module = load(self.root, ADAPTER)
-            self.assertEqual(prompts(module, {"suggested_prompts": configured}), configured)
-            # An explicit empty list is a statement too: no prompts.
-            self.assertEqual(prompts(module, {"suggested_prompts": []}), [])
+            got = manifest(load(self.root, MANIFEST), agent_view=True, name="kube-agents")
+        self.assertEqual(got["features"]["agent_view"]["agent_description"], "Chat with kube-agents in Slack Messages.")
 
 
 class FlagValuesTest(unittest.TestCase):
@@ -305,7 +228,7 @@ class PresenterLookupTest(unittest.TestCase):
 class RefusalTest(unittest.TestCase):
     def _refuses(self, expected, **sources):
         root = build(**sources)
-        before = {rel: (root / rel).read_text() for rel in (MANIFEST, ADAPTER)}
+        before = {rel: (root / rel).read_text() for rel in (MANIFEST,)}
         with self.assertRaises(SystemExit) as caught:
             apply(root)
         self.assertIn(expected, str(caught.exception))
@@ -319,25 +242,10 @@ class RefusalTest(unittest.TestCase):
             apply(root)
         self.assertIn(BUILD_MARKER, str(caught.exception))
 
-    def test_second_run_on_the_adapter_alone_is_refused(self):
-        root = build()
-        apply(root)
-        (root / MANIFEST).write_text(MANIFEST_SOURCE)
-        with self.assertRaises(SystemExit) as caught:
-            apply(root)
-        self.assertIn(BUILD_MARKER, str(caught.exception))
-
     def test_agent_description_moved(self):
         self._refuses(
             "agent view description",
             manifest=MANIFEST_SOURCE.replace("Chat with Hermes in Slack Messages.", "Chat in Slack."),
-        )
-
-    def test_prompt_read_moved(self):
-        # The manifest would be patched and the adapter not; neither is written.
-        self._refuses(
-            "suggested prompts config read",
-            adapter=ADAPTER_SOURCE.replace('extra.get("suggested_prompts")', 'extra["p"]'),
         )
 
 

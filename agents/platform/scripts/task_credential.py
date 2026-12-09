@@ -264,8 +264,9 @@ class TaskReportRun:
     """The scheduled built-in run a task below it belongs to (taskcred.ReportRun).
 
     ``task`` is that run's own task id and ``stream`` the report stream its
-    trigger binds. The broker admits one write to it: the run's
-    declared-intent record.
+    trigger binds. Nothing issues it and the broker grants nothing on it:
+    the run's declared-intent record is computed by the broker on the run's
+    own request (#7950), and this reader goes once nothing minted can carry it.
     """
 
     task: str

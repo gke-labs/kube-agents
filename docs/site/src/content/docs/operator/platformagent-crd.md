@@ -56,6 +56,8 @@ The operator renders the A2A stack:
 
 The operator also renders the task-signing key Secret `<agent>-a2a-task-signing-key`. Only its public half reaches the callout, and only the dispatcher will mount its seed.
 
+It writes the profile identity map to the Secret `<agent>-profile-identities`, which the credential broker and `kube-proxy` mount; a Secret by that name that the `PlatformAgent` does not own is an error.
+
 It also renders the session-signing key Secret `<agent>-a2a-session-signing-key`, a separate keypair. Its seed will sign a credential for a person's own chat turn on a session pod, naming that pod and its UID, the person, and the turn, and nothing it may reach. The credential's expiry is bounded by the task credential lifetime ceiling, `harness.tuning.profiles.maxTaskDeadlineSeconds` (six hours by default): the credential proxy refuses one that expires later. The A2A gateway mounts the seed read-only (mode 0440, readable through the pod's group). The credential proxy trusts the public half only for session pods, and only for that shape of credential, so it renders beside the session pods' audience.
 
 To rotate the session-signing key, delete the Secret. The operator does not watch the Secret, so it generates a new one on its next pass, which can take up to its resync interval. The gateway's seed volume is not optional, so a gateway pod that starts in that window, from a restart, a reschedule or a rollout, waits on the mount and is not ready until the new Secret exists. The credential proxy and its exec tier then restart with the new public half, and the gateway's mounted file updates in place.
@@ -199,7 +201,7 @@ The A2A gateway serves Prometheus counters on a metrics-only port, 9096 (contain
 
 The same port answers `/readyz`, which the gateway Deployment's readinessProbe reads every 5 seconds: 503, with the reason, until the gateway has bound its event relay, which on a fresh install waits for the provisioning Job's `TASKS` stream. The kubelet's probe comes from the node, which the policy does not govern.
 
-The gateway's egress is governed by a second policy, `<name>-a2a-gateway-egress`, which renders and goes with that one. It admits cluster DNS, the bus, the credential broker and the Kubernetes API server on their ports. It also admits TCP 443 except to private, link-local and shared addresses, for the chat platforms the gateway dials directly. Where the CNI enforces NetworkPolicy, everything else the gateway sends is denied.
+The gateway's egress is governed by a second policy, `<name>-a2a-gateway-egress`, which renders and goes with that one. It admits cluster DNS, the bus, the credential broker and the Kubernetes API server on their ports. It also admits TCP 443 except to private, link-local and shared addresses, for the chat platforms the gateway dials directly, and, on an install that runs Hindsight memory, the Hindsight API on its port. Where the CNI enforces NetworkPolicy, everything else the gateway sends is denied.
 
 ## `spec.harness`
 
@@ -1057,7 +1059,7 @@ The credential broker is a Deployment of its own, never a container of this Pod,
 Abstracts the pod/deployment configuration. The controller synthesises a `Deployment` from these plus the workspace ConfigMaps. Available fields:
 
 - `image` — container image repository.
-- `tag` — image tag. Applies only when `image` is set without a tag or digest, falling back to `latest` there; when `image` is omitted, the operator's default platform-agent version applies instead. The credential broker's image is derived from the same repository and tag unless `CREDENTIAL_PROXY_IMAGE` (the chart's `credentialProxy.image`) pins it, and a pinned one must be at least as new as the operator. The operator reads the broker's readiness on a health listener (port 8768) that older broker images do not open, so a broker Pod running one never becomes Ready.
+- `tag` — image tag. Applies only when `image` is set without a tag or digest, falling back to `latest` there; when `image` is omitted, the operator's default platform-agent version applies instead. The credential broker's image is derived from the same repository and tag unless `CREDENTIAL_PROXY_IMAGE` (the chart's `credentialProxy.image`) pins it, and a pinned one must be at least as new as the operator. The operator reads the broker's readiness on a health listener (port 8768) that older broker images do not open, so a broker Pod running one never becomes Ready. An older broker or `kube-proxy` image also admits no `AgentProfile` worker: it reads the profile identity map from its environment, and the operator writes the map to a file.
 - `imagePullPolicy` — one of `Always`, `Never`, `IfNotPresent`. Default `IfNotPresent`.
 - `imagePullSecrets` — Secrets in the agent's namespace holding registry credentials, as
   `- name: <secret>` entries. Referenced, not created: each must exist before the pod is
@@ -1379,7 +1381,7 @@ list` leave an excluded cluster out too. The broker adds a `--filter` clause tha
   `--filter` it can't add the clause to safely, and lists nothing while it can't read the scope.
 
   Other
-  project-wide reads, such as an asset search or the instance list, aren't filtered, and every other
+  project-wide reads, such as an asset search, the instance list or the instance-template list, aren't filtered, and every other
   caller's project-wide reads stay allowed, such as the project's cluster list. Exclusion keeps the
   agents out of a cluster's API, workloads, metadata and logs, not out of every caller's view of the
   project's cluster list. These still cover an excluded

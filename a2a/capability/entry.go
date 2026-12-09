@@ -364,6 +364,14 @@ func (s Scope) validate() error {
 	return nil
 }
 
+// IsProject reports whether s is a project's scope, `project/<id>` and
+// nothing below it (#6667, docs/designs/profile-reads-with-no-cluster.md row
+// 3): the scope of a task whose target names a project and no cluster.
+func (s Scope) IsProject() bool {
+	segs := strings.Split(string(s), "/")
+	return len(segs) == 2 && segs[0] == "project" && segs[1] != ""
+}
+
 // Contains reports whether s contains other: every segment of s is a prefix of
 // other's, segment-wise. A scope contains itself.
 func (s Scope) Contains(other Scope) bool {

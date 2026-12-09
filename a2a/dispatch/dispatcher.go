@@ -140,6 +140,10 @@ type holding struct {
 	// the profile's spec.scripts (#5622), nil for a model task. The confirm
 	// carries it.
 	script *lib.DispatchScript
+	// repositoryReads is the profile's spec.repositoryReads (#8290) as
+	// admission read it: with it, a read-tier task naming no cluster and no
+	// trigger is minted a repository-read credential (repoReadTask).
+	repositoryReads bool
 
 	// Guarded by Dispatcher.mu. pod is set from the offer on, so a pod
 	// with an offer out is busy before anything is written; confirmed is
@@ -893,6 +897,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	h.cluster, h.changeRequested = adm.cluster, adm.changeRequested
 	h.trigger, h.claims, h.childScript = adm.trigger, adm.claims, adm.childScript
 	h.script = adm.script
+	h.repositoryReads = prof.RepositoryReads
 
 	// Job mode needs the profile's Job template; without it (the chart
 	// didn't install the Job admission policy) the task goes to the (profile,
@@ -1353,7 +1358,10 @@ func (d *Dispatcher) offerTo(ctx context.Context, log *slog.Logger, envelope []b
 // confirmed (#3889). A task that names no cluster gets a credential-proxy
 // token only as a report credential (#5619): at the unattended tier with a
 // checked trigger, and then with no target, which the broker holds to the
-// audit-report routes; or as a claims-only credential (#5624, claimsOnlyTurn):
+// audit-report routes; as a repository-read credential (#8290,
+// repoReadTask): at the read tier, for a profile that set
+// spec.repositoryReads, with no target and never a permit, which the broker
+// holds to the version-control read verbs; or as a claims-only credential (#5624, claimsOnlyTurn):
 // a top-level turn whose checked claims are interactive, carrying the
 // requester and interactive and nothing else. Any other checked trigger or
 // run claims on a task with no cluster are logged as dropped, and nothing is
@@ -1381,7 +1389,25 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 	if err != nil {
 		return "", "", err
 	}
-	if claimsOnlyTurn(h) {
+	if repoReadTask(h) {
+		// A repository-read credential (#8290): a read-tier task of a
+		// profile that opted in, naming no cluster and no trigger. No
+		// target and never a permit; the broker admits it on the
+		// version-control read verbs alone. It carries the requester, when
+		// the verifier checked one, and no other run claim: taskcred refuses
+		// interactive or a scheduled run beside repo_read, so a person's
+		// turn of an opted-in profile gets this, not a claims-only one.
+		rc := runClaims{requester: h.claims.requester}
+		if dropped := (runClaims{interactive: h.claims.interactive, scheduledRun: h.claims.scheduledRun}); dropped.any() {
+			log.Warn("run claims dropped: a repository-read credential carries only the requester", "claims", dropped.names(), "tier", h.tier, "pod", pod)
+		}
+		rr := base
+		rr.RepoRead = true
+		proxyToken, err = d.mintOne(log, rr, taskcred.AudienceCredentialProxy, nil, nil, rc, now)
+		if err != nil {
+			return "", "", err
+		}
+	} else if claimsOnlyTurn(h) {
 		// A claims-only credential (#5624, Track 7): a person's own top-level
 		// turn naming no cluster, whose checked claims say it is interactive.
 		// It carries the requester and interactive and nothing else, so a
@@ -1446,6 +1472,22 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 		log.Warn("run claims dropped: no credential-proxy token is minted for the task, so none carries them", "claims", h.claims.names(), "tier", h.tier, "pod", pod)
 	}
 	return natsToken, proxyToken, nil
+}
+
+// repoReadTier is the one tier a repository-read credential is minted at
+// (#8290): the built-in read tier, never an unattended-mode one.
+const repoReadTier = "read"
+
+// repoReadTask reports whether h gets a repository-read credential-proxy
+// token (#8290, taskcred.Claims.RepoReadOnly): its profile set
+// spec.repositoryReads, and the task runs at the built-in read tier (not in
+// unattended mode), naming no cluster and no trigger. A child qualifies as a
+// top-level task does: the profile's opt-in is what grants it, and the
+// credential is the task's own. It is checked before claimsOnlyTurn, which
+// an opted-in profile's interactive turn would otherwise take.
+func repoReadTask(h *holding) bool {
+	return h.repositoryReads && h.tier == repoReadTier && !h.unattended &&
+		h.cluster == nil && h.trigger == nil
 }
 
 // claimsOnlyTurn reports whether h gets a claims-only credential-proxy

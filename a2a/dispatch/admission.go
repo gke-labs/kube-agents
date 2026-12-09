@@ -111,8 +111,12 @@ func (d *Dispatcher) ownJobOffPool(prof lib.DispatchProfile, tier string, change
 // cluster, the only tasks a targeted proxy credential is minted for (a report
 // credential, which names no cluster, never carries a permit). The mint and
 // the refusal read this one predicate.
+//
+// The test is for a cluster target, not any target: a project target (#6667,
+// docs/designs/profile-reads-with-no-cluster.md row 10) never carries a
+// permit, whatever changeRequested says.
 func carriesPermit(changeRequested bool, cluster *taskcred.Target) bool {
-	return changeRequested && cluster != nil
+	return changeRequested && cluster != nil && cluster.IsCluster()
 }
 
 // admit runs the admission checks in order, cheapest first: the tier, a runner
@@ -476,6 +480,13 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 	project, hasProject := params[paramProject]
 	location, hasLocation := params[paramLocation]
 	clusterName, hasCluster := params[paramCluster]
+	// A profile that declares project and neither location nor cluster
+	// takes a project target (#6667, row 3): a submission naming a location
+	// or a cluster for it is refused, so no cluster credential is minted for
+	// a profile shaped to read a project.
+	if takesProjectTarget(prof) && (hasLocation || hasCluster) {
+		return "", nil, false, fmt.Sprintf("profile %s takes a project target, so a task for it names no location or cluster", prof.Name)
+	}
 	switch {
 	case hasProject && hasLocation && hasCluster:
 		return capability.Scope(fmt.Sprintf(clusterTargetForm, project, location, clusterName)),
@@ -486,6 +497,30 @@ func taskTarget(env *lib.Envelope, prof lib.DispatchProfile, namespace string) (
 		return "", nil, false, "the task names no cluster and the dispatcher has no namespace to scope it to"
 	}
 	return capability.Scope(namespaceTarget + namespace), nil, changeRequested, ""
+}
+
+// takesProjectTarget reports whether prof declares the project parameter and
+// neither location nor cluster, and isn't pinned: the shape of a profile
+// whose tasks read a project and no cluster (#6667, row 3). A pinned profile
+// keeps its cluster target (row 4): the gateway sets its three target
+// parameters from the pin whatever its card declares. Whether project is
+// required doesn't matter here: refusing a cluster for a card that declares
+// project optionally refuses more than row 3 needs, never less, and the
+// gateway already refuses either parameter for such a card.
+func takesProjectTarget(prof lib.DispatchProfile) bool {
+	if prof.Pinned {
+		return false
+	}
+	var project, other bool
+	for _, p := range prof.Parameters {
+		switch p.Name {
+		case paramProject:
+			project = true
+		case paramLocation, paramCluster:
+			other = true
+		}
+	}
+	return project && !other
 }
 
 // parentChainSeparator joins a parent's chain in a parent-cycle refusal.
@@ -512,6 +547,12 @@ func profileParentRefusal(env *lib.Envelope, snap lib.DispatchConfig, prof lib.D
 	}
 	if via.Scope == "" {
 		return &refusal{ReasonParentUnchecked, fmt.Sprintf("a child of profile %s's task carries no parent scope, so its chain and scope were never checked", via.Session)}
+	}
+	// A task whose scope is a project's runs no child (#6667, row 10),
+	// whatever its profile's delegate list says: a project scope contains
+	// each of its clusters, so a child would reach a cluster the task can't.
+	if via.Scope.IsProject() {
+		return &refusal{ReasonOutsideParentScope, fmt.Sprintf("profile %s's task reads a project (%s), and a project task runs no child", via.Session, via.Scope)}
 	}
 	chain := append(slices.Clone(via.ProfileChain), via.Session)
 	headSelfNest := len(via.ProfileChain) == 0 && prof.Name == via.Session

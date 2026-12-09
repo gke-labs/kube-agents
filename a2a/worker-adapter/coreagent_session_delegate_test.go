@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -309,5 +310,96 @@ func TestACoreAgentProfileTaskGetsTheDelegateServerAndGrantOnlyWhenItMayDelegate
 	})
 	if len(personaMCP) != 1 || personaMCP[0].Name != relayServer.Name || len(personaMCP[0].Env) != len(relayServer.Env) {
 		t.Errorf("the persona's servers changed: %+v", personaMCP)
+	}
+}
+
+// The same delegating core-agent profile task, end to end through
+// RunProfileWorker: the worker's Config (cfg := w.cfg per task) carries the
+// delegate socket and template to each task's turn, the turn's delegate
+// server is built from that task's submission, and the turn's grant is the
+// persona's rendered grant with the delegate tool's rule beside it. Two tasks
+// on one worker with different targets: each gets only its own, and the
+// second's servers and rules match the first's.
+func TestADelegatingCoreAgentProfileWorkerGivesEachTaskItsOwnDelegateServerAndGrant(t *testing.T) {
+	useRespawnScope(t)
+	url := startServer(t)
+	d := newFakeDispatcher(t, url)
+	dir := t.TempDir()
+	sock := delegateSock(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := profileWorkerConfig(t, url, recordingCoreAgentStub(t, dir))
+	cfg.Driver = NewCoreAgentDriver(coreagentwire.Policy{Tools: []string{"read_file", "write_file"}, Allow: []string{"write_file:/scratch/*"}}, nil)
+	cfg.DelegateSocket = sock
+	tmpl := delegateTemplate(sock)
+	tmplEnv := maps.Clone(tmpl.Env)
+	cfg.DelegateMCP = tmpl
+	ln, addr := readyListener(t)
+	go func() {
+		_ = RunProfileWorker(ctx, cfg, ProfileWorkerConfig{
+			Tier: pwTier, ReadyAddr: addr, readyListener: ln, deadlineMargin: time.Second,
+			PersonaDir: "../../agents/cluster/persona", Harness: persona.CoreAgent,
+			Relay: parityRelay, Workdir: "/scratch",
+		})
+	}()
+	waitReady(t, addr)
+
+	run := func(task, target string) coreagentwire.Envelope {
+		t.Helper()
+		part, err := lib.DelegateTargetsPart(lib.DelegateTargets{Targets: []lib.DelegateTarget{{Name: target, Description: "reads one cluster"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.offer(task, profileSubmissionWithParts(t, task, "read it through "+target, part), 5)
+		if a := d.nextAccept(5 * time.Second); a.TaskID != task || !a.Accepted {
+			t.Fatalf("answer = %+v, want an accept", a)
+		}
+		d.send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: task})
+		if _, final := drainLeases(d, task, 20*time.Second); !final {
+			t.Fatalf("%s: no final renewal", task)
+		}
+		waitState(t, testClient(t, url), pwProfile, task, lib.StateCompleted)
+		return readEnvelope(t, dir, runCount(dir))
+	}
+	check := func(env coreagentwire.Envelope, task, target string) {
+		t.Helper()
+		var delegates []coreagentwire.MCPServer
+		for _, s := range env.MCP {
+			if s.Name == persona.ReservedServer {
+				delegates = append(delegates, s)
+			}
+		}
+		if len(env.MCP) < 2 || env.MCP[len(env.MCP)-1].Name != persona.ReservedServer || len(delegates) != 1 {
+			t.Fatalf("%s: servers %+v, want the persona's then one delegate server", task, env.MCP)
+		}
+		var got lib.DelegateTargets
+		if err := json.Unmarshal([]byte(delegates[0].Env[EnvDelegateTargets]), &got); err != nil || len(got.Targets) != 1 || got.Targets[0].Name != target {
+			t.Errorf("%s: the delegate server's targets %q (%v), want only %q", task, delegates[0].Env[EnvDelegateTargets], err, target)
+		}
+		p := env.Policy
+		if !hasDelegateAllow(p) || !slices.Contains(p.Allow, "bash:*") || !slices.Contains(p.Allow, "mcp:developer_knowledge_search_documents") ||
+			slices.Contains(p.Tools, "write_file") {
+			t.Errorf("%s: policy %+v, want the cluster persona's grant and the delegate tool's rule", task, p)
+		}
+		seen := map[string]bool{}
+		for _, r := range p.Allow {
+			if seen[r] {
+				t.Errorf("%s: allow rule %q appears twice: %v", task, r, p.Allow)
+			}
+			seen[r] = true
+		}
+	}
+	first := run("task-pw-delegate-1", "tse")
+	check(first, "task-pw-delegate-1", "tse")
+	second := run("task-pw-delegate-2", "fleet")
+	check(second, "task-pw-delegate-2", "fleet")
+	if len(second.MCP) != len(first.MCP) || len(second.Policy.Allow) != len(first.Policy.Allow) {
+		t.Errorf("the second task's servers (%d) or allow rules (%d) differ from the first's (%d, %d)",
+			len(second.MCP), len(second.Policy.Allow), len(first.MCP), len(first.Policy.Allow))
+	}
+	// Each turn's server is a copy: no task's targets reach the worker's
+	// template, which the next task's server is built from.
+	if !maps.Equal(tmpl.Env, tmplEnv) {
+		t.Errorf("the delegate template's env changed under the tasks: %v, was %v", tmpl.Env, tmplEnv)
 	}
 }

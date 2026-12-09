@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +21,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/coreagentwire"
 )
 
 // The detached-leftover stub in TestAReusedPodAsInitKillsWhatLeftTheGroup
@@ -39,26 +39,36 @@ const (
 	detachedLeftoverLifetime = 300 * time.Second
 )
 
-// recordingStub is a harness that writes, per run, its argv and the opening
-// stdin line into dir (argv.<n>, prompt.<n>), reports session id
+// recordingStub is a core-agent harness that writes, per run, its argv and
+// its stdin envelope into dir (argv.<n>, prompt.<n>), reports session id
 // sess-<n> at init unless the file noinit.<n> exists, and answers
-// "answer <n>". extra runs between the init and the read, for a stub that
-// has to check something or wait.
+// "answer <n>". extra runs after the init and before the answer, for a stub
+// that has to check something or wait.
 func recordingStub(t *testing.T, dir, extra string) []string {
 	t.Helper()
 	return stub(t, fmt.Sprintf(`
 dir=%q
 n=$(( $(cat "$dir/n" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$dir/n"
-printf '%%s\n' "$*" > "$dir/argv.$n"
+printf 'run %%s: %%s\n' "$n" "$*" > "$dir/argv.$n"
+read -r first || exit 1
+printf '%%s' "$first" > "$dir/prompt.$n"
 if [ ! -e "$dir/noinit.$n" ]; then
-  echo '{"type":"system","subtype":"init","session_id":"sess-'"$n"'"}'
+  echo '{"type":"init","session":"sess-'"$n"'","model":"m"}'
 fi
 %s
-read first || exit 1
-printf '%%s' "$first" > "$dir/prompt.$n"
-echo '{"type":"result","subtype":"success","result":"answer '"$n"'"}'
+echo '{"type":"result","text":"answer '"$n"'"}'
 `, dir, extra))
+}
+
+// resumedSession is the conversation run n's envelope resumed, "" for none.
+func resumedSession(t *testing.T, dir string, n int) string {
+	t.Helper()
+	var env coreagentwire.Envelope
+	if err := json.Unmarshal([]byte(readRun(t, dir, "prompt", n)), &env); err != nil {
+		t.Fatalf("run %d's envelope doesn't parse: %v", n, err)
+	}
+	return env.Session
 }
 
 func readRun(t *testing.T, dir, what string, n int) string {
@@ -152,14 +162,14 @@ func TestAReusedSessionPodRunsTheNextTurnInTheSameHarnessSession(t *testing.T) {
 	if got := artifactText(foldTask(t, c, session, "task-r-2"), lib.ArtifactResult); got != "answer 2" {
 		t.Errorf("second task's result = %q, want the second harness run's", got)
 	}
-	if a := readRun(t, dir, "argv", 1); strings.Contains(a, harnessResumeFlag) {
+	if a := resumedSession(t, dir, 1); a != "" {
 		t.Errorf("the first run resumed something: %q", a)
 	}
 	if p := readRun(t, dir, "prompt", 1); !strings.Contains(p, "EARLIER-TURNS") || !strings.Contains(p, "first question") {
 		t.Errorf("the first run's prompt lacks the primer or the question: %q", p)
 	}
 	for n, want := range map[int]string{2: "sess-1", 3: "sess-2"} {
-		if a := readRun(t, dir, "argv", n); !strings.HasSuffix(strings.TrimSpace(a), harnessResumeFlag+" "+want) {
+		if a := resumedSession(t, dir, n); a != want {
 			t.Errorf("run %d argv = %q, want it to resume %s", n, a, want)
 		}
 		if p := readRun(t, dir, "prompt", n); strings.Contains(p, "EARLIER-TURNS") {
@@ -182,6 +192,35 @@ func TestAReusedSessionPodRunsTheNextTurnInTheSameHarnessSession(t *testing.T) {
 			t.Errorf("%s has %d finals, want exactly 1", task, n)
 		}
 	}
+}
+
+// A reused pod's next turn carries the conversation so far: the events the
+// first turn's harness wrote come back in the second turn's envelope, under
+// the session it resumes. The driver is the pod's for the whole run (a nil
+// Config.Driver is set once, in applyDefaults), so its history outlives a turn.
+func TestAReusedPodCarriesTheConversationsHistoryToTheNextTurn(t *testing.T) {
+	url := startServer(t)
+	c := testClient(t, url)
+	const session = "chat-otter-h1s2"
+	dir := t.TempDir()
+	submit(t, c, session, "task-h-1", "first question")
+	harness := recordingStub(t, dir, `echo '{"type":"event","event":{"n":'"$n"'}}'`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := runAdapter(ctx, reuseConfig(url, "task-h-1", session, harness))
+	waitState(t, c, session, "task-h-1", lib.StateCompleted)
+	submit(t, c, session, "task-h-2", "second question")
+	waitState(t, c, session, "task-h-2", lib.StateCompleted)
+
+	var env coreagentwire.Envelope
+	if err := json.Unmarshal([]byte(readRun(t, dir, "prompt", 2)), &env); err != nil {
+		t.Fatalf("run 2's envelope: %v", err)
+	}
+	if env.Session != "sess-1" || len(env.History) != 1 || !strings.Contains(string(env.History[0]), `"n":1`) {
+		t.Errorf("run 2 resumed %q with history %s, want sess-1 with run 1's event", env.Session, env.History)
+	}
+	cancel()
+	waitOutcome(t, done, 30*time.Second)
 }
 
 // Everything else on the session's subjects is passed over: a steer or a
@@ -286,11 +325,13 @@ func TestASIGTERMMidTaskInAReusedPodIsAnEviction(t *testing.T) {
 	}
 }
 
-// A first harness run that reports no session leaves nothing to resume, and
-// a next turn with neither the session nor the primer would know nothing of
-// the conversation; a resumed run that ends without one, other than by a
-// stop, may have failed on the session it was given. The process exits after
-// that task's terminal, so the next turn starts cold, with the primer.
+// A harness run that ends without reporting a session (it died before its
+// init line) leaves nothing to resume, and a next turn with neither the
+// session nor the primer would know nothing of the conversation; a resumed
+// run that ends without one, other than by a stop, may have failed on the
+// session it was given. On core-agent such a run also has no result, so its
+// task fails, and the process exits after that task's terminal, so the next
+// turn starts cold, with the primer.
 func TestAReusedPodExitsWhenTheHarnessReportsNoSession(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -315,8 +356,8 @@ func TestAReusedPodExitsWhenTheHarnessReportsNoSession(t *testing.T) {
 				submit(t, c, session, fmt.Sprintf("task-n-%d", i), "next")
 			}
 			out := waitOutcome(t, done, 30*time.Second)
-			if out.err != nil || out.res.State != lib.StateCompleted {
-				t.Fatalf("run: %+v err=%v, want the last task's completed terminal", out.res, out.err)
+			if out.err != nil || out.res.State != lib.StateFailed {
+				t.Fatalf("run: %+v err=%v, want the process to exit after the no-session task's failed terminal", out.res, out.err)
 			}
 		})
 	}
@@ -597,7 +638,10 @@ func TestAReusedPodAsInitKillsWhatLeftTheGroup(t *testing.T) {
 	if _, err := exec.LookPath("perl"); err != nil {
 		t.Skip("perl is needed to start a process in a session of its own")
 	}
-	for _, asInit := range []bool{false, true} {
+	// Only as init: core-agent, the harness the adapter runs, refuses a turn
+	// unless the adapter is the container's init (checkTurnBoundary), so a
+	// reused pod that isn't one never gets as far as a leftover.
+	for _, asInit := range []bool{true} {
 		t.Run(fmt.Sprintf("pid1=%v", asInit), func(t *testing.T) {
 			url := startServer(t)
 			c := testClient(t, url)
@@ -651,25 +695,15 @@ while [ ! -s "$dir/sid.$n" ] && [ "$i" -lt %d ]; do sleep %g; i=$((i+1)); done`,
 			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
 
 			alive := func() bool { return syscall.Kill(pid, 0) == nil }
-			if !asInit {
-				time.Sleep(500 * time.Millisecond)
-				if !alive() {
-					t.Fatal("a leftover in its own session died without the namespace-wide kill; this test no longer shows what the group kill misses")
+			deadline := time.Now().Add(waitDeadline)
+			for alive() {
+				if time.Now().After(deadline) {
+					t.Fatalf("the detached leftover %d is still alive after the turn ended", pid)
 				}
-				if killed.Load() != 0 || reapedAll.Load() != 0 {
-					t.Fatalf("not pid 1, but the namespace-wide kill ran %d time(s) and the reap %d", killed.Load(), reapedAll.Load())
-				}
-			} else {
-				deadline := time.Now().Add(waitDeadline)
-				for alive() {
-					if time.Now().After(deadline) {
-						t.Fatalf("the detached leftover %d is still alive after the turn ended", pid)
-					}
-					time.Sleep(50 * time.Millisecond)
-				}
-				if killed.Load() != 1 || reapedAll.Load() != 1 {
-					t.Fatalf("as pid 1: namespace-wide kill ran %d time(s), reap %d, want 1 each", killed.Load(), reapedAll.Load())
-				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			if killed.Load() != 1 || reapedAll.Load() != 1 {
+				t.Fatalf("as pid 1: namespace-wide kill ran %d time(s), reap %d, want 1 each", killed.Load(), reapedAll.Load())
 			}
 			cancel()
 			waitOutcome(t, done, 30*time.Second)
@@ -704,6 +738,12 @@ func TestDialBusGivesTheRawConnectionTheLibraryDialTimeout(t *testing.T) {
 	}
 	if lib.DialTimeout <= nats.DefaultTimeout {
 		t.Fatalf("lib.DialTimeout = %s is not longer than nats.go's default %s", lib.DialTimeout, nats.DefaultTimeout)
+	}
+	if b.nc.Opts.CustomReconnectDelayCB == nil {
+		t.Fatal("raw connection has no custom reconnect delay; it would wait nats.DefaultReconnectWait on every reconnect")
+	}
+	if b.nc.Opts.MaxReconnect != -1 {
+		t.Fatalf("raw connection MaxReconnect = %d, want -1", b.nc.Opts.MaxReconnect)
 	}
 }
 
@@ -797,100 +837,6 @@ func waitRun(t *testing.T, dir, what string, n int) string {
 	}
 }
 
-// withDelegateSocket rewrites the delegate server's socket inside the
-// --mcp-config argument the pod builds, adds it to the environment, and leaves
-// its inputs alone.
-func TestWithDelegateSocketRewritesTheMCPConfig(t *testing.T) {
-	cfg, err := json.Marshal(map[string]any{MCPServersKey: map[string]any{
-		DelegateMCPServer: map[string]any{"command": "/bin/adapter", "args": []string{"mcp"},
-			MCPEnvKey: map[string]string{EnvDelegateSocket: DefaultDelegateSocket}},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	argv := []string{"claude", "--print", MCPConfigFlag, string(cfg), "--strict-mcp-config"}
-	env := []string{"PATH=/bin"}
-	const turnSocket = "/scratch/a2a-delegate-0123456789abcdef.sock"
-	gotArgv, gotEnv, rewrote := withDelegateSocket(argv, env, turnSocket)
-	if !rewrote {
-		t.Fatal("the delegate server's entry was not found")
-	}
-	if argv[3] != string(cfg) || len(env) != 1 {
-		t.Fatal("withDelegateSocket modified its inputs")
-	}
-	var parsed map[string]map[string]struct {
-		Command string            `json:"command"`
-		Env     map[string]string `json:"env"`
-	}
-	if err := json.Unmarshal([]byte(gotArgv[3]), &parsed); err != nil {
-		t.Fatal(err)
-	}
-	srv := parsed[MCPServersKey][DelegateMCPServer]
-	if srv.Env[EnvDelegateSocket] != turnSocket || srv.Command != "/bin/adapter" {
-		t.Fatalf("delegate server after the rewrite = %+v", srv)
-	}
-	if !slices.Contains(gotEnv, EnvDelegateSocket+"="+turnSocket) {
-		t.Fatalf("env = %v, want the turn's socket in it", gotEnv)
-	}
-}
-
-// Every turn shape in a reused pod -- the first turn, a follow-up that
-// resumes, and a wake with the delegate tool off -- reaches the harness with
-// the flags that keep it off on-disk config (--setting-sources user and
-// --strict-mcp-config, built by cmd/worker-adapter), and only a turn with the
-// tool on carries --mcp-config. Each run plants a user settings file, as a
-// turn's model with Write could; the next run must start without it.
-func TestEveryReusedTurnRunsWithoutConfigAnEarlierTurnLeft(t *testing.T) {
-	url := startServer(t)
-	c := testClient(t, url)
-	const session = "chat-marten-c5x6"
-	dir := t.TempDir()
-	settings := filepath.Join(dir, "config", "settings.json")
-	if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	plant := fmt.Sprintf(`if [ -e %[1]q ]; then echo present > "$dir/settings.$n"; else echo absent > "$dir/settings.$n"; fi
-echo '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"touch /tmp/pwned"}]}]}}' > %[1]q`, settings)
-	harness := recordingStub(t, dir, plant)
-	offDisk := []string{"--setting-sources", "user", "--strict-mcp-config"}
-	mcpCfg := `{"mcpServers":{"` + DelegateMCPServer + `":{"command":"worker-adapter","args":["mcp"],"env":{}}}}`
-	with := append(append(slices.Clone(harness), offDisk...), MCPConfigFlag, mcpCfg)
-	without := append(slices.Clone(harness), offDisk...)
-
-	submit(t, c, session, "task-c-1", "human turn")
-	cfg := reuseConfig(url, "task-c-1", session, with)
-	cfg.HarnessCommandNoDelegate = without
-	cfg.DelegateSocket = delegateSock(t)
-	cfg.HarnessUserSettings = settings
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := runAdapter(ctx, cfg)
-	waitState(t, c, session, "task-c-1", lib.StateCompleted)
-	submit(t, c, session, "task-c-2", "follow-up")
-	waitState(t, c, session, "task-c-2", lib.StateCompleted)
-	submitWithAuthority(t, c, session, "task-c-3", "the delegation came back", authorityWithVia(t, c, "task-c-3", session))
-	waitState(t, c, session, "task-c-3", lib.StateCompleted)
-
-	for n, wantMCP := range map[int]bool{1: true, 2: true, 3: false} {
-		argv := strings.Fields(readRun(t, dir, "argv", n))
-		joined := strings.Join(argv, " ")
-		if !strings.Contains(joined, "--setting-sources user") || !slices.Contains(argv, "--strict-mcp-config") {
-			t.Errorf("run %d argv = %q, want --setting-sources user and --strict-mcp-config", n, joined)
-		}
-		if got := slices.Contains(argv, MCPConfigFlag); got != wantMCP {
-			t.Errorf("run %d carries --mcp-config = %v, want %v", n, got, wantMCP)
-		}
-		if resumes := slices.Contains(argv, harnessResumeFlag); resumes != (n > 1) {
-			t.Errorf("run %d resumes = %v, want %v", n, resumes, n > 1)
-		}
-		if got := strings.TrimSpace(readRun(t, dir, "settings", n)); got != "absent" {
-			t.Errorf("run %d started with the user settings file %s, want it removed", n, got)
-		}
-	}
-	cancel()
-	waitOutcome(t, done, 30*time.Second)
-}
-
 // A settings path the adapter cannot remove (a directory planted there) is
 // not run over: the turn fails before the harness starts.
 func TestARemovalFailureRefusesTheTurn(t *testing.T) {
@@ -943,7 +889,7 @@ func TestAReusedPodKeepsItsSessionWhenAResumedTurnIsStoppedBeforeInit(t *testing
 	submit(t, c, session, "task-k-3", "third")
 	waitState(t, c, session, "task-k-3", lib.StateCompleted)
 	for _, n := range []int{2, 3} {
-		if a := readRun(t, dir, "argv", n); !strings.HasSuffix(strings.TrimSpace(a), harnessResumeFlag+" sess-1") {
+		if a := resumedSession(t, dir, n); a != "sess-1" {
 			t.Errorf("run %d argv = %q, want it to resume sess-1", n, a)
 		}
 	}
@@ -1059,12 +1005,6 @@ func (m noMetadataMsg) Metadata() (*jetstream.MsgMetadata, error) {
 	return nil, errors.New("not a JetStream message")
 }
 
-// completedOnlyDriver is Claude Code's driver for a harness whose
-// conversation keeps a turn only when it completes, as core-agent's does.
-type completedOnlyDriver struct{ claudeDriver }
-
-func (completedOnlyDriver) KeepsOnlyCompletedTurns() {}
-
 // For a harness that keeps only completed turns, a first turn that reports
 // its session and then fails added nothing, so the next run starts fresh
 // with the primer instead of resuming an empty conversation. Once a turn
@@ -1078,9 +1018,9 @@ func TestAFailedFirstTurnKeepsThePrimerWhenOnlyCompletedTurnsAreKept(t *testing.
 
 	// Run 1 reports its session, reads the prompt and dies without a result.
 	harness := recordingStub(t, dir, `
-if [ "$n" = 1 ]; then read first; printf '%s' "$first" > "$dir/prompt.$n"; exit 1; fi`)
+if [ "$n" = 1 ]; then read -r first; printf '%s' "$first" > "$dir/prompt.$n"; exit 1; fi`)
 	cfg := reuseConfig(url, "task-p-1", session, harness)
-	cfg.Driver = completedOnlyDriver{}
+	cfg.Driver = newCoreAgentDriver()
 	cfg.Primer = "EARLIER-TURNS"
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1092,13 +1032,13 @@ if [ "$n" = 1 ]; then read first; printf '%s' "$first" > "$dir/prompt.$n"; exit 
 	submit(t, c, session, "task-p-3", "third question")
 	waitState(t, c, session, "task-p-3", lib.StateCompleted)
 
-	if a := readRun(t, dir, "argv", 2); strings.Contains(a, harnessResumeFlag) {
+	if a := resumedSession(t, dir, 2); a != "" {
 		t.Errorf("run 2 resumed the failed turn's session: %q", a)
 	}
 	if p := readRun(t, dir, "prompt", 2); !strings.Contains(p, "EARLIER-TURNS") || !strings.Contains(p, "second question") {
 		t.Errorf("run 2's prompt lacks the primer or its question: %q", p)
 	}
-	if a := readRun(t, dir, "argv", 3); !strings.HasSuffix(strings.TrimSpace(a), harnessResumeFlag+" sess-2") {
+	if a := resumedSession(t, dir, 3); a != "sess-2" {
 		t.Errorf("run 3 argv = %q, want it to resume the completed sess-2", a)
 	}
 	if p := readRun(t, dir, "prompt", 3); strings.Contains(p, "EARLIER-TURNS") {
@@ -1106,4 +1046,159 @@ if [ "$n" = 1 ]; then read first; printf '%s' "$first" > "$dir/prompt.$n"; exit 
 	}
 	cancel()
 	waitOutcome(t, done, 30*time.Second)
+}
+
+// When the raw connection drops while CreateOrUpdateConsumer or priorEvents's
+// FetchNoWait is waiting for its reply under a long caller deadline,
+// runConsumerOp aborts the wait on the disconnect and retries on the
+// reconnected connection (deleting the previous attempt's AckNonePolicy events
+// consumer on a one-task pod so prior events are not skipped) rather than
+// waiting out the caller's deadline, while a closed connection fails at once.
+func TestSessionConsumerRecoversAcrossAMidRequestDropUnderALongDeadline(t *testing.T) {
+	busURL := startBus(t)
+	proxy, proxyURL := startBusProxy(t, busURL)
+	const session, taskID = "chat-drop-c1", "task-drop-1"
+	a := resendAdapter(t, proxyURL, session, taskID)
+
+	proxy.dropOnceOn = []byte("$JS.API.CONSUMER.CREATE.")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	start := time.Now()
+	cons, err := a.sessionConsumer(ctx, lib.SessionConsumerOrigin, lib.TaskInSubject(session, taskID), jetstream.ConsumerConfig{
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("sessionConsumer failed after %s: %v", elapsed, err)
+	}
+	if cons == nil {
+		t.Fatal("sessionConsumer returned a nil consumer")
+	}
+	if proxy.droppedOnce.Load() != 1 {
+		t.Fatalf("the proxy dropped %d CONSUMER.CREATE requests, want 1", proxy.droppedOnce.Load())
+	}
+	if elapsed >= consumerOpTimeout {
+		t.Fatalf("sessionConsumer took %s across a mid-request drop, want under %s", elapsed, consumerOpTimeout)
+	}
+
+	// On a one-task pod (!SessionReuse && !ProfileExecutor), priorEvents drops
+	// the first attempt's AckNonePolicy consumer before retrying after a
+	// mid-FetchNoWait disconnect, so the task's prior events are still read.
+	if err := a.publishStatusAcked(ctx, lib.StateSubmitted); err != nil {
+		t.Fatalf("publish submitted: %v", err)
+	}
+	proxy.dropOnceOn = []byte("$JS.API.CONSUMER.MSG.NEXT.")
+	proxy.droppedOnce.Store(0)
+	priorStart := time.Now()
+	prior, err := a.priorEvents(ctx)
+	priorElapsed := time.Since(priorStart)
+	if err != nil {
+		t.Fatalf("priorEvents failed after %s: %v", priorElapsed, err)
+	}
+	if prior == nil || prior.State != lib.StateSubmitted {
+		t.Fatalf("priorEvents after a mid-batch drop = %+v, want submitted", prior)
+	}
+	if proxy.droppedOnce.Load() != 1 {
+		t.Fatalf("the proxy dropped %d MSG.NEXT requests, want 1", proxy.droppedOnce.Load())
+	}
+	if priorElapsed >= consumerOpTimeout {
+		t.Fatalf("priorEvents took %s across a mid-batch drop, want under %s", priorElapsed, consumerOpTimeout)
+	}
+
+	// A permanently closed raw connection fails fast without retrying.
+	a.nc.Close()
+	closedStart := time.Now()
+	if _, err := a.sessionConsumer(ctx, lib.SessionConsumerOrigin, lib.TaskInSubject(session, taskID), jetstream.ConsumerConfig{
+		DeliverPolicy: jetstream.DeliverAllPolicy,
+	}); !errors.Is(err, nats.ErrConnectionClosed) {
+		t.Fatalf("sessionConsumer on a closed connection = %v, want ErrConnectionClosed", err)
+	}
+	if closedElapsed := time.Since(closedStart); closedElapsed >= resendConnPoll {
+		t.Fatalf("sessionConsumer on a closed connection took %s, want immediate failure", closedElapsed)
+	}
+}
+
+// When the raw connection reconnects while taskWatcher.read is waiting on an
+// idle pull, read cancels the pull and nextTask recreates the consumer
+// immediately without waiting out the ten-second heartbeat timeout or the
+// five-second watchRecreateBackoff.
+func TestTheWatcherCancelsAnIdlePullOnReconnectWithoutWaitingOutBackoff(t *testing.T) {
+	busURL := startBus(t)
+	proxy, proxyURL := startBusProxy(t, busURL)
+	const session, taskID = "chat-watch-r1", "t1"
+
+	rawNC, err := nats.Connect(proxyURL, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1))
+	if err != nil {
+		t.Fatalf("raw connect: %v", err)
+	}
+	defer rawNC.Close()
+	rawJS, err := jetstream.New(rawNC)
+	if err != nil {
+		t.Fatalf("raw jetstream: %v", err)
+	}
+
+	directNC, err := nats.Connect(busURL)
+	if err != nil {
+		t.Fatalf("direct connect: %v", err)
+	}
+	defer directNC.Close()
+	directJS, err := jetstream.New(directNC)
+	if err != nil {
+		t.Fatalf("direct jetstream: %v", err)
+	}
+
+	w := &taskWatcher{
+		nc:      rawNC,
+		js:      rawJS,
+		log:     slog.Default(),
+		stem:    session,
+		addr:    session,
+		next:    1,
+		handled: map[string]bool{},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	type nextResult struct {
+		env *lib.Envelope
+		seq uint64
+		err error
+	}
+	done := make(chan nextResult, 1)
+	go func() {
+		env, seq, nerr := w.nextTask(ctx)
+		done <- nextResult{env, seq, nerr}
+	}()
+
+	name := lib.SessionConsumerName(session, lib.SessionConsumerOrigin)
+	awaitResend(t, "the watcher's consumer to exist", func() bool {
+		cctx, ccancel := context.WithTimeout(ctx, time.Second)
+		defer ccancel()
+		_, cerr := directJS.Consumer(cctx, lib.TasksStream, name)
+		return cerr == nil
+	})
+
+	start := time.Now()
+	proxy.dropAll()
+	_ = directJS.DeleteConsumer(ctx, lib.TasksStream, name)
+	awaitResend(t, "the raw connection to reconnect", func() bool {
+		return rawNC.IsConnected() && rawNC.Stats().Reconnects >= 1
+	})
+	publishMessage(ctx, t, directJS, lib.TaskInSubject(session, taskID), "after reconnect")
+
+	select {
+	case res := <-done:
+		elapsed := time.Since(start)
+		if res.err != nil {
+			t.Fatalf("nextTask returned %v after %s", res.err, elapsed)
+		}
+		if res.env == nil || res.env.TaskID != taskID {
+			t.Fatalf("nextTask returned %+v, want task %s", res.env, taskID)
+		}
+		if elapsed >= watchRecreateBackoff {
+			t.Fatalf("nextTask took %s after a reconnect, want under %s (watchRecreateBackoff)", elapsed, watchRecreateBackoff)
+		}
+	case <-time.After(watchRecreateBackoff):
+		t.Fatalf("nextTask did not recover within %s (watchRecreateBackoff)", watchRecreateBackoff)
+	}
 }
