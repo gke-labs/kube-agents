@@ -41,7 +41,7 @@ func asStillPending(t *testing.T, g *Gateway, r *TriggerRun, s lib.TriggerSubmit
 	if r.Trigger != nil {
 		script = r.Trigger.Script
 	}
-	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script)
+	route, err := g.scriptRouteFor(s.Profile, s.Parameters, tier, lib.SubmitKindTop, script, routeAuthors{})
 	if err != nil {
 		t.Fatal(err)
 	}
