@@ -652,7 +652,10 @@ ordinary session spawn that counts against `A2A_MAX_SESSIONS` like any other - r
 cap, the child's result still stands as already relayed, and the room gets the standard cap
 notice rather than a second one. The wake inherits the child's chain depth, so depth counts
 delegations, not turns. A wake that spawns gets a fresh incarnation that reads the transcript
-primer like any other; one in the live pod resumes the harness session that delegated. Either way
+primer like any other; one in the live pod resumes the harness session that delegated, as far as that
+session kept it. On a harness that keeps only completed turns (core-agent), the delegating turn ended
+before its result is not in that session, and a wake before any turn was kept starts fresh with the
+primer, as a spawned one does (#8584). Either way
 its text also opens with what the human asked, so the wake is self-contained: a worker image that doesn't read the primer, during a
 mixed rollout, still has the request and the result. The cost is reading them twice. It opens
 with the label `You were asked:` and the human's message that started the chain, fenced. It is the root turn's
@@ -1074,7 +1077,10 @@ steer or cancel for a task that has ended). Each task runs as the first did: the
 the capability check, its own consumer on its own `…in` subject for steering and stop, its own
 deadline and its own terminal. The harness is started again for each task with
 `--resume <session id>`, the id the previous run reported, so the model has the conversation
-without a primer; the primer goes to the first harness run only. The delegate tool is decided per
+without a primer; the primer goes to the first harness run only, and on a harness that keeps only
+completed turns (core-agent) to each later run until one of its turns is kept: a run that delegated
+before its result, or whose only result failed, kept nothing, so the next starts fresh with the
+primer (#8584). The delegate tool is decided per
 task as well: off for a wake the gateway didn't let delegate again, on for one it did (see "The wake" above). SIGTERM while the shim is idle exits 0 with
 nothing published; mid-task it is that task's eviction, as before. A harness run that reports no
 session, or a task that ended without its terminal reaching the bus, ends the process instead of

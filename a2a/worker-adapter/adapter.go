@@ -583,9 +583,10 @@ type adapter struct {
 	// task framed into its opening prompt, "" when it framed none, handed
 	// to the session loop on the outcome.
 	reportFramed string
-	// harnessResult is whether the harness wrote a result for any turn of
-	// this task. A turn the adapter ended first (a delegation, a cancel)
-	// wrote none, and a harness that keeps only completed turns
+	// harnessResult is whether the harness wrote a result that didn't fail
+	// for any turn of this task. A turn the adapter ended first (a
+	// delegation, a cancel) wrote none, and one whose only result failed
+	// committed nothing: a harness that keeps only completed turns
 	// (completedTurnsOnly) never kept it, nor the report framed into it.
 	harnessResult bool
 
@@ -1638,7 +1639,12 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 						a.cfg.Trajectory.Record(a.taskID, ev.Tool, ev.Input, nil, time.Now())
 						a.publishActivity(ctx, ev)
 					case EventResult:
-						a.harnessResult = true
+						// A failed result commits nothing on a harness that
+						// keeps only completed turns, so only one that didn't
+						// fail counts as kept (#8584).
+						if !ev.Failed {
+							a.harnessResult = true
+						}
 						a.flushProgressTail(ctx)
 						// What the turn cost goes out first, whatever the turn
 						// decided: a delegating turn, a steered one and an errored
