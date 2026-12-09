@@ -19,7 +19,7 @@ Each image names its Debian release in `/usr/lib/os-release`.
 
 The row for `platform-agent` describes an image built on the Hermes agent base image.
 
-`platform-agent` also has one program from outside Debian and outside the Hermes image. Node.js is the release binary from nodejs.org at `/usr/local/bin/node` and is not in the package list. Its license text is at `/usr/share/licenses/node/LICENSE`.
+In `platform-agent`, Node.js is not from Debian and not from the Hermes image. It is the release binary from nodejs.org at `/usr/local/bin/node` and is not in the package list. Its license text is at `/usr/share/licenses/node/LICENSE`.
 
 `credential-proxy` also has software from outside Debian. `google-cloud-cli` and `google-cloud-cli-gke-gcloud-auth-plugin` come from the Google Cloud package repository (packages.cloud.google.com), and `gh` comes from its project's releases as a package; these three appear in its package list with their own maintainers. `kubectl` is the release binary from dl.k8s.io at `/usr/local/bin/kubectl` and is not in the package list. Its Python packages are in `/usr/local/lib/python3.14/site-packages`, each with its own license metadata.
 
