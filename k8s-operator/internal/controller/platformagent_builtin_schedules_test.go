@@ -848,10 +848,21 @@ func TestTheShippedTableIsTheFleetAuditCanaries(t *testing.T) {
 // The drift canary's prompt names the two collector modes the split runs on, and a collector
 // path the worker image carries.
 func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
-	for _, part := range []string{"--cluster-record", "--vote-records", "=<that child's file>", "FLEET_DRIFT_RECORD", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"} {
+	for _, part := range []string{"--cluster-record", "--vote-records", "=<that child's saved path>", "Saved verbatim to", "Never copy a child's quoted text", "FLEET_DRIFT_RECORD", "--manifest-file", "/opt/kube-agents/scripts/fleet-audit/fleet_drift.py"} {
 		if !strings.Contains(fleetDriftCanaryPrompt, part) {
 			t.Errorf("the drift canary's prompt doesn't name %q", part)
 		}
+	}
+	// A cluster with no saved file is named with an empty one, so the vote reports it rather
+	// than the parent dropping it, and the vote runs once over what the children returned.
+	for _, part := range []string{"each child's report has a line `Saved verbatim to <path>`", "name an empty file for it", "Run that vote once", "never edit a record file or run the vote again"} {
+		if !strings.Contains(fleetDriftCanaryPrompt, part) {
+			t.Errorf("the drift canary's prompt doesn't say %q", part)
+		}
+	}
+	// The parent never writes a child's result into a file itself (#8365 saves it).
+	if strings.Contains(fleetDriftCanaryPrompt, "write each child's result text") {
+		t.Error("the drift canary's prompt still tells the parent to write each child's result into a file")
 	}
 }
 

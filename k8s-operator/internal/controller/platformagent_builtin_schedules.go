@@ -105,9 +105,11 @@ const (
 	fleetDriftCanaryPrompt   = "Run the fleet-consistency-drift fleet audit (audit id fleet-consistency-drift) on every cluster the delegate tool lists as in scope.\n\n" +
 		"Each cluster task's text: run `python3 " + fleetDriftCollector + " --cluster-record --project <project> --location <location> --cluster <cluster> --scope-projects <project> --config-connector` " +
 		"and return the line it prints, starting FLEET_DRIFT_RECORD, exactly as printed: unchanged, whole, on one line.\n\n" +
-		"When every result is in, write each child's result text to its own file, then run " +
-		"`python3 " + fleetDriftCollector + " --vote-records <project>/<location>/<cluster>=<that child's file> ...`, one pair for each cluster you delegated, a child with no result naming an empty file, " +
-		"and save its output as the collector manifest. Compose the findings document from that manifest, reporting each candidate it names and each gate-failed row as a cluster not compared, " +
+		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
+		"Run `python3 " + fleetDriftCollector + " --vote-records <project>/<location>/<cluster>=<that child's saved path> ...`, one pair for each cluster you delegated. " +
+		"A cluster whose report has no `Saved verbatim to` line, or no report, is not compared: name an empty file for it. " +
+		"Run that vote once. If it refuses a record, that cluster is not compared: never edit a record file or run the vote again. " +
+		"Save the vote's output as the collector manifest. Compose the findings document from that manifest, reporting each candidate it names and each gate-failed row as a cluster not compared, " +
 		"and finish with `--manifest-file` naming it."
 )
 
