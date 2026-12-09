@@ -9,6 +9,8 @@ This lists everything the platform agent does today, built from the code, so tha
 
 A note of 2026-12-08 on the harness: each line that names Claude Code or cites `claudecode.go` describes the harness of that commit. After it, #7709 made core-agent the harness of a profile worker, and #8272 removed the Claude Code persona renderer (`a2a/lib/persona/claudecode`) and the per-task configuration directory.
 
+A note of 2026-12-09 on the delegate tool and the turn budget: these rows say that the delegate tool is off on each profile worker, and they describe the commit of this inventory (`11917aedf`): `kanban_create/show/comment/link`, the row that starts "Kanban (`kanban.db`", "Gateway mints child tasks from a `delegate` artifact", "Outbound: `kanban_create(assignee=<cluster-agent>)`" and open question 9. After that commit, #7177 made the tool the opt-in of a profile: the operator sets `A2A_DELEGATE_TOOL=off` only for a profile that does not set `spec.delegates`, and the worker of a profile that sets it gets the tool on a turn of a task that may delegate. The row `max_turns` names the flag `--max-turns`: the worker of that commit passed it to its harness. The operator sets the env `A2A_MAX_TURNS` for `spec.harness.maxTurns`, and the worker now reads that env for the core-agent harness.
+
 ## How to Read the Tables
 
 - **Item**: the thing.
