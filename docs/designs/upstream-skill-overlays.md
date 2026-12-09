@@ -495,13 +495,13 @@ Not part of this design's rollout. A scheduled job could run the manual sync abo
 
 What happens after a sync conflict:
 
-| Step | Who                 | What                                                                                                                                                                                |
-| ---- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1    | Weekly job          | Files one issue per conflicted skill, or updates the open one: label `skill-sync-conflict`, unassigned, with the patch and its `Why:`, the upstream diff and the conflicting lines. |
-| 2    | `kube-agents-robot` | Claims it by assigning itself, as `agents/contributor/AGENTS.md` requires; the contract only claims unassigned issues, which is why the job does not assign it.                     |
-| 3    | `kube-agents-robot` | Runs `make skills-sync SKILL=<skill>` in its fork, resolves the conflicting lines, runs `make skills-continue`, and opens a PR that closes the issue.                               |
-| 4    | Reviewers           | `kube-agents-bot` reviews; a root approver approves; the merge queue merges.                                                                                                        |
-| —    | Fallback            | If the robot is stuck it adds `needs-human` and stops, per its contract; a person resolves from the same issue.                                                                     |
+| Step | Who                 | What                                                                                                                                                                                                                   |
+| ---- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1    | Weekly job          | Files one issue per conflicted skill, or updates the open one: label `skill-sync-conflict`, unassigned or assigned to `kube-agents-robot`, with the patch and its `Why:`, the upstream diff and the conflicting lines. |
+| 2    | `kube-agents-robot` | Picks it up (if pre-assigned by the workflow) or claims it by assigning itself, per `agents/contributor/AGENTS.md`.                                                                                                    |
+| 3    | `kube-agents-robot` | Runs `make skills-sync SKILL=<skill>` in its fork, resolves the conflicting lines, runs `make skills-continue`, and opens a PR that closes the issue.                                                                  |
+| 4    | Reviewers           | `kube-agents-bot` reviews; a root approver approves; the merge queue merges.                                                                                                                                           |
+| —    | Fallback            | If the robot is stuck it adds `needs-human` and stops, per its contract; a person resolves from the same issue.                                                                                                        |
 
 ```mermaid
 sequenceDiagram
