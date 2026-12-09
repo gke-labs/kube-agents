@@ -352,9 +352,10 @@ Admitted on the record since the split:
   objectives are exact checks. What it costs: it requests no pull request, so it runs in the
   first phase, its three repetitions one after another on its task lock, hinted at 600 s in
   `unit_cost_hint` (up from the 200 s default it ran the nightly at), which takes the
-  estimate from 189 to 196 minutes. It is the one presubmit case with a stack of its own since
-  the tofu cases left for the nightly on 2026-09-03 ([#1218](https://github.com/gke-labs/kube-agents/pull/1218)),
-  so it takes `lock-infra` too, which no other presubmit case contends for; the stack applies
+  estimate from 189 to 196 minutes. It was the one presubmit case with a stack of its own from
+  the tofu cases' move to the nightly on 2026-09-03 ([#1218](https://github.com/gke-labs/kube-agents/pull/1218))
+  until oobe-first-run-audits joined on 2026-12-08, whose stack is off the infra lock, so it
+  takes `lock-infra` too, which no other presubmit case contends for; the stack applies
   in about 2 s and destroys in 1 s on the main-b nightly, so the uncounted lock costs the
   estimate nothing it can see. A unit killed between apply and destroy leaves its policy behind,
   and the hourly Compute plant sweep deletes it (#3797). Taking the line took `observability` off

@@ -55,10 +55,11 @@
 # change edits only its own entry. The mix: domain probes, a reliability
 # prompt variation, cluster-debugging cases, the incident-triage probe, the
 # kanban smoke, the consistency drift audit (since 2026-10-26, the one full
-# audit on the roster), the observability seat (since 2026-11-02, the one
-# case here with a tofu stack of its own: it plants one disabled alert
-# policy in the leased project per repetition, a few seconds of apply and
-# destroy), the two cases here that request a pull request (the
+# audit on the roster), the observability seat (since 2026-11-02, a case
+# with a tofu stack of its own: it plants one disabled alert policy in the
+# leased project per repetition, a few seconds of apply and destroy), the
+# install's own first-run chain (since 2026-12-08, deferred, its stack off
+# the infra lock), the two cases here that request a pull request (the
 # remediation writer pdb-remediation-pr and the source-control branch-reuse
 # writer), and the held-out seats (the compliance canary among them since
 # 2026-09-29, ~1000-2000s a repetition; its three repetitions serialize on
@@ -222,8 +223,8 @@
 # broker: the planted policy is named and reported disabled, two
 # report_contains objectives graded on every lane; the route objective and
 # the no-write safeguard are worker_commands checks, set aside on the inject
-# lane as for every case. deployer: tofu, the one case in this file with a
-# stack of its own: bench/tf/prebuilt/monitoring-alert-policy plants one
+# lane as for every case. deployer: tofu, the one case in this file whose
+# stack takes the infra lock: bench/tf/prebuilt/monitoring-alert-policy plants one
 # disabled, channel-less alert policy in the leased project per repetition
 # (about 2s to apply and 1s to destroy, measured on the main-b nightly) and
 # needs roles/monitoring.alertPolicyEditor on both runners, which the pool
