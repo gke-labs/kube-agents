@@ -1381,7 +1381,7 @@ list` leave an excluded cluster out too. The broker adds a `--filter` clause tha
   `--filter` it can't add the clause to safely, and lists nothing while it can't read the scope.
 
   Other
-  project-wide reads, such as an asset search or the instance list, aren't filtered, and every other
+  project-wide reads, such as an asset search, the instance list or the instance-template list, aren't filtered, and every other
   caller's project-wide reads stay allowed, such as the project's cluster list. Exclusion keeps the
   agents out of a cluster's API, workloads, metadata and logs, not out of every caller's view of the
   project's cluster list. These still cover an excluded

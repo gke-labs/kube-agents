@@ -404,6 +404,12 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
         ("credentialProxyA2AChatAudienceEnvVar: true,",),
     ),
+    # The exec tier's Secret-backed volumes: every one is dropped by source
+    # except the two it keeps by name.
+    "exec_tier_volumes_go": Source(
+        "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
+        ("if volumeHoldsSecret(v) && v.Name != ",),
+    ),
     "a2a_session_fence": Source(
         "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
         ("func buildA2ASessionNetworkPolicy", "a2aSessionComponent", "a2aPartOf ="),

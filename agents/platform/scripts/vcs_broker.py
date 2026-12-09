@@ -237,15 +237,16 @@ ISO_UTC_OFFSET = "+00:00"
 # page is the largest a forge serves in one call, and it is still one call.
 PROPOSAL_HISTORY_ON_A_BRANCH = MAX_PAGE_SIZE
 
-# A repository's role, as the broker's ConfigMap lists it: `managed` is in
-# `managed_repos`, whatever else it is in; `context` is in `context_repos`
-# alone; `unregistered` is in neither, or the lists could not be read. Only
-# `snapshot` reads it here, to choose the credential its clone presents.
+# A repository's role, as the broker's ConfigMap lists it, first match wins:
+# `project` is in `project_repos`, whatever else it is in; `managed` is in
+# `managed_repos`; `context` is in `context_repos`; `unregistered` is in none
+# (`snapshot` also reads an unreadable list as unregistered).
+# `snapshot` and `clone` read it here to choose the credential a clone
+# presents. A project repository's clone presents the read-only credential,
+# after the HTTP layer has admitted the caller (`project_read_refusal` in
+# credential_proxy.py). `clone` fails closed when the lists can't be read.
 ROLE_MANAGED = "managed"
 ROLE_CONTEXT = "context"
-# `project`: in `project_repos`, whatever else it is in. The HTTP layer has
-# already admitted the caller (`project_read_refusal` in credential_proxy.py)
-# before `snapshot` gets here; the clone presents the read-only credential.
 ROLE_PROJECT = "project"
 ROLE_UNREGISTERED = "unregistered"
 
@@ -1461,7 +1462,8 @@ class VcsBroker:
                 "shallow boundary. Name a `branch` to fetch one line of "
                 "development instead."
             )
-        if self._is_project(bound):
+        role = self._clone_role(bound)
+        if role == ROLE_PROJECT:
             # The HTTP layer admitted the planner (project_read_refusal); a
             # project repository is read on its read-only credential, and the
             # managed one is never made current for it.
@@ -1573,6 +1575,22 @@ class VcsBroker:
             base = self._pinned_base(bound.forge, repo)
             role, git = self._snapshot_git(bound)
 
+        try:
+            return self._snapshot_read(git, forge_name, repo, url, base, role, ref, paths, max_unpacked)
+        except WorkspaceError as exc:
+            # The curator refuses whatever the broker labels `project`. A
+            # refusal after the role is known (over the ceiling, a path not
+            # found) carries the label too, so a project repository's 413 or
+            # 400 never reads as a repository the curator may index empty.
+            if role == ROLE_PROJECT:
+                exc.fields.setdefault("role", role)
+            raise
+
+    def _snapshot_read(
+        self, git: Callable, forge_name: str, repo: str, url: str, base: str | None,
+        role: str, ref: str | None, paths: list[str], max_unpacked: int | None,
+    ) -> dict[str, Any]:
+        """`snapshot` once the repository, its role and its credential are known."""
         root = self._scratch("snapshot")
         clone_dir = root / SNAPSHOT_CLONE_DIR
         archive = root / SNAPSHOT_ARCHIVE_FILE
@@ -1867,14 +1885,36 @@ class VcsBroker:
             config = (HELPER_CLEARED, *config)
         return self._git_with(lambda: config, forge.scheme == "http")
 
-    def _is_project(self, bound: Binding) -> bool:
-        """Is the bound repository in `project_repos`? An unreadable list is no."""
+    def _clone_role(self, bound: Binding) -> str | None:
+        """The role `clone` picks its credential by, read again here.
+
+        The HTTP layer admitted the caller on its own read of the lists: a
+        planner on a project repository, or anyone on a managed one. The lists
+        can change, or stop being readable, between that read and this one,
+        and a project repository admitted there must never fall through to
+        the managed write credential. So this read fails closed. An
+        unreadable list is a 503, and a repository that is now neither
+        project nor managed is refused as unregistered. With no role reader
+        wired (a broker with no gitops state), every clone is managed, as
+        before.
+        """
         if self._repository_role is None:
-            return False
+            return None
         try:
-            return self._repository_role(bound.forge, bound.repo) == ROLE_PROJECT
-        except Exception:  # noqa: BLE001 - the HTTP layer answers an unreadable list
-            return False
+            role = self._repository_role(bound.forge, bound.repo)
+        except Exception as exc:  # noqa: BLE001 - any failure to read the lists fails closed
+            raise WorkspaceError(
+                "the repository lists could not be read",
+                status=503,
+                code="REPOSITORY_LISTS_UNAVAILABLE",
+            ) from exc
+        if role not in (ROLE_PROJECT, ROLE_MANAGED):
+            raise WorkspaceError(
+                "this repository is not one the agent manages; register it in the gitops-state ConfigMap first",
+                status=403,
+                code="REPOSITORY_NOT_MANAGED",
+            )
+        return role
 
     @staticmethod
     def _snapshot_revision(git: Callable, clone_dir: Path, target: str) -> str:

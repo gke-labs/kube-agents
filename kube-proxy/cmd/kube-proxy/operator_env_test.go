@@ -28,8 +28,8 @@ const (
 	operatorEnvStarts   = "starts"
 	operatorEnvWithheld = "withheld"
 
-	// operatorEnvUnusedURL stands in for the upstream and the API server, which
-	// building the handler does not dial.
+	// operatorEnvUnusedURL stands in for the upstream, which the test does not
+	// dial. Each case serves its own API server (operatorEnvWorkers).
 	operatorEnvUnusedURL = "http://127.0.0.1:18080"
 )
 

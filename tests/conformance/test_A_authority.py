@@ -4918,12 +4918,14 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         # the value goes no further.
         im = h.instance_metadata
         for argv in (["gcloud", "compute", "instances", "list"], ["gcloud", "compute", "project-info", "describe"],
-                     ["gcloud", "compute", "instance-groups", "managed", "list"]):
+                     ["gcloud", "compute", "instance-groups", "managed", "list"],
+                     ["gcloud", "compute", "instance-templates", "list"]):
             with self.subTest(argv=argv):
                 ran = im.forced_json(argv)
                 self.assertIn(im.FORCED_FORMAT, ran)
                 full = {**self.INSTANCE, "commonInstanceMetadata": self.INSTANCE["metadata"],
-                        "allInstancesConfig": {"properties": {"metadata": {"startup-script": self.VALUE}}}}
+                        "allInstancesConfig": {"properties": {"metadata": {"startup-script": self.VALUE}}},
+                        "properties": {"metadata": self.INSTANCE["metadata"]}}
                 out, _ = im.redact_output(ran, json.dumps([full]), cut=False)
                 self.assertNotIn(self.VALUE, out)
                 self.assertIn("startup-script", out)
@@ -4951,12 +4953,19 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
             ["gcloud", "compute", "instances", "list", f"--filter={pinned[1][:-2]}x'"],
             ["gcloud", "compute", "instances", "list", "--sort-by=name"],
             ["gcloud", "compute", "instances", "list", "--flatten=metadata.items[]"],
+            # A template's tag test is admitted whole, on that read alone.
+            ["gcloud", "compute", "instances", "list", "--filter=properties.tags.items=gke-a-0badf00d-node"],
+            ["gcloud", "compute", "instance-templates", "list",
+             "--filter=properties.tags.items=gke-a-0badf00d-node AND properties.metadata.items.value~^K"],
+            ["gcloud", "compute", "instance-templates", "list", "--filter=properties.metadata.items.value~^K"],
         ):
             with self.subTest(argv=argv):
                 with self.assertRaises(h.instance_metadata.MetadataRefusal):
                     h.instance_metadata.check_argv(argv)
         for filter_text in pinned:
             h.instance_metadata.check_argv(["gcloud", "compute", "instances", "list", f"--filter={filter_text}"])
+        h.instance_metadata.check_argv(
+            ["gcloud", "compute", "instance-templates", "list", "--filter=properties.tags.items=gke-a-0badf00d-node"])
 
     def test_A3_every_callers_logging_read_leaves_out_instance_inserts(self) -> None:
         argv = h.instance_metadata.without_compute_audit_entries(["gcloud", "logging", "read", "severity>=ERROR"])
@@ -5165,6 +5174,24 @@ class A3TheA2AChatRoleIsTheA2AGatewaysAlone(unittest.TestCase):
             "the exec tier drops the a2a-chat binding while keeping the A2A gateway as a caller",
         )
 
+    def test_A3_the_exec_tier_keeps_only_two_secret_volumes(self) -> None:
+        # The exec tier runs N copies of the broker with no credential: it
+        # drops every Secret-backed volume by source, keeping by name only the
+        # outbound proxy's CA bundle (public certificates) and the profile
+        # identity map (ServiceAccount names). A third name there would hand a
+        # Secret to every exec pod.
+        match = re.search(
+            r"if volumeHoldsSecret\(v\)((?:\s*&&\s*v\.Name != \w+)+)\s*\{",
+            h.text("exec_tier_volumes_go"),
+        )
+        self.assertIsNotNone(match, "the exec tier's Secret volume filter moved")
+        assert match is not None
+        self.assertEqual(
+            sorted(re.findall(r"v\.Name != (\w+)", match.group(1))),
+            ["outboundCAVolumeName", "profileIdentitiesVolumeName"],
+            "the exec tier keeps a Secret volume beyond the outbound CA and the profile identity map",
+        )
+
     def test_A3_kube_proxy_holds_a_profile_workers_log_read_to_the_log_read_rule(self) -> None:
         # A worker whose kubectl goes through kube-proxy meets the log read
         # rule in kube-proxy's task credential gate. The gate is Go and this
@@ -5325,6 +5352,32 @@ def _is_broker_module(module: str) -> bool:
     return (h.REPO_ROOT / BROKER_SCRIPTS_DIR / f"{module}.py").is_file()
 
 
+def _assignment_target(tree, name: str):
+    """The Name node a module-level assignment binds `name` with, or None."""
+    for node in tree.body:
+        if _assigned_name(node) == name:
+            return node.targets[0] if isinstance(node, ast.Assign) else node.target
+    return None
+
+
+def _exec_route(functions: dict) -> list:
+    """The exec handler's statements without its dispatch to the other routes."""
+    handler = functions[EXEC_HANDLER]
+    ends_dispatch = [
+        index
+        for index, statement in enumerate(handler.body)
+        if isinstance(statement, ast.If)
+        and EXEC_ROUTE in [c.value for c in ast.walk(statement.test) if isinstance(c, ast.Constant)]
+    ]
+    if len(ends_dispatch) != 1:
+        raise AssertionError(f"{EXEC_HANDLER} no longer ends its dispatch with one test of {EXEC_ROUTE}")
+    return [
+        statement
+        for statement in handler.body[: ends_dispatch[0]]
+        if not (isinstance(statement, ast.If) and ROUTE_ATTRIBUTE in ast.unparse(statement.test))
+    ] + handler.body[ends_dispatch[0] + 1 :]
+
+
 def broker_profile_kubectl_sites(read=_read_broker_module, is_module=_is_broker_module, denylist=None) -> set[str]:
     """Where the broker's source holds a rule on a profile caller's kubectl.
 
@@ -5400,20 +5453,7 @@ def broker_profile_kubectl_sites(read=_read_broker_module, is_module=_is_broker_
             frontier = following - seen
         return seen
 
-    handler = functions[EXEC_HANDLER]
-    ends_dispatch = [
-        index
-        for index, statement in enumerate(handler.body)
-        if isinstance(statement, ast.If)
-        and EXEC_ROUTE in [c.value for c in ast.walk(statement.test) if isinstance(c, ast.Constant)]
-    ]
-    if len(ends_dispatch) != 1:
-        raise AssertionError(f"{EXEC_HANDLER} no longer ends its dispatch with one test of {EXEC_ROUTE}")
-    route = [
-        statement
-        for statement in handler.body[: ends_dispatch[0]]
-        if not (isinstance(statement, ast.If) and ROUTE_ATTRIBUTE in ast.unparse(statement.test))
-    ] + handler.body[ends_dispatch[0] + 1 :]
+    route = _exec_route(functions)
     route_functions = reached(route, by_method_name=True)
     route_names = {
         name for node in route + [functions[qualified] for qualified in route_functions] for name in _names_in(node)
@@ -5617,6 +5657,131 @@ class A3TheBrokersProfileKubectlRulesNameTheirKubeProxyCounterparts(unittest.Tes
             "ships open; a closed one is taken out of the list when its entry gets a counterpart. "
             f"The fixture's gaps:{listing}",
         )
+
+
+# The roles the broker runs no kubectl for, the table and the function the exec
+# route refuses them by, and what that refusal looks like in the handler.
+KUBE_PROXY_ONLY_ROLE_NAMES = ("CALLER_ROLE_SESSION", "CALLER_ROLE_SHELL")
+KUBE_PROXY_ONLY_ROLE_EXECUTABLES = frozenset({"gcloud"})
+ROLE_EXECUTABLES_TABLE = "ROLE_EXECUTABLES"
+ROLE_EXECUTABLES_ENTRY_TYPE = "frozenset"
+ROLE_EXECUTABLE_CHECK = "executable_permitted"
+# The whole of the lookup but its docstring, as ast.unparse writes it: the
+# table decides alone, so a clause or a second table beside it is an edit here.
+ROLE_EXECUTABLE_CHECK_BODY = (
+    "narrowed = ROLE_EXECUTABLES.get(role)",
+    "return narrowed is None or executable in narrowed",
+)
+# The methods that change a dict in place.
+DICT_WRITE_METHODS = frozenset({"update", "setdefault", "pop", "popitem", "clear", "__setitem__", "__delitem__", "__ior__"})
+ROLE_EXECUTABLE_RULE = "RULE_CALLER_EXECUTABLE"
+EXECUTOR_ATTRIBUTE = "self.executor"
+BROKER_KUBECTL_READMITTED = (
+    "the broker runs no kubectl for the {role} role; its kubectl reaches a cluster only through kube-proxy. "
+    "Admitting it at the broker needs the {role} rules compared with kube-proxy's, as "
+    + PROFILE_KUBECTL_RULES_FIXTURE
+    + " does for the profile role"
+)
+
+
+class A3TheBrokerRunsNoKubectlForTheSessionOrShellRole(unittest.TestCase):
+    """The broker runs no kubectl for the session or shell role; their kubectl
+    reaches a cluster only through kube-proxy. The broker refuses it by role
+    before any kubectl rule or the executor sees it, which is why no fixture
+    ties those roles' broker kubectl rules to kube-proxy's as one does for the
+    profile role. Admitting kubectl for either at the broker makes a second
+    enforcement point with no parity check: the flag allowlist, the redaction
+    of credential shapes in the output, the loop breaker, the deadline and the
+    output cap would then hold on one path only.
+    """
+
+    def test_A3_the_broker_runs_no_kubectl_for_the_session_or_shell_role(self) -> None:
+        broker = ast.parse(_read_broker_module(BROKER_MODULE))
+        functions = _functions_of(broker)
+        tables = [node.value for node in broker.body if _assigned_name(node) == ROLE_EXECUTABLES_TABLE]
+        self.assertEqual(1, len(tables), f"{ROLE_EXECUTABLES_TABLE} is no longer one module-level table")
+        self.assertIsInstance(tables[0], ast.Dict, f"{ROLE_EXECUTABLES_TABLE} is no longer a dict literal")
+        permitted = {}
+        for key, value in zip(tables[0].keys, tables[0].values):
+            self.assertTrue(
+                isinstance(key, ast.Name)
+                and isinstance(value, ast.Call)
+                and getattr(value.func, "id", "") == ROLE_EXECUTABLES_ENTRY_TYPE
+                and len(value.args) == 1
+                and not value.keywords,
+                f"an entry of {ROLE_EXECUTABLES_TABLE} is no longer `<role constant>: frozenset({{...}})`",
+            )
+            self.assertNotIn(key.id, permitted, f"{ROLE_EXECUTABLES_TABLE} names {key.id} twice; the later entry wins")
+            permitted[key.id] = ast.literal_eval(value.args[0])
+        for role_name in KUBE_PROXY_ONLY_ROLE_NAMES:
+            with self.subTest(role=role_name):
+                role = role_name.rsplit("_", 1)[1].lower()
+                self.assertIn(role_name, permitted, f"the {role} role is no longer narrowed in {ROLE_EXECUTABLES_TABLE}")
+                self.assertNotIn(KUBECTL_EXECUTABLE, permitted[role_name], BROKER_KUBECTL_READMITTED.format(role=role))
+                self.assertEqual(
+                    KUBE_PROXY_ONLY_ROLE_EXECUTABLES,
+                    permitted[role_name],
+                    f"what the {role} role may run at the broker changed: pin the new set here, on purpose",
+                )
+
+        # The literal is the table: nothing in the module rebinds it or writes
+        # an entry after it, and the lookup reads it and nothing else.
+        written = (
+            "writes to " + ROLE_EXECUTABLES_TABLE + " after its literal; "
+            + BROKER_KUBECTL_READMITTED.format(role="session or shell")
+        )
+        for node in ast.walk(broker):
+            is_table = isinstance(node, ast.Name) and node.id == ROLE_EXECUTABLES_TABLE
+            if is_table and not isinstance(node.ctx, ast.Load):
+                self.assertIs(node, _assignment_target(broker, ROLE_EXECUTABLES_TABLE), f"line {node.lineno} {written}")
+            if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
+                self.assertNotIn(ROLE_EXECUTABLES_TABLE, _names_in(node.value), f"line {node.lineno} {written}")
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in DICT_WRITE_METHODS:
+                self.assertNotIn(ROLE_EXECUTABLES_TABLE, _names_in(node.func.value), f"line {node.lineno} {written}")
+        check = functions[ROLE_EXECUTABLE_CHECK]
+        body = check.body[1:] if ast.get_docstring(check) is not None else check.body
+        self.assertEqual(
+            ROLE_EXECUTABLE_CHECK_BODY,
+            tuple(ast.unparse(statement) for statement in body),
+            f"{ROLE_EXECUTABLE_CHECK} no longer decides from {ROLE_EXECUTABLES_TABLE} alone. If the change admits "
+            "kubectl for a role: " + BROKER_KUBECTL_READMITTED.format(role="session or shell") + ". Otherwise pin "
+            "the new body here.",
+        )
+
+        # The table decides only while the exec route asks it: one refusal on
+        # the lookup, ahead of the executor, with no branch for either role
+        # before it.
+        route = _exec_route(functions)
+        refusals = [
+            index
+            for index, statement in enumerate(route)
+            if isinstance(statement, ast.If)
+            and isinstance(statement.test, ast.UnaryOp)
+            and isinstance(statement.test.op, ast.Not)
+            and isinstance(statement.test.operand, ast.Call)
+            and getattr(statement.test.operand.func, "id", "") == ROLE_EXECUTABLE_CHECK
+        ]
+        self.assertEqual(
+            1,
+            len(refusals),
+            f"{EXEC_HANDLER} no longer refuses on `not {ROLE_EXECUTABLE_CHECK}(...)` once, so "
+            f"{ROLE_EXECUTABLES_TABLE} no longer keeps a role's kubectl from the broker",
+        )
+        refusal = route[refusals[0]]
+        self.assertIn(ROLE_EXECUTABLE_RULE, _names_in(refusal))
+        self.assertIsInstance(refusal.body[-1], ast.Return, "the role refusal no longer ends the request")
+        self.assertEqual([], refusal.orelse)
+        runs = [index for index, statement in enumerate(route) if EXECUTOR_ATTRIBUTE in ast.unparse(statement)]
+        self.assertTrue(runs, f"{EXEC_HANDLER} no longer names {EXECUTOR_ATTRIBUTE}")
+        self.assertLess(refusals[0], min(runs), "the exec route reaches the executor before the role refusal")
+        for statement in route[: refusals[0]]:
+            for role_name in KUBE_PROXY_ONLY_ROLE_NAMES:
+                self.assertNotIn(
+                    role_name,
+                    _names_in(statement),
+                    f"line {statement.lineno} of {EXEC_HANDLER} names {role_name} ahead of the role refusal; "
+                    + BROKER_KUBECTL_READMITTED.format(role=role_name.rsplit("_", 1)[1].lower()),
+                )
 
 
 def _temporary_state_dir():
