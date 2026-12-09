@@ -1268,7 +1268,10 @@ func (b *Bridge) apiSynthesisTurn(run *taskRun, taskCtx context.Context, session
 	req.Header.Set(apiSessionIDHeader, sessionID)
 	req.Header.Set(apiIdempotencyHeader, fmt.Sprintf("%s/synth-%d", taskID, turn))
 
-	resp, connectedAt, err := b.sendAPI(ctx, req, body)
+	// A refusal before the turn starts is retried inside ctx: the wait and
+	// the turn share cardSynthesisTimeout, and a refusal that outlasts it is
+	// answered with the raw card results below.
+	resp, connectedAt, err := b.sendTurn(ctx, req, body, taskID, turn)
 	if err != nil {
 		if taskCtx.Err() != nil || ctx.Err() != nil {
 			b.stopInterruptedSynthesisTurn(run, sessionID, err)

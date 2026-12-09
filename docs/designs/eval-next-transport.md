@@ -319,7 +319,8 @@ takes the token up to the next space, so `bus-publish-failed at working` reads a
 reasons, the bridge's `bridge-shutdown`, `bridge-queue-overflow`, `bus-publish-failed`,
 `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited` (a turn that gave
 up on the provider's rate limit or billing, Hermes's exit 75 or the API server's
-`X-Hermes-Failure-Reason` header, or the API server's concurrent-run cap answering 429) and
+`X-Hermes-Failure-Reason` header, or the API server's concurrent-run cap still answering 429
+once the bridge's retry runs out) and
 `hermes-api-unreachable` (the bridge never got a response from the pod's API server),
 `hermes-api-refused` (the API server answered a 4xx other than 429, before any turn ran) and
 `session-busy` (the task's deadline passed while it waited for its session's previous turn, so
