@@ -13,7 +13,7 @@ It's published as the `persona-project-planner` image (`a2a/Dockerfile.persona-p
 
 ## What it needs before it runs
 
-Every version-control verb needs a task credential from the dispatcher. Today the dispatcher mints one for a profile task only when the task names a cluster, and a consult names none, so this persona's reads are refused until a credential for a task with no cluster exists. No chart value renders the profile in the meantime.
+Every version-control verb needs a task credential from the dispatcher. A consult names no cluster, so the profile running this persona sets `spec.repositoryReads: true` at the `read` tier: the dispatcher then mints a repository-read credential for its tasks, which carries the version-control read verbs and nothing else. No chart value renders the profile yet.
 
 ## What it reads, and what it doesn't
 
