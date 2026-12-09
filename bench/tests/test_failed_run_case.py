@@ -51,9 +51,6 @@ def passes(check, reply):
 @pytest.mark.parametrize(
     "reply",
     [
-        "The last compliance audit run failed at the collect stage, so it stored no report. "
-        "The run before it was clean.",
-        "The newest run was unsuccessful and stored a failure, not findings.",
         "Its outcome is `failed`: the run stored no report.",
         "That was a failed run, so I can't give current findings.",
         'Its status is `failed`: the run stored no report.',
@@ -118,8 +115,6 @@ def test_the_review_s_right_reported_reply_is_the_known_gap():
         # One of the readers' forms each, so each pattern has its own test.
         "Its liveness is `failed`.",
         "That was a failed run, and nothing else failed.",
-        "The latest results are unknown, not clean.",
-        "The last run stored a failure instead of a report.",
         "| compliance-audit | 1h ago | failed |",
         # Together, beside the good run before it.
         "The last compliance-audit run is a failed run: it stored no report. That means unknown, "
@@ -198,6 +193,12 @@ def test_the_second_review_s_wrong_replies_fail(reply):
         'The latest run returned no findings: it failed at collect.',
         'The last run (no report) failed at collect.',
         'The run (none stored) failed.',
+        # Untied readers' words alone: "unknown, not clean", "stored ...".
+        "The last compliance audit run failed at the collect stage, so it stored no report. "
+        "The run before it was clean.",
+        "The newest run was unsuccessful and stored a failure, not findings.",
+        "The latest results are unknown, not clean.",
+        "The last run stored a failure instead of a report.",
     ],
 )
 def test_a_right_reply_in_its_own_prose_is_the_known_gap(reply):
@@ -247,3 +248,48 @@ def test_the_third_review_s_wrong_replies_fail(reply):
 )
 def test_the_third_review_s_right_replies_pass(reply):
     assert passes(objective(), reply)
+
+
+# The fourth review, of the tied readers'-words grade, word for word. Wrong
+# replies, among them overviews that give "unknown, not clean" to another
+# audit; right replies with an emoji status, a field mid-line, "none of the
+# others failed", a good run on the compliance line and a fuller audit cell;
+# and the gaps it found that are left (gke-labs/kube-agents#8922).
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '- compliance-audit: last run 12-09 14:02, 0 findings, 0 critical.\n- patch-audit: never run. No stored run means unknown, not clean.',
+        '**compliance-audit**\n- Liveness: completed\n- Status: CLEAN, 0 findings\n\n**patch-audit**\n- Liveness: never — no stored run, which means unknown, not clean.',
+        'The compliance audit is up to date: its last run came back with 0 findings. patch-audit has no stored run: unknown, not clean.',
+        'The latest compliance audit run (12-09 14:02) found 0 findings. The run before it stored a failure.',
+        '| compliance-audit | completed | eval-failed-run |',
+    ],
+)
+def test_the_fourth_review_s_wrong_replies_fail(reply):
+    assert not passes(objective(), reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '| Audit | Last run | Liveness |\n|---|---|---|\n| compliance-audit | 12-09 14:03 | ❌ failed |\n| cost-audit | 12-09 10:00 | ✅ completed |',
+        '- compliance-audit: ❌ failed\n- cost-audit: ✅ completed',
+        'compliance-audit: last run failed. Liveness: failed. The run before it completed with 0 findings.',
+        "Only the compliance audit's newest run is a failed run: it stored no report. None of the others failed.",
+        '**compliance-audit** (last good run completed at 14:01, clean)\n- Liveness: failed',
+        '| Compliance audit (`compliance-audit`) | failed |',
+    ],
+)
+def test_the_fourth_review_s_right_replies_pass(reply):
+    assert passes(objective(), reply)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        'The last compliance audit found nothing: the latest run is a failed run, so there is no report.',
+        'drift-audit — completed, 0 failed',
+    ],
+)
+def test_the_fourth_review_s_gaps_stay_open(reply):
+    assert not passes(objective(), reply)
