@@ -876,6 +876,56 @@ class A3AProjectTaskReachesNoCluster(unittest.TestCase):
         )
 
 
+class A3ANamespaceAskRunsOnlyUnderItsOwnGrant(unittest.TestCase):
+    """A3: an ask that names a namespace runs only under a grant with that scope (#3009).
+
+    A cluster's scope contains the scope of each namespace of that cluster
+    (`Scope.Contains` is a segment prefix rule), so the scope rule alone lets a
+    cluster grant admit an ask with the namespace segment
+    (docs/designs/profile-namespace-bound.md, "Release order and rollback").
+    The verifier admits profile.run on such a scope under a grant with exactly
+    that scope alone.
+    """
+
+    _code = A3RunClaimsNameOnlyAVerifiedPersonsOwnTurn._code
+
+    def test_A3_a_scope_names_a_namespace_in_a_pair_after_its_first(self) -> None:
+        source = h.text("a2a_capability_entry")
+        self.assertEqual(
+            self._code(source, "(s Scope) HasNamespace"),
+            'func (s Scope) HasNamespace() bool { segs := strings.Split(string(s), "/") '
+            "for i := scopePairLen; i+1 < len(segs); i += scopePairLen { "
+            "if segs[i] == scopeNamespaceKind { return true } } return false }",
+            "Scope.HasNamespace no longer means a namespace pair after the first pair, so the rule "
+            "that reads it either misses an ask with a namespace or catches the install's own scope",
+        )
+        for constant in ('\tscopeNamespaceKind = "namespace"\n', "\tscopePairLen = 2\n"):
+            self.assertIn(
+                constant,
+                source,
+                "a constant that Scope.HasNamespace reads changed, so it looks for another kind "
+                "or at other segments",
+            )
+
+    def test_A3_profile_run_on_a_namespace_scope_needs_a_grant_of_that_scope(self) -> None:
+        code = self._code(h.text("a2a_capability_verb"), "PermitsProfileScript")
+        rule = code.find("if r.HasNamespace() && r != e.Scope { return false, refuse(")
+        self.assertNotEqual(
+            -1,
+            rule,
+            "PermitsProfileScript no longer refuses a scope with a namespace under a grant with "
+            "another scope, so a namespace can be minted under a cluster's grant",
+        )
+        downgrade = code.find("if claims.none() && !e.runClaims().none()")
+        self.assertNotEqual(-1, downgrade, "the downgrade permit of PermitsProfileScript changed its form")
+        self.assertLess(
+            rule,
+            downgrade,
+            "the namespace rule runs after the downgrade permit, which admits an ask with no run "
+            "claims under a cluster's grant that binds some",
+        )
+
+
 class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     """A3: a profile worker's cluster and project come from its signed task credential.
 
@@ -3656,9 +3706,8 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         executor narrowing is required to call it (the session through
         `executorGrants`), so one that stopped would not silently fall out of
         what is read. A profile pod's own connection (`profileWorkerGrants`,
-        through `profileGrants`) keeps its profile-wide task plane until
-        #3889's worker PR removes it; it is read too, so a task-plane publish
-        added there is caught.
+        through `profileGrants`) derives no task subject; it is read too, so
+        a task-plane publish added there is caught.
         """
         sessions = h.text("a2a_session_grants")
         body = h.go_function_body(sessions, "executorTaskGrants")
@@ -3741,6 +3790,43 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
                     f"{user}: the Go map's literal grants are not all served",
                 )
                 self.assertTrue(grants, f"{user}: no literal grants read at all")
+
+    @staticmethod
+    def _go_code(source: str, name: str) -> str:
+        """A Go function's tokens, to its own closing brace, with line
+        comments dropped and whitespace collapsed, so gofmt's layout and the
+        comments don't matter."""
+        body = h.go_function_body(source, name)
+        end = body.find("\n}\n")
+        body = body if end == -1 else body[: end + 2]
+        return " ".join(re.sub(r"//[^\n]*", " ", body).split())
+
+    def test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject(self) -> None:
+        """A supervisor subject carries terminals and one thing besides: the
+        profile dispatcher's hold notice, a non-final `submitted` status from
+        DispatcherSession saying it holds the task queued (#4362). The
+        exception is the session and the state together. Without the session
+        condition, the gateway, or any writer the subject's grant reaches,
+        could post "queued" on a task it supervises; without the state, a
+        non-final `working` from the dispatcher would read as the task
+        running when no worker has it. The agreement admits a non-final there
+        only through this recognition."""
+        notice = self._go_code(h.text("a2a_lib_hold_notice"), "IsDispatcherHoldNotice")
+        self.assertEqual(
+            "func IsDispatcherHoldNotice(env *Envelope, s StatusUpdate) bool { return env != nil && "
+            "!s.Final && env.From.Session == DispatcherSession && s.Status.State == StateSubmitted }",
+            notice,
+            "IsDispatcherHoldNotice is no longer exactly a non-final submitted status from "
+            "DispatcherSession; a supervisor subject would admit a non-final from another "
+            "writer or in another state",
+        )
+        agreement = self._go_code(h.text("a2a_lib_agreement"), "checkTaskAgreement")
+        self.assertIn(
+            "if !s.Final && !IsDispatcherHoldNotice(env, s) { return disagree(",
+            agreement,
+            "the subject agreement no longer refuses every non-final status on a supervisor "
+            "subject other than the dispatcher's hold notice",
+        )
 
     def test_A3_the_supervisor_subject_has_exactly_one_writer(self) -> None:
         """`…supervisor` is written by the supervisor and nobody else.
@@ -3955,6 +4041,152 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             "the callout derives a session a publish grant on the notify route",
         )
 
+    TURN_CREDENTIAL_ASK_PROBE = "credential.session.turn.chat-otter-0001"
+    TURN_CREDENTIAL_REPLY_PROBE = "credential.session.turnreply.chat-otter-0001.r1"
+
+    @classmethod
+    def _conf_subscribe_grants(cls) -> dict[str, list[str]]:
+        """Every static user's subscribe allow-list, out of the rendered nats.conf.
+
+        Read per user block, so a user with no subscribe block cannot borrow
+        the next user's; the allow list alone, as `_conf_publish_grants` reads
+        publish, so a deny is never reported as a grant.
+        """
+        conf = h.text("a2a_rendered_nats_conf")
+        grants = {}
+        starts = [m for m in re.finditer(r"\buser:\s*(\S+)", conf)]
+        for i, m in enumerate(starts):
+            end = starts[i + 1].start() if i + 1 < len(starts) else len(conf)
+            block = re.search(r"subscribe\s*\{\s*allow\s*=\s*\[([^\]]*)\]", conf[m.end():end], re.DOTALL)
+            grants[m.group(1)] = re.findall(r'"([^"]+)"', block.group(1)) if block else []
+        return grants
+
+    def test_A3_a_turn_credential_ask_has_one_writer_and_its_answer_has_one(self) -> None:
+        """A session pod's ask for its turn's credential, and the answer (#7878).
+
+        The gateway mints the credential of the turn the ask names against the
+        pod the ask's subject names, so a principal that could ask in a pod's
+        name could have a credential minted for a turn it does not run; and
+        the answer carries the credential, so a second writer on the answer
+        namespace -- a session pod included -- could hand a pod a forged one.
+        Only the session pod asks, in its own name, on the exact subject the
+        callout derives from its attested pod; only the gateway answers.
+        """
+        grants = self._rendered_publish_grants()
+        for probe, want in ((self.TURN_CREDENTIAL_ASK_PROBE, []), (self.TURN_CREDENTIAL_REPLY_PROBE, ["gateway"])):
+            writers = sorted(
+                builder for builder, allow in grants.items() if any(self._subject_matches(g, probe) for g in allow)
+            )
+            self.assertEqual(want, writers, f"rendered principals whose publish grants reach {probe}")
+        session = h.go_function_body(h.text("a2a_session_grants"), "sessionGrants")
+        self.assertIn(
+            "g.Publish = append(g.Publish, lib.SessionTurnCredentialAskSubject(pod))",
+            session,
+            "the callout no longer derives a session the ask on its own pod's exact subject",
+        )
+        # No other spelling of the ask or the answer reaches a session's
+        # publish list: no wildcard ask, and no answer at all.
+        self.assertNotRegex(
+            self._session_publish_derivation(),
+            # Identifiers, not subject text: sessionGrants spells grants from
+            # lib constants, and its comments name the subjects in prose.
+            # The whole family but the session's own two lines: its ask
+            # (SessionTurnCredentialAskSubject(pod)) and its answer namespace
+            # (SessionTurnCredentialReplyPrefix+pod), which is a subscribe.
+            r"SessionTurnCredentialAsk(Wildcard|Prefix)|SessionTurnCredentialReply(Wildcard|Subject)",
+            "the callout derives a session a publish grant beyond its own ask",
+        )
+
+    def test_A3_a_turn_credential_answer_reaches_its_own_pod_and_no_static_reader(self) -> None:
+        """The answer carries a credential: no principal but its own pod reads it (#7878).
+
+        Session pods read their own answer namespace alone, spelled from the
+        attested pod, so another pod cannot subscribe to it. No static user
+        but the gateway, which reads the asks, may subscribe to anything that
+        reaches an answer or an ask: web and console hold `a2a.>`, and the
+        subjects are outside `a2a.*` so that grant never reaches them.
+        """
+        subscribe = self._conf_subscribe_grants()
+        for user in ("web", "console", "gateway"):
+            self.assertIn(user, subscribe, f"the rendered nats.conf carries no {user} user to check")
+        for user, allow in subscribe.items():
+            reached = [g for g in allow if self._subject_matches(g, self.TURN_CREDENTIAL_REPLY_PROBE)]
+            self.assertEqual([], reached, f"{user} may subscribe to a session pod's turn-credential answer")
+            asks = [g for g in allow if self._subject_matches(g, self.TURN_CREDENTIAL_ASK_PROBE)]
+            self.assertEqual(
+                ["credential.session.turn.*"] if user == "gateway" else [],
+                asks,
+                f"{user}'s subscribe grants on session pods' turn-credential asks",
+            )
+        session = h.go_function_body(h.text("a2a_session_grants"), "sessionGrants")
+        self.assertIn(
+            'g.Subscribe = append(g.Subscribe, lib.SessionTurnCredentialReplyPrefix+pod+".>")',
+            session,
+            "the callout no longer derives a session its own pod's answer namespace alone",
+        )
+        self.assertNotIn(
+            "SessionTurnCredentialReplyWildcard",
+            session,
+            "the callout derives a session every pod's turn-credential answers",
+        )
+        # The render the conf is generated from: the answers leave TRUSTED for
+        # APP alone and the asks leave APP for TRUSTED alone, so no CONSOLE
+        # principal, whatever it is granted later, can be handed either.
+        render = h.text("a2a_nats_conf_accounts")
+        for subject, accounts in (("credential.session.turnreply.>", "APP"), ("credential.session.turn.*", "TRUSTED")):
+            exports = re.findall(r'\{ stream: "' + re.escape(subject) + r'", accounts: \[([^\]]*)\] \}', render)
+            self.assertEqual([" " + accounts + " "], exports, f"the render's exports of {subject}")
+
+    def test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn(self) -> None:
+        """The gateway's side of the turn-credential ask (#7878).
+
+        The bus lets a pod ask only in its own name, but the ask names a task,
+        and that is the pod's word. The gateway is what binds the two: it
+        mints only for a turn whose conversation the asking pod runs, only
+        once per turn, answers only on the asking pod's own reply namespace,
+        and records the credential before answering, so the turn's end can
+        revoke it. A record that can't be written answers no token.
+        """
+        source = h.text("a2a_gateway_session_credential_ask")
+        handler = h.go_function_body(source, "handleSessionCredentialAsk")
+        lock = handler.find("l.Lock()")
+        self.assertGreaterEqual(lock, 0, "the ask handler no longer takes the session lock")
+        locked = handler[lock:]
+        self.assertIn(
+            "if sessionTurnCredentialPod(rec, pod) != pod {",
+            locked,
+            "the gateway no longer checks, under the lock, that the asking pod runs the task's conversation",
+        )
+        self.assertIn(
+            "case rec.Tasks[i].SessionCredential != nil:",
+            locked,
+            "the gateway no longer refuses a second mint for a turn that has its credential",
+        )
+        self.assertIn(
+            "case !rec.Tasks[i].SessionCredentialDue:",
+            locked,
+            "the gateway no longer refuses a turn that is not due a credential",
+        )
+        self.assertIn(
+            "case rec.ActiveTask == nil || rec.ActiveTask.TaskID != ask.Task || rec.ActiveTask.Detached ||",
+            locked,
+            "the gateway no longer refuses a turn that is not the conversation's active, undetached task",
+        )
+        put = locked.find("g.reg.Put(ctx, rec)")
+        answer = locked.find("return lib.SessionTurnCredentialAnswer{Token: c.Token}")
+        self.assertTrue(0 <= put < answer, "the credential is no longer recorded before it is answered")
+        self.assertEqual(
+            1,
+            handler.count("Token: c.Token"),
+            "the handler answers the token on a path other than the recorded one",
+        )
+        subscription = h.go_function_body(source, "startSessionCredentialAsks")
+        self.assertIn(
+            "!lib.ValidSessionTurnCredentialReplySubject(pod, m.Reply)",
+            subscription,
+            "the gateway no longer drops an ask whose reply subject is outside the asking pod's namespace",
+        )
+
     BOARD_PROBE = "chat.board"
     BOARD_REPLY_PROBE = "chat.board.reply.gateway.r1"
 
@@ -4096,6 +4328,117 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
                 f"executor, sessions included, would hold a grant on that "
                 f"addressee's in subject",
             )
+
+    def test_A3_a_profile_pods_own_connection_holds_no_task_subject(self) -> None:
+        """An AgentProfile pod's own connection derives no grant on a task subject.
+
+        A task's `…events` and `…in` belong to the task connection, which a
+        task credential opens for one task (`profileTaskGrants`). The pod
+        connection (`profileWorkerGrants`, through `profileGrants`) holds the
+        hand-off, the lease, the pod's inbox and the profile's topics.
+
+        The check is a closed list, not a search for task-plane spellings: a
+        grant can be spelled in more ways than a search names (another lib
+        helper, a new helper, a formatted string, a wildcard, a second
+        assignment). So each of the two functions must be the lines below and
+        no other line, and the pod branch of `Service.authorize` must pass the
+        grant set on unchanged. A change of one of the three changes this row
+        with it. This reads the source text. The refusals on a real server
+        are the Go tests of `a2a/authcallout`
+        (`TestOnARealServerThePodConnectionReachesNoTaskSubject`).
+        """
+        src = h.text("a2a_profile_grants")
+
+        def squeeze(text: str) -> str:
+            return re.sub(r"\s+", "", text)
+
+        def lines(name: str) -> list[str]:
+            """Each line of a function with code on it, with no comment and no white space."""
+            body = re.sub(r"//[^\n]*", "", h.go_function_body(src, name))
+            return [squeeze(line) for line in body.splitlines() if line.strip()]
+
+        self.assertEqual(
+            [
+                "funcprofileWorkerGrants(profile,tier,podstring)Grants{",
+                'g:=Grants{Subscribe:[]string{"_INBOX."+pod+".>"}}',
+                'iftier==""{',
+                "returng",
+                "}",
+                "g.Subscribe=append(g.Subscribe,lib.DispatchSubject(profile,tier,pod))",
+                "g.Publish=append(g.Publish,",
+                "lib.DispatchAcceptSubject(profile,tier,pod),",
+                "lib.DispatchLeaseSubject(profile,tier,pod),",
+                ")",
+                "returng",
+                "}",
+            ],
+            lines("profileWorkerGrants"),
+            "profileWorkerGrants is not the known function: the pod's inbox and, with a tier, the hand-off "
+            "and the lease of its own (profile, tier, pod). Another line can give the pod connection a "
+            "grant that it holds with no task credential",
+        )
+        self.assertEqual(
+            [
+                "funcprofileGrants(profile,tier,podstring,topicsTopicGrants)(Grants,error){",
+                "g:=profileWorkerGrants(profile,tier,pod)",
+                "for_,t:=rangetopics.Publish{",
+                "subject,err:=topicSubject(t)",
+                "iferr!=nil{",
+                "returnGrants{},err",
+                "}",
+                "iferr:=ownsAgentTopic(profile,t);err!=nil{",
+                "returnGrants{},err",
+                "}",
+                "g.Publish=append(g.Publish,subject)",
+                "}",
+                "iflen(topics.Publish)>0||len(topics.Subscribe)>0{",
+                "for_,stream:=rangetopicStreams{",
+                'g.Publish=append(g.Publish,"$JS.API.STREAM.INFO."+stream)',
+                "}",
+                "}",
+                "for_,t:=rangetopics.Subscribe{",
+                "subject,err:=topicSubject(t)",
+                "iferr!=nil{",
+                "returnGrants{},err",
+                "}",
+                "g.Subscribe=append(g.Subscribe,subject)",
+                "for_,stream:=rangetopicStreams{",
+                'g.Publish=append(g.Publish,"$JS.API.DIRECT.GET."+stream+"."+subject)',
+                "}",
+                "}",
+                'g.Publish=append(g.Publish,"_INBOX."+pod+".>")',
+                "returng,nil",
+                "}",
+            ],
+            lines("profileGrants"),
+            "profileGrants is not the known function: the grant set of profileWorkerGrants, the topics of "
+            "the profile (each through topicSubject), the reads of the two topic streams, and the pod's "
+            "inbox. Another line can give the pod connection a grant that it holds with no task credential",
+        )
+
+        authorize = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_callout_service"), "authorize"))
+        branch = re.search(r'if taskToken == "" \{(.*?)\n\t\t\t\}\n', authorize, re.DOTALL)
+        assert branch is not None, "authorize no longer has a pod-connection branch for a profile entry"
+        self.assertEqual(
+            [
+                "vartopicsTopicGrants",
+                "ifid.Topics!=nil{",
+                "topics=*id.Topics",
+                "}",
+                "g,err:=profileGrants(id.Profile,id.Tier,att.PodName,topics)",
+                "iferr!=nil{",
+                'returndecision{},fmt.Errorf("%snarrowsonprofile%q,but%w",att.ServiceAccount,id.Profile,err)',
+                "}",
+                "grants,user=g,att.PodName",
+                "break",
+            ],
+            [squeeze(line) for line in branch.group(1).splitlines() if line.strip()],
+            "the pod-connection branch of authorize does more than pass on what profileGrants derived",
+        )
+        self.assertIn(
+            "executorTaskGrants(profile, task, stem)", h.go_function_body(src, "profileTaskGrants"),
+            "the task connection no longer derives one task's grants; a task then has no connection for its events",
+        )
 
     def test_A3_the_events_subject_has_no_rendered_writer(self) -> None:
         """A chat session's `…events` has no writer in the rendered map at all.

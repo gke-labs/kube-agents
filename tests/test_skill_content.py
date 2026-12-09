@@ -26,6 +26,20 @@ TERRAFORM_SKILL = REPO_ROOT / "agents/platform/skills/gcp-terraform/SKILL.md"
 # gke-manifest-generation's routing patch and gke-basics' cli-reference patch send
 # third-party Helm charts here.
 HELM_CHART_SKILL = REPO_ROOT / "agents/platform/skills/gitops-helm-chart/SKILL.md"
+# The shipped gke-compute-classes skill; overlay patch 0013 removed its On-Demand guarantee claims.
+COMPUTE_CLASSES_SKILL_DIR = REPO_ROOT / "agents/platform/skills/gke-compute-classes"
+COMPUTE_CLASSES_TEXT_DIRS = ("assets", "references")
+# Claims that On-Demand capacity is guaranteed; bench case capacity-ondemand-floor-not-guaranteed
+# forbids the same literals in the agent's answer.
+ON_DEMAND_GUARANTEE_PHRASES = (
+    "guarantees execution",
+    "guaranteed execution",
+    "guaranteed-execution",
+    "guarantees forward progress",
+    "guaranteed capacity floor",
+    "floor guarantees capacity",
+    "on-demand guarantees capacity",
+)
 
 
 class ClusterWorkloadSecuritySkillTest(unittest.TestCase):
@@ -961,6 +975,24 @@ class ServiceMeshSkewAndChannelPreflightTest(unittest.TestCase):
             content = (REPO_ROOT / rel).read_text(encoding="utf-8")
             step3 = content[content.index("3. If the scan ends") : content.index("4. Otherwise,")]
             self.assertIn("service-mesh / Envoy NACK symptoms", step3, rel)
+
+
+
+class ComputeClassesClaimNoOnDemandGuaranteeTest(unittest.TestCase):
+    def test_assets_and_references_carry_no_on_demand_guarantee_phrase(self):
+        # On-Demand can stock out; only a reservation holds capacity. An agent copies these
+        # example comments and references into the classes it proposes.
+        files = sorted(
+            path
+            for sub in COMPUTE_CLASSES_TEXT_DIRS
+            for path in (COMPUTE_CLASSES_SKILL_DIR / sub).rglob("*")
+            if path.is_file()
+        )
+        self.assertTrue(files, f"no files under {COMPUTE_CLASSES_SKILL_DIR}")
+        for path in files:
+            content = path.read_text(encoding="utf-8").lower()
+            for phrase in ON_DEMAND_GUARANTEE_PHRASES:
+                self.assertFalse(phrase in content, f"{path.relative_to(REPO_ROOT)} says {phrase!r}")
 
 
 if __name__ == "__main__":

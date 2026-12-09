@@ -13696,7 +13696,7 @@ spec:
                         NegativeFeedbackTotal, PositiveFeedbackTotal, the two autonomous
                         feedback totals and the three inference totals (InputTokensTotal,
                         OutputTokensTotal, SpendMicrosUSDTotal) alone leave it where it was,
-                        and the six proposal readings never move it.
+                        and none of the readings or TopTools move it.
                         Scheduled maintenance jobs that run brokered commands move it too --
                         the Controller Stall Watch cron runs some every 30 minutes by default
                         -- so it marks agent activity of any origin, not human or operator use
@@ -13984,6 +13984,54 @@ spec:
                         InputTokensTotal is. A model LiteLLM has no price for adds nothing here
                         while its tokens still count above. Does not move LastActiveTime. Absent
                         while the served CRD predates it.
+                      format: int64
+                      type: integer
+                    stockoutProposalsAuthored:
+                      description: |-
+                        StockoutProposalsAuthored is the forge's count now of Stockout
+                        Investigator proposals (platform-agent/remediate-stockout-* source
+                        branches; scheduled stockout-prevention fleet-audit branches are not
+                        included) this install authored in its managed repositories across open,
+                        merged and closed: kubeagents_vcs_stockout_proposals summed over state.
+                        Part of the stockout proposals reading, served by the broker alongside
+                        the details reading: absent while the details reading is warming or
+                        stale (older than an hour), against a broker that does not export the
+                        series, after two polls in a row without a reading, and while the served
+                        CRD predates the field. A 0 is a reading. Moves neither LastActiveTime
+                        nor LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsClosed:
+                      description: |-
+                        StockoutProposalsClosed is the forge's count now of this install's
+                        Stockout Investigator proposals closed without a merge as the forge
+                        reports (every closer included, so StockoutProposalsAuthored equals
+                        open plus merged plus closed, unlike RemediationsClosedUnmergedTotal
+                        which excludes install-closed proposals):
+                        kubeagents_vcs_stockout_proposals under state closed. Part of the
+                        stockout proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsMerged:
+                      description: |-
+                        StockoutProposalsMerged is the forge's count now of this install's
+                        Stockout Investigator proposals that are merged:
+                        kubeagents_vcs_stockout_proposals under state merged. Part of the
+                        stockout proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsOpen:
+                      description: |-
+                        StockoutProposalsOpen is the forge's count now of this install's
+                        Stockout Investigator proposals that are open:
+                        kubeagents_vcs_stockout_proposals under state open. Part of the stockout
+                        proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
                       format: int64
                       type: integer
                     toolExecutionsBlockedTotal:
