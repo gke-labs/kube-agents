@@ -735,6 +735,17 @@ block stays a fail. A case with passes beside a marked block is partial, not pas
 are the forge-outage condition: DEGRADED under its own name, its own
 message and advice, which names the GitHub App's rate limit.
 
+A repetition graded `infra` under a reason that leads with
+`KUBE_AGENTS_NOT_INDEPENDENT` is a dependent repetition (#4658): the harness
+marked it not independent of an earlier repetition, because cards an earlier
+run's purge owed were still on the board when it started or a card it waited
+on was filed before it started, so what it graded may be the earlier run's
+work. It is not a storm repetition either, so the storm rule and the pass-rate
+denominators leave it out, and a case whose ungraded repetitions are all of
+this kind is classed `not-independent` on the run page (its Do is a retest).
+No condition counts these repetitions: a leftover card is the eval's own
+hygiene, not weather across pull requests.
+
 Three other shapes get a comment, each one line with the same marker and
 dedupe. A run the suite marked **not evaluated** — an admitted case, or every
 case, lost every repetition to infrastructure, so `hack/ci-eval-pr.sh` exited
@@ -760,9 +771,11 @@ When every lost case lost its checks to a forge read that failed during
 grading, the box names that stage instead ("a forge read failed during
 grading, so the checks that read it could not be evaluated"), and when every
 lost case hit the delegation ceiling it says delegated work was still running
-when the harness stopped waiting: the agent ran in both. A mix of the two says
+when the harness stopped waiting: the agent ran in both. When every lost case
+was not independent of an earlier repetition it says an earlier repetition's
+cards reached them, so they were set aside. A mix of these says
 the agent ran but the harness could not grade the result; any other mix keeps
-the wording above. Beside any of these three stages the storm line below, and its link to the
+the wording above. Beside any of these stages the storm line below, and its link to the
 brief, are left out, so they cannot read as their cause. When every recorded case was lost the box says so. While `health.json`'s
 condition is `storm` it adds "a quota storm is declared on the gate right
 now" and links the brief, with no case names in the link. A gate case that
