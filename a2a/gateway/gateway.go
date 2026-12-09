@@ -206,9 +206,37 @@ func (g *Gateway) startFresh(ctx context.Context, rec *SessionRecord, promptID s
 		delete(g.taskSessions, rec.ActiveTask.TaskID)
 		g.mu.Unlock()
 	}
+	g.keepOptIn(ctx, rec)
 	g.log.Info("fresh conversation", "conversation", rec.Key)
 	say(noticeFreshConversation)
 	return true
+}
+
+// keepOptIn re-creates a "/session" opt-in that startFresh's delete took with
+// the record. Where the default route is not the session route, the opt-in
+// lives only on the record, and the next message's mint would put the
+// conversation back on the default; the fresh record carries the route and a
+// new context, and nothing else. A record a racing message minted first is
+// left as it is.
+func (g *Gateway) keepOptIn(ctx context.Context, old *SessionRecord) {
+	if !old.SessionRouted || (g.spawner != nil && g.cfg.DefaultAddressee == RouteSession) {
+		return
+	}
+	rec := &SessionRecord{
+		Key:           old.Key,
+		ContextID:     "ctx-" + randHex(contextIDHexWidth),
+		Addressee:     old.Addressee,
+		Kind:          old.Kind,
+		LastActivity:  time.Now().UTC(),
+		SessionRouted: true,
+		Profile:       old.Profile,
+	}
+	if rec.Profile == "" {
+		rec.Profile = sessionProfile
+	}
+	if err := g.reg.Create(ctx, rec); err != nil {
+		g.log.Warn("fresh conversation: session route opt-in not kept", "conversation", old.Key, "err", err)
+	}
 }
 
 // noticeFreshConversation answers "/new" (alias "/reset") on the session

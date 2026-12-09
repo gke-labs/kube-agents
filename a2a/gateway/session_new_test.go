@@ -347,3 +347,30 @@ func TestAYesAfterSessionOffDoesNotStartFresh(t *testing.T) {
 		t.Fatalf("the yes after /session off retired the record: %+v", after)
 	}
 }
+
+// On a platform-default install the session route is a per-conversation
+// opt-in held on the record; a confirmed /new starts a fresh conversation on
+// the route the person chose, not back on the platform.
+func TestAYesAfterAnOptInKeepsTheSessionRoute(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	conv := "discord:g1/thread-new10"
+	ctx := context.Background()
+	finishSessionTurn(t, r, spawn, conv, "q-1", "/session first task")
+	old, _ := r.g.reg.Get(ctx, conv)
+	if old == nil || !old.SessionRouted || old.Addressee == RouteSession {
+		t.Fatalf("record before /new is not an opt-in: %+v", old)
+	}
+	sendAs(r, conv, "q-2", "1001", "/new")
+	prompt := freshPromptID(t, r, conv)
+	sendAs(r, conv, "q-3", "1001", "yes")
+	waitFor(t, "the prompt edited to the fresh start", promptEditedTo(r, conv, prompt, noticeFreshConversation))
+
+	before := len(spawn.calls())
+	sendAs(r, conv, "q-4", "1001", "what did I ask?")
+	waitFor(t, "a fresh session spawn", func() bool { return len(spawn.calls()) == before+1 })
+	fresh := waitForRecord(t, r, conv, "a fresh record", func(rec *SessionRecord) bool { return len(rec.Tasks) == 1 })
+	if !fresh.SessionRouted || fresh.ContextID == old.ContextID {
+		t.Fatalf("the conversation after /new: routed=%v context %q (was %q)", fresh.SessionRouted, fresh.ContextID, old.ContextID)
+	}
+}
