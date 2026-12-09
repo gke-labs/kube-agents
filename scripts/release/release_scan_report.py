@@ -492,7 +492,7 @@ def occurrence_findings(image, platform, occurrence):
                 FIELD_CVE: cve,
                 FIELD_SEVERITY: severity,
                 FIELD_NOTE_SEVERITY: note_severity or SEVERITY_UNSPECIFIED,
-                FIELD_CVSS: vulnerability.get("cvssScore"),
+                FIELD_CVSS: _score(vulnerability.get("cvssScore")),
                 FIELD_FIX: FIX_YES if fixed_version else FIX_NO,
                 FIELD_PACKAGE: issue.get("affectedPackage", ""),
                 FIELD_VERSION: (issue.get("affectedVersion") or {}).get(
@@ -504,6 +504,13 @@ def occurrence_findings(image, platform, occurrence):
             }
         )
     return findings
+
+
+def _score(value):
+    """The value as a score, or None for a value that is not a number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
 
 
 def merge_findings(findings):

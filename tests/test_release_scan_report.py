@@ -709,6 +709,18 @@ class FindingsTest(unittest.TestCase):
                 )
                 self.assertEqual(finding["note_severity"], rated)
 
+    def test_a_score_that_is_not_a_number_is_no_score(self):
+        for sent in ("NaN", "7.5", [7.5], True, {"score": 7.5}):
+            with self.subTest(sent=sent):
+                occurrence = vulnerability("CVE-2000-1", "libmock", "1.0-1")
+                occurrence["vulnerability"]["cvssScore"] = sent
+                (finding,) = findings_of("alpha", "linux/amd64", occurrence)
+                self.assertIsNone(finding["cvss"])
+        occurrence = vulnerability("CVE-2000-1", "libmock", "1.0-1")
+        occurrence["vulnerability"]["cvssScore"] = 9
+        (finding,) = findings_of("alpha", "linux/amd64", occurrence)
+        self.assertEqual(finding["cvss"], 9)
+
     def test_no_fixed_version_and_no_score(self):
         occurrence = vulnerability("CVE-2000-1", "libmock", "1.0-1")
         del occurrence["vulnerability"]["cvssScore"]
