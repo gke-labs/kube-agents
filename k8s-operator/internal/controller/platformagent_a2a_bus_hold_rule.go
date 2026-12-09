@@ -264,3 +264,10 @@ func a2aBusFloor(rec *a2aBusVersionRecord, srv a2aBusServers) (a2aBusServerVersi
 	}
 	return floor, ok
 }
+
+// a2aBusServersSettled reports whether the last read of the bus servers
+// found every one answering at the record.
+func (r *PlatformAgentReconciler) a2aBusServersSettled(agent *agentv1alpha1.PlatformAgent) bool {
+	v, ok := r.busServersSettled.Load(agent.UID)
+	return ok && v.(bool)
+}

@@ -562,6 +562,10 @@ type PlatformAgentReconciler struct {
 	// image, phase, restart count) at the last read of their /varz, so a
 	// steady bus is read again only when a pod changes (a2aBusPodsChanged).
 	busServersSeen sync.Map
+	// busServersSettled is, per PlatformAgent UID, whether the last read of
+	// the bus servers found every one answering at the record; a bus counts
+	// as steady only when it did (a2aBusServersSettled).
+	busServersSettled sync.Map
 	// busWalkMigrationNoted records, per CR and recorded hop, that the Event
 	// saying a busReplicas change waits for the walk has gone.
 	busWalkMigrationNoted sync.Map
