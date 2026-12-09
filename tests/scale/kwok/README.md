@@ -20,7 +20,7 @@ processes (no container engine), so a cluster of 2,000 nodes and 60,000 pods fit
 
 - `kwok-cluster.sh`: `install-tools` downloads `kwokctl` and `kwok` (pinned version and sha256);
   `up NAME` creates a cluster (Kubernetes version pinned, scheduler off, Event TTL 24h); `down NAME`
-  removes it and the files `baseline.sh` kept beside its kubeconfig; `kubeconfig`, `ca`, `server` and `dir`
+  removes it and the files `baseline.sh` and `saturation.sh` kept beside its kubeconfig; `kubeconfig`, `ca`, `server` and `dir`
   print its coordinates; `pins` prints the two pinned versions, which the workflow uses as its
   download-cache key. Every CLI call passes `--kubeconfig`; nothing reads or writes
   `~/.kube/config`. The context is `kwok-NAME`.
@@ -28,15 +28,20 @@ processes (no container engine), so a cluster of 2,000 nodes and 60,000 pods fit
   through client-go, and writes a summary JSON.
 - `baseline.sh NAME PROFILE`: builds the two binaries, measures them against the seeded cluster and
   writes the record.
+- `saturation.sh NAME PROFILE`: sweeps the proxy's in-flight cap against a number of concurrent
+  callers and writes a table, a JSON file and one proxy log per cell
+  ([Proxy saturation sweep](#proxy-saturation-sweep)).
 - `profiles/`: the shapes, one JSON file each.
 - `.github/workflows/scale-lane.yml`: the `smoke` profile on pull requests that touch this lane; the
   `large-cluster` profile nightly; on dispatch, the profile chosen from the input's list, `smoke` by
-  default.
+  default. A second job runs the saturation sweep on a `smoke` cluster of its own: the small sweep
+  on pull requests, the full one nightly and on dispatch.
 
 ## Prerequisites
 
 Linux on x86_64 (the only platform with pinned binaries), the Go toolchain `k8s-operator/go.mod`
-names, `kubectl`, `jq`, `curl`, `openssl` and `sha256sum`. No Docker. The smoke profile needs about
+names, `kubectl`, `jq`, `curl`, `openssl` and `sha256sum`; `saturation.sh` also needs `timeout`,
+`pgrep` and `pkill`, and `sudo` on a cgroup v2 machine for its `cgroup` mode. No Docker. The smoke profile needs about
 2 GB of free memory. The full profile needs about 16 GB: on an 8 vCPU machine at 60,000 pods and
 150,000 Events the kwok API server peaked at 5.2 GB of resident memory, etcd at 0.9 GB, the
 controller manager at 1.3 GB, and the CLI's unpaged list of every pod and the watcher's initial sync
@@ -56,8 +61,8 @@ tests/scale/kwok/kwok-cluster.sh down scale
 ```
 
 `baseline.sh` prints a Markdown summary and writes `results/<profile>-<UTC timestamp>.json` next to the
-proxy and watcher logs of the run (`results/` is gitignored). Both scripts print their environment
-variables with `-h`; the ones you are likely to set are `KWOK_WORKDIR` (kwokctl's state and download
+proxy and watcher logs of the run (`results/` is gitignored). All three scripts print their
+environment variables with `-h`; the ones you are likely to set are `KWOK_WORKDIR` (kwokctl's state and download
 cache, default `~/.kwok`), `BASELINE_SKIP_BUILD` (reuse the binaries from an earlier run) and
 `BASELINE_OUT_DIR`.
 
@@ -104,6 +109,174 @@ resident set) and `VmRSS` (resident set at the moment of reading) from `/proc/<p
   and after the run and their `delta`, which says whether the informer's initial sync ran as a
   classic list or as a watch-list stream.
 - `started_at`, `finished_at`.
+
+## Proxy saturation sweep
+
+`saturation.sh` runs N concurrent `kubectl` callers against one proxy process, at the default
+value of its shared in-flight cap (`--max-in-flight`) and at higher candidates, and records what
+the proxy did: slots in use, refusals, the reads that failed after `kubectl`'s own retries,
+memory and CPU. [`docs/designs/kube-proxy.md`](../../../docs/designs/kube-proxy.md) has how the
+cap was sized. The sweep reports and does not gate.
+
+**It does not locate the proxy's saturation point, and its table must not be used to size the
+in-flight cap.** Each read is a new `kubectl` process, with its own start-up, kubeconfig load and
+TLS handshake and nothing reused, so on the lane's runner the request rate is set by the callers
+and the runner's CPUs, not by the proxy: more callers do not mean proportionally more requests.
+The refusal counts, slot peaks and proxy memory in the table are real observations at that rate,
+and the two CPU columns show per cell which side was the limit. Locating the saturation point
+needs a load generator that reuses one transport, and pages as heavy as a real cluster's; that is
+follow-up work in the scaling epic,
+[issue 7998](https://github.com/gke-labs/kube-agents/issues/7998).
+
+Each (cap, N) cell starts a fresh proxy as `baseline.sh` does, plus `--max-in-flight=<cap>`, and
+runs N caller loops for 30 seconds. A caller makes three reads in order, over and over, each one
+request for one 500-object page with the body discarded:
+
+```bash
+kubectl get --raw '/api/v1/pods?limit=500&fieldSelector=metadata.name%21%3Dsaturation-caller-<i>'
+kubectl get --raw '/api/v1/events?limit=500&fieldSelector=metadata.name%21%3Dsaturation-caller-<i>'
+kubectl get --raw '/api/v1/nodes?limit=500&fieldSelector=metadata.name%21%3Dsaturation-caller-<i>'
+```
+
+A page is the unit the cap was sized in. A raw read spares the client the decoding and holding
+of a list, but not the process per read. The field selector excludes no
+object; it makes each caller's request its own, because the proxy answers identical concurrent
+reads from one upstream fetch and N callers would otherwise hold N slots over one body
+(`SATURATION_DISTINCT_REQUESTS=0` sends every caller the same request). These numbers are not
+comparable with the baseline's: that table times whole `kubectl get -o json` commands, which page
+through a list, decode it and hold it.
+
+client-go retries a raw read answered `429` with `Retry-After` as it does any other request (ten
+times; `rest.Request.Stream` in client-go v0.37), and keeps the kubeconfig server's
+`/clusters/<id>` prefix on a raw path. That `kubectl get --raw` goes through that call is read
+from memory of kubectl's source, not checked here: on the first run, a cell with shared-cap
+refusals and few or no failures after retries confirms it.
+
+Before the first cell the script makes each read once and times it, through a proxy it starts
+for that alone and stops afterwards, so every cell's proxy has served only its own warm-up read
+when its callers start. If a read fails, or is still running after a cell's length, the run stops
+there with the reason and writes no table: on a cluster that large no caller could finish a read inside a cell. The sweep is for a
+`smoke`-sized cluster, and the workflow's `saturation` job always seeds one of its own.
+
+A read in flight when a cell ends has 15 more seconds to finish. Meanwhile the script reads the
+proxy's metrics and `/proc/<pid>/status` twice a second. On a seeded cluster:
+
+```bash
+tests/scale/kwok/saturation.sh scale smoke
+```
+
+It prints the table, appends it to the job summary, and writes into `results/` a table
+(`saturation-<profile>-<UTC timestamp>.md`), a JSON file of the same stem (every row with its
+request counts by outcome, exit-code counts and one sample of an unclassified failure; the
+calibration timings) and one proxy log per cell and for the calibration.
+
+Each cell's row is appended to `<stem>-rows.jsonl` when the cell ends, and the JSON file is built
+from it. A sweep that stops after its first cell and before its last, when the script receives
+SIGINT or SIGTERM or because a cell could not be measured, still writes the JSON file and the
+table from the rows it has. The JSON says so under `sweep.interrupted`: a `reason`, the cell that
+was running, the last cell with a row, and how many cells were planned, have a row, and were
+dropped as unreadable lines; the table carries the same as an `Interrupted` line under its
+heading. For a signal the `reason` names the signal. For a cell that could not be measured it
+holds only the script's exit code: what went wrong is the `ERROR:` line in the script's output,
+not in the record. A line of the rows file that cannot be read, such as a row cut short, is left
+out and counted. The rows file is removed once the JSON file holds its rows, so it is left only
+by a run that was killed outright or whose JSON could not be built. The cell that was running
+when the sweep stopped has no row.
+
+A shell runs a signal's trap only once the command in the foreground returns, so the script
+bounds what it waits on outside a cell's callers, each by a constant at its top: a probe of the
+proxy's health path (`HEALTH_PROBE_TIMEOUT_SECONDS`), a metrics read (`SCRAPE_TIMEOUT_SECONDS`),
+the warm-up read (a cell's length, `SATURATION_CELL_SECONDS`), and the proxy's stop
+(`STOP_TIMEOUT_SECONDS`, and `EXIT_STOP_TIMEOUT_SECONDS` in the exit trap). A job killed before
+such a wait ends still leaves only the rows file. The job summary gets the table once at most:
+the append is marked as started before it is made, so a signal that lands on the append cannot
+add a second copy, and a signal that lands between the mark and the append leaves the table in
+its file and on stdout only. In either case the exit trap builds the table again, so stdout has
+it twice.
+
+| Column                        | What it is                                                                                                                                                                                                                                                                                                             |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| N, cap                        | callers and `--max-in-flight` of the cell                                                                                                                                                                                                                                                                              |
+| peak slots in use             | the highest `in_flight_slots_in_use` a sample saw; sampled, so a lower bound                                                                                                                                                                                                                                           |
+| capacity                      | `in_flight_slots_capacity`; the run fails if it is not the cap                                                                                                                                                                                                                                                         |
+| shared-cap refusals           | `in_flight_slots_refused_total` after the callers                                                                                                                                                                                                                                                                      |
+| throttled responses           | `requests_total{outcome="throttled"}`; equal to the refusals here, since no per-caller limit is set                                                                                                                                                                                                                    |
+| kubectl runs                  | invocations that ended by themselves, successes and failures                                                                                                                                                                                                                                                           |
+| kubectl failures              | of those, the ones that exited non-zero                                                                                                                                                                                                                                                                                |
+| of them 429 after retries     | failures whose stderr matches `TooManyRequests` or `too many requests`, which is what `kubectl` prints once client-go's retries of a `429` are spent; the rest are in the JSON by exit code                                                                                                                            |
+| cut off                       | invocations ended by their deadline 15 seconds after the cell's end, or that failed once the cell was being stopped or the proxy was gone; neither a run nor a failure                                                                                                                                                 |
+| peak RSS MiB, VmHWM MiB       | the highest `VmRSS` a sample saw, and `VmHWM` at the last reading (after the callers; for a proxy that died, up to half a second before)                                                                                                                                                                               |
+| RSS growth MiB per slot used  | peak RSS less the RSS before the callers started, over the peak slots in use, on the profile's pages (small ones on `smoke`); what the run showed, not what a slot costs, and not a figure to size the cap or the memory limit with                                                                                    |
+| proxy CPU, average cores used | the proxy's CPU time over the cell divided by the cell's length: `usage_usec` of its cgroup's `cpu.stat` in `cgroup` mode, else user plus system time from `/proc/<pid>/stat`; the window opens after the warm-up read and closes when the callers have ended; for a proxy that died outside a cgroup, the last sample |
+| whole-host CPU busy %         | the share of all CPUs' time over the same window that was not idle or waiting on I/O, from `/proc/stat`: the callers, the proxy and the kwok control plane together                                                                                                                                                    |
+| limit mode                    | `cgroup` or `none`, below                                                                                                                                                                                                                                                                                              |
+| outcome                       | `ok`; a proxy that was OOM-killed or exited, with its exit code, in which case the row's counters are the last sample before it died and its callers were stopped at once; callers stopped early and why; or a skipped cell, whose other columns are `n/a`                                                             |
+
+Read the two CPU columns before the rest. A host near 100% busy with the proxy averaging a
+fraction of a core means the runner, not the proxy, was the limit in that cell, and its row says
+nothing about how much more the proxy could take. A row with refusals and no failures after
+retries is a load, at that cell's request rate, that the retries absorbed; a non-zero count of
+failures after retries says they were exhausted in that cell, not that the proxy's limit is
+there.
+
+The memory limit is real where the machine allows it. In `cgroup` mode each cell's proxy runs
+alone in a cgroup v2 group made with `sudo`, with `memory.max` at the install's limit for the
+proxy and no swap, and with `GOMEMLIMIT` at the share of it the operator sets; a proxy that
+reaches the limit is OOM-killed, the row says so (`memory.events`), and the sweep goes on. In
+`none` mode there is no limit and no `GOMEMLIMIT`, and the peaks are only reported beside the
+limit. `SATURATION_MEMORY_LIMIT_MODE` is `auto` by default: `cgroup` when a group can be made,
+else `none` with the reason printed. The workflow demands `cgroup` on a pull request, so a runner
+that cannot apply the limit fails the step in its first seconds, and uses `auto` on the nightly
+and on dispatch, so that night still yields rows. The script prints the mode it used, and every
+row carries it.
+
+Two sweeps. The durations are estimates at about 55 seconds a cell (30 of callers, up to 15 of
+grace, about 10 to start and stop the proxy), not bounds: a proxy slow to answer its health path
+(60 probes of up to 5 seconds, a second apart), a warm-up read that does not return (up to a
+cell's length), a cell stopped the hard way (up to 70) or a proxy slow to stop (up to 30) takes
+longer. The job adds about three minutes to create and seed the cluster and build the proxy.
+
+| Sweep   | Caps           | N                  | Cells | Estimate           | Runs              |
+| ------- | -------------- | ------------------ | ----: | ------------------ | ----------------- |
+| `small` | 24 64          | 16 64              |     4 | 220 s, about 4 min | pull request      |
+| `full`  | 24 32 48 64 96 | 8 16 32 64 128 250 |    30 | 1,650 s, 27.5 min  | nightly, dispatch |
+
+Run by hand, the sweep is `small` for the `smoke` profile and `full` otherwise. `SATURATION_SWEEP`
+picks one; `SATURATION_CAPS` and `SATURATION_CALLERS` replace its lists; `SATURATION_CELL_SECONDS`
+and `SATURATION_GRACE_SECONDS` set the cell. The script prints its estimate before it starts, and
+`-h` lists the rest.
+
+What the sweep does not say:
+
+- It is one proxy process, not the install's two-replica Deployment behind a Service.
+- The proxy runs `--auth-mode=none`: no TokenReview cost, every caller is the same
+  `unauthenticated` caller, and no per-caller or worker-group limit is in force. Only the shared
+  cap refuses.
+- Callers are local `kubectl` processes on the proxy's own machine and share its CPUs. Should
+  they take the host's `MemAvailable` under `SATURATION_HOST_MEMORY_FLOOR_BYTES` anyway, the cell
+  stops its callers, records what the proxy showed until then, and from there on the sweep skips
+  every cell with at least the smallest caller count that did so, at any cap.
+- A caller's read is one page, never a whole list, and every caller starts on the pods page at
+  the same moment.
+- The response cache is in the binary's default configuration, which
+  [`k8s-api-proxy/README.md`](../../../k8s-api-proxy/README.md) describes.
+- Each cell's counters include the one warm-up read made before the callers start.
+- How a caller's read is classified (success, 429 after retries, other failure, cut off) is
+  checked by `tests/test_scale_lane_wiring.py`, which reads the script's `classify_read` function
+  and evaluates its branches in Python. No test runs the function in bash, nor the stop file and
+  the proxy liveness check that feed it; only the sweep does.
+- The same test reads and evaluates two more pieces: the loop the proxy's stop waits in, timed
+  for every call and held under a ceiling, and the jq program that reads the rows file, applied
+  in Python to a file with a row cut short. Everything else it holds is a wiring pin, a check of
+  the script's text and its order. For an interrupted sweep: where the record becomes owed and
+  where it stops being; the signal traps; the `--max-time` on every `curl` and the `timeout`,
+  with its length, on every `kubectl` through the proxy; the single append to the job summary;
+  that both readers of the rows file use that jq program, and how dropped lines are counted.
+  Besides those: the RSS growth column's name and the health probe's count and length, each
+  against this page. Not checked: that the record's `rows` are the readable rows, which cell
+  `last_finished_cell` names, and how long the `wait` after the proxy's SIGKILL and the cgroup
+  removal take. No test and no run has interrupted a sweep.
+- A runner is a shared machine. Compare rows within one run before comparing runs.
 
 ## Known limits
 

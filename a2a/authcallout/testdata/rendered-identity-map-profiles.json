@@ -1,5 +1,5 @@
 {
-  "version": "98f65c0a3593a557",
+  "version": "e53cc0e38480b151",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -157,12 +157,16 @@
           "$JS.API.DIRECT.GET.DIRECTORY.a2a.agents.*",
           "$JS.API.STREAM.INFO.TOPICS-STATE",
           "$JS.API.STREAM.UPDATE.TOPICS-STATE",
+          "a2a.trigger.schedule.submit",
+          "a2a.trigger.schedule.status",
+          "a2a.trigger.schedule.stop",
           "$JS.API.CONSUMER.CREATE.PROFILE_SUBMITS.*.a2a.submit.*.*.*.*",
           "$JS.API.CONSUMER.INFO.PROFILE_SUBMITS.*",
           "$JS.API.CONSUMER.DELETE.PROFILE_SUBMITS.*"
         ],
         "subscribe": [
-          "_INBOX.operator.>"
+          "_INBOX.operator.>",
+          "a2a.trigger.reply.schedule.>"
         ]
       }
     },
@@ -188,6 +192,7 @@
           "a2a.trigger.reply.>",
           "chat.incident",
           "credential.session.turnend",
+          "credential.session.turnreply.>",
           "$JS.API.STREAM.INFO.TASKS",
           "$JS.API.CONSUMER.CREATE.TASKS.>",
           "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -235,6 +240,7 @@
           "a2a.trigger.*.status",
           "a2a.trigger.*.stop",
           "chat.incident.reply.gateway.>",
+          "credential.session.turn.*",
           "_INBOX.gateway.>"
         ],
         "denyPublish": [

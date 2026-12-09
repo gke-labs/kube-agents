@@ -556,7 +556,7 @@ not pool jobs but the validated-capabilities lane's weekly slices, one a suite p
 their record is their logs bucket and nothing else reads a failed build of them. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either. The Slack lane's nightly,
-`ci-kube-agents-eval-nightly-slack`, is not watched: it is advisory, and its cases never red it. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
+`ci-kube-agents-eval-nightly-slack`, is not watched here: its own Prow job is advisory (its cases never red it), and `staging-promotion-pipeline.yml` (`step-3c-check-slack-canary`) gates staging promotion on its last 3 distinct UTC nights being green. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
 per job with its label, its stale window, the report it writes, and the words
 its messages are built from, so adding the next periodic is one entry. The 15-minute tick's `Fetch the watched periodics'
 latest builds` step reads each job's `latest-build.txt` from

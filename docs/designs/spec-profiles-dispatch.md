@@ -64,11 +64,15 @@ mcp.yaml                MCP servers the persona needs, by reference to brokered 
 A thin **adapter** per harness runs at task start, in the worker, and writes that harness's
 own configuration into a **per-task configuration directory outside the task's workspace**, so
 the agent, which can write its working directory, can't change the configuration it runs
-under (the Claude Code adapter in `a2a/lib/persona/claudecode` does this). Claude Code and Antigravity get the first
+under. Claude Code and Antigravity get the first
 two adapters. An adapter only maps: anything a harness can't express is dropped with a
 warning, never a hard failure, so no persona can depend on one harness's feature. Task
 parameters (for example the target cluster) reach the agent as a preamble the dispatcher
 renders into the first message, so the persona stays static and harness-neutral.
+
+> The paragraph above is the design of 2026-10-22. On `main` at `9261bd2d5` the one adapter is
+> core-agent's (`a2a/lib/persona/coreagent`), and the worker makes no per-task configuration
+> directory: #7709 made core-agent the harness, and #8272 removed the Claude Code adapter.
 
 Each profile's own skills are baked into its persona image. Shared skill packs mount as
 plugins (#1726), so fixing a shared skill doesn't mean rebuilding every persona. A small
@@ -258,10 +262,10 @@ Gaps on main that the build closes (#3659):
 2. A client names a profile and, for cluster work, a target cluster.
 3. The gateway resolves the address:
    1. for cluster work, a task addressed to a profile that sets `yieldToPinned` (the generic
-      cluster agent) goes to a pinned profile whose `clusterRef` matches the target, otherwise
-      to the addressed profile; a task addressed to a profile that takes a target and doesn't
-      set it (a specialist) stays with that profile; a pinned profile addressed for any other
-      cluster is refused;
+      cluster agent) goes to a pinned profile whose `clusterRef` matches the target and that
+      doesn't set `scriptsOnly`, otherwise to the addressed profile; a task addressed to a
+      profile that takes a target and doesn't set it (a specialist) stays with that profile;
+      a pinned profile addressed for any other cluster is refused;
    2. it checks that the target is in scope (`spec.scope`, including `exclude.clusters`);
    3. it mints the task's grant against the **resolved** profile, with the requester's tier
       and the target cluster in the grant's scope;
@@ -400,8 +404,8 @@ leave open:
   worker image. The CRD and the dispatcher's config check both hold paths to it, and
   `deploy/docker/test_script_root_ownership.py` keeps what a Dockerfile puts there root-owned and not
   group- or world-writable (#5622). A task that names no cluster gets
-  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only one,
-  below): it gets a report credential, a
+  no `proxyToken`, except an `unattended` task a trigger started (and a claims-only or
+  repository-read one, below): it gets a report credential, a
   `proxyToken` with no cluster that carries the trigger. The broker admits a report credential to
   the audit-report routes only and refuses it on every other route, `/v1/exec` included (#5619). The worker sends a report credential
   only on the audit-report routes, so its other calls go as a task with no `proxyToken`'s do.
@@ -413,12 +417,16 @@ leave open:
   UID, profile and tier as any other and then treats it as no task, the audit-report routes
   included; the kube-proxy gate refuses it for naming no cluster (#5624).
   They read a third `proxyToken` with no cluster too, a repository-read credential: `repo_read`
-  true, no permit, trigger, `interactive`, scheduled run or report run, never at `unattended`; a
+  true, no permit, trigger, `interactive` or scheduled run, never at `unattended`; a
   `requester` may come with it (#8290). The broker binds it as any other and then admits it to
   seven version-control read verbs alone (`identity`, `clone`, `issue-list`, `issue-view`,
   `proposal-list`, `proposal-view`, `branch-view`), refusing it on every other route; the worker
-  sends it on those verbs alone, and the kube-proxy gate refuses it for naming no cluster. Nothing
-  mints it yet: the readers ship a release ahead of the dispatcher's mint.
+  sends it on those verbs alone, and the kube-proxy gate refuses it for naming no cluster. The
+  dispatcher mints it for a task at the built-in `read` tier that names no cluster and no trigger,
+  a child included, when its profile sets `spec.repositoryReads`. It carries the checked
+  `requester`, if any, and logs a dropped `interactive` by name: a person's turn of such a profile
+  gets this credential in place of a claims-only one. A task that names a cluster, carries a
+  trigger or runs at another tier is minted as before, and a profile without the opt-in mints none.
   A person's own turn on a session pod will get the same claims-only shape, signed with the
   session-signing key (`<agent>-a2a-session-signing-key`), a keypair separate from the
   task-signing key whose seed the gateway mounts. The broker trusts its public half
@@ -454,8 +462,8 @@ leave open:
   never carries either, and renewals mint nothing. A pod with no UID in the pool isn't
   offered the task. The credentials are minted on the accept, before the lease is recorded.
   If the pod's UID changed since the offer, or the mint fails, the offer is withdrawn as a
-  declined one is, and the task is offered again. With the variable unset, confirms carry neither, workers keep their
-  pod-level grants, and the dispatcher warns at startup. A file that is set but can't be read
+  declined one is, and the task is offered again. With the variable unset, confirms carry neither, a worker runs no
+  task for such a confirm (the task fails `lease-expired`), and the dispatcher warns at startup. A file that is set but can't be read
   or holds another key type stops the dispatcher at startup. The dispatcher logs a
   credential's `jti`, never the token.
 - **Script-run tasks.** A script must run in Job mode: admission refuses `script-not-allowed` where the
@@ -713,7 +721,14 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   grace is never shorter than a renewal and two ticks, so one silent since before the stop is
   always past the count's threshold when it ends). The
   state is in memory, and the dispatcher's health lists open and half-open breakers. A held
-  task isn't told it is held yet (#4362). The breaker guards the tier's runner: at an
+  task's requester is to be told it is queued (#4362), by the dispatcher's hold notice on
+  the task's `…supervisor` subject: a non-final `submitted` status from `DispatcherSession`,
+  the one non-final status a supervisor subject carries (payload spec 22). The dispatcher
+  sends it once per hold, and a restart may repeat it; readers tolerate a repeat, and the
+  gateway shows it on a chat or console turn's status line once per task (a gateway restart
+  may show a repeat once more), never in a door conversation or for a batch's child. Readers take a stream holding only the notice as a
+  task that hasn't started, so the gateway's never-started release is unchanged. The
+  readers ship first; until the dispatcher's sender ships after them, no notice is sent. The breaker guards the tier's runner: at an
   unattended tier that is Job mode, and at any other tier the warm pool. A permit-carrying
   task's own Job at a pool's tier (#5646) stays clear of that breaker: it doesn't wait on it,
   is never its probe, and its finish or lost worker neither opens nor closes it.
@@ -721,7 +736,16 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   the dispatcher launches it, waits up to `jobStartSeconds` (default 300) for its pod to be
   Ready, and offers that pod the task once, with the same offer, accept and confirm as a warm
   worker. The Job's pod is the warm worker's pod in one-shot mode (`PROFILE_WORKER_ONE_SHOT`):
-  it serves that one task and exits. A Job that never comes up, fails or doesn't take the task
+  it serves that one task and exits. Each (profile, tier) in Job mode has a PodDisruptionBudget
+  that selects only that tier's Job pods (its profile and tier labels plus the Job controller's
+  `batch.kubernetes.io/job-name`) with an integer `minAvailable` no install's pods reach
+  (`MaxProfileCeiling`), so a cluster-autoscaler scale-down or a node drain doesn't end a
+  one-shot task with nothing to retry it (#8135); a pod that isn't Ready may still be evicted
+  (`unhealthyPodEvictionPolicy: AlwaysAllow`). Warm-pool pods aren't held. The budget is named
+  by its profile and tier alone (`kube-agents-dispatch-job-tier-<profile>.<tier>`), and it goes
+  once the tier has left Job mode and its last Job pod has finished. A budget, not the autoscaler's `safe-to-evict` annotation: on
+  GKE Autopilot that annotation makes the pod an extended-duration pod, whose mutation the Job
+  admission policy refuses. A Job that never comes up, fails or doesn't take the task
   is deleted, and the task fails `no-worker`. Jobs count against the same caps. The Job is
   deleted when the task's outcome is settled, never when the dispatcher stops, so a restart
   re-adopts the task; the lease record says the task ran on a Job (`onJob`), so the Job of a
@@ -729,8 +753,9 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   key, its kind included, and a Job pod already holding a task is never offered another.
   A read-tier task with no permit stays on the warm pool, and a Job an earlier pass launched
   for it, while its submission (replaced under the same subject) still carried a permit,
-  goes first. Isolating the credential this way leaves the task's bus traffic where it was:
-  the Job's pod shares the bus with every other worker (#3889).
+  goes first. Isolating the credential this way does not change the task's bus traffic:
+  the Job's pod is on the same bus as every other worker, and its task connection reaches that
+  one task's subjects, as a pool pod's does (#3889).
   The dispatch config doesn't carry the Job's pod template. It carries one hash for the
   renderings of the profile's `DispatchJobTemplate`s in the profile namespace, the params the
   Job admission policy holds each Job to (`jobTemplateRef`), and `perTier: true` (#5646):

@@ -1062,3 +1062,102 @@ def test_a_scheduled_run_without_the_outlier_finding_fails(root, fid):
     _store_scheduled_drift(root, {"scheduled": True}, fid=fid)
     result = AuditReportStoredVerifier(**_scheduled_drift_check()).verify(ONE_READ)
     assert result.status == "fail"
+
+
+# --- the other audits' scheduled runs (fleet-audit-scheduled-*-run-files-the-finding) ---
+
+# Each case's audit, the id its planted defect files, and ids one condition
+# away from it: the same check on another object, another check on the same
+# object.
+SCHEDULED_RUN_CASES = {
+    "fleet-audit-scheduled-obtainability-run-files-the-finding": (
+        "obtainability-audit",
+        "no-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-checkout-gateway",
+        ["no-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-storefront",
+         "blocking-pdb.acme-us-central1-a-seeded-a.seeded-reliability.deployment-checkout-gateway"],
+    ),
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding": (
+        "stockout-prevention",
+        "single-zone-nodepool.acme-us-central1-a-seeded-a._.nodepool-pinned-inference-pool",
+        ["single-zone-nodepool.acme-us-central1-a-seeded-a._.nodepool-dev-reserved-pool",
+         "spot-scarcity-risk.acme-us-central1-a-seeded-a._.nodepool-pinned-inference-pool"],
+    ),
+    "fleet-audit-scheduled-networking-run-files-the-finding": (
+        "gcp-networking-fabric-audit",
+        "firewall-world-open-ingress.project-acme._.firewallrule-world-open-2379-seeded",
+        ["firewall-world-open-ingress.project-acme._.firewallrule-k8s-fw-svc-mgmt-1",
+         "firewall-shadowed-rule.project-acme._.firewallrule-world-open-2379-seeded"],
+    ),
+    "fleet-audit-scheduled-patch-run-files-the-finding": (
+        "security-patch-orchestrator",
+        "master-behind.acme-us-central1-a-seeded-b._.cluster-seeded-b",
+        ["master-behind.acme-us-central1-a-seeded-c._.cluster-seeded-c",
+         "nodes-behind.acme-us-central1-a-seeded-b._.cluster-seeded-b"],
+    ),
+    "fleet-audit-scheduled-cost-run-files-the-finding": (
+        "fleet-wide-cost-analysis",
+        "overrequest.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration",
+        ["overrequest.acme-us-central1-a-seeded-a.seeded-cpu-cycle.deployment-cpu-burst",
+         "probes-liveness.acme-us-central1-a-seeded-a.seeded-family.deployment-calibration"],
+    ),
+}
+
+
+def _scheduled_run_check(case: str) -> dict:
+    """The case's objective as its file declares it, less the stack's state file, so the run's start is the bound."""
+    spec = yaml.safe_load((REPO / "bench" / "tasks" / case / "task.yaml").read_text())["verification_spec"]
+    (objective,) = [entry for entry in spec if entry["check"]["type"] == "audit_report_stored"]
+    check = dict(objective["check"])
+    assert check.pop("since_state_file") == "/opt/data/.bench-audit-chat-report.json"
+    return check
+
+
+def _store_scheduled_run(root: Path, audit: str, fid: str, extra: dict) -> None:
+    directory = root / audit / "acme" / "infra"
+    (directory / "runs").mkdir(parents=True)
+    envelope = {"repo": "acme/infra", "status": "UPDATED", "finished_at": (STARTED + timedelta(minutes=5)).isoformat(),
+                "document": {"findings": [{"id": fid}, {"id": "no-environment-label.acme._.cluster-x"}]}, **extra}
+    (directory / "latest.json").write_text(json.dumps(envelope), encoding="utf-8")
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+def test_each_scheduled_run_case_declares_the_check(case):
+    audit = SCHEDULED_RUN_CASES[case][0]
+    node = parse_node({**_scheduled_run_check(case), "since_state_file": "/opt/data/.bench-audit-chat-report.json"})
+    assert isinstance(node, AuditReportStoredVerifier)
+    assert node.audit == audit
+    assert node.required_envelope == {"scheduled": True, "precheck": None}
+    assert node.finding is not None and len(node.finding.id_contains) == 2
+    assert node.required_finding_phrases == []
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+def test_a_scheduled_run_that_stored_the_planted_finding_passes(root, case):
+    audit, fid, _ = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, fid, {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "pass", result.reason
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({}, id="a-requested-run"),
+        pytest.param({"scheduled": True, "precheck": "unchanged"}, id="closed-by-the-precheck"),
+    ],
+)
+def test_a_planted_finding_not_stored_by_a_full_scheduled_run_fails(root, case, extra):
+    audit, fid, _ = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, fid, extra)
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "fail"
+
+
+@pytest.mark.parametrize("case", sorted(SCHEDULED_RUN_CASES))
+@pytest.mark.parametrize("miss", [0, 1], ids=["another-object", "another-check"])
+def test_a_scheduled_run_without_the_planted_finding_fails(root, case, miss):
+    audit, _, misses = SCHEDULED_RUN_CASES[case]
+    _store_scheduled_run(root, audit, misses[miss], {"scheduled": True})
+    result = AuditReportStoredVerifier(**_scheduled_run_check(case)).verify(ONE_READ)
+    assert result.status == "fail"

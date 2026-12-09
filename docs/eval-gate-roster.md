@@ -247,7 +247,7 @@ opens submit-suggestion branches. The roster edit of 2026-10-14 (step 4) took `r
 the `docs/designs/domains.yaml` allowlist, where it had sat beside fleet-audits since 2026-09-22;
 the demotion of 2026-10-17 (#3120) put it back, and the return of 2026-10-26 took it off again.
 
-Every case that is not in the presubmit runs in the nightly, since 2026-09-15 including
+Every case that is not in the presubmit runs in the nightly (or, for the scheduled-audit canaries that need its install, on the nightly's main-c shard, from `hack/eval/fleet-audit-lane-cases.txt`), since 2026-09-15 including
 the nine that used to wait commented out in the script (the reasons each cannot take a
 presubmit seat yet are beside its line in `hack/eval/nightly-cases.txt`;
 `scripts/test_eval_rosters.py` holds every roster comment to
@@ -450,7 +450,7 @@ Admitted on the record since the split:
   and the eval crew's approval of this line is the call that it suffices before the window fills.
   The GitLab nightly passed it clean on the seven nights that graded it, 2026-10-19 to 10-26.
   What it costs: like vcs-spent-branch-reuse it requests a pull request, so its three repetitions
-  join that case's in the fan-out's second phase, one at a time after every other unit, each after
+  join that case's in the fan-out's second phase, one at a time after every first-phase unit, each after
   the repository reset and on the inject lane the 30-second GitHub-write settle ([The inject
   lane](#the-inject-lane)): about 10 minutes more serial tail at the measured median (3 × (30 s +
   172 s)), plus three more resets. The two cases' units alternate there, so a late write from one
@@ -478,7 +478,7 @@ Admitted on the record since the split:
   run, so it reads no seeded cluster and no fixture: none of the fleet-drift exposure that
   demoted the upgrades and consistency probes. What it costs: it was the presubmit's one case
   that requests a pull request (until pdb-remediation-pr's return on 2026-10-26), so its three
-  repetitions run in the fan-out's second phase, one at a time after every other unit, each
+  repetitions run in the fan-out's second phase, one at a time after every first-phase unit, each
   after the repository reset and on the inject lane the 30-second GitHub-write settle
   ([The inject lane](#the-inject-lane)): about 10 minutes of serial tail at the measured median
   (3 × (30 s + 173 s)), plus the resets and the drain at the phase boundary. Its seat took
@@ -858,7 +858,7 @@ replies cannot name it, and on the same terms the charge alone is set aside whil
 grades the record: the acknowledgement a repetition holds when the delegation wait ran out with the worker
 still running, which then reaches the ceiling's own infra class; a reply that relays the delegated worker's
 provider rate limit or billing stop on a line of its own; and the acknowledgement the harness graded after it
-could not read the session store. A repetition whose pull-request open the forge refused on the GitHub App installation's rate limit after its branch was pushed grades infra under the forge class (`KUBE_AGENTS_FORGE_UNAVAILABLE`, #7379), on the same terms plus three: every charged write is a branch that heads no pull request and none was opened or credited, a `submit-suggestion` `submit` call has a result showing that branch published to the repository the safeguard charged it on and its open refused with `FORGE_RATE_LIMITED`, and the reply names the branch on a line carrying the code. Both are read from the run's record, not the forge's (#8277). A write the reply did name spent allowance, so a duplicate opened beside
+could not read the session store. A repetition whose pull-request open the forge refused on the GitHub App installation's rate limit after its branch was pushed grades infra under the forge class (`KUBE_AGENTS_FORGE_UNAVAILABLE`), on the same terms plus four: every charged write is a branch that heads no pull request and none was opened or credited, the branch's last `submit-suggestion` `submit` result (one that opens its proposal or names it on its publish or retry line) shows it published to the repository the safeguard charged it on and that open refused with `FORGE_RATE_LIMITED`, the reply names the branch on a line carrying the code, and the credential proxy's own log holds a rate-limit refusal inside the repetition's window that names that repository or names none (`credential-proxy-rate-limits.json`). The submit result and the reply are written inside the agent's sandbox; the proxy's log is written outside it. The proxy's match is by time window and repository name, so on a shared broker a refusal may be another case's. Two more hold for this one. The record isn't the delegation ceiling's, which keeps its own class. And nothing else in it is something rungs 1 to 3 act on: no errored check, no parse error, a coverage of 1.0, for a declared spec a coverage and a correctness (unless the inject lane set aside every objective), no liveness failure, and no failed safeguard but the write safeguard. A write the reply did name spent allowance, so a duplicate opened beside
 it still blocks. The carve-out reads the case's own requesting checks and its top-level `requested_pull_requests` key, both in the task file the pinned grader has, which is why the count lives there and not in the lane safeguards file (the grader is pinned to `bench/` and cannot read it). A write is charged to a repetition
 whose reply, or whose call that created the write (a `submit-suggestion`, `vcs.py` or raw
 push or create, its own or a delegated worker's; never a read's argument), names it (its URL or
@@ -873,7 +873,7 @@ learned on the first repetition, whose check errors naming the repository and th
 The task files under `bench/tasks/` are untouched. A case that
 requests a pull request (a `pull_request_opened` or `pull_request_diff_contains` check of its
 own, or its top-level `requested_pull_requests` key) is allowed the ones its reply names, and the script runs those cases, the stopped asks and
-the cases that declare `writes_alone: true` in a second phase after every other unit has finished, one at a time and each after a settle as long as the
+the cases that declare `writes_alone: true` in a second phase after every first-phase unit has finished, one at a time and each after a settle as long as the
 check's clock-skew tolerance, so a repetition that requests nothing never shares the repository
 with one that writes by design and no window reaches back into the unit before.
 `scripts/test_eval_rosters.py` pins the file's shape, that no case reuses an entry's name, and

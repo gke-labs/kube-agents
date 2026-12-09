@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,17 +45,24 @@ type triggerRig struct {
 
 func startTriggerRig(t *testing.T, tweak func(*Config)) *triggerRig {
 	t.Helper()
+	return startTriggerRigWithLogger(t, tweak, nil)
+}
+
+// startTriggerRigWithLogger is startTriggerRig with the gateway's logger
+// supplied, for the cases that assert on what it logs.
+func startTriggerRigWithLogger(t *testing.T, tweak func(*Config), logger *slog.Logger) *triggerRig {
+	t.Helper()
 	scope := filepath.Join(t.TempDir(), "scope.json")
 	if err := os.WriteFile(scope, []byte(`{"present":true,"projects":["p1"]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r := startRigWith(t, func(c *Config) {
+	r := startRigWithLogger(t, func(c *Config) {
 		c.Namespace = "kubeagents-system"
 		c.ScopeFile = scope
 		if tweak != nil {
 			tweak(c)
 		}
-	})
+	}, logger)
 	// fleet-audit delegates (spec.delegates, #6789), so a scheduled run of it
 	// may fan out (#6744).
 	r.g.profiles.put("fleet-audit", &lib.AgentCard{Name: "fleet-audit", Tiers: []string{"read", "unattended"}, Delegates: true})
@@ -275,7 +283,7 @@ func TestAPendingTriggerRunIsPublishedWithItsMintedTrigger(t *testing.T) {
 	if err != nil || rec == nil {
 		t.Fatalf("record: %v", err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -301,6 +309,74 @@ func TestAPendingTriggerRunIsPublishedWithItsMintedTrigger(t *testing.T) {
 	if entry := readCapEntry(t, tr.url, ref); entry.Trigger == nil || *entry.Trigger != *claimed {
 		t.Errorf("grant trigger %+v, authority %+v: they must be equal", entry.Trigger, *claimed)
 	}
+}
+
+// markPending flips a recorded run of s back to not yet published, the state a
+// failed publish or a gateway restart leaves it in, with its pinned request.
+func markPending(t *testing.T, tr *triggerRig, key string, s lib.TriggerSubmit) {
+	t.Helper()
+	ctx := context.Background()
+	rec, err := tr.g.reg.Get(ctx, key)
+	if err != nil || rec == nil || len(rec.TriggerRuns) == 0 {
+		t.Fatalf("record %s: %+v, %v", key, rec, err)
+	}
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
+	if err := tr.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A scriptsOnly profile holds a pending run's retry to the script its
+// trigger was minted with, not the retry's. A prompt run left pending
+// before the card gained scriptsOnly is refused as invalid when it is
+// retried, even if the retry names a script: publishing it would deliver a
+// prompt to a profile that takes scripts only.
+func TestAPendingPromptRunOfAProfileThatTurnedScriptsOnlyIsRefused(t *testing.T) {
+	tr := startTriggerRig(t, nil)
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}})
+	s := goodScheduleSubmit()
+	s.Profile, s.Skills = "helpers", nil
+	if first := tr.submit(t, "schedule", s); first.Refused != nil || first.TaskID == "" {
+		t.Fatalf("the prompt run: %+v", first)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit", s)
+
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}, ScriptsOnly: true})
+	retry := s
+	retry.Trigger.Script = "compliance-audit"
+	again := tr.submit(t, "schedule", retry)
+	if again.Refused == nil || again.Refused.Reason != lib.TriggerRefusedInvalid || !strings.Contains(again.Refused.Detail, "accepts scripts only") {
+		t.Fatalf("the pending prompt run's retry naming a script: %+v; want refused %s", again, lib.TriggerRefusedInvalid)
+	}
+	if got := len(tr.submissions()); got != 1 {
+		t.Errorf("the refused retry published: %d submission(s), want the first only", got)
+	}
+}
+
+// The other direction: a pending script run of a scriptsOnly profile is
+// published again when its retry names no script, since the run is the one
+// its trigger was minted with.
+func TestAPendingScriptRunOfAScriptsOnlyProfileIsPublishedAgain(t *testing.T) {
+	tr := startTriggerRig(t, nil)
+	tr.g.profiles.put("helpers", &lib.AgentCard{Name: "helpers", Tiers: []string{"unattended"}, ScriptsOnly: true})
+	s := goodScheduleSubmit()
+	s.Profile, s.Skills = "helpers", nil
+	s.Trigger.Script = "compliance-audit"
+	first := tr.submit(t, "schedule", s)
+	if first.Refused != nil || first.TaskID == "" {
+		t.Fatalf("the script run: %+v", first)
+	}
+	waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+	markPending(t, tr, "trigger:schedule/kubeagents-system/compliance-audit", s)
+
+	retry := s
+	retry.Trigger.Script = ""
+	again := tr.submit(t, "schedule", retry)
+	if again.Refused != nil || again.TaskID != first.TaskID {
+		t.Fatalf("the pending script run's retry with no script: %+v; want task %s", again, first.TaskID)
+	}
+	waitFor(t, "the run published again", func() bool { return len(tr.submissions()) == 2 })
 }
 
 // A script that is a path, not a name, is refused before anything is minted.
@@ -569,7 +645,7 @@ func TestAPendingTriggerRunIsPublishedAgainNotMintedAgain(t *testing.T) {
 	if err != nil || rec == nil {
 		t.Fatalf("record: %v", err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -1655,7 +1731,11 @@ func TestAScheduledRunsBatchChildrenCarryTheScheduledMark(t *testing.T) {
 	tr := startTriggerRig(t, nil)
 	tr.g.cfg.DelegationWidthMax = 10
 	ctx := context.Background()
-	reply := tr.submit(t, "schedule", goodScheduleSubmit())
+	// The schedule caps its run's turns; its children keep their own
+	// profile's cap (#8121).
+	sub := goodScheduleSubmit()
+	sub.MaxTurns = 7
+	reply := tr.submit(t, "schedule", sub)
 	if reply.Refused != nil {
 		t.Fatalf("refused: %+v", reply.Refused)
 	}
@@ -1688,5 +1768,57 @@ func TestAScheduledRunsBatchChildrenCarryTheScheduledMark(t *testing.T) {
 		if k.Tier != string(capability.TierRead) || !k.Scheduled || !k.belowSchedule() {
 			t.Fatalf("batch child %d = tier %q scheduled %v, want read and marked", k.BatchIndex, k.Tier, k.Scheduled)
 		}
+	}
+	waitFor(t, "both children's submissions", func() bool { return len(tr.submissions()) == 3 })
+	for _, m := range tr.submissions()[1:] {
+		var child lib.Envelope
+		if err := json.Unmarshal(m.Data, &child); err != nil {
+			t.Fatal(err)
+		}
+		params, _, err := lib.TaskParametersOf(messageParts(t, &child))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if params.MaxTurns != 0 {
+			t.Errorf("child %s carries the schedule's maxTurns %d; a child keeps its own profile's cap", child.TaskID, params.MaxTurns)
+		}
+	}
+}
+
+// A schedule's maxTurns rides its run's task on the taskParameters part, for
+// the worker to apply below its own budget; a schedule without one carries
+// none, and with no parameters either the task carries no part (#8121).
+func TestATriggerRunCarriesItsSchedulesMaxTurns(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name     string
+		maxTurns int32
+	}{{"set", 7}, {"unset", 0}} {
+		t.Run(c.name, func(t *testing.T) {
+			tr := startTriggerRig(t, nil)
+			s := goodScheduleSubmit()
+			s.MaxTurns = c.maxTurns
+			if reply := tr.submit(t, "schedule", s); reply.Refused != nil {
+				t.Fatalf("refused: %+v", reply.Refused)
+			}
+			waitFor(t, "the submission", func() bool { return len(tr.submissions()) == 1 })
+			var env lib.Envelope
+			if err := json.Unmarshal(tr.submissions()[0].Data, &env); err != nil {
+				t.Fatal(err)
+			}
+			params, ok, err := lib.TaskParametersOf(messageParts(t, &env))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.maxTurns == 0 {
+				if ok {
+					t.Errorf("a schedule without maxTurns or parameters carried a part: %+v", params)
+				}
+				return
+			}
+			if !ok || params.MaxTurns != c.maxTurns || params.Parameters == nil || len(params.Parameters) != 0 {
+				t.Errorf("taskParameters %+v (found %v), want maxTurns %d and no parameters", params, ok, c.maxTurns)
+			}
+		})
 	}
 }

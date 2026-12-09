@@ -11,6 +11,7 @@ import importlib
 import json
 import logging
 import os
+import random
 import sys
 import multiprocessing
 import time
@@ -794,6 +795,74 @@ class TestLinearJwt(unittest.TestCase):
             with self.subTest(text=text[:16]):
                 # Well under a second on a laptop; the plain pattern ran for minutes.
                 self.assertTrue(finishes_within(4.0, AuditRedactor._mask_jwts, text), "not linear")
+
+
+class TestLinearSecretKv(unittest.TestCase):
+    """#8467: credential-named key/value pairs are masked as
+    `SECRET_KV_PATTERN.sub(_mask_kv_value)` masks them, in time near one scan
+    of the text however many word boundaries it holds."""
+
+    FIXTURE = Path(__file__).resolve().parents[5] / "tests" / "conformance" / "fixtures" / "credential-shapes.json"
+    ATOMS = (
+        "password", "PASSWORD", "passwd", "secret", "token", "Tokens", "api_key", "api-key", "apikey",
+        "access_token", "accessKey", "access-key", "secret_key", "client_secret", "clientSecret",
+        "db.", "my-", "x_", "a", "ab", "9", "_", ".", "-", " ", "\t", "\n", "\r\n", "=", ":", " = ", ": ",
+        '"', "'", "\\", "\\n", '\\"', ",", "{", "}", "[", "]", "value", "hunter2", "s3cr3t-Value_9",
+        "[REDACTED_SECRET]", "${PASS}", "é", "日本",
+    )
+    SIZE = 4 * 1024 * 1024
+
+    @staticmethod
+    def _plain(text):
+        return AuditRedactor.SECRET_KV_PATTERN.sub(AuditRedactor._mask_kv_value, text)
+
+    def _assert_same(self, text):
+        self.assertEqual(self._plain(text), AuditRedactor._redact_kv_pairs(text), repr(text[:120]))
+
+    def test_masks_what_the_plain_pattern_masks(self):
+        for case in json.loads(self.FIXTURE.read_text(encoding="utf-8"))["cases"]:
+            with self.subTest(case=case["id"]):
+                self._assert_same(case["text"])
+        # Name prefixes either side of the pattern's 64-character cap.
+        for length in range(55, 76):
+            for prefix in ("a" * length, ("a." * length)[:length], "-" * length, "_" * length):
+                for sep in ("=", ": ", '"=', "'=", " ="):
+                    self._assert_same("x " + prefix + "password" + sep + "hunter2 tail")
+                    self._assert_same(prefix + "token" + sep + '"v\\"x" y')
+
+    def test_a_random_corpus_masks_what_the_plain_pattern_masks(self):
+        rnd = random.Random(8467)
+        for _ in range(20000):
+            self._assert_same("".join(rnd.choice(self.ATOMS) for _ in range(rnd.randint(1, 30))))
+
+    def test_worst_case_input_costs_about_what_prose_does(self):
+        # Text dense with word boundaries and no credential word is what the
+        # plain pattern was slow on: about 2.7 s per MiB, against about 0.1 s
+        # for prose. Read near one scan, it costs about what prose of the same
+        # size does. Compared rather than bounded in seconds, so a slow runner
+        # slows both sides; the best of two readings each.
+        def best(text):
+            readings = []
+            for _ in range(2):
+                started = time.perf_counter()
+                AuditRedactor._redact_kv_pairs(text)
+                readings.append(time.perf_counter() - started)
+            return min(readings)
+
+        def fill(unit):
+            return (unit * (self.SIZE // len(unit) + 1))[: self.SIZE]
+
+        prose = best(fill("The deployment rolled out without errors and every replica is ready. "))
+        for unit in ("ab.cd-ef_", "eyJ-", "a" * 64 + "token "):
+            with self.subTest(unit=unit[:12]):
+                self.assertLess(best(fill(unit)), 5 * prose + 0.05, "worst-case input read far slower than prose")
+        # Text packed with real pairs costs one match each, and a pair whose
+        # name prefix runs past the cap is no match but must not have its value
+        # read again from each word inside it (that was quadratic): both
+        # bounded, so a regression to a rescan shows.
+        for unit in ("a.token=v ", "a" * 65 + "token="):
+            with self.subTest(unit=unit[:12]):
+                self.assertTrue(finishes_within(8.0, AuditRedactor._redact_kv_pairs, fill(unit)), "not linear")
 
 
 class TestMaskPrivateKeys(unittest.TestCase):

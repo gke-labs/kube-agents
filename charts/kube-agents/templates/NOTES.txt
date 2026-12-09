@@ -21,6 +21,21 @@ the way (a gateway its egress rules do not name), set
 hindsight.api.networkPolicy.enabled=false or name the gateway in
 hindsight.api.networkPolicy.additionalEgress, and leave this one on.
 {{- end }}
+{{- $profiles := .Values.profiles | default dict }}
+{{- $fleetAudit := $profiles.fleetAudit | default dict }}
+{{- $clusterProfile := $profiles.cluster | default dict }}
+{{- $clusterTiers := $clusterProfile.allowedTiers | default list }}
+{{- if and .Values.platformAgent.enabled $fleetAudit.enabled (not (and $clusterProfile.enabled (has "read" $clusterTiers) (has "unattended" $clusterTiers))) }}
+
+WARNING: profiles.fleetAudit is enabled, but no cluster profile takes a
+scheduled run's children ({{ if $clusterProfile.enabled }}profiles.cluster.allowedTiers does not list both read and unattended{{ else }}profiles.cluster.enabled=false{{ end }}).
+A scheduled audit, the compliance-audit canary included, delegates each
+cluster's checks to the cluster profile. The gateway offers a scheduled run
+only profiles that list unattended, and runs each child at read. Until the
+cluster profile lists both, every audit has no one to delegate to and stores
+no report. Enable profiles.cluster and set its allowedTiers to read and
+unattended.
+{{- end }}
 {{- if and .Values.litellm.enabled (ne .Release.Namespace "kubeagents-system") }}
 
 WARNING: this release is not in the kubeagents-system namespace, but the
@@ -98,6 +113,13 @@ away BEFORE `helm uninstall {{ .Release.Name }}`, otherwise the CR strands:
   kubectl delete platformagent {{ .Values.platformAgent.name }} -n {{ .Release.Namespace }} --wait
   helm uninstall {{ .Release.Name }} -n {{ .Release.Namespace }}
 {{- end }}
+
+{{ if and .Values.operator.enabled (not (and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version))) -}}
+WARNING: the operator RBAC admission policy (kube-agents-operator-rbac) is not
+installed: it needs admissionPolicy.enabled=true and Kubernetes 1.30 or later,
+where ValidatingAdmissionPolicy is v1. Without it, the API server's escalation
+check is all that bounds the operator's RBAC writes.
+{{ end -}}
 
 {{ if and .Values.operator.enabled .Values.operator.webhooks.enabled -}}
 Admission webhooks are ON. The API server calls {{ include "kube-agents.webhookServiceName" . }}
