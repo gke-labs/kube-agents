@@ -806,7 +806,16 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 			}
 			return
 		}
-		g.log.Error("relay: session record write failed", "session", rec.Key, "err", err)
+		if errors.Is(err, ErrRecordChanged) {
+			// The record changed after this batch read it (#8831): another
+			// writer, or a copy older than this process's last write. The
+			// newer record stands; this batch's changes to it are not
+			// stored. The batch can't render again on the newer record: its
+			// posts are out, and a terminal has retired its task's route.
+			g.log.Error("relay: record changed since the batch read it; the newer record kept, this batch's changes to it not stored", "session", rec.Key, "err", err)
+		} else {
+			g.log.Error("relay: session record write failed", "session", rec.Key, "err", err)
+		}
 	}
 	// Rendered, so acked whatever the write did: the posts are out, and a
 	// redelivery would make them again.
@@ -2040,11 +2049,13 @@ func (g *Gateway) retireTaskRoute(ctx context.Context, taskID string) {
 	}
 }
 
-// withRetry runs f up to n times with a short linear-backoff pause.
+// withRetry runs f up to n times with a short linear-backoff pause. A
+// refusal another try can't change (ErrFenced, ErrRecordChanged) returns at
+// once.
 func withRetry(n int, f func() error) error {
 	var err error
 	for i := 0; i < n; i++ {
-		if err = f(); err == nil || errors.Is(err, ErrFenced) {
+		if err = f(); err == nil || errors.Is(err, ErrFenced) || errors.Is(err, ErrRecordChanged) {
 			return err
 		}
 		time.Sleep(time.Duration(i+1) * kvRetryPause)

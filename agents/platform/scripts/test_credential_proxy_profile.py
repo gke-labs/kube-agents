@@ -253,6 +253,22 @@ class GcloudConfinementTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.refused(argv)
 
+    def test_a_quota_consumer_above_a_project_is_refused_as_such(self):
+        # Refused by the flag, ahead of the allowlist, so a verb that takes
+        # --consumer added to the confined table later can't reach a folder
+        # or organization through it.
+        for verb in (["alpha", "services", "quota", "list", "--service=compute.googleapis.com"],
+                     ["container", "clusters", "list"]):
+            for consumer in (["--consumer=folders/9"], ["--consumer", "organizations/123"], ["--consumer="],
+                             ["--consumer=projects/proj-a/../folders/9"]):
+                argv = ["gcloud", *verb, *consumer]
+                with self.subTest(argv=argv):
+                    self.assertIn("--consumer must name a project", self.refused(argv))
+        # Ahead of the command words, too.
+        self.assertIn("--consumer must name a project",
+                      self.refused(["gcloud", "--consumer=folders/9", "alpha", "services", "quota", "list",
+                                    "--service=compute.googleapis.com"]))
+
     def test_project_less_reads_are_named_as_such(self):
         # The allowlist refuses these too; the explicit lists are what tell
         # the model why, so the message is pinned.
@@ -2170,6 +2186,12 @@ class ProfileVcsRouteTest(unittest.TestCase):
         )
         self.managed = mock.Mock(return_value=True)
         patcher = mock.patch.object(credential_proxy, "repository_is_managed", self.managed)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # acme/infra is a managed repository, not a project one: the project
+        # gate (_project_repository_answer) reads its own list, which this
+        # stand-in install doesn't mount.
+        patcher = mock.patch.object(credential_proxy, "repository_is_project", return_value=False)
         patcher.start()
         self.addCleanup(patcher.stop)
         # The task bar (#6400): a fresh record per test, seeded with what the
