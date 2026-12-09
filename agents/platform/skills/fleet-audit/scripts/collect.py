@@ -1177,6 +1177,12 @@ NODE_AFFINITY_FIELD = "nodeAffinity"
 REQUIRED_NODE_AFFINITY_FIELD = "requiredDuringSchedulingIgnoredDuringExecution"
 NODE_SELECTOR_TERMS_FIELD = "nodeSelectorTerms"
 MATCH_EXPRESSIONS_FIELD = "matchExpressions"
+MATCH_FIELDS_FIELD = "matchFields"
+# Required-affinity parts `_pool_satisfies_scheduling_selectors` does not read: a `matchFields`
+# term and a `Gt`/`Lt` expression. Each stands for a key no listing decides, so the workload's
+# pools are unknown and the check names nothing.
+UNREAD_AFFINITY_OPERATORS = frozenset({"Gt", "Lt"})
+UNREAD_AFFINITY_KEY_TEMPLATE = "{part}:{key}"
 # The keys `_pool_listed_label_sets` decides for every pool, present or absent.
 LISTING_DECIDED_LABEL_KEYS = frozenset(
     {NODE_POOL_LABEL, MACHINE_FAMILY_LABEL, SPOT_LABEL, PREEMPTIBLE_LABEL, ACCELERATOR_LABEL,
@@ -8894,11 +8900,21 @@ def _pool_listed_label_sets(pool: dict) -> list[dict]:
 
 
 def _template_selector_keys(template: dict) -> set[str]:
-    """Every key the template's node selector and required node affinity name."""
+    """Every key the template's node selector and required node affinity name. A `matchFields`
+    term or a `Gt`/`Lt` expression, which the scheduling helpers do not read, adds a key no
+    listing decides."""
     keys = set(template.get("nodeSelector") or {})
     required = ((template.get("affinity") or {}).get(NODE_AFFINITY_FIELD) or {}).get(REQUIRED_NODE_AFFINITY_FIELD) or {}
     for term in required.get(NODE_SELECTOR_TERMS_FIELD) or []:
-        keys.update(e.get("key") for e in term.get(MATCH_EXPRESSIONS_FIELD) or [] if e.get("key"))
+        for e in term.get(MATCH_EXPRESSIONS_FIELD) or []:
+            if not e.get("key"):
+                continue
+            unread = e.get("operator") in UNREAD_AFFINITY_OPERATORS
+            keys.add(UNREAD_AFFINITY_KEY_TEMPLATE.format(part=e.get("operator"), key=e["key"]) if unread else e["key"])
+        keys.update(
+            UNREAD_AFFINITY_KEY_TEMPLATE.format(part=MATCH_FIELDS_FIELD, key=f.get("key"))
+            for f in term.get(MATCH_FIELDS_FIELD) or []
+        )
     return keys
 
 
@@ -8963,6 +8979,7 @@ def check_pid_exhaustion(workload: dict, context: dict) -> dict | None:
     return {
         "object": f"{workload['kind']}/{workload['name']}",
         "excerpt": PID_EXHAUSTION_EXCERPT_TEMPLATE.format(hits=PID_HIT_JOIN.join(hits), pools=named),
+        "impact": _IMPACT_PID_EXHAUSTION,
     }
 
 # --------------------------------------------------------------------------- #

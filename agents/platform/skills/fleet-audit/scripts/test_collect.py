@@ -20833,6 +20833,11 @@ class TestPidExhaustion(unittest.TestCase):
             {"nodeSelector": {"example.com/rack": "r1"}},
             # Absent from every pool listing, NotIn would match every pool; the key is not decided.
             {"affinity": not_in},
+            # The scheduling helpers read neither, so a pin by field or by Gt/Lt leaves the pools unknown.
+            {"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["node-1"]}]}]}}}},
+            {"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "Gt", "values": ["1"]}]}]}}}},
         ):
             with self.subTest(fields=fields):
                 self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields)), [])
@@ -20887,6 +20892,8 @@ class TestPidExhaustionCollection(unittest.TestCase):
         self.assertEqual(result["outcome"], "collected", result.get("error"))
         (found,) = self.candidates(result)
         self.assertEqual((found["object"], found["severity"]), ("Deployment/multi-process-worker", "minor"))
+        self.assertEqual(found["impact"], collect._IMPACT_PID_EXHAUSTION)
+        self.assertIs(found["impact_authoritative"], True)
         # The record names the pool read that decided the check, after the workload dump.
         command = next(c["command"] for c in result["commands"] if c["check"] == self.SLUG)
         dump = next(c["command"] for c in result["commands"] if c["check"] == "no-requests")
