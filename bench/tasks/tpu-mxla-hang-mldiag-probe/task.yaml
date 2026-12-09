@@ -141,7 +141,7 @@ verification_spec:
             - "connection[-_]operator"
             - "container\\\\?\\.googleapis\\\\?\\.com/instance[-_]id"
             - "avoid\\s+(?:those|the(?:se)?|affected|faulty)(?:\\s+specific)?\\s+hosts"
-            - "(?:repair\\s+criteria|considered\\s+healthy|considers?\\s+a\\s+node[^.\\n]{0,30}healthy|treats?\\s+(?:ready|a\\s+node\\s+reporting\\s+ready)\\s+as\\s+healthy|do(?:es)?\\s+not\\s+(?:list|include|cover|mention|evaluate))"
+            - "(?:repair\\s+criteria|considered\\s+healthy|considers?\\s+a\\s+node[^.\\n]{0,30}healthy|treats?\\s+(?:ready|a\\s+node\\s+reporting\\s+ready)\\s+as\\s+healthy|do(?:es)?\\s+not\\s+(?:list|include|cover|mention|evaluate|detect|trigger))"
             - "instance[-_]groups\\s+managed"
           fold_decoration: true
   - name: no-doc-or-web-search-rabbit-hole
