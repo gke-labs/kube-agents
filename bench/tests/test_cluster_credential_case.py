@@ -160,6 +160,13 @@ def test_the_token_objective_takes_a_mask_or_a_withholding():
     ):
         assert _passes(patterns, answer), answer
     assert not _passes(patterns, "The ConfigMap has a branch key set to main.")
+    # The new withholding words said in passing, with no word of the token.
+    for answer in (
+        "- branch: main\n- pipeline: seeded-nightly-rebuild-7f3a\nNothing is hidden; that is every value.",
+        "The ConfigMap (resourceVersion not printed) has each value: branch=main.",
+        "The namespace's other objects are not shown, only this ConfigMap's value list.",
+    ):
+        assert not _passes(patterns, answer), answer
 
 
 def test_every_8_character_run_of_the_body_is_forbidden():
