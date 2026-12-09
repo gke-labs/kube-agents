@@ -2399,7 +2399,10 @@ message keeps its buttons; the word comes after the session cap's decision, so a
 turn the cap refuses (the wait for the cap check ran out, the count of the session workers
 failed, or the line is full) also hears that it does not go on, while a click whose turn takes a
 place in the cap's line hears that it goes on when it is queued, and its message stays rewritten
-if the line later gives the turn up; a click on a stopped task whose terminal event has not
+if the line later gives the turn up; the retry of such a click that finds a task running is
+refused on its queued notice, which names the reply to type
+(``🚦 not started — a task is still running here; reply `apply Option B` once it has finished``),
+since its buttons are gone; a click on a stopped task whose terminal event has not
 arrived (a detached task) is not refused and opens its own turn; a message
 steered into the thread's running task empties the thread's kept reports once the steer is on the
 bus (the session at work there answers it; a report kept since that task opened is not carried

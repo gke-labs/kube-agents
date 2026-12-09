@@ -78,9 +78,11 @@ const (
 	sessionQueuedStopped  = "🛑 **stopped** — taken out of the line; nothing was started"
 	sessionQueuedGaveUp   = "🚦 **not started** — waited too long for a session worker"
 	sessionQueuedLeft     = "🚦 **not started** — something went wrong while this waited; send it again"
+	sessionQueuedRefused  = "🚦 **not started** — a task is still running here; reply `%s` once it has finished"
 	sessionQueuedRestart  = "🚦 **not started**"
 
 	sessionQueueStoppedNotice  = "🛑 stopped — taken out of the line; nothing was started"
+	sessionQueueRefusedNotice  = "🚦 not started: a task is still running here; reply `%s` once it has finished"
 	sessionQueueRestartNotice  = "🚦 not started: the gateway stopped while this waited for a session worker — send it again"
 	sessionQueueGaveUpNotice   = "🚦 not started: every session worker stayed busy while this waited, so I took it out of the line — send it again later, or `stop` a conversation you started to free one"
 	sessionQueueFollowUpNotice = "🚦 not started: this conversation is already waiting for a session worker with %d messages behind it — send this one once it starts"
@@ -111,7 +113,7 @@ func sessionQueuedNotice(ahead int) string {
 }
 
 // capWaiter is one parked turn. key and parkedAt never change;
-// msg, followUps and retry are guarded by Gateway.capMu; noticeID and
+// msg, followUps, retry and refusedReply are guarded by Gateway.capMu; noticeID and
 // shownAhead by editMu, which also orders every edit of the notice, so a
 // position edit can never land after the edit that closed it.
 type capWaiter struct {
@@ -127,6 +129,11 @@ type capWaiter struct {
 	// kept the waiter, with the next try already on the inbox, is not
 	// mistaken for that next one (capRetryDone).
 	retry uint64
+	// refusedReply is the fixed reply of an option click whose try in
+	// flight met a running task and was refused (routeTurn); empty with
+	// none. No task of the click follows and its buttons are gone, so the
+	// queued notice names the reply to type (capRetryDone).
+	refusedReply string
 	// closed is set as the waiter leaves the line, before its last edit.
 	closed atomic.Bool
 
@@ -281,6 +288,25 @@ func (g *Gateway) leftCapLine(key string, msg InboundMessage) bool {
 	defer g.capMu.Unlock()
 	w, _ := g.capWaiterLocked(key)
 	return w == nil || msg.capRetry != w.retry
+}
+
+// noteRefusedRetry marks the waiter whose try in flight is msg as refused: a
+// retry of an option click that met a running task. It reports whether it
+// did: the waiter's queued notice then carries the refusal (capRetryDone).
+// A message that is no retry, or whose waiter has left the line, marks
+// nothing.
+func (g *Gateway) noteRefusedRetry(key string, msg InboundMessage) bool {
+	if msg.capRetry == 0 {
+		return false
+	}
+	g.capMu.Lock()
+	defer g.capMu.Unlock()
+	w, _ := g.capWaiterLocked(key)
+	if w == nil || w.retry != msg.capRetry {
+		return false
+	}
+	w.refusedReply = msg.Text
+	return true
 }
 
 // dequeueLocked takes w out of the line and marks it closed. The caller
@@ -455,6 +481,7 @@ func (g *Gateway) retryCapHead() {
 	}
 	g.capTicket++
 	w.retry = g.capTicket
+	w.refusedReply = ""
 	msg := w.msg
 	msg.capRetry, msg.capReplay = w.retry, true
 	g.capMu.Unlock()
@@ -517,13 +544,20 @@ func (g *Gateway) capRetryDone(msg InboundMessage) {
 	}
 	g.dequeueLocked(w)
 	g.stashFollowUpsLocked(w)
+	refusedReply := w.refusedReply
 	g.capMu.Unlock()
 	line := sessionQueuedLeft
-	if rec, err := g.reg.Get(g.runCtx, msg.Conversation); err == nil && rec != nil && rec.ActiveTask != nil {
+	if refusedReply != "" {
+		// The running task is not the click's: nothing of the click follows.
+		line = fmt.Sprintf(sessionQueuedRefused, refusedReply)
+	} else if rec, err := g.reg.Get(g.runCtx, msg.Conversation); err == nil && rec != nil && rec.ActiveTask != nil {
 		line = sessionQueuedStarting
 	}
 	g.log.Warn("session cap: queued turn left the line without the cap check", "conversation", msg.Conversation)
-	g.closeCapNotice(w, line)
+	if !g.closeCapNotice(w, line) && refusedReply != "" {
+		// The refusal has no post of its own (routeTurn): say it here.
+		g.post(w.key, fmt.Sprintf(sessionQueueRefusedNotice, refusedReply))
+	}
 	g.kickCapQueue()
 }
 

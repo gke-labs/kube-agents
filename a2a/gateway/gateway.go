@@ -1811,7 +1811,12 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	switch {
 	case refusedClick:
 		g.log.Info("option click refused: it would join another turn", "conversation", msg.Conversation)
-		g.post(rec.Key, noticeTurnNotStarted+noticeOptionClickWhileRunning)
+		// A retry from the session cap's line lost its buttons when it was
+		// queued, so "click the option again" is not for it: its queued
+		// notice names the reply to type (capRetryDone).
+		if !g.noteRefusedRetry(rec.Key, msg) {
+			g.post(rec.Key, noticeTurnNotStarted+noticeOptionClickWhileRunning)
+		}
 	case parked:
 	case msg.Intent == "" && bareFeedback:
 		// Answered without touching the record's task state: not a steer,
