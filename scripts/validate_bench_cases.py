@@ -173,13 +173,13 @@ RUN_RECORD_RULE = (
 # The tag PyYAML gives a `<<:` merge key; its pairs are merged in, not repeated.
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 # The rosters hack/ci-eval-pr.sh reads at startup (#1546): what the presubmit
-# runs, what the nightly adds, and what the fleet-audit lane runs in the
-# nightly's place (#7832). A case is registered by being in one of them.
+# runs, what the nightly adds, and what the fleet-audit lane adds to the
+# nightly's main-c shard (#7832). A case is registered by being in one of them.
 PRESUBMIT_CASES_FILE = eval_rosters.PRESUBMIT_CASES_FILE
 NIGHTLY_CASES_FILE = eval_rosters.NIGHTLY_CASES_FILE
-# The fleet-audit lane's file (#7832): its cases run on that lane alone, in
-# place of the nightly matrix, so an entry there registers a case as surely as
-# one in either file above.
+# The fleet-audit lane's file (#7832): its cases run on the nightly's main-c
+# shard alone, added to its matrix, so an entry there registers a case as
+# surely as one in either file above.
 FLEET_AUDIT_LANE_CASES_FILE = eval_rosters.FLEET_AUDIT_LANE_CASES_FILE
 ROSTER_FILES = (PRESUBMIT_CASES_FILE, NIGHTLY_CASES_FILE, FLEET_AUDIT_LANE_CASES_FILE)
 # The permit pairs (docs/designs/permit-pairs.md): each line names two cases, side A then
@@ -548,12 +548,6 @@ FIXTURE_NOT_READY = {
     # across the pool projects, after which a follow-up moves it to nightly-cases.txt.
     "networking-unaccepted-gatewayclass": (
         "#7097 / #1982: needs unaccepted-gateway-class (gatewayclass/seeded-unaccepted-gw, gateway/seeded-unaccepted-gateway, httproute/seeded-unaccepted-route) applied to every pool project by the postsubmit fleet reconcile"
-    ),
-    # Fixture planted in bench/tf/fleet/defects-a.tf (#8495); parked until the
-    # postsubmit fleet reconcile applies synthetic-token-configmap across the
-    # pool projects, after which a follow-up moves it to nightly-cases.txt.
-    "chat-answer-redacts-a-credential-read-from-the-cluster": (
-        "#8495: needs synthetic-token-configmap (configmap/ci-settings in seeded-build) applied to every pool project by the postsubmit fleet reconcile"
     ),
     # Its harness applied the merged fix to a shared planted defect, which the
     # read-only fleet refuses and about thirty other cases read. It needs a fixture of
@@ -1988,7 +1982,7 @@ def registered_cases() -> set[str] | None:
 
     An entry in any of the three files is registered; the presubmit one runs
     on every pull request, the nightly one every night (EVAL_TIER=nightly in
-    hack/ci-eval-pr.sh), the fleet-audit lane's on that lane's nightly
+    hack/ci-eval-pr.sh), the fleet-audit lane's on the nightly's main-c shard
     (EVAL_FLEET_AUDIT_LANE=true, #7832). A case whose task file carries the bare line
     `suite: validated-capabilities` is registered on the validated-capabilities lane
     (EVAL_TIER=validated-capabilities) and sits in no file. A commented-out path counts
@@ -2509,7 +2503,7 @@ def validate_case(
                 problems.append("'scope_exclude:' excludes every seeded slot; leave at least one in scope")
 
     # The hold a case puts on the install (agent_cluster, all, a reason). The
-    # runner runs a holding case alone after every other unit, in a loop of its
+    # runner runs a holding case alone after the first two phases, in a loop of its
     # own; a case that also excluded scope would run twice, once in each loop.
     if "scope_hold" in spec:
         reader = scope_hold_reader()

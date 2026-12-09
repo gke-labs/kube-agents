@@ -448,9 +448,11 @@ next `install.sh` or `upgrade.sh` run resolves the default and provisions the th
 
 An install that has neither provisioned the ingress nor applied the module by hand has nothing for
 the detector to pull. Setting this field there anyway — which now takes a hand-edited CR or chart
-value, not the composition — gives a process that retries a failing pull for the life of the pod
-without ever reporting a change, and the pod stays Ready throughout, so an install you switched on
-by mistake looks exactly like a fleet nobody has touched.
+value, not the composition — gives a process that retries a failing pull without ever reporting a
+change. After ten minutes without a successful pull (`--first-pull-deadline`) it exits and is
+restarted, and the third such exit logs an ALERT in the `agent-api-auth` container's log. The pod
+stays Ready throughout, so short of that log line an install you switched on by mistake looks
+exactly like a fleet nobody has touched.
 
 ```yaml
 spec:
@@ -1950,7 +1952,7 @@ The operator writes observed state to the `status` subresource; [PlatformAgent f
 
 `usage.toolExecutionsTotal`, `usage.toolExecutionsBlockedTotal`, `usage.eventsIngestedTotal`, `usage.sessionsTotal`, `usage.chatSessionsTotal`, `usage.remediationsProposedTotal`,
 `usage.chatMessagesInboundTotal`, `usage.brokerFailuresTotal`, `usage.chatTurnsErroredTotal`, `usage.backgroundTasksGaveUpTotal`, `usage.negativeFeedbackTotal`, `usage.positiveFeedbackTotal`, `usage.autonomousNegativeFeedbackTotal`, `usage.autonomousPositiveFeedbackTotal`,
-`usage.lastActiveTime`, `usage.lastHumanActiveTime`, the two cluster gauges and the proposal, people and origin readings are produced by the operator, on the leader and off the reconcile path. So are the three inference totals, `usage.inputTokensTotal`, `usage.outputTokensTotal` and `usage.spendMicrosUSDTotal`. Every five
+`usage.lastActiveTime`, and `usage.lastHumanActiveTime` are produced by the operator on the leader and off the reconcile path. So are the two cluster gauges, the proposal, stockout proposal, people and origin readings, and the three inference totals (`usage.inputTokensTotal`, `usage.outputTokensTotal`, `usage.spendMicrosUSDTotal`). Every five
 minutes it reads the credential broker's, the event watcher's, the chat plugin's, LiteLLM's and the A2A gateway's metrics listeners over the pod network, folds the counter series into totals it keeps with their per-pod baseline in the
 `<name>-usage-counters` ConfigMap, so the counters stay monotonic across pod, process and operator
 restarts, and patches the status only when it is behind.
@@ -1966,19 +1968,20 @@ operator cannot reach; the CR's events name the pod. It advances on any brokered
 those a scheduled job runs -- the Controller Stall Watch cron issues some every 30 minutes by
 default -- so a recent `lastActiveTime` is not evidence that a person used the agent; `lastHumanActiveTime` is.
 
-The six proposal fields, the two people fields and the nine origin fields are readings, not totals. A reading's source is the credential broker, the A2A gateway or the chat plugin. Every 240 seconds the credential broker asks the forge (on GitHub with a read-only token of its own) for the proposals the install authored in each managed
+The six general proposal fields, the four stockout proposal fields, the two people fields and the nine origin fields are readings, not totals. A reading's source is the credential broker, the A2A gateway or the chat plugin. Every 240 seconds the credential broker asks the forge (on GitHub with a read-only token of its own) for the proposals the install authored in each managed
 repository and the human events on them. The operator projects the latest poll's values as they
 stand, outside the ConfigMap.
 
 The outcomes reading (`remediationsMergedTotal`, `remediationsOpen`, `proposalsAuthored`) and the
-details reading (the other three) each have their own miss streak. One poll that cannot read the
+details reading (the other three general proposal fields) each have their own miss streak, and the
+stockout proposals reading below keeps a third. One poll that cannot read the
 broker, or reads it without a reading, leaves that reading's fields as they were; the second in a
 row clears them to absent. The broker stops serving a reading more than an hour old. A 0 is a
 reading.
 
 A broker restart leaves the details fields (`remediationsClosedUnmergedTotal`,
-`proposalHumanTouches`, `proposalsMergedUntouched`) as they were for one operator poll, and clears
-them when a second poll in a row finds no details reading. The broker keeps what it read of each
+`proposalHumanTouches`, `proposalsMergedUntouched`) and the four stockout proposal fields as they
+were for one operator poll, and clears them when a second poll in a row finds no details reading. The broker keeps what it read of each
 proposal in memory, and after a restart it reads every proposal again within an hourly budget of
 forge calls. A small install is done within the first sweep. An install with a thousand proposals
 takes some hours, and the fields are absent in between. The outcomes fields return on the first
@@ -2021,6 +2024,20 @@ A poll that reads no body with all nine is a miss, and the second miss in a row 
 a reading, and none of the nine moves `lastActiveTime` or `lastHumanActiveTime`. A proposal the
 agent did not see itself open is not counted, so the nine usually sum to at most
 `remediationsProposedTotal`.
+
+The stockout proposals reading (`stockoutProposalsAuthored`, `stockoutProposalsOpen`,
+`stockoutProposalsMerged`, `stockoutProposalsClosed`) comes from the credential broker's
+`kubeagents_vcs_stockout_proposals` gauge for Stockout Investigator branches
+(`platform-agent/remediate-stockout-*`; scheduled `stockout-prevention` fleet-audit branches are
+excluded). Like the general proposal fields, these counts fall when a repository leaves the managed
+list.
+
+They share the `details` reading's freshness window and post-restart warming behaviour on the
+broker. They keep their own miss streak and stay absent under an older broker or served CRD without
+affecting the existing six proposal readings. `stockoutProposalsClosed` counts every closed stockout
+proposal as the forge reports it so `stockoutProposalsAuthored` equals open plus merged plus closed.
+Two polls in a row without a reading clear all four fields; a 0 is a reading, and none of the four
+moves `lastActiveTime` or `lastHumanActiveTime`.
 
 The operator also serves every counter, cluster gauge, scalar reading and time of this block (the two lists, `activeInterfaces` and `topTools`, aside), and `status.phase`, as Prometheus gauges on its own metrics port. A collector reads them without a query against the status; the series are on [Observability](/kube-agents/concepts/observability/#prometheus-metrics).
 
@@ -2080,7 +2097,7 @@ record. Under a served CRD that predates `status.usage` they accumulate in the
 applied.
 
 Under a served CRD at a previous schema, which has `status.usage` without the fields added
-later (the two cluster gauges, the proposal readings, the people readings, the origin readings, `chatMessagesInboundTotal`,
+later (the two cluster gauges, the general proposal readings, the stockout proposal readings, the people readings, the origin readings, `chatMessagesInboundTotal`,
 `toolExecutionsBlockedTotal`, `brokerFailuresTotal`, `chatTurnsErroredTotal`,
 `backgroundTasksGaveUpTotal`, `negativeFeedbackTotal`, `positiveFeedbackTotal`, the two autonomous feedback totals, `chatSessionsTotal`, the three inference totals and `lastHumanActiveTime`), the first-schema
 counters keep landing and the newer fields are probed again every five minutes until this
@@ -2155,6 +2172,7 @@ fail when it writes a condition type that has no row there:
 | `A2AMCPServer` | While the operator runs the MCP server (on by default; `operator.mcpServer.enabled`) and a ServiceAccount named `<agent>-a2a-mcp` or a Secret named `<agent>-a2a-mcp-token` exists that this PlatformAgent does not control | `status: True`, `Reason: UnownedServiceAccount` or `UnownedTokenSecret`. Both names are reserved: an account somebody else created would run the MCP server as whatever Workload Identity it carries, and a foreign Secret would arm it with their credential. So the server is not rendered; a server and Service rendered earlier are removed, while the fence and the operator's own token stay. For an unowned account the broker's caller list and `CREDENTIAL_PROXY_MCP_CALLERS` do not name it. `Ready` is unaffected. The message names the object. Delete it; the condition clears on the next periodic pass, within 15 minutes. A controller reference is not a remedy: the operator would adopt the object as it is, annotations and contents included. |
 | `ScopeResolved` | While a scope publisher may run (the chart renders the `kube-agents-a2a-gateway-pod` admission policy and `<agent>-scope-publisher` is this PlatformAgent's), for any `spec.scope`; and while `spec.scope` declares a folder, organization, Shared VPC host or Metrics Scope, also when one can't | A Job named `<agent>-scope-publisher-<suffix>` (shortened for long names) resolves the scope's folders, organizations, Shared VPC hosts and Metrics Scopes, and lists the clusters of the management project and the explicit projects, into the `<agent>-resolved-scope` ConfigMap 15 minutes after each start, or at once for a new membership when no run is active. `True`, `Resolved`: a lookup answered within twice the sum of 15 minutes and 5 minutes per started 100 of `maxProjects` (40 minutes at the default). `False` reasons: `Missing`, no readable result yet. `Stale`, no lookup answered within that bound. `HashMismatch`, the result predates the membership. `TooLarge`, the members did not fit. `Error`, read the Job's log. `UnownedServiceAccount`, somebody else owns `<agent>-scope-publisher`; delete it; it clears within 15 minutes. `ScopeRoleNotConferred`, the install has no `kube-agents-a2a-gateway-pod` admission policy from the chart, which the broker's scope role needs. `ScopeBrokerNotReady`, there's no current result and the credential broker hasn't finished rolling out the template that grants the publisher the scope role; the message gives its replica counts, and no publisher Job starts until it has. `Ready` is unaffected. |
 | `BuiltinSchedules` | While something about the built-in AgentSchedules or `spec.schedules.overrides` needs saying. `OverrideUnknown` is written whether or not the operator runs AgentSchedules; the other reasons only while it does | `status: False`, one of `OverrideUnknown`, `OverrideRefused`, `ReplacedUnownedSchedule` or `WritesForbidden`. `OverrideUnknown`: an entry in `spec.schedules.overrides` names no built-in schedule and no job in the Platform Agent's cron roster, and is ignored; overrides key on the rendered name, so a canary's entry is `<name>-canary`. `OverrideRefused`: an override sets `suspend: false` on a run-now-only schedule such as `onboarding`, which would put it on its nominal cron; only `suspend: true` is taken there. `WritesForbidden`: a write the renderer needs was refused with a 403; the message names the verb, the schedule and the API's reason. If RBAC refused it, as an operator image ahead of its RBAC sees, apply the chart's RBAC: the writes are on the operator's namespaced Role in the install namespace. `ReplacedUnownedSchedule`: an AgentSchedule sat on a reserved built-in name without the operator's marks, and was deleted to be created again as the built-in (an Event says so too). Built-in names are reserved; don't create a schedule under one. Fix the override, or let the replacement finish, to clear it. |
+| `ProfileNamespaceReady` | While a failure confined to the AgentProfile namespace (`<namespace>-profiles`) keeps happening: a refused fence, quota, key or kube-proxy Role write, a refused delete, or a failed read | `status: False`, `Reason: ProfileNamespaceFailed`, with the pass's first failure (and how many more it had) as the message, beside the `ProfileNamespaceFailed` Warning event each failure writes. The profile namespace is optional, so the agent's own namespace carries on; profile workers may not run until it clears. Fix what refused the operator there (RBAC, an admission policy, a quota). Removed by the next full reconcile pass that hits no such failure. A pass that parks early writes a failure it hit but never clears one, and a pass that ends in an error leaves it as it stands. A full pass that skips a site behind its own gate can clear it for one pass until the next failure sets it again. Failures while the PlatformAgent is being deleted don't surface here. |
 | `VolumesDropped` | Only after a pass that rendered the Pod template around a `hostPath` on `spec.deployment.extraVolumes` or `.sidecarVolumes`, or a volume or mount that would hand a container the credential proxy's watcher token | `status: True`, `Reason: HostPathVolumeDropped` or `WatcherTokenVolumeDropped`. The render leaves the named `hostPath` or watcher-token entries and every mount naming them out of the Pod template the operator applies, and the message lists them by field and index. Not `Degraded`: the Pod runs without them. [What `VolumesDropped` reports](#what-volumesdropped-reports) says which passes write it and which leave it as it stands. Remove the entries to clear it. |
 | `ReplicasLimited` | Only while `spec.deployment.availability.replicas` is above 1, after a pass that rendered the gateway | `status: True`, `Reason: HighAvailabilityNotSupported`. The operator runs the gateway as a single replica, whatever the field asks for; the message names the requested count and why a second replica does not start. Not `Degraded`: the single replica runs. Written on whichever status the pass ends on, on the same terms as `VolumesDropped`: a refusal that returns before the render neither writes nor clears it. Set the field to 1, or remove it, to clear it. |
 | `CredentialProxyExecReady` | Only while `credentialProxy.exec.replicas` is above 0 and the agent's name is accepted for the tier | `status: True`, `Reason: AllReplicasReady` when every exec-tier replica is Ready. `status: False` otherwise: `Reason: Unschedulable` when the scheduler cannot place a replica, with the pod's name and the scheduler's message (often `Insufficient cpu`); `Reason: ReplicasUnavailable` for any other shortfall. The message counts the Ready replicas against the field. Re-read every 30 s while short; a failed read leaves it as it stands. Not `Degraded`: a caller that cannot reach the tier falls back to the stateful broker. Each replica needs a node with 2 free CPU. Removed when the field is 0 or unset, or when the name is refused (`InvalidCredentialProxyExec`). A park that returns before the broker is reconciled (`ReservedServiceAccountName`, `ForbiddenVolumeMount`, `ShellSandboxCannotBeDisabled`, `RuntimeClassNotFound`, `UniverseDomainMismatch`) leaves it as it stands, count included, until the park clears. |

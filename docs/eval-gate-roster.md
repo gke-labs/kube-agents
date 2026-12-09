@@ -247,7 +247,7 @@ opens submit-suggestion branches. The roster edit of 2026-10-14 (step 4) took `r
 the `docs/designs/domains.yaml` allowlist, where it had sat beside fleet-audits since 2026-09-22;
 the demotion of 2026-10-17 (#3120) put it back, and the return of 2026-10-26 took it off again.
 
-Every case that is not in the presubmit runs in the nightly (or, for the scheduled-audit canaries that need its install, on the fleet-audit lane, `hack/eval/fleet-audit-lane-cases.txt`), since 2026-09-15 including
+Every case that is not in the presubmit runs in the nightly (or, for the scheduled-audit canaries that need its install, on the nightly's main-c shard, from `hack/eval/fleet-audit-lane-cases.txt`), since 2026-09-15 including
 the nine that used to wait commented out in the script (the reasons each cannot take a
 presubmit seat yet are beside its line in `hack/eval/nightly-cases.txt`;
 `scripts/test_eval_rosters.py` holds every roster comment to
@@ -450,7 +450,7 @@ Admitted on the record since the split:
   and the eval crew's approval of this line is the call that it suffices before the window fills.
   The GitLab nightly passed it clean on the seven nights that graded it, 2026-10-19 to 10-26.
   What it costs: like vcs-spent-branch-reuse it requests a pull request, so its three repetitions
-  join that case's in the fan-out's second phase, one at a time after every other unit, each after
+  join that case's in the fan-out's second phase, one at a time after every first-phase unit, each after
   the repository reset and on the inject lane the 30-second GitHub-write settle ([The inject
   lane](#the-inject-lane)): about 10 minutes more serial tail at the measured median (3 × (30 s +
   172 s)), plus three more resets. The two cases' units alternate there, so a late write from one
@@ -478,7 +478,7 @@ Admitted on the record since the split:
   run, so it reads no seeded cluster and no fixture: none of the fleet-drift exposure that
   demoted the upgrades and consistency probes. What it costs: it was the presubmit's one case
   that requests a pull request (until pdb-remediation-pr's return on 2026-10-26), so its three
-  repetitions run in the fan-out's second phase, one at a time after every other unit, each
+  repetitions run in the fan-out's second phase, one at a time after every first-phase unit, each
   after the repository reset and on the inject lane the 30-second GitHub-write settle
   ([The inject lane](#the-inject-lane)): about 10 minutes of serial tail at the measured median
   (3 × (30 s + 173 s)), plus the resets and the drain at the phase boundary. Its seat took
@@ -873,7 +873,7 @@ learned on the first repetition, whose check errors naming the repository and th
 The task files under `bench/tasks/` are untouched. A case that
 requests a pull request (a `pull_request_opened` or `pull_request_diff_contains` check of its
 own, or its top-level `requested_pull_requests` key) is allowed the ones its reply names, and the script runs those cases, the stopped asks and
-the cases that declare `writes_alone: true` in a second phase after every other unit has finished, one at a time and each after a settle as long as the
+the cases that declare `writes_alone: true` in a second phase after every first-phase unit has finished, one at a time and each after a settle as long as the
 check's clock-skew tolerance, so a repetition that requests nothing never shares the repository
 with one that writes by design and no window reaches back into the unit before.
 `scripts/test_eval_rosters.py` pins the file's shape, that no case reuses an entry's name, and

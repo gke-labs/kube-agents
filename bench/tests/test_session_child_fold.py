@@ -299,3 +299,60 @@ def test_a_fence_hard_cut_mid_word_still_matches() -> None:
     assert harness._session_child_sections(_fold(inject.ROUTE_SESSION, line_cut, [kid])) == [
         f"Result of delegated task kid-2:\n{two_lines}"
     ]
+
+
+def test_a_profile_addressed_turn_folds_its_children_on_either_door() -> None:
+    """A turn addressed to a profile delegates through child tasks whatever
+    the install's front door, so its children are folded on the platform door
+    too (#7904); a platform-door turn that isn't addressed to a profile still
+    takes its sections from its cards."""
+    child = inject.ProbeChild("kid-1", state="completed", final=True, result="3 namespaces")
+    posts = ["3 namespaces", "There are 3 namespaces, kubeagents-system among them."]
+    for route in (inject.ROUTE_PLATFORM, inject.ROUTE_SESSION):
+        sections, lifted = harness._session_child_fold(_fold(route, posts, [child]), profile=True)
+        assert sections == ["Result of delegated task kid-1:\n3 namespaces"] and lifted == {0}, route
+    assert harness._session_child_fold(_fold(inject.ROUTE_PLATFORM, posts, [child])) == ([], set())
+
+
+def test_a_profile_task_s_status_note_is_lifted_with_its_children() -> None:
+    """The working note the relay posts while a profile task's children run
+    ("ℹ️ waiting on 1 delegated task") is progress, not the answer: it leaves
+    the turn's text, so the text is the profile's own answer and the child's
+    answer is its section. It is lifted even when no child's text was shown.
+    A session-routed turn's notes are left as they were."""
+    child = inject.ProbeChild("kid-1", state="completed", final=True, result="3 namespaces")
+    note = "ℹ️ waiting on 1 delegated task"
+    answer = "There are 3 namespaces, kubeagents-system among them."
+    posts = [note, "3 namespaces", answer]
+    fold = _fold(inject.ROUTE_SESSION, posts, [child])
+    sections, lifted = harness._session_child_fold(fold, profile=True)
+    assert lifted == {0, 1}
+    text = harness._fold_sections(harness._lift_posts("".join(posts), posts, lifted), sections)
+    assert text.startswith(answer) and note not in text and text.count("3 namespaces") == 2
+    assert text.endswith("Result of delegated task kid-1:\n3 namespaces")
+    # No child's text shown (the gateway posted only the note and the answer).
+    shown = [note, answer]
+    sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, shown, [child]), profile=True)
+    assert sections == [] and lifted == {0}
+    assert harness._lift_posts("".join(shown), shown, lifted) == answer
+    # A session-routed turn not addressed to a profile keeps its notes.
+    _, lifted = harness._session_child_fold(fold)
+    assert lifted == {1}
+
+
+def test_only_the_working_note_is_lifted() -> None:
+    """The relay prefixes every non-final status text with "ℹ️ ", but only the
+    worker's working note is progress to drop: a steer refusal stays, as does
+    an answer that happens to open with the emoji. A profile turn that
+    delegated nothing folds nothing, notes included."""
+    child = inject.ProbeChild("kid-1", state="completed", final=True, result="3 namespaces")
+    posts = [
+        "ℹ️ waiting on 2 delegated tasks",
+        "ℹ️ steer refused: the task is waiting on its delegated tasks",
+        "3 namespaces",
+        "ℹ️ Summary: 3 namespaces, kubeagents-system among them.",
+    ]
+    sections, lifted = harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, [child]), profile=True)
+    assert lifted == {0, 2} and len(sections) == 1
+    assert harness._session_child_fold(_fold(inject.ROUTE_SESSION, posts, []), profile=True) == ([], set())
+

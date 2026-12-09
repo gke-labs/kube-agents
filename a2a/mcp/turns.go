@@ -2387,7 +2387,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 		}
 		st.taskWatches[ref] = tw
 	}
-	if tw.pending == 0 && len(tw.events) == 0 && unsubmittedRoot {
+	if tw.pending == 0 && tw.empty() && unsubmittedRoot {
 		tw.close()
 		delete(st.taskWatches, ref)
 		return nil, false, ErrTaskNotFound
@@ -2410,7 +2410,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 			return nil, waited, err
 		}
 	}
-	if unsubmittedRoot && len(tw.events) == 0 {
+	if unsubmittedRoot && tw.empty() {
 		tw.close()
 		delete(st.taskWatches, ref)
 		return nil, waited, ErrTaskNotFound
@@ -2453,7 +2453,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 			}
 		}
 	}
-	if t == nil && len(tw.events) == 0 {
+	if tw.empty() {
 		return nil, waited, ErrTaskNotFound
 	}
 	return t, waited, nil

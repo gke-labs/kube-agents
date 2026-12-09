@@ -1266,6 +1266,7 @@ type snapshotEntry struct {
 
 type brokerSnapshotResponse struct {
 	Code          string           `json:"code"`
+	Role          string           `json:"role"`
 	Error         string           `json:"error"`
 	Revision      string           `json:"revision"`
 	ArchiveBase64 string           `json:"archiveBase64"`
@@ -1302,6 +1303,10 @@ func intersectSnapshotDocRoots(entries []snapshotEntry) []string {
 	return matched
 }
 
+// errProjectSnapshot is a broker snapshot of a repository in project_repos,
+// or the broker's refusal of one (a path not found, over the ceiling).
+var errProjectSnapshot = errors.New("the broker reports a project repository; the curator does not index it from a caller's role")
+
 func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *http.Client, endpoint, bearerToken string, body map[string]any) (int, []byte, brokerSnapshotResponse, error) {
 	reqBody, err := json.Marshal(body)
 	if err != nil {
@@ -1331,6 +1336,13 @@ func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *htt
 	}
 	var parsed brokerSnapshotResponse
 	_ = json.Unmarshal(rawResp, &parsed)
+	if strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject) {
+		// Whatever role the caller asked to index under, the broker says this
+		// is a project repository. Its records are kept off the shared bank
+		// until the curator resolves project_repos itself, so the snapshot is
+		// never unpacked.
+		return resp.StatusCode, nil, brokerSnapshotResponse{}, errProjectSnapshot
+	}
 	return resp.StatusCode, rawResp, parsed, nil
 }
 
@@ -4223,6 +4235,8 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 		}
 	}
 	reqRole := strings.ToLower(strings.TrimSpace(req.Role))
+	// A caller never names a repository project: that role comes only from
+	// the install's project_repos, which this curator does not read yet.
 	if reqRole != "" && reqRole != RoleManaged && reqRole != RoleContext {
 		return MemoryQueryResponse{
 			Schema: MemoryQueryReplySchema,
