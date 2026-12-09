@@ -804,7 +804,6 @@ func a2aRenderedForProcess(t *testing.T, c string) string {
 		{"\nport: " + strconv.Itoa(a2aNATSClientPort) + "\n", "\nport: -1\nhost: " + loopback + "\n"},
 		{"\nhttp: " + strconv.Itoa(a2aNATSMonitorPort) + "\n", "\n"},
 		{"\ncluster {\n", "\ncluster {\n  host: " + loopback + "\n"},
-		{"\nwebsocket {\n  port: " + strconv.Itoa(a2aNATSWebSocketPort) + "\n", "\nwebsocket {\n  host: " + loopback + "\n  port: -1\n"},
 		{"store_dir: " + a2aNATSStoreDir + "\n", "store_dir: " + strconv.Quote(t.TempDir()) + "\n"},
 	} {
 		if n := strings.Count(c, r[0]); n != 1 {

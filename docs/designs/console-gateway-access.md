@@ -2,6 +2,9 @@
 
 **Status:** proposed for review. Nothing in this document is built.
 
+**Update (#8701):** the A2A console is removed, so only the web console is left for this proposal to
+cover. What follows still describes both.
+
 ## Summary
 
 In this document "ingress gateway" always means the install's own: the gateway its organisation

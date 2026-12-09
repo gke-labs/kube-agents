@@ -98,10 +98,9 @@ MIN_RECORDED_SECONDS = 5
 #: earlier runs of three shards, one run was up to 11.9 percent behind
 #: another, and one pair's medians up to 1.7 percent behind the other pair's.
 #: So the refresh records from five runs, and one run's difference stays
-#: under the margin in all but one pair of 42. At the time of writing one
-#: file is longer than a fifth of the sweep on four workers, and holds the
-#: slowest shard at its own time whatever the split, so a margin under the
-#: noise would open issues that change no check's time.
+#: under the margin in all but one pair of 42. A margin under that noise
+#: would open issues for a difference between two runs, which changes no
+#: check's time.
 REFRESH_MARGIN_PERCENT = 10
 #: The last line `compare` prints, for a caller to read.
 REFRESH_ANSWER = "refresh={}"
