@@ -137,6 +137,10 @@ const (
 	// them equal.
 	agentProfileDefaultMaxTurns int32 = 20
 
+	// userScheduleAdmittedMessage is an admitted user schedule's Accepted
+	// message (UserSchedulesDeferred), before any note after it.
+	userScheduleAdmittedMessage = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
+
 	// agentScheduleDefaultStartingDeadline and the active deadline are the
 	// CRD defaults, used when a stored object predates the defaulting.
 	agentScheduleDefaultStartingDeadline = 900 * time.Second
@@ -638,10 +642,6 @@ func unappliedRunLimits(sched *agentv1alpha1.AgentSchedule, applied time.Duratio
 	}
 	return "; " + strings.Join(notes, "; ")
 }
-
-// userScheduleAdmittedMessage is an admitted user schedule's Accepted
-// message (UserSchedulesDeferred), before any note after it.
-const userScheduleAdmittedMessage = "admitted: it has a creator written under the creator policy in force, is within the limits, and its profile exists; user schedules fire once the operator submits them (Track 7, #5624)"
 
 // maxTurnsAboveBudgetNote is the note for a schedule whose spec.maxTurns is
 // above its profile's per-turn budget, which its runs get instead (#8659),
