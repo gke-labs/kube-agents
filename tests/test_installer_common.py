@@ -19,6 +19,8 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
+
 from tests.testing.common import (
     NOTES_PROBE_TEMPLATE,
     chart_with_notes_probe,
@@ -5202,6 +5204,10 @@ class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
         self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "patch", "apply"], calls)
         self.assertIn(f"--context {self._CONTEXT} ", calls[0])
         self.assertIn(" --all-namespaces ", calls[0])
+        # The listing the loop reads: namespace, name, then spec.mode, which
+        # kubectl prints as nothing when the field is absent.
+        self.assertIn(' -o jsonpath={range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}'
+                      '{.spec.mode}{"\\n"}{end}', calls[0])
         self.assertEqual(calls[1], self._patch_call("kubeagents-system", "platform-agent"))
         self.assertTrue(calls[2].startswith(f"--context {self._CONTEXT} apply --server-side --force-conflicts "), calls[2])
         self.assertIn("INFO: Set spec.mode to today on PlatformAgent kubeagents-system/platform-agent", proc.stdout)
@@ -5242,6 +5248,21 @@ class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
         proc, calls = self._run("kubeagents-system platform-agent \n", pinned_first=True)
         self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
         self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "patch", "apply"], calls)
+
+    def test_the_pin_goes_with_the_crd_default_it_answers(self):
+        # The pin exists for the chart CRD's default on spec.mode. Without the
+        # default there is nothing to pin, and once the field goes the API server
+        # prunes it on read: every PlatformAgent would read empty, and every
+        # upgrade would patch each one with a notice that is not true.
+        crd = yaml.safe_load((_REPO_ROOT / "charts" / "kube-agents" / "crds" /
+                              "kubeagents.x-k8s.io_platformagents.yaml").read_text())
+        storage = next(version for version in crd["spec"]["versions"] if version.get("storage"))
+        mode = storage["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"].get("mode", {})
+        self.assertEqual(mode.get("default"), "next",
+                         "the chart's PlatformAgent CRD no longer defaults spec.mode to next: remove "
+                         "pin_unset_platform_agent_mode and its calls (installer_common.sh, upgrade.sh), the "
+                         "by-hand step that the upgrade page, INSTALL.md, the chart and composition READMEs "
+                         "and install.sh's --generate-only handoff give, and this test")
 
     def test_each_unset_agent_is_patched_in_its_own_namespace(self):
         proc, calls = self._run("team-a agent-a \nteam-b agent-b next\nteam-c agent-c \n")

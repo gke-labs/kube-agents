@@ -3878,7 +3878,8 @@ _scope_check_failed() {
 # patch that fails returns 1, and apply_crd_upgrades then applies no CRD. Once
 # per run: upgrade.sh calls it before its apply gate, because a failure here
 # has applied none of the new release, and the call in apply_crd_upgrades then
-# returns at once.
+# returns at once. It answers the chart CRD's default on spec.mode, and goes
+# when that default goes (CrdApplyPinsAnUnsetModeTest checks the pair).
 pin_unset_platform_agent_mode() {
   local ctx err_file agent_modes namespace name mode
   [ "$PLATFORM_AGENT_MODE_PINNED" != "true" ] || return 0
