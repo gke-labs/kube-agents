@@ -112,6 +112,15 @@ reconcile reads it, so a hold is never reported `Current` because the bus looks 
 that doesn't answer doesn't keep it reading. So the walk never
 renders below what has run.
 
+**Amended 12/10 (#8986):** the walk counts as done once the record reaches the operator's
+version, which a server read raises before the roll to it finishes, and an operator that restarts
+during the last roll has no walk progress to go on. So a busReplicas change and a bus reshape on
+a walked bus (a record, not a pin) also wait while the bus StatefulSet's roll hasn't finished: the
+controller hasn't observed its spec, or a server isn't on its new revision, Ready or not. A server
+that isn't Ready on a settled revision doesn't hold them, since a shrink is how a person brings
+such a bus down. The Event or refusal names the StatefulSet and how many servers are updated and
+Ready.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
@@ -517,7 +526,14 @@ Eight KV buckets ride the same JetStream deployment:
   is `$JS.API.STREAM.CREATE.KV_cap` and `$JS.API.STREAM.INFO.KV_cap`, held by the
   callout-authenticated `provision` principal the rendered Job runs as and by the static `seed`
   identity the hand-applied tooling still uses - the `kv info cap || kv add cap` guard needs both
-  verbs, and neither returns an entry. That asymmetry is
+  verbs, and neither returns an entry. Nothing deletes an entry, so the bucket has a max age
+  (#8910): the operator's bound on the longest an entry can still be resolved, at least 7
+  days, longer when a profile's queue timeout needs it (`a2aCapBucketAge`). The bound is
+  in the provision Job's spec, so a change in it re-runs the Job. The provision Job creates the bucket with it and doesn't edit an existing one, so a bucket created
+  before #8910 keeps no age until #8958 sets it. The Job also checks the bucket's fixed
+  limits on every run (the deny on deletes, discard=new, its subject, one value per key, a
+  byte limit not below the render's) and fails if one is gone. The `A2ACapBucketHealthy`
+  condition turns False at 80% full; at 100% new mints are refused. That asymmetry is
   the point - the minter must not be able to see what anyone else minted - and because
   it is a denial it has to be enumerated over every principal on the bus rather than
   asserted of one. 09 §3 owns the entry shape; the permissions are asserted in
