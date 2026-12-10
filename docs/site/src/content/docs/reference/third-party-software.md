@@ -25,6 +25,8 @@ In `platform-agent`, Node.js is not from Debian and not from the Hermes image. I
 
 `agent-sandbox` also has tools from outside Debian. `kubectl`, `helm`, `yq`, `leeway` and `tofu` are release binaries of their projects. They are not in the package list.
 
+`a2a-worker` also has `kubectl`: the release binary from dl.k8s.io at `/usr/local/libexec/kubectl`. It is not in the package list.
+
 ## Software from outside the package manager
 
 Some images install software that is not a Debian package. The image build puts the license and notice files of that software into the image. The table gives the path for each. Root owns each file under `/usr/share/licenses`, and any user can read it.
@@ -33,7 +35,7 @@ Some images install software that is not a Debian package. The image build puts 
 | ---------------------------------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
 | Python packages from PyPI                            | `replay-proxy`, `agent-sandbox`, `credential-proxy`, `platform-agent` | `/usr/share/licenses/python-packages/<distribution>-<version>/`                               |
 | Python, from the `python` base image                 | `replay-proxy`, `agent-sandbox`, `credential-proxy`                   | `/usr/local/lib/python3.<minor>/LICENSE.txt`                                                  |
-| `kubectl`                                            | `agent-sandbox`, `credential-proxy`                                   | `/usr/share/licenses/kubectl/`                                                                |
+| `kubectl`                                            | `a2a-worker`, `agent-sandbox`, `credential-proxy`                     | `/usr/share/licenses/kubectl/`                                                                |
 | `helm`, `yq`, `leeway`, `tofu` (OpenTofu)            | `agent-sandbox`                                                       | `/usr/share/licenses/<tool>/LICENSE`                                                          |
 | `gh`                                                 | `credential-proxy`                                                    | `/usr/share/licenses/gh/LICENSE`                                                              |
 | Envoy                                                | `credential-proxy`                                                    | `/usr/share/licenses/envoy/`                                                                  |
@@ -63,7 +65,7 @@ The Google Cloud CLI packages in `credential-proxy` are Debian packages from Goo
 
 - **Debian packages:** the current version of each package's source is at <https://sources.debian.org>. Versions it no longer carries, as an older image may contain, are in the snapshot archive at <https://snapshot.debian.org>. Use the package names and versions from the image's package list above.
 - **Packages from outside Debian** (in `credential-proxy`): the Google Cloud CLI packages are published by Google (<https://cloud.google.com/sdk>), `kubectl`'s source is at <https://github.com/kubernetes/kubernetes>, `gh`'s at <https://github.com/cli/cli>, and Envoy's at <https://github.com/envoyproxy/envoy>.
-- **Tools in `agent-sandbox`:** `kubectl`'s source is at <https://github.com/kubernetes/kubernetes>, `helm`'s at <https://github.com/helm/helm>, `yq`'s at <https://github.com/mikefarah/yq>, `leeway`'s at <https://github.com/go-steer/leeway>, and OpenTofu's at <https://github.com/opentofu/opentofu>. Each is at the tag of the version that the tool prints.
+- **Tools in `agent-sandbox`:** `kubectl`'s source is at <https://github.com/kubernetes/kubernetes>, `helm`'s at <https://github.com/helm/helm>, `yq`'s at <https://github.com/mikefarah/yq>, `leeway`'s at <https://github.com/go-steer/leeway>, and OpenTofu's at <https://github.com/opentofu/opentofu>. Each is at the tag of the version that the tool prints. `a2a-worker` has the same `kubectl`.
 - **Python and npm packages:** the source of each Python package is on PyPI (<https://pypi.org>), or in the repository that its PyPI page names. The source of each npm package is in the npm registry (<https://www.npmjs.com>). Use the name and the version of the package's directory under `/usr/share/licenses/python-packages/` or `/usr/share/licenses/npm-packages/`.
 - **Node.js** (in `platform-agent`): the source of each release is at <https://github.com/nodejs/node>, under the tag of the version that `node --version` prints.
 - **`uv`** (in `platform-agent`): the source of each release is at <https://github.com/astral-sh/uv>, under the tag of the version that `uv --version` prints.

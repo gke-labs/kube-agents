@@ -282,6 +282,7 @@ The build also downloads license files that the images ship, and checks each dow
 - `credential-proxy`: the license files of kubectl, in the `kubernetes.tar.gz` of its release on `dl.k8s.io`, and the license files of the GitHub CLI and of Envoy on `raw.githubusercontent.com`.
 - `agent-sandbox`: the license files of kubectl, from the same archive on `dl.k8s.io`, and the license file of `yq` on `raw.githubusercontent.com`.
 - `platform-agent`: the two license files of `uv` on `raw.githubusercontent.com`, at the tag of the `uv` version in the image.
+- `a2a-worker`: the license files of kubectl, from the same archive on `dl.k8s.io`.
 
 The image holds no lockfile, and it leaves out three sets of tests: Hermes' own, `mcp-remote`'s own, and this repository's test modules. The copy leaves out Hermes' `uv.lock`, its `package-lock.json` files, its `pyproject.toml` and its tests, and `mcp-remote` comes without its lockfiles and tests. The root `.dockerignore` keeps this repository's `test_*.py` modules under `agents/` out of every image built from the repository root, which includes the sandbox and worker images. Nothing in the image reads the files that are left out.
 

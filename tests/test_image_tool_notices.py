@@ -44,6 +44,7 @@ SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 VERSION_IN_URL = re.compile(r"v?\$\{\w+_VERSION\}")
 SANDBOX = "deploy/sandbox/Dockerfile"
 AGENT = "deploy/docker/Dockerfile"
+WORKER = "a2a/Dockerfile.worker"
 KUBERNETES_TAR_ARG = "KUBERNETES_TAR_SHA256"
 NODE_LICENSE = f"{LICENSES_ROOT}/node/LICENSE"
 #: The license files of the agent image that an earlier step put in place, which its notices RUN proves are there.
@@ -80,6 +81,7 @@ SANDBOX_TOOLS = (
     Tool("leeway", "-C /usr/local/bin leeway "),
     Tool("tofu", "-C /usr/local/bin tofu "),
 )
+WORKER_TOOLS = (Tool("kubectl", "-o /usr/local/libexec/kubectl ", (KUBERNETES_TAR,)),)
 CREDENTIAL_PROXY_TOOLS = (
     Tool("kubectl", "-o /usr/local/bin/kubectl ", (KUBERNETES_TAR,)),
     Tool(
@@ -203,7 +205,7 @@ class ImageToolNoticesTest(unittest.TestCase):
                         "a digest check in a group whose failure passes": text.replace(check, "{ " + check + " || true; }"),
                         "a digest check that the RUN does not wait for": text.replace(check, check + " ; true"),
                         "a branch, not the release": text.replace(download.url, VERSION_IN_URL.sub("master", download.url)),
-                        "no digest check": text.replace(f'echo "${{{download.digest_arg}}}  {download.file}" | sha256sum -c - && ', ""),
+                        "no digest check": text.replace(f'echo "${{{download.digest_arg}}}  {download.file}" | sha256sum -c -', "true"),
                         "no pinned digest": re.sub(rf"(?m)^ARG {download.digest_arg}=.*$", f"ARG {download.digest_arg}", text),
                     }
                     for name, changed in broken.items():
@@ -213,7 +215,7 @@ class ImageToolNoticesTest(unittest.TestCase):
 
     def test_no_step_changes_the_mode_of_the_whole_notices_directory(self):
         # A recursive chmod of the root rewrites the notices of every earlier layer into its own layer.
-        for dockerfile in (SANDBOX, AGENT):
+        for dockerfile in (SANDBOX, AGENT, WORKER):
             text = (REPO_ROOT / dockerfile).read_text()
             self.assertEqual(whole_root_chmods(text), [], dockerfile)
         for changed in (
@@ -252,9 +254,15 @@ class ImageToolNoticesTest(unittest.TestCase):
     def test_credential_proxy_tools(self):
         self.check_tools(AGENT, CREDENTIAL_PROXY_TOOLS)
 
+    def test_worker_tools(self):
+        self.check_tools(WORKER, WORKER_TOOLS)
+        # The README beside the Go notices says where kubectl's are.
+        self.assertIn(f"in {LICENSES_ROOT}/kubectl;", (REPO_ROOT / WORKER).read_text())
+        self.assertRegex(DOCS_PAGE.read_text(), rf"(?m)^\| `kubectl` +\| [^|]*`a2a-worker`[^|]*\| `{LICENSES_ROOT}/kubectl/`", "the docs row of kubectl does not name a2a-worker")
+
     def test_the_kubectl_notices_are_the_release_license_tree(self):
         digests = set()
-        for dockerfile in (SANDBOX, AGENT):
+        for dockerfile in (SANDBOX, AGENT, WORKER):
             with self.subTest(dockerfile=dockerfile):
                 text = (REPO_ROOT / dockerfile).read_text()
                 self.assertEqual(kubernetes_tar_faults(text), [])
@@ -271,7 +279,7 @@ class ImageToolNoticesTest(unittest.TestCase):
                         self.assertNotEqual(changed, text)
                         self.assertNotEqual(kubernetes_tar_faults(changed), [])
                 digests.add(digest(instructions(text), KUBERNETES_TAR_ARG))
-        self.assertEqual(len(digests), 1, f"the two images pin one kubectl and two {KUBERNETES_TAR_ARG}")
+        self.assertEqual(len(digests), 1, f"the images pin one kubectl and more than one {KUBERNETES_TAR_ARG}")
         self.assertNotIn(None, digests)
 
     def test_the_envoy_version_reaches_the_stage_that_downloads_its_license(self):
