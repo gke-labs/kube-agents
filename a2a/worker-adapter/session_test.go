@@ -374,6 +374,8 @@ func TestTheDelegateToolIsDecidedPerTaskInAReusedPod(t *testing.T) {
 	const session = "chat-stoat-d3w4"
 	dir := t.TempDir()
 	sock := delegateSock(t)
+	taskDir := filepath.Join(dir, "delegate-tasks")
+	t.Setenv(EnvDelegateTaskDir, taskDir)
 	// A reused pod's turn listens on a path of its own, which it is told in
 	// A2A_DELEGATE_SOCKET; a turn with the tool off is told nothing.
 	// The task directory is named with the tool (withDelegateTaskDirEnv),
@@ -404,7 +406,7 @@ func TestTheDelegateToolIsDecidedPerTaskInAReusedPod(t *testing.T) {
 		if got := strings.TrimSpace(readRun(t, dir, "sock", n)); got != want[1] {
 			t.Errorf("run %d saw the delegate socket %s, want %s", n, got, want[1])
 		}
-		wantDir := map[string]string{"WITH": DefaultDelegateTaskDir, "WITHOUT": "unnamed"}[want[0]]
+		wantDir := map[string]string{"WITH": taskDir, "WITHOUT": "unnamed"}[want[0]]
 		if got := strings.TrimSpace(readRun(t, dir, "taskdir", n)); got != wantDir {
 			t.Errorf("run %d was told the task directory %s, want %s", n, got, wantDir)
 		}

@@ -70,6 +70,10 @@ func turnDelegateServer(tmpl *persona.MCPServer, delegate bool, socket string, o
 		s.Env = map[string]string{}
 	}
 	s.Env[EnvDelegateSocket] = socket
+	// The directory the tool reads a text_file from: the one a delegating
+	// turn's tool children are told (withDelegateTaskDirEnv), from the same
+	// call, so the collector's writer and this reader never disagree.
+	s.Env[EnvDelegateTaskDir] = delegateTaskDir()
 	delete(s.Env, EnvDelegateTargets)
 	delete(s.Env, EnvScopeClusters)
 	if raw, ok := delegateTargetsJSON(origin); ok {

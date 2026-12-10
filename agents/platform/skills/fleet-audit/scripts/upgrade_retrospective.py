@@ -8280,7 +8280,8 @@ def open_private_dir(path: str, create: bool) -> int:
             except FileNotFoundError:
                 if not (create and i == len(parts) - 1):
                     raise
-                os.mkdir(name, 0o700, dir_fd=fd)
+                with contextlib.suppress(FileExistsError):  # another run made it first: checked below
+                    os.mkdir(name, 0o700, dir_fd=fd)
                 nxt = os.open(name, flags, dir_fd=fd)
             os.close(fd)
             fd = nxt
@@ -8306,19 +8307,26 @@ def write_task_files(texts: list[tuple[str, str]], task_dir: str) -> list[str]:
         dirfd = open_private_dir(task_dir, create=True)
     except OSError as exc:
         raise ValueError(TASK_DIR_UNUSABLE_TEXT.format(dir=task_dir, error=exc.strerror or exc)) from exc
-    paths = []
+    names: list[str] = []
     try:
         for target, text in texts:
             name = f"{target.replace('/', '_')}-{os.urandom(4).hex()}.task"
             if not DELEGATE_TASK_FILE_NAME.match(name):
                 raise ValueError(f"{target}: no task file name fits it")
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o400, dir_fd=dirfd)
+            names.append(name)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
-            paths.append(os.path.join(task_dir, name))
+    except BaseException:
+        # A batch is whole or not written: no file is left for a line that
+        # was never printed.
+        for name in names:
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=dirfd)
+        raise
     finally:
         os.close(dirfd)
-    return paths
+    return [os.path.join(task_dir, name) for name in names]
 
 
 def _main_slices(args: argparse.Namespace) -> int:

@@ -66,6 +66,7 @@ const (
 	refuseTaskFileSize   = "text_file %s is over %d bytes, too long for a delegation"
 	refuseTaskFileText   = "text_file %s is not text"
 	refuseTaskFileDirMsg = "the task directory can't be used: %v"
+	refuseBatchTooLong   = "a batch of %d tasks is over the most a delegation takes, %d"
 )
 
 // withDelegateTaskDirEnv is env with the task directory named, for a turn
@@ -75,11 +76,28 @@ const (
 // same image as the collector, so a collector never names a form the tool
 // doesn't read, whatever operator rendered the prompt. An older adapter sets
 // nothing, and the same collector prints its task text inline.
+//
+// A pod with no place for the directory (no scratch mount: only a profile
+// worker has one) is told nothing, so its collectors print inline rather
+// than fail to write.
 func withDelegateTaskDirEnv(env []string) []string {
+	env = withoutDelegateTaskDirEnv(env)
+	dir := delegateTaskDir()
+	if fi, err := os.Stat(filepath.Dir(dir)); err != nil || !fi.IsDir() {
+		return env
+	}
+	return append(slices.Clone(env), EnvDelegateTaskDir+"="+dir)
+}
+
+// withoutDelegateTaskDirEnv is env with no task directory named, for a
+// turn whose tool children must not write task files.
+func withoutDelegateTaskDirEnv(env []string) []string {
 	if env == nil {
 		env = os.Environ()
 	}
-	return append(slices.Clone(env), EnvDelegateTaskDir+"="+delegateTaskDir())
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		return strings.HasPrefix(kv, EnvDelegateTaskDir+"=")
+	})
 }
 
 // delegateTaskDir is the directory a text_file may name.
@@ -141,6 +159,11 @@ func expandDelegateCall(call delegateCall, dir string) (lib.DelegateRequest, []e
 	}
 	req.Text = t
 	if call.Tasks != nil {
+		// A batch longer than any reader takes is refused downstream; read
+		// none of its files first.
+		if len(call.Tasks) > lib.DelegateBatchMax {
+			return lib.DelegateRequest{}, nil, fmt.Errorf(refuseBatchTooLong, len(call.Tasks), lib.DelegateBatchMax)
+		}
 		req.Tasks = make([]lib.DelegateTask, 0, len(call.Tasks))
 		for i, e := range call.Tasks {
 			t, err := text(e.Text, e.TextFile)
@@ -182,17 +205,27 @@ func readDelegateTaskFile(dir, path string) (string, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid() {
 		return "", fmt.Errorf(refuseTaskFileKind, name)
 	}
-	// The cap holds on what is read, not on the stat's size, which the
-	// file could outgrow before the read.
-	data, err := io.ReadAll(io.LimitReader(f, lib.DelegateTextCap+1))
+	data, over, err := readTaskText(f)
 	if err != nil {
 		return "", fmt.Errorf(refuseTaskFileOpen, name, err)
 	}
-	if len(data) > lib.DelegateTextCap {
+	if over {
 		return "", fmt.Errorf(refuseTaskFileSize, name, lib.DelegateTextCap)
 	}
 	if !utf8.Valid(data) || strings.ContainsRune(string(data), 0) {
 		return "", fmt.Errorf(refuseTaskFileText, name)
 	}
 	return string(data), nil
+}
+
+// readTaskText reads r up to lib.DelegateTextCap bytes and one more, and
+// reports a longer text as over: the cap holds on what is read, never on a
+// size the file could outgrow, and a file far over it costs one byte past
+// the cap to refuse, not its whole length in memory.
+func readTaskText(r io.Reader) ([]byte, bool, error) {
+	data, err := io.ReadAll(io.LimitReader(r, lib.DelegateTextCap+1))
+	if err != nil {
+		return nil, false, err
+	}
+	return data, len(data) > lib.DelegateTextCap, nil
 }

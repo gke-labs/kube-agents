@@ -5298,10 +5298,13 @@ class A4DelegationAttenuates(unittest.TestCase):
             ("unix.O_NOFOLLOW", "the file is opened following a symlink"),
             ("st.Mode&unix.S_IFMT != unix.S_IFREG", "a file that isn't regular is read"),
             ("int(st.Uid) != os.Geteuid()", "a file the worker doesn't own is read"),
-            ("io.LimitReader(f, lib.DelegateTextCap+1)", "the read is no longer bounded by the delegation cap"),
-            ("len(data) > lib.DelegateTextCap", "a file past the cap is sent cut, not refused"),
+            ("data, over, err := readTaskText(f)", "the file is read some other way than the bounded read"),
+            ("if over {", "a file past the cap is sent cut, not refused"),
         ):
             self.assertIn(part, read, why)
+        bounded = re.sub(r"//[^\n]*", "", h.go_function_body(source, "readTaskText"))
+        self.assertIn("io.ReadAll(io.LimitReader(r, lib.DelegateTextCap+1))", bounded, "the read is no longer bounded by the delegation cap")
+        self.assertIn("len(data) > lib.DelegateTextCap", bounded, "a text past the cap is no longer reported over")
         opened = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_worker_adapter_delegationfiles"), "openPrivateDir"))
         self.assertIn("unix.O_NOFOLLOW", opened, "a task directory component is followed through a symlink")
         self.assertIn("if create && errors.Is(err, unix.ENOENT)", opened, "a reader can create the directory")

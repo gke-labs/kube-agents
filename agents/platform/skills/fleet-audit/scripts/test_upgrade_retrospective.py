@@ -8272,6 +8272,29 @@ class TaskFilesTest(unittest.TestCase):
         self.assertEqual(lines, [])
         self.assertEqual(target_file.read_text(), "keep")
 
+    def test_a_failure_partway_leaves_no_file(self):
+        self.saved_runs(1)
+        self.task_dir.mkdir(mode=0o700, parents=True)
+        (self.task_dir / f"{GEMMA.replace('/', '_')}-00000000.task").write_text("in the way")
+        with mock.patch.object(ur.os, "urandom", return_value=b"\0\0\0\0"):
+            code, lines = self.run_slices(SEEDED, GEMMA)
+        self.assertEqual(code, ur.EXIT_USAGE)
+        self.assertEqual(lines, [])
+        self.assertEqual([p.name for p in self.files()], [f"{GEMMA.replace('/', '_')}-00000000.task"])
+
+    def test_a_directory_another_run_made_first_is_used(self):
+        self.saved_runs(1)
+        real_mkdir = os.mkdir
+
+        def racing_mkdir(name, mode=0o777, *, dir_fd=None):
+            real_mkdir(name, 0o700, dir_fd=dir_fd)
+            raise FileExistsError(name)
+
+        with mock.patch.object(ur.os, "mkdir", racing_mkdir):
+            code, lines = self.run_slices(SEEDED)
+        self.assertEqual(code, 0, self.err.getvalue())
+        self.assertEqual(len(self.files()), 1)
+
     def test_the_worker_decides_the_form_both_ways(self):
         # Skew (#9058): the prompt passes no flag, so an operator of any
         # release works with either worker image. Without the task directory

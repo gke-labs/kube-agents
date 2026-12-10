@@ -1097,12 +1097,14 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 		}
 		env = withDelegateSocketEnv(env, socket)
 	}
+	// The delegate tool reads a text_file from this directory, and a
+	// collector writes task files only when told it (delegatetaskfile.go):
+	// a turn without the tool gets no name, even one the pod's own env
+	// carries, so its collectors print their task text inline.
 	if delegate {
-		// The delegate tool reads a text_file from this directory, and a
-		// collector writes task files only when told it
-		// (delegatetaskfile.go): a turn without the tool gets no name, so
-		// its collectors print their task text inline.
 		env = withDelegateTaskDirEnv(env)
+	} else {
+		env = withoutDelegateTaskDirEnv(env)
 	}
 
 	// A harness that takes its MCP servers in-process gets this turn's in its

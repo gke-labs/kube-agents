@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
 // taskDir is a private task directory for one test, as the collector makes
@@ -277,5 +278,85 @@ func TestTheTaskDirectoryDefaultsAndRespectsEnv(t *testing.T) {
 	t.Setenv(EnvDelegateTaskDir, "/x/y")
 	if got := delegateTaskDir(); got != "/x/y" {
 		t.Errorf("env = %q", got)
+	}
+}
+
+// countingReader is an endless stream of one byte that counts what it gives.
+type countingReader struct{ n int }
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'x'
+	}
+	c.n += len(p)
+	return len(p), nil
+}
+
+// A text past the cap is refused after one byte more than the cap is read,
+// however long the file: the read is bounded, not checked after the fact.
+func TestATaskTextFarOverTheCapIsRefusedWithABoundedRead(t *testing.T) {
+	r := &countingReader{}
+	data, over, err := readTaskText(r)
+	if err != nil || !over {
+		t.Fatalf("an endless text: over=%v err=%v", over, err)
+	}
+	if r.n > lib.DelegateTextCap+1 || len(data) > lib.DelegateTextCap+1 {
+		t.Errorf("read %d bytes of an endless text, want at most %d", r.n, lib.DelegateTextCap+1)
+	}
+	dir := taskDir(t)
+	f, err := os.OpenFile(filepath.Join(dir, "huge.task"), os.O_CREATE|os.O_WRONLY, 0o400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A sparse file of a gibibyte: no disk, and a read of it whole would
+	// show as the test's memory.
+	if err := f.Truncate(1 << 30); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	for _, name := range []string{"big.task", "huge.task"} {
+		if name == "big.task" {
+			writeTask(t, dir, name, strings.Repeat("x", lib.DelegateTextCap+1))
+		}
+		res, got := callTool(t, `{"addressee":"cluster","text_file":"`+filepath.Join(dir, name)+`"}`, nil)
+		if res["isError"] != true || !strings.Contains(resultText(res), "too long") || len(got) != 0 {
+			t.Errorf("%s: want a refusal and nothing forwarded, got %v and %d", name, res, len(got))
+		}
+	}
+}
+
+// A batch longer than any reader takes reads none of its files.
+func TestABatchOverTheMaximumReadsNoFile(t *testing.T) {
+	dir := taskDir(t)
+	path := writeTask(t, dir, "t.task", "a task")
+	entries := make([]string, lib.DelegateBatchMax+1)
+	for i := range entries {
+		entries[i] = `{"addressee":"cluster","text_file":"` + path + `"}`
+	}
+	var buf bytes.Buffer
+	res, got := callTool(t, `{"tasks":[`+strings.Join(entries, ",")+`]}`, slog.New(slog.NewTextHandler(&buf, nil)))
+	if res["isError"] != true || !strings.Contains(resultText(res), "over the most a delegation takes") || len(got) != 0 {
+		t.Fatalf("want the batch refused before any read, got %v and %d", res, len(got))
+	}
+	if strings.Contains(buf.String(), "read from its file") {
+		t.Errorf("a file was read for a refused batch: %q", buf.String())
+	}
+}
+
+// The reader and the writer get the directory from one call: the delegate
+// server's env names what a delegating turn's tool children are told, and a
+// pod with no place for the directory tells its tool children nothing.
+func TestTheDelegateServerAndTheToolChildrenAgreeOnTheTaskDirectory(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv(EnvDelegateTaskDir, filepath.Join(base, "delegate-tasks"))
+	tmpl := &persona.MCPServer{Name: "a2a", Command: "x"}
+	s := turnDelegateServer(tmpl, true, "/run/t.sock", &lib.Envelope{})
+	env := withDelegateTaskDirEnv([]string{"PATH=/bin"})
+	if want := EnvDelegateTaskDir + "=" + s.Env[EnvDelegateTaskDir]; s.Env[EnvDelegateTaskDir] == "" || env[len(env)-1] != want {
+		t.Fatalf("the server reads %q, the tool children are told %v", s.Env[EnvDelegateTaskDir], env)
+	}
+	t.Setenv(EnvDelegateTaskDir, filepath.Join(base, "absent", "delegate-tasks"))
+	if env := withDelegateTaskDirEnv([]string{"PATH=/bin"}); len(env) != 1 {
+		t.Errorf("a directory with no parent was named to the tool children: %v", env)
 	}
 }
