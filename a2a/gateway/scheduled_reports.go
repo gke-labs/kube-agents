@@ -670,6 +670,10 @@ func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID stri
 // Cause.
 type scheduledRunView struct {
 	Status, Reason, Cause string
+	// Undecided is a record a try wrote before it read the store: posting,
+	// no attempt made and no post started, as a try that went back for
+	// want of time leaves it. Its Cause is not yet the run's.
+	Undecided bool
 }
 
 // scheduledReportView is the run's scheduledRunView, nil when no record
@@ -688,7 +692,8 @@ func (g *Gateway) scheduledReportView(ctx context.Context, jobKey, taskID string
 		// redelivery would record. The stored record is left as it is.
 		return &scheduledRunView{Status: scheduledPostUnknown, Reason: lib.ScheduleReportOutcomeLost, Cause: r.Cause}, nil
 	}
-	return &scheduledRunView{Status: r.Status, Reason: r.replyReason(), Cause: r.Cause}, nil
+	undecided := r.Status == scheduledPosting && r.Attempts == 0 && r.PostStartedAt.IsZero()
+	return &scheduledRunView{Status: r.Status, Reason: r.replyReason(), Cause: r.Cause, Undecided: undecided}, nil
 }
 
 // replyReason is the reason token a status reply carries for the record:

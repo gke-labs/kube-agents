@@ -736,8 +736,14 @@ func (g *Gateway) handleTriggerStatus(ctx context.Context, subject string, data 
 		return lib.TriggerStatusReply{Found: true, State: lib.StateSubmitted}
 	}
 	reply := lib.TriggerStatusReply{Found: true, State: task.State, Terminal: task.Final}
-	// A completed run has no reason to record: only a run that ended
-	// otherwise (failed, rejected, canceled) carries one.
+	if task.Final && !endedAt.IsZero() {
+		// When the stream stored the terminal, so the run's completion time
+		// is its end and not when the operator asked.
+		reply.EndedAt = endedAt.UTC().Format(time.RFC3339Nano)
+	}
+	// A completed run's task has no reason to record: only a run that ended
+	// otherwise (failed, rejected, canceled) carries one. The run's record
+	// can still fail a completed run below (scheduledCauseNoStoredReport).
 	if task.Final && task.State != lib.StateCompleted && task.FinalMessage != nil {
 		reply.Reason = runReasonToken(joinTextParts(task.FinalMessage.Parts))
 	}
@@ -751,6 +757,19 @@ func (g *Gateway) handleTriggerStatus(ctx context.Context, subject string, data 
 	if err != nil {
 		g.log.Warn("scheduled report status unreadable; the status reply omits it", "taskId", q.TaskID, "err", err)
 	}
+	expects := task.State == lib.StateCompleted && g.expectsStoredReport(rec, *ref)
+	if expects && (view == nil || view.Undecided) && g.triggerStatusHolds(endedAt) {
+		// The operator settles a run's outcome on the first terminal
+		// answer, and the relay's handling of the same terminal, which can
+		// come later, decides whether the record fails it: a record not
+		// yet written, or one a try wrote before it read the store (it
+		// went back untried with no time left), has not decided. So a run
+		// whose schedule stores its report answers not yet terminal until
+		// its record has decided, for triggerStatusHoldMax from the
+		// terminal at most; past that it answers as any run does, so a
+		// record that never decides still settles the run.
+		return lib.TriggerStatusReply{Found: true, State: lib.StateWorking}
+	}
 	if view != nil {
 		reply.Delivery, reply.DeliveryReason = view.Status, view.Reason
 		if task.State == lib.StateCompleted && view.Cause != "" {
@@ -760,27 +779,19 @@ func (g *Gateway) handleTriggerStatus(ctx context.Context, subject string, data 
 		}
 		return reply
 	}
-	if task.State == lib.StateCompleted && g.expectsStoredReport(rec, *ref) && g.triggerStatusHolds(endedAt) {
-		// The operator settles a run's outcome on the first terminal
-		// answer, and the record that may fail this one is written by the
-		// relay's handling of the same terminal, which can come after. So
-		// a run whose schedule stores its report answers not yet terminal
-		// until the record exists, for triggerStatusHoldMax from the
-		// terminal at most; past that it answers as any run does, so a
-		// record that is never written still settles the run, completed.
-		return lib.TriggerStatusReply{Found: true, State: lib.StateWorking}
-	}
 	return reply
 }
 
 // triggerStatusHoldMax bounds how long after a run's terminal its status
-// reply holds back the terminal for want of the run's record
-// (handleTriggerStatus). It is the status reader's own staleness bound
-// (scheduledStatusStale), well inside the operator's grace past a run's
-// deadline before it calls the run lost (agentScheduleLostGrace, five
-// minutes): a run's terminal comes by its deadline, so the hold never
-// turns one lost.
-const triggerStatusHoldMax = scheduledStatusStale
+// reply holds back the terminal for want of a decided record
+// (handleTriggerStatus). It covers the relay's record retries
+// (scheduledRecordAttempts, scheduledPostRetryDelay apart) and a try that
+// went back for want of time, and stays inside the operator's grace past a
+// run's deadline before it calls the run lost (agentScheduleLostGrace, five
+// minutes) with two minutes to spare: a run's terminal comes by its
+// deadline, so the hold never turns one lost. A record that decides later
+// than this still records its cause, but the run has settled completed.
+const triggerStatusHoldMax = 3 * time.Minute
 
 // triggerStatusHolds reports whether a terminal the stream stored at endedAt
 // is recent enough to hold back. A zero endedAt (none read) never holds.

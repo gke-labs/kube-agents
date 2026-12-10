@@ -220,6 +220,11 @@ func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []an
 	}
 	if why := g.envelopeMismatch(env, ref); why != "" {
 		g.log.Info("scheduled report: stored report is not this run's; posting the run's result", append(logArgs, "why", why)...)
+		if strings.HasSuffix(why, shadowNoScheduleWatch) {
+			// The gateway can't tell whether a shadow envelope is this
+			// canary's without a synced watch: not known absent.
+			return nil, ""
+		}
 		return nil, why
 	}
 	out := &storedReport{Text: env.Report.Text, Silent: env.Report.Silent}
@@ -235,6 +240,11 @@ func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []an
 	}
 	return out, ""
 }
+
+// shadowNoScheduleWatch is shadowCanaryMismatch's refusal when no synced
+// schedule watch can check a canary: a refusal for want of knowing, which
+// storedReportFor never reports as a miss.
+const shadowNoScheduleWatch = "a shadow envelope with no schedule watch to check its canary"
 
 // reportStoreNoneMiss is storedReportFor's miss when the store holds no
 // envelope at all for the run's stream.
@@ -289,7 +299,7 @@ func (g *Gateway) shadowCanaryMismatch(env *reportEnvelope, ref TaskRef) string 
 		return "a shadow envelope whose stream is not its audit's canary"
 	}
 	if g.schedules == nil || !g.schedules.synced() {
-		return "a shadow envelope with no schedule watch to check its canary"
+		return shadowNoScheduleWatch
 	}
 	sched, ok := g.schedules.get(ref.TriggerStream)
 	if !ok {

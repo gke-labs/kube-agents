@@ -196,8 +196,13 @@ func TestALaterTryThatFindsTheReportDropsTheCause(t *testing.T) {
 // schedule stores no report is never held.
 func TestTheStatusHoldsTheTerminalUntilTheRecordAndNeverPastItsBound(t *testing.T) {
 	t.Parallel()
-	if triggerStatusHoldMax >= 5*time.Minute {
-		t.Fatalf("the hold %v is not inside the operator's five-minute lost grace", triggerStatusHoldMax)
+	// Inside the operator's five-minute lost grace with a minute to spare at
+	// least, and past the relay's record retries.
+	if triggerStatusHoldMax > 4*time.Minute {
+		t.Fatalf("the hold %v is not well inside the operator's five-minute lost grace", triggerStatusHoldMax)
+	}
+	if triggerStatusHoldMax < time.Duration(scheduledRecordAttempts-1)*scheduledPostRetryDelay+scheduledStatusStale {
+		t.Fatalf("the hold %v ends before the relay's record retries", triggerStatusHoldMax)
 	}
 	for name, annotated := range map[string]bool{"stores its report": true, "stores none": false} {
 		t.Run(name, func(t *testing.T) {
@@ -341,6 +346,85 @@ func TestTheNoStoredReportCauseFitsTheOperatorsReasonPattern(t *testing.T) {
 	for _, want := range []string{`"` + agentScheduleStoredReportAnnotation + `"`, `"` + agentScheduleStoredReportRequired + `"`} {
 		if !strings.Contains(string(op), want) {
 			t.Errorf("the operator's built-in renderer does not name %s", want)
+		}
+	}
+}
+
+// TestTheStatusHoldsAnUndecidedRecord: a record a try wrote before it read
+// the store (it went back for want of time: posting, no attempt, no post
+// started) has not decided the run, so the status holds as for no record;
+// once a later try decides, the status answers from it.
+func TestTheStatusHoldsAnUndecidedRecord(t *testing.T) {
+	t.Parallel()
+	tr := startTriggerRig(t, nil)
+	tr.g.schedules = settledSource(storedReportSchedule())
+	tr.g.reportStore = &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return nil, errReportStoreMissing }}
+	s := goodScheduleSubmit()
+	taskID := runScheduled(t, tr, s, "Two findings.", nil)
+	waitForScheduledReport(t, tr.rig, "compliance-audit", taskID, "the record", func(*ScheduledReport) bool { return true })
+	ctx := context.Background()
+	kv, err := tr.client.KV(ctx, lib.ScheduledReportsBucket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := scheduledReportKey("compliance-audit", taskID)
+	put := func(mutate func(*ScheduledReport)) {
+		t.Helper()
+		r, rev, err := getScheduledReport(ctx, kv, key)
+		if err != nil || r == nil {
+			t.Fatalf("record: %+v, %v", r, err)
+		}
+		mutate(r)
+		if _, err := putScheduledReport(ctx, kv, key, *r, rev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(func(r *ScheduledReport) {
+		r.Status, r.Attempts, r.PostStartedAt, r.Cause = scheduledPosting, 0, time.Time{}, ""
+	})
+	if got := tr.status(t, s, taskID); got.Terminal || got.State != lib.StateWorking {
+		t.Fatalf("status of an undecided record = %+v, want not yet terminal", got)
+	}
+	put(func(r *ScheduledReport) { r.Status, r.Cause = scheduledStoredNoHome, scheduledCauseNoStoredReport })
+	if got := tr.status(t, s, taskID); !got.Terminal || got.State != lib.StateFailed || got.Reason != scheduledCauseNoStoredReport {
+		t.Fatalf("status of a decided record = %+v, want terminal, failed, %s", got, scheduledCauseNoStoredReport)
+	}
+}
+
+// TestATerminalStatusCarriesWhenTheRunEnded: the reply names when the
+// stream stored the terminal, so the run's completion time is its end, not
+// when the operator asked (a held run is asked later).
+func TestATerminalStatusCarriesWhenTheRunEnded(t *testing.T) {
+	t.Parallel()
+	tr := startTriggerRig(t, nil)
+	s := goodScheduleSubmit()
+	before := time.Now().Add(-time.Second)
+	taskID := runScheduled(t, tr, s, "Two findings.", nil)
+	var got lib.TriggerStatusReply
+	waitFor(t, "the terminal in the status", func() bool {
+		got = tr.status(t, s, taskID)
+		return got.Terminal
+	})
+	at, err := time.Parse(time.RFC3339Nano, got.EndedAt)
+	if err != nil || at.Before(before) || at.After(time.Now().Add(time.Second)) {
+		t.Fatalf("endedAt = %q (%v), want the terminal's time", got.EndedAt, err)
+	}
+}
+
+// TestACanaryEnvelopeNoWatchCanCheckIsNoMiss: a shadow envelope the gateway
+// can't check for want of a synced schedule watch is not this run's report,
+// and not a known absence either.
+func TestACanaryEnvelopeNoWatchCanCheckIsNoMiss(t *testing.T) {
+	t.Parallel()
+	unsynced := canaryWatch(canaryScheduleView())
+	unsynced.isSynced = false
+	env := shadowEnvelope(t, reportStoreWriterSchedule+canaryStream+":"+goodRunTask, "compliance-audit", true, canaryStream, "Canary: clean.")
+	for name, src := range map[string]scheduleSource{"no watch": nil, "unsynced": unsynced} {
+		g := &Gateway{reportStore: &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return env, nil }}, schedules: src,
+			scheduleClock: time.Now, log: slog.New(slog.DiscardHandler)}
+		ref := TaskRef{TriggerOrigin: lib.TriggerOriginBuiltin, TriggerStream: canaryStream, ID: goodRunTask}
+		if got, miss := g.storedReportFor(context.Background(), ref, nil); got != nil || miss != "" {
+			t.Errorf("%s: report %+v, miss %q; want neither", name, got, miss)
 		}
 	}
 }
