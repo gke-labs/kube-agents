@@ -66,6 +66,10 @@ readonly KUBE_AGENTS_RELEASE_BUNDLE_MARKER=".release-bundle"
 readonly KUBE_AGENTS_VALUES_SCHEMA="charts/kube-agents/values.schema.json"
 readonly SIZING_PROFILE_SCHEMA_JQ='.properties.platformAgent.properties.deployment.properties.sizingProfile != null'
 readonly RETAG_SIZING_PROFILE_JQ='.platformAgent.deployment.sizingProfile // ""'
+# The once-only notice for an install.env that records request redaction off
+# (#8467), and the file beside install.env that records it was given.
+readonly REDACTION_DEFAULT_NOTICE_ID="redaction-on-by-default-8467"
+readonly INSTALL_NOTICES_FILE_NAME=".install-notices"
 readonly PLATFORM_AGENT_SIZING_PROFILE_DEFAULT="auto"
 readonly UPGRADE_PLATFORM_AGENT_CRD_NAME="platformagents.kubeagents.x-k8s.io"
 readonly UPGRADE_CRD_SIZING_PROFILE_JQ='[.spec.versions[]? | select(.storage == true or .served == true) | .schema.openAPIV3Schema.properties.spec.properties.deployment.properties.sizingProfile] | map(select(. != null)) | length > 0'
@@ -1978,8 +1982,6 @@ acquire_upgrade_sources() {
 # install.env, not a key in it: install.env is the install's configuration,
 # and this is a record of what was said, not a setting. A preview says it
 # without recording it, so the real run says it too.
-REDACTION_DEFAULT_NOTICE_ID="redaction-on-by-default-8467"
-INSTALL_NOTICES_FILE_NAME=".install-notices"
 # Whether the loaded install.env records LITELLM_REDACTION_ENABLED as a
 # spelling of off: what the tfvars generator would render as enabled = false.
 # A misspelling is not off; the generator refuses it.
@@ -1989,6 +1991,15 @@ install_env_records_redaction_off() {
   [ -n "${LITELLM_REDACTION_ENABLED:-}" ] || return 1
   is_bool_spelling "$LITELLM_REDACTION_ENABLED" || return 1
   ! is_truthy "$LITELLM_REDACTION_ENABLED"
+}
+
+# retag_keeps_redaction_off <install.env> <release values JSON>: a chart-only
+# retag sets litellm.redaction.enabled=false only when install.env records it
+# off and the release's own values don't set it (#8467). Values that don't
+# parse count as not setting it, so the recorded off still applies.
+retag_keeps_redaction_off() {
+  install_env_records_redaction_off "$1" || return 1
+  ! jq -e '(.litellm.redaction | type) == "object" and (.litellm.redaction | has("enabled"))' <<<"$2" >/dev/null 2>&1
 }
 
 notice_recorded_redaction_off() {
@@ -2424,8 +2435,10 @@ main() {
     # Request redaction is on by default since #8467, and a release rendered
     # before it carries no litellm.redaction key when it was off, so a retag
     # over the new chart would turn it on. An install.env that records it off
-    # keeps it off here, as --upgrade-mode=full renders it.
-    if install_env_records_redaction_off "${install_env_file:-}"; then
+    # keeps it off here, unless the release's own values set it (an
+    # extra_helm_values or a Helm change turned it on): those are re-applied
+    # above and win, as they do in --upgrade-mode=full.
+    if retag_keeps_redaction_off "${install_env_file:-}" "$RETAG_VALUES_JSON"; then
       set_args+=(--set "litellm.redaction.enabled=false")
     fi
     printf '%s\n' "$RETAG_VALUES_JSON" | helm upgrade "$KUBE_AGENTS_HELM_RELEASE" "${repo_dir}/charts/kube-agents" \

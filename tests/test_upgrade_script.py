@@ -1323,14 +1323,50 @@ if install_env_records_redaction_off {shlex.quote(str(env_file))}; then echo OFF
             with self.subTest(recorded=recorded):
                 self.assertEqual(self._records_off(recorded), "NOT_OFF")
 
-    def test_the_retag_sets_redaction_off_when_install_env_records_it_off(self):
+    def test_the_retag_asks_retag_keeps_redaction_off_before_setting_it_off(self):
         text = _UPGRADE_SH.read_text()
         start = text.index("  helm_retag() {")
         retag = text[start : text.index("\n  }\n", start)]
         self.assertIn(
-            'if install_env_records_redaction_off "${install_env_file:-}"; then\n      set_args+=(--set "litellm.redaction.enabled=false")',
+            'if retag_keeps_redaction_off "${install_env_file:-}" "$RETAG_VALUES_JSON"; then\n      set_args+=(--set "litellm.redaction.enabled=false")',
             retag,
         )
+
+    def _keeps_off(self, recorded, values_json):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pathlib.Path(tmp) / "install.env"
+            env_file.write_text(recorded)
+            script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+if retag_keeps_redaction_off {shlex.quote(str(env_file))} {shlex.quote(values_json)}; then echo KEEP-OFF; else echo LEAVE; fi
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return proc.stdout.strip().splitlines()[-1]
+
+    def test_the_release_s_own_redaction_value_wins_over_the_recorded_off(self):
+        # A release whose values set it (an extra_helm_values or a Helm change
+        # turned it on, or set it off) keeps that value; only a release that
+        # records nothing gets the recorded off (#8467).
+        off = "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=false\n"
+        for values, want in (
+            ("{}", "KEEP-OFF"),
+            ('{"litellm": {"model": "x"}}', "KEEP-OFF"),
+            ('{"litellm": {"redaction": {"ip": {"action": "mask"}}}}', "KEEP-OFF"),
+            ('{"litellm": {"redaction": {"enabled": true}}}', "LEAVE"),
+            ('{"litellm": {"redaction": {"enabled": false}}}', "LEAVE"),
+            ("not json", "KEEP-OFF"),
+        ):
+            with self.subTest(values=values):
+                self.assertEqual(want, self._keeps_off(off, values))
+
+    def test_nothing_is_set_where_install_env_does_not_record_it_off(self):
+        for recorded in ("PROJECT_ID=p\n", "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=true\n", "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=\n"):
+            with self.subTest(recorded=recorded):
+                self.assertEqual("LEAVE", self._keeps_off(recorded, "{}"))
 
 
 class RecordedPluginImageTagKeysTest(unittest.TestCase):
