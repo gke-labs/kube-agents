@@ -21,12 +21,16 @@ For a read of a `ContainerCluster` or `ContainerNodePool`, at any version:
 
 - Each value under `spec.nodeConfig.metadata` becomes `[REDACTED]`.  Every key stays, so an
   agent can still see which keys are set.
-- Every annotation value becomes `[REDACTED]`, except under Config Connector's own
-  `cnrm.cloud.google.com/` prefix, and every annotation key stays.  Any annotation can hold a
-  copy of the object, eg `kubectl.kubernetes.io/last-applied-configuration` or another deploy
-  tool's record of what it applied, and in a form (escaped, YAML, renamed fields) no check can be
-  sure to spot.  Config Connector's own annotations are short settings it reads, like the project
-  and the deletion policy.
+- Every annotation value becomes `[REDACTED]`, and every annotation key stays, except for the
+  Config Connector settings listed below.  Any annotation can hold a copy of the object, eg
+  `kubectl.kubernetes.io/last-applied-configuration`, another deploy tool's record of what it
+  applied, or Config Connector's own `cnrm.cloud.google.com/mutable-but-unreadable-fields`.  The
+  copy can be in a form (escaped, YAML, renamed fields) no check can be sure to spot, so the rule
+  doesn't try.
+- The kept settings are short identifiers or keywords Config Connector reads, under
+  `cnrm.cloud.google.com/`: `project-id`, `folder-id`, `organization-id`, `deletion-policy`,
+  `state-into-spec`, `management-conflict-prevention-policy`, `reconcile-interval-in-seconds` and
+  `remove-default-node-pool`.  Nothing else under that prefix is kept.
 - An object that had something redacted gets
   `kubeagents.x-k8s.io/redacted: "true (node metadata values are redacted by kube-proxy)"`, the
   same annotation key the Secret redaction uses.

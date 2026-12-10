@@ -6537,11 +6537,19 @@ Mutation(
     Mutation(
         "A3-kcc-annotation-values-kept",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
-        ("\t\tif !strings.HasPrefix(key, kccAnnotationPrefix) {\n",
+        ("\t\tif !kccSettingAnnotations.Has(key) {\n",
          "\t\tif false {\n"),
         "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
         "keep every annotation value, so last-applied-configuration returns "
         "the node metadata the spec no longer shows",
+    ),
+    Mutation(
+        "A3-kcc-whole-cnrm-prefix-kept",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ('\t"cnrm.cloud.google.com/project-id",\n',
+         '\t"cnrm.cloud.google.com/project-id",\n\t"cnrm.cloud.google.com/mutable-but-unreadable-fields",\n'),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "keep one more Config Connector annotation, one that holds spec values",
     ),
     Mutation(
         "A3-kcc-other-kind-passed",

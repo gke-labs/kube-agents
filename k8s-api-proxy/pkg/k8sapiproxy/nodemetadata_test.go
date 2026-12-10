@@ -88,11 +88,12 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 		}
 	})
 
-	t.Run("an annotation outside Config Connector's own keeps its key and loses its value", func(t *testing.T) {
+	t.Run("an annotation but a Config Connector setting keeps its key and loses its value", func(t *testing.T) {
 		pool := `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerNodePool",
 			"metadata":{"name":"np","annotations":{
 				"example.com/escaped":"{\"k\":\"planted-node-metadata-value\\n\"}",
 				"example.com/node-config":"node_config:\n  metadata:\n    k: planted-node-metadata-value\n",
+				"cnrm.cloud.google.com/mutable-but-unreadable-fields":"{\"spec\":{\"nodeConfig\":{\"metadata\":{\"k\":\"planted-node-metadata-value\"}}}}",
 				"cnrm.cloud.google.com/deletion-policy":"abandon"}},
 			"spec":{"nodeConfig":{"metadata":{"k":"planted-node-metadata-value"}}}}`
 		obj, err := redactedNodeMetadataJSON(t, pool)
@@ -100,7 +101,7 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 			t.Fatal(err)
 		}
 		annotations := obj[fieldMetadata].(map[string]any)[fieldAnnotations].(map[string]any)
-		for _, key := range []string{"example.com/escaped", "example.com/node-config"} {
+		for _, key := range []string{"example.com/escaped", "example.com/node-config", "cnrm.cloud.google.com/mutable-but-unreadable-fields"} {
 			if annotations[key] != redactedNodeMetadataValue {
 				t.Errorf("%s = %v", key, annotations[key])
 			}

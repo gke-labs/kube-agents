@@ -474,7 +474,7 @@ When `Config.RedactSecrets` is enabled (the default) and `RequestInfo` matches c
 
 ### 7a. Config Connector node metadata (`pkg/k8sapiproxy/nodemetadata.go`)
 
-Under the same switch, reads of Config Connector `ContainerCluster` and `ContainerNodePool` objects (`container.cnrm.cloud.google.com`) come back with each `spec.nodeConfig.metadata` value replaced and its keys kept, and with every annotation value outside Config Connector's own `cnrm.cloud.google.com/` prefix replaced too. Update and patch on them are refused (`node_metadata_write_blocked`). The request is rewritten to plain JSON with no content encoding, and a reply the proxy can't read is refused with `502 Bad Gateway`. The rule, and the other read paths that apply it, are in [Config Connector node metadata](config-connector-node-metadata.md).
+Under the same switch, reads of Config Connector `ContainerCluster` and `ContainerNodePool` objects (`container.cnrm.cloud.google.com`) come back with each `spec.nodeConfig.metadata` value replaced and its keys kept, and with every annotation value replaced too, except a short list of Config Connector settings such as `cnrm.cloud.google.com/project-id`. Update and patch on them are refused (`node_metadata_write_blocked`). The request is rewritten to plain JSON with no content encoding, and a reply the proxy can't read is refused with `502 Bad Gateway`. The rule, and the other read paths that apply it, are in [Config Connector node metadata](config-connector-node-metadata.md).
 
 ### 8. Header sanitization and streaming (`pkg/k8sapiproxy/headers.go`)
 

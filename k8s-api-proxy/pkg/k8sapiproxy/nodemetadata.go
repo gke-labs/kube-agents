@@ -6,14 +6,15 @@ import (
 	"net/http"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/endpoints/request"
 )
 
 // Config Connector's GKE cluster and node pool objects carry the node metadata a customer sets
 // on the cluster's nodes, at spec.nodeConfig.metadata, a map of string to string. With
 // Policy.RedactSecrets, a read of either kind comes back with each of those values replaced by
-// redactedNodeMetadataValue and every key kept, and so are the values of its annotations outside
-// Config Connector's own. The rule is written once, in
+// redactedNodeMetadataValue and every key kept, and so are the values of its annotations but a
+// short list of Config Connector settings. The rule is written once, in
 // docs/designs/config-connector-node-metadata.md, and the broker's MCP relay cites it.
 const (
 	kccContainerGroup     = "container.cnrm.cloud.google.com"
@@ -21,7 +22,6 @@ const (
 	kccNodePoolsResource  = "containernodepools"
 	kindContainerCluster  = "ContainerCluster"
 	kindContainerNodePool = "ContainerNodePool"
-	kccAnnotationPrefix   = "cnrm.cloud.google.com/"
 	listKindSuffix        = "List"
 
 	fieldSpec       = "spec"
@@ -115,18 +115,31 @@ func redactKCCObject(obj map[string]any) error {
 	return nil
 }
 
-// redactAnnotations replaces the value of every annotation outside Config Connector's own
-// prefix, keeping its key. Any annotation can hold a copy of the object, in a form no check
-// can be sure to spot (kubectl's last-applied-configuration, another deploy tool's record, a
-// value escaped or encoded), and the response may carry no spec to compare it with. Config
-// Connector's own annotations are settings it reads, such as the project and deletion policy.
-// It reports whether it replaced any.
+// kccSettingAnnotations are the Config Connector annotations whose values a read keeps: settings
+// Config Connector reads, each a short identifier or keyword. Others under its prefix aren't
+// kept; mutable-but-unreadable-fields, for one, holds spec values.
+var kccSettingAnnotations = sets.New(
+	"cnrm.cloud.google.com/project-id",
+	"cnrm.cloud.google.com/folder-id",
+	"cnrm.cloud.google.com/organization-id",
+	"cnrm.cloud.google.com/deletion-policy",
+	"cnrm.cloud.google.com/state-into-spec",
+	"cnrm.cloud.google.com/management-conflict-prevention-policy",
+	"cnrm.cloud.google.com/reconcile-interval-in-seconds",
+	"cnrm.cloud.google.com/remove-default-node-pool",
+)
+
+// redactAnnotations replaces the value of every annotation but kccSettingAnnotations, keeping
+// its key. Any annotation can hold a copy of the object, in a form no check can be sure to spot
+// (kubectl's last-applied-configuration, another deploy tool's record, a value escaped or
+// encoded), and the response may carry no spec to compare it with. It reports whether it
+// replaced any.
 func redactAnnotations(obj map[string]any) bool {
 	meta, _ := obj[fieldMetadata].(map[string]any)
 	annotations, _ := meta[fieldAnnotations].(map[string]any)
 	redacted := false
 	for key := range annotations {
-		if !strings.HasPrefix(key, kccAnnotationPrefix) {
+		if !kccSettingAnnotations.Has(key) {
 			annotations[key] = redactedNodeMetadataValue
 			redacted = true
 		}

@@ -6338,13 +6338,24 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
             "\t\t(info.Resource == kccClustersResource || info.Resource == kccNodePoolsResource)\n",
             h.go_function_body(source, "isKCCNodeMetadataResource"),
         )
-        self.assertIn('kccAnnotationPrefix   = "cnrm.cloud.google.com/"', source)
+        # The annotation values a read keeps: Config Connector's settings, by exact key.
+        kept = re.search(r"var kccSettingAnnotations = sets\.New\(\n(.*?)\n\)\n", source, re.S)
+        self.assertIsNotNone(kept)
+        assert kept is not None
+        self.assertEqual(
+            sorted(re.findall(r'^\t"([^"]+)",$', kept.group(1), re.M)),
+            sorted("cnrm.cloud.google.com/" + key for key in (
+                "project-id", "folder-id", "organization-id", "deletion-policy", "state-into-spec",
+                "management-conflict-prevention-policy", "reconcile-interval-in-seconds",
+                "remove-default-node-pool",
+            )),
+        )
         redact = h.go_function_body(source, "redactKCCObject")
         self.assertIn("redacted := redactAnnotations(obj)\n", redact)
         self.assertRegex(redact, r"\t+for key := range metadata \{\n\t+metadata\[key\] = redactedNodeMetadataValue\n")
         self.assertIn(
             "\tfor key := range annotations {\n"
-            "\t\tif !strings.HasPrefix(key, kccAnnotationPrefix) {\n"
+            "\t\tif !kccSettingAnnotations.Has(key) {\n"
             "\t\t\tannotations[key] = redactedNodeMetadataValue\n",
             h.go_function_body(source, "redactAnnotations"),
         )
