@@ -5,6 +5,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import replay_records as R
 from test_run_attribution import World, created, front, worker
@@ -124,6 +125,35 @@ class ReplayRecordsTest(unittest.TestCase):
         self.annotate()
         for rep in (1, 2):
             self.assertEqual(self.counts("case-a", rep), {"replay_counts_absent": "no_line_matched_this_run"})
+
+    def test_a_recording_nightlys_opening_with_no_card_counts_toward_its_conversations_run(self):
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.line(front(), "fp-open", mode="record", prompt_tokens=30)
+        self.line(front({"role": "assistant", "content": "A"}, *created("t_00000001")), "fp-cont",
+                  mode="record", prompt_tokens=70)
+        self.annotate()
+        self.assertEqual(self.counts("case-a", 1), {
+            "replay_served_prompt_tokens": 0, "replay_live_prompt_tokens": 100,
+            "replay_served_requests": 0, "replay_requests": 2})
+
+    def test_a_record_that_cannot_take_a_temp_file_does_not_stop_the_others(self):
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.run_with_record("case-b", 1, ["t_00000002"])
+        self.conversation("t_00000001", (True, False))
+        self.conversation("t_00000002", (False, False))
+        real = tempfile.mkstemp
+        calls = []
+
+        def first_fails(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("no space left on device")
+            return real(*args, **kwargs)
+
+        with mock.patch.object(R.tempfile, "mkstemp", side_effect=first_fails):
+            self.annotate()
+        written = [case for case in ("case-a", "case-b") if "replay_requests" in self.record(case, 1)]
+        self.assertEqual(len(written), 1, "the write after the failed one still lands")
 
     def test_a_run_no_line_matched_has_its_counts_absent_with_the_reason(self):
         self.run_with_record("case-a", 1, ["t_00000001"])

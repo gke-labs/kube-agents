@@ -56,6 +56,7 @@ from typing import Any, Dict, Iterable, List, Optional
 import analyze_replay
 import publish_cache as P
 import run_attribution as RA
+import schema as F
 
 FIELD_SERVED_PROMPT_TOKENS = "replay_served_prompt_tokens"
 FIELD_LIVE_PROMPT_TOKENS = "replay_live_prompt_tokens"
@@ -82,6 +83,11 @@ STAT_COUNTED = "counted"
 STAT_ABSENT = "absent"
 STAT_WRITTEN = "written"
 TMP_SUFFIX = ".tmp"
+# The proxy modes whose lines join conversations for the fallback in `join`.
+# lane_report.py groups replay lines only; the run records group a recording
+# nightly's lines too, which analyze_replay.load would drop.
+LANE_MODES = (F.MODE_REPLAY,)
+RECORD_MODES = (F.MODE_RECORD, F.MODE_REPLAY)
 JSON_INDENT = 2
 TEXT_ENCODING = "utf-8"
 
@@ -113,8 +119,29 @@ def line_run(attribution: RA.Attribution, line: RA.Line, by_tag: bool) -> Option
     return tagged
 
 
-def join(keep_dir: str, runs: List[RA.Run], by_tag: bool = False) -> Join:
-    """Match the kept lines to `runs` and count each run's requests and prompt tokens, served or not."""
+def load_lines(paths: Iterable[str], modes: Iterable[str]) -> List[analyze_replay.Line]:
+    """analyze_replay.load's request lines, for every mode in `modes` rather than replay alone."""
+    wanted = set(modes)
+    lines = []
+    for path in paths:
+        with open(path, encoding=TEXT_ENCODING) as handle:
+            for raw in handle:
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    continue
+                if (isinstance(entry, dict) and entry.get(F.EVENT) == F.REQUEST_EVENT
+                        and entry.get(F.MODE) in wanted):
+                    lines.append(analyze_replay.Line.from_entry(entry))
+    lines.sort(key=lambda line: line.ts)
+    return lines
+
+
+def join(keep_dir: str, runs: List[RA.Run], by_tag: bool = False, modes: Iterable[str] = LANE_MODES) -> Join:
+    """Match the kept lines to `runs` and count each run's requests and prompt tokens, served or not.
+
+    Conversations for the fallback are grouped from the lines of `modes`.
+    """
     paths = segments(keep_dir)
     logs = RA.load_logs(paths)
     attribution = RA.Attribution(logs, RA.Store(keep_dir), runs, final=True)
@@ -122,7 +149,7 @@ def join(keep_dir: str, runs: List[RA.Run], by_tag: bool = False) -> Join:
     # lines name (a front door's opening names no card; its continuation does).
     # These are counts for the report, never a decision to publish anything.
     own = {line.request_id: line_run(attribution, line, by_tag) for line in logs.lines}
-    lines = analyze_replay.load(paths)
+    lines = load_lines(paths, modes)
     convs = analyze_replay.conversations([l for l in lines if not l.lost])
     run_of: Dict[str, Optional[str]] = dict(own)
     for conv in convs:
@@ -182,17 +209,19 @@ def write_fields(path: str, fields: Dict[str, Any]) -> bool:
     for name in RECORD_FIELDS:
         record.pop(name, None)
     record.update(fields)
-    handle, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or os.curdir, suffix=TMP_SUFFIX)
+    tmp = None
     try:
+        handle, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or os.curdir, suffix=TMP_SUFFIX)
         with os.fdopen(handle, "w", encoding=TEXT_ENCODING) as out:
             json.dump(data, out, indent=JSON_INDENT)
         shutil.copymode(path, tmp)
         os.replace(tmp, path)
     except OSError:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         return False
     return True
 
@@ -216,7 +245,7 @@ def annotate(keep_dir: str, verdicts_dir: str, copy_dirs: Iterable[str] = (),
     """
     copy_dirs = list(copy_dirs)
     runs = RA.load_runs(verdicts_dir)
-    joined = None if absent_reason else join(keep_dir, runs, by_tag=True)
+    joined = None if absent_reason else join(keep_dir, runs, by_tag=True, modes=RECORD_MODES)
     stats = {STAT_RUNS: len(runs), STAT_COUNTED: 0, STAT_ABSENT: 0, STAT_WRITTEN: 0}
     for run in runs:
         fields = {FIELD_ABSENT: absent_reason} if joined is None else run_fields(joined, run)
