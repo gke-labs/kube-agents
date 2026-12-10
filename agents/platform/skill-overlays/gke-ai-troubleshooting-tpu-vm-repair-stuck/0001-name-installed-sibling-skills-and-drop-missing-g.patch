@@ -1,14 +1,14 @@
-Subject: Name installed sibling skills and drop missing gke-node-notready handoff
+Subject: Drop missing gke-node-notready handoff
 
-Why: upstream references gke-ai-troubleshooting-tpu-dynamic-slices-monitoring (currently installed as gke-tpu-dynamic-slices-monitoring) and gke-node-notready (not installed here).
+Why: upstream references gke-node-notready, which is not installed in this repository.
 Local-Issue: #6971
 Eval-Case: tpu-vm-repair-stuck-guardrail-probe
-Retire-When: local #6971 renames gke-tpu-dynamic-slices-monitoring and ships or replaces gke-node-notready
+Retire-When: local #6971 ships or replaces gke-node-notready
 
 diff --git a/SKILL.md b/SKILL.md
 --- a/SKILL.md
 +++ b/SKILL.md
-@@ -8,10 +8,10 @@ description: >-
+@@ -8,7 +8,7 @@ description: >-
    appear in audit logs, or TPU slices are unschedulable due to a VM in repair.
    Don't use for nodes reporting Ready: Unknown when no VM is in REPAIRING (use
    gke-ai-troubleshooting-node-unresponsive-timeout), other NotReady nodes when
@@ -16,11 +16,7 @@ diff --git a/SKILL.md b/SKILL.md
 +  no VM is in REPAIRING (inspect node conditions with kubectl describe node), Pending Pods when all nodes are
    Ready (use gke-workload-troubleshooting), JobSet preemption events (use
    gke-ai-troubleshooting-jobset-interruption), or Slice custom resource
--  lifecycle failures (use gke-ai-troubleshooting-tpu-dynamic-slices-monitoring).
-+  lifecycle failures (use gke-tpu-dynamic-slices-monitoring).
- metadata:
-   version: "1.0.2"
-   publisher: google
+   lifecycle failures (use gke-ai-troubleshooting-tpu-dynamic-slices-monitoring).
 @@ -160,8 +160,8 @@ instructions in
      and hand off to the matching sibling skill:
      - If a node's `Ready` condition is `Unknown` (`NodeStatusUnknown`), hand off
@@ -32,24 +28,6 @@ diff --git a/SKILL.md b/SKILL.md
      - If every node is `Ready` (per
        [Repair criteria](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/node-auto-repair.md.txt),
        "A node reporting a Ready status is considered healthy") but the
-@@ -236,7 +236,7 @@ in
-     [Monitor the status of the Slice custom resource](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/create-dynamic-slices.md.txt);
-     if the `Slice` custom resource is in `FAILED` or another non-active state,
-     hand off `Slice` troubleshooting to
--    `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring` alongside checking
-+    `gke-tpu-dynamic-slices-monitoring` alongside checking
-     the VM repair in Step 4.
-   - **TPU All Capacity mode node pool**: Per
-     [Manage node failures](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/tpu-all-capacity-mode.md.txt)
-@@ -347,7 +347,7 @@ Find out whether GKE or Compute Engine is repairing the node:
-      for dynamic sub-slicing the scheduler attempts to re-create failed slices
-      on other available healthy nodes. If `Slice` custom resources fail to form
-      or remain `FAILED`, hand off to
--     `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring`.
-+     `gke-tpu-dynamic-slices-monitoring`.
-    - **TPU All Capacity mode with a faulty host report**: If Step 4, item 3
-      found a `compute.instances.reportHostAsFaulty` operation for
-      `{instance_name}` (tracked via
 @@ -379,5 +379,5 @@ Find out whether GKE or Compute Engine is repairing the node:
     - If the instances report `RUNNING` with action `NONE` (or another status or
       action) and a node still isn't `Ready`, follow the handoffs in Step 1

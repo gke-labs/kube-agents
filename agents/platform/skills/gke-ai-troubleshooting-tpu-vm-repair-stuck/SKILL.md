@@ -11,7 +11,7 @@ description: >-
   no VM is in REPAIRING (inspect node conditions with kubectl describe node), Pending Pods when all nodes are
   Ready (use gke-workload-troubleshooting), JobSet preemption events (use
   gke-ai-troubleshooting-jobset-interruption), or Slice custom resource
-  lifecycle failures (use gke-tpu-dynamic-slices-monitoring).
+  lifecycle failures (use gke-ai-troubleshooting-tpu-dynamic-slices-monitoring).
 metadata:
   version: "1.0.2"
   publisher: google
@@ -236,7 +236,7 @@ in
     [Monitor the status of the Slice custom resource](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/create-dynamic-slices.md.txt);
     if the `Slice` custom resource is in `FAILED` or another non-active state,
     hand off `Slice` troubleshooting to
-    `gke-tpu-dynamic-slices-monitoring` alongside checking
+    `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring` alongside checking
     the VM repair in Step 4.
   - **TPU All Capacity mode node pool**: Per
     [Manage node failures](https://docs.cloud.google.com/kubernetes-engine/docs/how-to/tpu-all-capacity-mode.md.txt)
@@ -347,7 +347,7 @@ Find out whether GKE or Compute Engine is repairing the node:
      for dynamic sub-slicing the scheduler attempts to re-create failed slices
      on other available healthy nodes. If `Slice` custom resources fail to form
      or remain `FAILED`, hand off to
-     `gke-tpu-dynamic-slices-monitoring`.
+     `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring`.
    - **TPU All Capacity mode with a faulty host report**: If Step 4, item 3
      found a `compute.instances.reportHostAsFaulty` operation for
      `{instance_name}` (tracked via
