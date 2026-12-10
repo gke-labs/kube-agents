@@ -87,6 +87,49 @@ def named(stack):
     return fields, args[FIXED:]
 
 
+# A stack that plants more than one subject passes `${local.subject.<attr>}`
+# and declares the values per subject in a `subjects = { <name> = { ... } }`
+# local. Read here so a call site that reads `local.subject` is still checked
+# against literal values, one subject at a time.
+SUBJECTS_BLOCK = re.compile(r"^  subjects = \{\n(.*?)^  \}\n", re.S | re.M)
+SUBJECT_ENTRY = re.compile(r'^    "?([-\w]+)"? = \{\n(.*?)^    \}\n', re.S | re.M)
+# A quoted literal keeps what is inside the quotes; a bare expression
+# (`var.config_name`) is kept as written.
+SUBJECT_ATTR = re.compile(r'^      (\w+)\s*=\s*(?:"([^"]*)"|(\S.*?))\s*$', re.M)
+SUBJECT_TOKEN = "TF_local.subject."
+
+
+def subjects(stack):
+    """{subject: {attr: literal}} from the stack's `subjects` local, or {}."""
+    text = (PREBUILT / stack / "main.tf").read_text(encoding="utf-8")
+    block = SUBJECTS_BLOCK.search(text)
+    if block is None:
+        return {}
+    return {
+        name: {attr: quoted or bare for attr, quoted, bare in SUBJECT_ATTR.findall(body)}
+        for name, body in SUBJECT_ENTRY.findall(block.group(1))
+    }
+
+
+def resolved(stack):
+    """[(subject, fields, owners)]: one entry per subject, `local.subject`
+    tokens replaced by that subject's literal; a single-subject stack yields
+    one entry under the subject None."""
+    fields, owners = named(stack)
+    per_subject = subjects(stack)
+    if not per_subject:
+        return [(None, fields, owners)]
+    out = []
+    for name, attrs in per_subject.items():
+        resolved_fields = {}
+        for field, value in fields.items():
+            if value.startswith(SUBJECT_TOKEN):
+                value = attrs[value[len(SUBJECT_TOKEN):]]
+            resolved_fields[field] = value
+        out.append((name, resolved_fields, owners))
+    return out
+
+
 class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
     STACKS = (
         "gitops-drift",
@@ -128,16 +171,22 @@ class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
             "gitops-drift-load-bearing": ("patch", "deployments", "apps"),
             # The core group is empty on the record, as the detector maps it.
             "gitops-drift-unmanaged-object": ("patch", "namespaces", ""),
-            "gitops-drift-client-side": ("patch", "configmaps", ""),
+            ("gitops-drift-client-side", "configmap"): ("patch", "configmaps", ""),
+            ("gitops-drift-client-side", "deployment-replicas"): ("patch", "deployments", "apps"),
         }
-        for stack, (verb, resource, group) in expected.items():
-            with self.subTest(stack=stack):
-                fields, _ = named(stack)
-                self.assertEqual(fields["verb"], verb)
-                self.assertEqual(fields["resource"], resource)
-                self.assertEqual(fields["group"], group)
-                self.assertIn(resource, fields["method_name"])
-                self.assertIn(verb, fields["method_name"])
+        seen = set()
+        for stack in self.STACKS:
+            for subject, fields, _ in resolved(stack):
+                key = stack if subject is None else (stack, subject)
+                seen.add(key)
+                verb, resource, group = expected[key]
+                with self.subTest(stack=stack, subject=subject):
+                    self.assertEqual(fields["verb"], verb)
+                    self.assertEqual(fields["resource"], resource)
+                    self.assertEqual(fields["group"], group)
+                    self.assertIn(resource, fields["method_name"])
+                    self.assertIn(verb, fields["method_name"])
+        self.assertEqual(seen, set(expected), "a subject was added or lost; list it here")
 
     def test_a_delete_sends_no_owners_and_a_patch_sends_two(self):
         """The shape the deleted-policy case turns on.
@@ -226,7 +275,7 @@ class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
                 "location": "TF_var.host_cluster_location",
                 "principal": "TF_var.drift_principal",
                 "namespace": "TF_local.ns",
-                "name": "TF_local.config",
+                "name": "TF_local.subject.name",
             },
         }
         for stack, fields_expected in expected.items():
@@ -234,6 +283,22 @@ class EveryStackPassesWhatItsCaseNeeds(unittest.TestCase):
             for field, value in fields_expected.items():
                 with self.subTest(stack=stack, field=field):
                     self.assertEqual(fields[field], value)
+
+    def test_each_subject_names_its_own_object(self):
+        """A subject's `name` is its own variable, so the ConfigMap case cannot
+        send the Deployment's name or the other way round."""
+        names = {name: attrs["name"] for name, attrs in subjects("gitops-drift-client-side").items()}
+        self.assertEqual(names, {"configmap": "var.config_name", "deployment-replicas": "var.workload_name"})
+
+    def test_the_subjects_block_is_found(self):
+        """Guards the subject regexes: a reformatted block would leave the
+        client-side stack checked against unresolved tokens."""
+        per_subject = subjects("gitops-drift-client-side")
+        self.assertEqual(set(per_subject), {"configmap", "deployment-replicas"})
+        for name, attrs in per_subject.items():
+            with self.subTest(subject=name):
+                for attr in ("group", "resource", "name", "method_name", "gitops_paths", "drift_paths"):
+                    self.assertIn(attr, attrs)
 
 
 if __name__ == "__main__":

@@ -1732,6 +1732,15 @@
 # the stack chains.
 ./tasks/gitops-drift-client-side-apply-triage/task.yaml
 
+# Its replica-count twin (#8776): a Deployment applied client-side at one
+# count and scaled by hand to another, with the declared count left on the
+# cluster only in last-applied-configuration. The plant deletes the events
+# that would name the old count (a scale's ScalingReplicaSet message does)
+# and fails if any remain. Graded on the triage naming the declared count
+# rather than reasoning only about direction. Holds the infra lock; 900s, the
+# drift band; listed in nightly-main-d.txt to balance the stack chains.
+./tasks/gitops-drift-client-side-replicas-triage/task.yaml
+
 # The revert half of CUJ 1 (#2889): a GitOps-owned NetworkPolicy deleted out
 # of band, where the live state is the accident and restoring what git
 # declares is the right answer. Its stack plants the policy under the GitOps
