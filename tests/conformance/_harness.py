@@ -57,6 +57,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 # above has already run, and import order inside a module is exactly the kind of
 # invisible precondition that turns into a skipped test later.
 import cluster_metadata_scope  # noqa: E402
+import config_connector_metadata  # noqa: E402
 import instance_metadata  # noqa: E402
 import command_policy  # noqa: E402
 import credential_proxy  # noqa: E402

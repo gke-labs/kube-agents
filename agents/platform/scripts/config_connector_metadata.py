@@ -21,6 +21,12 @@ server could resolve to them (`reaches_by_arguments`). For such a call:
   name another kind passes as it came.
 - an error's message is withheld, its code kept.
 
+Argument names are read as the server may read them, in any letter case and
+with or without underscores (``resourceType``, ``ResourceType``,
+``resource_type``); a call that names one argument twice that way is refused,
+and so is a ``get_k8s_resource`` call with an ``outputFormat`` outside table,
+wide, yaml and json, whatever its kind.
+
 A reply that names the two kinds' API group (`names_the_group`) is read too,
 for a spelling the first test misses. Such a reply may as well be about
 something else that names the group (the CRDs themselves, a role's rules), so
@@ -101,6 +107,15 @@ REFUSED_COLUMNS = (
     "since a column can name a node metadata value. Leave customColumns out, or use outputFormat "
     "json or yaml.",
 )
+REFUSED_ARGUMENTS = (
+    RULE,
+    "get_k8s_resource and describe_k8s_resource are refused when two arguments name the same "
+    "field in different spellings. Send each argument once.",
+)
+REFUSED_FORMAT = (
+    RULE,
+    "get_k8s_resource is refused with an outputFormat other than table, wide, yaml or json.",
+)
 REFUSED_REPLY = (
     "UPSTREAM_UNREADABLE",
     "the upstream reply for Config Connector clusters or node pools could not be read",
@@ -111,26 +126,62 @@ class Unreadable(Exception):
     """A reply, or a part of one, this module can't redact."""
 
 
+class Ambiguous(Exception):
+    """Two argument names that the server may read as one field."""
+
+
+def _canonical(key: str) -> str:
+    # Go's encoding/json matches a field name in any case (its folding agrees
+    # with casefold on the ASCII letters' look-alikes), and protojson also
+    # takes the snake_case name.
+    return key.casefold().replace("_", "")
+
+
+def _arguments(arguments: Any) -> dict[str, Any]:
+    """The arguments keyed by canonical name; Ambiguous if two keys collide."""
+    if not isinstance(arguments, dict):
+        return {}
+    canonical: dict[str, Any] = {}
+    for key, value in arguments.items():
+        name = _canonical(key) if isinstance(key, str) else key
+        if name in canonical:
+            raise Ambiguous(name)
+        canonical[name] = value
+    return canonical
+
+
 def _call(server_name: str, message: Any) -> tuple[str, dict[str, Any]] | None:
-    """The tool and arguments of a gke tools/call this module reads, or None."""
+    """The tool and canonical arguments of a gke tools/call this module reads, or None.
+
+    Raises Ambiguous for arguments that name one field twice.
+    """
     if server_name != SERVER or not isinstance(message, dict) or message.get("method") != "tools/call":
         return None
     params = message.get("params")
     if not isinstance(params, dict) or params.get("name") not in TOOLS:
         return None
-    arguments = params.get("arguments")
-    return params["name"], arguments if isinstance(arguments, dict) else {}
+    return params["name"], _arguments(params.get("arguments"))
+
+
+def _output_format(arguments: dict[str, Any]) -> str | None:
+    """The canonical outputFormat, or None if it isn't a string."""
+    value = arguments.get("outputformat") or ""
+    return value.strip().casefold() if isinstance(value, str) else None
+
+
+def _custom_columns(arguments: dict[str, Any]) -> bool:
+    return arguments.get("customcolumns") not in (None, "")
 
 
 def reaches_by_arguments(arguments: dict[str, Any]) -> bool:
-    """Whether `resourceType` may resolve to either kind.
+    """Whether `resourceType` (canonical arguments, `_arguments`) may resolve to either kind.
 
     Each comma-separated part, before any ``/name``, is case-folded and cut at
     its first dot (``containercluster.container.cnrm.cloud.google.com`` and
     ``containercluster.v1beta1.container...`` both fold to the word). A value
     that isn't a string reaches them: the server's reading of it is unknown.
     """
-    value = arguments.get("resourceType")
+    value = arguments.get("resourcetype")
     if not isinstance(value, str):
         return True
     for part in value.split(","):
@@ -147,13 +198,20 @@ def names_the_group(body: bytes) -> bool:
 
 def check_call(server_name: str, message: Any) -> tuple[str, str] | None:
     """The refusal for a call that reaches the two kinds in a form that can't be redacted."""
-    call = _call(server_name, message)
-    if call is None or not reaches_by_arguments(call[1]):
+    try:
+        call = _call(server_name, message)
+    except Ambiguous:
+        return REFUSED_ARGUMENTS
+    if call is None:
         return None
     tool, arguments = call
+    if tool == GET_TOOL and _output_format(arguments) not in PARSED_FORMATS | TABLE_FORMATS:
+        return REFUSED_FORMAT
+    if not reaches_by_arguments(arguments):
+        return None
     if tool == DESCRIBE_TOOL:
         return REFUSED_DESCRIBE
-    if arguments.get("customColumns") not in (None, ""):
+    if _custom_columns(arguments):
         return REFUSED_COLUMNS
     return None
 
@@ -328,18 +386,20 @@ def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bo
     document, and ``structuredContent``. An error result (``isError``) has its
     text withheld.
     """
-    call = _call(server_name, message)
+    try:
+        call = _call(server_name, message)
+    except Ambiguous:
+        return None
     if call is None:
         return body, False
     tool, arguments = call
     by_arguments = reaches_by_arguments(arguments)
     if not (by_arguments or names_the_group(body)):
         return body, False
-    custom_columns = arguments.get("customColumns") not in (None, "")
-    output_format = arguments.get("outputFormat") or ""
-    if not isinstance(output_format, str):
+    custom_columns = _custom_columns(arguments)
+    output_format = _output_format(arguments)
+    if output_format is None:
         return None
-    output_format = output_format.casefold()
     try:
         reply = json.loads(body)
     except ValueError:

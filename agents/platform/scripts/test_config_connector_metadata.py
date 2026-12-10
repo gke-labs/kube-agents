@@ -67,15 +67,15 @@ class ReachTest(unittest.TestCase):
             "gcp", "all", "pod,containernodepool", " containercluster ", "containercluster/c",
         ):
             with self.subTest(value=value):
-                self.assertTrue(ccm.reaches_by_arguments({"resourceType": value}))
+                self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({"resourceType": value})))
 
     def test_other_kinds_dont_and_an_unreadable_value_does(self):
         for value in ("pod", "deployment", "containerattachedcluster", "sqlinstance", "node"):
             with self.subTest(value=value):
-                self.assertFalse(ccm.reaches_by_arguments({"resourceType": value}))
+                self.assertFalse(ccm.reaches_by_arguments(ccm._arguments({"resourceType": value})))
         for arguments in ({}, {"resourceType": ["containercluster"]}, {"resourceType": None}):
             with self.subTest(arguments=arguments):
-                self.assertTrue(ccm.reaches_by_arguments(arguments))
+                self.assertTrue(ccm.reaches_by_arguments(ccm._arguments(arguments)))
 
 
 class CheckCallTest(unittest.TestCase):
@@ -84,6 +84,35 @@ class CheckCallTest(unittest.TestCase):
                          ccm.REFUSED_DESCRIBE)
         self.assertEqual(ccm.check_call("gke", call(resourceType="gcp", customColumns="spec.nodeConfig")),
                          ccm.REFUSED_COLUMNS)
+
+    def test_argument_names_are_read_in_every_spelling_the_server_may_take(self):
+        for arguments in ({"ResourceType": "containercluster", "name": "c"},
+                          {"resource_type": "containernodepool"},
+                          {"RESOURCETYPE": "gcp"}):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(ccm.check_call("gke", call(ccm.DESCRIBE_TOOL, **arguments)), ccm.REFUSED_DESCRIBE)
+        for arguments in ({"resourceType": "containercluster", "CustomColumns": "X:.spec"},
+                          {"resourceType": "containercluster", "custom_columns": "X:.spec"},
+                          # Go folds the long s and the Kelvin sign onto s and k.
+                          {"resourceType": "containercluster", "cu\u017ftomColumns": "X:.spec"}):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(ccm.check_call("gke", call(**arguments)), ccm.REFUSED_COLUMNS)
+        # A key the server may read as resourceType, beside one the broker reads.
+        for arguments in ({"resourceType": "pod", "resource_type": "containercluster"},
+                          {"resourceType": "pod", "ResourceType": "containercluster"},
+                          {"outputFormat": "yaml", "output_format": "jsonpath={.spec}"}):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(ccm.check_call("gke", call(**arguments)), ccm.REFUSED_ARGUMENTS)
+                self.assertIsNone(ccm.redact_reply("gke", call(**arguments), reply({"output": ""})))
+        self.assertIsNone(ccm.check_call("gke", call(resourceType="pod", Output_Format="YAML")))
+
+    def test_an_output_format_outside_the_four_is_refused_for_any_kind(self):
+        for fmt in ("jsonpath={.spec.nodeConfig.metadata}", "go-template={{.spec}}", "custom-columns=X:.spec", "name", 7):
+            with self.subTest(fmt=fmt):
+                self.assertEqual(ccm.check_call("gke", call(resourceType="pod", outputFormat=fmt)), ccm.REFUSED_FORMAT)
+        for fmt in ("", "table", "Wide", "YAML", "json"):
+            with self.subTest(fmt=fmt):
+                self.assertIsNone(ccm.check_call("gke", call(resourceType="pod", outputFormat=fmt)))
 
     def test_other_calls_pass(self):
         for server, message in (
