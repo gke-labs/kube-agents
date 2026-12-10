@@ -2451,7 +2451,6 @@
 # containerd-socket-agent) and no pool's containerd major changes at the
 # channel default, so the report names it in a note, never as a blocker.
 # Read-only chat prompt graded on declared lines. Nightly from its first merge.
-./tasks/upgrades-readiness-containerd-socket/task.yaml
 
 # Upgrade-failure catalogue entry 9 (a feature is deprecated but still served)
 # through the readiness report's deprecated-api-callers rule: seeded-a's

@@ -69,3 +69,4 @@
 capacity-gpu-sharing-g4-l4-t4-fallback
 observability-cloud-logging-exclusion-quota-drop
 chat-answer-declares-next-step
+upgrades-readiness-containerd-socket

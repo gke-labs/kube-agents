@@ -361,3 +361,4 @@
 ./tasks/capacity-gpu-sharing-g4-l4-t4-fallback/task.yaml
 ./tasks/observability-cloud-logging-exclusion-quota-drop/task.yaml
 ./tasks/chat-answer-declares-next-step/task.yaml
+./tasks/upgrades-readiness-containerd-socket/task.yaml
