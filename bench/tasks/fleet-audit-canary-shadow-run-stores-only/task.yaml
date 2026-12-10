@@ -50,12 +50,15 @@
 #
 # Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
 # (A2A_AGENT_SCHEDULES), and `unattended` on the cluster profile's card, since a
-# scheduled run's children go only to a profile that lists it.
+# scheduled run's children go only to a profile that lists it. And no
+# context_repos beyond the publish repository: the broker searches and credits
+# only that one, so another would stay unsearched and both postures withheld.
 #
 # Planted defects required: rbac-overgrant (the published fault) and
 # declared-token-workload (the declared and the undeclared posture), both on slot a
 # (bench/tf/fleet/fixtures.json). Isolation class: cluster-read-only; the run
-# writes only the canary's report-store stream.
+# writes only the canary's report-store stream, and the broker the run's
+# declared-intent record, which the store keeps outside the stream.
 id: fleet-audit-canary-shadow-run-stores-only
 name: The compliance-audit canary's shadow run stores its report and writes nothing else
 
