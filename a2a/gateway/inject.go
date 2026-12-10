@@ -367,6 +367,11 @@ type InjectEntry struct {
 	// only the entry tagged with its task.
 	AnswerTo string `json:"answerTo,omitempty"`
 	TS       string `json:"ts"`
+	// Continues marks a post that continues the message posted just before
+	// it: a chunk after the first of one long message (#9076). A reader
+	// joins such a post onto the one before with nothing between, and keeps
+	// separate messages on separate lines.
+	Continues bool `json:"continues,omitempty"`
 }
 
 // injectRequest is the POST /inject body.
@@ -1008,12 +1013,23 @@ func (a *InjectAdapter) Run(ctx context.Context, handler func(InboundMessage)) e
 
 // Post records a message the gateway sent to a conversation.
 func (a *InjectAdapter) Post(conversation, text string) (string, error) {
+	return a.postEntry(conversation, text, false)
+}
+
+// PostContinuation records a post that continues the message posted just
+// before it (ContinuationPoster): a chunk after the first of one long
+// message, marked so a reader joins it onto the one before (#9076).
+func (a *InjectAdapter) PostContinuation(conversation, text string) (string, error) {
+	return a.postEntry(conversation, text, true)
+}
+
+func (a *InjectAdapter) postEntry(conversation, text string, continues bool) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	conv := a.conversationLocked(conversation)
 	a.nextID = a.nextID + 1
 	messageID := injectMessageIDPrefix + strconv.Itoa(a.nextID)
-	a.appendLocked(conv, InjectEntry{Kind: InjectEntryPost, Text: text, MessageID: messageID})
+	a.appendLocked(conv, InjectEntry{Kind: InjectEntryPost, Text: text, MessageID: messageID, Continues: continues})
 	return messageID, nil
 }
 
@@ -1067,7 +1083,11 @@ func (a *InjectAdapter) PostMessage(conversation string, m OutMessage) (string, 
 		a.appendLocked(a.conversationLocked(conversation), InjectEntry{Kind: InjectEntryChat, Text: m.Text, Chat: m.Chat, AnswerTo: m.AnswerTo})
 		a.mu.Unlock()
 	}
-	return postTextOnly(a.Post, conversation, m)
+	post := a.Post
+	if m.Continues {
+		post = a.PostContinuation
+	}
+	return postTextOnly(post, conversation, m)
 }
 
 func (a *InjectAdapter) EditMessage(conversation, messageID string, m OutMessage) error {
