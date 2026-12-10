@@ -2359,6 +2359,13 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # kanban_scheduling repair never releases such a follow-up early.
 # See the module docstring in deploy/docker/patches/kanban_self_copy.py.
 #
+# kanban_create_dedup: kanban_create deduplicates active cards within a session.
+# When a model loops on kanban_create for the same (session_id, assignee, title)
+# while an identical todo/ready/running card already exists, the handler returns
+# the existing card id instead of inserting a duplicate that would saturate the
+# dispatcher's worker pool.
+# See the module docstring in deploy/docker/patches/kanban_create_dedup.py.
+#
 # kanban_unknown_assignee: kanban_create refuses a card whose assignee is not
 # a profile the dispatcher can run. No worker claims a card for a name that is
 # no profile, so it waits in `ready` and the card that created it waits for
@@ -2447,6 +2454,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_self_copy.py \
      deploy/docker/patches/apply_kanban_self_copy.py \
      deploy/docker/patches/verify_kanban_self_copy.py \
+     deploy/docker/patches/kanban_create_dedup.py \
+     deploy/docker/patches/apply_kanban_create_dedup.py \
+     deploy/docker/patches/verify_kanban_create_dedup.py \
      deploy/docker/patches/kanban_unknown_assignee.py \
      deploy/docker/patches/apply_kanban_unknown_assignee.py \
      deploy/docker/patches/verify_kanban_unknown_assignee.py \
@@ -2562,6 +2572,9 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     cp /tmp/latency-patches/kanban_self_copy.py /opt/hermes/tools/kanban_self_copy.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_self_copy.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_self_copy(self_task, assignee, parents)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
+    cp /tmp/latency-patches/kanban_create_dedup.py /opt/hermes/tools/kanban_create_dedup.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_create_dedup.py /opt/hermes && \
+    test "$(grep -c '_kanban_dedup_active_card(conn, session_id, assignee, args.get("title"))' /opt/hermes/tools/kanban_tools.py)" = "1" && \
     cp /tmp/latency-patches/kanban_unknown_assignee.py /opt/hermes/tools/kanban_unknown_assignee.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_unknown_assignee.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_unknown_assignee(assignee)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
@@ -2598,6 +2611,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_eval_run_tag.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_ended_run.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_self_copy.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_create_dedup.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_unknown_assignee.py && \
     KUBE_AGENTS_REDACTOR_MODULE=/tmp/latency-patches/redactor.py \
       /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_credential_redaction.py && \
