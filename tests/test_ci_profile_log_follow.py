@@ -13,6 +13,7 @@ loop, lifted from ci-env.sh with its constants (some shrunk), under bash with a
 import os
 import pathlib
 import re
+import signal
 import stat
 import subprocess
 import tempfile
@@ -81,6 +82,19 @@ def _alive(pid: int) -> bool:
         return False
 
 
+def _group_alive(pgid: int) -> list[int]:
+    """The running (not zombie) processes in process group `pgid`."""
+    alive = []
+    for stat_file in pathlib.Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat_file.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+        except (FileNotFoundError, ProcessLookupError, IndexError):
+            continue
+        if fields[0] != "Z" and int(fields[2]) == pgid:
+            alive.append(int(stat_file.parent.name))
+    return alive
+
+
 class ProfileLogFollowTest(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -112,35 +126,51 @@ class ProfileLogFollowTest(unittest.TestCase):
         script = (
             f"set -euo pipefail\n{_lifted(**overrides)}\n"
             f"_profile_log_follow_loop $$ {self.dir} {_NS} '{ctx}' 30s &\n"
-            f'echo "$!" > {self.root}/loop.pid\nexec sleep 60\n'
+            # Written aside and renamed: the test reads the file as soon as
+            # it exists, and a plain `>` creates it empty before the write.
+            f'echo "$!" > {self.root}/loop.pid.tmp\nmv {self.root}/loop.pid.tmp {self.root}/loop.pid\nexec sleep 60\n'
         )
-        proc = subprocess.Popen(["bash", "-c", script], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.loop_pid = None
+        # Its own process group: the loop and every stream it starts are in
+        # it, so teardown can kill them all, including a stream that has not
+        # recorded its pid yet, and wait for them before the tempdir goes.
+        proc = subprocess.Popen(
+            ["bash", "-c", script], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True
+        )
         self.addCleanup(self.stop_all, proc)
-        deadline = time.monotonic() + _DEADLINE_S
-        while not (self.root / "loop.pid").exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
+        self.wait_for(lambda: (self.root / "loop.pid").exists(), "the loop's pid")
         self.loop_pid = int((self.root / "loop.pid").read_text())
         return proc
 
     def stop_all(self, proc: subprocess.Popen) -> None:
-        for pid in [self.loop_pid, *self.stream_pids()]:
-            try:
-                os.kill(pid, 9)
-            except (ProcessLookupError, AttributeError):
-                pass
-        proc.kill()
+        # The whole group, then a wait until none of it runs: a stream still
+        # writing its log when the tempdir is removed fails the cleanup with
+        # "Directory not empty".
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
         proc.wait(timeout=_DEADLINE_S)
+        deadline = time.monotonic() + _DEADLINE_S
+        while _group_alive(proc.pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
 
     def stream_pids(self) -> list[int]:
         return [int(p) for p in self.streams.read_text().split()]
 
     def wait_for(self, cond, what: str) -> None:
         deadline = time.monotonic() + _DEADLINE_S
+        last: Exception | None = None
         while time.monotonic() < deadline:
-            if cond():
-                return
+            # The loop writes its files on its own schedule: one not created
+            # yet, or a pid caught mid-write, is "not yet", not a failure.
+            try:
+                if cond():
+                    return
+            except (FileNotFoundError, ValueError) as e:
+                last = e
             time.sleep(0.05)
-        self.fail(f"timed out waiting for {what}")
+        self.fail(f"timed out waiting for {what}" + (f" (last error: {last!r})" if last else ""))
 
     def stream_calls(self) -> list[str]:
         return [c for c in self.calls.read_text().splitlines() if " logs -f " in f" {c} "]

@@ -11,7 +11,9 @@ package lib
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -270,10 +272,19 @@ func TestNR2_TerminalCloseRebuild(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port through the outage. The one reconnect has to fail for the
+	// connection to close terminally, and a free port can be taken by another
+	// package's test server, which the reconnect would then reach (#8931).
+	release := holdPort(t, port)
+	if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+		_ = l.Close()
+		t.Fatalf("port %d is free while the server is down; another server could take it and the reconnect would succeed", port)
+	}
 	// One reconnect attempt fails against a dead port; the connection flips to
 	// terminal closed and the rebuild loop starts retrying.
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
 
+	release()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 15e9, "rebuild completes", func() bool { return c.rebuilds.Load() == 1 })
@@ -387,10 +398,13 @@ func TestNR2_RebuildRetriesSubscribe(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
 
 	// Same port, fresh store: the connection dial succeeds but the TASKS
 	// stream does not exist, so the durable cannot come back yet.
+	release()
 	s2 := runJetStreamServer(t, port, t.TempDir(), nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 10e9, "re-subscribe failure logged", func() bool {
