@@ -32,6 +32,7 @@ MOCK_REQUIRED_RELEASE_IMAGES = [
     "persona-helpers",
     "persona-helpers-cluster",
     "persona-project-planner",
+    "tools-leeway",
     "a2a-authcallout",
     "a2a-verifier",
     "a2a-dispatcher",

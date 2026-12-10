@@ -2778,6 +2778,16 @@ profiles:
         tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
       model: model-default
       maxTurns: 1
+    # Command-line tools the helper scripts run, each an OCI tools image
+    # mounted at /opt/tools/<name> with its bin/ on PATH (spec.tools). Only
+    # this profile mounts them; none is in the worker image.
+    tools:
+      # leeway (go-steer/leeway): the release binary, verified against the
+      # release's sigstore bundle at build time (a2a/Dockerfile.tools-leeway).
+      leeway:
+        image:
+          repository: ghcr.io/gke-labs/kube-agents/tools-leeway
+          tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
     # One cluster's read is short; the helper that fans out bounds its own run.
     lifecycle:
       activeDeadlineSeconds: 600

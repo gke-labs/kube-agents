@@ -854,7 +854,39 @@ class HelmHelpersClusterProfileTest(unittest.TestCase):
         self.assertEqual([p["name"] for p in spec["parameters"]], ["project", "cluster", "location"])
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
-        self.assertNotIn("tools", spec)
+        self.assertEqual(spec["tools"], [{"name": "leeway", "image": "us-docker.pkg.dev/my-proj/my-mirror/tools-leeway:v2026.12.04"}])
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_it_mounts_the_leeway_tools_image_and_no_other_profile_does(self):
+        # The helper scripts' leeway (a2a/Dockerfile.tools-leeway) on this
+        # profile alone: at the release tag by default, and a tag set for it
+        # alone wins. Every other profile the chart renders, with all of them
+        # on, mounts no tools image at all.
+        default = _helpers_cluster_profiles(self._render(
+            "--set", "profiles.helpersCluster.enabled=true",
+            "--set", "platformAgent.deployment.image.tag=v2026.12.04").stdout)[0]["spec"]
+        self.assertEqual(default["tools"], [{"name": "leeway", "image": "ghcr.io/gke-labs/kube-agents/tools-leeway:v2026.12.04"}])
+        pinned = _helpers_cluster_profiles(self._render(
+            "--set", "profiles.helpersCluster.enabled=true",
+            "--set", "profiles.helpersCluster.tools.leeway.image.tag=pinned").stdout)[0]["spec"]
+        self.assertEqual(pinned["tools"], [{"name": "leeway", "image": "ghcr.io/gke-labs/kube-agents/tools-leeway:pinned"}])
+        everything = self._render(
+            "--set", "profiles.helpersCluster.enabled=true",
+            "--set", "profiles.helpers.enabled=true",
+            "--set", "profiles.cluster.enabled=true",
+            "--set", "profiles.tse.enabled=true",
+            "--set", "profiles.fleetAudit.enabled=true",
+            "--set", "profiles.custom[0].name=finops",
+            "--set", "profiles.custom[0].description=x",
+            "--set", "profiles.custom[0].persona.image=example.com/p:1",
+        ).stdout
+        others = [d for d in yaml.safe_load_all(everything)
+                  if d and d.get("kind") == "AgentProfile" and d["metadata"]["name"] != "helpers-cluster"]
+        self.assertEqual(sorted(d["metadata"]["name"] for d in others), ["cluster", "finops", "fleet-audit", "helpers", "tse"])
+        for doc in others:
+            with self.subTest(profile=doc["metadata"]["name"]):
+                self.assertNotIn("tools", doc["spec"])
+                self.assertNotIn("tools-leeway", yaml.safe_dump(doc))
 
     @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
     def test_the_tier_and_scripts_only_are_not_values(self):

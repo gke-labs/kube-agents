@@ -1903,8 +1903,11 @@ target. It can't run anything yet: it ships with an empty allowlist. At `read`
 the dispatcher runs only a script child, in Job mode, on a cluster target
 (#8282), and nothing sends this profile one yet. As a `scriptsOnly` profile it gets no warm pool. Its
 persona is the `persona-helpers-cluster` image, built from
-`agents/helpers-cluster/persona`, which grants no tools and has no skills.
-`profiles.helpersCluster.{description,persona.image,harness,lifecycle,concurrency,resources}`
+`agents/helpers-cluster/persona`, which grants no tools and has no skills. Its
+one tools image, `profiles.helpersCluster.tools.leeway.image` (the
+`tools-leeway` image), puts the helper scripts' `leeway` on the profile's PATH
+at `/opt/tools/leeway/bin`; only this profile mounts it.
+`profiles.helpersCluster.{description,persona.image,harness,tools,lifecycle,concurrency,resources}`
 control the rest of its spec. A tool image mounted on this profile alone assumes
 every task on it is a helper script run.
 

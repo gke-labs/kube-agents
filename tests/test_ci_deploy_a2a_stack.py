@@ -93,8 +93,9 @@ _A2A_SUBSTITUTIONS = (
     "_PERSONA_HELPERS_URI",
     "_PERSONA_HELPERS_CLUSTER_URI",
     "_PERSONA_PROJECT_PLANNER_URI",
+    "_TOOLS_LEEWAY_URI",
 )
-_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-tools", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-helpers", "persona-helpers-cluster", "persona-project-planner")
+_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-tools", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-helpers", "persona-helpers-cluster", "persona-project-planner", "tools-leeway")
 _A2A_DOCKERFILE_SUFFIXES = ("gateway", "authcallout", "worker", "verifier", "tools", "dispatcher", "teams-inbound")
 _PLATFORM_URI = f"{_AR_REPO}/platform-agent:{_TAG}"
 # The retired flag, in the spellings a job environment could still carry.
@@ -425,6 +426,7 @@ class A2AStackTest(unittest.TestCase):
             ("profiles.helpers.harness", "a2a-worker"),
             ("profiles.helpersCluster.persona", "persona-helpers-cluster"),
             ("profiles.helpersCluster.harness", "a2a-worker"),
+            ("profiles.helpersCluster.tools.leeway", "tools-leeway"),
         ):
             expected += [
                 "--set-string",
@@ -1990,6 +1992,11 @@ class BridgeImageBuildTest(unittest.TestCase):
         # The project planner persona, the same way (#8279).
         uri = f"{_AR_REPO}/persona-project-planner:{_TAG}"
         expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-project-planner --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/project-planner/persona")
+        expected.append(f"docker push {uri}")
+        # The helper scripts' leeway tools image (#5622), its Debian base
+        # from the mirror too.
+        uri = f"{_AR_REPO}/tools-leeway:{_TAG}"
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.tools-leeway --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers/tools/leeway")
         expected.append(f"docker push {uri}")
         self.assertEqual(result.stdout.splitlines(), expected)
 

@@ -249,7 +249,9 @@ steps:
   # -helpers, -helpers-cluster and -project-planner, contexts
   # agents/<name>/persona, as docker-publish-ghcr.yml builds them) ride along:
   # Debian images with a package upgrade and one COPY each, and the upgrade is
-  # one layer for all of them, so they add seconds, not minutes.
+  # one layer for all of them, so they add seconds, not minutes. The helpers
+  # profile's leeway tools image (a2a/Dockerfile.tools-leeway) rides along
+  # too: a download and a verify, seconds as well.
   # Nothing here depends on the platform image, so the step starts at once,
   # like sandbox and operator.
   #
@@ -302,6 +304,9 @@ steps:
         build_and_push persona-helpers-cluster "$_PERSONA_HELPERS_CLUSTER_URI" agents/helpers-cluster/persona
         # The project planner profile's persona, the same shape (#8279).
         build_and_push persona-project-planner "$_PERSONA_PROJECT_PLANNER_URI" agents/project-planner/persona
+        # The helper scripts' leeway tools image (#5622): a Debian runtime
+        # holding the verified leeway release binary under /files/bin.
+        build_and_push tools-leeway "$_TOOLS_LEEWAY_URI" agents/helpers/tools/leeway
 
   # The Hermes bridge sidecar (a2a/Dockerfile.hermes-bridge), under the same
   # flag and the same no-op rule. It is the bridge binary on the distroless
@@ -457,6 +462,7 @@ substitutions:
   _PERSONA_HELPERS_URI: ""
   _PERSONA_HELPERS_CLUSTER_URI: ""
   _PERSONA_PROJECT_PLANNER_URI: ""
+  _TOOLS_LEEWAY_URI: ""
   # Empty means the replay-shadow-proxy step is a no-op; hack/ci-deploy.sh sets
   # it under EVAL_REPLAY_SHADOW=true.
   _REPLAY_SHADOW_PROXY_URI: ""

@@ -312,8 +312,13 @@ tests/test_optional_profiles.py holds the defaults here equal to values.yaml's. 
 {{- $hc := mergeOverwrite (include "kube-agents.helpersProfileDefaults" . | fromYaml) (dict
   "description" "Deterministic helper-script runner for one target cluster: each task runs one script from the profile's allowlist against the cluster it names, with no model turn."
   "persona" (dict "image" (dict "repository" "ghcr.io/gke-labs/kube-agents/persona-helpers-cluster"))
+  "tools" (dict "leeway" (dict "image" (dict "repository" "ghcr.io/gke-labs/kube-agents/tools-leeway" "tag" "")))
   "lifecycle" (dict "activeDeadlineSeconds" 600) "concurrency" 4) (deepCopy .Values.profiles.helpersCluster) }}
 {{ include "kube-agents.helpersProfileHead" (dict "root" . "name" "helpers-cluster" "p" $hc) }}
+  {{- /* leeway's tools image, on this profile's pods only (values.yaml's profiles.helpersCluster.tools). */}}
+  tools:
+    - name: leeway
+      image: {{ printf "%s:%s" (include "kube-agents.imageRepository" (dict "repository" $hc.tools.leeway.image.repository "registry" (include "kube-agents.imageRegistry" .))) (($hc.tools.leeway.image.tag | default (.Values.platformAgent.deployment.image.tag | default .Chart.AppVersion)) | toString) | quote }}
   allowedTiers:
     - read
   {{- include "kube-agents.agentProfileFieldGuard" (dict "value" "profiles.helpersCluster.enabled" "field" "scriptsOnly") }}

@@ -137,6 +137,14 @@
       "description": "The project-planner AgentProfile's persona (agents/project-planner/persona) as a persona image (a2a/Dockerfile.persona-project-planner): the manifest, instructions and skills (with the version-control skill's vcs.py) under /files, on Debian for the staging copy."
     },
     {
+      "name": "tools-leeway",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/tools-leeway",
+      "tagPolicy": "release",
+      "pulledBy": "The worker pods of the helpers-cluster AgentProfile, when the chart's profiles.helpersCluster.enabled renders it: its spec.tools entry, mounted at /opt/tools/leeway with its bin/ on PATH, or copied there by a staging init container where image volumes are not supported.",
+      "description": "The leeway CLI (go-steer/leeway, Apache-2.0) as a tools image (a2a/Dockerfile.tools-leeway): the release binary under /files/bin, its checksums verified against the release's sigstore bundle and its SHA256 pinned at build time, on Debian for the staging copy."
+    },
+    {
       "name": "a2a-authcallout",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/a2a-authcallout",
@@ -400,7 +408,7 @@
       "repository": "docker.io/library/debian",
       "tag": "trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
       "buildArg": "DEBIAN_IMAGE",
-      "pulledBy": "agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage.",
+      "pulledBy": "agentplugins/*/Dockerfile, a2a/Dockerfile.persona-* and a2a/Dockerfile.tools-leeway base images, and the a2a/Dockerfile.worker runtime stage.",
       "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image. A docker build of one of those upgrades the base's packages from the Debian archive, so the image holds the security updates published since this pin; a plugin image that an installer builds with crane does not, and holds the packages of this pin. Also the runtime base of the session worker image, which installs python3, jq, git and kubectl on it and creates the worker's user."
     }
   ]
