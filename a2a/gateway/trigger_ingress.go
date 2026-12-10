@@ -607,8 +607,8 @@ func (g *Gateway) publishTriggerRun(ctx context.Context, rec *SessionRecord, s l
 		// Its scope, recorded as a profile task's is: the scope its
 		// children are held to when it fans out (#6744).
 		Scope: scope,
-		// The script of the trigger its grant binds, never the retry's
-		// submission: what makes it a script run (TaskRef.TriggerScript).
+		// The script of the run's recorded trigger, the one its grant was
+		// minted with: what makes it a script run (TaskRef.TriggerScript).
 		TriggerScript: triggerScript(trigger),
 	}
 	// The schedule's cap on the run's model turns rides the task, for the
