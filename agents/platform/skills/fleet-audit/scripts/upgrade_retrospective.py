@@ -6845,6 +6845,10 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     projects, failed_reads, listing_note = discovery if discovery is not None else discover_fleet(project_override(args) or None, run=run, forced=forced)
     failed_reads = list(failed_reads)
     projects = sorted(set(projects))
+    # A child record the parent refused for a project this run does not
+    # sweep: no listing of that project carries its gap, so it is a failed
+    # read of its own, and the run is not complete.
+    failed_reads += [CHILD_RECORD_MISSING_TEXT.format(cluster=key, reason=reason) for key, reason in sorted(reads.refused.items()) if key.split(CLUSTER_KEY_SEPARATOR)[0] not in projects]
     # The declared projects the install could not read: not swept, their
     # known clusters this run's gap, held unchanged in the ledger and the
     # guards, and the unread note the manifest's top-level limitation.
@@ -7660,6 +7664,7 @@ REVIEW_KEYS = frozenset({"kind", "version", "checks_revision", "target", "slice_
 # is read by this collector, and the CA certificate alone is kilobytes.
 RECORD_DROPPED_CLUSTER_FIELDS = ("masterAuth", "selfLink", "instanceGroupUrls", "conditions")
 CHILD_RECORD_MISSING_TEXT = "{cluster}: the child's review was not used: {reason}"
+OUTSIDE_MERGE_SCOPE_TEXT = "its project is not one this run sweeps"
 NO_PARENT_READS_TEXT = "the profile parent reads no cluster"
 
 
@@ -7983,10 +7988,11 @@ class _ChildReviewMissing(Exception):
     pass
 
 
-def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, flags: dict, refuse_all: str = "") -> tuple[Reads, dict[str, str]]:
+def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, flags: dict, refuse_all: str = "", projects: set[str] | None = None) -> tuple[Reads, dict[str, str]]:
     """The reads answered from the children's records, and each refused
     cluster with its reason. With `refuse_all`, every record is refused for
-    that reason: the merge's safety net."""
+    that reason: the merge's safety net. With `projects`, a record for a
+    cluster of any other project is refused: the run sweeps only those."""
     good: dict[str, dict] = {}
     refused: dict[str, str] = {}
     seen: set[str] = set()
@@ -7999,6 +8005,9 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
             refused[target] = "the parent holds two results for this cluster"
             continue
         seen.add(target)
+        if projects is not None and target.split(CLUSTER_KEY_SEPARATOR)[0] not in projects:
+            refused[target] = OUTSIDE_MERGE_SCOPE_TEXT
+            continue
         own = state_slice(target, ledger, guards, flags)
         body, reason = parse_review(text, target, slice_digest(own))
         if body is None:
@@ -8072,7 +8081,17 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
     def review(selection, ledger_, **k):
         recorded = (good.get(selection.key) or {}).get("calls", {}).get("review")
         if recorded is not None:
-            return json.loads(_canonical(recorded))
+            review_ = json.loads(_canonical(recorded))
+            # A review's guards carry the second its child ran in, but they
+            # were seen by this run: the merge compares `last_seen` with its
+            # own `seen_at` to tell a guard seen this run from a held one,
+            # so a child a second off the parent must not read as held.
+            seen_at = k.get("seen_at")
+            if seen_at and isinstance(review_, dict):
+                for guard in review_.get("guards") or []:
+                    if isinstance(guard, dict):
+                        guard["first_seen"] = guard["last_seen"] = seen_at
+            return review_
 
         def missing(*_a, **_kw):
             raise _ChildReviewMissing("the child's record holds no review of this cluster")
@@ -8121,8 +8140,15 @@ def merge_reviews(args: argparse.Namespace, results: list[tuple[str, str]], *, n
     refuse_all = ""
     writing: list[bool] = []
 
+    # The projects the run sweeps, resolved as `main` resolves them: a
+    # record for a cluster of any other project is refused, not dropped.
+    if discovery is None:
+        validate_args(args, now)  # sets the declared scope `discover_fleet` reads
+        discovery = discover_fleet(project_override(args) or None, run=_no_parent_reads, forced=forced_clusters(args))
+    swept = set(discovery[0]) | {c.split(CLUSTER_KEY_SEPARATOR)[0] for c in forced_clusters(args)}
+
     def reads_for(ledger: dict, guards: dict) -> Reads:
-        reads, refused = _replay_reads(results, ledger, guards, run_flags(args), refuse_all)
+        reads, refused = _replay_reads(results, ledger, guards, run_flags(args), refuse_all, swept)
         refused_out.update(refused)
         return reads
 

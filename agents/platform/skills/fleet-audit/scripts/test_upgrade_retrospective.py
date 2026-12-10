@@ -7546,6 +7546,55 @@ class ClusterReviewMergeTest(unittest.TestCase):
         self.assertEqual(merged["refused_reviews"], {})
         self.assertEqual(self.comparable(direct), self.comparable(merged))
 
+    def test_a_merge_off_its_childrens_second_reports_what_a_same_second_merge_does(self):
+        # The children and the parent read their own clocks, so the parent
+        # merges a second or more off the second its children reviewed in.
+        # The guards a child files this run are this run's, whatever the
+        # skew: never a second "not reviewed this run" block for a cluster
+        # the run reviewed.
+        for first_run in (True, False):
+            with self.subTest(first_run=first_run):
+                self.tearDown()
+                self.setUp()
+                if not first_run:
+                    ur.collect(args(), run=FakeFleet(), now=NOW - timedelta(days=7), session=FakeSession())
+                results = self.results(FakeFleet, NOW)
+                same = ur.merge_reviews(args(dry_run=True), results, now=NOW)
+                self.assertTrue(same["sections"]["errors"], "the fleet must file failure findings for this to mean anything")
+                for skew in (timedelta(seconds=1), timedelta(seconds=-1), timedelta(minutes=5)):
+                    with self.subTest(skew=skew):
+                        off = ur.merge_reviews(args(dry_run=True), results, now=NOW + skew)
+                        self.assertEqual(off["refused_reviews"], {})
+                        # The parent's own stamp and its own operations window
+                        # move with its second; past those, the report must be
+                        # the same-second merge's.
+                        def at_now(part, skew=skew):
+                            text = json.dumps(part)
+                            for at in (lambda t: t, lambda t: ur.parse_since(args().since, t)):
+                                text = text.replace(ur.fmt_ts(at(NOW + skew)), ur.fmt_ts(at(NOW)))
+                            return json.loads(text)
+
+                        self.assertEqual(at_now(off["sections"]), same["sections"])
+                        self.assertEqual(at_now(off["reviews"]), same["reviews"])
+
+    def test_a_record_outside_the_merges_projects_is_refused_on_record(self):
+        # A merge handed other projects than it delegated must not report a
+        # clean, empty run: each record is refused, a failed read, and the
+        # manifest is partial with the cluster gate-failed.
+        results = self.results(FakeFleet, NOW)
+        # The merge's own projects keep their records.
+        same = ur.merge_reviews(args(dry_run=True, scope_projects=PROJECT), results, now=NOW)
+        self.assertEqual(same["refused_reviews"], {})
+        out = {"manifest_file": str(self.home / "m.json"), "output": str(self.home / "out.json"), "report": str(self.home / "r.md")}
+        merged = ur.merge_reviews(args(scope_projects="other-project", **out), results, now=NOW)
+        self.assertEqual(merged["refused_reviews"], {SEEDED: ur.OUTSIDE_MERGE_SCOPE_TEXT, GEMMA: ur.OUTSIDE_MERGE_SCOPE_TEXT})
+        self.assertEqual(merged["reviews"], [])
+        for target in (SEEDED, GEMMA):
+            self.assertIn(ur.CHILD_RECORD_MISSING_TEXT.format(cluster=target, reason=ur.OUTSIDE_MERGE_SCOPE_TEXT), merged["failed_reads"])
+        self.assertTrue(merged["manifest"]["partial"])
+        entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
+        self.assertEqual({entries[t]["outcome"] for t in (SEEDED, GEMMA)}, {ur.MANIFEST_OUTCOME_GATE_FAILED})
+
     def test_a_run_after_one_cluster_upgraded_from_records_is_the_run_that_reads(self):
         ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
         later = NOW + timedelta(days=7)
