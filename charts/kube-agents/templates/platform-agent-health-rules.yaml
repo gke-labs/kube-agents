@@ -4,13 +4,13 @@ The health cohorts as Managed Prometheus rules, one Rules object per install,
 evaluated by the managed rule-evaluator against this namespace's metrics. Every
 alert reads the operator's gauges (usage_gauges.go in k8s-operator), per agent,
 by agent_namespace and agent; the ratios are recorded once and the alerts read
-the recorded series, so a dashboard and an alert see one number. Two alerts
+the recorded series, so a dashboard and an alert see one number. Three alerts
 are the exceptions: the scrape alert reads `up`, and the Slack alert reads the
 A2A gateway's own connection gauge, by its scrape job, which only the replica
 holding a Slack install's socket serves (a gateway on another
 backend, or a standby replica, serves no sample, so the alert never fires
-there). The profile-task alert reads the dispatcher's own task counter, by its
-scrape job and profile. None of the three carries the agent labels; the four
+there), and the profile-task alert reads the dispatcher's own task counter, by
+its scrape job and profile. None of the three carries the agent labels; the four
 rules below bind the alerts over the operator's gauges.
 
 Four rules of PromQL here, each held by tests/test_chart_platform_agent_health_rules.py:
@@ -22,7 +22,8 @@ Four rules of PromQL here, each held by tests/test_chart_platform_agent_health_r
   series for its staleness window without doubling a reading.
 - A recorded series carries the scoping labels the rule-evaluator appends
   (project_id, location, cluster, namespace) and an inline `max by` side does
-  not, so every `and` and `unless` matches `on (agent_namespace, agent)`.
+  not, so every `and` and `unless` matches `on (agent_namespace, agent)`, or
+  `on (namespace, job, profile)` over the dispatcher's counter.
 - A delta() or resets() runs over a `max by` recorded series, never over the
   raw gauge. The proposal fields are forge readings that fall when a
   repository leaves the managed list or a proposal is deleted, so increase()
@@ -49,7 +50,8 @@ Four rules of PromQL here, each held by tests/test_chart_platform_agent_health_r
 
 Off by default: see values.yaml. The thresholds are required rather than
 defaulted here, and the schema requires every key of the block but
-slackDisconnectedFor (defaulted below, since it came after the list), so a
+slackDisconnectedFor and the two profile-task keys (defaulted below, since
+they came after the list), so a
 --reuse-values upgrade from a release that predates them fails with a message
 rather than rendering rules at numbers this template made up. The rules read
 the operator's scrape, so enabling them without it is refused at render.

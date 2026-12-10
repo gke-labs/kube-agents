@@ -238,3 +238,29 @@ func TestUnstartedEndsAreCountedWithoutADuration(t *testing.T) {
 		}
 	})
 }
+
+// Every configured profile, tier and kind has its counter series at zero
+// before any task ends, so increase() sees the first end.
+func TestTheCounterSeriesStartAtZero(t *testing.T) {
+	b := newBus(t, "tse-0")
+	b.ensure("tse", 2, 0, "read")
+	d, _ := b.runDispatcher(testConfig(), oneProfile("tse", 2, "tse-0"), &fakeVerifier{})
+	waitFor(t, 10*time.Second, "the seeded series", func() bool {
+		for _, kind := range metricsKinds {
+			for _, end := range metricsEnds {
+				if sample(t, d.Metrics(), taskEndsName, "tse", "read", kind, end) == nil {
+					return false
+				}
+			}
+		}
+		return true
+	})
+	if n := totalEnds(t, d.Metrics()); n != 0 {
+		t.Errorf("%v ends counted before any task, want 0", n)
+	}
+	m := NewMetrics()
+	m.seed("p", "read", "made-up")
+	if s := sample(t, m, taskEndsName, "p", "read", "made-up", EndFinished); s != nil {
+		t.Errorf("seeded a kind outside the closed list")
+	}
+}

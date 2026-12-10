@@ -175,9 +175,11 @@ type holding struct {
 	// (syncEndingTiers, #5850): the hold ends the task at once, and so does
 	// runJob for a task whose Job is still starting (#6134).
 	tierEnded bool
-	// end is the end label of the terminal the dispatcher wrote for the
-	// task (publishTerminalRetry), "" when none was written: settle counts
-	// it. The goroutine that holds the task writes it and settles it.
+	// end is the end label of the terminal the dispatcher decided for the
+	// task (publishTerminalRetry), set whether the terminal landed or was
+	// given up on, and "" when the dispatcher decided none (a final
+	// renewal): settle counts it. The goroutine that holds the task writes
+	// it and settles it.
 	end string
 
 	renewals chan renewal
@@ -570,6 +572,12 @@ func (d *Dispatcher) syncBindings(ctx context.Context) {
 				added[slot] = append(added[slot], dur.Name)
 			}
 		}
+	}
+	// The counter's series exist at zero for each durable the config lists,
+	// so a rule's increase() sees a series' first end (metrics.go, seed).
+	// The registry has its own lock and never takes d.mu.
+	for name, dur := range durables {
+		d.metrics.seed(want[name], dur.Tier, dur.Kind)
 	}
 	now := d.now()
 	var start []int

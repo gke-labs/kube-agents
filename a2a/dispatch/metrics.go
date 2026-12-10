@@ -49,9 +49,12 @@ const (
 	EndRejected       = "rejected"
 )
 
-// metricsKinds is the kind label's closed list: the dispatcher's submit
-// kinds (lib.dispatcherSubmitKinds).
-var metricsKinds = []string{lib.SubmitKindTop, lib.SubmitKindChild}
+// metricsKinds is the kind label's closed list: the kinds the operator makes
+// a durable for.
+var metricsKinds = lib.DispatcherSubmitKinds()
+
+// metricsEnds is every value of the end label, for seed.
+var metricsEnds = []string{EndFinished, EndFailedDeadline, EndFailedLease, EndFailedNoWorker, EndFailedOther, EndCanceled, EndRejected}
 
 // taskDurationBuckets spans a quick lookup to the longest profile deadline
 // in practice: one second to two hours.
@@ -108,6 +111,20 @@ func (m *Metrics) taskEnded(profile, tier, kind, end string, ran time.Duration, 
 	}
 }
 
+// seed creates the counter's series for every end of one profile, tier and
+// kind at zero. A series that first appears at 1 has no earlier sample, so
+// increase() over it misses that first end; the dispatcher runs as one pod,
+// and every restart starts every series again. Durations are not seeded: the
+// health rule reads the counter only.
+func (m *Metrics) seed(profile, tier, kind string) {
+	if m == nil || !slices.Contains(metricsKinds, kind) {
+		return
+	}
+	for _, end := range metricsEnds {
+		m.taskEnds.WithLabelValues(profile, tier, kind, end)
+	}
+}
+
 // endOf names the end of a terminal the dispatcher wrote, in state with
 // reason.
 func endOf(state lib.TaskState, reason string) string {
@@ -137,9 +154,10 @@ func recordStart(rec lib.LeaseRecord) time.Time {
 	return rec.RenewedAt
 }
 
-// countSettled counts a held task once it is settled. The end its terminal
-// wrote is on the holding (publishTerminalRetry); a holding settled with
-// none ended on its worker's final renewal.
+// countSettled counts a held task once it is settled. The end the dispatcher
+// decided is on the holding (publishTerminalRetry), whether its terminal
+// landed or was given up on; a holding with none ended on its worker's final
+// renewal.
 func (d *Dispatcher) countSettled(h *holding, rec lib.LeaseRecord) {
 	end := h.end
 	if end == "" {
