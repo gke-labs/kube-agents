@@ -270,8 +270,9 @@ func (r *PlatformAgentReconciler) proxyProfileMapWrittenAt(live *corev1.Secret) 
 }
 
 // proxyProfileMapClock reads the live identities Secret and when it was
-// written. No Secret (nil, nil) leaves known false, so no pod counts as
-// started after the write and no bound has passed.
+// written. No Secret (nil, nil), or none this operator's field manager wrote,
+// leaves known false: no pod counts as started after the write, and there is
+// no bound to wait out.
 func (r *PlatformAgentReconciler) proxyProfileMapClock(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*corev1.Secret, time.Time, bool, error) {
 	live := &corev1.Secret{}
 	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: profileIdentitiesSecretName(agent)}, live); err != nil {
@@ -306,8 +307,8 @@ type proxyProfileMapHeld struct {
 // loaded. Otherwise the proxy falls back to its rollout (today's roll: the
 // map's hash on the template, every replica on the template) when it can't
 // report (a replica without the gauge, or no read possible) or when the
-// bound has passed since the write. Within the bound, a replica on another
-// map holds it.
+// bound has passed since the write, or the write time is unknown. Within the
+// bound, a replica on another map holds it.
 func (r *PlatformAgentReconciler) proxyProfileMapHolds(ctx context.Context, agent *agentv1alpha1.PlatformAgent, target proxyProfileTarget, want string, writtenAt time.Time, known bool, now time.Time) (proxyProfileMapHeld, error) {
 	log := logf.FromContext(ctx)
 	held := proxyProfileMapHeld{confirmation: proxyProfileConfirmation{Proxy: target.name}}
@@ -325,7 +326,12 @@ func (r *PlatformAgentReconciler) proxyProfileMapHolds(ctx context.Context, agen
 			return held, nil
 		case confirmation.Fallback != "":
 			held.fallback = "replica " + confirmation.Fallback + " reports no profile map generation (an image older than the readers)"
-		case known && now.Sub(writtenAt) >= proxyProfileMapBound:
+		case !known:
+			// No write of this operator's on record (a Secret an older
+			// operator wrote, before the first change since the upgrade):
+			// nothing to measure a bound from, so none is waited out.
+			held.fallback = fmt.Sprintf("replica %s has not reported the map, and the map's write time is unknown", confirmation.Pending[0].Pod)
+		case now.Sub(writtenAt) >= proxyProfileMapBound:
 			held.fallback = fmt.Sprintf("replica %s has not reported the map within %s of the write", confirmation.Pending[0].Pod, proxyProfileMapBound)
 		default:
 			return held, nil
@@ -383,9 +389,12 @@ type proxyProfileMapPass struct {
 // pass's own read of the profile configuration; held is false whenever it
 // can't tell, which keeps the route as it is.
 func (r *PlatformAgentReconciler) kubeProxyHoldsProfileMap(ctx context.Context, agent *agentv1alpha1.PlatformAgent, read credentialProxyProfileRead, now time.Time) (proxyProfileMapHeld, error) {
-	_, writtenAt, known, err := r.proxyProfileMapClock(ctx, agent)
+	live, writtenAt, known, err := r.proxyProfileMapClock(ctx, agent)
 	if err != nil {
 		return proxyProfileMapHeld{}, err
+	}
+	if proxyProfileMapSettled(live, read.config) {
+		return proxyProfileMapHeld{holds: true, confirmation: proxyProfileConfirmation{Proxy: proxyNameKubeProxy, Confirmed: true}}, nil
 	}
 	return r.proxyProfileMapHolds(ctx, agent, proxyProfileTargets(agent)[0], profileIdentitiesSHA256(read.config), writtenAt, known, now)
 }
@@ -407,6 +416,10 @@ func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, 
 	live, writtenAt, known, err := r.proxyProfileMapClock(ctx, agent)
 	if err != nil || live == nil {
 		return proxyProfileMapPass{}, err
+	}
+	if proxyProfileMapSettled(live, read.config) {
+		// Confirmed by an earlier pass, which wrote the condition.
+		return proxyProfileMapPass{}, nil
 	}
 	want := profileIdentitiesSHA256(read.config)
 	targets := proxyProfileTargets(agent)
@@ -562,4 +575,16 @@ func proxyHeldProfiles(ctx context.Context, reader client.Reader, agent *agentv1
 		}
 	}
 	return held, nil
+}
+
+// proxyProfileMapSettled reports whether a pass has already recorded every
+// proxy holding c: the record is c's, entry for entry. A replica started
+// since mounts the same map, so nothing is read again until the map changes;
+// a pass on a settled map reads no replica.
+func proxyProfileMapSettled(live *corev1.Secret, c credentialProxyProfileConfig) bool {
+	if live == nil {
+		return false
+	}
+	record, ok := live.Annotations[profileIdentitiesConfirmedAnnotation]
+	return ok && record == encodeProfileIdentityDigests(profileIdentityDigests(c))
 }

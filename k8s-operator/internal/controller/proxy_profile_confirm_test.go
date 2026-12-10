@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -326,16 +327,27 @@ func TestProxyProfileMapHolds(t *testing.T) {
 	}
 }
 
-// With no write time the bound never passes on its own: a replica on another
-// map holds the route until it reports, or its rollout decides because it
-// can't.
+// With no write time on record (a Secret an older operator wrote) there is
+// no bound to wait out: a replica on another map hands the answer to the
+// rollout at once, as a binding works today, rather than holding forever.
 func TestProxyProfileMapHoldsWithoutAWriteTime(t *testing.T) {
 	agent := a2aTestAgent()
-	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, confirmTestPod(agent, "kp-a", time.Now().Add(-time.Hour))).Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op", proxyGeneration: answers{"kp-a": {on("old")}}.reader(t)}
-	got, err := r.proxyProfileMapHolds(context.Background(), agent, proxyProfileTargets(agent)[0], "want", time.Time{}, false, time.Now())
-	if err != nil || got.holds || got.fallback != "" {
-		t.Errorf("got %+v, %v; want held, no fallback", got, err)
+	for name, tc := range map[string]struct {
+		updated int32
+		holds   bool
+	}{
+		"rolled out onto the map": {1, true},
+		"still rolling":           {0, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, confirmTestPod(agent, "kp-a", time.Now().Add(-time.Hour)),
+				confirmTestDeployment(agent, "want", 1, tc.updated)).Build()
+			r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op", proxyGeneration: answers{"kp-a": {on("old")}}.reader(t)}
+			got, err := r.proxyProfileMapHolds(context.Background(), agent, proxyProfileTargets(agent)[0], "want", time.Time{}, false, time.Now())
+			if err != nil || got.holds != tc.holds || got.fallback == "" {
+				t.Errorf("got %+v, %v; want holds %v by the rollout", got, err, tc.holds)
+			}
+		})
 	}
 }
 
@@ -471,5 +483,31 @@ func TestReconcileProxyProfileMapWithoutAMap(t *testing.T) {
 	pass, err = r.reconcileProxyProfileMap(context.Background(), agent, credentialProxyProfileRead{err: errors.New("unread")}, kubeProxyProfileState{}, time.Now())
 	if err != nil || pass.verdict != nil {
 		t.Errorf("an unread configuration: %+v, %v; want nothing written", pass, err)
+	}
+}
+
+// A pass on a map an earlier pass confirmed reads no replica: the record
+// says every proxy held it, and a replica started since mounts it.
+func TestASettledMapReadsNoReplica(t *testing.T) {
+	agent := a2aTestAgent()
+	config := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{{ServiceAccount: "sa-a", Profile: "a", Tier: "read"}}}
+	settled := identitiesSecretFor(agent, config, encodeProfileIdentityDigests(profileIdentityDigests(config)))
+	kp := confirmTestPod(agent, "kp-a", time.Now().Add(-time.Hour))
+	cp := confirmTestPod(agent, "cp-a", time.Now().Add(-time.Hour))
+	cp.Labels = credentialProxySelector(agent)
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, settled, kp, cp).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op", proxyGeneration: answers{}.anyPort(t)}
+	held, err := r.kubeProxyHoldsProfileMap(context.Background(), agent, credentialProxyProfileRead{config: config}, time.Now())
+	if err != nil || !held.holds {
+		t.Errorf("kube-proxy on a settled map: %+v, %v; want held", held, err)
+	}
+	pass, err := r.reconcileProxyProfileMap(context.Background(), agent, credentialProxyProfileRead{config: config}, kubeProxyProfileState{gate: config}, time.Now())
+	if err != nil || pass.verdict != nil || pass.requeue != 0 {
+		t.Errorf("a settled map: %+v, %v; want nothing to write or wait for", pass, err)
+	}
+	// One more profile: the record no longer matches, and the replicas are read.
+	grown := credentialProxyProfileConfig{Identities: append(slices.Clone(config.Identities), credentialProxyProfileIdentity{ServiceAccount: "sa-b", Profile: "b", Tier: "read"})}
+	if proxyProfileMapSettled(settled, grown) {
+		t.Error("a grown map reads as settled")
 	}
 }
