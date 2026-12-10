@@ -155,6 +155,14 @@ type Usage struct {
 // worker forwards only such lines to its own log.
 const RefusalLogPrefix = "tool refused: "
 
+// ModelCutRetryLogPrefix starts the one line the harness writes to its
+// stderr when a streamed model call is cut before any of its answer arrived
+// and the harness sends it again (#9058): the prefix, the milliseconds the
+// call ran before the cut, and " ms; retrying once". It carries no request or
+// answer text. The worker forwards such lines to its own log, so a run's log
+// counts the retries as well as the cuts.
+const ModelCutRetryLogPrefix = "model stream cut before any content after "
+
 // IsHistoryBoundary reports whether a conversation event is a compaction
 // summary or a checkpoint. core-agent marks one in its custom metadata and
 // starts every later request from the latest, so the adapter keeps only the

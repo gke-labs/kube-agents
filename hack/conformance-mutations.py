@@ -467,6 +467,56 @@ MUTATIONS: list[Mutation] = [
         "on the line before -- one profile has a caller for each of its tiers",
     ),
     Mutation(
+        "A3-task-credential-audience-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if type(audience) is not str or audience != AUDIENCE:\n",
+         "    if type(audience) is not str:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "take a credential for another audience, since the claims that only this "
+        "audience carries are refused for another one above -- a credential that "
+        "the dispatcher minted for the NATS callout then opens the broker",
+    ),
+    Mutation(
+        "A3-task-credential-ceiling-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if exp - now > max_lifetime + skew:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the expiry out of the lifetime ceiling, since the span from the "
+        "issue time is compared below -- a credential whose issue time is inside "
+        "the skew then lives past the ceiling from now",
+    ),
+    Mutation(
+        "A3-task-credential-span-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if exp - iat > max_lifetime + skew:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the span out of the lifetime ceiling, since the expiry is compared "
+        "with now above -- a credential that was issued long ago then counts as a "
+        "short one",
+    ),
+    Mutation(
+        "A3-task-credential-profile-case-folded",
+        "agents/platform/scripts/task_credential.py",
+        ("    if claims.profile != identity.profile:\n",
+         "    if claims.profile.lower() != identity.profile.lower():\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "compare the profile with no regard to case, since a profile name is a "
+        "lowercase label -- the identity entry is then not compared as it is "
+        "written",
+    ),
+    Mutation(
+        "A3-task-credential-tier-by-prefix",
+        "agents/platform/scripts/task_credential.py",
+        ("    if claims.tier != identity.tier:\n",
+         "    if not identity.tier.startswith(claims.tier):\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "take a tier that the caller's tier starts with, since the tiers of one "
+        "profile share their first word -- a credential of one tier then binds "
+        "to the caller of another",
+    ),
+    Mutation(
         "A3-exec-handler-drops-the-confined-command",
         "agents/platform/scripts/credential_proxy.py",
         ("            argv, kubeconfig_context = confined.argv, confined.kubeconfig_context\n",
@@ -638,6 +688,88 @@ MUTATIONS: list[Mutation] = [
         "the no-task one",
     ),
     Mutation(
+        "A3-schedule-route-prefix-match",
+        "agents/platform/scripts/schedule_tool.py",
+        ("    return path == SCHEDULE_ROUTE\n",
+         "    return path.startswith(SCHEDULE_ROUTE)\n"),
+        "test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing",
+        "match the schedule route as a prefix, like the relay's other routes -- "
+        "every look-alike path then reaches the tool's handler",
+    ),
+    Mutation(
+        "A3-schedule-tool-ignores-its-switch",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if not self.schedule_tool_enabled:\n",
+         "        if False:\n"),
+        "test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing",
+        "drop the on/off check, since every verb fails closed anyway -- the "
+        "tool is then offered on installs that mint no run claims",
+    ),
+    Mutation(
+        "A3-schedule-route-falls-through-to-the-relay",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        rule, reply = schedule_tool.reply(message)\n",
+         "        return self._handle_mcp_relay()\n"),
+        "test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing",
+        "hand the schedule route to the MCP relay like any brokered server -- "
+        "the request then leaves the broker",
+    ),
+    Mutation(
+        "A3-schedule-tool-answers-a-call",
+        "agents/platform/scripts/schedule_tool.py",
+        ("            if name in TOOL_NAMES:\n                return RULE_NOT_AVAILABLE, not_available(request_id)\n",
+         "            if name in TOOL_NAMES:\n                return RULE_NOT_AVAILABLE, {\"jsonrpc\": mcp_policy.JSONRPC_VERSION, \"id\": request_id, \"result\": {}}\n"),
+        "test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing",
+        "answer a tool call with an empty success while the writer is wired up "
+        "-- the agent then reads a write that never happened as done",
+    ),
+    Mutation(
+        "A3-schedule-route-opened-to-chat",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    (schedule_tool.SCHEDULE_ROUTE, (CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE)),\n",
+         "    (schedule_tool.SCHEDULE_ROUTE, (CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE, CALLER_ROLE_CHAT)),\n"),
+        "test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing",
+        "let the chat role reach the schedule tool, as it reaches the relay -- "
+        "the gateway holds no requester to write on",
+    ),
+    Mutation(
+        "A3-schedule-claims-on-every-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not carry or getattr(claims, \"requester\", None) is None:\n",
+         "    if getattr(claims, \"requester\", None) is None:\n"),
+        "test_A3_the_schedule_claims_ride_the_schedule_route_alone",
+        "carry the requester and interactive on every route, so any handler can "
+        "read them -- a route that grants on them later then grants off the tool",
+    ),
+    Mutation(
+        "A3-schedule-client-route-prefix-match",
+        "agents/platform/scripts/credential_proxy_client.py",
+        ("    return path == SCHEDULE_ROUTE\n",
+         "    return path.startswith(SCHEDULE_ROUTE)\n"),
+        "test_A3_the_clients_send_a_claims_only_credential_on_the_schedule_and_report_routes_alone",
+        "match the schedule route as a prefix in the client -- a claims-only "
+        "credential then goes to look-alike paths",
+    ),
+    Mutation(
+        "A3-schedule-client-sends-claims-only-everywhere",
+        "agents/platform/scripts/credential_proxy_client.py",
+        ("            allowed = _audit_reports_path(path) or _schedule_path(path)\n",
+         "            allowed = True\n"),
+        "test_A3_the_clients_send_a_claims_only_credential_on_the_schedule_and_report_routes_alone",
+        "send a claims-only credential everywhere, since the broker treats it "
+        "as no task -- every route then sees a credential it need not",
+    ),
+    Mutation(
+        "A3-schedule-go-relay-ignores-repo-read",
+        "a2a/worker-adapter/mcprelay.go",
+        (" &&\n\t\tstring(nats[\"repo_read\"]) != \"true\"\n",
+         "\n"),
+        "test_A3_the_clients_send_a_claims_only_credential_on_the_schedule_and_report_routes_alone",
+        "drop the repo_read clause from the Go relay's claims-only reading -- "
+        "it then sends a repository-read credential to the schedule server, "
+        "which the Python client withholds",
+    ),
+    Mutation(
         "A3-other-targetless-credential-admitted",
         "agents/platform/scripts/credential_proxy.py",
         ("        if claims.target is None:\n            # The verifier admits no other targetless shape;",
@@ -796,6 +928,54 @@ MUTATIONS: list[Mutation] = [
         "unpack whatever the broker returns, since the broker admitted the "
         "curator -- a caller that names a project repository managed then has "
         "its records indexed into the shared bank",
+    ),
+    Mutation(
+        "A3-configured-project-indexed",
+        "a2a/memory/curator.go",
+        ("\tif repoIsConfiguredProject(repoID) {\n",
+         "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "leave a configured project repository to the role match and the "
+        "broker's label -- the curator then asks the broker for a snapshot of "
+        "a repository it must never index, on a caller's assertion alone",
+    ),
+    Mutation(
+        "A3-project-list-in-worker-copy",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, ",
+         "var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey, "),
+        "test_A3_a_profile_worker_never_holds_the_project_repository_list",
+        "copy every repository list to the worker, as the managed and context "
+        "ones are -- every profile then reads which project repositories the "
+        "broker answers it as unregistered",
+    ),
+    Mutation(
+        "A3-worker-copy-keeps-moved-project-entry",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("clean, ok := profileWorkerRepoList(v, hidden)", "clean, ok := profileWorkerRepoList(v, nil)"),
+        "test_A3_a_profile_worker_never_holds_the_project_repository_list",
+        "copy the managed and context lists whole, since project_repos itself "
+        "is never copied -- a repository moved to the project role keeps its "
+        "old entry, and every profile reads its name",
+    ),
+    Mutation(
+        "A3-project-dreamed",
+        "a2a/memory/curator.go",
+        ("\tif repoIsConfiguredProject(cleanRepo) {\n", "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "leave the dream path to the broker's project label, since IndexRepo "
+        "already refuses -- a dream request then snapshots a project repository "
+        "and upserts on the label alone",
+    ),
+    Mutation(
+        "A3-curator-mount-drops-project-list",
+        "k8s-operator/internal/controller/platformagent_a2a_curator.go",
+        ("items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}",
+         "items := []corev1.KeyToPath{{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey}}"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "mount the list the curator already resolves roles from -- the project "
+        "refusal then reads no file and a caller's assertion indexes a project "
+        "repository",
     ),
     Mutation(
         "A3-report-read-any-role",
@@ -1473,16 +1653,16 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-mig-unread',
         'agents/platform/scripts/instance_metadata.py',
-        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)\n',
-         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, TEMPLATE_LIST)\n'),
+        ('    MIG_DESCRIBE,\n    MIG_LIST,\n    MIG_LIST_INSTANCES,\n',
+         ''),
         'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
         "leave a managed instance group's instance properties, which carry metadata, unread",
     ),
     Mutation(
         'A3-metadata-template-unread',
         'agents/platform/scripts/instance_metadata.py',
-        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)\n',
-         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST)\n'),
+        ('    TEMPLATE_LIST,\n)\n',
+         ')\n'),
         'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
         "leave an instance template's properties, which carry metadata, unread",
     ),
@@ -2291,8 +2471,8 @@ Mutation(
     Mutation(
         "B1-mcp-write-tool-allowed",
         "agents/platform/scripts/mcp_policy.py",
-        ('        "list_operations",\n    }\n)\n',
-         '        "list_operations",\n        "patch_k8s_resource",\n    }\n)\n'),
+        ('        "run_preflight_check",\n    }\n)\n',
+         '        "run_preflight_check",\n        "patch_k8s_resource",\n    }\n)\n'),
         "test_B1_the_broker_refuses_every_gke_mcp_write_tool",
         "add the one write tool a workflow seems to need to the gke read set -- "
         "every Platform Agent can then patch any workload in the fleet on the "
@@ -3147,6 +3327,16 @@ Mutation(
         "reply with no coding, where the relay asks for none and decodes none",
     ),
     Mutation(
+        "C1-broker-api-answer-of-another-type-relayed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            and not is_json_content_type(upstream.content_type)\n",
+         "            and False\n"),
+        "test_C1_the_api_relay_sends_a_profile_or_session_caller_no_body_of_a_type_other_than_json",
+        "relay a profile or session caller's answer with a body of another "
+        "type as an answer of the JSON type, where the Cloud API relay passes "
+        "on a body of the JSON type alone to these callers",
+    ),
+    Mutation(
         "C1-broker-reply-not-utf8-text-read-as-utf8",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not _is_utf8_text(body):\n", "    if False:\n"),
@@ -3347,6 +3537,24 @@ Mutation(
          "        problem = None\n"),
         "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
         "send the dry run and ignore what it says",
+    ),
+    Mutation(
+        "C3-billing-value-in-statement",
+        "agents/platform/scripts/billing_catalogue.py",
+        ("        clauses.append(\"AND service.description = @service\")\n",
+         "        clauses.append(f\"AND service.description = '{values['service']}'\")\n"),
+        "test_C3_a_billing_query_carries_no_caller_text_into_its_statement",
+        "write a value that passed its shape check into the statement, on the "
+        "ground that the check already made it safe",
+    ),
+    Mutation(
+        "C3-billing-dry-run-not-the-job",
+        "agents/platform/scripts/billing_export.py",
+        ("            \"maximumBytesBilled\": str(setting.max_bytes_per_query),\n",
+         "            **({} if dry_run else {\"maximumBytesBilled\": str(setting.max_bytes_per_query)}),\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "build the dry run apart from the job, since a dry run bills nothing, "
+        "so what BigQuery judged is no longer what runs",
     ),
     Mutation(
         "C3-billing-results-job-check",
@@ -5062,6 +5270,106 @@ Mutation(
         "gateway pod carries with another value, the half-done label migration: "
         "the fence still names the Deployment, selects no pod, and the API "
         "server reports that as success",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-peer-without-its-pod-selector",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n",
+         "kubeagents-system\n      ports:\n        - port: 8444\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "drop the podSelector from kube-proxy's operator peer, so every pod in "
+        "the operator's namespace, the agent's own sandbox included on a "
+        "single-namespace install, reaches kube-proxy's metrics port",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-peer-split-in-two",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n",
+         "kubeagents-system\n        - podSelector:\n            matchLabels:\n"
+         "              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "split kube-proxy's operator peer into two peers, one dash too many: "
+        "the selectors are then ORed, admitting every pod in the operator's "
+        "namespace and any pod carrying the operator's label in the agent's",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-rule-on-the-proxy-port",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kube-agents-operator\n      ports:\n        - port: 8444\n",
+         "kube-agents-operator\n      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "point kube-proxy's operator rule at the proxy port instead of the "
+        "metrics port, so the operator's pods reach the Kubernetes API proxy",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-rule-on-every-port",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kube-agents-operator\n      ports:\n        - port: 8444\n          protocol: TCP\n",
+         "kube-agents-operator\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "drop the ports from kube-proxy's operator rule, which admits the "
+        "operator's pods on every port, the proxy port included",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-on-the-proxy-port-rule",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",
+         "              app: platformagent-shell\n        - namespaceSelector:\n            matchLabels:\n"
+         "              kubernetes.io/metadata.name: kubeagents-system\n          podSelector:\n"
+         "            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n"
+         "      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "add the operator peer to the callers' rule as well, the edit that "
+        "reads as \"the operator needs kube-proxy\" and admits it to the proxy port",
+    ),
+    Mutation(
+        "C1-kube-proxy-fourth-ingress-rule",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n          protocol: TCP\n",
+         "kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n          protocol: TCP\n    - from:\n        - podSelector: {}\n"
+         "      ports:\n        - port: 8444\n          protocol: TCP\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "add a rule beside the operator's admitting every pod in the agent's "
+        "namespace to kube-proxy's metrics port",
+    ),
+    Mutation(
+        "C1-kube-proxy-proxy-port-admits-every-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",
+         "              app: platformagent-shell\n        - podSelector: {}\n      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "add an empty pod selector to the callers' rule, which admits every pod "
+        "in the agent's namespace to the proxy port, the operator's own on a "
+        "single-namespace install",
+    ),
+    Mutation(
+        "C1-kube-proxy-proxy-port-peer-by-expression",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",
+         "              app: platformagent-shell\n        - podSelector:\n            matchExpressions:\n"
+         "              - key: app.kubernetes.io/name\n                operator: In\n"
+         "                values: [kube-agents-operator]\n      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "admit the operator to the proxy port through a matchExpressions "
+        "selector, where a check of matchLabels keys doesn't look",
+    ),
+    Mutation(
+        "C1-kube-proxy-policy-selects-no-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("  podSelector:\n    matchLabels:\n      app: platformagent-kube-proxy\n",
+         "  podSelector:\n    matchLabels:\n      app: platformagent-kube-proxy-old\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "point kube-proxy's policy at a label its pods don't carry: it fences "
+        "no pod, and the API server reports that as success",
+    ),
+    Mutation(
+        "C1-kube-proxy-policy-governs-no-ingress",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      app: platformagent-kube-proxy\n      kubeagents.x-k8s.io/component: kube-proxy\n  policyTypes:\n    - Ingress\n",
+         "      app: platformagent-kube-proxy\n      kubeagents.x-k8s.io/component: kube-proxy\n  policyTypes:\n    - Egress\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "make kube-proxy's policy govern egress only, so its ingress rules "
+        "restrict nothing",
     ),
     Mutation(
         "C1-report-store-admits-every-pod",

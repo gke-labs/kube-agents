@@ -1661,6 +1661,7 @@ describes and the `gcloud compute instances list`, `gcloud compute
 firewall-rules list`, `gcloud compute networks list`, `gcloud compute snapshots list`,
 `gcloud compute forwarding-rules list`, `gcloud compute disks list` and `gcloud compute instances get-serial-port-output`
 reads of the project-scoped roles (`startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`,
+`health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`,
 `declared-mtu-peering`, `psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot`, which have no cluster slot; the account holds
 `roles/compute.viewer` for them, which includes
 `compute.instances.getSerialPortOutput`), the BigQuery `tables.get` reads of `billing-export-table`

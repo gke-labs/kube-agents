@@ -1199,6 +1199,9 @@ FIX_PR_REMINDER_SEND_TIMEOUT_S = 30.0
 INCIDENT_APPLY_CARD_WINDOW_S = 1800
 # How many of a thread's most recent `apply`s are read for their fix cards.
 INCIDENT_APPLIES_SCANNED = 5
+# incident_applies' columns for the fix card's own subscription, when the
+# apply came through the A2A gateway (record_incident_apply, #4381).
+INCIDENT_APPLY_CARD_COLUMNS = ("card_chat_id", "card_thread_id")
 
 # The `kind` a drift record carries, set by the drift detector
 # (`injectKindDrift` in k8s-operator/cmd/drift-detector/inject.go). It is the
@@ -1831,6 +1834,27 @@ def init_db() -> None:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_incident_applies_thread ON incident_applies (chat_id, thread_id, applied_at)"
             )
+            # The subscription the `apply`'s fix card carries, when it is not
+            # the incident's thread: an A2A gateway turn's card is subscribed
+            # to its session and conversation key (kanban_event_routing
+            # ._conversation_route), which the hermes-bridge sends (#4381).
+            # Nullable and added in place, so a row the hook wrote, and every
+            # row from before the columns, still matches on the thread alone.
+            # Each ALTER TABLE stays a string literal so check_sqlite_query_plans.py
+            # does not count it as an unreadable dynamic statement.
+            apply_columns = {row[1] for row in conn.execute("PRAGMA table_info(incident_applies)")}
+            if "card_chat_id" not in apply_columns:
+                try:
+                    conn.execute("ALTER TABLE incident_applies ADD COLUMN card_chat_id TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
+            if "card_thread_id" not in apply_columns:
+                try:
+                    conn.execute("ALTER TABLE incident_applies ADD COLUMN card_thread_id TEXT")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # Every event the watcher forwards, whether or not it was announced
             # in chat. This is the only durable record of one: the watcher's
             # dedup snapshot is a rolling window of *active* incidents keyed by
@@ -2483,9 +2507,11 @@ class FixPullRequest(NamedTuple):
     url: str
 
 
-def _incident_apply_times(session_id: str) -> tuple[str, str, list[float]]:
-    """The incident's thread (chat_id, thread_id) and its most recent `apply` times, newest first.
+def _incident_apply_times(session_id: str) -> tuple[str, str, list[tuple[float, Optional[str], Optional[str]]]]:
+    """The incident's thread (chat_id, thread_id) and its most recent `apply`s, newest first.
 
+    Each `apply` is its time and the fix card's own subscription, (None, None)
+    unless the A2A gateway's bridge recorded one (INCIDENT_APPLY_CARD_COLUMNS).
     Empty when the session has no thread or the thread no `apply`.
     Best-effort, as _incident_pull_request_urls is.
     """
@@ -2495,14 +2521,14 @@ def _incident_apply_times(session_id: str) -> tuple[str, str, list[float]]:
     try:
         with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
             rows = conn.execute(
-                "SELECT applied_at FROM incident_applies WHERE chat_id = ? AND thread_id = ? "
-                "ORDER BY applied_at DESC LIMIT ?",
+                "SELECT applied_at, card_chat_id, card_thread_id FROM incident_applies "
+                "WHERE chat_id = ? AND thread_id = ? ORDER BY applied_at DESC LIMIT ?",
                 (chat_id, thread_id, INCIDENT_APPLIES_SCANNED),
             ).fetchall()
     except Exception as exc:
         logger.warning(f"Could not read session {session_id}'s applies: {exc!r}")
         return chat_id, thread_id, []
-    return chat_id, thread_id, [float(applied_at) for (applied_at,) in rows]
+    return chat_id, thread_id, [(float(at), card_chat, card_thread) for (at, card_chat, card_thread) in rows]
 
 
 def _incident_pull_request_urls(session_id: str) -> list[str]:
@@ -2528,9 +2554,12 @@ def _incident_pull_request_urls(session_id: str) -> list[str]:
         "SELECT e.payload FROM task_events e JOIN tasks t ON t.id = e.task_id "
         "WHERE e.kind = ? AND t.session_id = ? ORDER BY e.created_at DESC, e.id DESC"
     )
+    # The card carries the incident's thread (the Hermes gateway's front door)
+    # or, for an `apply` through the A2A gateway, the subscription its bridge
+    # recorded with it; a row with no card address matches the thread alone.
     apply_card_sql = (
         "SELECT t.id FROM tasks t JOIN kanban_notify_subs s ON s.task_id = t.id "
-        "WHERE s.chat_id = ? AND s.thread_id = ? AND t.assignee = ? "
+        "WHERE ((s.chat_id = ? AND s.thread_id = ?) OR (s.chat_id = ? AND s.thread_id = ?)) AND t.assignee = ? "
         "AND t.created_at >= ? AND t.created_at <= ? ORDER BY t.created_at, t.id LIMIT 1"
     )
     card_sql = (
@@ -2544,10 +2573,11 @@ def _incident_pull_request_urls(session_id: str) -> list[str]:
             # Its own guard, so a board this read cannot use still answers
             # with the incident session's cards above.
             try:
-                for applied_at in applied:
+                for applied_at, card_chat_id, card_thread_id in applied:
                     card = conn.execute(
                         apply_card_sql,
-                        (chat_id, thread_id, INCIDENT_PR_ASSIGNEE, applied_at, applied_at + INCIDENT_APPLY_CARD_WINDOW_S),
+                        (chat_id, thread_id, card_chat_id, card_thread_id,
+                         INCIDENT_PR_ASSIGNEE, applied_at, applied_at + INCIDENT_APPLY_CARD_WINDOW_S),
                     ).fetchone()
                     if card:
                         payloads += [row[0] for row in conn.execute(card_sql, (PR_OPENED_EVENT_KIND, card[0])).fetchall()]
@@ -9633,6 +9663,11 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
     chat_id, thread_id = body.get("chat_id"), body.get("thread_id")
     if not (chat_id and thread_id):
         raise HTTPException(status_code=400, detail="chat_id, thread_id required")
+    # The fix card's own subscription, sent by the hermes-bridge for a turn on
+    # the A2A gateway; both or neither, so the hold never matches half an address.
+    card_chat_id, card_thread_id = body.get("card_chat_id") or None, body.get("card_thread_id") or None
+    if (card_chat_id is None) != (card_thread_id is None):
+        raise HTTPException(status_code=400, detail="card_chat_id and card_thread_id go together")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
         with conn:
             if not conn.execute(
@@ -9640,8 +9675,9 @@ def record_incident_apply(body: Dict[str, Any]) -> Dict[str, str]:
             ).fetchone():
                 raise HTTPException(status_code=404, detail="no incident for thread")
             conn.execute(
-                "INSERT INTO incident_applies (chat_id, thread_id, applied_at) VALUES (?, ?, ?)",
-                (chat_id, thread_id, time.time()),
+                "INSERT INTO incident_applies (chat_id, thread_id, applied_at, card_chat_id, card_thread_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (chat_id, thread_id, time.time(), card_chat_id, card_thread_id),
             )
     return {"status": "recorded"}
 

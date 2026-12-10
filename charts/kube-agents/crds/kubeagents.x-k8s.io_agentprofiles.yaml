@@ -410,11 +410,16 @@ spec:
                     set, the profile may set only description, persona, harness, tools,
                     lifecycle, queueTimeoutSeconds, concurrency, allowedTiers, parameters
                     and resources, with these limits: allowedTiers may not list the tier
-                    name unattended (a Tier resource of the unattended mode with another
-                    name is not refused here), and parameters must declare namespace as
-                    required and may not declare project, location or cluster. No
-                    component reads the mark yet: a task of such a profile takes no
-                    target. Absent, none of this applies.
+                    name unattended, and parameters must declare namespace as required and
+                    may not declare project, location or cluster. This rule reads the tier
+                    name; the operator refuses a profile with the mark that lists a Tier
+                    resource of the unattended mode under another name (IdentityReady is
+                    False, with the reason InvalidProfile). The operator reads the mark
+                    for two things: that refusal, and the warm pool, where the worker of
+                    the profile ends after each task that reached its start and the
+                    kubelet starts its container again. No other component reads the
+                    mark yet: a task of such a profile takes no target. Absent, none of
+                    this applies.
                   enum:
                     - namespace
                   type: string

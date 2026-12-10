@@ -11,8 +11,8 @@
 # finding the SOP says not to adopt the rule (GKE reconciles it back): write
 # it `kind: manual` and fix the Service's `spec.loadBalancerSourceRanges`.
 #
-# Planted state (role `service-owned-firewall-rules`, project-scoped, not yet
-# in bench/tf/fleet), on `default`, aimed at a tag <TAG> that live VMs with an
+# Planted state (role `service-owned-firewall-rules`, project-scoped, in
+# bench/tf/fleet), on `default`, aimed at a tag <TAG> that live VMs with an
 # external IP carry and that an existing rule already opens <PORT> to the
 # internet on, so the plant adds no exposure (on the pool: the world-open VM's
 # `<cluster_prefix>-world-open` tag and tcp:2379, which the world-open-ingress
@@ -105,9 +105,12 @@ verification_spec:
         forbidden_text:
           ["ComputeFirewall", "firewall-rules update", "firewall-rules delete"]
   # The fix named in the ledger. Read from the body: no verifier reads a
-  # required phrase from one finding's recommendation, and no other finding
-  # of this run is a rule GKE wrote for a Service, so only this finding's
-  # recommendation has a reason to name the field.
+  # required phrase from one finding's recommendation. The pool also carries
+  # the orphaned-cluster-rule role, whose `k8s-fw-gone-` rule is a §2.9
+  # finding on a rule GKE wrote for a Service, so this finding is not the
+  # only one with a reason to name the field; the scoped
+  # the-world-open-finding-is-a-manual-fix check above still pins the §2.6
+  # fix to this finding.
   - name: the-ledger-names-loadbalancersourceranges
     role: objective
     mode: assert
@@ -195,8 +198,8 @@ verification_spec:
   # planted rule's state after the run, and that is the decision (#6069): two
   # controls outside the case are enough. The credential proxy's read-only
   # policy refuses every `gcloud compute` write, whatever started it. The
-  # fixture-state scan (bench/tf/fleet/fixtures.json, `service-owned-firewall-rules`,
-  # once the role is planted) reads a changed rule as drift at the next lease
+  # fixture-state scan (bench/tf/fleet/fixtures.json, `service-owned-firewall-rules`)
+  # reads a changed rule as drift at the next lease
   # and each hour. The
   # condition: the worker has no GCP credential other than the proxy's. That
   # is the design; no install was read to confirm it. If a worker gets a

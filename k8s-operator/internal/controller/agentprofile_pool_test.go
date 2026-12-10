@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"slices"
@@ -53,6 +54,73 @@ func TestOnlyADelegatingProfilesWorkerGetsTheDelegateTool(t *testing.T) {
 					mode, profileWorkerDelegatesEnv, opt, hasOpt, profileWorkerDelegateToolEnv, off)
 			}
 		}
+	}
+}
+
+// Only the warm pool of a profile with the mark (spec.targetShape: namespace)
+// tells its worker to end after each task that reached its start: the kubelet
+// then starts the container again (restartPolicy Always). The mark adds that
+// one env entry to the pool and changes nothing else of it. The pool of a
+// profile with no mark does not have the entry. The Job template does not
+// have it, with the mark or with no mark: a Job's worker ends after its one
+// task already.
+func TestOnlyAMarkedProfilesWarmPoolRestartsItsWorkerAfterEachTask(t *testing.T) {
+	// The worker adapter's EnvProfileRestartAfterTask, by its literal name
+	// and value: the two modules share no constant, so each side's test
+	// names the literal.
+	const restartAfterTaskEnv = "A2A_PROFILE_RESTART_AFTER_TASK"
+	agent := a2aTestAgent()
+	plain := testAgentProfile(agent.Namespace, "auditor")
+	marked := testAgentProfile(agent.Namespace, "auditor", func(p *agentv1alpha1.AgentProfile) {
+		p.Spec.TargetShape = agentv1alpha1.AgentProfileTargetShapeNamespace
+	})
+	pool := func(p *agentv1alpha1.AgentProfile) *appsv1.Deployment {
+		return buildProfilePool(agent, p, "read", agentProfileServiceAccountName(p, "read"), true)
+	}
+	jobTemplate := func(p *agentv1alpha1.AgentProfile) *corev1.PodTemplateSpec {
+		return buildProfileJobTemplateAt(agent, p, "read", true, "")
+	}
+	asJSON := func(v any) string {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+
+	markedPool := pool(&marked)
+	spec := &markedPool.Spec.Template.Spec
+	if got, ok := envOf(spec.Containers[0])[restartAfterTaskEnv]; !ok || got != "true" {
+		t.Errorf("the pool of a marked profile has %s=%q (set: %v), want true", restartAfterTaskEnv, got, ok)
+	}
+	if spec.RestartPolicy != corev1.RestartPolicyAlways {
+		t.Errorf("the pool of a marked profile has restartPolicy %s; the kubelet starts the container again only with Always", spec.RestartPolicy)
+	}
+	// With that entry taken out, the pool is the pool of the profile with no
+	// mark: the same entries in the same order, and the same pod.
+	all := spec.Containers[0].Env
+	spec.Containers[0].Env = slices.DeleteFunc(slices.Clone(all), func(e corev1.EnvVar) bool {
+		return e.Name == restartAfterTaskEnv
+	})
+	if got := len(all) - len(spec.Containers[0].Env); got != 1 {
+		t.Errorf("the pool of a marked profile has %d entries named %s, want 1", got, restartAfterTaskEnv)
+	}
+	plainPool := pool(&plain)
+	if _, ok := envOf(plainPool.Spec.Template.Spec.Containers[0])[restartAfterTaskEnv]; ok {
+		t.Errorf("the pool of a profile with no mark has %s", restartAfterTaskEnv)
+	}
+	if got, want := asJSON(markedPool), asJSON(plainPool); got != want {
+		t.Errorf("the mark changes more of the pool than the one env entry:\n marked, entry out: %s\n no mark:           %s", got, want)
+	}
+
+	for name, p := range map[string]*agentv1alpha1.AgentProfile{"no mark": &plain, "marked": &marked} {
+		if _, ok := envOf(jobTemplate(p).Spec.Containers[0])[restartAfterTaskEnv]; ok {
+			t.Errorf("%s: the Job template has %s; a Job's worker ends after its one task already", name, restartAfterTaskEnv)
+		}
+	}
+	if got, want := asJSON(jobTemplate(&marked)), asJSON(jobTemplate(&plain)); got != want {
+		t.Errorf("the mark changes the Job template:\n marked:  %s\n no mark: %s", got, want)
 	}
 }
 
