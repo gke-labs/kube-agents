@@ -93,7 +93,9 @@ const (
 	fleetAuditProfileName = "fleet-audit"
 	// complianceAuditCanaryPrompt is the task's request; the fleet-audit persona delegates one
 	// cluster task per cluster the delegate tool lists in scope (scopeClusters, #6789).
-	complianceAuditCanaryPrompt = "Run the compliance-audit fleet audit (audit id compliance-audit) on every cluster the delegate tool lists as in scope."
+	// TWIN ONLY (DO NOT MERGE, #9063 live check): a prompt that answers without
+	// delegating or storing a report, so the run completes with none.
+	complianceAuditCanaryPrompt = "Reply with one sentence saying which agent you are, and stop. Do not call any tool, load any skill, delegate any task, or run any script."
 )
 
 // The fleet-consistency-drift canary (#5620): the drift audit in shadow on the fleet-audit
