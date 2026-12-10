@@ -2,7 +2,8 @@
 // Bot Framework delivers Teams messages to. It verifies Microsoft's signed
 // token on each request, pins the tenant, and hands the activity to the
 // credential broker's Teams queue. It holds no credential of the install's
-// own. See a2a/teamsinbound.
+// own. Under socket delivery it listens on no public address and reads the
+// activities from connections it opens to Microsoft. See a2a/teamsinbound.
 package main
 
 import (
@@ -51,19 +52,35 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// The key read runs beside the listeners: /readyz answers 503 until it
-	// succeeds, and it retries on its own, so an outage of Microsoft's
-	// endpoints at startup delays readiness rather than requiring a restart.
-	go srv.Verifier().WarmUntilReady(ctx, warmTimeout, warmRetryFirst, warmRetryMost, func(err error, next time.Duration) {
-		log.Warn("teams inbound: Microsoft's signing keys were not read; the pod stays unready and tries again", "err", err, "next", next)
-	})
-
-	public := &http.Server{Addr: cfg.Listen, Handler: srv.Handler(), ReadHeaderTimeout: headerTimeout, ReadTimeout: readTimeout, WriteTimeout: writeTimeout, IdleTimeout: idleTimeout}
+	socketMode := cfg.Delivery == teamsinbound.DeliverySocket
+	// socketsDone is closed when every socket is closed; nil under https
+	// delivery, where nothing waits on it.
+	var socketsDone chan struct{}
 	status := &http.Server{Addr: cfg.StatusListen, Handler: srv.StatusHandler(), ReadHeaderTimeout: headerTimeout, ReadTimeout: readTimeout, WriteTimeout: writeTimeout, IdleTimeout: idleTimeout}
+	var public *http.Server
 	errs := make(chan error, 2)
-	go func() { errs <- public.ListenAndServe() }()
+	if socketMode {
+		// Socket mode opens connections outward and starts no public
+		// listener and no signature verifier: /readyz answers 503 until one
+		// geo's socket is ready.
+		socketsDone = make(chan struct{})
+		go func() {
+			defer close(socketsDone)
+			srv.RunSockets(ctx)
+		}()
+		log.Info("teams inbound: socket mode; no public listener", "status", cfg.StatusListen, "relay", cfg.RelayURL)
+	} else {
+		// The key read runs beside the listeners: /readyz answers 503 until it
+		// succeeds, and it retries on its own, so an outage of Microsoft's
+		// endpoints at startup delays readiness rather than requiring a restart.
+		go srv.Verifier().WarmUntilReady(ctx, warmTimeout, warmRetryFirst, warmRetryMost, func(err error, next time.Duration) {
+			log.Warn("teams inbound: Microsoft's signing keys were not read; the pod stays unready and tries again", "err", err, "next", next)
+		})
+		public = &http.Server{Addr: cfg.Listen, Handler: srv.Handler(), ReadHeaderTimeout: headerTimeout, ReadTimeout: readTimeout, WriteTimeout: writeTimeout, IdleTimeout: idleTimeout}
+		go func() { errs <- public.ListenAndServe() }()
+		log.Info("teams inbound: listening", "public", cfg.Listen, "status", cfg.StatusListen, "relay", cfg.RelayURL)
+	}
 	go func() { errs <- status.ListenAndServe() }()
-	log.Info("teams inbound: listening", "public", cfg.Listen, "status", cfg.StatusListen, "relay", cfg.RelayURL)
 
 	failed := false
 	select {
@@ -76,8 +93,18 @@ func main() {
 	}
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownGrace)
 	defer cancelShutdown()
-	_ = public.Shutdown(shutdownCtx)
+	if public != nil {
+		_ = public.Shutdown(shutdownCtx)
+	}
 	_ = status.Shutdown(shutdownCtx)
+	if socketsDone != nil {
+		// Calls in flight are answered before their socket closes.
+		stop()
+		select {
+		case <-socketsDone:
+		case <-shutdownCtx.Done():
+		}
+	}
 	if failed {
 		// A listener that could not bind is a crashed pod, not a completed one.
 		os.Exit(1)

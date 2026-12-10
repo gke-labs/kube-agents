@@ -136,6 +136,7 @@ type delegateCall struct {
 	Addressee  string             `json:"addressee,omitempty"`
 	Text       string             `json:"text,omitempty"`
 	TextFile   string             `json:"text_file,omitempty"`
+	Script     string             `json:"script,omitempty"`
 	Parameters map[string]string  `json:"parameters,omitempty"`
 	Tasks      []delegateCallTask `json:"tasks,omitempty"`
 }
@@ -144,6 +145,7 @@ type delegateCallTask struct {
 	Addressee  string            `json:"addressee"`
 	Text       string            `json:"text"`
 	TextFile   string            `json:"text_file,omitempty"`
+	Script     string            `json:"script,omitempty"`
 	Parameters map[string]string `json:"parameters,omitempty"`
 }
 
@@ -177,7 +179,9 @@ func expandDelegateCall(call delegateCall, dir string) (lib.DelegateRequest, []e
 	if len(call.Tasks) > lib.DelegateBatchMax {
 		return lib.DelegateRequest{}, nil, fmt.Errorf(refuseBatchTooLong, len(call.Tasks), lib.DelegateBatchMax)
 	}
-	req := lib.DelegateRequest{Addressee: call.Addressee, Parameters: call.Parameters}
+	// A script is carried as sent, so the adapter refuses it on the model's
+	// path (validateDelegate) as it would the same call inline.
+	req := lib.DelegateRequest{Addressee: call.Addressee, Script: call.Script, Parameters: call.Parameters}
 	t, err := text(call.Text, call.TextFile)
 	if err != nil {
 		return lib.DelegateRequest{}, nil, err
@@ -190,7 +194,7 @@ func expandDelegateCall(call delegateCall, dir string) (lib.DelegateRequest, []e
 			if err != nil {
 				return lib.DelegateRequest{}, nil, fmt.Errorf(batchEntryRefusal, i+1, err.Error())
 			}
-			req.Tasks = append(req.Tasks, lib.DelegateTask{Addressee: e.Addressee, Text: t, Parameters: e.Parameters})
+			req.Tasks = append(req.Tasks, lib.DelegateTask{Addressee: e.Addressee, Text: t, Script: e.Script, Parameters: e.Parameters})
 		}
 	}
 	return req, read, nil

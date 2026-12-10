@@ -466,6 +466,19 @@ readonly SLACK_LANE_BOT_TOKEN_SECRET="slack-eval-bot-token"
 readonly SLACK_LANE_APP_TOKEN_SECRET="slack-eval-app-token"
 readonly SLACK_LANE_CHANNEL_SECRET="slack-eval-channel-id"
 readonly SLACK_LANE_TEST_USER_SECRET="slack-eval-test-user-id"
+# The billing export fixture (bench/tf/fleet/billing-export.tf): the view the
+# install's billingExport names, the table behind it, the column the view
+# dates its rows on, the job role the fleet stack binds on the platform
+# service account, and the limits on what the fixture's queries may be billed.
+# The names are the stack's locals, restated; tests/test_ci_deploy_billing_export.py
+# holds the two equal.
+readonly BILLING_EXPORT_FIXTURE_VIEW="billing_export_fixture.gcp_billing_export_v1_fixture"
+readonly BILLING_EXPORT_FIXTURE_ROWS="billing_export_fixture_rows.rows"
+readonly BILLING_EXPORT_FIXTURE_LOCATION="US"
+readonly BILLING_EXPORT_FIXTURE_PARTITION_COLUMN="partition_time"
+readonly BILLING_EXPORT_JOBS_ROLE_ID="kubeAgentsBillingExportJobs"
+readonly BILLING_EXPORT_MAX_BYTES_PER_QUERY="1Gi"
+readonly BILLING_EXPORT_MAX_BYTES_PER_DAY="50Gi"
 readonly AGENT_DEPLOYMENT_NAME="${PLATFORM_AGENT_CR_NAME}-gateway"
 
 # The agent gateway runs one replica, so a node drain or an autoscaler
@@ -822,6 +835,14 @@ readonly PERSONA_FLEET_AUDIT_IMAGE_NAME="persona-fleet-audit"
 # The helpers AgentProfile's persona image (a2a/Dockerfile.persona-helpers,
 # context agents/helpers/persona), built the same way (#5622).
 readonly PERSONA_HELPERS_IMAGE_NAME="persona-helpers"
+# The helpers-cluster AgentProfile's persona image
+# (a2a/Dockerfile.persona-helpers-cluster, context
+# agents/helpers-cluster/persona), built the same way (#5622).
+readonly PERSONA_HELPERS_CLUSTER_IMAGE_NAME="persona-helpers-cluster"
+# The project planner AgentProfile's persona image
+# (a2a/Dockerfile.persona-project-planner, context agents/project-planner/persona),
+# built the same way (#8279).
+readonly PERSONA_PROJECT_PLANNER_IMAGE_NAME="persona-project-planner"
 # The bridge image goes to the operator too (A2A_BRIDGE_IMAGE_ENV_VAR), which
 # renders the bridge sidecar from it.
 readonly A2A_BRIDGE_IMAGE_NAME="hermes-bridge"
@@ -1355,6 +1376,39 @@ if [ "${EVAL_SLACK_LANE:-}" = "1" ]; then
     )
     echo "Slack lane: Slack on through the eval app, home channel ${SLACK_LANE_CHANNEL}, test user ${SLACK_LANE_TEST_USER} allowed and listed in operator.slackTestUsers"
   fi
+fi
+
+# ─── 2a-ii. The billing export fixture ───────────────────────────────────────
+# The install answers cost questions from the fleet stack's billing export
+# fixture, on a project that already carries it. The reconcile plants the
+# fixture and binds the job role in one apply, some hours after the merge that
+# adds them, project by project; until it has reached the leased project the
+# install is left without billingExport, so no query is sent that BigQuery
+# would refuse. The binding is read, never made: the policy read is the
+# runner's roles/viewer. A read that fails leaves the setting off and says so.
+BILLING_EXPORT_HELM_ARGS=()
+billing_export_role="projects/${PROJECT_ID}/roles/${BILLING_EXPORT_JOBS_ROLE_ID}"
+billing_export_member="serviceAccount:${GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+if billing_export_bound="$(gcloud projects get-iam-policy "${PROJECT_ID}" \
+  --flatten='bindings[].members' \
+  --filter="bindings.role=${billing_export_role} AND bindings.members=${billing_export_member}" \
+  --format='value(bindings.role)' 2>/dev/null)"; then
+  if [ "${billing_export_bound}" = "${billing_export_role}" ]; then
+    BILLING_EXPORT_HELM_ARGS=(
+      --set-string "platformAgent.integration.billingExport.jobProject=${PROJECT_ID}"
+      --set-string "platformAgent.integration.billingExport.location=${BILLING_EXPORT_FIXTURE_LOCATION}"
+      --set-string "platformAgent.integration.billingExport.standardTable.table=${PROJECT_ID}.${BILLING_EXPORT_FIXTURE_VIEW}"
+      --set-string "platformAgent.integration.billingExport.standardTable.viewSources[0]=${PROJECT_ID}.${BILLING_EXPORT_FIXTURE_ROWS}"
+      --set-string "platformAgent.integration.billingExport.standardTable.partitionColumn=${BILLING_EXPORT_FIXTURE_PARTITION_COLUMN}"
+      --set-string "platformAgent.integration.billingExport.maxBytesBilledPerQuery=${BILLING_EXPORT_MAX_BYTES_PER_QUERY}"
+      --set-string "platformAgent.integration.billingExport.maxBytesBilledPerDay=${BILLING_EXPORT_MAX_BYTES_PER_DAY}"
+    )
+    echo "Billing export: ${billing_export_role} is bound on ${PROJECT_ID}; the install reads the fixture view ${BILLING_EXPORT_FIXTURE_VIEW}"
+  else
+    echo "Billing export: ${billing_export_role} is not bound on ${PROJECT_ID} (the fleet reconcile has not planted the fixture here); installing without billingExport"
+  fi
+else
+  echo "Billing export: could not read ${PROJECT_ID}'s IAM policy; installing without billingExport"
 fi
 
 # ─── 2b. GitOps Repository for This Run ───────────────────────────────────────
@@ -2188,6 +2242,8 @@ PERSONA_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}:${TAG}"
 PERSONA_TSE_URI="${A2A_IMAGE_PREFIX}/${PERSONA_TSE_IMAGE_NAME}:${TAG}"
 PERSONA_FLEET_AUDIT_URI="${A2A_IMAGE_PREFIX}/${PERSONA_FLEET_AUDIT_IMAGE_NAME}:${TAG}"
 PERSONA_HELPERS_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_IMAGE_NAME}:${TAG}"
+PERSONA_HELPERS_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}:${TAG}"
+PERSONA_PROJECT_PLANNER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}:${TAG}"
 A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[0].name=${A2A_GATEWAY_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[0].value=${A2A_GATEWAY_URI}"
@@ -2246,6 +2302,10 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "profiles.helpers.persona.image.tag=${TAG}"
   --set-string "profiles.helpers.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
   --set-string "profiles.helpers.harness.image.tag=${TAG}"
+  --set-string "profiles.helpersCluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}"
+  --set-string "profiles.helpersCluster.persona.image.tag=${TAG}"
+  --set-string "profiles.helpersCluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
+  --set-string "profiles.helpersCluster.harness.image.tag=${TAG}"
   # The A2A door, for the card-wait stopped ask (above).
   --set-string "operator.extraEnv[11].name=${A2A_AGENT_DOOR_ENV_VAR}"
   --set-string "operator.extraEnv[11].value=${A2A_AGENT_DOOR_ON}"
@@ -2313,7 +2373,7 @@ esac
 # a rebuild would not be grading the thing the release ships.
 if [ -n "${RC_COMMIT_SHA:-}" ]; then
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Skipping image builds: installing published images at ${RC_COMMIT_SHA:0:7} ==="
-  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and tools images, the cluster, tse, fleet-audit and helpers personas and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
+  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and tools images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
@@ -2340,8 +2400,8 @@ else
   # The web console, built on every lane for the same reason: the deploy
   # installs it on every lane, at the reference section 2a gave the chart.
   WEB_CONSOLE_BUILD_SUBSTITUTIONS=",_WEB_CONSOLE_URI=${AR_REPO}/${WEB_CONSOLE_IMAGE_NAME}:${TAG}"
-  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI}"
-  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit and helpers personas and the Hermes bridge sidecar"
+  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI}"
+  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
   if [ -n "${REPLAY_SHADOW_PROXY_URI:-}" ]; then
     REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"
@@ -2727,6 +2787,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     "${FORGE_ARGS[@]}" \
     "${GITHUB_MINTER_ARGS[@]}" \
     ${SLACK_LANE_HELM_ARGS[@]+"${SLACK_LANE_HELM_ARGS[@]}"} \
+    ${BILLING_EXPORT_HELM_ARGS[@]+"${BILLING_EXPORT_HELM_ARGS[@]}"} \
     --set "platformAgent.credentials.create=true" \
     --set-string "platformAgent.credentials.data.API_SERVER_KEY=${API_SERVER_KEY}" \
     --set-string "platformAgent.credentials.data.GEMINI_API_KEY=${AGENT_GEMINI_API_KEY}" \

@@ -402,6 +402,24 @@ func TestEachTurnOfAReusedPodGetsATaskDirectoryOfItsOwn(t *testing.T) {
 	}
 }
 
+// A script the model names reaches the adapter as sent, beside a text_file
+// or not, so the adapter's refusal of a script on the model's path holds.
+func TestAScriptInTheCallIsCarriedToTheAdaptersCheck(t *testing.T) {
+	dir := taskDir(t)
+	path := writeTask(t, dir, "s.task", "a task")
+	single, _, err := expandDelegateCall(delegateCall{Addressee: "cluster", TextFile: path, Script: "x.py"}, dir)
+	if err != nil || single.Script != "x.py" || single.Text != "a task" {
+		t.Fatalf("single shape: %+v %v", single, err)
+	}
+	if validateDelegate(single) == "" {
+		t.Errorf("the adapter's check took a call naming a script")
+	}
+	batch, _, err := expandDelegateCall(delegateCall{Tasks: []delegateCallTask{{Addressee: "cluster", TextFile: path, Script: "y.py"}, {Addressee: "cluster", Text: "b"}}}, dir)
+	if err != nil || len(batch.Tasks) != 2 || batch.Tasks[0].Script != "y.py" || batch.Tasks[1].Script != "" {
+		t.Fatalf("batch: %+v %v", batch, err)
+	}
+}
+
 // A hard link to some other file of the worker's is refused, not forwarded.
 func TestAHardLinkedTaskFileIsRefused(t *testing.T) {
 	dir := taskDir(t)

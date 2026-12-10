@@ -917,7 +917,7 @@ kubectl patch configmap platform-agent-gitops-state -n kubeagents-system --type 
   -p '{"data":{"managed_repos":"[{\"type\":\"github\",\"url\":\"https://ghe.example.com/acme/infra\"}]","context_repos":"[]"}}'
 ```
 
-Keep the GitOps repository first in `managed_repos`, and keep each context repository on the new host in `context_repos`.
+Keep the GitOps repository first in `managed_repos`, and keep each context repository on the new host in `context_repos`. A `project_repos` list, on an install that has one, takes the same edit.
 
 #### Terraform + Helm, without `install.sh`
 
@@ -1213,6 +1213,11 @@ kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
 kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 kubectl apply -f config/admission/agentschedule-creator-policy.yaml
 kubectl apply -f config/admission/operator-rbac-policy.yaml
+# Names no principal as shipped, so it refuses each create and each change of a TeamBinding.
+# First put the user names that may write one into the `principals` variable, as a CEL list in
+# the quoted YAML value: expression: "['ana@example.com']". A later apply of the unchanged file
+# puts the empty list back.
+kubectl apply -f config/admission/teambinding-policy.yaml
 ```
 
 The operator admits no user `AgentSchedule` until the creator policy is in place and its Deployment sets `A2A_AGENTSCHEDULE_CREATOR_POLICY=true`. On this path nothing sets that variable: add it to the operator Deployment yourself, or every user schedule reads `Accepted=False` (`CreatorPolicyMissing`). The chart sets it for you.
@@ -1657,7 +1662,7 @@ When the checks in the entry above pass and a message still gets no reply, follo
 
 On Google Chat the gateway posts a status line for every task ([what a task looks like](docs/site/src/content/docs/concepts/chatops.md#what-a-task-looks-like)); where it stops says what went wrong. Slack keeps no status line, so there a task with no answer shows Working… on the thread until it ends; read the checks below by the bridge's and the gateway's logs.
 
-- **It stays at `⏳ submitted…`.** Nothing has taken the task. (A line reading `⏳ **queued** — N requests are ahead of yours` is waiting its turn behind other conversations' tasks, which is not this.) Tasks on the `platform` route are run by the `hermes-bridge` container in the agent's pod, which logs `hermes bridge consuming` when it starts and `task accepted` for each task:
+- **It stays at `⏳ submitted…`.** Nothing has taken the task. (A line reading `⏳ **queued** — N requests are ahead of yours` is waiting its turn behind other conversations' tasks, which is not this. A line reading `⏳ **queued** — the <agent> agent is busy with other requests` or `… isn't starting new work right now` is an AgentProfile at capacity; the second means its breaker is open, a hand-off failed or its pool has no ready pod, and `kubectl logs -n kubeagents-system deploy/platform-agent-a2a-dispatcher` says which.) Tasks on the `platform` route are run by the `hermes-bridge` container in the agent's pod, which logs `hermes bridge consuming` when it starts and `task accepted` for each task:
   ```bash
   kubectl logs -n kubeagents-system deploy/platform-agent-gateway -c hermes-bridge | tail -n 50
   ```
