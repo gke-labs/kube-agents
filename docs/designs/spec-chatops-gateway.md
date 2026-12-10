@@ -934,7 +934,12 @@ from before the field fails closed). A parent that runs at `unattended`
 parent's scope by the checks above, and carry no trigger, so only the parent writes under the schedule's
 trigger. A child below a scheduled run, at any depth, goes only to a profile whose card lists `unattended`
 (`delegation.unattended-child`): its owner has agreed to scheduled work. The check reads a `scheduled` mark the
-child's record entry carries down the chain, not the parent's tier, since every child below the run runs at `read`. A child's
+child's record entry carries down the chain, not the parent's tier, since every child below the run runs at `read`. A script
+run (a scheduled run whose bound trigger names a script, which its record entry notes at submit) may ask for a script child
+(#8282): an entry naming a script, with no text. The gateway refuses one from any other task (`delegation.script-parent`)
+and one whose script the child profile's card doesn't list (`delegation.unknown-script`). Every rule above applies to it
+as to a model child, and it mints the script into that child's grant and authority block alone. A scriptsOnly profile
+takes a script child and refuses a model child. A child's
 end reaches a profile parent as a `childResult` message on the parent's `.in`, and a refusal as a
 `delegationRefused` one (#4860), which the parent reads while it waits open. Every request the gateway handles
 for a profile task uses one of its delegation rounds, minted or refused, except a busy refusal: with rounds left, a
