@@ -628,7 +628,10 @@ parent's stored `authority` with fresh grants and `via: {taskId, session}` namin
 incarnation that asked. The conversation's rolling line for it, on a backend that keeps one (not
 Slack, a `StatusShower`), is the same "working on" line any task gets, suffixed
 `(delegated to platform)`. A single child a session turn delegates to an AgentProfile gets its `(delegated to <profile>)` line on Slack as well (#6532), since Slack's own status carries nothing of a profile worker's progress; the parent's own line is left in place on the
-parent's history entry and closes on the parent's own terminal, not the child's. From the mint on,
+parent's history entry and closes on the parent's own terminal, not the child's. The delegating turn's own result, the bare hand-off
+line (`delegated to platform`, or `delegated N tasks to …`), isn't posted when every child it minted has its own line: that line
+already names the delegation, and the post led the room's reply ahead of an answer whose opening the person had fixed (#8908). A
+child with no line (a `StatusShower` backend's platform child) keeps the post, as the room's only sign of the delegation. From the mint on,
 the child is the conversation's active task: a follow-up steers it, `stop` cancels it, a status ask
 reports it. A heal releases the child from the conversation's active-task slot, and retires its
 route the same way a terminal would, in its two ordinary cases only: the child's terminal is on the

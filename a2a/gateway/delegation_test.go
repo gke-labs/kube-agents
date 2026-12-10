@@ -211,14 +211,6 @@ func TestADelegateArtifactMintsAChildToPlatform(t *testing.T) {
 	stamp := time.Now().UTC()
 	_ = exec.PublishArtifact(ctx, lib.Artifact{ArtifactID: "a-r", Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "delegated to platform"}}})
 	_ = exec.PublishStatus(ctx, lib.StateCompleted, true)
-	waitFor(t, "parent result relayed", func() bool {
-		for _, p := range r.adapter.postTexts() {
-			if p == "delegated to platform" {
-				return true
-			}
-		}
-		return false
-	})
 	waitFor(t, "parent terminal folded", func() bool {
 		rec, _ := r.g.reg.Get(ctx, conv)
 		return !rec.LastTaskActivity.Before(stamp)
@@ -233,6 +225,14 @@ func TestADelegateArtifactMintsAChildToPlatform(t *testing.T) {
 		}
 		return false
 	})
+	// Its hand-off line isn't posted as an answer: the child's line above
+	// already names the delegation, and a post would lead the room's reply
+	// ahead of the answer (#8908).
+	for _, p := range r.adapter.postTexts() {
+		if p == "delegated to platform" {
+			t.Fatalf("the delegating turn's hand-off line was posted: %q", r.adapter.postTexts())
+		}
+	}
 	rec, _ = r.g.reg.Get(ctx, conv)
 	if rec.ActiveTask == nil || rec.ActiveTask.TaskID != child.TaskID {
 		t.Fatalf("parent terminal cleared the child: %+v", rec.ActiveTask)
@@ -3682,5 +3682,40 @@ func TestEveryWakeGuideLeadsWithTheAskedFormat(t *testing.T) {
 	}
 	if unseen := wakeReplyGuideFor(wakeUnseen, true); !strings.Contains(unseen, "hasn't seen what came back") {
 		t.Errorf("A2A guide = %q, want it to say the person hasn't seen the result", unseen)
+	}
+}
+
+// TestOnlyABareHandOffLineIsHeldBack: a delegating turn's result is held
+// back from the room only when it is exactly the worker's hand-off line, the
+// turn minted children, and every child has its own status line (#8908).
+func TestOnlyABareHandOffLineIsHeldBack(t *testing.T) {
+	rec := &SessionRecord{Tasks: []TaskRef{
+		{ID: "turn", Children: []string{"kid"}},
+		{ID: "kid", Role: taskRoleChild},
+		{ID: "batch", Children: []string{"k1", "k2"}},
+		{ID: "k1", Role: taskRoleChild},
+		{ID: "k2", Role: taskRoleChild},
+		{ID: "lineless-turn", Children: []string{"lineless-kid"}},
+		{ID: "lineless-kid", Role: taskRoleChild, Lineless: true},
+		{ID: "no-child"},
+		{ID: "profile", Tier: "read", Children: []string{"kid"}},
+	}}
+	for _, tc := range []struct {
+		task, result string
+		want         bool
+	}{
+		{"turn", "delegated to platform", true},
+		{"turn", "  delegated to platform\n", true},
+		{"batch", "delegated 2 tasks to cluster, tse", true},
+		{"turn", "delegated to platform; here is what I found so far", false},
+		{"turn", "The fleet is fine.", false},
+		{"lineless-turn", "delegated to platform", false},
+		{"no-child", "delegated to platform", false},
+		{"profile", "delegated to platform", false},
+		{"missing", "delegated to platform", false},
+	} {
+		if got := rec.handOffOnly(tc.task, tc.result); got != tc.want {
+			t.Errorf("handOffOnly(%q, %q) = %v, want %v", tc.task, tc.result, got, tc.want)
+		}
 	}
 }
