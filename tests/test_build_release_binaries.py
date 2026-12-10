@@ -7,6 +7,7 @@ mock go-licenses, which the real hack/licenses/notices.sh runs, so the license
 notices in each archive come through the script the images use.
 """
 
+import os
 import pathlib
 import re
 import subprocess
@@ -123,6 +124,8 @@ class BuildReleaseBinariesTest(unittest.TestCase):
                     "DIST_DIR": str(self.dist),
                     **(env or {}),
                 },
+                # The developer's own go-licenses stays out of reach too.
+                absent=("GO_LICENSES_BIN",),
             ),
             cwd=self.repo_dir,
         )
@@ -356,6 +359,15 @@ class BuildReleaseBinariesTest(unittest.TestCase):
         self.assertIn("GOFLAGS=-mod=readonly GOTOOLCHAIN=local", builds[0])
         self.assertIn(f" go -C {_LICENSE_TOOL_DIR} build -o ", builds[0])
 
+    def test_go_licenses_is_built_for_the_host_whatever_the_caller_exports(self):
+        self._commit_module_and_tag()
+
+        proc = self._run([MOCK_TARGET_RELEASE_TAG], env={"GOOS": "darwin", "GOARCH": "arm64"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        builds = [line for line in self._go_log().splitlines() if GO_LICENSES_PACKAGE in line]
+        self.assertEqual(len(builds), 1, builds)
+        self.assertTrue(builds[0].startswith("GOOS= GOARCH= "), builds[0])
+
     def test_a_prebuilt_go_licenses_is_not_built_again(self):
         self._commit_module_and_tag()
         create_mock_go_binary(self.bin_dir)
@@ -365,14 +377,57 @@ class BuildReleaseBinariesTest(unittest.TestCase):
         self.assertNotIn(GO_LICENSES_PACKAGE, self._go_log())
         self.assertEqual(len(self._go_licenses_calls("save")), len(_PLATFORMS))
 
-    def test_a_failed_go_licenses_build_fails_the_script(self):
+    def test_a_relative_prebuilt_go_licenses_is_found_from_the_module_directory(self):
+        self._commit_module_and_tag()
+        create_mock_go_binary(self.bin_dir)
+        relative = os.path.relpath(self.bin_dir / "mock-go-licenses", self.repo_dir)
+        self.assertFalse(os.path.isabs(relative))
+
+        proc = self._run([MOCK_TARGET_RELEASE_TAG], env={"GO_LICENSES_BIN": relative})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(self._go_licenses_calls("save")), len(_PLATFORMS))
+
+    def test_a_prebuilt_go_licenses_that_is_not_there_fails_the_script(self):
+        # Without k8s-api-proxy every later failure is a warning, so the exit is this check's.
+        self._commit_module_and_tag(with_mcp=True, with_proxy=False)
+        missing = self.bin_dir / "no-such-go-licenses"
+
+        for value in (str(missing), "no-such-dir/go-licenses", str(self.bin_dir)):
+            with self.subTest(value=value):
+                proc = self._run([MOCK_TARGET_RELEASE_TAG], env={"GO_LICENSES_BIN": value})
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn("::warning::", proc.stdout)
+                self.assertFalse(any(self.dist.iterdir()))
+        proc = self._run([MOCK_TARGET_RELEASE_TAG], env={"GO_LICENSES_BIN": str(missing)})
+        self.assertIn(f"GO_LICENSES_BIN '{missing}' is not an executable file", proc.stderr)
+
+    def test_notices_are_collected_from_the_release_commit_not_the_working_tree(self):
         self._commit_module_and_tag(with_mcp=True)
 
+        proc = self._run([MOCK_TARGET_RELEASE_TAG])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self._go_licenses_calls("check") + self._go_licenses_calls("save")
+        self.assertTrue(calls)
+        for line in calls:
+            cwd = line.rsplit(" cwd=", 1)[1]
+            self.assertFalse(cwd.startswith(str(self.repo_dir)), line)
+            self.assertIn(pathlib.Path(cwd).name, ("k8s-api-proxy", "a2a"), line)
+
+    def _assert_a_failed_go_licenses_build_fails_the_script(self):
         proc = self._run([MOCK_TARGET_RELEASE_TAG], fail_build_matching=f"*{GO_LICENSES_PACKAGE}")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("go build failed for go-licenses", proc.stderr)
         self.assertNotIn("::warning::", proc.stdout)
         self.assertFalse(any(self.dist.iterdir()))
+
+    def test_a_failed_go_licenses_build_fails_the_script(self):
+        self._commit_module_and_tag(with_mcp=True)
+        self._assert_a_failed_go_licenses_build_fails_the_script()
+
+    def test_a_failed_go_licenses_build_fails_the_script_with_only_the_optional_binary(self):
+        # Every later failure would be a warning here, so the exit is the build's own.
+        self._commit_module_and_tag(with_mcp=True, with_proxy=False)
+        self._assert_a_failed_go_licenses_build_fails_the_script()
 
     def test_a_license_that_is_not_allowed_fails_k8s_api_proxy(self):
         self._commit_module_and_tag(with_mcp=True)
@@ -456,7 +511,8 @@ class BuildReleaseBinariesTest(unittest.TestCase):
         warnings = [line for line in proc.stdout.splitlines() if line.startswith("::warning::")]
         self.assertEqual(len(warnings), 1, proc.stdout)
         self.assertIn(_MCP, warnings[0])
-        self.assertIn(platform, warnings[0])
+        # In its brackets: the step alone, and not a longer step that starts with it.
+        self.assertIn(f"({platform})", warnings[0])
         built = sorted(p.name for p in self.dist.iterdir())
         self.assertEqual(built, sorted(_proxy_archive_files() + ["bundle.tar.gz"]))
 

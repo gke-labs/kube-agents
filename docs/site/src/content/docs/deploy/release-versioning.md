@@ -92,12 +92,12 @@ Each GA release attaches the following distribution artifacts to the GitHub Rele
 - `k8s-api-proxy_<VERSION>_<os>_<arch>.tar.gz` for `linux` and `darwin` on `amd64` and `arm64`: the standalone `k8s-api-proxy` binary built from the release commit (statically linked on Linux), with its license and README. Older releases have none.
 - `kube-agents-mcp_<VERSION>_<os>_<arch>.tar.gz` for `darwin` and `linux` on `amd64` and `arm64` (Windows: not yet): the `kube-agents-mcp` MCP bridge built from the release commit, with its license and the repository README. Older releases, and a release whose bridge build failed, have none.
 
-Each archive of the two binaries has a `licenses/` directory beside the binary: the license of each Go module compiled into that platform's binary, with its NOTICE file where it has one, under `licenses/third_party/`, and the Go license under `licenses/third_party/go/`. Archives from releases published before the directory was added do not have it.
-
 - `kube-agents-<VERSION>.openvex.json`: an [OpenVEX](https://openvex.dev/) v0.2.0 document with the maintainers' assessments of Critical vulnerabilities with no upstream fix in the release's container images, each image named by its digest. Attached only when at least one assessment applies to the release; the release notes say so when none does.
 - `kube-agents-<VERSION>.openvex.json.bundle`: Keyless Cosign signature bundle of the OpenVEX document, signed via GitHub Actions OIDC. Attached with the document.
 - `checksums.txt`: SHA256 cryptographic checksums covering all distribution tarballs, zips, charts, binary archives, SBOM JSON files, and the OpenVEX document.
 - `checksums.txt.bundle`: Keyless Cosign signature bundle attesting to the provenance and authenticity of `checksums.txt` signed via GitHub Actions OIDC.
+
+Each archive of the two binaries has a `licenses/` directory beside the binary: the license of each Go module compiled into that platform's binary, with its NOTICE file where it has one, under `licenses/third_party/`, and the Go license under `licenses/third_party/go/`. Archives from releases published before the directory was added do not have it.
 
 ### Provenance attribution and `.release-bundle` marker
 

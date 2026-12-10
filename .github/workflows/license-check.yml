@@ -102,11 +102,13 @@ jobs:
           for target in "k8s-api-proxy ./cmd/k8s-api-proxy" "a2a ./cmd/kube-agents-mcp"; do
             mod=${target%% *}
             package=${target#* }
-            echo "::group::$mod $package (darwin)"
-            if ! hack/licenses/notices.sh check "$mod" "$package"; then
-              echo "::error::$mod $package: the license check for darwin failed; the log above names each dependency whose license is not on hack/licenses/allowed-licenses.txt, or the error that stopped the check"
-              status=1
-            fi
-            echo "::endgroup::"
+            for arch in amd64 arm64; do
+              echo "::group::$mod $package (darwin/$arch)"
+              if ! GOARCH="$arch" hack/licenses/notices.sh check "$mod" "$package"; then
+                echo "::error::$mod $package: the license check for darwin/$arch failed; the log above names each dependency whose license is not on hack/licenses/allowed-licenses.txt, or the error that stopped the check"
+                status=1
+              fi
+              echo "::endgroup::"
+            done
           done
           exit $status

@@ -70,7 +70,9 @@ if [ -z "$bin" ]; then
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   bin=$tmp/go-licenses
-  go -C "$here" build -o "$bin" "$GO_LICENSES_PKG"
+  # GOOS and GOARCH empty: the tool runs on this host; the caller's values
+  # are for the binary whose notices it collects.
+  GOOS="" GOARCH="" go -C "$here" build -o "$bin" "$GO_LICENSES_PKG"
 fi
 # An out-dir is relative to where the script was run, not to <module-dir>.
 if [ "$mode" = save ]; then

@@ -144,7 +144,8 @@ DIST_DIR="$(cd "${DIST_DIR}" && pwd)"
 GO_LICENSES_BIN="${GO_LICENSES_BIN:-}"
 if [ -z "${GO_LICENSES_BIN}" ]; then
   GO_LICENSES_BIN="${WORK_DIR}/${GO_LICENSES_BINARY_NAME}"
-  if ! GOFLAGS="${BINARY_GOFLAGS}" GOTOOLCHAIN="${BINARY_GOTOOLCHAIN}" \
+  # GOOS and GOARCH empty: the tool runs on this host, whatever the caller exports.
+  if ! GOOS="" GOARCH="" GOFLAGS="${BINARY_GOFLAGS}" GOTOOLCHAIN="${BINARY_GOTOOLCHAIN}" \
     go -C "${LICENSE_TOOL_DIR}" build -o "${GO_LICENSES_BIN}" "${GO_LICENSES_PACKAGE}"; then
     echo "❌ ERROR: go build failed for ${GO_LICENSES_BINARY_NAME} from ${LICENSE_TOOL_DIR}." >&2
     exit 1
@@ -153,8 +154,16 @@ fi
 # Absolute, since notices.sh runs it from inside the module directory.
 case "${GO_LICENSES_BIN}" in
   /*) ;;
-  *) GO_LICENSES_BIN="$(cd "$(dirname "${GO_LICENSES_BIN}")" && pwd)/$(basename "${GO_LICENSES_BIN}")" ;;
+  *)
+    # An assignment of its own, so that set -e sees a failed cd.
+    go_licenses_dir="$(cd "$(dirname "${GO_LICENSES_BIN}")" && pwd)"
+    GO_LICENSES_BIN="${go_licenses_dir}/$(basename "${GO_LICENSES_BIN}")"
+    ;;
 esac
+if [ ! -f "${GO_LICENSES_BIN}" ] || [ ! -x "${GO_LICENSES_BIN}" ]; then
+  echo "❌ ERROR: GO_LICENSES_BIN '${GO_LICENSES_BIN}' is not an executable file." >&2
+  exit 1
+fi
 export GO_LICENSES_BIN
 
 # What build_binary_archives was doing when it failed, for the warning.

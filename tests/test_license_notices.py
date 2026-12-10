@@ -22,7 +22,7 @@ import tempfile
 import unittest
 
 from tests.testing.common import create_minimal_tools_bin, get_isolated_test_env
-from tests.testing.release import MOCK_DEPENDENCY_MODULE, MOCK_GO_LICENSES_LOG, create_mock_go_binary
+from tests.testing.release import GO_LICENSES_PACKAGE, MOCK_DEPENDENCY_MODULE, MOCK_GO_LICENSES_LOG, create_mock_go_binary
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _TOOL_DIR = REPO_ROOT / "hack" / "licenses"
@@ -154,7 +154,23 @@ class LicenseNoticesTest(unittest.TestCase):
 _RELEASE_BUILD = REPO_ROOT / "scripts" / "release" / "build_release_binaries.sh"
 _LICENSE_CHECK = REPO_ROOT / ".github" / "workflows" / "license-check.yml"
 _RELEASE_SPEC = re.compile(r'^\s*"[\w-]+\|([\w/-]+)\|(\./cmd/[\w-]+)\|[^"]*\|([^"|]*)"\s*$', re.MULTILINE)
-_DARWIN_TARGETS = re.compile(r"GOOS: darwin\n\s+run: \|\n\s+status=0\n\s+for target in ((?:\"[^\"]+\"\s*)+); do")
+# The step up to the end of its loops: the targets, the two architectures the
+# release archives darwin for, the check itself, and the status it sets.
+_DARWIN_TARGETS = re.compile(
+    r"GOOS: darwin\n\s+run: \|\n\s+status=0\n\s+for target in ((?:\"[^\"]+\"\s*)+); do\n"
+    r"(?:(?!\n\s+done\n\s+done\n).)*?"
+    r"\n\s+for arch in ([\w ]+); do\n"
+    r"(?:(?!\n\s+done\n).)*?"
+    r"\n\s+if ! GOARCH=\"\$arch\" hack/licenses/notices\.sh check \"\$mod\" \"\$package\"; then\n"
+    r"(?:(?!\n\s+fi\n).)*?"
+    r"\n\s+status=1\n\s+fi\n"
+    r"(?:(?!\n\s+done\n).)*?"
+    r"\n\s+done\n\s+done\n\s+exit \$status\n",
+    re.DOTALL,
+)
+# One entry of RELEASE_BINARY_SPECS, whatever its fields hold.
+_RELEASE_SPEC_BLOCK = re.compile(r"^readonly RELEASE_BINARY_SPECS=\(\n(.*?)^\)", re.MULTILINE | re.DOTALL)
+_RELEASE_SPEC_ENTRY = re.compile(r'^\s*"', re.MULTILINE)
 _DARWIN = "darwin/"
 
 
@@ -162,15 +178,24 @@ class DarwinLicenseGateTest(unittest.TestCase):
     """The pull-request gate checks, for darwin, each binary the release archives for darwin."""
 
     def test_the_gate_checks_each_binary_archived_for_darwin(self) -> None:
-        archived = {
-            f"{module} {package}"
-            for module, package, platforms in _RELEASE_SPEC.findall(_RELEASE_BUILD.read_text())
-            if _DARWIN in platforms
-        }
+        build = _RELEASE_BUILD.read_text()
+        specs = _RELEASE_SPEC.findall(build)
+        block = _RELEASE_SPEC_BLOCK.search(build)
+        self.assertIsNotNone(block, "build_release_binaries.sh has no RELEASE_BINARY_SPECS block")
+        # A spec the reader does not match would leave the gate without its binary.
+        self.assertEqual(len(_RELEASE_SPEC_ENTRY.findall(block.group(1))), len(specs), "a spec is in a form this test does not read")
+        archived = {f"{module} {package}" for module, package, platforms in specs if _DARWIN in platforms}
         self.assertTrue(archived, "no release binary is archived for darwin; the spec format changed")
+        architectures = {
+            platform.removeprefix(_DARWIN)
+            for _, _, platforms in specs
+            for platform in platforms.split()
+            if platform.startswith(_DARWIN)
+        }
         targets = _DARWIN_TARGETS.search(_LICENSE_CHECK.read_text())
         self.assertIsNotNone(targets, "license-check.yml has no darwin step in the form this test reads")
         self.assertEqual(archived, set(re.findall(r'"([^"]+)"', targets.group(1))))
+        self.assertEqual(architectures, set(targets.group(2).split()))
 
     def test_a_change_to_the_release_build_runs_the_gate(self) -> None:
         self.assertEqual(2, _LICENSE_CHECK.read_text().count('- "scripts/release/build_release_binaries.sh"'))
@@ -228,6 +253,15 @@ class NoticesScriptTest(unittest.TestCase):
             (self.out / "third_party" / MOCK_DEPENDENCY_MODULE / "LICENSE").read_text(),
             "license of a darwin/arm64 dependency\n",
         )
+
+    def test_the_tool_is_built_for_the_host_whatever_platform_is_named(self):
+        proc = self._save(env={"GOOS": "darwin", "GOARCH": "arm64", "GO_LICENSES_BIN": ""})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        builds = [line for line in (self.bin_dir / "go.log").read_text().splitlines() if GO_LICENSES_PACKAGE in line]
+        self.assertEqual(len(builds), 1, builds)
+        self.assertTrue(builds[0].startswith("GOOS= GOARCH= "), builds[0])
+        for line in self._calls():
+            self.assertTrue(line.startswith("GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 "), line)
 
     def test_an_archive_readme_names_no_operating_system_packages(self):
         proc = self._save(env={"NOTICES_FOR": "archive"})

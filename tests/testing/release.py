@@ -657,7 +657,7 @@ def create_mock_go_binary(bin_dir, log_file=None, fail_build=False, fail_build_m
     go_licenses_path = bin_path / "mock-go-licenses"
     go_licenses_path.write_text(
         f"""#!/bin/sh
-echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS GOTOOLCHAIN=$GOTOOLCHAIN go-licenses $@" >> "{licenses_log_path}"
+echo "GOOS=$GOOS GOARCH=$GOARCH CGO_ENABLED=$CGO_ENABLED GOFLAGS=$GOFLAGS GOTOOLCHAIN=$GOTOOLCHAIN go-licenses $@ cwd=$PWD" >> "{licenses_log_path}"
 {license_exit}
 [ "$1" = "save" ] || exit 0
 save_path=""
