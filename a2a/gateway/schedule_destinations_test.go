@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/slack-go/slack"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
@@ -154,6 +157,9 @@ func TestTheRouteOfAReportIsChosenInTwoPasses(t *testing.T) {
 		{name: "a value of the wrong shape is absent",
 			table: `{"compliance-audit":{"slack":"D0DIRECT","googleChat":"spaces/A/threads/B"}}`, slackHome: "C0HOME",
 			wantPlatform: lib.NotifyPlatformSlack, wantChannel: "C0HOME"},
+		{name: "a value of the wrong shape leaves the next route's destination",
+			table: `{"compliance-audit":{"slack":"D0DIRECT","googleChat":"` + destGchat + `"}}`, slackHome: "C0HOME",
+			wantPlatform: lib.NotifyPlatformGchat, wantChannel: destGchat, wantDestination: true},
 		{name: "a table that does not parse is empty",
 			table: `{"compliance-audit":"` + destSlack + `"}`, slackHome: "C0HOME",
 			wantPlatform: lib.NotifyPlatformSlack, wantChannel: "C0HOME"},
@@ -487,5 +493,110 @@ func TestTheTableFileIsWhereTheOperatorMountsIt(t *testing.T) {
 	}
 	if got, want := (&Gateway{}).scheduleDestinationsPath(), ScheduleDestinationsDir+"/"+lib.ScheduleDestinationsFileName; got != want {
 		t.Errorf("the table file is %q, want %q", got, want)
+	}
+}
+
+// TestARefusedDestinationThroughTheRealRoute: the delivery path and the
+// notify route joined. A destination the platform's check refuses is
+// post_failed with channel_refused, the poster is never called, the home
+// channel gets nothing, and the check is asked once per try: a refused
+// reply in the day's thread is not tried again as a new message.
+func TestARefusedDestinationThroughTheRealRoute(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	p := &fakeNotifyPoster{landsIn: destGchat + "/threads/t1"}
+	n, err := NewGchatNotifier(p, testHome, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	asked, refuse := 0, ""
+	n.SetDestinationVerifier(func(context.Context, string) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked++
+		return refuse, nil
+	})
+	armedNotifier(t, n)
+	r.g.setHomeReporters(n)
+	writeDestinations(t, r.g, `{"compliance-audit":{"googleChat":"`+destGchat+`"}}`)
+	first := deliverBuiltin(t, r, "task-00000000000000f1", "First.", nil)
+	if first.Status != scheduledPosted || first.ChatID != destGchat || first.Platform != lib.NotifyPlatformGchat {
+		t.Fatalf("record = %+v, want posted in the destination", first)
+	}
+	mu.Lock()
+	asked, refuse = 0, homeRefusedDirectMessage
+	mu.Unlock()
+	second := deliverBuiltin(t, r, "task-00000000000000f2", "Second.", nil)
+	if second.Status != scheduledPostFailed || second.DeliveryReason != lib.ScheduleReportChannelRefused {
+		t.Fatalf("record = %+v, want post_failed with channel_refused", second)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := p.all(); len(got) != 1 || got[0].space != destGchat || asked != 1 {
+		t.Fatalf("posts = %+v, checks = %d, want the first post alone and one check", got, asked)
+	}
+}
+
+// TestADestinationCheckEndsWithTheRequestersWait: the check is never asked
+// past the time the requester waits for the post.
+func TestADestinationCheckEndsWithTheRequestersWait(t *testing.T) {
+	t.Parallel()
+	p := &fakeNotifyPoster{}
+	n, err := NewGchatNotifier(p, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan time.Duration, 1)
+	n.SetDestinationVerifier(func(ctx context.Context, _ string) (string, error) {
+		start := time.Now()
+		<-ctx.Done()
+		ended <- time.Since(start)
+		return "", ctx.Err()
+	})
+	armedNotifier(t, n)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := n.postDestinationReport(ctx, destGchat, "", "Two findings.", nil); err == nil {
+		t.Fatal("a destination that was not checked was posted to")
+	}
+	select {
+	case took := <-ended:
+		if took >= notifyHomeCheckTimeout {
+			t.Fatalf("the check ran %v, past the requester's wait", took)
+		}
+	case <-time.After(notifyHomeCheckTimeout):
+		t.Fatal("the check was still waiting after the requester's time had passed")
+	}
+	if len(p.all()) != 0 {
+		t.Fatalf("posts = %+v, want none", p.all())
+	}
+}
+
+// TestARefusedDestinationPostDoesNotBlameTheHomeChannel: the log hint that
+// names the home channel's source is for a home post alone.
+func TestARefusedDestinationPostDoesNotBlameTheHomeChannel(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, destination := range []bool{true, false} {
+		var logged syncBuffer
+		n, err := NewSlackNotifier(errNotifyPoster{slack.SlackErrorResponse{Err: "channel_not_found"}}, "C0HOME", slog.New(slog.NewTextHandler(&logged, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.SetDestinationVerifier(func(context.Context, string) (string, error) { return "", nil })
+		armedNotifier(t, n)
+		if destination {
+			_, err = n.postDestinationReport(ctx, destSlack, "", "Two findings.", nil)
+		} else {
+			_, err = n.postHomeReport(ctx, "C0HOME", "", "Two findings.", nil)
+		}
+		if err == nil {
+			t.Fatal("the refused post was not an error")
+		}
+		if got := strings.Contains(logged.String(), "spec.integration.slack.homeChannel"); got == destination {
+			t.Fatalf("destination %v: home-channel hint logged = %v: %s", destination, got, logged.String())
+		}
 	}
 }

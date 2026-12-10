@@ -47,7 +47,29 @@ const (
 	// notifyDestinationNoCheck is the reason on a route that should check a
 	// destination and was given no check.
 	notifyDestinationNoCheck = "the route has no destination check"
+	// scheduleNameSep parts a trigger's name; a schedule's name holds none.
+	scheduleNameSep = "/"
+	// reportThreadNotHome and reportThreadNotDestination refuse a report's
+	// thread that is not a thread of the channel the report posts to.
+	reportThreadNotHome        = "thread %q is not a thread of the home channel"
+	reportThreadNotDestination = "thread %q is not a thread of the schedule's destination"
 )
+
+// errDestinationNotChecked marks a destination post the platform's check did
+// not pass for want of an answer: the check could not be made, or the route
+// holds none. Nothing was posted.
+var errDestinationNotChecked = errors.New("the schedule destination was not checked")
+
+// destinationCheckFailed reports a post the destination's check stopped
+// before anything was posted: a refusal, or a check that was not made. A
+// post into another thread or as a new message would meet the same check.
+func destinationCheckFailed(err error) bool {
+	return errors.Is(err, errHomeChannelRefused) || errors.Is(err, errDestinationNotChecked)
+}
+
+// The real route posts to a destination: without this, reportRoute would
+// skip it and the report would go to the home channel.
+var _ destinationReporter = (*Notifier)(nil)
 
 // scheduleDestinationShapes is, per route platform, the table key its
 // destination sits under and the shape check a value passes on every read,
@@ -122,7 +144,7 @@ func builtinScheduleName(rec *SessionRecord, ref TaskRef) string {
 		return ""
 	}
 	name, ok := strings.CutPrefix(ref.Requester.Subject, scheduleTriggerPrefix)
-	if !ok || name == "" || strings.Contains(name, "/") {
+	if !ok || name == "" || strings.Contains(name, scheduleNameSep) {
 		return ""
 	}
 	return name
@@ -139,7 +161,7 @@ func (g *Gateway) scheduleDestinationsPath() string {
 // scheduleDestinationEntry is schedule's entry in the table as the file
 // holds it now, nil for none. A table that is missing or does not parse
 // reads as empty and is logged: a missing one is an operator older than the
-// table, or a gateway with no chat backend.
+// table, or one that has not written it yet (the volume is optional).
 func (g *Gateway) scheduleDestinationEntry(schedule string, logArgs []any) map[string]string {
 	path := g.scheduleDestinationsPath()
 	table, err := lib.ReadScheduleDestinations(path)
@@ -231,7 +253,7 @@ func (n *Notifier) checkDestination(job notifyJob) bool {
 	}
 	if n.destinationVerify == nil {
 		n.log.Warn("notify refused: "+notifyDestinationNoCheck, "destination", job.home)
-		job.fail(errNotifyRouteUnavailable)
+		job.fail(fmt.Errorf("%w: %w", errDestinationNotChecked, errNotifyRouteUnavailable))
 		n.reply(job, n.refuse(fmt.Sprintf(notifyDestinationUnchecked, notifyDestinationNoCheck)))
 		return false
 	}
@@ -246,7 +268,8 @@ func (n *Notifier) checkDestination(job notifyJob) bool {
 	switch {
 	case err != nil:
 		n.log.Warn("notify: the schedule destination could not be checked; not posting", "destination", job.home, "err", err)
-		job.fail(&homePosterError{err: err})
+		// The platform's own failure, typed for the reason token.
+		job.fail(fmt.Errorf("%w: %w", errDestinationNotChecked, &homePosterError{err: err}))
 		n.reply(job, lib.NotifyReply{Error: fmt.Sprintf(notifyDestinationUnchecked, err.Error())})
 		return false
 	case refused != "":

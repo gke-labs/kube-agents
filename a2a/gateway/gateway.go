@@ -448,7 +448,8 @@ type Gateway struct {
 	// bucket's minter (tests: a mint that fails).
 	triggerMint func(ctx context.Context, taskID string, e capability.Entry) (capability.Ref, error)
 	// homeReporters post a schedule trigger's report to the install's home
-	// channel (scheduled_reports.go), the chat.notify routes of this term
+	// channel or the schedule's destination (reportRoute,
+	// schedule_destinations.go), the chat.notify routes of this term
 	// (SetHomeReporters); guarded by homeReportersMu.
 	homeReportersMu sync.Mutex
 	homeReporters   []homeReporter

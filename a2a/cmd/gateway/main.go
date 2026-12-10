@@ -328,8 +328,9 @@ func realMain(ctx context.Context, log *slog.Logger) error {
 	// Under the election it runs only while this replica holds the lease.
 	lead := func(ctx context.Context, opts gateway.RunOptions) error {
 		notifiers := chatNotifiers(cfg, backendAdapters, gw.Conversations, log)
-		// A schedule trigger's report posts to the home channel through the
-		// same routes (gateway/scheduled_reports.go).
+		// A schedule trigger's report posts to the home channel, or to its
+		// schedule's destination, through the same routes
+		// (gateway/scheduled_reports.go).
 		gw.SetHomeReporters(notifiers...)
 		for _, notifier := range notifiers {
 			// Home posts refused for want of a home channel are kept in the
@@ -503,7 +504,7 @@ func injectNotifier(door *gateway.InjectAdapter, conversations func(gateway.Adap
 // no live turn: proactive posts to the home channel, and a kanban card's
 // report back into the conversation it came from, checked against the
 // gateway's session records (conversations is gw.Conversations). With no home
-// channel it serves conversation requests only. A malformed home channel
+// channel it serves conversation requests, and a schedule's destination, only. A malformed home channel
 // leaves the route unarmed rather than the gateway down: chat ingress matters
 // more than these posts.
 func chatNotifier(cfg *gateway.Config, backend gateway.Adapter, conversations func(gateway.Adapter) gateway.NotifyConversations,

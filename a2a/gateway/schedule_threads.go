@@ -14,9 +14,11 @@ import (
 
 // One thread per schedule per UTC day of the run's finish (docs/designs/scheduling-on-profiles.md
 // section 4, item 3): the first report of a job key on a UTC day opens a new
-// home-channel message, and the day's later reports reply under it. Which
-// thread is the day's lives in SCHEDULE_THREADS, keyed <jobKey>.<YYYY-MM-DD>,
-// so it survives a gateway failover. The first post of a day claims the key
+// message in the run's channel (the home channel, or its schedule's
+// destination), and the day's later reports reply under it. Which thread is
+// the day's lives in SCHEDULE_THREADS, keyed <jobKey>.<YYYY-MM-DD>, with a
+// digest of the platform and channel after it for a destination
+// (reportRoute.threadKey), so it survives a gateway failover. The first post of a day claims the key
 // with a create before it posts, so two replicas overlapping on the same
 // first post don't open two threads: the one whose create loses waits for
 // the winner's thread and replies under it.
@@ -70,8 +72,8 @@ func (g *Gateway) threadStore(ctx context.Context) scheduledStore {
 // thread, rather than open a second one.
 var errThreadClaimBusy = errors.New("the day's first post is still opening its thread")
 
-// postScheduledReport posts report through reporter into the day's thread of
-// its job key, opening the thread when the day has none, then keeps the
+// postScheduledReport posts report through route, to its channel, into the
+// day's thread of its job key there, opening the thread when the day has none, then keeps the
 // report against the thread it landed in. The day is the run's finish time
 // in UTC, so a retry after midnight stays in its own day. A thread that
 // can't be read or kept costs the thread, never the report: it posts as a
@@ -122,7 +124,10 @@ func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, re
 		post, err = route.post(ctx, "", report.Text, report.Chat)
 	case thread != nil && thread.ThreadID != "" && thread.ChatID == home:
 		post, err = route.post(ctx, thread.ThreadID, report.Text, report.Chat)
-		if err != nil && !errors.Is(err, errPostOutcomeUnknown) && ctx.Err() == nil {
+		if err != nil && !errors.Is(err, errPostOutcomeUnknown) && ctx.Err() == nil && !(route.destination != nil && destinationCheckFailed(err)) {
+			// A destination its check stopped is not tried again here: a new
+			// message would meet the same check, and one that passed on the
+			// second ask would take the day's thread from the first.
 			// The thread refused (no longer a thread of the channel, or
 			// the platform turned the reply down): once as a new message,
 			// which becomes the day's thread.
