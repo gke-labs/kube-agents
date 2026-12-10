@@ -166,3 +166,79 @@ func TestARawConnectionFeedsItsRefusalsToTheRedial(t *testing.T) {
 		t.Error("the connection never asked RawRedial for a delay")
 	}
 }
+
+// A held RawRedial keeps today's delay through a lasting refusal, and
+// backs off again once every hold is released; a release twice counts once.
+func TestAHeldRawRedialKeepsTodaysDelay(t *testing.T) {
+	r, clk := newTestRawRedial()
+	r.failed(nil, nats.ErrAuthorization)
+	clk.t = clk.t.Add(time.Hour)
+	r.failed(nil, nats.ErrAuthorization)
+	first, second := r.Hold(), r.Hold()
+	maxDelay(t, r, 2000, backoffCap)
+	first()
+	first()
+	if r.Held() != 1 {
+		t.Fatalf("after one release, twice: %d holds, want 1", r.Held())
+	}
+	maxDelay(t, r, 2000, backoffCap)
+	second()
+	if hi := maxDelay(t, r, 2000, refusedBackoffCap); hi < backoffCap {
+		t.Errorf("with every hold released, no delay of 2000 reached %v (max %v)", backoffCap, hi)
+	}
+	var none *RawRedial
+	none.Hold()()
+}
+
+// The connection waits the delay RawRedial gives: with a one-second delay,
+// a server back at once is reconnected to no sooner than that.
+func TestARawConnectionWaitsTheDelayTheRedialGives(t *testing.T) {
+	port := freePort(t)
+	start := func() *natsserver.Server {
+		s, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: port, NoLog: true, NoSigs: true})
+		if err != nil {
+			t.Fatalf("nats server: %v", err)
+		}
+		go s.Start()
+		if !s.ReadyForConnections(5 * time.Second) {
+			t.Fatal("nats server did not come up")
+		}
+		return s
+	}
+	srv := start()
+	const wait = time.Second
+	r := NewRawRedial()
+	r.delayFn = func(int) time.Duration { return wait }
+	var mu sync.Mutex
+	var lost, back time.Time
+	reconnected := make(chan struct{}, 1)
+	opts := append(r.Options(), nats.MaxReconnects(-1),
+		nats.DisconnectErrHandler(func(*nats.Conn, error) { mu.Lock(); lost = time.Now(); mu.Unlock() }),
+		nats.ReconnectHandler(func(*nats.Conn) {
+			mu.Lock()
+			back = time.Now()
+			mu.Unlock()
+			select {
+			case reconnected <- struct{}{}:
+			default:
+			}
+		}))
+	nc, err := nats.Connect(srv.ClientURL(), opts...)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	srv.Shutdown()
+	again := start()
+	t.Cleanup(again.Shutdown)
+	select {
+	case <-reconnected:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the connection never came back")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gap := back.Sub(lost); gap < wait-100*time.Millisecond {
+		t.Errorf("reconnected %v after the loss, with the server back at once; want no sooner than the redial's %v", gap, wait)
+	}
+}

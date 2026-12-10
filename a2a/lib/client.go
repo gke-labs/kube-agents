@@ -317,6 +317,7 @@ type RawRedial struct {
 	last       error
 	refusedFor time.Duration
 	delays     int
+	holds      int
 	now        func() time.Time
 	// delayFn is what the connection's reconnect delay calls; a test may
 	// wrap it, before the connection is opened.
@@ -338,6 +339,36 @@ func (r *RawRedial) Options() []nats.Option {
 		nats.CustomReconnectDelay(func(attempts int) time.Duration { return r.delayFn(attempts) }),
 		nats.ReconnectErrHandler(r.failed),
 	}
+}
+
+// Hold keeps the connection on today's delay, whatever its refusals, until
+// the returned release is called; release is safe to call more than once.
+// A caller holds it while a reconnect delayed to the longer cap would cost
+// more than the attempts it saves: a profile worker holding a task, whose
+// lease lapses after a gap in renewals as long as the lease. A nil RawRedial
+// holds nothing.
+func (r *RawRedial) Hold() (release func()) {
+	if r == nil {
+		return func() {}
+	}
+	r.mu.Lock()
+	r.holds++
+	r.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.mu.Lock()
+			r.holds--
+			r.mu.Unlock()
+		})
+	}
+}
+
+// Held is how many holds are in force.
+func (r *RawRedial) Held() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.holds
 }
 
 // Reconnected ends a run of refusals.
@@ -385,6 +416,9 @@ func (r *RawRedial) delay(attempts int) time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.delays++
+	if r.holds > 0 {
+		return fullJitterBackoff(attempts)
+	}
 	return redialDelay(attempts, r.last, r.refusedFor)
 }
 

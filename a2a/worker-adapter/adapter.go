@@ -722,6 +722,9 @@ type busConns struct {
 	c  *lib.Client
 	nc *nats.Conn
 	js jetstream.JetStream
+	// redial is the raw connection's reconnect delay, which a profile
+	// worker holds to today's curve while it holds a task (profile.go).
+	redial *lib.RawRedial
 }
 
 // rawConnTestOptions go on the raw connection after its own. Only tests set
@@ -872,7 +875,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 		c.Close()
 		return nil, nil, fmt.Errorf("jetstream: %w", err)
 	}
-	return &busConns{c: c, nc: nc, js: js}, func() {
+	return &busConns{c: c, nc: nc, js: js, redial: redial}, func() {
 		closing.Store(true)
 		nc.Close()
 		c.Close()
