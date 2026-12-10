@@ -77,7 +77,7 @@ import tempfile
 import time
 import urllib.parse
 from collections.abc import Callable, Iterable
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, NamedTuple
 
@@ -3613,6 +3613,13 @@ SHADOW_STREAM_KEY = "shadow_stream"
 SHADOW_SUMMARY_KEY = "shadow_summary"
 # The run record's mark that `start` began a shadow run.
 RUN_RECORD_SHADOW_KEY = "shadow"
+# A delegated declared-intent search (#7950): a fleet-audit profile task's
+# credential reads no repository, so its `start` asks the credential broker to
+# search the install's publish repository (`search_is_delegated`: a scheduled
+# shadow run, decided by the task). This run's record
+# says so: `searched` is empty, the record carries this key, and `finish`
+# joins the broker's record or withholds every declarable posture.
+RUN_RECORD_SEARCH_DELEGATED_KEY = "search_delegated"
 # What reads as "not a shadow run" in SHADOW_TASK_ENV; anything else set reads
 # as one, so a spelling the runtime didn't mean as false can't publish live.
 SHADOW_TASK_FALSE = frozenset({"false", "0", "no", "off"})
@@ -19154,6 +19161,7 @@ def write_run_record(
     sources: list[dict] | None = None,
     decision: LedgerDecision | None = None,
     shadow: bool = False,
+    search_delegated: bool = False,
 ) -> str:
     """Record which repositories this run's declared-intent step must search.
 
@@ -19188,6 +19196,7 @@ def write_run_record(
                 RUN_RECORD_SOURCES_KEY: list(sources or []),
                 RUN_RECORD_STARTED_KEY: datetime.now(timezone.utc).strftime(RUN_TIMESTAMP_FORMAT),
                 **({RUN_RECORD_SHADOW_KEY: True} if shadow else {}),
+                **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if search_delegated else {}),
                 **(
                     {
                         RUN_RECORD_UNREACHABLE_KEY: {"repo": unreachable[0], "reason": unreachable[1]},
@@ -20096,6 +20105,10 @@ def read_run_record(audit_id: str, repo: str | None = None) -> dict | None:
             if isinstance(sources, list)
             else []
         ),
+        # A delegated search (#7950): the broker computed the record, and it
+        # is joined from the report store. Present only then,
+        # so every other run's record reads as it did.
+        **({RUN_RECORD_SEARCH_DELEGATED_KEY: True} if data.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is True else {}),
     }
 
 
@@ -20121,19 +20134,178 @@ def join_harness_declarations(
     derived ones.
     """
     fold_searched_record(data, record)
+    # A delegated search's result, from the report store (#7950): its
+    # `searched` joins as start's own does, and its declarations join start's
+    # file. Nothing joins when the run's record says the search was its own.
+    delegated = delegated_search_result(audit_id, record)
+    if delegated is not None:
+        fold_searched_record(data, {RUN_RECORD_SEARCHED_KEY: delegated[0]})
     # Split once, against the day the run started — the same day the
     # validator holds a hand-written `declaration.expires` to — so one
     # `finish`, or a later `remediate`, gives a date one answer whichever
     # route filed it, and a retry after midnight reads the run as the run.
     # The join reports a lapsed entry against the finding it covered; the
     # manifest route and the shields read only the standing ones.
-    standing, expired = split_expired_declarations(
-        read_declarations(audit_id, repo=repo), today=run_start_day(audit_id)
-    )
+    filed = read_declarations(audit_id, repo=repo) + (delegated[1] if delegated is not None else [])
+    standing, expired = split_expired_declarations(filed, today=run_start_day(audit_id))
     moved = apply_declarations(data, standing, expired=expired)
     from_manifest = declare_collector_candidates(data, standing, manifest)
     shielded = shield_declared_account_siblings(data, standing, manifest)
     return [str(finding.get("id", "")) for finding in moved] + from_manifest, shielded, shield_filed_namespaces(standing)
+
+
+def search_is_delegated(shadow: bool) -> bool:
+    """Whether this `start` leaves its declared-intent search to the credential broker (#7950).
+
+    Decided by the task, not the model's command line, as shadow mode is: a
+    shadow run dispatched from a schedule (SHADOW_TRIGGER_STREAM_ENV set) is a
+    profile task, whose credential reads no repository, so its search is the
+    broker's, which admits a request only under the run's trigger. A shadow
+    run started by hand has no trigger and searches for itself, and a live
+    run's search is always its own.
+    """
+    return shadow and bool((os.environ.get(SHADOW_TRIGGER_STREAM_ENV) or "").strip())
+
+
+def request_delegated_search(audit_id: str) -> bool:
+    """Ask the broker to compute this run's declared-intent record (#7950); whether it answered with one.
+
+    A scheduled shadow run on a profile reads no repository, so its `start`
+    leaves the search to the credential broker (`search_is_delegated`): an empty PUT of
+    `runs/declared-<this task>` on the run's own stream (`shadow_stream`) and
+    the install's store key (`shadow_store_repo`, the key the broker admits),
+    and the broker searches the install's publish repository itself and
+    stores the result. Nothing here raises: a store that can't be reached, a refusal
+    or a failed search leaves no record, and `finish` then withholds every
+    declarable posture, as it does for a search of its own that failed.
+    """
+    # An install with no repository has nothing to search, so the step owes
+    # nothing and nothing is withheld; the broker would only refuse (409).
+    try:
+        store_repo = shadow_store_repo(audit_id)
+    except Exception:  # noqa: BLE001 - a list that can't be read is no request
+        store_repo = None
+    if store_repo == NO_FORGE_REPO:
+        log("Declared intent: the install has no repository to search; nothing is asked or owed.")
+        return False
+    store = _report_store_client()
+    run_id = _report_status().task_id_from_credential()
+    if store is None or run_id is None or store_repo is None:
+        log("Declared intent: the search is delegated, but no report store, task id or store key is available; withheld.")
+        return False
+    try:
+        store.request_declared(shadow_stream(audit_id), store_repo, run_id)
+    except Exception as exc:  # noqa: BLE001 - no record is the one answer
+        log(f"Declared intent: the broker computed no record for this run ({type(exc).__name__}); withheld.")
+        return False
+    log("Declared intent: the broker searched the publish repository for this run; finish reads its record.")
+    return True
+
+
+def delegated_search_result(audit_id: str, record: dict | None) -> tuple[list[str], list[dict]] | None:
+    """`(searched, declarations)` from this run's declared-intent record in the report store, or None.
+
+    Read only when the run's record says its search was delegated
+    (`search_is_delegated`, #7950), and only from the broker store, on
+    the run's own stream (`shadow_stream`) and the install's store key
+    (`shadow_store_repo`), under this task's own run id: the record the broker
+    computed itself when `start` asked for it (`request_delegated_search`).
+    Anything that isn't that record, for this run and repository, is no
+    record, and no record leaves every declarable posture withheld. A
+    `searched` entry is kept only when it names the record's own repository
+    with a commit, so the record can credit nothing else.
+    """
+    if not isinstance(record, dict) or record.get(RUN_RECORD_SEARCH_DELEGATED_KEY) is not True:
+        return None
+    store = _report_store_client()
+    run_id = _report_status().task_id_from_credential()
+    # The install's store key, as `start` asked under and as the broker
+    # names the record's repository: never the run record's word for it.
+    try:
+        repo = shadow_store_repo(audit_id)
+    except Exception:  # noqa: BLE001 - a list that can't be read is no record
+        repo = None
+    if store is None or run_id is None or not isinstance(repo, str) or not repo or repo == NO_FORGE_REPO:
+        log("Declared intent: the search was delegated, but no report store record can be read; withheld.")
+        return None
+    try:
+        raw = store.read_declared(shadow_stream(audit_id), repo, run_id)
+    except Exception as exc:  # noqa: BLE001 — an unreadable record is no record
+        log(f"Declared intent: the delegated search's record could not be read ({type(exc).__name__}); withheld.")
+        return None
+    if raw is None:
+        log("Declared intent: the delegated search wrote no record for this run; withheld.")
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        log("Declared intent: the delegated search's record is not JSON; withheld.")
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("run_id") != run_id
+        or not isinstance(data.get("repo"), str)
+        or _ledger_key(data["repo"].strip()) != _ledger_key(repo.strip())
+    ):
+        log("Declared intent: the delegated search's record names another run or repository; withheld.")
+        return None
+    own = _ledger_key(repo.strip())
+    searched = [
+        entry
+        for entry in data.get(RUN_RECORD_SEARCHED_KEY) or []
+        if isinstance(entry, str)
+        and _ledger_key(entry.partition("@")[0].strip()) == own
+        and _searched_entry(entry.partition("@")[0], entry.partition("@")[2]) == entry
+    ]
+    if not searched:
+        # No search credited: nothing the record declares is joined either.
+        return [], []
+    declarations = _revalidated_delegated_declarations(data.get(DECLARATIONS_KEY), audit_id, repo)
+    return searched, declarations
+
+
+def _revalidated_delegated_declarations(entries: object, audit_id: str, repo: str) -> list[dict]:
+    """The record's declarations, each rebuilt through `parse_declarations`' own rules.
+
+    A declaration silences a finding, and the record comes from outside this
+    run (the broker computed it), so none is taken as written: each is fed back through the parser as a
+    one-item note (a declarable check for this stream, `Kind/name`, no
+    roll-up, a valid cluster and expiry), keeps only the fields that parser
+    files, and must name the record's own repository and a plain
+    repository-relative path. The excerpt is kept as bounded text.
+    """
+    import yaml
+
+    declarable = audit_declarable_checks(audit_id)
+    own = _ledger_key(repo.strip())
+    out: list[dict] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        path = entry.get("path")
+        entry_repo = entry.get("repo")
+        if (
+            not isinstance(entry_repo, str)
+            or _ledger_key(entry_repo.strip()) != own
+            or not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or ".." in Path(path).parts
+        ):
+            continue
+        item = {field: entry.get(field) for field in DECLARATION_ITEM_FIELDS}
+        for optional in (DECLARATION_CLUSTER_FIELD, DECLARATION_EXPIRES_FIELD):
+            if optional in entry:
+                item[optional] = entry[optional]
+        note = "---\n" + yaml.safe_dump({"type": "declaration", DECLARES_KEY: [item]}, sort_keys=True) + "---\n"
+        parsed = parse_declarations(note, repo=repo, path=path, declarable=declarable)
+        if len(parsed) != 1:
+            continue
+        rebuilt = parsed[0]
+        excerpt = entry.get("excerpt")
+        rebuilt["excerpt"] = clip_text(excerpt, MAX_EXCERPT_CHARS) if isinstance(excerpt, str) else ""
+        out.append(rebuilt)
+    return out
 
 
 def run_start_day(audit_id: str) -> date:
@@ -22998,6 +23170,7 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
             run_is_scheduled(bool(getattr(args, "scheduled", False))),
             datetime.now(timezone.utc),
         )
+        _restore_carry(audit_id)
     # The relay posts what this file holds instead of the run's final message,
     # so a run that dies before its `finish` must not leave the previous run's
     # report there.
@@ -23055,13 +23228,29 @@ def _start(args: argparse.Namespace, audit_id: str, run_id: str | None = None, *
     # `.kube-agents/intent.yaml` names, and each one read completely recorded
     # as `owner/name@sha`. Nothing in it raises; a repository it could not
     # read is left out and `finish` withholds that repository's postures.
-    declarations, searched, sources = discover_declarations(
-        audit_id, repo, root, context_entries
-    )
+    #
+    # A delegated search reads nothing here: the run's credential reads no
+    # repository, so the broker searches, and the record says so.
+    search_delegated = search_is_delegated(shadow)
+    if search_delegated:
+        declarations, searched, sources = [], [], []
+    else:
+        declarations, searched, sources = discover_declarations(
+            audit_id, repo, root, context_entries
+        )
     declarations_path = write_declarations(audit_id, repo, declarations)
     write_run_record(
-        audit_id, repo, context, searched=searched, sources=sources, decision=decision, shadow=shadow
+        audit_id,
+        repo,
+        context,
+        searched=searched,
+        sources=sources,
+        decision=decision,
+        shadow=shadow,
+        search_delegated=search_delegated,
     )
+    if search_delegated:
+        request_delegated_search(audit_id)
 
     print(
         json.dumps(
@@ -26079,7 +26268,200 @@ def raise_if_broker_lost(exc: BaseException, command: str) -> None:
         ) from exc
 
 
+# The upgrade retrospective keeps its own state records (ledger and guards,
+# upgrade_retrospective.save_broker_records); its streams carry nothing else, so
+# `finish` never writes a carry record there.
+CARRY_EXCLUDED_AUDITS = frozenset({"upgrade-retrospective"})
+# A project's served order is dropped from the carry once its newest stamp is
+# this old: a project gone from the fleet stops growing the record.
+CARRY_PROJECT_MAX_AGE = timedelta(days=60)
+
+
+def _carry_target(audit_id: str):
+    """(store client, stream, store repo, run id) for this run's carry (#7466), or None.
+
+    Profile work only: the broker store, a task credential, and this audit's
+    own builtin schedule trigger. The shell, a run with no such trigger, a
+    canary (a shadow run, which neither restores nor records), and the
+    retrospective have none: the shell keeps its scratch, which persists.
+    """
+    if audit_id in CARRY_EXCLUDED_AUDITS:
+        return None
+    client = _report_store_client()
+    if client is None:
+        return None
+    status = _report_status()
+    run = status.task_id_from_credential()
+    trigger = status.task_trigger_stream()
+    if not run or trigger != audit_id:
+        return None
+    try:
+        repo = shadow_store_repo(audit_id)
+    except Exception as exc:  # noqa: BLE001 -- no key, no carry: the run goes on as a first run would
+        log(f"NOTE: no store key for {audit_id}'s carry ({exc}); this run reads and writes none.")
+        return None
+    return client, trigger, repo, run
+
+
+# patch_readiness's per-project served-order file under scratch
+# (READINESS_STATE_SUBDIR/<project>/READINESS_LAST_RUN_FILE there); a test
+# holds the two equal.
+READINESS_STATE_SUBDIR = "upgrade-readiness-state"
+READINESS_LAST_RUN_FILE = "last-run.json"
+# A GCP project id, with a legacy `<domain>:` prefix allowed, as collect.py's
+# KCC_TARGET_PROJECT_RE: the only directory name a restored served order is
+# written under. One path segment, never `.` or `..`.
+CARRY_PROJECT_RE = re.compile(r"(?:[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?")
+# Where `start` keeps the carry it read, for this run's `finish`: read before
+# `finish` publishes, when the store's current record is still the previous
+# run's, so `finish` needs no store read of its own.
+CARRY_READ_TEMPLATE = "carry_read_{audit_id}.json"
+
+
+def _carry_read_path(audit_id: str) -> Path:
+    return Path(SCRATCH_DIR) / CARRY_READ_TEMPLATE.format(audit_id=audit_id)
+
+
+def _keep_carry_read(audit_id: str, run: str | None, carry: dict) -> None:
+    try:
+        _carry_read_path(audit_id).write_text(json.dumps({"run": run, "carry": carry}, sort_keys=True), encoding="utf-8")
+    except OSError:
+        return
+
+
+def _kept_carry_read(audit_id: str) -> tuple[str | None, dict] | None:
+    """(run, carry) as `start` read it; None when `start` read none (an outage) or it can't be read."""
+    try:
+        kept = json.loads(_carry_read_path(audit_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(kept, dict) or not isinstance(kept.get("carry"), dict):
+        return None
+    run = kept.get("run")
+    return (run if isinstance(run, str) else None), kept["carry"]
+
+
+def _readiness_last_run_files() -> dict[str, Path]:
+    """Every project's served-order file this scratch holds, by project."""
+    root = Path(SCRATCH_DIR) / READINESS_STATE_SUBDIR
+    return {path.parent.name: path for path in root.glob(f"*/{READINESS_LAST_RUN_FILE}")}
+
+
+def _restore_carry(audit_id: str) -> None:
+    """On profile work, put the stream's carry (#7466) back where this run's steps read it. Best-effort.
+
+    The gate's record (manifest_delta's scratch file, read by `precheck`) and
+    each project's served order (patch_readiness's `last-run.json`), from the
+    current state record. A file already in scratch stands: it is this
+    task's. No carry, or none readable, leaves scratch as it is, and the run
+    is a first run, as every run on profile work was before.
+    """
+    target = _carry_target(audit_id)
+    if target is None:
+        return
+    client, stream, repo, _ = target
+    status = _report_status()
+    try:
+        current_run, carry = status.read_carry_record(client, stream, repo)
+    except status.ReportStoreUnavailable as exc:
+        log(f"NOTE: {stream}'s carry could not be read ({exc}); this run starts as a first run.")
+        return
+    _keep_carry_read(audit_id, current_run, carry)
+    if not carry:
+        return
+    try:
+        digest = _manifest_delta().usable_record(carry.get(status.CARRY_MANIFEST_DIGEST), audit_id)
+        path = _manifest_delta().digest_path_for(audit_id, SCRATCH_DIR)
+        if digest is not None and not path.exists():
+            path.write_text(json.dumps(digest, sort_keys=True), encoding="utf-8")
+        last_run = carry.get(status.CARRY_READINESS_LAST_RUN)
+        for project, stamps in (last_run.items() if isinstance(last_run, dict) else ()):
+            if not isinstance(stamps, dict) or not CARRY_PROJECT_RE.fullmatch(str(project)):
+                continue
+            path = Path(SCRATCH_DIR) / READINESS_STATE_SUBDIR / project / READINESS_LAST_RUN_FILE
+            if not path.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({str(k): str(v) for k, v in stamps.items()}, sort_keys=True), encoding="utf-8")
+        log(f"carry: restored {stream}'s carry from the store")
+    except OSError as exc:
+        log(f"WARNING: {stream}'s carry was not restored ({exc}); this run starts as a first run.")
+
+
+def _save_carry(audit_id: str, stored: dict | None) -> None:
+    """Write this scheduled profile run's carry as its state record (#7466). Best-effort: never fails the run.
+
+    The pieces: the gate's record `_record_scheduled_digest_file` just left in
+    scratch (or none, when it removed it), and each project's served order
+    patch_readiness left there, over the projects of the current record this
+    run did not serve. Only a published run writes one, so the record sits
+    beside a ring entry of its own run, where `current_run_record` finds it.
+    """
+    if not stored or is_diverted(stored) or stored.get(RUN_SCHEDULED_KEY) is not True:
+        return
+    target = _carry_target(audit_id)
+    if target is None:
+        return
+    client, stream, repo, run = target
+    status = _report_status()
+    kept = _kept_carry_read(audit_id)
+    if kept is not None:
+        current_run, carry = kept
+    else:
+        try:
+            current_run, carry = status.read_carry_record(client, stream, repo)
+        except status.ReportStoreUnavailable as exc:
+            # An outage is not an empty carry: writing now would drop every
+            # project this run didn't serve. The record before stays current.
+            log(f"WARNING: {stream}'s carry could not be read ({exc}); this run saves none, and the next starts from the one before.")
+            return
+    if current_run == run:
+        # A `finish` again in the same task: the record is written once.
+        log(f"carry: {stream}'s carry for this run is already saved")
+        return
+    try:
+        carry = dict(carry)
+        last_run = carry.get(status.CARRY_READINESS_LAST_RUN)
+        last_run = dict(last_run) if isinstance(last_run, dict) else {}
+        for project, path in _readiness_last_run_files().items():
+            try:
+                stamps = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(stamps, dict):
+                last_run[project] = {str(k): str(v) for k, v in stamps.items()}
+        # Only what `_restore_carry` would put back, and not a project the
+        # fleet stopped serving: the newest stamp under the age limit.
+        oldest = (datetime.now(timezone.utc) - CARRY_PROJECT_MAX_AGE).strftime("%Y-%m-%dT%H:%M:%SZ")
+        last_run = {
+            project: stamps
+            for project, stamps in last_run.items()
+            if CARRY_PROJECT_RE.fullmatch(str(project)) and isinstance(stamps, dict) and max(map(str, stamps.values()), default="") >= oldest
+        }
+        if last_run:
+            carry[status.CARRY_READINESS_LAST_RUN] = last_run
+        else:
+            carry.pop(status.CARRY_READINESS_LAST_RUN, None)
+        digest = _manifest_delta().read_record(audit_id, SCRATCH_DIR)
+        if digest is not None:
+            carry[status.CARRY_MANIFEST_DIGEST] = digest
+        else:
+            carry.pop(status.CARRY_MANIFEST_DIGEST, None)
+        client.write_run_record(status.STATE_RECORD_PREFIX, stream, repo, run, status.carry_record(run, carry))
+        # A `finish` again in this task then reads its own record as current.
+        _keep_carry_read(audit_id, run, carry)
+        log(f"carry: saved this run's carry for {stream} as {status.STATE_RECORD_PREFIX}{run}")
+    except Exception as exc:  # noqa: BLE001 -- the carry is for the next run; this one has published
+        log(f"WARNING: this run's carry for {stream} was not saved ({exc}); the next scheduled run starts from the one before.")
+
+
 def _record_scheduled_digest(args: argparse.Namespace, audit_id: str, stored: dict | None) -> None:
+    """Leave the gate's record, and on profile work the run's carry, after a scheduled `finish` published."""
+    _record_scheduled_digest_file(args, audit_id, stored)
+    if getattr(args, "scheduled", False):
+        _save_carry(audit_id, stored)
+
+
+def _record_scheduled_digest_file(args: argparse.Namespace, audit_id: str, stored: dict | None) -> None:
     """Leave the gate's record after a scheduled `finish` published. Best-effort: never fails the run.
 
     `stored` is what `_finish` handed back: the envelope the store kept of

@@ -231,7 +231,8 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, NamedTuple
 
 # Where the image and the shell sandbox ship the platform scripts the
 # collectors share (deploy/docker/Dockerfile and deploy/sandbox/Dockerfile
@@ -325,7 +326,7 @@ LOCK_PROBE_FREE_TEXT = "{path} is free; no retrospective run holds it"
 LOCK_PROBE_RESET_PENDING_FORMAT = "{line}; a reset is pending ({marker}): the next full run is a baseline the SOP files nothing from, run without start"
 LOCK_PROBE_HELD_TEXT = "another retrospective run holds {path} since {since}; nothing started"
 PROBE_LOCK_WITH_OTHERS_TEXT = "--probe-lock takes no other mode flag: it tests the lock and nothing else"
-PROBE_LOCK_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "dry_run", "reset_ledger", "report", "output", "manifest_file", "no_report")
+PROBE_LOCK_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "dry_run", "reset_ledger", "report", "output", "manifest_file", "no_report", "slices", "cluster_review", "merge_reviews", "slice_file")
 # What `--export-state` refuses beside it: every flag the lock probe refuses,
 # and the paths and scope it would otherwise ignore, since it always reads the
 # default store, whole (#5619).
@@ -334,7 +335,7 @@ EXPORT_EXCLUSIVE = PROBE_LOCK_EXCLUSIVE + ("project", "ledger", "guards", "scope
 # so a run-mode flag beside it would be ignored silently. --dry-run, --ledger
 # and --guards are its own.
 RESET_LEDGER_WITH_OTHERS_TEXT = "--reset-ledger takes no other mode flag (--dry-run, --ledger and --guards apart): it archives the store and runs nothing"
-RESET_LEDGER_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "report", "output", "manifest_file", "no_report")
+RESET_LEDGER_EXCLUSIVE = ("full", "after_upgrade", "cluster", "since", "report", "output", "manifest_file", "no_report", "slices", "cluster_review", "merge_reviews", "slice_file")
 # Three triggers write the same files: a run that finds the lock held waits
 # this long for it, polling, and only then prints the line above and exits.
 # Two minutes: the SOP runs the collector in the foreground under the
@@ -6177,7 +6178,7 @@ def _held_candidates(cluster: str, guards: list[dict], covered: set[tuple[str, s
     return candidates, flagged
 
 
-def build_manifest(result: dict, ledger: dict, *, started_at: str, finished_at: str) -> dict:
+def build_manifest(result: dict, ledger: dict, *, started_at: str, finished_at: str, refused: Mapping[str, str] | None = None) -> dict:
     """The collector manifest `finish` cross-checks the SOP's document
     against: every enumerated target with an outcome, the commands behind
     each check, a candidate per Error and Warning, and the facts the SOP
@@ -6331,6 +6332,16 @@ def build_manifest(result: dict, ledger: dict, *, started_at: str, finished_at: 
         seen.add(key)
         project, location, _ = key.split(CLUSTER_KEY_SEPARATOR, 2)
         entries.append({"name": key, "project": project, "location": location, "outcome": MANIFEST_OUTCOME_GATE_FAILED, "error": BUDGET_SPENT_REASON.format(seconds=RUN_DEADLINE_S)})
+    # A cluster whose child record the parent refused: held with the
+    # refusal as its error. Ahead of the listing lines below, which give a
+    # ledger cluster only its project's listing, and the one entry a cluster
+    # new to the ledger gets, since no listing names it.
+    for key, reason in sorted((refused or {}).items()):
+        if key in seen or key.count(CLUSTER_KEY_SEPARATOR) != 2:
+            continue
+        seen.add(key)
+        project, location, _ = key.split(CLUSTER_KEY_SEPARATOR, 2)
+        entries.append({"name": key, "project": project, "location": location, "outcome": MANIFEST_OUTCOME_GATE_FAILED, "error": CHILD_RECORD_MISSING_TEXT.format(cluster=key, reason=reason).split(": ", 1)[-1][:ERROR_EXCERPT_CHARS]})
     for line in result["failed_reads"]:
         key, _, reason = line.partition(": ")
         if key in seen or key.count(CLUSTER_KEY_SEPARATOR) != 2 or not reason.startswith("its project's listing failed"):
@@ -6708,6 +6719,10 @@ class Reads(NamedTuple):
     # The Monitoring session a cluster's gate is re-read with: the run's
     # own, or, in the parent, whether that cluster's child had one.
     gate_session: Callable[[str, Any], Any] = lambda _key, session: session
+    # The parent's replay alone: each cluster whose child record it refused,
+    # with the reason, so the manifest names that cluster even when no
+    # ledger entry or listing carries it.
+    refused: Mapping[str, str] = MappingProxyType({})
 
 
 def live_reads() -> Reads:
@@ -6842,6 +6857,10 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     scope_note = declared_scope.note() or listing_note
     if forced:
         projects = sorted(set(projects) | {c.split(CLUSTER_KEY_SEPARATOR)[0] for c in forced})
+    # A child record the parent refused for a project this run does not
+    # sweep: no listing of that project carries its gap, so it is a failed
+    # read of its own, and the run is not complete.
+    failed_reads += [CHILD_RECORD_MISSING_TEXT.format(cluster=key, reason=reason) for key, reason in sorted(reads.refused.items()) if key.split(CLUSTER_KEY_SEPARATOR)[0] not in projects]
 
     clusters: list[dict] = []
     operations: list[dict] = []
@@ -7295,7 +7314,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
             not_saved = save_broker_records(broker, broker.run, new_ledger, new_guards, result["report"], report_index(result))
             result["baseline_saved"] = not_saved is None
         if getattr(args, "manifest_file", None):
-            result["manifest"] = build_manifest(result, ledger, started_at=seen_at, finished_at=fmt_ts(now_utc() if not clock_fixed else now))
+            result["manifest"] = build_manifest(result, ledger, started_at=seen_at, finished_at=fmt_ts(now_utc() if not clock_fixed else now), refused=reads.refused)
             if not_saved:
                 # The harness reads targets, not the top-level note: the gap
                 # reaches `finish` as a skipped target, as the scope note's does.
@@ -7327,7 +7346,7 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     write_json_atomically(json_path, {k: v for k, v in result.items() if k != "report"})
     result["json_path"] = str(json_path)
     if getattr(args, "manifest_file", None):
-        result["manifest"] = build_manifest(result, ledger, started_at=seen_at, finished_at=fmt_ts(now_utc() if not clock_fixed else now))
+        result["manifest"] = build_manifest(result, ledger, started_at=seen_at, finished_at=fmt_ts(now_utc() if not clock_fixed else now), refused=reads.refused)
         write_json_atomically(Path(args.manifest_file), result["manifest"])
         result["manifest_path"] = str(args.manifest_file)
     write_json_atomically(guards_path, new_guards)
@@ -7645,6 +7664,7 @@ REVIEW_KEYS = frozenset({"kind", "version", "checks_revision", "target", "slice_
 # is read by this collector, and the CA certificate alone is kilobytes.
 RECORD_DROPPED_CLUSTER_FIELDS = ("masterAuth", "selfLink", "instanceGroupUrls", "conditions")
 CHILD_RECORD_MISSING_TEXT = "{cluster}: the child's review was not used: {reason}"
+OUTSIDE_MERGE_SCOPE_TEXT = "its project is not one this run sweeps"
 NO_PARENT_READS_TEXT = "the profile parent reads no cluster"
 
 
@@ -7818,7 +7838,11 @@ def _decode_calls(text: object) -> object:
         raise ValueError("the review's reads are not one whole compressed stream")
     try:
         decoded = json.loads(out)
-    except (ValueError, RecursionError) as exc:
+    except RecursionError as exc:
+        # Python 3.12's parser recurses per level and gives up here;
+        # newer ones parse it and the walk below refuses it. Same reason.
+        raise ValueError(f"the review's reads nest deeper than {REVIEW_CALLS_MAX_DEPTH} levels") from exc
+    except ValueError as exc:
         raise ValueError("the review's reads are not JSON") from exc
     # Depth, without recursion: a stack of (value, depth).
     stack = [(decoded, 1)]
@@ -7964,10 +7988,11 @@ class _ChildReviewMissing(Exception):
     pass
 
 
-def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, flags: dict, refuse_all: str = "") -> tuple[Reads, dict[str, str]]:
+def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, flags: dict, refuse_all: str = "", projects: set[str] | None = None) -> tuple[Reads, dict[str, str]]:
     """The reads answered from the children's records, and each refused
     cluster with its reason. With `refuse_all`, every record is refused for
-    that reason: the merge's safety net."""
+    that reason: the merge's safety net. With `projects`, a record for a
+    cluster of any other project is refused: the run sweeps only those."""
     good: dict[str, dict] = {}
     refused: dict[str, str] = {}
     seen: set[str] = set()
@@ -7980,6 +8005,13 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
             refused[target] = "the parent holds two results for this cluster"
             continue
         seen.add(target)
+        if tuple(target.split(CLUSTER_KEY_SEPARATOR)) in declared_scope.excluded_clusters:
+            # Excluded by the declared scope: a run that reads leaves it out
+            # of the listing (`drop_excluded`), so its record is not used.
+            continue
+        if projects is not None and target.split(CLUSTER_KEY_SEPARATOR)[0] not in projects:
+            refused[target] = OUTSIDE_MERGE_SCOPE_TEXT
+            continue
         own = state_slice(target, ledger, guards, flags)
         body, reason = parse_review(text, target, slice_digest(own))
         if body is None:
@@ -8053,7 +8085,17 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
     def review(selection, ledger_, **k):
         recorded = (good.get(selection.key) or {}).get("calls", {}).get("review")
         if recorded is not None:
-            return json.loads(_canonical(recorded))
+            review_ = json.loads(_canonical(recorded))
+            # A review's guards carry the second its child ran in, but they
+            # were seen by this run: the merge compares `last_seen` with its
+            # own `seen_at` to tell a guard seen this run from a held one,
+            # so a child a second off the parent must not read as held.
+            seen_at = k.get("seen_at")
+            if seen_at and isinstance(review_, dict):
+                for guard in review_.get("guards") or []:
+                    if isinstance(guard, dict):
+                        guard["first_seen"] = guard["last_seen"] = seen_at
+            return review_
 
         def missing(*_a, **_kw):
             raise _ChildReviewMissing("the child's record holds no review of this cluster")
@@ -8083,7 +8125,7 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
         recorded = (good.get(key) or {}).get("calls", {}).get("reread_gate")
         return _replay_session if recorded and recorded.get("session") else None
 
-    return Reads(enumerate_, operations, server_config, review, recheck, gate, gate_session), refused
+    return Reads(enumerate_, operations, server_config, review, recheck, gate, gate_session, MappingProxyType(refused)), refused
 
 
 def _no_parent_reads(argv: list[str], **_k) -> Run:
@@ -8102,8 +8144,15 @@ def merge_reviews(args: argparse.Namespace, results: list[tuple[str, str]], *, n
     refuse_all = ""
     writing: list[bool] = []
 
+    # The projects the run sweeps, resolved as `main` resolves them: a
+    # record for a cluster of any other project is refused, not dropped.
+    if discovery is None:
+        validate_args(args, now)  # sets the declared scope `discover_fleet` reads
+        discovery = discover_fleet(project_override(args) or None, run=_no_parent_reads, forced=forced_clusters(args))
+    swept = set(discovery[0]) | {c.split(CLUSTER_KEY_SEPARATOR)[0] for c in forced_clusters(args)}
+
     def reads_for(ledger: dict, guards: dict) -> Reads:
-        reads, refused = _replay_reads(results, ledger, guards, run_flags(args), refuse_all)
+        reads, refused = _replay_reads(results, ledger, guards, run_flags(args), refuse_all, swept)
         refused_out.update(refused)
         return reads
 

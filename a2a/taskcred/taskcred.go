@@ -337,17 +337,6 @@ type ScheduledRun struct {
 	Schedule string `json:"schedule"`
 }
 
-// ReportRun is the scheduled built-in run a task below it belongs to (#7950):
-// Task is that run's own task id and Stream the report stream its trigger
-// binds. Nothing issues it and the broker grants nothing on it: the run's
-// declared-intent record is computed by the broker on the run's own request
-// (#7950), and this reader goes once nothing minted can carry it. Only
-// AudienceCredentialProxy carries one.
-type ReportRun struct {
-	Task   string `json:"task"`
-	Stream string `json:"stream"`
-}
-
 // TriggerOriginBuiltin is the one trigger origin a credential may name, lib's.
 const TriggerOriginBuiltin = lib.TriggerOriginBuiltin
 
@@ -408,12 +397,6 @@ type Claims struct {
 	Requester    *Requester
 	Interactive  bool
 	ScheduledRun *ScheduledRun
-	// ReportRun is for AudienceCredentialProxy only, and optional there: the
-	// scheduled built-in run a task below it belongs to (#7950). Never beside
-	// a Trigger (the run itself holds that), a Requester, Interactive or a
-	// ScheduledRun, and never at ReportTier. Readers came first: nothing mints
-	// it yet.
-	ReportRun *ReportRun
 	// ChildScript is for AudienceCredentialProxy only, and optional there:
 	// the one profile script a script child may run (#8282), the name of an
 	// entry in its profile's spec.scripts. Only at ChildScriptTier, and never
@@ -424,7 +407,7 @@ type Claims struct {
 	// RepoRead marks a repository-read credential (RepoReadOnly): an
 	// AudienceCredentialProxy credential with no Target that the broker
 	// admits on its version-control read verbs alone. It never carries
-	// Permits, a Trigger, Interactive, a ScheduledRun or a ReportRun, and is
+	// Permits, a Trigger, Interactive or a ScheduledRun, and is
 	// never at ReportTier; a Requester may come with it. Mint writes the claim
 	// only when true, and Verify refuses it present and anything but true.
 	// The dispatcher mints it for a read-tier task naming no cluster of a
@@ -459,7 +442,6 @@ type payload struct {
 	Requester    *Requester    `json:"requester,omitempty"`
 	Interactive  bool          `json:"interactive,omitempty"`
 	ScheduledRun *ScheduledRun `json:"scheduled_run,omitempty"`
-	ReportRun    *ReportRun    `json:"report_run,omitempty"`
 	ChildScript  string        `json:"child_script,omitempty"`
 	RepoRead     bool          `json:"repo_read,omitempty"`
 }
@@ -532,9 +514,6 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 	if c.ScheduledRun != nil {
 		gc.Data["scheduled_run"] = *c.ScheduledRun
 	}
-	if c.ReportRun != nil {
-		gc.Data["report_run"] = *c.ReportRun
-	}
 	if c.ChildScript != "" {
 		gc.Data["child_script"] = c.ChildScript
 	}
@@ -566,8 +545,7 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //     known permits, none twice; and an AudienceCredentialProxy credential
 //     with no target must be a report credential (ReportOnly: tier
 //     ReportTier and a trigger), a claims-only one (ClaimsOnly: a
-//     requester and interactive, no permit, trigger, scheduled run or
-//     report run, at
+//     requester and interactive, no permit, trigger or scheduled run, at
 //     any other tier) or a repository-read one (RepoReadOnly).
 //   - PermitVCSUnattendedWrite needs a builtin schedule/<name> trigger that
 //     binds its stream, and never appears beside PermitVCSProposalCreate.
@@ -578,11 +556,8 @@ func Mint(kp nkeys.KeyPair, c Claims) (string, error) {
 //   - child_script, likewise only under AudienceCredentialProxy, is a valid
 //     script name, only at ChildScriptTier, never beside trigger or
 //     interactive, and never present and empty.
-//   - report_run, likewise only under AudienceCredentialProxy, stands alone:
-//     never beside a trigger, requester, interactive or scheduled_run, and
-//     never at ReportTier.
 //   - repo_read, when present, is true, under AudienceCredentialProxy, with
-//     no target, permit, trigger, interactive, scheduled_run or report_run,
+//     no target, permit, trigger, interactive or scheduled_run,
 //     and never at ReportTier.
 func Verify(token string, trusted []string, aud Audience, now time.Time, maxLifetime, skew time.Duration) (Claims, error) {
 	if !aud.known() {
@@ -700,7 +675,6 @@ func Verify(token string, trusted []string, aud Audience, now time.Time, maxLife
 		Requester:    p.Requester,
 		Interactive:  p.Interactive,
 		ScheduledRun: p.ScheduledRun,
-		ReportRun:    p.ReportRun,
 		ChildScript:  p.ChildScript,
 		RepoRead:     p.RepoRead,
 		IssuedAt:     iat,
@@ -807,7 +781,7 @@ func (c Claims) validate() error {
 // never makes, and Verify never takes, a credential that claims it beside
 // anything that would widen what the broker admits it to: a target, a permit
 // (a repository-read credential never writes), a trigger, interactive, a
-// scheduled run or a report run, or ReportTier. A requester may come with it:
+// scheduled run, or ReportTier. A requester may come with it:
 // a task below a person's turn carries one.
 func (c Claims) validateRepoRead() error {
 	if !c.RepoRead {
@@ -822,8 +796,8 @@ func (c Claims) validateRepoRead() error {
 		return fmt.Errorf("a repository-read task credential carries a permit")
 	case c.Trigger != nil:
 		return fmt.Errorf("a repository-read task credential names a trigger")
-	case c.Interactive || c.ScheduledRun != nil || c.ReportRun != nil:
-		return fmt.Errorf("a repository-read task credential is interactive or names a scheduled run or a report run")
+	case c.Interactive || c.ScheduledRun != nil:
+		return fmt.Errorf("a repository-read task credential is interactive or names a scheduled run")
 	case c.Tier == ReportTier:
 		return fmt.Errorf("a repository-read task credential is at tier %q", ReportTier)
 	case c.ChildScript != "":
@@ -843,20 +817,20 @@ func (c Claims) ReportOnly() bool {
 
 // RepoReadOnly reports whether c is a repository-read credential (#8290): a
 // proxy credential with no target that claims repo_read and carries no
-// permit, trigger, interactive, scheduled run, report run or child script, at any tier but
+// permit, trigger, interactive, scheduled run or child script, at any tier but
 // ReportTier. It confines no cluster; the broker admits it on its
 // version-control read verbs alone and on no other route. Stated in full, as
 // ClaimsOnly is, so a later change to validateRepoRead cannot widen it.
 func (c Claims) RepoReadOnly() bool {
 	return c.Audience == AudienceCredentialProxy && c.Target == nil && c.RepoRead &&
-		len(c.Permits) == 0 && c.Trigger == nil && !c.Interactive && c.ScheduledRun == nil && c.ReportRun == nil &&
+		len(c.Permits) == 0 && c.Trigger == nil && !c.Interactive && c.ScheduledRun == nil &&
 		c.ChildScript == "" && c.Tier != ReportTier
 }
 
 // ClaimsOnly reports whether c is a claims-only credential (#5624, Track 7):
 // a proxy credential with no target that carries a person's own turn's run
 // claims and nothing else. It names its Requester and is Interactive, and
-// carries no Permits, no Trigger, no ScheduledRun, no ReportRun and no ChildScript, at any tier but
+// carries no Permits, no Trigger, no ScheduledRun and no ChildScript, at any tier but
 // ReportTier. It confines no cluster and grants nothing: every reader treats
 // its holder as a pod with no task, bound to its pod, UID, profile and tier.
 // The checks are stated here in full, not left to validateRunClaims, so a
@@ -864,7 +838,7 @@ func (c Claims) RepoReadOnly() bool {
 func (c Claims) ClaimsOnly() bool {
 	return c.Audience == AudienceCredentialProxy && c.Target == nil &&
 		c.Requester != nil && c.Interactive &&
-		len(c.Permits) == 0 && c.Trigger == nil && c.ScheduledRun == nil && c.ReportRun == nil && c.ChildScript == "" &&
+		len(c.Permits) == 0 && c.Trigger == nil && c.ScheduledRun == nil && c.ChildScript == "" &&
 		!c.RepoRead && c.Tier != ReportTier
 }
 
@@ -877,26 +851,11 @@ func (c Claims) ClaimsOnly() bool {
 // ReportTier (capability.TierUnattended). Requester alone, or beside a
 // scheduled run, is fine: it never implies interactive.
 func (c Claims) validateRunClaims() error {
-	if c.Requester == nil && !c.Interactive && c.ScheduledRun == nil && c.ReportRun == nil {
+	if c.Requester == nil && !c.Interactive && c.ScheduledRun == nil {
 		return nil
 	}
 	if c.Audience != AudienceCredentialProxy {
-		return fmt.Errorf("a %q task credential may not carry a requester, interactive, a scheduled run or a report run; only %q does", c.Audience, AudienceCredentialProxy)
-	}
-	// A report run (#7950) stands alone: the run it names is a built-in
-	// schedule's, which no person started, so nothing else here goes with it.
-	if c.ReportRun != nil {
-		switch {
-		case c.Trigger != nil:
-			return fmt.Errorf("task credential names both a report run and a trigger")
-		case c.Requester != nil || c.Interactive || c.ScheduledRun != nil:
-			return fmt.Errorf("task credential names a report run beside another run claim")
-		case c.Tier == ReportTier:
-			return fmt.Errorf("task credential names a report run at tier %q", ReportTier)
-		}
-		if err := lib.ValidateReportRun(c.ReportRun.Task, c.ReportRun.Stream); err != nil {
-			return fmt.Errorf("task credential %w", err)
-		}
+		return fmt.Errorf("a %q task credential may not carry a requester, interactive or a scheduled run; only %q does", c.Audience, AudienceCredentialProxy)
 	}
 	switch {
 	case c.Interactive && c.Requester == nil:
@@ -939,9 +898,6 @@ func (c Claims) validateChildScript() error {
 		return fmt.Errorf("task credential names both a child script and a trigger")
 	case c.Interactive:
 		return fmt.Errorf("task credential is interactive and names a child script")
-	case c.ReportRun != nil:
-		// A report run stands alone (validateRunClaims).
-		return fmt.Errorf("task credential names both a child script and a report run")
 	case c.RepoRead:
 		// Refused here as well as in validateRepoRead, so neither check
 		// alone decides it.
@@ -990,12 +946,11 @@ func checkHeader(token string) error {
 var (
 	topLevelClaims = map[string]bool{"jti": true, "iat": true, "iss": true, "name": true, "sub": true, "aud": true, "exp": true, "nbf": true, "nats": true}
 	natsClaims     = map[string]bool{"type": true, "version": true, "task": true, "profile": true, "tier": true, "pod": true, "pod_uid": true, "target": true, "permits": true, "trigger": true,
-		"requester": true, "interactive": true, "scheduled_run": true, "report_run": true, "child_script": true, "repo_read": true}
+		"requester": true, "interactive": true, "scheduled_run": true, "child_script": true, "repo_read": true}
 	targetClaims       = map[string]bool{"project": true, "location": true, "cluster": true}
 	triggerClaims      = map[string]bool{"name": true, "origin": true, "stream": true, "script": true}
 	requesterClaims    = map[string]bool{"backend": true, "subject": true}
 	scheduledRunClaims = map[string]bool{"origin": true, "schedule": true}
-	reportRunClaims    = map[string]bool{"task": true, "stream": true}
 )
 
 // checkStrictClaims re-reads the raw payload segment before anything trusts
@@ -1035,7 +990,7 @@ func strictValue(dec *json.Decoder, path string) error {
 	switch tok {
 	case json.Delim('{'):
 		allowed := map[string]map[string]bool{"": topLevelClaims, "nats": natsClaims, "nats.target": targetClaims, "nats.trigger": triggerClaims,
-			"nats.requester": requesterClaims, "nats.scheduled_run": scheduledRunClaims, "nats.report_run": reportRunClaims}[path]
+			"nats.requester": requesterClaims, "nats.scheduled_run": scheduledRunClaims}[path]
 		seen := map[string]bool{}
 		for dec.More() {
 			kt, err := dec.Token()

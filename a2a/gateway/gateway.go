@@ -530,6 +530,10 @@ type Gateway struct {
 	// (sessionTurnEndHeartbeatLoop); zero is
 	// lib.SessionTurnEndHeartbeatInterval. Tests shorten it.
 	heartbeatEvery time.Duration
+	// reportPruneFirst is how long after the start the first report prune
+	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
+	// zero there is no early pass, only the interval's. Tests set it.
+	reportPruneFirst time.Duration
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -1131,6 +1135,9 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 
 	g.startProfileDirectory(ctx)
 	g.startTriggerIngress(ctx)
+	// Session pods' asks for the credential their turn's submission could
+	// not carry (#7878), answered by the elected gateway alone.
+	g.startSessionCredentialAsks(ctx)
 	go g.reapLoop(ctx)
 	if g.reports.durable != nil {
 		go g.reportPruneLoop(ctx)
@@ -4096,6 +4103,16 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			sessionCredential = &cred
 		}
 	}
+	// A qualifying turn whose pod is started after its submission had no pod
+	// UID to bind (#7878). It carries the due marker instead, and its worker
+	// asks for the credential once the pod runs
+	// (handleSessionCredentialAsk). Only that case: a turn whose mint failed
+	// for any other reason runs without one, as before.
+	credentialDue := false
+	if credentialed && sessionCredential == nil && sessionTurnCredentialPod(rec, addressee) == "" {
+		extra = append(extra, lib.SessionTurnCredentialDuePart())
+		credentialDue = true
+	}
 	// A profile task submitted on its own, neither a child nor a wake (no
 	// via), of a profile whose card says it delegates, carries the profiles
 	// it may delegate to and the width, which its worker's delegate tool
@@ -4230,7 +4247,8 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
 		// The credential the submission carries, whose end the turn's
 		// terminal publishes (publishSessionTurnEnd).
-		SessionCredential: sessionCredential,
+		SessionCredential:    sessionCredential,
+		SessionCredentialDue: credentialDue,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID

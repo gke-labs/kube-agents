@@ -3404,14 +3404,17 @@ class LedgerAndGuardsTest(unittest.TestCase):
         finally:
             held_by_us.close()
         marker.unlink()
-        for argv in (["--probe-lock", "--full", "--scope-projects", PROJECT], ["--probe-lock", "--after-upgrade"], ["--probe-lock", "--dry-run"], ["--probe-lock", "--reset-ledger"], ["--probe-lock", "--cluster", SEEDED]):
+        for argv in (["--probe-lock", "--full", "--scope-projects", PROJECT], ["--probe-lock", "--after-upgrade"], ["--probe-lock", "--dry-run"], ["--probe-lock", "--reset-ledger"], ["--probe-lock", "--cluster", SEEDED],
+                     # The profile modes are mode flags too: beside a single-mode flag, refused rather than one of the two dropped.
+                     ["--probe-lock", "--slices", SEEDED], ["--probe-lock", "--cluster-review", SEEDED, "--slice-file", "-"], ["--probe-lock", "--merge-reviews", f"{SEEDED}=r.txt"], ["--probe-lock", "--slice-file", "-"]):
             with self.subTest(argv=argv):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ur.main(argv), ur.EXIT_USAGE)
                 self.assertIn(ur.PROBE_LOCK_WITH_OTHERS_TEXT, err.getvalue())
         # The reset is the same kind of flag: a run-mode flag beside it is refused rather than ignored,
         # before any lock or archive; --dry-run, --ledger and --guards are its own.
-        for argv in (["--reset-ledger", "--full", "--scope-projects", PROJECT], ["--reset-ledger", "--after-upgrade"], ["--reset-ledger", "--cluster", SEEDED], ["--reset-ledger", "--since", "7"], ["--reset-ledger", "--manifest-file", str(self.home / "m.json")], ["--reset-ledger", "--no-report"], ["--reset-ledger", "--report", str(self.home / "r.md")]):
+        for argv in (["--reset-ledger", "--full", "--scope-projects", PROJECT], ["--reset-ledger", "--after-upgrade"], ["--reset-ledger", "--cluster", SEEDED], ["--reset-ledger", "--since", "7"], ["--reset-ledger", "--manifest-file", str(self.home / "m.json")], ["--reset-ledger", "--no-report"], ["--reset-ledger", "--report", str(self.home / "r.md")],
+                     ["--reset-ledger", "--slices", SEEDED], ["--reset-ledger", "--cluster-review", SEEDED, "--slice-file", "-"], ["--reset-ledger", "--merge-reviews", f"{SEEDED}=r.txt"], ["--reset-ledger", "--slice-file", "-"]):
             with self.subTest(argv=argv):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(ur.main(argv), ur.EXIT_USAGE)
@@ -7543,6 +7546,78 @@ class ClusterReviewMergeTest(unittest.TestCase):
         self.assertEqual(merged["refused_reviews"], {})
         self.assertEqual(self.comparable(direct), self.comparable(merged))
 
+    def test_a_merge_off_its_childrens_second_reports_what_a_same_second_merge_does(self):
+        # The children and the parent read their own clocks, so the parent
+        # merges a second or more off the second its children reviewed in.
+        # The guards a child files this run are this run's, whatever the
+        # skew: never a second "not reviewed this run" block for a cluster
+        # the run reviewed.
+        for first_run in (True, False):
+            with self.subTest(first_run=first_run):
+                self.tearDown()
+                self.setUp()
+                if not first_run:
+                    ur.collect(args(), run=FakeFleet(), now=NOW - timedelta(days=7), session=FakeSession())
+                results = self.results(FakeFleet, NOW)
+                same = ur.merge_reviews(args(dry_run=True), results, now=NOW)
+                self.assertTrue(same["sections"]["errors"], "the fleet must file failure findings for this to mean anything")
+                for skew in (timedelta(seconds=1), timedelta(seconds=-1), timedelta(minutes=5)):
+                    with self.subTest(skew=skew):
+                        off = ur.merge_reviews(args(dry_run=True), results, now=NOW + skew)
+                        self.assertEqual(off["refused_reviews"], {})
+                        # The parent's own stamp and its own operations window
+                        # move with its second; past those, the report must be
+                        # the same-second merge's.
+                        def at_now(part, skew=skew):
+                            text = json.dumps(part)
+                            for at in (lambda t: t, lambda t: ur.parse_since(args().since, t)):
+                                text = text.replace(ur.fmt_ts(at(NOW + skew)), ur.fmt_ts(at(NOW)))
+                            return json.loads(text)
+
+                        self.assertEqual(at_now(off["sections"]), same["sections"])
+                        self.assertEqual(at_now(off["reviews"]), same["reviews"])
+
+    def test_a_record_outside_the_merges_projects_is_refused_on_record(self):
+        # A merge handed other projects than it delegated must not report a
+        # clean, empty run: each record is refused, a failed read, and the
+        # manifest is partial with the cluster gate-failed.
+        results = self.results(FakeFleet, NOW)
+        # The merge's own projects keep their records.
+        same = ur.merge_reviews(args(dry_run=True, scope_projects=PROJECT), results, now=NOW)
+        self.assertEqual(same["refused_reviews"], {})
+        out = {"manifest_file": str(self.home / "m.json"), "output": str(self.home / "out.json"), "report": str(self.home / "r.md")}
+        merged = ur.merge_reviews(args(scope_projects="other-project", **out), results, now=NOW)
+        self.assertEqual(merged["refused_reviews"], {SEEDED: ur.OUTSIDE_MERGE_SCOPE_TEXT, GEMMA: ur.OUTSIDE_MERGE_SCOPE_TEXT})
+        self.assertEqual(merged["reviews"], [])
+        for target in (SEEDED, GEMMA):
+            self.assertIn(ur.CHILD_RECORD_MISSING_TEXT.format(cluster=target, reason=ur.OUTSIDE_MERGE_SCOPE_TEXT), merged["failed_reads"])
+        self.assertTrue(merged["manifest"]["partial"])
+        entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
+        self.assertEqual({entries[t]["outcome"] for t in (SEEDED, GEMMA)}, {ur.MANIFEST_OUTCOME_GATE_FAILED})
+
+    def test_a_cluster_the_declared_scope_excludes_is_left_out_of_the_merge(self):
+        # As a run that reads leaves it out of the listing, whether or not a
+        # child's record for it reached the parent.
+        results = self.results(FakeFleet, NOW)
+        direct = ur.collect_fleet(args(dry_run=True, scope_exclude_clusters=SEEDED), run=FakeFleet(), now=NOW, session_factory=FakeSession, max_workers=1)
+        self.assertEqual([r["cluster"] for r in direct["reviews"]], [GEMMA])
+        for handed in (results, [r for r in results if r[0] != SEEDED]):
+            with self.subTest(records=[t for t, _ in handed]):
+                merged = ur.merge_reviews(args(dry_run=True, scope_exclude_clusters=SEEDED), handed, now=NOW)
+                self.assertEqual(merged["refused_reviews"], {})
+                self.assertEqual(self.comparable(merged), self.comparable(direct))
+
+    def test_a_refused_forced_cluster_of_another_project_is_one_failed_read(self):
+        # `--project` with `--cluster` of another project: the forced
+        # cluster's project is swept, so its refusal reaches the run through
+        # that project's listing alone, not a second line of its own.
+        results = self.results(FakeFleet, NOW)
+        merged = ur.merge_reviews(args(dry_run=True, scope_projects=None, project="other-project", cluster=[SEEDED]), [(SEEDED, "I could not reach it."), results[1]], now=NOW)
+        self.assertIn(SEEDED, merged["refused_reviews"])
+        own_line = ur.CHILD_RECORD_MISSING_TEXT.format(cluster=SEEDED, reason=merged["refused_reviews"][SEEDED])
+        self.assertNotIn(own_line, merged["failed_reads"])
+        self.assertTrue(any(line.startswith(PROJECT + ": ") and own_line in line for line in merged["failed_reads"]))
+
     def test_a_run_after_one_cluster_upgraded_from_records_is_the_run_that_reads(self):
         ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
         later = NOW + timedelta(days=7)
@@ -7664,6 +7739,41 @@ class ClusterReviewMergeTest(unittest.TestCase):
         parsed, reason = ur.parse_review(ur.CLUSTER_REVIEW_PREFIX + ur._canonical(body), SEEDED, "x")
         self.assertIsNone(parsed)
         self.assertIn("past the cap", reason)
+
+    def test_a_resealed_record_from_another_collector_revision_is_refused(self):
+        # A mixed rollout: the child's image runs another collector revision,
+        # and its record is sealed whole, so only the revision check stands
+        # between it and the merge. It is held with that reason; the sibling
+        # still merges.
+        ledger, guards = self.state()
+        text = ur.seal_slice(ur.state_slice(GEMMA, ledger, guards, ur.run_flags(args())))
+        body = ur.cluster_review(GEMMA, text, run=FakeFleet(), now=NOW, session_factory=FakeSession)
+        other = "f" * 64 if ur.CHECKS_REVISION != "f" * 64 else "e" * 64
+        resealed = "the child said:\n" + ur.seal_review({**body, "checks_revision": other}) + "\n"
+        parsed, reason = ur.parse_review(resealed, GEMMA, self.slice_for(GEMMA))
+        self.assertIsNone(parsed)
+        self.assertIn("collector revision", reason)
+        good = self.results(FakeFleet, NOW, targets=(SEEDED,))
+        merged = self.merged_with([good[0], (GEMMA, resealed)])
+        self.assert_held(merged, GEMMA, "collector revision")
+        self.assertIn(SEEDED, [r["cluster"] for r in merged["reviews"]])
+
+    def test_a_refused_record_for_a_cluster_new_to_the_ledger_has_its_own_manifest_entry(self):
+        # A first run: no ledger cluster, so no listing line names GEMMA, and
+        # its sibling's accepted record already carries the project. The
+        # manifest still holds GEMMA, with the refusal as its error, so
+        # `finish` requires it in the document's scope.
+        self.assertFalse(self.state()[0].get("clusters"))
+        good = self.results(FakeFleet, NOW)
+        manifest_path = self.home / "m.json"
+        merged = ur.merge_reviews(args(manifest_file=str(manifest_path), output=str(self.home / "out.json"), report=str(self.home / "r.md")), [good[0], (GEMMA, "I could not reach it.")], now=NOW)
+        self.assertIn(GEMMA, merged["refused_reviews"])
+        entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
+        self.assertIn(SEEDED, entries)
+        self.assertIn(GEMMA, entries)
+        self.assertEqual(entries[GEMMA]["outcome"], ur.MANIFEST_OUTCOME_GATE_FAILED)
+        self.assertIn("the child's review was not used", entries[GEMMA]["error"])
+        self.assertIn("no review", entries[GEMMA]["error"])
 
     def test_a_record_nested_deep_is_refused_not_a_crash(self):
         # Deep enough that re-encoding it for the digest would overflow the

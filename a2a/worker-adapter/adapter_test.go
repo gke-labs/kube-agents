@@ -86,6 +86,14 @@ func startServerSized(t *testing.T, withVerifier bool, maxPayload int32) string 
 	t.Cleanup(s.Shutdown)
 
 	url := fmt.Sprintf("nats://127.0.0.1:%d", opts.Port)
+	provisionBus(t, url, withVerifier)
+	return url
+}
+
+// provisionBus makes the streams and buckets the operator provisions on the
+// server at url, and starts the verifier when withVerifier is set.
+func provisionBus(t *testing.T, url string, withVerifier bool) {
+	t.Helper()
 	nc, err := nats.Connect(url)
 	if err != nil {
 		t.Fatalf("provision connect: %v", err)
@@ -116,7 +124,6 @@ func startServerSized(t *testing.T, withVerifier bool, maxPayload int32) string 
 	if withVerifier {
 		startVerifier(t, url)
 	}
-	return url
 }
 
 // startServer is the harness every test uses: a bus with the streams and

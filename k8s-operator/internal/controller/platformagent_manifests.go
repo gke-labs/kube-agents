@@ -3181,6 +3181,10 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	sidecars = a2aStripBusTokenMounts(sidecars)
 	sidecarVolumes = a2aStripBusTokenVolume(sidecarVolumes)
 	extraVolumes = a2aStripBusTokenVolume(extraVolumes)
+	// The bus CA bundle's name, which the pod always carries (#3698); see
+	// a2aStripCABundleVolume for why mounts naming it stay.
+	sidecarVolumes = a2aStripCABundleVolume(sidecarVolumes)
+	extraVolumes = a2aStripCABundleVolume(extraVolumes)
 
 	droppedSources := a2aBusCredentialVolumeNames(agent)
 	initContainers = stripContainerMountsNamed(initContainers, droppedSources)
@@ -4538,6 +4542,52 @@ func driftDetectorEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 		return false
 	}
 	return harness.ProjectID != "" && harness.Location != "" && harness.ClusterName != ""
+}
+
+// driftDetectorRequested reports whether the CR sets driftDetector.enabled: true,
+// whether or not the operator can honour it.
+func driftDetectorRequested(agent *agentv1alpha1.PlatformAgent) bool {
+	harness := agent.Spec.Harness
+	return harness != nil && harness.DriftDetector != nil && harness.DriftDetector.Enabled != nil && *harness.DriftDetector.Enabled
+}
+
+// driftDetectorNotHonoured says why a driftDetector.enabled: true is turned off
+// by the gate above, naming the fields to fix, or "" when it is honoured or was
+// not asked for. It restates driftDetectorEnabled's rule rather than replacing
+// it, because tests/test_install_script.py holds install.sh's copy of that
+// function to its text; TestADriftDetectorTheOperatorTurnsOffIsAnEventOnTheCR
+// holds the two Go functions to the same answer on every refusal. The reconciler writes it as a Warning Event
+// (recordDriftDetectorNotHonoured, #1933): without it the field is silently
+// ignored, because start-services.sh's disabled branch is quiet on purpose.
+func driftDetectorNotHonoured(agent *agentv1alpha1.PlatformAgent) string {
+	if !driftDetectorRequested(agent) {
+		return ""
+	}
+	harness := agent.Spec.Harness
+	var problems, missing []string
+	if harness.ProjectID == "" {
+		missing = append(missing, "spec.harness.projectId")
+	}
+	if harness.Location == "" {
+		missing = append(missing, "spec.harness.location")
+	}
+	if harness.ClusterName == "" {
+		missing = append(missing, "spec.harness.clusterName")
+	}
+	// Every problem in one message, so fixing the first does not uncover a second.
+	if len(missing) > 0 {
+		problems = append(problems, fmt.Sprintf("%s must be set (the detector checks the cluster it is named "+
+			"against the one its credentials reach and exits on a mismatch)", strings.Join(missing, ", ")))
+	}
+	if isProjectNumber(harness.ProjectID) {
+		problems = append(problems, fmt.Sprintf("spec.harness.projectId %q is a project number and must be the "+
+			"project ID (audit records carry the ID, so a number matches none of them)", harness.ProjectID))
+	}
+	if len(problems) == 0 {
+		return ""
+	}
+	return "spec.harness.driftDetector.enabled is true but the drift detector is not started: " +
+		strings.Join(problems, "; ") + "."
 }
 
 // isProjectNumber reports whether a project was given as a project number rather
@@ -6083,13 +6133,17 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	// watcherTokenSourceNames. In either mode.
 	extraVolumeMounts = stripVolumeMountsNamed(extraVolumeMounts, watcherTokenSourceNames(agent))
 	extraVolumeMounts = a2aStripBusTokenVolumeMounts(extraVolumeMounts)
+	extraVolumeMounts = a2aStripCABundleMountPath(extraVolumeMounts)
 	extraVolumeMounts = stripVolumeMountsNamed(extraVolumeMounts, a2aBusCredentialVolumeNames(agent))
 
 	resources := resolveResources(agent.Spec.Deployment)
 
 	var userVolumeMounts []corev1.VolumeMount
 	if len(storages) > 0 {
-		userVolumeMounts = append(userVolumeMounts, buildCustomStorageVolumeMounts(storages)...)
+		// A storage mounted at the bus CA bundle's path collides with the
+		// operator's mount of it in this container (#3698); the claim and its
+		// volume stay, only the mount goes.
+		userVolumeMounts = append(userVolumeMounts, a2aStripCABundleMountPath(buildCustomStorageVolumeMounts(storages))...)
 	}
 	if len(extraVolumeMounts) > 0 {
 		userVolumeMounts = append(userVolumeMounts, extraVolumeMounts...)

@@ -52,7 +52,7 @@ The developer replies "open a PR with that fix". The Planning Agent files a card
 
 Personal memory works only in a direct message; in a channel, the Planning Agent asks which cluster. On Slack, reactions, buttons, the progress plan message and the folded answer need `KAGE_SLACK_UX` on, the default. On Google Chat the gateway lays out the agent's answer and its cards' plan and report, buttons included, and keeps one status line per task. A cluster with no Cluster Agent yet gets one from the hourly reconcile at minute 11; until then the Platform Agent investigates it itself.
 
-With no chat platform, use the A2A console's chat pane, the Hermes CLI in the agent pod or the [admin console](/kube-agents/reference/admin-console/) ([User interfaces](/kube-agents/reference/user-interfaces/), [ChatOps → When no chat platform is enabled](/kube-agents/concepts/chatops/#when-no-chat-platform-is-enabled)).
+With no chat platform, use the opt-in [web console](/kube-agents/deploy/web-console/), the Hermes CLI in the agent pod or the [admin console](/kube-agents/reference/admin-console/) ([User interfaces](/kube-agents/reference/user-interfaces/), [ChatOps → When no chat platform is enabled](/kube-agents/concepts/chatops/#when-no-chat-platform-is-enabled)).
 
 Without kube-agents, the developer needs cluster credentials, reads the scheduler events, matches the message to the requests in the manifest, and edits the manifest. A developer without that access waits for someone who has it.
 

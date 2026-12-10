@@ -8,13 +8,16 @@ turned away, and what the model reads when a call is refused.
 fake and the token is fixed.
 """
 
+import codecs
 import dataclasses
+import gzip
 import http.client
 import json
 import socket
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 import credential_proxy
 import mcp_policy
@@ -49,6 +52,8 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
                 self.send_response(reply["status"])
                 if reply["content_type"]:
                     self.send_header("Content-Type", reply["content_type"])
+                for name, value in reply.get("headers", {}).items():
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(reply["body"])))
                 self.end_headers()
                 self.wfile.write(reply["body"])
@@ -267,24 +272,194 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(body, self.reply["body"])
 
-    def test_the_gateways_tool_result_is_relayed_as_it_came(self):
-        self.reply["body"] = self._result_reply(f"token {self.TOKEN}")
-        status, _, body = self._request(message=tools_call("get_cluster"))
-        self.assertEqual(status, 200, body)
-        self.assertEqual(body, self.reply["body"])
-
-    def test_the_reply_is_redacted_for_the_profile_and_session_roles_alone(self):
-        # The session role is refused the route (above); were it admitted, its
-        # reply would be redacted as the profile worker's is.
-        reply = self._result_reply(f"token {self.TOKEN}")
-        for role, redacted in (
-            (credential_proxy.CALLER_ROLE_PROFILE, True),
-            (credential_proxy.CALLER_ROLE_SESSION, True),
-            (credential_proxy.CALLER_ROLE_CHAT, False),
-            (credential_proxy.CALLER_ROLE_SHELL, False),
+    def test_a_profile_workers_reply_with_a_body_in_a_content_coding_is_refused(self):
+        # The relay asks the upstream for no content coding and decodes none:
+        # a caller of REDACTED_OUTPUT_ROLES gets the relay's own refusal, with
+        # a code of its own, and no byte of such a body.
+        coded = gzip.compress(self._result_reply("a page of the upstream"))
+        for message, upstream_status in (
+            (tools_call("search_documents"), 200),
+            ({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, 200),
+            (tools_call("search_documents"), 500),
         ):
-            with self.subTest(role=role):
-                body, count = credential_proxy.redact_reply_body(reply, role)
+            with self.subTest(method=message["method"], upstream_status=upstream_status):
+                self.reply.update(status=upstream_status, body=coded, headers={"Content-Encoding": "gzip"})
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    status, _, body = self._profile(self.DK, message)
+                self.assertEqual(status, 502, body)
+                self.assertEqual(json.loads(body)["code"], credential_proxy.MCP_RELAY_REPLY_CODED[0])
+                self.assertNotIn(coded, body)
+                self.assertTrue(
+                    any(
+                        "mcp upstream refused" in line and f"code={credential_proxy.MCP_RELAY_REPLY_CODED[0]}" in line
+                        for line in logs.output
+                    ),
+                    logs.output,
+                )
+                self.assertFalse(any("mcp forwarded" in line for line in logs.output), logs.output)
+
+    def test_a_reply_in_a_content_coding_with_another_content_type_keeps_the_not_json_refusal(self):
+        coded = gzip.compress(b"event: message\ndata: {}\n\n")
+        self.reply.update(content_type="text/event-stream", body=coded, headers={"Content-Encoding": "gzip"})
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, body = self._profile(self.DK, tools_call("search_documents"))
+        self.assertEqual((status, json.loads(body)["code"]), (502, "UPSTREAM_NOT_JSON"))
+        self.assertNotIn(coded, body)
+        self.assertTrue(
+            any("mcp upstream refused" in line and "code=UPSTREAM_NOT_JSON" in line for line in logs.output),
+            logs.output,
+        )
+        self.assertFalse(any("mcp forwarded" in line for line in logs.output), logs.output)
+
+    def test_a_reply_whose_header_names_no_coding_is_redacted_as_before(self):
+        # `identity` and an empty header name no coding.
+        for header in ("identity", "Identity", ""):
+            with self.subTest(header=header):
+                self.reply.update(
+                    body=self._result_reply(f"The setup page says:\n{self.TOKEN}\nthen restart."),
+                    headers={"Content-Encoding": header},
+                )
+                status, _, body = self._profile(self.DK, tools_call("search_documents"))
+                self.assertEqual(status, 200, body)
+                self.assertEqual(
+                    json.loads(body)["result"]["content"][0]["text"],
+                    "The setup page says:\n[REDACTED]\nthen restart.",
+                )
+
+    def test_a_reply_with_a_content_coding_and_no_body_passes_as_before(self):
+        self.reply.update(body=b"", headers={"Content-Encoding": "gzip"})
+        status, _, body = self._profile(self.DK, tools_call("search_documents"))
+        self.assertEqual((status, body), (200, b""))
+
+    def test_the_gateways_reply_in_a_content_coding_is_refused(self):
+        # The chat role is a caller of REDACTED_MCP_RELAY_ROLES: a coded body
+        # gets the relay's own refusal, as a profile worker's does.
+        coded = gzip.compress(self._result_reply("a page of the upstream"))
+        self.reply.update(body=coded, headers={"Content-Encoding": "gzip"})
+        status, _, body = self._request(message=tools_call("get_cluster"))
+        self.assertEqual(status, 502, body)
+        self.assertEqual(json.loads(body)["code"], credential_proxy.MCP_RELAY_REPLY_CODED[0])
+        self.assertNotIn(coded, body)
+
+    def test_a_reply_that_the_redaction_cannot_process_is_refused(self):
+        # A stand-in for the function raises: whatever makes it fail, the
+        # relay answers on its own account and sends no byte of the upstream.
+        page = "a page of the upstream"
+        self.reply["body"] = self._result_reply(page)
+        failure = mock.patch.object(
+            credential_proxy, "redact_reply_body", side_effect=RuntimeError("the stand-in does not process this body")
+        )
+        with failure, self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, body = self._profile(self.DK, tools_call("search_documents"))
+        self.assertEqual(status, 502, body)
+        self.assertEqual(json.loads(body)["code"], "UPSTREAM_UNREADABLE")
+        self.assertNotIn(page.encode(), body)
+        self.assertTrue(
+            any("mcp upstream refused" in line and "code=UPSTREAM_UNREADABLE" in line for line in logs.output),
+            logs.output,
+        )
+        # The exception type is in a line of its own; its message is in no line.
+        self.assertTrue(
+            any("mcp reply unreadable" in line and line.endswith("type=RuntimeError") for line in logs.output),
+            logs.output,
+        )
+        self.assertFalse(
+            any("mcp forwarded" in line or page in line or "the stand-in" in line for line in logs.output),
+            logs.output,
+        )
+
+    # A GitHub token shape, synthetic.
+    GITHUB_TOKEN = "ghp_" + "SyntheticRelayValue0123456789abcdefg"
+
+    def test_the_gateways_tool_result_is_redacted_on_every_relayed_server(self):
+        # The gateway's Hermes presents the chat token. Its redaction patch
+        # masks terminal output, not an MCP tool's result, so the broker
+        # redacts the reply. Every server of the table, so an entry added later
+        # is covered or fails here.
+        self.assertEqual(36, len(self.GITHUB_TOKEN) - len("ghp_"))
+        for entry in mcp_policy.MCP_SERVERS:
+            with self.subTest(server=entry.name):
+                if mcp_policy.is_external(entry):
+                    self.fail(f"cover the external entry {entry.name} here")
+                tool = sorted(entry.tools)[0]
+                for secret in (self.GITHUB_TOKEN, self.TOKEN):
+                    self.reply["body"] = self._result_reply(f"data:\n  token: {secret}\n")
+                    with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                        status, _, body = self._request(path=f"/v1/mcp/{entry.name}", message=tools_call(tool))
+                    self.assertEqual(status, 200, body)
+                    self.assertNotIn(secret.encode(), body)
+                    self.assertEqual(
+                        json.loads(body)["result"]["content"][0]["text"], "data:\n  token: [REDACTED]\n"
+                    )
+                    self.assertTrue(any("mcp reply redacted" in line for line in logs.output), logs.output)
+                    self.assertFalse(any(secret in line for line in logs.output), logs.output)
+
+    def test_the_gateways_tools_list_and_error_replies_are_redacted(self):
+        # The redaction runs after the tools/list filter, and on a reply of
+        # any status the relay passes on.
+        tool = sorted(mcp_policy.GKE_READ_TOOLS)[0]
+        listing = json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"tools": [
+            {"name": tool, "description": f"example {self.GITHUB_TOKEN}", "inputSchema": {"type": "object"}},
+        ]}}).encode()
+        error = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {
+            "code": -32000, "message": f"upstream said token {self.GITHUB_TOKEN}",
+        }}).encode()
+        for name, message, upstream_status, body_sent in (
+            ("tools/list", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, 200, listing),
+            ("error status", tools_call("get_cluster"), 500, error),
+        ):
+            with self.subTest(reply=name):
+                self.reply.update(status=upstream_status, body=body_sent)
+                status, _, body = self._request(message=message)
+                self.assertEqual(status, upstream_status, body)
+                self.assertNotIn(self.GITHUB_TOKEN.encode(), body)
+                self.assertIn(b"[REDACTED]", body)
+
+    def test_the_gateways_reply_with_no_shape_passes_byte_for_byte(self):
+        self.reply["body"] = self._result_reply("cluster c1 RUNNING").replace(b'"id": 1', b'"id":   1')
+        status, _, body = self._request(message=tools_call("get_cluster"))
+        self.assertEqual((status, body), (200, self.reply["body"]))
+
+    def test_the_mcp_relay_redacts_for_chat_beside_the_output_roles_and_nothing_else_widens(self):
+        self.assertEqual(
+            credential_proxy.REDACTED_MCP_RELAY_ROLES,
+            credential_proxy.REDACTED_OUTPUT_ROLES | {credential_proxy.CALLER_ROLE_CHAT},
+        )
+        # The exec route and the other derived sets keep their roles: the
+        # shell's /v1/exec output is Hermes's to redact, and chat reaches
+        # neither the version-control reads nor the report store.
+        self.assertEqual(
+            credential_proxy.REDACTED_OUTPUT_ROLES,
+            frozenset({credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION}),
+        )
+        self.assertNotIn(credential_proxy.CALLER_ROLE_CHAT, credential_proxy.REDACTED_VCS_READ_ROLES)
+        self.assertNotIn(credential_proxy.CALLER_ROLE_CHAT, credential_proxy.REDACTED_REPORT_READ_ROLES)
+        # Every role the route admits is redacted.
+        admitted = set(credential_proxy.required_roles(mcp_policy.MCP_RELAY_PREFIX + "gke"))
+        self.assertTrue(admitted)
+        self.assertLessEqual(admitted, credential_proxy.REDACTED_MCP_RELAY_ROLES)
+
+    def test_which_roles_each_set_redacts_the_reply_for(self):
+        # The default set is REDACTED_OUTPUT_ROLES; the relay names
+        # REDACTED_MCP_RELAY_ROLES, which adds chat. The session role is
+        # refused the route (above); were it admitted, its reply would be
+        # redacted as the profile worker's is.
+        reply = self._result_reply(f"token {self.TOKEN}")
+        for roles, role, redacted in (
+            (None, credential_proxy.CALLER_ROLE_PROFILE, True),
+            (None, credential_proxy.CALLER_ROLE_SESSION, True),
+            (None, credential_proxy.CALLER_ROLE_CHAT, False),
+            (None, credential_proxy.CALLER_ROLE_SHELL, False),
+            (credential_proxy.REDACTED_MCP_RELAY_ROLES, credential_proxy.CALLER_ROLE_PROFILE, True),
+            (credential_proxy.REDACTED_MCP_RELAY_ROLES, credential_proxy.CALLER_ROLE_SESSION, True),
+            (credential_proxy.REDACTED_MCP_RELAY_ROLES, credential_proxy.CALLER_ROLE_CHAT, True),
+            (credential_proxy.REDACTED_MCP_RELAY_ROLES, credential_proxy.CALLER_ROLE_SHELL, False),
+        ):
+            with self.subTest(roles="relay" if roles else "default", role=role):
+                if roles is None:
+                    body, count = credential_proxy.redact_reply_body(reply, role)
+                else:
+                    body, count = credential_proxy.redact_reply_body(reply, role, roles)
                 self.assertEqual((redacted, int(redacted)), (self.TOKEN.encode() not in body, count))
 
     def test_object_keys_are_redacted_and_colliding_keys_both_kept(self):
@@ -313,12 +488,129 @@ class McpRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(1, count)
         self.assertEqual(b'{"result":{"a":"[REDACTED]","a":"x"}}', body)
 
-    def test_a_reply_that_is_not_json_is_redacted_as_text_with_its_bytes_kept(self):
-        reply = b"\xff\xfe upstream said " + self.TOKEN.encode() + b"\n"
+    def test_a_reply_that_is_not_json_is_redacted_as_utf8_text(self):
+        reply = "caf\u00e9: upstream said ".encode() + self.TOKEN.encode() + b"\n"
         body, count = credential_proxy.redact_reply_body(reply, credential_proxy.CALLER_ROLE_PROFILE)
-        self.assertEqual((b"\xff\xfe upstream said [REDACTED]\n", 1), (body, count))
-        clean = b"\xff\xfe nothing here\n"
+        self.assertEqual(("caf\u00e9: upstream said [REDACTED]\n".encode(), 1), (body, count))
+        clean = "caf\u00e9: nothing here\n".encode()
         self.assertIs(clean, credential_proxy.redact_reply_body(clean, credential_proxy.CALLER_ROLE_PROFILE)[0])
+
+    # A reply as text, and the bodies that are not UTF-8 text: each named
+    # encoding of that text, a zero byte in UTF-8 text, bytes no UTF-8 has.
+    PAGE = "a page of the upstream"
+
+    def _bodies_that_are_not_utf8_text(self):
+        text = self._result_reply(self.PAGE).decode()
+        return {
+            "UTF-16 with a byte order mark": codecs.BOM_UTF16_LE + text.encode("utf-16-le"),
+            "UTF-16 little-endian with no mark": text.encode("utf-16-le"),
+            "UTF-16 big-endian with no mark": text.encode("utf-16-be"),
+            "UTF-32 with a byte order mark": codecs.BOM_UTF32_LE + text.encode("utf-32-le"),
+            "UTF-32 little-endian with no mark": text.encode("utf-32-le"),
+            "UTF-32 big-endian with no mark": text.encode("utf-32-be"),
+            "plain text in UTF-16": self.PAGE.encode("utf-16-le"),
+            "UTF-8 text with a zero byte": b"a page\x00of the upstream\n",
+            "bytes that are not valid UTF-8": b"\xff\xfe a page of the upstream\n",
+            "Latin-1 text": "caf\u00e9: a page of the upstream\n".encode("latin-1"),
+        }
+
+    def test_a_reply_body_that_is_not_utf8_text_is_refused_for_the_profile_and_session_roles(self):
+        # The function reads a body as UTF-8 text and decodes no other
+        # encoding: for a role of the set such a body raises, and the call
+        # site answers its route's 502. The exception holds nothing of the body.
+        for role in (credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION):
+            for name, reply in self._bodies_that_are_not_utf8_text().items():
+                with self.subTest(role=role, body=name):
+                    with self.assertRaises(credential_proxy.ReplyBodyNotUtf8Text) as raised:
+                        credential_proxy.redact_reply_body(reply, role)
+                    self.assertEqual((), raised.exception.args)
+                    self.assertIsNone(raised.exception.__cause__)
+                    self.assertIsNone(raised.exception.__context__)
+
+    def test_a_reply_body_that_is_not_utf8_text_is_refused_for_a_role_of_the_set_that_the_caller_names(self):
+        # The audit-report answers name their own set, which has the
+        # a2a-reports role; that role is not in the default set.
+        role, roles = credential_proxy.CALLER_ROLE_A2A_REPORTS, credential_proxy.REDACTED_REPORT_READ_ROLES
+        for name, reply in self._bodies_that_are_not_utf8_text().items():
+            with self.subTest(body=name):
+                with self.assertRaises(credential_proxy.ReplyBodyNotUtf8Text):
+                    credential_proxy.redact_reply_body(reply, role, roles)
+                self.assertIs(reply, credential_proxy.redact_reply_body(reply, role)[0])
+
+    def test_a_reply_body_that_is_not_utf8_text_is_as_it_came_for_a_role_outside_the_set(self):
+        for role in (credential_proxy.CALLER_ROLE_CHAT, credential_proxy.CALLER_ROLE_SHELL, None):
+            for name, reply in self._bodies_that_are_not_utf8_text().items():
+                with self.subTest(role=role, body=name):
+                    body, count = credential_proxy.redact_reply_body(reply, role)
+                    self.assertIs(reply, body)
+                    self.assertEqual(0, count)
+
+    def test_a_utf8_reply_body_with_a_byte_order_mark_is_redacted_as_utf8_text(self):
+        mark = codecs.BOM_UTF8
+        body, count = credential_proxy.redact_reply_body(
+            mark + self._result_reply(f"token {self.TOKEN}"), credential_proxy.CALLER_ROLE_PROFILE
+        )
+        self.assertEqual(1, count)
+        self.assertNotIn(self.TOKEN.encode(), body)
+        self.assertEqual("token [REDACTED]", json.loads(body)["result"]["content"][0]["text"])
+        clean = mark + self._result_reply(self.PAGE)
+        self.assertIs(clean, credential_proxy.redact_reply_body(clean, credential_proxy.CALLER_ROLE_PROFILE)[0])
+
+    def test_a_profile_workers_reply_that_is_not_utf8_text_is_refused(self):
+        # The redaction reads a reply as UTF-8 text and decodes no other
+        # encoding, whatever charset the Content-Type names: a caller of
+        # REDACTED_OUTPUT_ROLES gets the relay's own refusal and nothing of
+        # such a body. The last body holds the page as plain ASCII.
+        text = self._result_reply(self.PAGE).decode()
+        code, reason = credential_proxy.MCP_RELAY_REPLY_UNREADABLE
+        for name, reply, content_type in (
+            ("UTF-16 with no byte order mark", text.encode("utf-16-le"), "application/json"),
+            ("UTF-16 with a byte order mark", codecs.BOM_UTF16_LE + text.encode("utf-16-le"), "application/json"),
+            (
+                "UTF-16 with a byte order mark and its charset",
+                codecs.BOM_UTF16_LE + text.encode("utf-16-le"),
+                "application/json; charset=utf-16",
+            ),
+            (
+                "UTF-32 with a byte order mark and its charset",
+                codecs.BOM_UTF32_LE + text.encode("utf-32-le"),
+                "application/json; charset=utf-32",
+            ),
+            ("UTF-8 text after a byte that no UTF-8 has", b"\xff" + text.encode(), "application/json"),
+        ):
+            with self.subTest(body=name):
+                self.reply.update(content_type=content_type, body=reply)
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    status, _, body = self._profile(self.DK, tools_call("search_documents"))
+                self.assertEqual(status, 502, body)
+                self.assertEqual(json.loads(body), {"error": reason, "code": code})
+                self.assertFalse(any(self.PAGE in line for line in logs.output), logs.output)
+                self.assertTrue(
+                    any("mcp upstream refused" in line and "code=UPSTREAM_UNREADABLE" in line for line in logs.output),
+                    logs.output,
+                )
+                self.assertTrue(
+                    any(
+                        "mcp reply unreadable" in line and line.endswith("type=ReplyBodyNotUtf8Text")
+                        for line in logs.output
+                    ),
+                    logs.output,
+                )
+                self.assertFalse(any("mcp forwarded" in line for line in logs.output), logs.output)
+        # The same reply in UTF-8 is relayed byte for byte.
+        self.reply.update(content_type="application/json", body=text.encode())
+        status, _, body = self._profile(self.DK, tools_call("search_documents"))
+        self.assertEqual((status, body), (200, text.encode()))
+
+    def test_the_gateways_reply_that_is_not_utf8_text_is_refused(self):
+        # The chat role is a caller of REDACTED_MCP_RELAY_ROLES: a body the
+        # redaction can't read is refused, not relayed.
+        reply = codecs.BOM_UTF16_LE + self._result_reply(self.PAGE).decode().encode("utf-16-le")
+        self.reply["body"] = reply
+        status, _, body = self._request(message=tools_call("get_cluster"))
+        self.assertEqual(status, 502, body)
+        self.assertEqual(json.loads(body)["code"], credential_proxy.MCP_RELAY_REPLY_UNREADABLE[0])
+        self.assertNotIn(reply, body)
 
     # -- what reaches Google ---------------------------------------------
 
