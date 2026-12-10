@@ -90,8 +90,28 @@ PURL_PREFIX = "pkg:"
 # One line of release notes holds a statement's text, so the text is one line
 # of bounded length.
 MAX_TEXT_LENGTH = 500
-# The notes put each text in a Markdown code span, which this character ends.
+# The notes put identifiers in a Markdown code span, which this character ends.
 CODE_SPAN_DELIMITER = "`"
+SUBPARAGRAPH_INDENT = "  "
+# Escapes applied to free-text statement explanations so they render as normal
+# prose in an indented sub-paragraph without triggering GitHub @mentions,
+# #issue links, HTML comments/tags, or inline Markdown formatting.
+MARKDOWN_TEXT_ESCAPES = {
+    "\\": "\\\\",
+    "`": "\\`",
+    "*": "\\*",
+    "_": "\\_",
+    "~": "\\~",
+    "[": "\\[",
+    "]": "\\]",
+    "<": "&lt;",
+    ">": "&gt;",
+    "&": "&amp;",
+    "@": "&#64;",
+    "#": "&#35;",
+}
+LEADING_BLOCK_PREFIXES = ("-", "+")
+LEADING_ORDERED_LIST_RE = re.compile(r"^(\d+)([.)])(?=\s|$)")
 VERSION_SEPARATOR = "."
 # The time of day an assessment date becomes in a statement's timestamp.
 ASSESSED_TIME_SUFFIX = "T00:00:00Z"
@@ -465,12 +485,21 @@ def _code(text):
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
+def _escape_markdown(text):
+    """Render free text as plain Markdown prose without triggering mentions, links, or HTML."""
+    normalized = " ".join(str(text).split())
+    escaped = "".join(MARKDOWN_TEXT_ESCAPES.get(ch, ch) for ch in normalized)
+    if escaped.startswith(LEADING_BLOCK_PREFIXES):
+        return "\\" + escaped
+    return LEADING_ORDERED_LIST_RE.sub(r"\1\\\2", escaped, count=1)
+
+
 def _count(number, noun):
     return f"{number} {noun}" if number == 1 else f"{number} {noun}s"
 
 
 def _statement_line(statement):
-    """One release-notes line for one statement of the document."""
+    """One release-notes entry (bullet plus indented prose sub-paragraph) for one statement."""
     images = []
     for product in statement["products"]:
         match = OCI_PURL_RE.match(product["@id"])
@@ -484,7 +513,7 @@ def _statement_line(statement):
     text = statement.get(KEY_ACTION_STATEMENT) or statement.get(KEY_IMPACT_STATEMENT)
     names = ", ".join(_code(image) for image in images)
     line = f"- {_code(statement['vulnerability']['name'])} in {names}: {label}."
-    return f"{line} {_code(text)}" if text else line
+    return f"{line}\n\n{SUBPARAGRAPH_INDENT}{_escape_markdown(text)}" if text else line
 
 
 def render_notes(version, repo, document, asset_names):
