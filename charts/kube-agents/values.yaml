@@ -2737,9 +2737,13 @@ profiles:
       model: model-default
       maxTurns: 90
     # A person's question runs at read. The read tier also makes the profile a
-    # delegate target of every chat session.
+    # delegate target of every chat session. The weekly project review runs
+    # at unattended, the tier every scheduled task takes; its credential is
+    # the report-only one, which reaches the version-control read verbs only
+    # through the broker's schedule table, and never a write.
     allowedTiers:
       - read
+      - unattended
     # Its read tasks, naming no cluster, get a credential for the
     # version-control read verbs alone (spec.repositoryReads): who am I,
     # clone, issue and pull request list and view, branch view. Never a

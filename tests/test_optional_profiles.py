@@ -844,8 +844,10 @@ class HelmProjectPlannerProfileTest(unittest.TestCase):
         spec = self._profile(proc.stdout)["spec"]
         self.assertEqual(spec["persona"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/persona-project-planner:v2026.12.07")
         self.assertEqual(spec["harness"]["image"], "us-docker.pkg.dev/my-proj/my-mirror/a2a-worker:v2026.12.07")
-        # The dispatcher mints the repository-read credential only for the read tier.
-        self.assertEqual(spec["allowedTiers"], ["read"])
+        # A question runs at read, the one tier the dispatcher mints the
+        # repository-read credential for; the weekly review's schedule needs
+        # unattended (the schedule reconciler refuses a profile without it).
+        self.assertEqual(spec["allowedTiers"], ["read", "unattended"])
         self.assertIs(spec["repositoryReads"], True)
         # Nothing that would aim it at a cluster or let it hand work on.
         for absent in ("clusterRef", "yieldToPinned", "delegates", "parameters", "scripts", "scriptsOnly"):

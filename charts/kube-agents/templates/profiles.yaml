@@ -329,6 +329,7 @@ harness:
   maxTurns: 90
 allowedTiers:
   - read
+  - unattended
 repositoryReads: true
 lifecycle:
   activeDeadlineSeconds: 1800
