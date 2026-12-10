@@ -517,6 +517,14 @@ class AgentProfileFieldGuardTest(unittest.TestCase):
             r'\{\{- if \$pp\.repositoryReads \}\}\n\s*\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.projectPlanner.enabled" "field" "repositoryReads"\) \}\}\n\s*\{\{- end \}\}\n\s*repositoryReads: \{\{ \$pp\.repositoryReads \}\}',
         )
 
+    def test_the_helpers_profile_guards_scripts_only(self):
+        # An older CRD would prune scriptsOnly and the profile would take
+        # prompt tasks again, so the render fails there instead.
+        self.assertRegex(
+            self.template,
+            r'\{\{- include "kube-agents.agentProfileFieldGuard" \(dict "value" "profiles.helpers.enabled" "field" "scriptsOnly"\) \}\}\n\s*scriptsOnly: true',
+        )
+
     def test_the_guard_reads_the_installed_agentprofile_crd(self):
         self.assertIn('lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "agentprofiles.kubeagents.x-k8s.io"', self.guard)
         self.assertIn("{{- if .storage -}}", self.guard)
@@ -726,6 +734,35 @@ class HelmHelpersProfileTest(unittest.TestCase):
         self.assertFalse(names & {"project", "location", "cluster"}, "a helper task takes no target, and a lone project is half of one")
         self.assertNotIn("delegates", spec)
         self.assertNotIn("clusterRef", spec)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_enabled_sets_scripts_only_and_no_value_turns_it_off(self):
+        # scriptsOnly makes the gateway refuse a prompt task (a chat turn, a
+        # delegation, a schedule's prompt run), so the profile never takes a
+        # model turn. It's what the profile is, not a value.
+        spec = _helpers_profile(self, self._render("--set", "profiles.helpers.enabled=true").stdout)["spec"]
+        self.assertIs(spec["scriptsOnly"], True)
+        cmd = ["helm", "template", "test-release", str(_CHART), *_CHART_CLUSTER_SETS,
+               "--set", "profiles.helpers.enabled=true", "--set", "profiles.helpers.scriptsOnly=false"]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("scriptsOnly", proc.stderr)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm is not installed")
+    def test_the_design_values(self):
+        # A script run is one exec with no model turn, bounded by the longest
+        # helper script's run (leeway-watch, under 3000 s); each script's own
+        # timeoutSeconds bounds it below that. Pinned here so a change to these
+        # in both values.yaml and the template's defaults is a deliberate one.
+        spec = _helpers_profile(self, self._render("--set", "profiles.helpers.enabled=true").stdout)["spec"]
+        self.assertEqual(spec["harness"]["maxTurns"], 1)
+        self.assertEqual(spec["harness"]["model"], "model-default")
+        self.assertEqual(spec["lifecycle"], {"activeDeadlineSeconds": 3000, "ttlSecondsAfterFinished": 600})
+        self.assertEqual(spec["concurrency"], 1)
+        self.assertEqual(spec["resources"], {
+            "requests": {"cpu": "100m", "memory": "256Mi"},
+            "limits": {"cpu": "500m", "memory": "512Mi"},
+        })
 
     def test_the_persona_grants_no_tools(self):
         persona = yaml.safe_load(_HELPERS_PERSONA.read_text(encoding="utf-8"))

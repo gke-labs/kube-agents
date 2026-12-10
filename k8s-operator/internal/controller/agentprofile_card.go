@@ -65,8 +65,9 @@ const (
 	// session, so this names who spoke rather than what for.
 	a2aCardSession = "operator"
 
-	// a2aEnvelopeIDPrefix starts every envelope id, as lib's constructors
-	// spell it; the id is also the JetStream dedup key.
+	// a2aEnvelopeIDPrefix starts every envelope id, the prefix lib's
+	// constructors use (their random part is longer than this file's); the
+	// id is also the JetStream dedup key.
 	a2aEnvelopeIDPrefix = "env-"
 
 	// a2aEnvelopeIDBytes is the random part of an envelope id, in bytes.

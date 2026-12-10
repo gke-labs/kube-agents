@@ -1411,6 +1411,25 @@ class ReplayTest(ProxyTestCase):
         self.assertEqual(line["served_from"]["build"], "7")
         self.assertNotIn("miss", line)
 
+    def test_a_spent_data_budget_still_serves_and_forwards(self):
+        """Replay mode's data budget covers only the store and the log segments (#7036 cut it to
+        256 MiB in the chart): an upload that stalls until it is spent costs the diagnostics those
+        hold, never a served answer or a forwarded miss."""
+        self.record(chat("t_11111111", stream=False))
+        proxy, port, out = self.start_proxy(mode="replay", allow_serve=True, job_build="99", data_max_bytes=1)
+        self.assertNotIn(self.cache_dir, proxy.budget.roots, "the seeded cache is outside the budget")
+        proxy.budget._used = 10  # past the one-byte budget, as a stalled upload would leave it
+        calls = len(FakeLiteLLM.calls)
+        status, headers, _ = self.request("POST", COMPLETIONS, chat("t_22222222", stream=False), port=port)
+        self.assertEqual((status, headers["x-replay-served"]), (200, "true"))
+        self.assertEqual(len(FakeLiteLLM.calls), calls, "a hit is served with no model call")
+        miss = {"model": "model-default", "stream": False,
+                "messages": [{"role": "user", "content": "a request no recording has"}]}
+        status, headers, _ = self.request("POST", COMPLETIONS, miss, port=port)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(FakeLiteLLM.calls), calls + 1, "a miss is still forwarded")
+        self.lines(2, out)  # both lines still reach stdout
+
     def test_reps_draw_the_keys_answers_by_their_eval_run_tag_and_the_line_says_which(self):
         self.record(chat("t_11111111", stream=False))
         fingerprint = self.lines(1, self.record_out)[0]["fingerprint"]

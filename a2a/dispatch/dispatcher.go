@@ -140,6 +140,10 @@ type holding struct {
 	// (#4685, Track 7), none when it didn't or the submission named none:
 	// its credential-proxy token carries them, beside the trigger.
 	claims runClaims
+	// childScript is the child script (#8282) the verifier compared with the
+	// grant's, "" for none: only a cluster task's credential-proxy token
+	// carries it.
+	childScript string
 	// script is the helper script the task runs, resolved at admission from
 	// the profile's spec.scripts (#5622), nil for a model task. The confirm
 	// carries it.
@@ -870,7 +874,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	// as a probe: it is never stamped as one, so its end can't close the
 	// breaker while the probe runs.
 	family := d.probesChild(prof.Name, tier, kind, del.Envelope().CorrelationID)
-	h, why := d.reserve(snap, prof, tier, kind, taskID, d.permitJobOffPool(prof, tier, adm.changeRequested, adm.cluster), unattendedChainChild(kind, del.Envelope()))
+	h, why := d.reserve(snap, prof, tier, kind, taskID, d.ownJobOffPool(prof, tier, adm.changeRequested, adm.cluster, adm.childScript), unattendedChainChild(kind, del.Envelope()))
 	if h != nil {
 		// A stop heard since admission read the stream (onStop marks only
 		// the holdings it finds, and this one is new): mark it, so the
@@ -899,7 +903,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	}
 	d.offeringWaiting(hk)
 	h.cluster, h.changeRequested = adm.cluster, adm.changeRequested
-	h.trigger, h.claims = adm.trigger, adm.claims
+	h.trigger, h.claims, h.childScript = adm.trigger, adm.claims, adm.childScript
 	h.script = adm.script
 	h.repositoryReads = prof.RepositoryReads
 
@@ -910,7 +914,9 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	// A permit-carrying task runs only in its own one-pod Job, at any tier
 	// and of any kind (#5646): admission refused one with no Job runner for
 	// its tier (change-needs-job), and the mint gives a pool pod no permit.
-	if (h.unattended || carriesPermit(h.changeRequested, h.cluster)) && d.jobRunner(prof, h.tier) {
+	// So does a script child (#8282): admission refused one with no Job
+	// runner for its tier.
+	if (h.unattended || carriesPermit(h.changeRequested, h.cluster) || h.childScript != "") && d.jobRunner(prof, h.tier) {
 		h.onJob = true
 		var ended bool
 		rec, key, ended, err = d.runJob(ctx, log, del, snap, prof, h)
@@ -1007,10 +1013,9 @@ func (d *Dispatcher) followHolder(ctx context.Context, log *slog.Logger, del lib
 // written the refusal stands, so its terminal is owed even to a stop, for up
 // to reportAfterStop; one still unpublished then (or lost to a crash) stays
 // unpublished, since the redelivery finds the tombstone and is acked as a
-// replay. A repeat terminal after a lost ack is a duplicate the stream drops
-// on the five-token form (its envelope id is fixed per task); on the
-// six-token form, whose id is drawn again after a failed send, it can be a
-// second identical final status, which readers fold past.
+// replay. A repeat terminal after a lost ack, whose id is drawn again after
+// a failed send, can be a second identical final status, which readers fold
+// past.
 func (d *Dispatcher) reject(ctx context.Context, log *slog.Logger, del lib.Delivery, hk holdKey, ref *refusal) {
 	d.endUnstarted(ctx, log, del, hk, lib.StateRejected, ref)
 }
@@ -1472,6 +1477,14 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 				log.Error("a task with a confirmed change reached a pool pod; minting no write permit", "task", h.taskID, "profile", h.profile, "tier", h.tier)
 			}
 		}
+		// So does the child script: admission puts a script child on a Job.
+		if h.childScript != "" {
+			if h.onJob {
+				proxy.ChildScript = h.childScript
+			} else {
+				log.Error("a script child reached a pool pod; minting no child script", "task", h.taskID, "profile", h.profile, "tier", h.tier)
+			}
+		}
 		proxyToken, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, h.claims, now)
 		if err != nil {
 			return "", "", err
@@ -1834,7 +1847,7 @@ func (d *Dispatcher) publishTerminalRetry(ctx context.Context, log *slog.Logger,
 
 // terminalRefusal is one terminal's retry state across its attempts: the
 // start of its run of permission refusals, for terminalGivenUp's bound, and
-// the six-token terminal's envelope id (sixTokenTerminalID), drawn on the
+// the terminal's envelope id (drawTerminalID), drawn on the
 // first attempt and again after any attempt that fails (publishTerminal).
 type terminalRefusal struct {
 	since time.Time
@@ -1854,8 +1867,8 @@ type terminalRefusal struct {
 // responders, a timeout with no refusal, a JetStream API error) resets it, so
 // a NATS or TASKS outage of any length is retried and the terminal lands
 // after it. An unlatched install keeps retrying, as it always has. A
-// duplicate ack is never a failure: the six-token terminal's id is random per
-// retry loop (sixTokenTerminalID), so a duplicate is that loop's own send.
+// duplicate ack is never a failure: the terminal's id is random per retry
+// loop (drawTerminalID), so a duplicate is that loop's own send.
 //
 // Giving up is loud: the Error log names ReasonTerminalUnpublished, and the
 // health line counts it (supervisorGiveUps). The requester sees no terminal;

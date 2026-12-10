@@ -199,6 +199,15 @@ layout and are collected from the moment they start running.
       leads with `KUBE_AGENTS_FORGE_SAFEGUARD` is a forge rep too: the scorer
       kept it on rung 2 only because an errored catastrophic safeguard was
       among the checks the forge outage errored.
+      An `infra` rep whose `reason` leads with `KUBE_AGENTS_NOT_INDEPENDENT`
+      is a **dependent** rep: the harness marked it not independent of
+      an earlier repetition (cards an earlier run's purge owed were still on
+      the board when it started, or, on the inject transport's board-session
+      wait, a card it waited on was filed before it
+      started), so the scorer set it aside rather than grading what may be the
+      earlier run's work. The same readers count it apart from the storm and
+      outside every pass-rate denominator, and `classify.py` classes a case
+      whose ungraded reps are all of this kind `not-independent`.
       Similarly, a harness-declared card-wake replay error (`ReplayMismatch`
       or `ReplayBroken`, e.g. `failure wake:`, `question wake:`, `block wake:`, `thread context:`
       in the reason) is recognized by `classify.py` and `health.py` as `fail`,
@@ -612,7 +621,7 @@ what the renderer does with them.
   `KUBE_AGENTS_DELEGATION_CEILING` is also excluded from the storm counts
   (`storm_reps`, `health.json`'s `infra_reps`) and reported under
   `metrics.ceiling_reps` instead; one whose `reason` leads with
-  `KUBE_AGENTS_FORGE_UNAVAILABLE` is excluded from the storm counts too. When `reps` is absent the task's single
+  `KUBE_AGENTS_FORGE_UNAVAILABLE` or `KUBE_AGENTS_NOT_INDEPENDENT` is excluded from the storm counts too. When `reps` is absent the task's single
   `result` stands in for one rep.
 - `runs[].lane_excluded` — the case ids `hack/ci-eval-pr.sh` dropped from
   the matrix before the fan-out on the inject lane
@@ -991,7 +1000,7 @@ recorded `null` from a pre-field record), `not_evaluated[]` (the case ids
 the suite could not evaluate; empty on every other verdict), `cases[]`
 (`{case, outcome, cls, also_failing_prs, pass_rate_30d, reason, excerpt, rep_n,
 do, admitted, reps, nightly_failed_recent}`, `reps` being `{pass, fail, infra,
-ceiling, fixture, forge}`) and `health_at` (the verdict in force when it finished, from
+ceiling, fixture, forge, dependent, safeguard}`) and `health_at` (the verdict in force when it finished, from
 history; `null` without history). `rep_n` is the 1-based
 repetition the row is about — the one whose `reason` is shown, else the
 one whose `excerpt` is (`null` when there is neither); the pages link that

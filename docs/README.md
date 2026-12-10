@@ -220,8 +220,9 @@ CI enforcement: `make docs-check` runs the same checks as
   limits are the script's constants; the identifier table below names them). A
   page with no entry must be clean, and a count below its entry fails until the
   entry is lowered (`--write-ratchet` lowers or drops entries and never raises
-  or adds one). The rule is `.agents/rules/documentation.md`, "Write it
-  straight".
+  or adds one). The cells of each upgrade-table fragment in
+  `docs/upgrade-pending/` are read as table cells and must be clean. The rule
+  is `.agents/rules/documentation.md`, "Write it straight".
 - `docs-check-context-budget` — `scripts/check_context_budget.py`; `AGENTS.md`
   plus `CLAUDE.md` are loaded into every agent session before the first prompt,
   and their combined size must stay inside the `BUDGET` that file sets.
@@ -234,18 +235,26 @@ CI enforcement: `make docs-check` runs the same checks as
 - `docs-check-upgrade-releases` — `scripts/check_upgrade_table_releases.py`;
   once a release is tagged, every row of the upgrade page's breaking-changes
   table labelled with it must come from a commit the tag contains (or sit in the
-  tag's own copy of the table). Write `pending` for a new row; it fails once a
-  release contains it, and the message names the release to write. The release job opens a pull request that relabels such rows once a release is tagged (`scripts/release/open_upgrade_relabel_pr.sh`);
-  while that release is under 48 hours old, a push to `main` or a local run
-  with no base prints the row as a warning, and fails it after. For a
+  tag's own copy of the table). A pull request with a breaking change adds no
+  row to the table: it adds a fragment, `docs/upgrade-pending/<slug>.yaml`, with
+  the row's `change` and `meets` cells and no `origin`
+  ([format](upgrade-pending/README.md)). The site build shows each fragment as
+  a `pending` row on top of the table. Once a release is tagged, the release
+  job opens a pull request that moves the fragments it contains into the table
+  under that release and relabels any `pending` table rows it contains
+  (`scripts/release/open_upgrade_relabel_pr.sh`). A
+  fragment or `pending` row a release contains fails; while that release is
+  under 48 hours old, a push to `main` or a local run with no base prints it as
+  a warning, and fails it after. For a
   reworded shipped row or a row added after its release was tagged,
   `docs/upgrade-table-traces.txt` names the commit that shipped the change,
   and the tag must contain that commit instead. A pull request or merge group
-  that removes the text of a `pending` row a release already contains fails: a
-  reword needs the new row labelled with that release and a trace entry, and a
-  removal needs a relabel first; while an open release candidate (a
-  `staging_*` tag no release contains yet) holds the row, the text stays until
-  the release is tagged. A wrong label fails a push to
+  fails if it removes the text of a fragment or `pending` row that a release, or
+  an open release candidate (a `staging_*` tag no release contains yet),
+  already contains. Once a release holds it, a reword needs the new row
+  labelled with that release and a trace entry, and a removal needs a relabel
+  first; while only a candidate holds it, the text stays until the release is
+  tagged. A wrong label fails a push to
   `main` (after the grace above, for a `pending` row) and a pull request that
   adds or relabels the row or edits its entry; on any other pull request it is
   a warning. It reads the history and the
