@@ -39,7 +39,7 @@ oauthlib==4.0.1
 pillow==13.0.0
 pyasn1==0.6.5
 pyjwt==2.15.1
-tornado==6.6.1
+tornado==6.6.2
 typing-extensions==4.16.0
 urllib3==2.8.0
 yarl==1.25.1
