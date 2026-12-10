@@ -67,6 +67,9 @@ on:
       - "a2a/gateway/gateway.go"
       - "a2a/gateway/gateway_test.go"
       - "a2a/gateway/console_test.go"
+      - "a2a/authcallout/schedule_relay_grant_test.go"
+      - "a2a/authcallout/harness_binary_test.go"
+      - "a2a/authcallout/testdata/rendered-nats.conf"
       - "a2a/go.mod"
       - "a2a/go.sum"
       - "hack/nats-server-bin.sh"
@@ -121,6 +124,9 @@ jobs:
               - "a2a/gateway/gateway.go"
               - "a2a/gateway/gateway_test.go"
               - "a2a/gateway/console_test.go"
+              - "a2a/authcallout/schedule_relay_grant_test.go"
+              - "a2a/authcallout/harness_binary_test.go"
+              - "a2a/authcallout/testdata/rendered-nats.conf"
               - "a2a/go.mod"
               - "a2a/go.sum"
               - "hack/nats-server-bin.sh"
@@ -233,8 +239,8 @@ jobs:
         if: env.RUN == 'true' && !cancelled() && steps.fetch.outcome == 'success'
         working-directory: a2a
         run: |
-          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait|TestAssertion19_SurvivesServerRestart|TestAssertion20_ReconnectNoGapDedupHolds|TestHeldStopHandsBackAtOnceAcrossAClusterRoute|TestThePeopleMapFollowsTheBucketAcrossAServerRestart)$' \
-            ./internal/bustest/ ./lib/ ./gateway/
+          go test -count=3 -run '^(TestTheNamedBinaryIsTheServerTheTestsReach|TestAnEphemeralCreateWithAPeerDownReturnsWithinItsWait|TestAssertion19_SurvivesServerRestart|TestAssertion20_ReconnectNoGapDedupHolds|TestHeldStopHandsBackAtOnceAcrossAClusterRoute|TestThePeopleMapFollowsTheBucketAcrossAServerRestart|TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone)$' \
+            ./internal/bustest/ ./lib/ ./gateway/ ./authcallout/
 
       - name: Nothing the bus tests cover changed
         if: env.RUN != 'true'

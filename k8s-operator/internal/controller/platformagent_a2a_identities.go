@@ -731,6 +731,11 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// writer, and the callout lets each pod read only its own
 		// credential.session.turnreply.<pod>.>.
 		a2aSessionTurnCredentialReplyWildcard,
+		// The answer to the broker's schedule tool ask (cron epic #4685,
+		// piece 4), on the request's reply subject, the broker identity's own
+		// inbox. That identity uses no JetStream, so this grant forges no
+		// JetStream reply, and no other identity reads the inbox.
+		a2aSessionRevocationsInbox,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the
@@ -824,6 +829,10 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 			// callout binds each pod to its own credential.session.turn.<pod>,
 			// so the token names the caller.
 			a2aSessionTurnCredentialAskWildcard,
+			// The broker's schedule tool asks (cron epic #4685, piece 4),
+			// one subject per calling pod. The broker identity is the one
+			// writer (sessionRevocationsIdentity).
+			a2aScheduleAskWildcard,
 			"_INBOX.gateway.>",
 		},
 		// Defence in depth rather than a live subtraction. This deny was

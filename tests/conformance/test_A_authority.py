@@ -4291,10 +4291,11 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         to report as absent while the served config still carried it.
         """
         # Every file that builds a row of the identity map: the identities
-        # file, and the dispatcher's, whose row the authmap appends when an
-        # AgentProfile is dispatched. A builder left out of this list is a
+        # file, the dispatcher's, whose row the authmap appends when an
+        # AgentProfile is dispatched, and the broker's (its one identity, the
+        # schedule relay's writer). A builder left out of this list is a
         # principal left out of every writer set below.
-        sources = [h.text("a2a_identities"), h.text("a2a_dispatcher")]
+        sources = [h.text("a2a_identities"), h.text("a2a_dispatcher"), h.text("a2a_session_revocations")]
         consts = cls._go_string_consts(*sources, h.text("a2a_jetstream_grants"))
         grants = {}
         builders = [
@@ -5046,6 +5047,82 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         for subject, accounts in (("credential.session.turnreply.>", "APP"), ("credential.session.turn.*", "TRUSTED")):
             exports = re.findall(r'\{ stream: "' + re.escape(subject) + r'", accounts: \[([^\]]*)\] \}', render)
             self.assertEqual([" " + accounts + " "], exports, f"the render's exports of {subject}")
+
+    SCHEDULE_ASK_PROBE = "credential.schedule.ask.chat-otter-0001"
+    BROKER_INBOX_PROBE = "_INBOX.session-revocations.r1.a"
+
+    def test_A3_the_broker_identity_publishes_the_schedule_asks_and_its_inbox_alone(self) -> None:
+        """The broker's one bus identity, widened for the schedule relay (cron epic #4685, piece 4).
+
+        The callout allows one identity per ServiceAccount, so the broker's
+        revocation process and its schedule relay share `session-revocations`.
+        The widening is exactly the asks on `credential.schedule.ask.*` and the
+        broker's own inbox, where the gateway's answer arrives: a wider publish
+        would let the broker reach subjects no broker process needs, and the
+        broker holds no JetStream at all.
+        """
+        grants = self._rendered_publish_grants()
+        self.assertEqual(
+            ["credential.schedule.ask.*", "_INBOX.session-revocations.>"],
+            grants.get("session-revocations"),
+            "the broker identity's publish grants",
+        )
+        body = h.go_function_body(h.text("a2a_session_revocations"), "sessionRevocationsIdentity")
+        self.assertNotRegex(body, r"denyPublish|denySubscribe|\$JS", "the broker identity grows a deny or a JetStream subject")
+        consts = self._go_string_consts(h.text("a2a_session_revocations"), h.text("a2a_identities"))
+        self.assertEqual("credential.schedule.ask.*", consts.get("a2aScheduleAskWildcard"), "the schedule-ask subject")
+        self.assertEqual(
+            "_INBOX.session-revocations.>", consts.get("a2aSessionRevocationsInbox"), "the broker identity's inbox"
+        )
+        subscribe = re.search(r"\n\t\tsubscribe:\s*\[\]string\{(.*?)\n\t\t\}", body, re.DOTALL)
+        self.assertIsNotNone(subscribe, "sessionRevocationsIdentity sets subscribe in a shape this test cannot read")
+        self.assertEqual(
+            ["a2aSessionTurnEndSubject", "a2aSessionRevocationsInbox"],
+            re.findall(r"\b(a2a\w+),", subscribe.group(1)),
+            "the broker identity's subscribe grants",
+        )
+
+    def test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_reader(self) -> None:
+        """Only the broker asks, only the gateway hears the asks, only the broker reads its answers.
+
+        A second writer on the asks could have the gateway write a schedule in
+        another caller's name; a second reader could see every caller's
+        request; a second reader of the broker's inbox could read the
+        gateway's answers. The subject sits outside `a2a.*`, so no `a2a.>`
+        grant (web's, an agent's) reaches it.
+        """
+        consts = self._go_string_consts(h.text("a2a_session_revocations"), h.text("a2a_identities"))
+        ask = consts.get("a2aScheduleAskWildcard")
+        self.assertIsNotNone(ask, "the schedule-ask subject is no longer a constant this test can read")
+        probe = ask.replace("*", "chat-otter-0001")
+        self.assertFalse(self._subject_matches("a2a.>", probe), f"the schedule asks ({ask}) sit under a2a.>")
+        writers = sorted(u for u, allow in self._rendered_publish_grants().items() if any(self._subject_matches(g, probe) for g in allow))
+        self.assertEqual(["session-revocations"], writers, f"principals whose publish grants reach {probe}")
+        answer_writers = sorted(
+            u
+            for u, allow in self._rendered_publish_grants().items()
+            if any(self._subject_matches(g, self.BROKER_INBOX_PROBE) for g in allow)
+        )
+        self.assertEqual(["gateway", "session-revocations"], answer_writers, "principals that may publish into the broker's inbox")
+        # Readers. The static users from the served config; every callout
+        # principal from the identity sources, where the asks and the inbox
+        # may appear only in the gateway's subscribe and the broker's own.
+        for user, allow in self._conf_subscribe_grants().items():
+            reached = sorted(g for g in allow if self._subject_matches(g, probe))
+            self.assertEqual(["credential.schedule.ask.*"] if user == "gateway" else [], reached, f"{user}'s subscribe grants on the schedule asks")
+            inbox = [g for g in allow if self._subject_matches(g, self.BROKER_INBOX_PROBE)]
+            self.assertEqual([], inbox, f"{user} may subscribe to the broker's inbox")
+        for name, source in (("a2a_identities", h.text("a2a_identities")), ("a2a_dispatcher", h.text("a2a_dispatcher"))):
+            for builder in re.findall(r"^func (\w+Identity)\(", source, re.MULTILINE):
+                body = h.go_function_body(source, builder)
+                sub = re.search(r"\n\t\tsubscribe:\s*(\[\]string\{.*?\n\t\t\}|\w+)", body, re.DOTALL)
+                text = sub.group(1) if sub else ""
+                if builder == "gatewayIdentity":
+                    self.assertIn("a2aScheduleAskWildcard", text, "the gateway no longer subscribes to the schedule asks")
+                    continue
+                self.assertNotIn("a2aScheduleAskWildcard", text, f"{builder} subscribes to the schedule asks")
+                self.assertNotIn("a2aSessionRevocationsInbox", text, f"{builder} subscribes to the broker's inbox")
+                self.assertNotIn("session-revocations", text, f"{builder} subscribes to the broker's inbox")
 
     def test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn(self) -> None:
         """The gateway's side of the turn-credential ask (#7878).

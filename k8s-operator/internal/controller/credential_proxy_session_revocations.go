@@ -49,6 +49,22 @@ const (
 	// process's principal and inbox prefix.
 	a2aSessionRevocationsUser = "session-revocations"
 
+	// a2aScheduleAskWildcard is lib.ScheduleAskWildcard (cron epic #4685,
+	// piece 4): the broker asks the gateway to serve a schedule tool call on
+	// credential.schedule.ask.<calling pod>, and the gateway answers on the
+	// request's reply subject, the broker's own inbox
+	// (_INBOX.session-revocations.>). Outside a2a.*, beyond every a2a.> grant;
+	// the broker is its one writer and the gateway its one reader.
+	a2aScheduleAskWildcard = "credential.schedule.ask.*"
+
+	// a2aSessionRevocationsInbox is the broker identity's own inbox,
+	// "_INBOX." + a2aSessionRevocationsUser + ".>" spelled out so the
+	// conformance suite's reader resolves it whole: the schedule relay's
+	// replies arrive there, and no pod can read it.
+	// TestTheBrokerIdentityHoldsTurnEndsAndScheduleAsksAlone holds it to the
+	// user's name.
+	a2aSessionRevocationsInbox = "_INBOX.session-revocations.>"
+
 	// credentialProxySessionRevocationsEnvVar tells start-services.sh to run
 	// the revocation process: "1" on a broker that verifies session
 	// credentials, absent everywhere else.
@@ -59,14 +75,23 @@ const (
 	credentialProxyNATSURLEnvVar = "NATS_URL" // #nosec G101 -- Environment variable name, not hardcoded credentials
 )
 
-// sessionRevocationsIdentity is the broker's revocation process as a bus
-// principal, keyed on the broker's own ServiceAccount (agentServiceAccountName,
-// the credential-proxy Deployment's). It subscribes to the session turn-end
-// subject and nothing else, and publishes nothing: the callout refuses an
-// entry with an empty publish list (an empty list is the server's spelling of
-// "unrestricted"), so the allow names the principal's own inbox, which nothing
-// subscribes to, and the deny of `>` takes even that away. Core NATS only: no
-// JetStream subject on either side.
+// sessionRevocationsIdentity is the broker's one bus identity, keyed on the
+// broker's own ServiceAccount (agentServiceAccountName, the credential-proxy
+// Deployment's). The callout allows one identity per ServiceAccount, so two
+// processes in the broker's container share it, each on a connection and an
+// inbox of its own:
+//   - the revocation process (a2a session-revocations), which subscribes to
+//     the session turn-end subject;
+//   - the schedule relay (cron epic #4685, piece 4), which publishes a
+//     schedule tool call on credential.schedule.ask.<pod> and reads the
+//     gateway's answer on its own inbox.
+//
+// So it publishes exactly the schedule asks and its own inbox, and subscribes
+// to exactly the turn-end subject and its own inbox. No other identity may read
+// the inbox, so the gateway's answer reaches the broker alone. Core NATS only:
+// no JetStream subject on either side, so the gateway's publish grant on this
+// inbox can forge no JetStream reply. The user name now understates the
+// identity; #9149 tracks renaming it.
 //
 // The ServiceAccount is also the exec tier's and the kube proxy's, which mount
 // no bus token (the exec tier drops the broker's), so only the broker pod
@@ -75,13 +100,20 @@ func sessionRevocationsIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a
 	return a2aIdentity{
 		user:    a2aSessionRevocationsUser,
 		account: a2aAccountControl,
-		comment: "the broker's session-credential revocation process. Subscribes to the session " +
-			"turn-end subject alone and publishes nothing.",
+		comment: "the broker's one bus identity: its session-credential revocation process, which " +
+			"subscribes to the session turn-end subject, and its schedule relay, which asks the " +
+			"gateway on credential.schedule.ask.* and reads the answer on its own inbox. " +
+			"Renaming it is #9149.",
 		auth:           a2aAuthCallout,
 		serviceAccount: a2aServiceAccountName(ns, agentServiceAccountName(agent)),
-		publish:        []string{"_INBOX." + a2aSessionRevocationsUser + ".>"},
-		subscribe:      []string{a2aSessionTurnEndSubject},
-		denyPublish:    []string{">"},
+		publish: []string{
+			a2aScheduleAskWildcard,
+			a2aSessionRevocationsInbox,
+		},
+		subscribe: []string{
+			a2aSessionTurnEndSubject,
+			a2aSessionRevocationsInbox,
+		},
 	}
 }
 
