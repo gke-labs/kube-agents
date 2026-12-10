@@ -364,9 +364,10 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	pinned, wantV, wantVersioned := a2aBusPinned(want)
 	// One read of the servers decides this reconcile (the hold rule's
 	// invariant 4). A steady bus (on the operator's image at its record,
-	// not walking, its pods unchanged since the last read) isn't read.
+	// not walking, every server that answered the last read at the record,
+	// its pods unchanged since) isn't read.
 	var srv a2aBusServers
-	steady := recErr == nil && rec != nil && wantVersioned && rec.Version == wantV && live == want && r.a2aBusWalkDone(agent, wantV)
+	steady := recErr == nil && rec != nil && wantVersioned && rec.Version == wantV && live == want && r.a2aBusWalkDone(agent, wantV) && r.a2aBusServersSettled(agent)
 	if podsChanged := stsRead != nil && r.a2aBusPodsChanged(ctx, agent); stsRead != nil && (!steady || podsChanged) {
 		srv = r.readA2ABusServers(ctx, agent, stsRead)
 	}
@@ -377,6 +378,14 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	if recErr == nil && rec != nil && srv.anyRead && rec.Version.Less(srv.newest) {
 		raised = &a2aBusVersionRecord{Version: srv.newest}
 		rec = raised
+	}
+	// A read that found a server answering behind the record keeps the next
+	// pass reading: a hold is recomputed on every pass, never reported
+	// Current because the bus looks steady (#8951). A server that doesn't
+	// answer doesn't: alone it holds nothing on a bus that doesn't roll, and
+	// reading it each pass would cost a timeout every reconcile.
+	if srv.read {
+		r.busServersSettled.Store(agent.UID, recErr == nil && rec != nil && srv.answeredRun(rec.Version))
 	}
 	switch {
 	case recErr != nil:

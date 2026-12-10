@@ -79,6 +79,20 @@ func (s a2aBusServers) allRun(v a2aBusServerVersion) bool {
 	return true
 }
 
+// answeredRun reports whether any server was listed and every one that
+// answered runs v; a server that didn't answer isn't counted against it.
+func (s a2aBusServers) answeredRun(v a2aBusServerVersion) bool {
+	if len(s.running) == 0 {
+		return false
+	}
+	for _, rv := range s.running {
+		if rv.Err == nil && !rv.Down && rv.Version != v {
+			return false
+		}
+	}
+	return true
+}
+
 // readA2ABusServers reads every bus server once.
 func (r *PlatformAgentReconciler) readA2ABusServers(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) a2aBusServers {
 	out := a2aBusServers{read: true}
@@ -263,4 +277,11 @@ func a2aBusFloor(rec *a2aBusVersionRecord, srv a2aBusServers) (a2aBusServerVersi
 		floor, ok = srv.newest, true
 	}
 	return floor, ok
+}
+
+// a2aBusServersSettled reports whether the last read of the bus servers
+// found every server that answered at the record.
+func (r *PlatformAgentReconciler) a2aBusServersSettled(agent *agentv1alpha1.PlatformAgent) bool {
+	v, ok := r.busServersSettled.Load(agent.UID)
+	return ok && v.(bool)
 }
