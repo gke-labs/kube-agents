@@ -477,3 +477,66 @@ func TestScrubRedactsACodeSpannedProseValueThatHoldsAMarkerAndMore(t *testing.T)
 		}
 	}
 }
+
+// A value glued straight onto a marker, or a token written after one behind
+// a scheme word, is redacted (#9090). The auth-scheme rule returned as soon
+// as its value started with a marker, and the key=value and prose rules'
+// value classes stopped at the marker's "]", so the value after it passed.
+func TestScrubRedactsAValueGluedOntoAMarker(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for in, keep := range map[string]string{
+		"send it as Bearer [REDACTED]" + v + " please": " please",
+		"the token is [REDACTED]" + v:                  "the token is ",
+		"api_key=[REDACTED]" + v:                       "api_key=",
+		"Bearer [REDACTED] " + v:                       "Bearer [REDACTED] ",
+	} {
+		got := Scrub(in, nil)
+		if strings.Contains(got, "SYNTHETIC") {
+			t.Errorf("Scrub(%q) = %q, the value kept", in, got)
+		}
+		if !strings.Contains(got, keep) {
+			t.Errorf("Scrub(%q) = %q, lost %q", in, got, keep)
+		}
+		if strings.Contains(got, "]]") {
+			t.Errorf("Scrub(%q) = %q, a stray bracket", in, got)
+		}
+		if again := Scrub(got, nil); again != got {
+			t.Errorf("Scrub is not idempotent on %q: %q", got, again)
+		}
+	}
+}
+
+// The forms #9090 names as already caught stay caught: quoted JSON, a
+// code-spanned value and an Authorization header line.
+func TestScrubStillRedactsAGluedValueInTheFormsAlreadyCaught(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for _, in := range []string{
+		`{"token": "[REDACTED]` + v + `"}`,
+		"token: `[REDACTED]" + v + "`",
+		"'Authorization: Bearer [REDACTED]" + v + "'",
+	} {
+		got := Scrub(in, nil)
+		if strings.Contains(got, "SYNTHETIC") {
+			t.Errorf("Scrub(%q) = %q, the value kept", in, got)
+		}
+		if strings.Contains(got, "]]") {
+			t.Errorf("Scrub(%q) = %q, a stray bracket", in, got)
+		}
+	}
+}
+
+// With nothing glued on, a marker is left as it is, and a plain word after
+// it behind a scheme word is not taken for a credential.
+func TestScrubLeavesAMarkerWithNothingGluedOn(t *testing.T) {
+	for _, in := range []string{
+		"send it as Bearer [REDACTED] please",
+		"the token is [REDACTED].",
+		"api_key=[REDACTED], next",
+		"api_key=[REDACTED]. Then retry.",
+		"Bearer [REDACTED]! Then retry.",
+	} {
+		if got := Scrub(in, nil); got != in {
+			t.Errorf("Scrub(%q) = %q, want it unchanged", in, got)
+		}
+	}
+}

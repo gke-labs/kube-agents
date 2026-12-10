@@ -276,6 +276,27 @@ func markerPrefix(s string) bool {
 	return len(s) >= len(Redacted) && strings.EqualFold(s[:len(Redacted)], Redacted)
 }
 
+// markerGluedEnd returns, for s starting with a marker (markerPrefix), the
+// length of the marker and the text glued straight onto it: the run up to a
+// blank, a line end, a quote, a backtick or a , ; ) } ] >, less the sentence
+// punctuation that ends it (#9090). A run with no letter or digit in it is
+// not glued text, so the marker's own length comes back.
+func markerGluedEnd(s string) int {
+	n := len(Redacted)
+	end := n
+	for end < len(s) && !strings.ContainsRune(markerGlueStops, rune(s[end])) {
+		end++
+	}
+	run := strings.TrimRight(s[n:end], ".:!?")
+	if !hasAlnum(run) {
+		return n
+	}
+	return n + len(run)
+}
+
+// markerGlueStops are the bytes that end text glued onto a marker.
+const markerGlueStops = " \t\r\n\"'`,;)}]>"
+
 // markerIsWholeValue says whether rest, the text after a key and its
 // separator, starts with a marker that is the whole value: after it the line
 // holds nothing but closing quotes, brackets or sentence punctuation, or,
@@ -542,6 +563,7 @@ var inlineScrubRules = []inlineScrubRule{
 		return redactSubmatchTo(authHeaderPairPattern, s, 1, nil, sink)
 	}},
 	{"auth-scheme", func(s string, _ secretSink) string {
+		s = scrubAuthSchemeMarkerValues(s)
 		return redactSubmatch(authSchemeCredentialPattern, s, 2, authSchemeCredentialRedacted)
 	}},
 	{"url-userinfo", func(s string, sink secretSink) string {
@@ -967,8 +989,8 @@ func authSchemeCredentialRedacted(s string, m []int) bool {
 	}
 	// A rule that ran first (a wrapped token) left its placeholder here, or
 	// the answer quotes the broker's marker; the value stops before its "]",
-	// so taking it would leave a stray one. Text glued after the marker is
-	// not read by this rule either way: its value class ends at the "]".
+	// so taking it would leave a stray one. A value glued on or written after
+	// the marker is scrubAuthSchemeMarkerValues's, which runs first.
 	if markerPrefix(s[m[4]:]) {
 		return false
 	}
@@ -1018,6 +1040,53 @@ func authSchemeCredentialLooksReal(scheme, credential string) bool {
 		return len(cred) >= 8 && !(isPlainWord(cred) && authSchemeProseWords[strings.ToLower(cred)])
 	}
 	return valueTokenShaped(cred)
+}
+
+// scrubAuthSchemeMarkerValues redacts a credential that follows a marker
+// after a scheme word (#9090): text glued straight onto the marker
+// ("Bearer [REDACTED]<value>") goes with the marker, and a token-shaped word
+// after it on the same line ("Bearer [REDACTED] <value>") is redacted as
+// the credential. The auth-scheme rule's value class stops at the marker's
+// "]", so it reads neither. On a line an Authorization key leads, the
+// key=value rule would take the same value later.
+func scrubAuthSchemeMarkerValues(s string) string {
+	ms := authSchemeCredentialPattern.FindAllStringSubmatchIndex(s, -1)
+	if ms == nil {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for _, m := range ms {
+		if m[4] < last || !markerPrefix(s[m[4]:]) {
+			continue
+		}
+		lo, hi := m[4], m[4]+markerGluedEnd(s[m[4]:])
+		if hi == m[4]+len(Redacted) {
+			// Nothing glued on: the next word, past blanks, if it is a token.
+			after := s[hi:]
+			word := strings.TrimLeft(after, " \t")
+			if len(word) == len(after) {
+				continue
+			}
+			n := 0
+			for n < len(word) && !strings.ContainsRune(markerGlueStops, rune(word[n])) {
+				n++
+			}
+			if !valueTokenShaped(trimValueEdges(word[:n])) {
+				continue
+			}
+			lo = hi + len(after) - len(word)
+			hi = lo + len(strings.TrimRight(word[:n], ".:!?"))
+		}
+		b.WriteString(s[last:lo])
+		b.WriteString(Redacted)
+		last = hi
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // authHeaderLeadWindow bounds how far before a scheme word the
@@ -1197,7 +1266,12 @@ func scrubProseSecrets(s string, sink secretSink) string {
 				// A marker in another letter case, such as the broker's, is
 				// skipped the same way, unless a code span holds it with more
 				// text: that span is the value, and is read as one (#8920).
+				// Text glued straight onto it goes with it, when that text
+				// reads as the value (#9090).
 				if end, ok := codeSpanEnd(code, lo); !ok || strings.EqualFold(n[lo:end], Redacted) {
+					if g := lo + markerGluedEnd(n[lo:]); g > lo+len(Redacted) && proseValueRedacted(n[lo+len(Redacted):g]) {
+						rec(lo, g, clearSecretNounPattern.MatchString(n[m[2]:m[3]]))
+					}
 					continue
 				}
 			}
@@ -1362,6 +1436,20 @@ func kvSecretSpans(s string, code [][2]int, rec func(lo, hi int, named bool)) {
 					}
 					continue
 				}
+			}
+			if markerPrefix(rest) {
+				// A marker with text glued straight onto it: the value class
+				// stops at the marker's "]", so the glued text is read as the
+				// value and goes with the marker (#9090). With nothing glued on,
+				// the marker is skipped whole, not read as "[redacted" (#8920).
+				g := markerGluedEnd(rest)
+				if g > len(Redacted) && redacts(rest[len(Redacted):g], rest[g:]) {
+					rec(matchEnd, matchEnd+g, named)
+					pos = matchEnd + g
+				} else {
+					pos = matchEnd + len(Redacted)
+				}
+				continue
 			}
 			valLen := 0
 			for valLen < len(rest) {
