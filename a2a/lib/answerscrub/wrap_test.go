@@ -359,3 +359,121 @@ func TestScrubTakesTheRestBeforeAProseSecretOnTheNextLine(t *testing.T) {
 		t.Errorf("Scrub(%q)\n     got %q\n    want %q", in, got, want)
 	}
 }
+
+// A value that is already a redaction marker in another letter case, such as
+// the "[REDACTED]" the credential broker writes into a tool result an answer
+// quotes, is left as it is: the key/value, prose and auth-scheme rules'
+// value classes stop before "]", so each read "[REDACTED" as a value and
+// left the marker's "]" behind (#8920). A code-spanned or quoted marker is
+// replaced whole, bracket included.
+func TestScrubLeavesAnUpperCaseMarkerWhole(t *testing.T) {
+	for in, want := range map[string]string{
+		"token=[REDACTED]":                 "token=[REDACTED]",
+		"token = [REDACTED]":               "token = [REDACTED]",
+		"- `token`: [REDACTED]":            "- `token`: [REDACTED]",
+		"token: [REDACTED]":                "token: [REDACTED]",
+		"token: `[REDACTED]`":              "token: `[redacted]`",
+		"| token | [REDACTED] |":           "| token | [REDACTED] |",
+		"password=[Redacted]":              "password=[Redacted]",
+		`"token": "[REDACTED]"`:            `"token": "[redacted]"`,
+		"api_key=[REDACTED] next=1":        "api_key=[REDACTED] next=1",
+		"the token is [REDACTED]":          "the token is [REDACTED]",
+		"Bearer [REDACTED]":                "Bearer [REDACTED]",
+		"Authorization: Bearer [REDACTED]": "Authorization: Bearer [REDACTED]",
+		"token: [REDACTED], user: bob":     "token: [redacted]",
+	} {
+		got := Scrub(in, nil)
+		if got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+		if strings.Contains(got, "]]") {
+			t.Errorf("Scrub(%q) = %q, a stray bracket", in, got)
+		}
+		if again := Scrub(got, nil); again != got {
+			t.Errorf("Scrub is not idempotent on %q: %q", got, again)
+		}
+	}
+}
+
+// The marker check reads only a whole marker: a value that merely starts
+// like one is still a value.
+func TestScrubStillRedactsAValueThatOnlyStartsLikeAMarker(t *testing.T) {
+	for _, in := range []string{
+		"token=[REDACTEDSYNTHETICnotatoken0123",
+		"the token is [REDACTSYNTHETICnotatoken0123",
+		"Bearer [REDACTEDSYNTHETICnotatoken0123",
+	} {
+		got := Scrub(in, nil)
+		if strings.Contains(got, "SYNTHETIC") {
+			t.Errorf("Scrub(%q) = %q, the value kept", in, got)
+		}
+	}
+}
+
+// A marker with more text after it on a line-leading key's line is not the
+// whole value: the text may be a credential written after it, so the line's
+// rest is redacted as it was before the marker check took any letter case
+// (#8920).
+func TestScrubRedactsTextAfterAMarkerOnALineLeadingKey(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for _, in := range []string{
+		"token: [REDACTED] " + v,
+		"token: [REDACTED]" + v,
+		"password: [REDACTED] hunter2" + v,
+		"secret: [REDACTED]/" + v,
+		"token: [REDACTED], " + v,
+		"token: [REDACTED]." + v,
+		"Authorization: Bearer [REDACTED]" + v,
+		"Authorization: Bearer [REDACTED]." + v,
+		"token: [REDACTED] a=" + v,
+		"Authorization: Bearer [REDACTED] next=1 " + v,
+	} {
+		got := Scrub(in, nil)
+		if strings.Contains(got, "SYNTHETIC") {
+			t.Errorf("Scrub(%q) = %q, the text after the marker kept", in, got)
+		}
+	}
+}
+
+// Under a credential env name, a value with a marker in it and more text is
+// still read as a value, in any letter case of the marker (#8920).
+func TestScrubRedactsANamedValueThatHoldsAMarkerAndMore(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for _, in := range []string{
+		"- name: API_TOKEN\n  value: [REDACTED]" + v,
+		"- name: API_TOKEN\n  value: \"[REDACTED]" + v + "\"",
+		"{\"name\": \"API_TOKEN\", \"value\": \"[REDACTED] " + v + "\"}",
+	} {
+		got := Scrub(in, nil)
+		if strings.Contains(got, "SYNTHETIC") {
+			t.Errorf("Scrub(%q) = %q, the value kept", in, got)
+		}
+	}
+}
+
+// A code span after a prose credential word that holds a marker and more
+// text is the value, and is redacted whole, as it was before the marker
+// check took any letter case. A span that holds only the marker is left
+// (#8920).
+func TestScrubRedactsACodeSpannedProseValueThatHoldsAMarkerAndMore(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for _, in := range []string{
+		"the token is `[REDACTED] " + v + "`",
+		"the token is `[REDACTED]" + v + "`",
+		"the password is `[Redacted] hunter2" + v + "`",
+		"Note: the token is `[REDACTED] " + v + "` today.",
+	} {
+		got := Scrub(in, nil)
+		if strings.Contains(got, "SYNTHETIC") {
+			t.Errorf("Scrub(%q) = %q, the value kept", in, got)
+		}
+	}
+	for in, want := range map[string]string{
+		"the token is `[REDACTED]`": "the token is `[REDACTED]`",
+		"the token is [REDACTED]":   "the token is [REDACTED]",
+	} {
+		if got := Scrub(in, nil); got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

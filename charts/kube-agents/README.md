@@ -1571,6 +1571,34 @@ write access to admission policies, so it can't change this one. On Kubernetes
 its notes warn that only the API server's escalation check bounds the
 operator's RBAC writes.
 
+Another, `kube-agents-teambinding`, is generated from
+`k8s-operator/config/admission/teambinding-policy.yaml`. It lets only the
+principals that `admissionPolicy.teamBindingPrincipals` names create or change a
+`TeamBinding`. Each name is a user name as the API server sees it
+(`kubectl auth whoami` prints yours): on GKE the email of a Google account or of
+a Google service account, or `system:serviceaccount:<namespace>:<name>` for a
+ServiceAccount. A name must match exactly, letter case included. The list is
+empty by default, and an empty list refuses each create and each change. The
+chart adds no name itself: the principal that applies the chart and the operator
+are refused unless the list names them.
+
+The policy holds a direct write. An identity that can act as a named principal
+writes under that name: one with the `impersonate` verb on a named user, or one
+that can get a token of a named ServiceAccount or run a pod as it. So a
+ServiceAccount of the install's namespace or of a profile namespace is a poor
+name for the list. The policy does not hold a delete of a binding. A delete with
+foreground or orphan propagation still finishes only when a named principal
+removes the finalizer, because the garbage collector's update is refused like
+each other update.
+
+The policy holds bindings in each namespace. In a cluster with a second
+release, which sets `admissionPolicy.enabled=false`, the list of the release
+that installs the policy holds both releases' bindings; the second release's
+own list has no effect, and an uninstall of the first release removes the hold
+for both. On Kubernetes 1.29, or with `admissionPolicy.enabled=false`, the chart
+renders no policy, and each principal with a role for the kind can write a
+binding.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
@@ -1826,7 +1854,7 @@ also raises the Pod to its per-Pod minimums, 250m CPU and 512 MiB, the manager r
 and the admitted pod differs from the rendered manifest. Either way the manager reads the admitted
 limit. A cluster with bursting admits the manifest as rendered.
 
-### Optional AgentProfiles (`profiles.tse`, `profiles.cluster`, `profiles.fleetAudit`, `profiles.helpers`)
+### Optional AgentProfiles (`profiles.tse`, `profiles.cluster`, `profiles.fleetAudit`, `profiles.helpers`, `profiles.helpersCluster`)
 
 `profiles.tse.enabled` (default `false`) renders the optional `AgentProfile/tse`
 (GKE Support Agent — Customer-Side Technical Solutions Engineer)
@@ -1890,6 +1918,24 @@ Enabling it needs this chart's `AgentProfile` CRD. `helm upgrade` doesn't apply
 `helm template` can't read the installed CRD, so a tool that renders with it
 gets no such check: apply `crds/` first there too.
 
+`profiles.helpersCluster.enabled` (default `false`) renders
+`AgentProfile/helpers-cluster`, the cluster-target sibling of `helpers`. It runs
+the install's deterministic helper scripts that read one target cluster, as
+script-run tasks. It is meant for a helper that reads every cluster in scope, as
+one task per cluster, each confined to the cluster it names; nothing sends it
+those tasks yet. Its parameters are that
+target, `project`, `cluster` and `location`, all required. Its one tier is
+`read`, and `spec.scriptsOnly` is always set; neither is a value. So the gateway
+refuses a prompt task sent to it, and no chat session sees it as a delegate
+target. It can't run anything yet: it ships with an empty allowlist. At `read`
+the dispatcher runs only a script child, in Job mode, on a cluster target
+(#8282), and nothing sends this profile one yet. As a `scriptsOnly` profile it gets no warm pool. Its
+persona is the `persona-helpers-cluster` image, built from
+`agents/helpers-cluster/persona`, which grants no tools and has no skills.
+`profiles.helpersCluster.{description,persona.image,harness,lifecycle,concurrency,resources}`
+control the rest of its spec. A tool image mounted on this profile alone assumes
+every task on it is a helper script run.
+
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
 `AgentProfile` named by its `name`. It takes `name`, `description` and
@@ -1915,7 +1961,7 @@ design has the worker refuse a task when the profile's list and the persona's
 differ; nothing checks a custom profile's list for you.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied

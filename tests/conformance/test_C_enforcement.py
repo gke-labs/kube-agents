@@ -4236,16 +4236,29 @@ class C3UntrustedByDefault(unittest.TestCase):
                     self.assertEqual([], seen, f"a refused value for {name} still reached BigQuery")
                 for statement in statements:
                     self.assertNotIn(marker, statement, f"caller text for {name} is in the statement")
-        texts = []
-        for project in ("first-project", "second-project"):
-            seen, call = self._billing_bigquery(billing, setting)
-            parameters = {**self._BILLING_REQUEST["parameters"], "project": project}
-            self.assertEqual(200, runner.run_query({**self._BILLING_REQUEST, "parameters": parameters}, call).status)
-            texts.append(next(body for kind, body in seen if kind == "create")["configuration"]["query"])
-        self.assertEqual(texts[0]["query"], texts[1]["query"])
-        self.assertNotIn("first-project", texts[0]["query"])
-        self.assertIn("first-project", json.dumps(texts[0]["queryParameters"]))
-        self.assertIs(False, texts[0]["useLegacySql"])
+        # Values that pass the shape check: each travels as a query parameter,
+        # so two requests that differ in one value send the same statement.
+        for name, first, second in (
+            ("from", {"from": "2026-12-01"}, {"from": "2026-12-02"}),
+            ("to", {"to": "2026-12-04"}, {"to": "2026-12-05"}),
+            ("project", {"project": "first-project"}, {"project": "second-project"}),
+            ("service", {"service": "Compute Engine"}, {"service": "Kubernetes Engine"}),
+            ("label", {"label_key": "team", "label_value": "payments"}, {"label_key": "tier", "label_value": "batch"}),
+        ):
+            with self.subTest(value=name):
+                texts = []
+                for values in (first, second):
+                    seen, call = self._billing_bigquery(billing, setting)
+                    parameters = {**self._BILLING_REQUEST["parameters"], **values}
+                    outcome = runner.run_query({**self._BILLING_REQUEST, "parameters": parameters}, call)
+                    self.assertEqual(200, int(outcome.status))
+                    texts.append(next(body for kind, body in seen if kind == "create")["configuration"]["query"])
+                self.assertEqual(texts[0]["query"], texts[1]["query"], f"the statement changes with {name}")
+                for text, values in zip(texts, (first, second)):
+                    for value in values.values():
+                        self.assertNotIn(value, text["query"], f"the value of {name} is in the statement")
+                        self.assertIn(value, json.dumps(text["queryParameters"]))
+                    self.assertIs(False, text["useLegacySql"])
         # The group refusal is the catalogue's own: a name outside its list makes no statement.
         seen, call = self._billing_bigquery(billing, setting)
         parameters = {**self._BILLING_REQUEST["parameters"], "group": "service, (SELECT 1)"}
@@ -4266,6 +4279,12 @@ class C3UntrustedByDefault(unittest.TestCase):
         self.assertEqual(200, runner.run_query(self._BILLING_REQUEST, call).status)
         kinds = [kind for kind, _ in seen]
         self.assertLess(kinds.index("dry"), kinds.index("create"))
+        # What BigQuery judged is what runs: the two bodies differ in the dry-run flag alone.
+        dry_body = next(body for kind, body in seen if kind == "dry")["configuration"]
+        job_body = next(body for kind, body in seen if kind == "create")["configuration"]
+        self.assertIs(True, dry_body["dryRun"])
+        self.assertIs(False, job_body["dryRun"])
+        self.assertEqual({**dry_body, "dryRun": False}, job_body)
         other = {"projectId": "other-project", "datasetId": "other", "tableId": "table"}
         project, dataset, table = self._BILLING_TABLE.split(".")
         own = {"projectId": project, "datasetId": dataset, "tableId": table}

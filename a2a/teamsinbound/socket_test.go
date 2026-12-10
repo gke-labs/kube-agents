@@ -1099,7 +1099,13 @@ func TestASocketURLOutsideTheAllowedHostsIsRefused(t *testing.T) {
 		// The ASCII (punycode) form of an IDN label elsewhere is another host.
 		"https://xn--servce-signalr-9jb.net/client/": false,
 		"//amer.service.signalr.net/client/":         false,
-		"":                                           false,
+		// An IP literal is not a name under the suffix, whatever its zone or
+		// its text ends with.
+		"https://[v1.service.signalr.net]/client/":          false,
+		"https://[::1%25.service.signalr.net]:8443/":        false,
+		"https://[fe80::1%25x.service.signalr.net]/client/": false,
+		"https://[::1]/client/":                             false,
+		"":                                                  false,
 	} {
 		if _, err := allowedSocketURL(raw); (err == nil) != ok {
 			t.Errorf("allowedSocketURL(%q): err = %v, want allowed = %v", raw, err, ok)

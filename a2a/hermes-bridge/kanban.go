@@ -839,7 +839,8 @@ func (b *Bridge) storeRestartTolerated(since *time.Time) bool {
 	return time.Since(*since) < b.cfg.CardWaitStoreRestart
 }
 
-// waitForKanbanCards holds a console, MCP or A2A door turn's answer while the
+// waitForKanbanCards holds a console, MCP or A2A door turn's answer, or a
+// session's single delegated child's (#8909), while the
 // session's cards run, and returns the answer to send. settled says a board
 // read found none of the session's cards left running: every card the wait
 // saw settled, or there was none to see. A wait that ended any other way (no

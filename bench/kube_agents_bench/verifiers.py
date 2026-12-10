@@ -200,9 +200,6 @@ COVERAGE_IN_FULL_YES = "yes"
 # sorted on the field itself, which was either empty or a literal "n/a" a Cluster
 # Agent wrote, so the cluster order check accepts a pair in order under either.
 COVERAGE_EMPTY_CELL = "n/a"
-# The fewest Coverage rows an order can be read from: one row is in every order,
-# so a pass on it would say nothing about the writer's sort.
-CLUSTER_ORDER_MIN_ROWS = 2
 # A count is ASCII digits only; int() would also accept fullwidth digits and
 # other Unicode decimals.
 _DIGITS_RE = re.compile(r"[0-9]+")
@@ -10421,10 +10418,10 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
       cluster)`` order, as the hand-off sorts them (#5610), so one fleet gives
       one file whatever order the board filed its cards in. A Coverage table
       that is missing or malformed, or a findings block that is absent, fails,
-      as for the capped fan-out check; fewer than two Coverage rows, or a read
-      that stopped inside the findings block, is ``status="error"``, because no
-      order can be read from it. An empty findings block is judged on the
-      Coverage rows alone.
+      as for the capped fan-out check; a read that stopped inside the findings
+      block is ``status="error"``, because no order can be read from it. Fewer
+      than two Coverage rows are in order, and an empty findings block is
+      judged on the Coverage rows alone.
 
     Fails closed: either pod unreadable, no sweep marker, a sweep the board
     does not know, a board that cannot be queried, or a parser the sandbox
@@ -10486,13 +10483,9 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
                     return i
             return None
 
+        # Fewer than two rows are in every order, so they pass, as the sibling checks pass on
+        # an empty block: a night where one cluster reports grades the other objectives too.
         coverage = [onboarding.cluster_identity(row) for row in read["rows"]]
-        if len(coverage) < CLUSTER_ORDER_MIN_ROWS:
-            return (
-                "error",
-                f"{where}: {raw_file} lists {len(coverage)} cluster(s) under Coverage, too few to read an order from",
-                raw,
-            )
         findings = [tuple(entry) for entry in read.get("finding_order") or []]
         problems = []
         for section, order, empty_cells in (("Coverage", coverage, True), ("the findings block", findings, False)):

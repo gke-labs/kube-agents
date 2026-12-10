@@ -14,6 +14,7 @@ import hashlib
 import importlib
 import inspect
 import contextlib
+import copy
 import io
 import json
 import time
@@ -8352,10 +8353,10 @@ class TestManifestComposesWithAuditReport(unittest.TestCase):
                 # answers with one healthy object: served and empty would
                 # declare `configsync-reconciler-stalled` inapplicable.
                 return Run(argv, 0, json.dumps(dump_of(configsync_object("RootSync", "root-sync"))), "", 0.1)
-            if argv[:2] == ["kubectl", "get"] and argv[2] == collect.SERVICEENTRY_KIND:
+            if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
                 # One ServiceEntry, for the same reason: served and empty would
                 # declare `serviceentry-host-collision` inapplicable.
-                return Run(argv, 0, projected(service_entry("egress", "team-a", ["api.example.com"])), "", 0.1)
+                return Run(argv, 0, json.dumps(dump_of(service_entry("egress", "team-a", ["api.example.com"]))), "", 0.1)
             if argv[:2] == ["kubectl", "get"]:
                 return Run(argv, 0, json.dumps(dump_of()), "", 0.1)
             if argv[:3] == ["gcloud", "container", "clusters"]:
@@ -8585,7 +8586,7 @@ def configsync_reconciler_pod(kind, name, ns="config-management-system", restart
 
 
 def service_entry(name, ns, hosts, export_to=None, addresses=(), ports=((443, "TLS"),), resolution="DNS", endpoints=()):
-    """An Istio ServiceEntry as `kubectl get serviceentries.networking.istio.io -A -o json`
+    """An Istio ServiceEntry as a list of `serviceentries.networking.istio.io`
     returns it. `export_to=None` omits the field, which exports to every namespace."""
     spec = {
         "hosts": list(hosts),
@@ -8601,12 +8602,14 @@ def service_entry(name, ns, hosts, export_to=None, addresses=(), ports=((443, "T
     return {"apiVersion": "networking.istio.io/v1", "kind": "ServiceEntry", "metadata": {"namespace": ns, "name": name}, "spec": spec}
 
 
-def projected(*entries):
-    """ServiceEntries as the collector's jsonpath projection prints them: one
-    `<namespace>\\t<name>\\t<spec JSON>` line each, nothing for none."""
-    return "".join(
-        f"{e['metadata']['namespace']}\t{e['metadata']['name']}\t{json.dumps(e['spec'])}\n" for e in entries
-    )
+# What `kubectl get --raw` prints when the API server answers 404 for a
+# collection: Istio's group or version is not served.
+RAW_NOT_FOUND_STDERR = "Error from server (NotFound): the server could not find the requested resource"
+
+
+def istio_absent(argv):
+    """A ServiceEntry read on a cluster without Istio: 404 on the collection."""
+    return Run(argv, 1, "", RAW_NOT_FOUND_STDERR, 0.01)
 
 
 def compliance_workload(kind, name, ns="default"):
@@ -11924,14 +11927,14 @@ class TestComplianceCollectCluster(unittest.TestCase):
                         # "one served, one unserved" arm has to accept.
                         return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{kinds.split(".")[0]}" in group "configsync.gke.io"', 0.05)
                     return Run(argv, 0, json.dumps(dump_of(*configsync_items)), "", 0.05)
-                if kinds == collect.SERVICEENTRY_KIND:
+                if kinds in collect.SERVICEENTRY_RESOURCES:
                     if callable(serviceentry_items):
                         return serviceentry_items(argv, **kwargs)
                     if serviceentry_items is None:
                         # A cluster without Istio, which is most of a fleet
-                        # and the default here.
-                        return Run(argv, 1, "", 'error: the server doesn\'t have a resource type "serviceentries" in group "networking.istio.io"', 0.05)
-                    return Run(argv, 0, projected(*serviceentry_items), "", 0.05)
+                        # and the default here: 404 on every version.
+                        return istio_absent(argv)
+                    return Run(argv, 0, json.dumps(dump_of(*serviceentry_items)), "", 0.05)
                 if kinds in collect.AUTOPILOT_ALLOWLIST_KINDS:
                     if callable(allowlist_items):
                         return allowlist_items(argv, **kwargs)
@@ -12023,6 +12026,7 @@ class TestComplianceCollectCluster(unittest.TestCase):
                 "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations?limit=500",
                 "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations?limit=500",
                 "/apis/discovery.k8s.io/v1/endpointslices?limit=500",
+                "/apis/networking.istio.io/v1/serviceentries?limit=500",
                 "/api/v1/serviceaccounts?limit=500",
             ],
             raw,
@@ -17401,9 +17405,9 @@ class TestNodePoolsFromTheDiscoveryListing(unittest.TestCase):
                 return Run(argv, 0, json.dumps(dump_of(self.COMPUTE_CLASS)), "", 0.05)
             if argv[:2] == ["kubectl", "get"] and argv[2] == collect.COMPLIANCE_DUMP_KINDS:
                 return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.1)
-            if argv[:2] == ["kubectl", "get"] and argv[2] == collect.SERVICEENTRY_KIND:
-                # Served and empty: the projection prints nothing.
-                return Run(argv, 0, "", "", 0.05)
+            if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                # Served and empty.
+                return Run(argv, 0, json.dumps(dump_of()), "", 0.05)
             if argv[:2] == ["kubectl", "get"]:
                 return Run(argv, 0, json.dumps(dump_of(*items)), "", 0.1)
             if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
@@ -17878,7 +17882,7 @@ class TestServiceEntryHostCollisionAtScale(unittest.TestCase):
         """`collect_fleet` over 40 clusters of 2,000 entries each: every cluster is
         collected, records the read, and reports its own two collisions."""
         clusters = [{"name": f"c{i:02d}", "location": "us-central1", "status": "RUNNING"} for i in range(self.CLUSTERS)]
-        payload = projected(*self.entries(self.ENTRIES_PER_CLUSTER, 200, 2))
+        payload = json.dumps(dump_of(*self.entries(self.ENTRIES_PER_CLUSTER, 200, 2)))
 
         def run(argv, **kwargs):
             if discovered := discovery_of_acme(argv):
@@ -17889,7 +17893,7 @@ class TestServiceEntryHostCollisionAtScale(unittest.TestCase):
                 return Run(argv, 0, "", "", 0.05)
             if argv[:2] == ["kubectl", "get"] and argv[2] == collect.COMPLIANCE_DUMP_KINDS:
                 return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.1)
-            if argv[:2] == ["kubectl", "get"] and argv[2] == collect.SERVICEENTRY_KIND:
+            if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
                 return Run(argv, 0, payload, "", 0.1)
             if argv[:2] == ["kubectl", "get"]:
                 return Run(argv, 0, json.dumps(dump_of()), "", 0.1)
@@ -17953,17 +17957,24 @@ class TestServiceEntryCollection(unittest.TestCase):
         result = self.compliance(serviceentry_items=lambda argv, **kw: Run(argv, 0, "{not json", "", 0.1))
         self.assertIn("could not read", self.reason(result))
 
-    def test_a_reply_cut_mid_line_is_undetermined_not_a_shorter_list(self):
-        whole = projected(service_entry("a", "team-a", ["api.example.com"]), service_entry("b", "team-b", ["api.example.com"]))
+    def test_a_reply_cut_short_is_undetermined_not_a_shorter_list(self):
+        whole = json.dumps(dump_of(service_entry("a", "team-a", ["api.example.com"]), service_entry("b", "team-b", ["api.example.com"])))
         result = self.compliance(serviceentry_items=lambda argv, **kw: Run(argv, 0, whole[: len(whole) - 10], "", 0.1))
         self.assertIn("could not read", self.reason(result))
         self.assertNotIn(collect.SERVICEENTRY_HOST_COLLISION_SLUG, {c["check"] for c in result["candidates"]})
 
-    def test_the_read_is_a_projection_not_a_full_object_list(self):
+    def test_an_item_whose_spec_is_not_an_object_is_undetermined(self):
+        bad = service_entry("a", "team-a", ["api.example.com"])
+        bad["spec"] = "not-an-object"
+        result = self.compliance(serviceentry_items=[bad, service_entry("b", "team-b", ["api.example.com"])])
+        self.assertIn("Undetermined", self.reason(result))
+        self.assertIn(collect.SERVICEENTRY_NOT_AN_OBJECT_TEXT, self.reason(result))
+
+    def test_the_read_is_recorded_as_the_paged_read(self):
         result = self.compliance(serviceentry_items=[service_entry("a", "team-a", ["api.example.com"])])
         command = {c["check"]: c["command"] for c in result["commands"]}[collect.SERVICEENTRY_HOST_COLLISION_SLUG]
-        self.assertIn("jsonpath=", command)
-        self.assertNotIn("-o json", command)
+        self.assertIn("kubectl get --raw '/apis/networking.istio.io/v1/serviceentries?limit=500'", command)
+        self.assertNotIn("jsonpath", command)
 
     def test_a_planted_pair_is_a_candidate_held_for_triage_with_its_read_recorded(self):
         result = self.compliance(
@@ -17980,8 +17991,167 @@ class TestServiceEntryCollection(unittest.TestCase):
         self.assertEqual(found[0]["severity"], "major")
         self.assertEqual(found[0]["needs_triage"], collect.SERVICEENTRY_OWNER_TRIAGE)
         command = {c["check"]: c["command"] for c in result["commands"]}[collect.SERVICEENTRY_HOST_COLLISION_SLUG]
-        self.assertIn(collect.SERVICEENTRY_KIND, command)
+        self.assertIn("/apis/networking.istio.io/v1/serviceentries", command)
         self.assertIsNone(self.reason(result))
+
+
+class TestServiceEntryPagedRead(unittest.TestCase):
+    """§2.19's read through the real `collector_run.paged_list`, not the
+    module's one-shot adapter: raw pages of `/apis/networking.istio.io/<v>/serviceentries`,
+    v1 first and v1beta1 only after a 404, a 404 on both as Istio not
+    installed, and any other failed page as Undetermined."""
+
+    V1 = "/apis/networking.istio.io/v1/serviceentries"
+    V1BETA1 = "/apis/networking.istio.io/v1beta1/serviceentries"
+    FORBIDDEN = "Error from server (Forbidden): serviceentries.networking.istio.io is forbidden"
+    PLANTED = (
+        service_entry("external-api", "team-a", ["api.example.com"], export_to=["*"], addresses=["240.0.0.1"]),
+        service_entry("external-api", "team-b", ["api.example.com"], export_to=["*"], addresses=["240.0.0.2"]),
+        service_entry("scoped-api", "team-c", ["scoped.example.com"], export_to=["."]),
+        service_entry("scoped-api", "team-d", ["scoped.example.com"], export_to=["."]),
+        service_entry("same-api", "team-e", ["same.example.com"]),
+        service_entry("same-api", "team-f", ["same.example.com"]),
+    )
+
+    @staticmethod
+    def raw_item(entry):
+        # A raw list's items carry no `kind`/`apiVersion`; the server keeps managedFields.
+        item = {k: v for k, v in copy.deepcopy(entry).items() if k not in ("kind", "apiVersion")}
+        item["metadata"]["managedFields"] = [{"manager": "kubectl"}]
+        return item
+
+    def collect(self, answers):
+        """`answers` maps a collection path to a list of entries, served one per
+        page, or to a `Run` returned for every page of it. Returns the cluster
+        result and the raw ServiceEntry paths issued, in order."""
+        issued = []
+
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.05)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                path, _, query = argv[3].partition("?")
+                if "networking.istio.io" not in path:
+                    return Run(argv, 0, json.dumps({"metadata": {}, "items": []}), "", 0.01)
+                issued.append(argv[3])
+                answer = answers.get(path, istio_absent(argv))
+                if isinstance(answer, Run):
+                    return answer._replace(argv=argv)
+                index = int(dict(p.split("=", 1) for p in query.split("&")).get("continue", "0"))
+                token = str(index + 1) if index + 1 < len(answer) else ""
+                items = [self.raw_item(answer[index])] if answer else []
+                return Run(argv, 0, json.dumps({"metadata": {"continue": token}, "items": items}), "", 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.05)
+            if argv[:3] == ["gcloud", "container", "clusters"]:
+                return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.1)
+            if argv[:3] == ["gcloud", "container", "node-pools"]:
+                return Run(argv, 0, "[]", "", 0.1)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), patch.object(collect, "paged_dump", _shared_run_tests.cr.paged_dump):
+            result = collect.collect_cluster(TestComplianceCollectCluster.CLUSTER, "compliance-audit", collect.COMPLIANCE_CHECKS, run=run)
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        return result, issued
+
+    @staticmethod
+    def reason(result):
+        for entry in (result.get("checks_not_applicable") or []) + (result.get("checks_unevaluated") or []):
+            if entry["check"] == collect.SERVICEENTRY_HOST_COLLISION_SLUG:
+                return entry["reason"]
+        return None
+
+    @staticmethod
+    def found(result):
+        return sorted(
+            (c["object"], c["severity"], c["excerpt"])
+            for c in result["candidates"]
+            if c["check"] == collect.SERVICEENTRY_HOST_COLLISION_SLUG
+        )
+
+    def test_the_paged_read_finds_what_the_check_finds_over_the_same_entries(self):
+        """Every entry on its own page, followed through `continue`: the
+        candidates are the ones the check returns over the entries as the old
+        projection handed them over (namespace, name, spec)."""
+        result, issued = self.collect({self.V1: list(self.PLANTED)})
+        self.assertEqual(len(issued), len(self.PLANTED))
+        self.assertTrue(all(p.startswith(self.V1 + "?limit=500") for p in issued), issued)
+        projected_entries = [
+            {"metadata": {"namespace": e["metadata"]["namespace"], "name": e["metadata"]["name"]}, "spec": e["spec"]}
+            for e in self.PLANTED
+        ]
+        expected = sorted(
+            (h["object"], h["severity"], h["excerpt"])
+            for h in collect.check_serviceentry_host_collision({"serviceentries": projected_entries})
+        )
+        self.assertEqual(len(expected), 2)
+        self.assertEqual(expected, self.found(result))
+        self.assertIsNone(self.reason(result))
+
+    def test_a_404_on_v1_falls_back_to_v1beta1(self):
+        result, issued = self.collect({self.V1BETA1: list(self.PLANTED[:2])})
+        self.assertEqual([p.partition("?")[0] for p in issued], [self.V1, self.V1BETA1, self.V1BETA1])
+        self.assertEqual([f[0] for f in self.found(result)], ["ServiceEntry host api.example.com"])
+        command = {c["check"]: c["command"] for c in result["commands"]}[collect.SERVICEENTRY_HOST_COLLISION_SLUG]
+        self.assertIn(self.V1BETA1, command)
+
+    def test_a_404_on_both_versions_is_istio_not_installed(self):
+        result, issued = self.collect({})
+        self.assertEqual([p.partition("?")[0] for p in issued], [self.V1, self.V1BETA1])
+        self.assertIn("Istio is not installed", self.reason(result))
+        self.assertNotIn("checks_unevaluated", result)
+        self.assertNotIn(collect.SERVICEENTRY_HOST_COLLISION_SLUG, {c["check"] for c in result["commands"]})
+
+    def test_any_other_failed_page_is_undetermined_and_never_falls_back(self):
+        for label, answers in (
+            ("forbidden on v1", {self.V1: Run([], 1, "", self.FORBIDDEN, 0.1)}),
+            ("timeout on v1", {self.V1: Run([], collect.TIMEOUT_RC, "", "", 60.0)}),
+            ("not JSON on v1", {self.V1: Run([], 0, "{not json", "", 0.1)}),
+            ("forbidden on v1beta1 after a v1 404", {self.V1BETA1: Run([], 1, "", self.FORBIDDEN, 0.1)}),
+        ):
+            with self.subTest(label):
+                result, issued = self.collect(answers)
+                unevaluated = {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+                self.assertIn(collect.SERVICEENTRY_HOST_COLLISION_SLUG, unevaluated)
+                self.assertTrue(unevaluated[collect.SERVICEENTRY_HOST_COLLISION_SLUG].startswith(collect.UNDETERMINED_PREFIX))
+                self.assertNotIn(collect.SERVICEENTRY_HOST_COLLISION_SLUG, {c["check"] for c in result["commands"]})
+                if label.endswith("on v1"):
+                    self.assertEqual([p.partition("?")[0] for p in issued], [self.V1])
+
+    def test_a_later_page_that_fails_is_undetermined_not_a_shorter_list(self):
+        calls = []
+
+        def answer(argv, **kwargs):
+            calls.append(argv)
+            if len(calls) == 1:
+                body = {"metadata": {"continue": "next"}, "items": [self.raw_item(self.PLANTED[0]), self.raw_item(self.PLANTED[1])]}
+                return Run(argv, 0, json.dumps(body), "", 0.01)
+            return Run(argv, 1, "", "Error from server (InternalError): etcdserver: request timed out", 0.01)
+
+        issued = []
+
+        def run(argv, **kwargs):
+            if argv[:3] == ["kubectl", "get", "--raw"] and argv[3].startswith(self.V1):
+                issued.append(argv[3])
+                return answer(argv)
+            if argv[:3] == ["kubectl", "get", "--raw"]:
+                return Run(argv, 0, json.dumps({"metadata": {}, "items": []}), "", 0.01)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.05)
+            if argv[:3] == ["gcloud", "container", "clusters"]:
+                return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.1)
+            if argv[:3] == ["gcloud", "container", "node-pools"]:
+                return Run(argv, 0, "[]", "", 0.1)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), patch.object(collect, "paged_dump", _shared_run_tests.cr.paged_dump):
+            result = collect.collect_cluster(TestComplianceCollectCluster.CLUSTER, "compliance-audit", collect.COMPLIANCE_CHECKS, run=run)
+        self.assertEqual(len(issued), 2)
+        self.assertIn("continue=next", issued[1])
+        reason = self.reason(result)
+        self.assertTrue(reason.startswith(collect.UNDETERMINED_PREFIX), reason)
+        self.assertIn("continue=…", reason)
+        self.assertEqual(self.found(result), [])
 
 
 def _der_wrap(tag: int, body: bytes) -> bytes:
@@ -19246,7 +19416,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                 return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.05)
             if argv[:2] == ["kubectl", "get"] and argv[2] == collect.NETPOL_DUMP_KINDS:
                 return Run(argv, 0, json.dumps(dump_of({"kind": "Namespace", "metadata": {"name": "infra", "annotations": {"cnrm.cloud.google.com/project-id": "acme"}}})), "", 0.05)
-            if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp", *collect.AUTOPILOT_ALLOWLIST_KINDS):
+            if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                return istio_absent(argv)
+            if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, "ccnp", *collect.AUTOPILOT_ALLOWLIST_KINDS):
                 return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
             if argv[:2] == ["kubectl", "get"]:
                 return Run(argv, 0, json.dumps(dump_of()), "", 0.02)
@@ -19290,7 +19462,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                     return Run(argv, 0, "[]", "", 0.01)
                 if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
                     return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
-                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+                if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                    return istio_absent(argv)
+                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, "ccnp"):
                     return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
                 if argv[:2] == ["kubectl", "get"]:
                     return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
@@ -19406,7 +19580,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                     return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
                 if argv[:2] == ["kubectl", "get"] and argv[2] == collect.NETPOL_DUMP_KINDS:
                     return Run(argv, 0, json.dumps(dump_of(ns_obj)), "", 0.01)
-                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+                if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                    return istio_absent(argv)
+                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, "ccnp"):
                     return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
                 if argv[:2] == ["kubectl", "get"]:
                     return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
@@ -19473,7 +19649,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                     return Run(argv, 0, "[]", "", 0.01)
                 if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
                     return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
-                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+                if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                    return istio_absent(argv)
+                if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, "ccnp"):
                     return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
                 if argv[:2] == ["kubectl", "get"]:
                     return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)
@@ -19563,7 +19741,9 @@ class TestKccKubeletCfsQuotaDrift(unittest.TestCase):
                 return Run(argv, 0, "[]", "", 0.01)
             if argv[:4] == ["gcloud", "container", "clusters", "describe"]:
                 return Run(argv, 0, json.dumps({"workloadIdentityConfig": {"workloadPool": "acme.svc.id.goog"}}), "", 0.01)
-            if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, collect.SERVICEENTRY_KIND, "ccnp"):
+            if argv[:2] == ["kubectl", "get"] and argv[2] in collect.SERVICEENTRY_RESOURCES:
+                return istio_absent(argv)
+            if argv[:2] == ["kubectl", "get"] and argv[2] in (*collect.CONFIGSYNC_SYNC_KINDS, "ccnp"):
                 return Run(argv, 1, "", f'error: the server doesn\'t have a resource type "{argv[2]}"', 0.01)
             if argv[:2] == ["kubectl", "get"]:
                 return Run(argv, 0, json.dumps(dump_of(compliance_pod("app"))), "", 0.01)

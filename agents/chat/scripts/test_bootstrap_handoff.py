@@ -420,6 +420,21 @@ class ClusterOrderTest(unittest.TestCase):
         self.assertLess(gaps.index("orphan-a"), gaps.index("orphan-b"))
         self.assertLess(gaps.index("no-agent-a (example-project"), gaps.index("no-agent-b (example-project"))
 
+    def test_the_project_orders_clusters_before_the_location(self):
+        # The fixture's clusters share one project. Here the project order runs against the location order,
+        # for two cards and an audit the sweep made itself.
+        base = _metadata()["t_ccbfda55"]
+        aa = dict(base, project="aa-project", location="us-west1", cluster="zzz")
+        bb = dict(base, project="bb-project", location="us-central1", cluster="mmm")
+        zz = dict(base, project="zz-project", location="asia-east1", cluster="aaa")
+        state = ComposeTest._state(self, [("t_00000001", "done", zz, ""), ("t_00000002", "done", aa, "")],
+                                   {"clusters": [bb], "fleet": []})
+        text = h.compose(state, timed_out=False, now=NOW)
+        wanted = [h.cluster_identity(m) for m in (aa, bb, zz)]
+        self.assertEqual(self._coverage(text), wanted)
+        findings = [h.cluster_identity(item) for item in inventory_findings.parse_block(text)]
+        self.assertEqual(list(dict.fromkeys(findings)), wanted)
+
     def test_audits_of_one_cluster_keep_one_order(self):
         # A Cluster Agent card and the sweep can both report one cluster, and the merge keeps every
         # location-less sweep entry, so two of them can share an identity.

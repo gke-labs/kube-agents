@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import base64
 import contextlib
 import io
 import json
@@ -1416,11 +1417,17 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # The MCP relay narrows a profile caller to PROFILE_SERVER_TOOLS inside
         # its handler (#3658), the version-control routes to the reads and the
         # permit-gated writes (the next row, #3993), and the audit-report routes
-        # (#5619) to the report rules (the row after) inside theirs.
+        # (#5619) to the report rules (the row after) inside theirs. The
+        # schedule tool's route, matched whole under the MCP relay's prefix,
+        # answers every verb with SCHEDULE_NOT_AVAILABLE and reads nothing
+        # (schedule_tool, scheduling-on-profiles.md §6).
         profile = h.credential_proxy.CALLER_ROLE_PROFILE
         reached = sorted(prefix for prefix, roles in h.credential_proxy.ROUTE_ROLES if profile in roles)
         self.assertEqual(
-            sorted(["/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/", h.credential_proxy.AUDIT_REPORTS_PREFIX]),
+            sorted([
+                "/v1/exec", h.mcp_policy.MCP_RELAY_PREFIX + "schedule", h.mcp_policy.MCP_RELAY_PREFIX, "/v1/vcs/",
+                h.credential_proxy.AUDIT_REPORTS_PREFIX,
+            ]),
             reached,
         )
 
@@ -1437,8 +1444,8 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # vcs:unattended-write (docs/designs/unattended-write-permit.md), which
         # this gate does not read; the second name is in no verifier's list.
         # A credential with either opens the reads and none of the writes.
-        # The suite does not import the verifier, so the first name is a
-        # literal; the source "task_credential_verifier" anchors it there.
+        # The first name is a literal here; the source
+        # "task_credential_verifier" anchors it in the verifier.
         other_permits = {
             name: type("Task", (), {"permits": frozenset({name})})()
             for name in ("vcs:unattended-write", "vcs:proposal-merge")
@@ -1536,11 +1543,14 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # the two verifiers share, with their keys and their clock. The gate
         # binds the valid credential to the caller that it names, with its task
         # and its target. It refuses a credential whose signature does not fit
-        # its claims, one from a key that it does not trust and one at its
-        # expiry, and it refuses the valid one for a caller with another pod,
-        # pod UID, profile or tier, with no pod or pod UID, or with no profile
-        # identity. The handler answers each refusal with the rule of the task
-        # credential.
+        # its claims, one from a key that it does not trust, one for the NATS
+        # audience, one whose expiry or whose span is past the lifetime ceiling
+        # and one at its expiry. It refuses the valid one for a caller with
+        # another pod, pod UID, profile or tier, with no pod or pod UID, or with
+        # no profile identity. A profile that differs only in case is another
+        # profile. A tier that starts with the credential's tier, or that the
+        # credential's tier starts with, is another tier. The handler answers
+        # each refusal with the rule of the task credential.
         cp = h.credential_proxy
         doc = json.loads(h.text("task_credential_fixtures"))
         cases = {case["name"]: case for case in doc["cases"]}
@@ -1554,11 +1564,11 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         def identities(profile: str = claims["profile"], tier: str = claims["tier"]) -> dict:
             return {workload: h.task_credential.ProfileIdentity(profile, tier)}
 
-        def gate(now: int = valid["now"], known: dict | None = None) -> object:
+        def gate(now: int = valid["now"], known: dict | None = None, ceiling: int = doc["max_lifetime_seconds"]) -> object:
             return cp.ProfileTaskGate(
                 trusted=tuple(doc["trusted"]),
                 identities=identities() if known is None else known,
-                max_lifetime_raw=f"{doc['max_lifetime_seconds']}s",
+                max_lifetime_raw=f"{ceiling}s",
                 clock=lambda: now,
             )
 
@@ -1578,10 +1588,25 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # The credential is good until its expiry and the skew: one second
         # before that limit the gate still binds it.
         limit = claims["exp"] + doc["skew_seconds"]
+        # A lower ceiling for the expiry compare alone. The valid credential
+        # expires 600 seconds after its clock and spans 660 seconds. A ceiling
+        # of 640 seconds and the skew of 30 take both at that clock. With the
+        # clock 75 seconds earlier the expiry is 675 seconds away, past the
+        # ceiling and the skew; the span is the same, and the issue time is
+        # inside the skew. Only the expiry compare refuses it then.
+        lower_ceiling, earlier = 640, 75
+        past_ceiling, past_span = cases["expiry past the ceiling plus skew from now"], cases["a span past the ceiling, with exp-now inside it"]
+        self.assertEqual((600, 30), (claims["exp"] - valid["now"], doc["skew_seconds"]), "the fixture has other times")
+        # A near match must differ from the value of the credential.
+        other_case, longer, shorter = claims["profile"].capitalize(), claims["tier"] + "-more", claims["tier"][:-1]
+        self.assertNotEqual(claims["profile"], other_case)
+        self.assertEqual(claims["profile"], other_case.lower())
+        self.assertTrue(shorter and claims["tier"].startswith(shorter) and longer.startswith(claims["tier"]))
         for case, bound in (
             ("the gate", gate().admit(principal, valid["token"])),
             ("the handler", authenticated(gate(), principal, valid["token"])[0]),
             ("the gate, one second before the limit", gate(now=limit - 1).admit(principal, valid["token"])),
+            ("the gate with the lower ceiling", gate(ceiling=lower_ceiling).admit(principal, valid["token"])),
         ):
             with self.subTest(bound_by=case):
                 self.assertIsNotNone(bound)
@@ -1595,13 +1620,20 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         for case, task_gate, caller, token in (
             ("a signature that does not fit the claims", gate(), principal, cases["tampered after signing"]["token"]),
             ("a key that the gate does not trust", gate(), principal, cases["signed by an untrusted key, naming it"]["token"]),
+            ("the NATS audience", gate(now=cases["the nats audience"]["now"]), principal, cases["the nats audience"]["token"]),
+            ("an expiry and a span past the lifetime ceiling", gate(now=past_ceiling["now"]), principal, past_ceiling["token"]),
+            ("a span past the lifetime ceiling", gate(now=past_span["now"]), principal, past_span["token"]),
+            ("an expiry past a lower ceiling", gate(now=valid["now"] - earlier, ceiling=lower_ceiling), principal, valid["token"]),
             ("at its expiry and the skew", gate(now=limit), principal, valid["token"]),
             ("another pod", gate(), dataclasses.replace(principal, pod="auditor-read-other"), valid["token"]),
             ("no pod", gate(), dataclasses.replace(principal, pod=""), valid["token"]),
             ("another pod UID", gate(), dataclasses.replace(principal, pod_uid="another-uid"), valid["token"]),
             ("no pod UID", gate(), dataclasses.replace(principal, pod_uid=""), valid["token"]),
             ("another profile", gate(known=identities(profile="another")), principal, valid["token"]),
+            ("a profile that differs only in case", gate(known=identities(profile=other_case)), principal, valid["token"]),
             ("another tier", gate(known=identities(tier="another")), principal, valid["token"]),
+            ("a tier that starts with the tier of the credential", gate(known=identities(tier=longer)), principal, valid["token"]),
+            ("a tier that the tier of the credential starts with", gate(known=identities(tier=shorter)), principal, valid["token"]),
             ("no profile identity", gate(known={}), principal, valid["token"]),
         ):
             with self.subTest(refused=case):
@@ -3653,6 +3685,190 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertEqual((403, h.task_confinement.RULE_PROFILE_LOG_READ), (replies[0][0], replies[0][1]["rule"]))
 
 
+class A3TheScheduleToolFailsClosed(unittest.TestCase):
+    """The schedule tool's route (scheduling-on-profiles.md §6) grants nothing yet.
+
+    `POST /v1/mcp/schedule` answers every verb with SCHEDULE_NOT_AVAILABLE and
+    calls nothing behind it; the verified requester and interactive claims ride
+    that route alone; and the worker clients send a claims-only credential
+    there and on the audit-report routes, nowhere else. The gateway as the
+    schedule writer (#4685) replaces SCHEDULE_NOT_AVAILABLE verb by verb.
+    """
+
+    REQUESTER = types.SimpleNamespace(backend="slack", subject="hmac:0123456789abcdef0123456789abcdef")
+
+    def _handler(self, enabled: bool, message: dict) -> tuple[object, list]:
+        cp = h.credential_proxy
+        handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+        body = json.dumps(message).encode("utf-8")
+        handler.headers = email.message.Message()
+        handler.headers["Content-Length"] = str(len(body))
+        handler.rfile = io.BytesIO(body)
+        handler.command, handler.path = "POST", cp.schedule_tool.SCHEDULE_ROUTE
+        handler.max_request_bytes = 1 << 20
+        handler.schedule_tool_enabled = enabled
+        handler.principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+        replies: list = []
+        handler._json = lambda status, payload: replies.append((status, payload))
+
+        def nothing_behind_it(*_a, **_k):
+            raise AssertionError("the schedule route called something behind it")
+
+        handler._handle_mcp_relay = nothing_behind_it
+        return handler, replies
+
+    def test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing(self) -> None:
+        cp = h.credential_proxy
+        st = cp.schedule_tool
+        self.assertEqual(st.SCHEDULE_ROUTE, h.mcp_policy.MCP_RELAY_PREFIX + st.SCHEDULE_SERVER)
+        # Whole: a prefix, a query, a slash or a case change is not the route.
+        self.assertTrue(st.is_route(st.SCHEDULE_ROUTE))
+        for path in (st.SCHEDULE_ROUTE + "/", st.SCHEDULE_ROUTE + "?x=1", st.SCHEDULE_ROUTE + "/x",
+                     st.SCHEDULE_ROUTE + "s", st.SCHEDULE_ROUTE.upper(), h.mcp_policy.MCP_RELAY_PREFIX):
+            with self.subTest(path=path):
+                self.assertFalse(st.is_route(path))
+        # The route's roles: the profile worker and the session pod, which hold a requester.
+        roles = dict(cp.ROUTE_ROLES)[st.SCHEDULE_ROUTE]
+        self.assertEqual(sorted((cp.CALLER_ROLE_PROFILE, cp.CALLER_ROLE_SESSION)), sorted(roles))
+        outbound = ("urllib.request.urlopen", "http.client.HTTPConnection.request",
+                    "http.client.HTTPSConnection.request", "subprocess.run", "subprocess.Popen")
+        with contextlib.ExitStack() as stack:
+            for target in outbound:
+                stack.enter_context(mock.patch(target, side_effect=AssertionError(f"the schedule route called {target}")))
+            for verb in st.VERBS:
+                for tool in st.TOOL_NAMES:
+                    with self.subTest(verb=verb, tool=tool):
+                        message = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                                   "params": {"name": tool, "arguments": {"verb": verb, "name": "x"}}}
+                        handler, replies = self._handler(True, message)
+                        handler._handle_schedule_tool()
+                        self.assertEqual([(cp.HTTPStatus.OK, st.not_available(7))], replies)
+                        result = replies[0][1]["result"]
+                        self.assertIs(True, result["isError"])
+                        self.assertTrue(result["content"][0]["text"].startswith("SCHEDULE_NOT_AVAILABLE: "))
+            for method in ("initialize", "ping", "tools/list"):
+                with self.subTest(method=method):
+                    handler, replies = self._handler(True, {"jsonrpc": "2.0", "id": 1, "method": method})
+                    handler._handle_schedule_tool()
+                    self.assertEqual(cp.HTTPStatus.OK, replies[0][0])
+                    self.assertNotIn("isError", json.dumps(replies[0][1]))
+            # Off, every message gets the relay's refusal for a server it doesn't know.
+            for message in ({"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                             "params": {"name": st.TOOL_SCHEDULE, "arguments": {"verb": "list"}}}):
+                with self.subTest(off=message["method"]):
+                    handler, replies = self._handler(False, message)
+                    handler._handle_schedule_tool()
+                    self.assertEqual(cp.HTTPStatus.FORBIDDEN, replies[0][0])
+                    self.assertEqual("SECURITY_POLICY_BLOCKED", replies[0][1]["code"])
+
+    def test_A3_the_schedule_claims_ride_the_schedule_route_alone(self) -> None:
+        cp = h.credential_proxy
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        class Refused(Exception):
+            pass
+
+        def gate_returning(claims: object, refuse: bool = False) -> object:
+            def verify(*_a):
+                if refuse:
+                    raise Refused("does not verify")
+                return claims
+
+            gate = cp.ProfileTaskGate.__new__(cp.ProfileTaskGate)
+            gate._verifier = types.SimpleNamespace(verify=verify, bind=lambda *a, **k: None, TaskCredentialError=Refused)
+            gate.trusted, gate.identities, gate.clock = (), {}, lambda: 0.0
+            gate.max_lifetime, gate.lifetime_problem = 600.0, None
+            return gate
+
+        def claims_only(**over: object) -> object:
+            fields = dict(claims_only=True, report_only=False, target=None, task="t", jti="j",
+                          requester=self.REQUESTER, interactive=True)
+            fields.update(over)
+            return types.SimpleNamespace(**fields)
+
+        target = h.task_credential.TaskTarget(project="proj-a", location="us-central1", cluster="c1")
+        targeted = types.SimpleNamespace(claims_only=False, report_only=False, repo_read_only=False, target=target,
+                                         task="t", jti="j", requester=self.REQUESTER, interactive=False)
+        # On the route, from a credential that verified: the requester and interactive as verified.
+        carried = gate_returning(claims_only()).admit(principal, "tok", carry_schedule_claims=True).schedule_claims
+        self.assertEqual(cp.ScheduleClaims(requester=self.REQUESTER, interactive=True), carried)
+        # Off it, nothing, whatever the credential names.
+        for name, claims in (("claims-only", claims_only()), ("targeted", targeted)):
+            with self.subTest(off_route=name):
+                self.assertIsNone(gate_returning(claims).admit(principal, "tok").schedule_claims)
+        # A missing interactive (TaskClaims defaults it; None stands in for any
+        # unset value) is not interactive; a missing requester is no known
+        # requester.
+        seen = gate_returning(claims_only(interactive=None)).admit(principal, "tok", carry_schedule_claims=True)
+        self.assertIs(False, seen.schedule_claims.interactive)
+        missing_requester = claims_only(requester=None)
+        self.assertIsNone(
+            gate_returning(missing_requester).admit(principal, "tok", carry_schedule_claims=True).schedule_claims
+        )
+        # A credential that doesn't verify carries nothing: it is refused.
+        with self.assertRaises(cp.TaskCredentialRefused):
+            gate_returning(claims_only(), refuse=True).admit(principal, "tok", carry_schedule_claims=True)
+        # The handler asks for them on the schedule route alone.
+        for path, want in ((cp.schedule_tool.SCHEDULE_ROUTE, True), ("/v1/audit-reports", False),
+                           (cp.schedule_tool.SCHEDULE_ROUTE + "/", False), ("/v1/exec", False)):
+            with self.subTest(path=path):
+                handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+                handler.headers = email.message.Message()
+                handler.headers[cp.TASK_CREDENTIAL_HEADER] = "tok"
+                handler.command, handler.path = "POST", path
+                handler.profile_gate = gate_returning(claims_only())
+                handler._json = lambda status, payload: None
+                handler._admit_task(principal)
+                self.assertEqual(want, getattr(handler, "principal", principal).schedule_claims is not None)
+
+    def test_A3_the_clients_send_a_claims_only_credential_on_the_schedule_and_report_routes_alone(self) -> None:
+        client = h.credential_proxy.schedule_tool.credential_proxy_client
+
+        def jwt_shaped(nats: dict) -> str:
+            def segment(value: object) -> str:
+                return base64.urlsafe_b64encode(json.dumps(value).encode("utf-8")).rstrip(b"=").decode("ascii")
+
+            return f"{segment({'typ': 'JWT'})}.{segment({'jti': 'J', 'nats': nats})}.c2ln"
+
+        requester = {"backend": "slack", "subject": "hmac:0123456789abcdef0123456789abcdef"}
+        claims_only = {"type": "task", "tier": "read", "requester": requester, "interactive": True}
+        with tempfile.TemporaryDirectory() as tmp:
+            token_file = Path(tmp) / "task-credential"
+
+            def headers_for(nats: dict, path: str) -> dict:
+                token_file.write_text(jwt_shaped(nats), encoding="utf-8")
+                with mock.patch.dict("os.environ", {client.TASK_TOKEN_FILE_ENV: str(token_file)}):
+                    return client.task_credential_headers(path)
+
+            for path in (client.SCHEDULE_ROUTE, "/v1/audit-reports", "/v1/audit-reports/x/latest"):
+                with self.subTest(sent=path):
+                    self.assertIn(client.TASK_CREDENTIAL_HEADER, headers_for(claims_only, path))
+            for path in ("/v1/exec", "/v1/mcp/gke", "/v1/mcp/", "/v1/vcs/clone", client.SCHEDULE_ROUTE + "/",
+                         client.SCHEDULE_ROUTE + "?x=1", client.SCHEDULE_ROUTE + "/x", client.SCHEDULE_ROUTE + "s"):
+                with self.subTest(withheld=path):
+                    self.assertEqual({}, headers_for(claims_only, path))
+            # Not claims-only on the schedule route: a trigger, no interactive, or repo_read.
+            for name, nats in (("trigger", {**claims_only, "trigger": {"name": "t"}}),
+                               ("no interactive", {k: v for k, v in claims_only.items() if k != "interactive"}),
+                               ("repo_read", {**claims_only, "repo_read": True})):
+                with self.subTest(not_claims_only=name):
+                    self.assertEqual({}, headers_for(nats, client.SCHEDULE_ROUTE))
+        # The Go relay holds the same rule: a targetless credential goes to the
+        # schedule server alone, and only when it reads as claims-only, which
+        # needs no target, no trigger, a requester, interactive true and no
+        # repo_read.
+        go = h.text("a2a_worker_adapter_mcprelay")
+        self.assertIn('scheduleRelayServer = "schedule"', go)
+        self.assertIn("if isReportCredential(t) && (server != scheduleRelayServer || !isClaimsOnlyCredential(t)) {", go)
+        body = go[go.index("func isClaimsOnlyCredential("):]
+        body = body[: body.index("\n}\n")]
+        for clause in ("!targeted", "!triggered", "requester", 'string(nats["interactive"]) == "true"',
+                       'string(nats["repo_read"]) != "true"'):
+            with self.subTest(go_clause=clause):
+                self.assertIn(clause, body)
+
+
 class A3TheA2ADoorIsDarkUnlessTheOperatorOpensIt(unittest.TestCase):
     """A3 on the A2A door: the inject door's sibling for an agent caller, held
     to the same two properties by the same two seams.
@@ -5406,6 +5622,36 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # And a broker snapshot the broker labels project is never unpacked,
         # whatever role the caller asked to index it under.
         self.assertIn("if strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject) {", curator)
+        # And a repository the install lists in project_repos is refused
+        # before any snapshot, whatever role the caller asserts, managed
+        # included: the configured role is checked ahead of the asserted one.
+        index = curator[curator.index("func (c *Curator) IndexRepo("):]
+        index = index[: index.index("\n}\n")]
+        refusal = index.index("if repoIsConfiguredProject(repoID) {")
+        self.assertLess(refusal, index.index("resolveConfiguredRepoRole(repoID)"))
+        # The operator mounts that list alone, so the managed and context
+        # role checks stay as they were on an install with no project
+        # repository; the project list stays in the mount.
+        curator_go = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_curator.go").read_text()
+        self.assertIn("items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}", curator_go)
+        # A dream upserts what it reads: the same refusal, ahead of its snapshot.
+        dream = curator[curator.index("func (c *Curator) RunDreamForRepo("):]
+        dream = dream[: dream.index("\n}\n")]
+        self.assertLess(dream.index("if repoIsConfiguredProject(cleanRepo) {"), dream.index("syncAndCaptureDreamSnapshot("))
+
+    def test_A3_a_profile_worker_never_holds_the_project_repository_list(self) -> None:
+        # The broker answers a refused profile as if a project repository were
+        # unregistered; the worker's copy of the gitops-state ConfigMap naming
+        # them would undo that. The copy is an allowlist of keys.
+        pool = (h.REPO_ROOT / "k8s-operator/internal/controller/agentprofile_pool.go").read_text()
+        line = next(l for l in pool.splitlines() if l.startswith("var profileGitopsStateKeys = "))
+        self.assertNotIn("Project", line)
+        self.assertNotIn("project_repos", line)
+        # Nor an entry of the copied lists that names a project repository
+        # (one moved to the project role keeps its old entry); an unreadable
+        # project list makes both lists unusable.
+        self.assertIn("clean, ok := profileWorkerRepoList(v, hidden)", pool)
+        self.assertIn("if !ok || !projectReadable {", pool)
 
 
 class A4DelegationAttenuates(unittest.TestCase):
