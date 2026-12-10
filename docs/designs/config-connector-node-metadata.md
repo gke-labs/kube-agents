@@ -21,19 +21,20 @@ For a read of a `ContainerCluster` or `ContainerNodePool`, at any version:
 
 - Each value under `spec.nodeConfig.metadata` becomes `[REDACTED]`.  Every key stays, so an
   agent can still see which keys are set.
-- An annotation holding a copy of the object is dropped.  That's
-  `kubectl.kubernetes.io/last-applied-configuration`, plus any other annotation whose value parses
-  as a JSON object with a `spec` (the form other deploy tools use to record what they applied).
-- Any other annotation whose value names `nodeConfig` (in any case) or contains one of the
-  object's metadata values keeps its key, and its value becomes `[REDACTED]`.
-- An object that had something redacted or dropped gets
+- Every annotation value becomes `[REDACTED]`, except under Config Connector's own
+  `cnrm.cloud.google.com/` prefix, and every annotation key stays.  Any annotation can hold a
+  copy of the object, eg `kubectl.kubernetes.io/last-applied-configuration` or another deploy
+  tool's record of what it applied, and in a form (escaped, YAML, renamed fields) no check can be
+  sure to spot.  Config Connector's own annotations are short settings it reads, like the project
+  and the deletion policy.
+- An object that had something redacted gets
   `kubeagents.x-k8s.io/redacted: "true (node metadata values are redacted by kube-proxy)"`, the
   same annotation key the Secret redaction uses.
 - Nothing else in the object changes.
 
 It covers every response that carries one of these objects: get, list, watch events, the `status`
 subresource, a Table row's embedded object, and a delete's answer.  A PartialObjectMetadata
-response carries no spec, so only the annotation steps apply (without the values to look for).
+response carries no spec, so only the annotation step applies.
 
 Update and patch on these two kinds, and on their subresources, are refused, dry run or not.
 A write answers with the stored object, and a JSON patch can copy a metadata value into a field

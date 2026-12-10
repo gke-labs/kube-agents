@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -61,7 +62,7 @@ func redactedNodeMetadataJSON(t *testing.T, raw string) (map[string]any, error) 
 }
 
 func TestRedactNodeMetadataObject(t *testing.T) {
-	t.Run("a cluster keeps its keys and loses its values and copies", func(t *testing.T) {
+	t.Run("a cluster keeps its keys and loses its values", func(t *testing.T) {
 		obj, err := redactedNodeMetadataJSON(t, containerClusterJSON)
 		if err != nil {
 			t.Fatal(err)
@@ -71,13 +72,13 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 			t.Errorf("metadata = %v", metadata)
 		}
 		annotations := obj[fieldMetadata].(map[string]any)[fieldAnnotations].(map[string]any)
-		if _, ok := annotations[lastAppliedAnnotation]; ok {
-			t.Error("last-applied-configuration survived")
+		want := map[string]any{
+			lastAppliedAnnotation:              redactedNodeMetadataValue,
+			"kapp.k14s.io/original":            redactedNodeMetadataValue,
+			"cnrm.cloud.google.com/project-id": "p",
+			redactedAnnotation:                 redactedNodeMetadataAnnotationText,
 		}
-		if _, ok := annotations["kapp.k14s.io/original"]; ok {
-			t.Error("another tool's copy of the object survived")
-		}
-		if annotations["cnrm.cloud.google.com/project-id"] != "p" || annotations[redactedAnnotation] != redactedNodeMetadataAnnotationText {
+		if !reflect.DeepEqual(annotations, want) {
 			t.Errorf("annotations = %v", annotations)
 		}
 		// Everything else is as it came.
@@ -87,26 +88,25 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 		}
 	})
 
-	t.Run("an annotation holding a value in any form keeps its key", func(t *testing.T) {
+	t.Run("an annotation outside Config Connector's own keeps its key and loses its value", func(t *testing.T) {
 		pool := `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerNodePool",
 			"metadata":{"name":"np","annotations":{
-				"example.com/yaml-copy":"spec:\n  nodeConfig:\n    metadata:\n      k: other\n",
-				"example.com/nested-copy":"{\"object\":{\"spec\":{\"nodeConfig\":{\"metadata\":{\"k\":\"stale\"}}}}}",
-				"example.com/plain":"token=planted-node-metadata-value;",
-				"example.com/unrelated":"abandon"}},
+				"example.com/escaped":"{\"k\":\"planted-node-metadata-value\\n\"}",
+				"example.com/node-config":"node_config:\n  metadata:\n    k: planted-node-metadata-value\n",
+				"cnrm.cloud.google.com/deletion-policy":"abandon"}},
 			"spec":{"nodeConfig":{"metadata":{"k":"planted-node-metadata-value"}}}}`
 		obj, err := redactedNodeMetadataJSON(t, pool)
 		if err != nil {
 			t.Fatal(err)
 		}
 		annotations := obj[fieldMetadata].(map[string]any)[fieldAnnotations].(map[string]any)
-		for _, key := range []string{"example.com/yaml-copy", "example.com/nested-copy", "example.com/plain"} {
+		for _, key := range []string{"example.com/escaped", "example.com/node-config"} {
 			if annotations[key] != redactedNodeMetadataValue {
 				t.Errorf("%s = %v", key, annotations[key])
 			}
 		}
-		if annotations["example.com/unrelated"] != "abandon" {
-			t.Errorf("an unrelated annotation changed: %v", annotations)
+		if annotations["cnrm.cloud.google.com/deletion-policy"] != "abandon" {
+			t.Errorf("a Config Connector annotation changed: %v", annotations)
 		}
 	})
 
@@ -132,7 +132,7 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 		}
 	})
 
-	t.Run("partial metadata loses its copies", func(t *testing.T) {
+	t.Run("partial metadata loses its annotation values", func(t *testing.T) {
 		partial := `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
 			"metadata":{"name":"c","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{\"spec\":{\"nodeConfig\":{\"metadata\":{\"k\":\"planted-node-metadata-value\"}}}}"}}}]}`
 		if _, err := redactedNodeMetadataJSON(t, partial); err != nil {

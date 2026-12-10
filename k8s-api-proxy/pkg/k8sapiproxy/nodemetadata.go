@@ -1,7 +1,6 @@
 package k8sapiproxy
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,8 +12,8 @@ import (
 // Config Connector's GKE cluster and node pool objects carry the node metadata a customer sets
 // on the cluster's nodes, at spec.nodeConfig.metadata, a map of string to string. With
 // Policy.RedactSecrets, a read of either kind comes back with each of those values replaced by
-// redactedNodeMetadataValue and every key kept, and without the annotations that hold a copy of
-// the object (kubectl's last-applied-configuration and the like). The rule is written once, in
+// redactedNodeMetadataValue and every key kept, and so are the values of its annotations outside
+// Config Connector's own. The rule is written once, in
 // docs/designs/config-connector-node-metadata.md, and the broker's MCP relay cites it.
 const (
 	kccContainerGroup     = "container.cnrm.cloud.google.com"
@@ -22,6 +21,7 @@ const (
 	kccNodePoolsResource  = "containernodepools"
 	kindContainerCluster  = "ContainerCluster"
 	kindContainerNodePool = "ContainerNodePool"
+	kccAnnotationPrefix   = "cnrm.cloud.google.com/"
 	listKindSuffix        = "List"
 
 	fieldSpec       = "spec"
@@ -77,13 +77,9 @@ func redactNodeMetadataObject(obj map[string]any) error {
 	case group == kccContainerGroup && (kind == kindContainerCluster+listKindSuffix || kind == kindContainerNodePool+listKindSuffix):
 		return eachItem(obj, redactKCCObject)
 	case apiVersion == metaAPIVersion && kind == asPartial:
-		stripObjectCopies(obj, nil)
-		return nil
+		return redactKCCObject(obj)
 	case apiVersion == metaAPIVersion && kind == asPartialList:
-		return eachItem(obj, func(item map[string]any) error {
-			stripObjectCopies(item, nil)
-			return nil
-		})
+		return eachItem(obj, redactKCCObject)
 	case apiVersion == metaAPIVersion && kind == asTable:
 		return eachTableObject(obj, redactNodeMetadataObject)
 	default:
@@ -91,16 +87,19 @@ func redactNodeMetadataObject(obj map[string]any) error {
 	}
 }
 
-// redactKCCObject replaces each value of spec.nodeConfig.metadata, keeping its keys, and
-// redacts the annotations that copy them.
+// redactKCCObject replaces each value of spec.nodeConfig.metadata, keeping its keys, and the
+// values of the annotations redactAnnotations doesn't keep.
 func redactKCCObject(obj map[string]any) error {
-	var metadata map[string]any
+	redacted := redactAnnotations(obj)
 	if spec, ok := obj[fieldSpec].(map[string]any); ok {
 		if nodeConfig, ok := spec[fieldNodeConfig].(map[string]any); ok {
-			switch m := nodeConfig[fieldMetadata].(type) {
+			switch metadata := nodeConfig[fieldMetadata].(type) {
 			case nil:
 			case map[string]any:
-				metadata = m
+				for key := range metadata {
+					metadata[key] = redactedNodeMetadataValue
+					redacted = true
+				}
 			default:
 				return errors.New("spec.nodeConfig.metadata is not a map")
 			}
@@ -110,78 +109,29 @@ func redactKCCObject(obj map[string]any) error {
 	} else if obj[fieldSpec] != nil {
 		return errors.New("spec is not an object")
 	}
-	// The values, read before they're replaced, so an annotation holding one is found.
-	var values []string
-	for _, value := range metadata {
-		if s, ok := value.(string); ok && s != "" {
-			values = append(values, s)
-		}
-	}
-	redacted := stripObjectCopies(obj, values)
-	for key := range metadata {
-		metadata[key] = redactedNodeMetadataValue
-		redacted = true
-	}
 	if redacted {
 		markRedacted(obj, redactedNodeMetadataAnnotationText)
 	}
 	return nil
 }
 
-// stripObjectCopies removes the annotations that hold a copy of the object: kubectl's
-// last-applied-configuration, and any other whose value is a JSON object with a spec, as other
-// deploy tools record what they applied. Any other annotation that names nodeConfig, or holds
-// one of values, keeps its key and has its value replaced. It reports whether it changed any.
-func stripObjectCopies(obj map[string]any, values []string) bool {
+// redactAnnotations replaces the value of every annotation outside Config Connector's own
+// prefix, keeping its key. Any annotation can hold a copy of the object, in a form no check
+// can be sure to spot (kubectl's last-applied-configuration, another deploy tool's record, a
+// value escaped or encoded), and the response may carry no spec to compare it with. Config
+// Connector's own annotations are settings it reads, such as the project and deletion policy.
+// It reports whether it replaced any.
+func redactAnnotations(obj map[string]any) bool {
 	meta, _ := obj[fieldMetadata].(map[string]any)
 	annotations, _ := meta[fieldAnnotations].(map[string]any)
-	changed := false
-	for key, value := range annotations {
-		switch {
-		case key == lastAppliedAnnotation || holdsObjectCopy(value):
-			delete(annotations, key)
-			changed = true
-		case mentionsNodeMetadata(value, values):
+	redacted := false
+	for key := range annotations {
+		if !strings.HasPrefix(key, kccAnnotationPrefix) {
 			annotations[key] = redactedNodeMetadataValue
-			changed = true
+			redacted = true
 		}
 	}
-	if annotations != nil && len(annotations) == 0 {
-		delete(meta, fieldAnnotations)
-	}
-	return changed
-}
-
-// mentionsNodeMetadata reports whether an annotation's value names nodeConfig, in any case, or
-// holds one of values. A value that isn't a string is refused by the API server, so it's
-// redacted as one that might.
-func mentionsNodeMetadata(value any, values []string) bool {
-	s, ok := value.(string)
-	if !ok {
-		return true
-	}
-	if strings.Contains(strings.ToLower(s), strings.ToLower(fieldNodeConfig)) {
-		return true
-	}
-	for _, v := range values {
-		if strings.Contains(s, v) {
-			return true
-		}
-	}
-	return false
-}
-
-func holdsObjectCopy(value any) bool {
-	s, ok := value.(string)
-	if !ok {
-		return false
-	}
-	var copied map[string]any
-	if json.Unmarshal([]byte(s), &copied) != nil {
-		return false
-	}
-	_, hasSpec := copied[fieldSpec]
-	return hasSpec
+	return redacted
 }
 
 // markRedacted sets redactedAnnotation on obj, so a reader knows the values it sees aren't

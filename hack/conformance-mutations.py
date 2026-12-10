@@ -6501,6 +6501,81 @@ Mutation(
         "test_the_golden_fixtures_render_more_than_a_stub",
         "corrupt a fixture's object kinds, which would turn every assertion "
         "that iterates it vacuously green",
+    ),    Mutation(
+        "A3-kcc-node-metadata-request-unplanned",
+        "k8s-api-proxy/pkg/k8sapiproxy/handler.go",
+        ("\tif h.policy.RedactSecrets && isKCCNodeMetadataResource(info) {\n",
+         "\tif false && isKCCNodeMetadataResource(info) {\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "forward a Config Connector cluster or node pool read with no "
+        "redaction plan, so its node metadata values come back",
+    ),
+    Mutation(
+        "A3-kcc-node-metadata-response-unredacted",
+        "k8s-api-proxy/pkg/k8sapiproxy/handler.go",
+        ("\t\t\tredactNodeMetadataResponse(resp, plan, func(cause error) { ev.Err = cause })\n",
+         "\t\t\t_ = plan\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "make the redaction plan and never apply it to the response",
+    ),
+    Mutation(
+        "A3-kcc-node-metadata-values-kept",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\t\t\t\tmetadata[key] = redactedNodeMetadataValue\n",
+         "\t\t\t\t\t_ = key\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "keep each node metadata value, marking the object redacted anyway",
+    ),
+    Mutation(
+        "A3-kcc-node-pools-unlisted",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("(info.Resource == kccClustersResource || info.Resource == kccNodePoolsResource)",
+         "(info.Resource == kccClustersResource)"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "redact clusters only, so a node pool read returns its node metadata",
+    ),
+    Mutation(
+        "A3-kcc-annotation-values-kept",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\t\tif !strings.HasPrefix(key, kccAnnotationPrefix) {\n",
+         "\t\tif false {\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "keep every annotation value, so last-applied-configuration returns "
+        "the node metadata the spec no longer shows",
+    ),
+    Mutation(
+        "A3-kcc-other-kind-passed",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("\tdefault:\n\t\treturn fmt.Errorf(\"unexpected kind",
+         "\tdefault:\n\t\treturn nil\n\t\treturn fmt.Errorf(\"unexpected kind"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "pass a reply of a kind the redaction doesn't know rather than refuse it",
+    ),
+    Mutation(
+        "A3-kcc-partial-view-unredacted",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ("kind == asPartial:\n\t\treturn redactKCCObject(obj)\n",
+         "kind == asPartial:\n\t\treturn nil\n"),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "pass a metadata-only view whole, annotations included",
+    ),
+    Mutation(
+        "A3-kcc-patch-admitted",
+        "k8s-api-proxy/pkg/k8sapiproxy/policy.go",
+        ("\tif p.RedactSecrets && isKCCNodeMetadataResource(info) && (info.Verb == verbUpdate || info.Verb == verbPatch) {\n",
+         "\tif p.RedactSecrets && isKCCNodeMetadataResource(info) && info.Verb == verbUpdate {\n"),
+        "test_A3_kube_proxy_refuses_writes_to_config_connector_clusters_and_node_pools",
+        "admit a patch, so a JSON patch copies a node metadata value into a "
+        "field the redaction keeps",
+    ),
+    Mutation(
+        "A3-kcc-redaction-switch-off",
+        "k8s-operator/internal/controller/kube_proxy_manifests.go",
+        ('{Name: "KUBE_PROXY_REDACT_SECRETS", Value: "true"},',
+         '{Name: "KUBE_PROXY_REDACT_SECRETS", Value: "false"},'),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "render kube-proxy with redaction off, which turns off the node "
+        "metadata redaction with the Secret one",
     ),
 ]
 

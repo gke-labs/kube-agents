@@ -6313,6 +6313,93 @@ class A3ComputeReadsReturnNoMetadataValues(unittest.TestCase):
         )
 
 
+class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
+    """A3: kubectl through kube-proxy returns no node metadata value of a
+    Config Connector GKE cluster or node pool.
+
+    docs/designs/config-connector-node-metadata.md holds the rule. The
+    redaction is Go and this suite runs no Go:
+    k8s-api-proxy/pkg/k8sapiproxy/nodemetadata_test.go and policy_test.go hold
+    its behaviour (each response shape, the annotations, a body it can't
+    read, and the refused writes). These rows hold the wiring: the two kinds,
+    the value and annotation steps on every view, the refusal of any other kind, the hooks
+    in the handler (before the response cache), the write refusal in the
+    policy, and the switch the operator always sets.
+    """
+
+    def test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads(self) -> None:
+        source = h.text("k8s_api_proxy_nodemetadata_go")
+        self.assertIn('kccContainerGroup     = "container.cnrm.cloud.google.com"', source)
+        self.assertIn('kccClustersResource   = "containerclusters"', source)
+        self.assertIn('kccNodePoolsResource  = "containernodepools"', source)
+        self.assertIn('redactedNodeMetadataValue          = "[REDACTED]"', source)
+        self.assertIn(
+            "return info.IsResourceRequest && info.APIGroup == kccContainerGroup &&\n"
+            "\t\t(info.Resource == kccClustersResource || info.Resource == kccNodePoolsResource)\n",
+            h.go_function_body(source, "isKCCNodeMetadataResource"),
+        )
+        self.assertIn('kccAnnotationPrefix   = "cnrm.cloud.google.com/"', source)
+        redact = h.go_function_body(source, "redactKCCObject")
+        self.assertIn("redacted := redactAnnotations(obj)\n", redact)
+        self.assertRegex(redact, r"\t+for key := range metadata \{\n\t+metadata\[key\] = redactedNodeMetadataValue\n")
+        self.assertIn(
+            "\tfor key := range annotations {\n"
+            "\t\tif !strings.HasPrefix(key, kccAnnotationPrefix) {\n"
+            "\t\t\tannotations[key] = redactedNodeMetadataValue\n",
+            h.go_function_body(source, "redactAnnotations"),
+        )
+        # A metadata-only view of these kinds takes the same steps.
+        self.assertRegex(
+            h.go_function_body(source, "redactNodeMetadataObject"),
+            r"kind == asPartial:\n\t\treturn redactKCCObject\(obj\)\n"
+            r"[^\n]*kind == asPartialList:\n\t\treturn eachItem\(obj, redactKCCObject\)\n",
+        )
+        self.assertRegex(
+            h.go_function_body(source, "redactNodeMetadataObject"),
+            r"\tdefault:\n\t\treturn fmt\.Errorf\(",
+        )
+
+        handler = h.text("k8s_api_proxy_handler_go")
+        self.assertRegex(
+            handler,
+            r"\tif h\.policy\.RedactSecrets && isKCCNodeMetadataResource\(info\) \{\n"
+            r"\t\tctx = context\.WithValue\(ctx, nodeMetadataRedactionKey\{\}, rewriteNodeMetadataRequest\(out\.Header, info\)\)\n",
+        )
+        # In the upstream round trip, so the response cache stores the redacted body.
+        start = handler.index("baseRoundTrip := func(")
+        end = handler.index("\n\t}\n", start)
+        self.assertRegex(
+            handler[start:end],
+            r"nodeMetadataRedactionKey\{\}\)\.\(\*nodeMetadataRedaction\); ok && resp != nil \{\n"
+            r"\t\t\tredactNodeMetadataResponse\(resp, plan,",
+        )
+
+        self.assertIn('redactSecretsEnv  = "KUBE_PROXY_REDACT_SECRETS"', h.text("k8s_api_proxy_server_go"))
+        self.assertIn('{Name: "KUBE_PROXY_REDACT_SECRETS", Value: "true"},', h.text("kube_proxy_manifests_go"))
+        for fixture, documents in h.golden_documents().items():
+            proxies = [
+                d for d in h.objects_of_kind(documents, "Deployment") if d["metadata"]["name"].endswith("-kube-proxy")
+            ]
+            self.assertEqual(1, len(proxies), fixture)
+            values = [
+                env.get("value")
+                for container in h.containers_of(proxies[0])
+                for env in container.get("env") or []
+                if env["name"] == "KUBE_PROXY_REDACT_SECRETS"
+            ]
+            self.assertEqual(["true"], values, fixture)
+
+    def test_A3_kube_proxy_refuses_writes_to_config_connector_clusters_and_node_pools(self) -> None:
+        # A write answers with the stored object, and a JSON patch can copy a
+        # node metadata value into a field the redaction keeps.
+        self.assertRegex(
+            h.go_function_body(h.text("k8s_api_proxy_policy_go"), "Evaluate"),
+            r"\tif p\.RedactSecrets && isKCCNodeMetadataResource\(info\) && "
+            r"\(info\.Verb == verbUpdate \|\| info\.Verb == verbPatch\) \{\n"
+            r"\t\treturn forbidden\(ReasonNodeMetadataWriteBlocked,",
+        )
+
+
 class A2EffectiveAuthorityIsAnIntersection(unittest.TestCase):
     """A2: bucket 3 for the mechanism, bucket 2 for the outcome.
 
