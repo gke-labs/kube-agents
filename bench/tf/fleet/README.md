@@ -221,7 +221,7 @@ request that retires the role: remove it from `fixtures.json` and `docs/designs/
 delete its resources from `defects-a.tf` with a `reconcile-allow.json` entry per address (the
 reconciler refuses a delete it does not list), record the after-state against the entry in
 `docs/designs/upgrade-failure-reproductions.md` and move its catalogue row back to _designed_, and
-park the cases that name the role in the same change: remove their lines from `hack/eval/nightly-cases.txt` and recount its budget paragraph, add their names to `PARKED_AFTER_THE_MOVE` in `scripts/test_eval_rosters.py`, and add each to `FIXTURE_NOT_READY` in `scripts/validate_bench_cases.py` with the retirement issue (a case of the Validated Capabilities suite has no nightly line: it drops its `suite:` line instead).
+park the cases that name the role in the same change: remove their lines from `hack/eval/nightly-cases.txt`, add their names to `PARKED_AFTER_THE_MOVE` in `scripts/test_eval_rosters.py`, and add each to `FIXTURE_NOT_READY` in `scripts/validate_bench_cases.py` with the retirement issue (a case of the Validated Capabilities suite has no nightly line: it drops its `suite:` line instead).
 
 ## Activation timeline
 
@@ -735,8 +735,9 @@ finding the background table does not carry and the hold's end clears), 3.2 `poo
 not flag), the `NO_MINOR_UPGRADES` exclusion is the scope its 3.8 explicitly
 does not flag, and pools run default auto-upgrade/auto-repair on COS_CONTAINERD.
 Two upgrade-audit findings are planted by design on `seeded-b`: 3.11 `upgrade-blocked`, joined
-from the `pinned-batch-runner` budget above, the `drain-timeout-<prefix>-b` backend service's
-`lb-connection-draining` block, and the version lag; and 3.13
+from the `surge-capacity` block on `no-surge-pool`, the `drain-timeout-<prefix>-b` backend
+service's `lb-connection-draining` block, the `pinned-batch-runner` budget above, and the version
+lag; and 3.13
 `upgrade-system-crd-webhook-block` from `seeded-crd-gate` (`readiness-crd-webhook`) whenever
 `seeded-b` runs or targets GKE 1.35+; the defects table names the cases that assert on them.
 

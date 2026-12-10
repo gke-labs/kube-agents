@@ -1029,9 +1029,9 @@ either, although the rule's catalogue entry lists it and could ground one, as th
 records; the row 1 test registered since carries it. And a test that names the planted example's cluster on its checks records a broken environment rather
 than a wrong answer when that cluster is missing, whether or not it carries the object check; one that
 names none, as the first registered test does, fails as a wrong answer. For the
-protection rule a second audit is to be tested as well: the morning reliability audit is the one that
-files the rule today, and the Monday upgrade audit, which has no budget check yet, is to gain one; once
-it exists, the issue it files must name the cluster whose upgrade would not complete.
+protection rule a second audit is tested as well: the morning reliability audit files the rule, and
+the Monday upgrade audit's check 3.11 (`upgrade-blocked`) names it in the finding it files against
+the cluster whose upgrade would not complete; row 1's third test grades that finding.
 
 **Where the examples stand.** The fixture column says _exists_ for an example on the fleet
 today and _designed_ for one specified here and built next. The table is the plan the tests follow, not a
@@ -1066,7 +1066,10 @@ and the Monday upgrade audit is the security-patch orchestrator.
 No scheduled audit files the planted example of any entry below as the upgrade failure the entry
 describes, except when the readiness report runs without a request: on a report day under the
 daily `upgrade-readiness-watch`, and every Saturday under `upgrade-readiness-weekly-review`, whose
-rules grade every entry but 3, entries 21 to 26 included, and register them on the findings queue. Some of these examples are read by an audit for a reason of its own, as a pool at its
+rules grade every entry but 3, entries 21 to 26 included, and register them on the findings queue;
+and every Monday under the upgrade audit's check 3.11 (`upgrade-blocked`), which runs the report on
+each cluster behind on its version and names each rule's blocker in the finding it files. Some of
+these examples are read by an audit for a reason of its own, as a pool at its
 autoscaling ceiling, a scale-down blocker, a security finding, or the other half of the entry's
 signal, and the entry's "Read today" line says which. The assistant can still find each one when
 asked, from what it can read in the cluster and what it knows, or, where the entry's line names
