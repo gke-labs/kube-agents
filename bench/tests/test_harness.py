@@ -5422,6 +5422,8 @@ def test_an_infra_status_turn_purges_the_cards_its_worker_fanned_out(
     stub_agent.fail_on_status = 502
     stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
     _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    # The give-up paths archive an outstanding root first; what is purged is the point here.
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: None)
     calls: list[tuple[list[str], list[str]]] = []
     monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
 
@@ -5442,6 +5444,8 @@ def test_a_transport_exhausted_run_purges_the_cards_its_worker_fanned_out(
     stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
     stub_agent.fail_on_status = 429
     _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    # The give-up paths archive an outstanding root first; what is purged is the point here.
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: None)
     calls: list[tuple[list[str], list[str]]] = []
     monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
 
@@ -5449,6 +5453,42 @@ def test_a_transport_exhausted_run_purges_the_cards_its_worker_fanned_out(
 
     assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
     assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
+@pytest.mark.parametrize("give_up", ["infra_status_turn", "transport_exhausted"])
+def test_a_root_still_running_is_archived_before_a_give_up_purge(
+    give_up: str,
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A still-running root is kept by the purge, and could file a child no purge knows about
+    (the #1730 leak): both status-turn give-up paths archive it before purging."""
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("running")]
+    if give_up == "infra_status_turn":
+        stub_agent.fail_on = frozenset({2})
+        stub_agent.fail_on_status = 502
+        stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    else:
+        stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+        stub_agent.fail_on_status = 429
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": _TASK_ID, "status": "running", "fanned_out": ["t_cluster_kid"], "children": ["t_cluster_kid"]},
+            {"task": "t_cluster_kid", "status": "done", "fanned_out": [], "children": []},
+        ]},
+    ))
+    order: list[str] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: order.append(f"archive {list(ids)}"))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: order.append(f"purge {list(ids)} {list(fanned)}"))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert order[0] == f"archive {[_TASK_ID]}", order
+    assert order[-1] == f"purge {[_TASK_ID]} ['t_cluster_kid']", order
 
 
 def test_an_infra_status_turn_floors_its_purge_too(
