@@ -34,11 +34,13 @@ var (
 // skillBaseDirPrefix), rather than reading it, and the cluster persona's
 // scripts are written that way.
 //
+// Each error names the rendered file and its line there, a few lines below
+// the source's where the rendering adds a header.
+//
 // The rule is the one #9030 adds for the fleet-audit persona
 // (TestTheFleetAuditPersonasFileReferencesResolveOnTheWorker); the two are
 // meant to become one shared test once both are on main.
 func assertPersonaFileReferencesResolve(t *testing.T, dir string) {
-	t.Helper()
 	p := load(t, dir)
 	out := renderShipped(t, p)
 	rendered := map[string]bool{}
@@ -72,11 +74,11 @@ func assertPersonaFileReferencesResolve(t *testing.T, dir string) {
 				if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "#") {
 					continue
 				}
-				t.Errorf("%s:%d: relative link %q: the worker's directory isn't the skill's, so name the file for load_skill_resource or by its path under %s", f.Path, i+1, target, personaRenderedDir)
+				t.Errorf("rendered %s:%d: relative link %q: the worker's directory isn't the skill's, so name the file for load_skill_resource or by its path under %s", f.Path, i+1, target, personaRenderedDir)
 			}
 			for _, ref := range fileRefRenderedPath.FindAllString(line, -1) {
 				if !rendered[strings.TrimPrefix(ref, personaRenderedDir+"/")] {
-					t.Errorf("%s:%d: %s names no file the rendering writes", f.Path, i+1, ref)
+					t.Errorf("rendered %s:%d: %s names no file the rendering writes", f.Path, i+1, ref)
 				}
 			}
 			for _, file := range own {
@@ -88,7 +90,7 @@ func assertPersonaFileReferencesResolve(t *testing.T, dir string) {
 						continue
 					}
 					if !fileRefSkillResource.MatchString(file) || !strings.Contains(line, "load_skill_resource") {
-						t.Errorf("%s:%d: `%s` is a path within the skill, which read_file resolves against the worker's directory: name it by its path under %s, or, for a file under references/, assets/ or scripts/, for load_skill_resource on the same line", f.Path, i+1, file, personaRenderedDir)
+						t.Errorf("rendered %s:%d: `%s` is a path within the skill, which read_file resolves against the worker's directory: name it by its path under %s, or, for a file under references/, assets/ or scripts/, for load_skill_resource on the same line", f.Path, i+1, file, personaRenderedDir)
 					}
 				}
 			}

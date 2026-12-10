@@ -317,15 +317,15 @@ var (
 			{"block the card as `needs_input`", "stop and report", 1},
 			{noGetCredentialsScanRule, "", 1},
 			// Named for load_skill_resource, as reportingRef is (#9029).
-			{"[`references/reporting.md`](references/reporting.md)", "the skill's reporting reference (`load_skill_resource` with `resource_path` `references/reporting.md`)", 2},
+			{"[`references/reporting.md`](references/reporting.md)", "the skill's reporting reference (`load_skill_resource` with `skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`)", 2},
 		},
 		"workload-triage-scan/references/reporting.md": {
 			{" Read it with `skill_view(name=\"workload-triage-scan\", file_path=\"references/reporting.md\")`.", "", 1},
 		},
 		"gke-workload-scaling": {
 			// Named for load_skill_resource, as reportingRef is (#9029).
-			{"[assets/hpa-example.yaml](assets/hpa-example.yaml)", "`assets/hpa-example.yaml` (load it with `load_skill_resource`)", 1},
-			{"[assets/vpa-example.yaml](assets/vpa-example.yaml)", "`assets/vpa-example.yaml` (load it with `load_skill_resource`)", 1},
+			{"[assets/hpa-example.yaml](assets/hpa-example.yaml)", "`assets/hpa-example.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-scaling`)", 1},
+			{"[assets/vpa-example.yaml](assets/vpa-example.yaml)", "`assets/vpa-example.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-scaling`)", 1},
 		},
 		"gke-workload-security": {
 			{"/opt/data/scripts/audit_cluster.sh", "bash scripts/audit_cluster.sh", 1},
@@ -334,8 +334,8 @@ var (
 			// as an import, a rule since dropped (#8198); the persona keeps it.
 			{"<gsa-name>@<project-id>", "GSA_NAME@PROJECT_ID", 2},
 			// Named for load_skill_resource, as reportingRef is (#9029).
-			{"[assets/default-deny-netpol.yaml](assets/default-deny-netpol.yaml)", "`assets/default-deny-netpol.yaml` (load it with `load_skill_resource`)", 1},
-			{"`assets/workload-identity-pod.yaml`.", "`assets/workload-identity-pod.yaml` (load it with `load_skill_resource`).", 1},
+			{"[assets/default-deny-netpol.yaml](assets/default-deny-netpol.yaml)", "`assets/default-deny-netpol.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-security`)", 1},
+			{"`assets/workload-identity-pod.yaml`.", "`assets/workload-identity-pod.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-security`).", 1},
 		},
 	}
 	// A profile worker reads a relative path against its own directory, not

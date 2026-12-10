@@ -1,4 +1,4 @@
-e440cdb82e59b41f3e3c9d69503a6490cc8ea021f054a20d38ea470c375dfb29  ./README.md
+377ffbc6f0043db207451888c14295fefbc24e3ff16858fe142b5a17fc3359cf  ./README.md
 445329de2cc6d6a0ef315a3f53adb58044adae19bd0eca1224dac0d33b0b0ba7  ./instructions.md
 f54367e57dcf160497961eb2595ac4243af552f5e2446f4c150b8a092ceff634  ./mcp.yaml
 2ef945ed14c5b5287be9ed8a783460584d14c13ade4e6843f0254a3e1559602d  ./persona.yaml
@@ -8,10 +8,10 @@ fee36a13d34c4c7744a29947aee0edd3e790ff2b4a2e6a839bda9dd2cd6e5ae4  ./skills/gke-o
 b9f47dde93de1fc68f0311c9f3fb94b8cc3a4a7f79cc69aa529d070f47103293  ./skills/gke-stall-detection/SKILL.md
 55a2122943e9d9de2e4f7ed468da0930d6f3f59a9c25207abfc042db991daac9  ./skills/gke-stall-detection/scripts/stall_report.py
 597bbc7ed1a97e69f3b1d92fd264a5eb6f02a2bb337a414c94bb747a71322789  ./skills/gke-storage/SKILL.md
-b249ab536aed030437cd139f83dfe9cc3172e4284d942e65a14ffd9527618e71  ./skills/gke-workload-scaling/SKILL.md
+b1a36df4a393186f157f340a5b52d3d5d1a082f49d0b31abc5de7b0114577720  ./skills/gke-workload-scaling/SKILL.md
 3d34287518a4fd9aa257fea48abd572b88462dbc3b324ee188877c81778618f4  ./skills/gke-workload-scaling/assets/hpa-example.yaml
 891d07769d497c25edf37af2bf8f675475df936501abb6840d8fc28e2af3a079  ./skills/gke-workload-scaling/assets/vpa-example.yaml
-ae9e9ae974e8394839de392d6a19f6787f8563cc62919a526e1b76c3ea105742  ./skills/gke-workload-security/SKILL.md
+1f564ec16059f3b244cf4ac152611d187669620dc46a3565c54e03068eb14f62  ./skills/gke-workload-security/SKILL.md
 377070f31145a9a8c60d722f6341315b08b6ebca705de2ce5359221b9794aad0  ./skills/gke-workload-security/assets/default-deny-netpol.yaml
 a4894f438f56f48ea03d2ffebcb04028bd13d7cdcb7e5f02047cc90dfb35a3ab  ./skills/gke-workload-security/assets/workload-identity-pod.yaml
 ee3a9a02dc9773a7aa27998ed55e5b464b5e0dc6731ea17e3a253bfed46bdbfb  ./skills/gke-workload-security/scripts/audit_cluster.sh
@@ -22,6 +22,6 @@ c7f9396fef5a415aa345e4e164be8d7472124e32af34b44b4c7d6429a94880d8  ./skills/pod-p
 3882edc0a51f2363da7dd95bf5514696bd0ebc21a28adc2dd1e5d13617cdc82f  ./skills/service-connectivity/SKILL.md
 88f2151c4a221f4c6b06d69a31dba2de82bd6a9cdb7a5544cc16c93de602beb4  ./skills/version-control/SKILL.md
 98a9fff845b5885d3f600c9a7252695ac70600bdaee47b439a71fe1cf4bf47cb  ./skills/version-control/scripts/vcs.py
-f0778f4299e91da1b0d92d4c90f85d6ae80ac5654f9bf8531e8c3f8b7a0a1a55  ./skills/workload-triage-scan/SKILL.md
+c397f91e68d0ad01dda2722b0ea08daa2184cc79dfc8c52105c1408d2e58baf2  ./skills/workload-triage-scan/SKILL.md
 7df4645f87e111b88c9ae2054c552e6814951162a89a59226586a79f25a6dd9e  ./skills/workload-triage-scan/references/reporting.md
 e9ebd041c71dc7a1c225180b837cb3bcb9728e4752f6b1f4537f5c492917eccd  ./skills/workload-triage-scan/scripts/workload_triage.py

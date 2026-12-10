@@ -27,7 +27,7 @@ Automatically scale the number of pods based on observed CPU utilization, memory
 - Containers clearly define resource requests/limits.
 
 **Manifest:**
-Propose an `autoscaling/v2` `HorizontalPodAutoscaler` whose `scaleTargetRef` names the Deployment, with `minReplicas`, `maxReplicas` and a `Resource` metric target (for example, CPU at 50% average utilization). A complete example is in `assets/hpa-example.yaml` (load it with `load_skill_resource`).
+Propose an `autoscaling/v2` `HorizontalPodAutoscaler` whose `scaleTargetRef` names the Deployment, with `minReplicas`, `maxReplicas` and a `Resource` metric target (for example, CPU at 50% average utilization). A complete example is in `assets/hpa-example.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-scaling`).
 
 **Custom Metrics & External Metrics:**
 For GKE, the modern and recommended approach for scaling based on Cloud Monitoring metrics (e.g., Pub/Sub queue length) is to use the **External** metric type, which is natively supported by the GKE control plane without requiring the Custom Metrics Adapter. For application-specific metrics exposed via Prometheus, you can use **Google Cloud Managed Service for Prometheus** or the Prometheus Adapter.
@@ -53,7 +53,7 @@ Propose turning on vertical Pod autoscaling for the cluster (Config Connector `C
 - `InPlaceOrRecreate`: Attempts to update Pod resources without recreating the Pod. If in-place update is not possible, it reverts to `Auto` mode (requires GKE 1.34+).
 
 **Example:**
-Propose an `autoscaling.k8s.io/v1` `VerticalPodAutoscaler` whose `targetRef` names the Deployment, with an `updatePolicy.updateMode` from the list above and, if needed, `minAllowed`/`maxAllowed` bounds per container. A complete example is in `assets/vpa-example.yaml` (load it with `load_skill_resource`).
+Propose an `autoscaling.k8s.io/v1` `VerticalPodAutoscaler` whose `targetRef` names the Deployment, with an `updatePolicy.updateMode` from the list above and, if needed, `minAllowed`/`maxAllowed` bounds per container. A complete example is in `assets/vpa-example.yaml` (load it with `load_skill_resource`, `skill_name` `gke-workload-scaling`).
 
 ### 4. Cluster Autoscaler
 
