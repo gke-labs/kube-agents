@@ -573,12 +573,6 @@ func (d *Dispatcher) syncBindings(ctx context.Context) {
 			}
 		}
 	}
-	// The counter's series exist at zero for each durable the config lists,
-	// so a rule's increase() sees a series' first end (metrics.go, seed).
-	// The registry has its own lock and never takes d.mu.
-	for name, dur := range durables {
-		d.metrics.seed(want[name], dur.Tier, dur.Kind)
-	}
 	now := d.now()
 	var start []int
 	for slot, rs := range d.regrants {
@@ -587,6 +581,12 @@ func (d *Dispatcher) syncBindings(ctx context.Context) {
 		}
 	}
 	d.mu.Unlock()
+	// The counter's series exist at zero for each durable the config lists
+	// (metrics.go, seed). want and durables are this call's own, and the
+	// registry has its own lock, so this runs off d.mu.
+	for name, dur := range durables {
+		d.metrics.seed(want[name], dur.Tier, dur.Kind)
+	}
 	for _, slot := range start {
 		rs := d.regrants[slot]
 		if !rs.regranting.CompareAndSwap(false, true) {

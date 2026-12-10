@@ -232,6 +232,10 @@ class HealthRulesRenderTest(unittest.TestCase):
         failed = {v for v in ends.values() if re.fullmatch("failed_.*", v)}
         self.assertEqual({"failed_deadline", "failed_lease", "failed_no_worker", "failed_other"}, failed)
         self.assertEqual({"finished", "canceled", "rejected"}, set(ends.values()) - failed)
+        # The dispatcher seeds every end at zero from metricsEnds; an End* left
+        # out of it would not be seeded, and its first end would be missed.
+        seeded = re.search(r"var metricsEnds = \[\]string\{([^}]*)\}", go).group(1)
+        self.assertEqual(set(ends), {n.strip() for n in seeded.split(",")}, "metricsEnds does not list every End* constant")
         docs = _render(
             *_ON,
             "--set-json", "platformAgent.healthRules.thresholds.profileTasksFailedRatio=0.35",

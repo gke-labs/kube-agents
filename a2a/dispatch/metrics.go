@@ -113,9 +113,11 @@ func (m *Metrics) taskEnded(profile, tier, kind, end string, ran time.Duration, 
 
 // seed creates the counter's series for every end of one profile, tier and
 // kind at zero. A series that first appears at 1 has no earlier sample, so
-// increase() over it misses that first end; the dispatcher runs as one pod,
-// and every restart starts every series again. Durations are not seeded: the
-// health rule reads the counter only.
+// increase() over it misses that first end; a series scraped at zero first
+// does not. The dispatcher runs as one pod, and a new pod starts every series
+// again, so ends between its start and its first scrape can still be missed.
+// That is 14 series per profile and tier. Durations are not seeded: the health
+// rule reads the counter only.
 func (m *Metrics) seed(profile, tier, kind string) {
 	if m == nil || !slices.Contains(metricsKinds, kind) {
 		return
