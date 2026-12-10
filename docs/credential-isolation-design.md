@@ -263,7 +263,7 @@ after it opened whatever the peer sends (the credentialed handler shares the
 process, so a peer that reaches the port cannot spend its threads), and is
 the one port the broker's NetworkPolicy opens to the `gke-gmp-system`
 namespace, where the managed-Prometheus collector runs, and to the operator's own
-pods, which read the counters into the `PlatformAgent`'s `status.usage` and `status.sizing` and coordinate broker handoffs
+pods, which read the counters into the `PlatformAgent`'s `status.usage` and `status.sizing`, coordinate broker handoffs, and read each broker and exec-tier replica's loaded profile identity map (`kubeagents_credential_proxy_profile_gate_info`)
 ([usage counters](designs/usage-counters-producer.md)); no other peer reaches it by selector, and the site's security reference states the one residual above one replica, a shape the operator does not render today.
 Envoy authenticates
 every caller that is not asking for `/healthz`: the caller presents an
