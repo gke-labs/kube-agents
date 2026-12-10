@@ -1883,7 +1883,7 @@ set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
-prompt task on it (a chat turn, a delegation, a schedule's prompt run).
+prompt task on it (a chat turn, a model child, a schedule's prompt run).
 Enabling it needs this chart's `AgentProfile` CRD. `helm upgrade` doesn't apply
 `crds/`, so on an install whose CRD predates `scriptsOnly`, `helm upgrade` and
 `helm install` fail at render until you apply them (`upgrade.sh` does).
