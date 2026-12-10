@@ -526,6 +526,13 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 				}
 				var sb strings.Builder
 				writeTask(&sb, ref, task)
+				// A task still waiting shows what the gateway's status
+				// line says about it (#9081), which no event carries.
+				if convs != nil && (task == nil || !task.Final) {
+					if line, _, _ := convs.events.taskStatusAnywhere(ref.TaskID); line != "" && waitingLine(line) {
+						sb.WriteString("\n" + statusLineLabel + line + "\n")
+					}
+				}
 				return sb.String(), nil
 			case actionStop:
 				token, byToken, err := convs.ResolveCall(a.Conversation, a.ConversationToken)
