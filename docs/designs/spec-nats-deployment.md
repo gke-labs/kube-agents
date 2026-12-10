@@ -529,12 +529,12 @@ Eight KV buckets ride the same JetStream deployment:
   verbs, and neither returns an entry. Nothing deletes an entry, so the bucket has a max age
   (#8910): the operator's bound on the longest an entry can still be resolved, at least 7
   days, longer when a profile's queue timeout needs it (`a2aCapBucketAge`). The bound is
-  in the provision Job's spec, so a change in it re-runs the Job. The provision Job creates the bucket with it and doesn't edit an existing one. The
-  verifier raises an existing bucket's age to the bound at start, sending the config it read
-  with only the age changed (#8958). It holds the one `$JS.API.STREAM.UPDATE.KV_cap` grant on the bus for that: an
-  update can change any of the bucket's config, so it goes to the principal that already
-  reads every entry. The verifier refuses to serve a bucket that lost a fixed limit (those
-  below, plus no republish, source or mirror). The Job also checks the bucket's fixed
+  in the provision Job's spec, so a change in it re-runs the Job. The provision Job creates the bucket with it and doesn't edit an existing one. When the
+  bus poll reads an existing bucket's age under the bound, the operator raises it with a
+  one-shot Job (#8958). The Job runs as its own per-run principal, holding only
+  `$JS.API.STREAM.INFO.KV_cap`, `$JS.API.STREAM.UPDATE.KV_cap` and its own inbox, and the
+  identity expires with the run. It changes only the max age, never lowers it, and reads it
+  back. The operator removes its ServiceAccount, Job and identity when the run ends. The Job also checks the bucket's fixed
   limits on every run (the deny on deletes, discard=new, its subject, one value per key, a
   byte limit not below the render's) and fails if one is gone. The `A2ACapBucketHealthy`
   condition turns False at 80% full; at 100% new mints are refused. That asymmetry is

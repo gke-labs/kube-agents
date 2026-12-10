@@ -102,7 +102,6 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	a2aGateway := buildA2AGatewayDeployment(agent)
 	a2aCallout := buildA2ACalloutDeployment(agent, "", 1)
 	a2aVerifier := buildA2AVerifierDeployment(agent)
-	a2aVerifierAged := buildA2AVerifierDeploymentWithCapAge(agent, 10*24*time.Hour)
 	a2aDispatcher := buildA2ADispatcherDeployment(agent)
 	poolProfile := testAgentProfile(agent.Namespace, "auditor")
 	profilePool := buildProfilePool(agent, &poolProfile, agentv1alpha1.AgentProfileTierRead, "agentprofile-auditor-read", false)
@@ -117,6 +116,7 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 	provision := buildA2AProvisionJob(agent)
 	provisionThird := a2aProvisionJobForm(agent, true, a2aCapBucketMinAge)
 	kvCompact := buildA2ASessionStateCompactJob(agent, time.Time{})
+	capRaise := buildCapRaiseJob(agent, capRaiseAttempt{RunID: "20261210-120000", TargetSeconds: 604800})
 	// The bus migration's pin and unpin Jobs share one builder, its
 	// snapshot, restore and rollback pods another, and its hashing pod a
 	// third; none mounts the agent's claim.
@@ -137,7 +137,6 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 		{"buildA2AGatewayDeployment", a2aGateway.Name, a2aGateway.Spec.Template.Spec},
 		{"buildA2ACalloutDeployment", a2aCallout.Name, a2aCallout.Spec.Template.Spec},
 		{"buildA2AVerifierDeployment", a2aVerifier.Name, a2aVerifier.Spec.Template.Spec},
-		{"buildA2AVerifierDeploymentWithCapAge", a2aVerifierAged.Name, a2aVerifierAged.Spec.Template.Spec},
 		{"buildA2ADispatcherDeployment", a2aDispatcher.Name, a2aDispatcher.Spec.Template.Spec},
 		{"buildProfilePool", profilePool.Name, profilePool.Spec.Template.Spec},
 		{"buildA2AMCPDeployment", a2aMCP.Name, a2aMCP.Spec.Template.Spec},
@@ -146,6 +145,7 @@ func renderEveryWorkloadPod(agent *agentv1alpha1.PlatformAgent) []renderedPodTem
 		{"buildA2AProvisionJob", provision.Name, provision.Spec.Template.Spec},
 		{"a2aProvisionJobForm", provisionThird.Name, provisionThird.Spec.Template.Spec},
 		{"buildA2ASessionStateCompactJob", kvCompact.Name, kvCompact.Spec.Template.Spec},
+		{"buildCapRaiseJob", capRaise.Name, capRaise.Spec.Template.Spec},
 		{"buildBusMigrationJob", busPin.Name, busPin.Spec.Template.Spec},
 		{"buildBusStreamPod", busRestore.Name, busRestore.Spec},
 		{"buildBusHashPod", busHash.Name, busHash.Spec},

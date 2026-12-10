@@ -100,11 +100,11 @@ func TestTheCapBucketCondition(t *testing.T) {
 		{"raised past the floor", 1, 100 * mib, 8*day + 7*time.Hour, 8*day + 7*time.Hour, "long", metav1.ConditionTrue, capBucketReasonHealthy,
 			[]string{"under 10%", "after 8d 7h0m0s, past the 7-day floor for AgentProfile long's queue timeout"}, []string{"bound"}},
 		{"a bucket with no age", 1, 100 * mib, 0, 7 * day, "", metav1.ConditionTrue, capBucketReasonHealthy,
-			[]string{"never age out", "no max age yet", "capability verifier raises it to the operator's bound, 7d, the 7-day floor, at start"}, []string{"age out after", "created"}},
+			[]string{"never age out", "no max age yet", "raises it to its bound, 7d, the 7-day floor, with a one-shot Job"}, []string{"age out after", "created"}},
 		{"a bucket with no age, near full", 90 * mib, 100 * mib, 0, 7 * day, "", metav1.ConditionFalse, capBucketReasonNearFull,
 			[]string{"never age out", "No entry expires while it has no max age", "nats stream edit KV_cap --max-bytes="}, []string{"wait for older entries to expire", "age out after"}},
 		{"a bucket under a longer bound, not yet raised", 1, 100 * mib, 7 * day, 8*day + 7*time.Hour, "long", metav1.ConditionTrue, capBucketReasonHealthy,
-			[]string{"after 7d, the bucket's max age", "bound for its age is 8d 7h0m0s, past the 7-day floor for AgentProfile long's queue timeout", "verifier raises a shorter age to it"}, []string{"created with"}},
+			[]string{"after 7d, the bucket's max age", "bound for its age is 8d 7h0m0s, past the 7-day floor for AgentProfile long's queue timeout", "raises a shorter age to it"}, []string{"created with"}},
 		{"a bucket over a bound that fell", 1, 100 * mib, 10 * day, 7 * day, "", metav1.ConditionTrue, capBucketReasonHealthy,
 			[]string{"after 10d, the bucket's max age", "bound for its age is 7d, the 7-day floor", "nothing lowers a longer one"}, []string{"created with"}},
 	} {

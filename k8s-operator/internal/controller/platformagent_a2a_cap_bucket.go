@@ -45,8 +45,9 @@ import (
 //
 // The bound is the longest of those plus an hour, and never below the floor.
 // The provision Job creates the bucket with it, and edits no existing bucket.
-// The capability verifier raises an existing bucket's age to it at start, and
-// never lowers it (a2a/cmd/verifier capbucket.go).
+// When the bus poll reads an existing bucket's age under it, the operator
+// raises the age with a one-shot Job (platformagent_a2a_cap_raise.go), and
+// nothing lowers it.
 
 // a2aCapBucketAgeMargin is what the bound adds to the longest use.
 const a2aCapBucketAgeMargin = time.Hour
@@ -115,10 +116,9 @@ const (
 //
 // The max_age comes from the bus's stream report (/jsz), not from the bound.
 // The two differ for a while and can stay apart: a bucket created before the
-// bound existed has none until the verifier raises it at start, a raise the
-// verifier couldn't make leaves it under the bound until a retry does, and a
-// bound that falls leaves the bucket at the longer age, since nothing lowers
-// it.
+// bound existed has none until the raise Job sets it, a raise that failed
+// leaves it under the bound until a later run, and a bound that falls leaves
+// the bucket at the longer age, since nothing lowers it.
 func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1alpha1.PlatformAgent, readings []busServerReading) error {
 	held, limit, ok := capBucketFill(readings)
 	if !ok {
@@ -136,6 +136,14 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 	bound, driver, err := p.r.a2aCapBucketAgeFor(ctx, agent)
 	if err != nil {
 		return err
+	}
+	// A bucket with no age, or a shorter one than the bound, gets a raise
+	// run (platformagent_a2a_cap_raise.go). Best effort: the condition is
+	// written either way, and the next poll tries again.
+	if bucket.MaxAge < bound {
+		if err := p.r.openCapRaise(ctx, agent, bound, p.now()); err != nil {
+			logf.FromContext(ctx).Error(err, "could not open the cap bucket's age raise; the next poll tries again", "agent", agent.Name)
+		}
 	}
 	return p.setCondition(ctx, agent, capBucketCondition(held, limit, bucket.MaxAge, bound, driver))
 }
@@ -188,13 +196,13 @@ func capBucketAges(age, bound time.Duration, driver string) string {
 	}
 	switch {
 	case age <= 0:
-		return fmt.Sprintf("Its entries never age out: the bucket has no max age yet. The capability verifier raises it to the operator's bound, %s, at start.", boundText)
+		return fmt.Sprintf("Its entries never age out: the bucket has no max age yet. The operator raises it to its bound, %s, with a one-shot Job.", boundText)
 	case age == bound && driver == "":
 		return fmt.Sprintf("New entries age out after %s.", boundText)
 	case age == bound:
 		return fmt.Sprintf("New entries age out after %s; a longer age keeps more entries, which costs only the bucket's bytes.", boundText)
 	default:
-		return fmt.Sprintf("New entries age out after %s, the bucket's max age. The operator's bound for its age is %s: the capability verifier raises a shorter age to it, and nothing lowers a longer one.", capAgeText(age), boundText)
+		return fmt.Sprintf("New entries age out after %s, the bucket's max age. The operator's bound for its age is %s: the operator raises a shorter age to it with a one-shot Job, and nothing lowers a longer one.", capAgeText(age), boundText)
 	}
 }
 

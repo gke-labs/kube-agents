@@ -535,7 +535,7 @@ func TestTheIdentityMapShapeMatchesTheSchemaTheCalloutPodTemplatePins(t *testing
 		Durables: []a2aDispatchDurable{}, DrainingUntil: time.Date(2026, 11, 6, 12, 45, 0, 0, time.UTC)}}
 	// And a profile the hold keeps out of the dispatcher, for held.
 	newcomer := testAgentProfile(agent.Namespace, "newcomer")
-	cms, _, err := buildA2AAuthMapConfigMapsHeld(agent, []agentv1alpha1.AgentProfile{auditor, newcomer}, []agentv1alpha1.AgentProfile{auditor}, draining)
+	cms, _, err := buildA2AAuthMapConfigMapsHeld(agent, []agentv1alpha1.AgentProfile{auditor, newcomer}, []agentv1alpha1.AgentProfile{auditor}, draining, nil)
 	if err != nil || len(cms) != 1 {
 		t.Fatalf("rendering the auth map: %d shards, %v", len(cms), err)
 	}
