@@ -1471,7 +1471,7 @@ func pageSnippet(t *testing.T, start, end string) string {
 func TestPageSkillPillsNeedAKnownSkill(t *testing.T) {
 	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
 const skillUsage = new Map([["custom-skill", {}]]);
-` + pageJS(t, "escapeHtml", "skillInfo", "renderInline") + `
+` + pageJS(t, "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
 const pills = s => (renderInline(s).match(/class="skill-pill/g) || []).length;
 console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name first"), pills("use $gke-cost-analysis now"), pills("ran $custom-skill")]));`
 	if got, want := runPageJS(t, script), "[0,0,1,1]"; got != want {
@@ -1486,7 +1486,7 @@ console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name firs
 func TestPageRendersMarkdownLinksInsideAndOutsideBold(t *testing.T) {
 	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
 const skillUsage = new Map();
-` + pageJS(t, "escapeHtml", "skillInfo", "renderInline") + `
+` + pageJS(t, "escapeHtml", "skillInfo", "linkLabelMisnamesHost", "renderInline") + `
 const cases = {
   boldLink: "**No pods in ` + "`kube-system`" + ` on [seeded-a](https://console.cloud.google.com/k/seeded-a?project=p&x=1) restarted.**",
   plainLink: "see [seeded-a](https://example.com/a) now",
@@ -1502,6 +1502,11 @@ const cases = {
   codeInUrl: "[a](https://example.com/` + "`q`" + `)",
   codeInLabel: "[` + "`x`" + `](https://example.com/x)",
   pillInLabel: "[ask $gke-cost-analysis](https://example.com/x)",
+  boldInLabel: "[**seeded-a**](https://example.com/a)",
+  outerBracket: "[see [seeded-a](https://example.com/a)]",
+  parenURL: "[logs](https://console.cloud.google.com/logs/query;query=severity%3D(ERROR))",
+  misnamedHost: "[https://console.cloud.google.com/x](https://evil.example/y)",
+  sameHost: "[https://example.com/a](https://example.com/b)",
   forgedPlaceholder: "\u00000\u0000 and \u00010\u0001 and ` + "`c`" + ` and [d](https://example.com/d)",
 };
 const out = {};
@@ -1526,6 +1531,10 @@ console.log(JSON.stringify(out));`
 		"starsInLabel":      {"<strong>a " + anchor("https://example.com/c", "b**") + "</strong>"},
 		"codeInLabel":       {anchor("https://example.com/x", "<code>x</code>")},
 		"pillInLabel":       {anchor("https://example.com/x", "ask $gke-cost-analysis")},
+		"boldInLabel":       {anchor("https://example.com/a", "<strong>seeded-a</strong>")},
+		"outerBracket":      {"[see " + anchor("https://example.com/a", "seeded-a") + "]"},
+		"parenURL":          {anchor("https://console.cloud.google.com/logs/query;query=severity%3D(ERROR)", "logs") + "</p>"},
+		"sameHost":          {anchor("https://example.com/b", "https://example.com/a")},
 		"forgedPlaceholder": {"<p>0 and 0 and <code>c</code> and " + anchor("https://example.com/d", "d") + "</p>"},
 	} {
 		for _, w := range want {
@@ -1539,6 +1548,11 @@ console.log(JSON.stringify(out));`
 	}
 	if strings.Contains(got["quoteInUrl"], `onmouseover="`) {
 		t.Errorf("a quote in a link's URL left the href: %s", got["quoteInUrl"])
+	}
+	// A label naming another host than its target stays text, as the chat
+	// renderers leave it (chattext.LinkLabelMisnamesHost).
+	if strings.Contains(got["misnamedHost"], "<a ") {
+		t.Errorf("a label naming another host became a link: %s", got["misnamedHost"])
 	}
 	if strings.Contains(got["codeInUrl"], "<a ") {
 		t.Errorf("a link whose URL holds a code span became an anchor: %s", got["codeInUrl"])
