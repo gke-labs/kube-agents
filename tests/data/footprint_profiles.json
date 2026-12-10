@@ -6,15 +6,15 @@
       "autopilot": false,
       "requirements": {
         "chartSurgePods": 2,
-        "limitsCpu": 44250,
+        "limitsCpu": 43750,
         "limitsEphemeral": 27850178560,
-        "limitsMemory": 57747177472,
+        "limitsMemory": 57478742016,
         "maxSessions": 10,
         "persistentVolumeClaims": 7,
-        "pods": 34,
-        "requestsCpu": 6136,
+        "pods": 33,
+        "requestsCpu": 6036,
         "requestsEphemeral": 27850178560,
-        "requestsMemory": 19679674368,
+        "requestsMemory": 19545456640,
         "requestsStorage": 244813135872,
         "scopePublisherCountedBefore": false,
         "scopePublisherLimitsCpu": 500,
@@ -36,7 +36,7 @@
         "surgeRequestsEphemeral": 1342177280,
         "surgeRequestsMemory": 2147483648
       },
-      "sessionQuotaPods": 41
+      "sessionQuotaPods": 40
     },
     "autopilot": {
       "label": "GKE Autopilot",
@@ -44,15 +44,15 @@
       "autopilot": true,
       "requirements": {
         "chartSurgePods": 2,
-        "limitsCpu": 44250,
+        "limitsCpu": 43750,
         "limitsEphemeral": 27850178560,
-        "limitsMemory": 57747177472,
+        "limitsMemory": 57478742016,
         "maxSessions": 10,
         "persistentVolumeClaims": 7,
-        "pods": 34,
-        "requestsCpu": 8836,
+        "pods": 33,
+        "requestsCpu": 8736,
         "requestsEphemeral": 27850178560,
-        "requestsMemory": 23102226432,
+        "requestsMemory": 22968008704,
         "requestsStorage": 244813135872,
         "scopePublisherCountedBefore": false,
         "scopePublisherLimitsCpu": 500,
@@ -74,7 +74,7 @@
         "surgeRequestsEphemeral": 1342177280,
         "surgeRequestsMemory": 2147483648
       },
-      "sessionQuotaPods": 41
+      "sessionQuotaPods": 40
     },
     "one-server": {
       "label": "One NATS server, GKE Standard",
@@ -84,15 +84,15 @@
       "autopilot": false,
       "requirements": {
         "chartSurgePods": 2,
-        "limitsCpu": 41150,
+        "limitsCpu": 40650,
         "limitsEphemeral": 27581743104,
-        "limitsMemory": 55129931776,
+        "limitsMemory": 54861496320,
         "maxSessions": 10,
         "persistentVolumeClaims": 5,
-        "pods": 32,
-        "requestsCpu": 5516,
+        "pods": 31,
+        "requestsCpu": 5416,
         "requestsEphemeral": 27581743104,
-        "requestsMemory": 18371051520,
+        "requestsMemory": 18236833792,
         "requestsStorage": 158913789952,
         "scopePublisherCountedBefore": false,
         "scopePublisherLimitsCpu": 500,
@@ -114,7 +114,7 @@
         "surgeRequestsEphemeral": 1342177280,
         "surgeRequestsMemory": 2147483648
       },
-      "sessionQuotaPods": 39
+      "sessionQuotaPods": 38
     },
     "hindsight-minter": {
       "label": "Hindsight and the GitHub minter, GKE Standard",
@@ -125,15 +125,15 @@
       "autopilot": false,
       "requirements": {
         "chartSurgePods": 4,
-        "limitsCpu": 50250,
+        "limitsCpu": 49750,
         "limitsEphemeral": 29058138112,
-        "limitsMemory": 63652757504,
+        "limitsMemory": 63384322048,
         "maxSessions": 10,
         "persistentVolumeClaims": 8,
-        "pods": 38,
-        "requestsCpu": 6986,
+        "pods": 37,
+        "requestsCpu": 6886,
         "requestsEphemeral": 29058138112,
-        "requestsMemory": 22229811200,
+        "requestsMemory": 22095593472,
         "requestsStorage": 253403070464,
         "scopePublisherCountedBefore": false,
         "scopePublisherLimitsCpu": 500,
@@ -155,7 +155,7 @@
         "surgeRequestsEphemeral": 1342177280,
         "surgeRequestsMemory": 2147483648
       },
-      "sessionQuotaPods": 47
+      "sessionQuotaPods": 46
     },
     "installer-autopilot": {
       "label": "",
@@ -169,15 +169,15 @@
       "autopilot": true,
       "requirements": {
         "chartSurgePods": 5,
-        "limitsCpu": 49750,
+        "limitsCpu": 49250,
         "limitsEphemeral": 29058138112,
-        "limitsMemory": 61773709312,
+        "limitsMemory": 61505273856,
         "maxSessions": 10,
         "persistentVolumeClaims": 8,
-        "pods": 39,
-        "requestsCpu": 9530,
+        "pods": 38,
+        "requestsCpu": 9430,
         "requestsEphemeral": 29058138112,
-        "requestsMemory": 25249710080,
+        "requestsMemory": 25115492352,
         "requestsStorage": 575525617664,
         "scopePublisherCountedBefore": false,
         "scopePublisherLimitsCpu": 500,
@@ -199,7 +199,7 @@
         "surgeRequestsEphemeral": 1342177280,
         "surgeRequestsMemory": 2147483648
       },
-      "sessionQuotaPods": 49
+      "sessionQuotaPods": 48
     },
     "installer-standard": {
       "label": "",
@@ -213,15 +213,15 @@
       "autopilot": false,
       "requirements": {
         "chartSurgePods": 5,
-        "limitsCpu": 49750,
+        "limitsCpu": 49250,
         "limitsEphemeral": 29058138112,
-        "limitsMemory": 61773709312,
+        "limitsMemory": 61505273856,
         "maxSessions": 10,
         "persistentVolumeClaims": 8,
-        "pods": 39,
-        "requestsCpu": 6830,
+        "pods": 38,
+        "requestsCpu": 6730,
         "requestsEphemeral": 29058138112,
-        "requestsMemory": 21827158016,
+        "requestsMemory": 21692940288,
         "requestsStorage": 575525617664,
         "scopePublisherCountedBefore": false,
         "scopePublisherLimitsCpu": 500,
@@ -243,7 +243,7 @@
         "surgeRequestsEphemeral": 1342177280,
         "surgeRequestsMemory": 2147483648
       },
-      "sessionQuotaPods": 49
+      "sessionQuotaPods": 48
     }
   }
 }

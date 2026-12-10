@@ -116,7 +116,7 @@ RUN apt-get update && \
 # that for all three. Keep it within one minor of the fleet. A version change
 # re-profiles kubectl-costs.json (.agents/skills/update-kubectl-cost-table),
 # and test_kubectl_admit.py holds the table's recorded kubectl equal to this
-# pin. 1.36.7 is ahead of the table: its figures are still the 1.35.10
+# pin. 1.36.8 is ahead of the table: its figures are still the 1.35.10
 # measurements, because neither tier's reference cluster existed to measure on
 # when the pin moved. That test admits this one pair (PIN_AHEAD_OF_TABLE) until
 # the table is measured again (#8113), so the admission charges 1.35.10's
@@ -124,9 +124,9 @@ RUN apt-get update && \
 # kubectl that drops the path, smoke-test.sh section 5 proves it against the
 # running image, and tests/test_sandbox_kubectl_pin.py holds the pin at or above
 # the floor.
-ARG KUBECTL_VERSION=1.36.7
-ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
-ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
+ARG KUBECTL_VERSION=1.36.8
+ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
+ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
 # yq and helm are pinned and checked per architecture like kubectl above. yq
 # publishes the bare binary, so its hash is the SHA-256 column of the release's
 # `checksums` file; helm's is the archive's, from the `.sha256sum` file beside

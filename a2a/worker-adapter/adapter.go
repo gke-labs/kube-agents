@@ -190,6 +190,10 @@ type Config struct {
 	// them in-process (core-agent): each turn's are built from these, with
 	// DelegateMCP's server after them on a session turn that may delegate.
 	PersonaMCP []persona.MCPServer
+	// AnswerOpensWith is the persona's answer contract (persona.Answer): a
+	// final answer whose first line opens with none of these is withheld and
+	// the task fails (answerWithheld). Nil checks nothing.
+	AnswerOpensWith []string
 	// DelegateMCP is the delegate server for a harness that takes its MCP
 	// servers in the stdin envelope (core-agent): a turn that may delegate
 	// gets it with that turn's socket and delegateTargets part in its env
@@ -2175,6 +2179,17 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			"reason", answerscrub.UnstructuredReasoningToken)
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
+	case sawResult && resultErr == "" && !delegated && a.cfg.AnswerOpensWith != nil && !persona.OpensAsDeclared(resultText, a.cfg.AnswerOpensWith):
+		// Not an answer the persona declares (#8767): most often the model's
+		// working ahead of it, which no word list can catch, so the persona
+		// says how an answer opens and anything else is withheld whole, never
+		// trimmed. The same token and notice as the arm above, which every
+		// gateway and the bench already know.
+		a.log.Warn("answer withheld: it doesn't open as the persona's answer contract declares",
+			"task", a.taskID, "harnessSession", a.harnessSession, "bytes", len(resultText),
+			"opensWith", a.cfg.AnswerOpensWith, "reason", answerscrub.UnstructuredReasoningToken)
+		state := lib.StateFailed
+		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
 	case sawResult && resultErr == "":
 		// A child that ran an allowlisted collector command returns the
 		// record that command printed, at the head of its result.
@@ -2685,6 +2700,12 @@ func (a *adapter) terminalEnvelope(state lib.TaskState, reason, evidence string)
 	text := reason
 	if answerscrub.OpensWithUnstructuredReasoning(evidence) {
 		// The same rule as the result: withheld, not attached.
+		evidence = ""
+	}
+	if a.cfg.AnswerOpensWith != nil && !persona.OpensAsDeclared(evidence, a.cfg.AnswerOpensWith) {
+		// The persona's answer contract, likewise (#8767): a failed turn's
+		// text that doesn't open as an answer is the model's working, and
+		// it isn't attached as partial output either.
 		evidence = ""
 	}
 	if evidence = a.scrub(evidence); evidence != "" {

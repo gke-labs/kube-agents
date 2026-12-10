@@ -76,7 +76,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/a2a-gateway",
       "tagPolicy": "release",
       "override": "A2A_GATEWAY_IMAGE",
-      "pulledBy": "The A2A gateway Deployment the operator renders. The operator derives it from its own image, else from the agent image it resolves (registry and tag), unless the override is set; the worker, the callout and the console resolve the same way.",
+      "pulledBy": "The A2A gateway Deployment the operator renders. The operator derives it from its own image, else from the agent image it resolves (registry and tag), unless the override is set; the worker, the callout and the other a2a images resolve the same way.",
       "description": "The chat gateway of the A2A next stack: adapters, the bus relay and the session spawner (a2a/Dockerfile.gateway)."
     },
     {
@@ -121,6 +121,14 @@
       "description": "The helpers AgentProfile's persona (agents/helpers/persona) as a persona image (a2a/Dockerfile.persona-helpers): a manifest that grants no tools and a short instructions file under /files, text only, on Debian for the staging copy."
     },
     {
+      "name": "persona-project-planner",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/persona-project-planner",
+      "tagPolicy": "release",
+      "pulledBy": "The worker pods of the project-planner AgentProfile: mounted at /persona, or copied there by a staging init container where image volumes are unavailable, on an install that defines that profile.",
+      "description": "The project-planner AgentProfile's persona (agents/project-planner/persona) as a persona image (a2a/Dockerfile.persona-project-planner): the manifest, instructions and skills (with the version-control skill's vcs.py) under /files, on Debian for the staging copy."
+    },
+    {
       "name": "a2a-authcallout",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/a2a-authcallout",
@@ -128,15 +136,6 @@
       "override": "A2A_CALLOUT_IMAGE",
       "pulledBy": "The auth callout Deployment the operator renders.",
       "description": "The NATS auth callout that turns a projected ServiceAccount token into a bus identity (a2a/Dockerfile.authcallout)."
-    },
-    {
-      "name": "a2a-console",
-      "origin": "first-party",
-      "repository": "ghcr.io/gke-labs/kube-agents/a2a-console",
-      "tagPolicy": "release",
-      "override": "A2A_CONSOLE_IMAGE",
-      "pulledBy": "The console server Deployment the operator renders.",
-      "description": "The A2A console: the console page built to static files and the server that serves it, hands it its bus credential and proxies its websocket to the bus (a2a/Dockerfile.console)."
     },
     {
       "name": "a2a-tools",
@@ -154,7 +153,7 @@
       "tagPolicy": "release",
       "override": "A2A_TEAMS_INBOUND_IMAGE",
       "pulledBy": "The Teams inbound receiver Deployment the operator renders when spec.integration.teams.inbound is enabled.",
-      "description": "The Microsoft Teams inbound receiver: the address Bot Framework delivers Teams messages to, which verifies Microsoft's signed token, pins the tenant and hands the activity to the credential broker's Teams queue (a2a/Dockerfile.teams-inbound)."
+      "description": "The Microsoft Teams inbound receiver: it takes the Teams messages Bot Framework delivers, over HTTPS or over socket mode, checks each one, pins the tenant and hands the activity to the credential broker's Teams queue (a2a/Dockerfile.teams-inbound)."
     },
     {
       "name": "a2a-verifier",
@@ -374,17 +373,8 @@
       "repository": "docker.io/library/golang",
       "tag": "1.27-alpine",
       "buildArg": "GOLANG_IMAGE",
-      "pulledBy": "deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.console and a2a/Dockerfile.tools builder stages.",
+      "pulledBy": "deploy/docker/Dockerfile, deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.worker, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools builder stages.",
       "description": "Go toolchain for the operator, kube-proxy, k8s-api-proxy, and k8s-event-watcher builds."
-    },
-    {
-      "name": "node",
-      "origin": "build-time",
-      "repository": "docker.io/library/node",
-      "tag": "26-slim",
-      "buildArg": "NODE_IMAGE",
-      "pulledBy": "a2a/Dockerfile.console page build stage.",
-      "description": "Node toolchain for the stage that builds the console page. No published image runs on it."
     },
     {
       "name": "python",
@@ -401,7 +391,7 @@
       "repository": "gcr.io/distroless/static",
       "tag": "nonroot",
       "buildArg": "DISTROLESS_IMAGE",
-      "pulledBy": "deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound, a2a/Dockerfile.console and a2a/Dockerfile.tools runtime stages.",
+      "pulledBy": "deploy/kube-proxy/Dockerfile, deploy/k8s-api-proxy/Dockerfile, k8s-operator/Dockerfile, a2a/Dockerfile.authcallout, a2a/Dockerfile.dispatcher, a2a/Dockerfile.gateway, a2a/Dockerfile.hermes-bridge, a2a/Dockerfile.verifier, a2a/Dockerfile.web-console, a2a/Dockerfile.teams-inbound and a2a/Dockerfile.tools runtime stages.",
       "description": "Runtime base for the operator, kube-proxy and k8s-api-proxy images."
     },
     {
@@ -411,7 +401,7 @@
       "tag": "trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
       "buildArg": "DEBIAN_IMAGE",
       "pulledBy": "agentplugins/*/Dockerfile and a2a/Dockerfile.persona-* base images, and the a2a/Dockerfile.worker runtime stage.",
-      "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image. Also the runtime base of the session worker image, which installs python3, jq, git and kubectl on it and creates the worker's user."
+      "description": "Userland (sh, cp, ls) base image for plugin and persona images to support staging init containers. Debian rather than the busybox image because its package database lets a vulnerability scanner assess the image. A docker build of one of those upgrades the base's packages from the Debian archive, so the image holds the security updates published since this pin; a plugin image that an installer builds with crane does not, and holds the packages of this pin. Also the runtime base of the session worker image, which installs python3, jq, git and kubectl on it and creates the worker's user."
     }
   ]
 }

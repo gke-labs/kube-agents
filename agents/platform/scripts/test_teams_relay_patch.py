@@ -2,8 +2,10 @@ import abc
 import asyncio
 import dataclasses
 import enum
+import itertools
 import json
 import os
+import re
 import sys
 import types
 import unittest
@@ -31,6 +33,9 @@ _GUARD_SHORT_TIMEOUT_SECONDS = 0.05
 _GUARD_NOTICE_TIMEOUT_ATTR = "TEAMS_FOREIGN_NOTICE_TIMEOUT_SECONDS"
 _GUARD_GATEWAY_SOURCE = Path(__file__).resolve().parents[3] / "a2a" / "gateway" / "teams_tenant.go"
 _GUARD_GATEWAY_TEAMS_SOURCE = _GUARD_GATEWAY_SOURCE.with_name("teams.go")
+# Each activity the guard tests build is a new one, with an id of its own: a
+# repeated id is a repeat of the same activity, which the adapter drops.
+_GUARD_ACTIVITY_IDS = itertools.count(1)
 
 
 def _register_fake_modules():
@@ -796,7 +801,11 @@ class TestTeamsRelayPatch(unittest.IsolatedAsyncioTestCase):
             ("unknownType", "channel"),
         ):
             received_events.clear()
-            typed = dict(activity, conversation={"id": "conv-777", "conversationType": conversation_type})
+            typed = dict(
+                activity,
+                id=f"act-{conversation_type}",
+                conversation={"id": "conv-777", "conversationType": conversation_type},
+            )
             with mock.patch("urllib.request.OpenerDirector.open") as mock_urlopen:
                 mock_resp = mock.MagicMock()
                 mock_resp.read.return_value = json.dumps({"status": "ok"}).encode("utf-8")
@@ -1693,7 +1702,7 @@ def _guard_activity(conversation, conversation_type, text="hi", **sender):
         conv["conversationType"] = conversation_type
     return {
         "type": "message",
-        "id": "act-1",
+        "id": f"act-{next(_GUARD_ACTIVITY_IDS)}",
         "text": text,
         "serviceUrl": _GUARD_SERVICE_URL,
         "conversation": conv,
@@ -1701,9 +1710,14 @@ def _guard_activity(conversation, conversation_type, text="hi", **sender):
     }
 
 
-class TestTeamsSenderTenant(unittest.IsolatedAsyncioTestCase):
-    """Where every user is allowed, the sender's own tenant is read, as the
-    A2A gateway's Teams adapter reads it (a2a/gateway/teams_tenant_test.go)."""
+def _guard_again(activity):
+    """The same message as a new activity: ``activity`` under an id of its own."""
+    return dict(activity, id=f"act-{next(_GUARD_ACTIVITY_IDS)}")
+
+
+class _TeamsGuardCase(unittest.IsolatedAsyncioTestCase):
+    """An adapter of an install with a tenant set and every user allowed,
+    over a relay stand-in."""
 
     def setUp(self):
         super().setUp()
@@ -1738,6 +1752,11 @@ class TestTeamsSenderTenant(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _of_tenant(same):
         return lambda endpoint: {"id": _GUARD_USER, "aadObjectId": _GUARD_AAD, "sameTenant": same}
+
+
+class TestTeamsSenderTenant(_TeamsGuardCase):
+    """Where every user is allowed, the sender's own tenant is read, as the
+    A2A gateway's Teams adapter reads it (a2a/gateway/teams_tenant_test.go)."""
 
     async def test_same_tenant_sender_is_served_on_one_read(self):
         thread = _GUARD_CHANNEL + ";messageid=1700000000000"
@@ -1883,7 +1902,9 @@ class TestTeamsSenderTenant(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.handled, ["hi"])
         self.assertEqual([c["serviceUrl"] for c in relay.reads()], [regional])
         # With none remembered either, the default.
-        await adapter._process_activity(dict(activity, conversation={"id": _GUARD_CHANNEL, "tenantId": _GUARD_TENANT}))
+        await adapter._process_activity(
+            dict(_guard_again(activity), conversation={"id": _GUARD_CHANNEL, "tenantId": _GUARD_TENANT})
+        )
         self.assertEqual(relay.reads()[-1]["serviceUrl"], teams_relay_patch.default_service_url())
 
     async def test_a_notice_without_a_service_url_goes_where_the_read_went(self):
@@ -2038,10 +2059,10 @@ class TestTeamsSenderTenant(unittest.IsolatedAsyncioTestCase):
                 activity = _guard_activity(_GUARD_GROUP_CHAT, "groupChat")
                 await adapter._process_activity(activity)
                 clock[0] += ttl - 1
-                await adapter._process_activity(activity)
+                await adapter._process_activity(_guard_again(activity))
                 self.assertEqual(len(relay.reads()), 1)
                 clock[0] += 1
-                await adapter._process_activity(activity)
+                await adapter._process_activity(_guard_again(activity))
                 self.assertEqual(len(relay.reads()), 2)
                 self.assertEqual(len(self.handled), 3 if same else 0)
                 # The notice's memory does not expire with the answer.
@@ -2057,7 +2078,7 @@ class TestTeamsSenderTenant(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.handled, ["hi"])
         clock[0] += teams_relay_patch.TEAMS_SENDER_TENANT_TTL_SECONDS
         with self.assertLogs("teams-relay-patch", level="WARNING"):
-            await adapter._process_activity(activity)
+            await adapter._process_activity(_guard_again(activity))
         # The kept same-tenant answer is too old to serve, and the read that
         # would replace it carries no flag: no turn.
         self.assertEqual(len(relay.reads()), 2)
@@ -2179,6 +2200,141 @@ class TestTeamsSenderTenant(unittest.IsolatedAsyncioTestCase):
             "5 * time.Second",
         )
         self.assertEqual(teams_relay_patch.TEAMS_SENDER_TENANT_TIMEOUT_SECONDS, 5)
+
+
+class TestTeamsRepeatedActivity(_TeamsGuardCase):
+    """An activity delivered twice is handled once, as the A2A gateway's Teams
+    adapter handles it (seenLocked in a2a/gateway/teams.go)."""
+
+    async def test_a_repeated_id_is_handled_once(self):
+        adapter, relay = self._adapter(self._of_tenant(True))
+        activity = _guard_activity(_GUARD_GROUP_CHAT, "groupChat")
+        await adapter._process_activity(activity)
+        calls = list(relay.calls)
+        with self.assertLogs("teams-relay-patch", level="INFO") as logs:
+            await adapter._process_activity(dict(activity))
+        self.assertEqual(self.handled, ["hi"])
+        # The repeat reaches the relay for nothing: no read, no typing indicator, no post.
+        self.assertEqual(relay.calls, calls)
+        self.assertEqual(
+            [(r.levelname, r.getMessage()) for r in logs.records],
+            [("INFO", f"Ignoring a repeated Teams activity: id={activity['id']}")],
+        )
+
+    async def test_different_ids_are_both_handled(self):
+        adapter, _ = self._adapter(self._of_tenant(True))
+        activity = _guard_activity(_GUARD_GROUP_CHAT, "groupChat")
+        await adapter._process_activity(activity)
+        await adapter._process_activity(_guard_again(activity))
+        self.assertEqual(self.handled, ["hi", "hi"])
+
+    async def test_an_activity_without_an_id_is_never_a_repeat(self):
+        for name, change in (
+            ("absent", lambda a: a.pop("id")),
+            ("empty", lambda a: a.update(id="")),
+            ("null", lambda a: a.update(id=None)),
+        ):
+            with self.subTest(name):
+                adapter, _ = self._adapter(self._of_tenant(True))
+                activity = _guard_activity(_GUARD_GROUP_CHAT, "groupChat")
+                change(activity)
+                for _ in range(3):
+                    await adapter._process_activity(dict(activity))
+                self.assertEqual(self.handled, ["hi", "hi", "hi"])
+                self.assertEqual(adapter._seen_activities, {})
+
+    async def test_the_seen_ids_evict_the_oldest_at_the_cap(self):
+        go = _GUARD_GATEWAY_TEAMS_SOURCE.read_text(encoding="utf-8")
+        cap = re.search(r"^\s*teamsSeenCap\s*=\s*(\d+)$", go, re.MULTILINE)
+        self.assertEqual(teams_relay_patch.TEAMS_SEEN_ACTIVITIES_MAX, 2048)
+        self.assertEqual(teams_relay_patch.TEAMS_SEEN_ACTIVITIES_MAX, int(cap.group(1)))
+        adapter, _ = self._adapter(self._of_tenant(True))
+        first, second, third = (_guard_activity(_GUARD_GROUP_CHAT, "groupChat", text=t) for t in ("1", "2", "3"))
+        with mock.patch.object(teams_relay_patch, "TEAMS_SEEN_ACTIVITIES_MAX", 2):
+            for activity in (first, second, third):
+                await adapter._process_activity(activity)
+            self.assertEqual(list(adapter._seen_activities), [second["id"], third["id"]])
+            # The two kept are repeats; the evicted one is taken again, which evicts the next oldest.
+            for activity in (second, third, first):
+                await adapter._process_activity(activity)
+            self.assertEqual(self.handled, ["1", "2", "3", "1"])
+            self.assertEqual(list(adapter._seen_activities), [third["id"], first["id"]])
+
+    async def test_a_repeat_makes_no_second_member_read(self):
+        # A failed read is never kept, so only the repeat check stops the second read.
+        adapter, relay = self._adapter(lambda endpoint: {"id": _GUARD_USER})
+        activity = _guard_activity(_GUARD_GROUP_CHAT, "groupChat")
+        with self.assertLogs("teams-relay-patch", level="WARNING"):
+            await adapter._process_activity(activity)
+            await adapter._process_activity(dict(activity))
+        self.assertEqual(len(relay.reads()), 1)
+        self.assertEqual(self.handled, [])
+        # A new activity from the same sender is read again.
+        with self.assertLogs("teams-relay-patch", level="WARNING"):
+            await adapter._process_activity(_guard_again(activity))
+        self.assertEqual(len(relay.reads()), 2)
+
+    async def test_a_repeat_makes_no_second_notice(self):
+        # The notice to a sender off the allowlist has no memory of its own.
+        adapter, relay = self._adapter(self._of_tenant(True))
+        adapter.allow_all_users = False
+        adapter.allowed_users = {"someone-else"}
+        activity = _guard_activity(_GUARD_GROUP_CHAT, "groupChat")
+        await adapter._process_activity(activity)
+        await adapter._process_activity(dict(activity))
+        self.assertEqual(relay.texts(), ["Sorry, you are not authorized to interact with this platform agent."])
+        self.assertEqual(self.handled, [])
+        await adapter._process_activity(_guard_again(activity))
+        self.assertEqual(len(relay.texts()), 2)
+
+    async def test_a_refused_activity_is_not_remembered(self):
+        # An activity the tenant or serviceUrl check refuses leaves no id behind.
+        adapter, _ = self._adapter(self._of_tenant(True))
+        foreign = _guard_activity(_GUARD_GROUP_CHAT, "groupChat")
+        foreign["conversation"]["tenantId"] = "tenant-other"
+        elsewhere = dict(_guard_activity(_GUARD_GROUP_CHAT, "groupChat"), serviceUrl="https://example.com/")
+        with self.assertLogs("teams-relay-patch", level="WARNING"):
+            await adapter._process_activity(foreign)
+            await adapter._process_activity(elsewhere)
+        self.assertEqual(adapter._seen_activities, {})
+
+    async def test_an_activity_whose_handling_failed_is_taken_again(self):
+        adapter, _ = self._adapter(self._of_tenant(True))
+        activity = _guard_activity(_GUARD_GROUP_CHAT, "groupChat")
+        outcomes = [RuntimeError("boom"), None]
+
+        def handler(conversation, text, metadata):
+            outcome = outcomes.pop(0)
+            if outcome is not None:
+                raise outcome
+            self.handled.append(text)
+
+        adapter.set_handler(handler)
+        settled = []
+
+        def relay_open(req, timeout=None):
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            answer = {"response": {"id": _GUARD_USER, "sameTenant": True}}
+            if req.full_url.endswith("/v1/chat/teams/events") and req.get_method() == "GET":
+                # The relay delivers the activity, and again after its nack.
+                adapter._running = not settled
+                answer = {"event": {"receipt": "r-1", "event": activity}}
+            elif "/v1/chat/teams/events/" in req.full_url:
+                settled.append(req.full_url.rsplit("/", 1)[-1])
+            resp.read.return_value = json.dumps(answer).encode("utf-8")
+            return resp
+
+        adapter._running = True
+        with (
+            mock.patch("urllib.request.OpenerDirector.open", side_effect=relay_open),
+            mock.patch("teams_relay_patch.asyncio.sleep", new=mock.AsyncMock()),
+            self.assertLogs("teams-relay-patch", level="WARNING"),
+        ):
+            await adapter._relay_loop()
+        self.assertEqual(settled, ["nack", "ack"])
+        self.assertEqual(self.handled, ["hi"])
+        self.assertEqual(list(adapter._seen_activities), [activity["id"]])
 
 
 if __name__ == "__main__":

@@ -544,7 +544,7 @@ c.commit()
 	run.act.Store(act)
 
 	// Turn 1 breaks out early because a steer is queued while t_carry is still running.
-	gotTurn1, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, since, 1, "Dispatched cluster audit card.")
+	gotTurn1, _, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, since, 1, "Dispatched cluster audit card.")
 	if !ok || gotTurn1 != "Dispatched cluster audit card." {
 		t.Fatalf("Turn 1 waitForKanbanCards = (%q, %v), want (\"Dispatched cluster audit card.\", true)", gotTurn1, ok)
 	}
@@ -571,7 +571,7 @@ c.commit()
 	}()
 
 	followUpAnswer := "Answer to your follow-up question: maintenance window is 02:00 UTC."
-	gotTurn2, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, since, 2, followUpAnswer)
+	gotTurn2, _, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, since, 2, followUpAnswer)
 	if !ok {
 		t.Fatal("Turn 2 waitForKanbanCards returned ok = false, want true")
 	}
@@ -644,7 +644,7 @@ func TestWaitForKanbanCards_CompletedTurnWithNoCardsWinsCancelRace(t *testing.T)
 	run.canceled.Store(true)
 	act := newSessionActivityState(sessionID, false)
 
-	gotText, ok := bridge.waitForKanbanCards(run, canceledCtx, act, sessionID, since, 1, "completed answer before cancel")
+	gotText, _, ok := bridge.waitForKanbanCards(run, canceledCtx, act, sessionID, since, 1, "completed answer before cancel")
 	if !ok || gotText != "completed answer before cancel" {
 		t.Fatalf("waitForKanbanCards on canceled context with no cards = (%q, %v), want (\"completed answer before cancel\", true)", gotText, ok)
 	}
@@ -849,7 +849,7 @@ c.commit()
 	actShort.cardsFiled.Store(true)
 	runShort.act.Store(actShort)
 
-	gotShort, ok := b.waitForKanbanCards(runShort, context.Background(), actShort, sessionShort, since, 2, "Dispatched card; here is the summary.")
+	gotShort, _, ok := b.waitForKanbanCards(runShort, context.Background(), actShort, sessionShort, since, 2, "Dispatched card; here is the summary.")
 	if !ok {
 		t.Fatal("waitForKanbanCards (short ack on turn 2) returned ok = false, want true")
 	}
@@ -875,7 +875,7 @@ c.commit()
 	if len(strings.TrimSpace(substantiveAck)) < cardAnswerSubstantiveChars {
 		t.Fatalf("substantiveAck length = %d, must be >= %d", len(strings.TrimSpace(substantiveAck)), cardAnswerSubstantiveChars)
 	}
-	gotSub, ok := b.waitForKanbanCards(runSub, context.Background(), actSub, sessionSub, since, 2, substantiveAck)
+	gotSub, _, ok := b.waitForKanbanCards(runSub, context.Background(), actSub, sessionSub, since, 2, substantiveAck)
 	if !ok {
 		t.Fatal("waitForKanbanCards (substantive ack on turn 2) returned ok = false, want true")
 	}
@@ -1043,7 +1043,7 @@ func waitOnRunningCard(t *testing.T, b *Bridge, taskCtx context.Context, since i
 	run.act.Store(act)
 	out := make(chan [2]any, 1)
 	go func() {
-		got, ok := b.waitForKanbanCards(run, taskCtx, act, sessionID, since, 1, "The coordinator's finished answer.")
+		got, _, ok := b.waitForKanbanCards(run, taskCtx, act, sessionID, since, 1, "The coordinator's finished answer.")
 		out <- [2]any{got, ok}
 	}()
 	return run, out
@@ -1135,7 +1135,7 @@ c.commit()
 	act.cardsFiled.Store(true)
 	run.act.Store(act)
 
-	got, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, since, 1, "Dispatched a card.")
+	got, _, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, since, 1, "Dispatched a card.")
 	if !ok {
 		t.Fatal("waitForKanbanCards returned ok = false")
 	}
@@ -1166,7 +1166,7 @@ func TestWaitForKanbanCards_AnUnreadableBoardEndsTheWait(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(kanbanMaxQueryFailures+30)*kanbanPollInterval)
 	defer cancel()
 	start := time.Now()
-	got, ok := b.waitForKanbanCards(run, ctx, act, sessionID, time.Now().Unix()-10, 1, "Dispatched a card.")
+	got, _, ok := b.waitForKanbanCards(run, ctx, act, sessionID, time.Now().Unix()-10, 1, "Dispatched a card.")
 	if !ok || got != "Dispatched a card." {
 		t.Fatalf("waitForKanbanCards = (%q, %v), want the turn's own text", got, ok)
 	}
@@ -1244,7 +1244,7 @@ c.commit()
 	run.act.Store(act)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	got, ok := b.waitForKanbanCards(run, ctx, act, sessionID, since, 1, "ok")
+	got, _, ok := b.waitForKanbanCards(run, ctx, act, sessionID, since, 1, "ok")
 	if !ok || !strings.Contains(got, "Nodes Ready") || !strings.Contains(got, "Pods Healthy") {
 		t.Fatalf("waitForKanbanCards = (%q, %v), want the cards' reports, not a failure", got, ok)
 	}
@@ -1327,7 +1327,7 @@ func TestAnOldUnsettledCardDoesNotHoldALaterTurn(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	start := time.Now()
-	got, ok := b.waitForKanbanCards(run, ctx, act, sessionID, since, 1, "Here is the answer.")
+	got, _, ok := b.waitForKanbanCards(run, ctx, act, sessionID, since, 1, "Here is the answer.")
 	if !ok || got != "Here is the answer." || time.Since(start) > 5*time.Second {
 		t.Fatalf("waitForKanbanCards = (%q, %v) after %s, want the turn's own answer at once", got, ok, time.Since(start))
 	}
@@ -1376,7 +1376,7 @@ c.commit()
 	act.cardsFiled.Store(true)
 	run.act.Store(act)
 
-	if _, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, since, 1, "Dispatched a node check."); !ok {
+	if _, _, ok := b.waitForKanbanCards(run, context.Background(), act, sessionID, since, 1, "Dispatched a node check."); !ok {
 		t.Fatal("waitForKanbanCards returned ok = false, want true")
 	}
 	events := replayEvents(t, url, "task-seen")
