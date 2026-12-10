@@ -64,6 +64,7 @@ import fleet_scope_args  # noqa: E402
 import mcp_policy  # noqa: E402
 import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
+import task_credential  # noqa: E402
 import watcher_policy  # noqa: E402
 
 # The name the gateway redactor is registered under in sys.modules when a test
@@ -535,7 +536,8 @@ SOURCES: dict[str, Source] = {
     "a2a_dispatch_admission": Source(
         "a2a/dispatch/admission.go",
         ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild",
-         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget("),
+         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget(",
+         "func credentialChildScript(", "func (d *Dispatcher) withChildScript("),
     ),
     # The capability verifier's profile.run answer and the scope kinds it
     # reads: under a project's grant, that project's own scope alone (#6667);
@@ -559,6 +561,12 @@ SOURCES: dict[str, Source] = {
     "a2a_capability_entry": Source(
         "a2a/capability/entry.go",
         ("func (s Scope) IsProject() bool", "func (s Scope) HasNamespace() bool", "func (s Scope) Contains("),
+    ),
+    # The dispatcher's holding and credential mint: a task's child script is
+    # the admitted one, and reaches a credential-proxy token only on a Job.
+    "a2a_dispatch_dispatcher": Source(
+        "a2a/dispatch/dispatcher.go",
+        ("func (d *Dispatcher) taskCredentials(", "proxy.ChildScript = h.childScript"),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate
@@ -644,12 +652,20 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/audit_report_store.py",
         ("ALLOWED_SUBJECT_ENV", "DEFAULT_API_SERVER", "DEFAULT_REPORTS_DIR"),
     ),
-    # The task-credential verifier, read as text for the same reason
-    # (cryptography). The A3 permit row spells this permit as a literal; a
-    # rename in the verifier turns the anchor check red.
+    # The task-credential verifier, read as text. The A3 permit row spells
+    # this permit as a literal; a rename in the verifier turns the anchor
+    # check red.
     "task_credential_verifier": Source(
         "agents/platform/scripts/task_credential.py",
         ('PERMIT_VCS_UNATTENDED_WRITE = "vcs:unattended-write"',),
+    ),
+    # The credentials that the two verifiers share: signed with fixed test
+    # keys, each with the clock that it was signed for. The A3 row of the
+    # task gate reads the valid one and two refused ones; the row of the
+    # exec handler reads the valid one.
+    "task_credential_fixtures": Source(
+        "a2a/taskcred/testdata/credential_proxy_fixtures.json",
+        ('"name": "valid"', '"name": "tampered after signing"', '"name": "signed by an untrusted key, naming it"'),
     ),
     "operator_metrics_peer": Source(
         "k8s-operator/internal/controller/platformagent_manifests.go",

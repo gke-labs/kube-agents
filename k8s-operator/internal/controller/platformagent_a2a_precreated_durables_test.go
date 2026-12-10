@@ -85,9 +85,9 @@ func a2aFixedDurableConfigs() []jetstream.ConsumerConfig {
 // a2aPreCreateLikeTheProvisionJob makes the two durables as the provision
 // stand-in, the way the script does: natscli's consumer add, which reads the
 // durable and then creates it or updates it to the script's settings. nats.go
-// sends the same API subjects natscli 0.1.5 does for these shapes (CREATE
-// with the filter token for one filter, without it for two), so a grant this
-// misses is the grant the Job would miss.
+// sends the same API subjects natscli 0.1.5 and 0.5.1 do for these shapes
+// (CREATE with the filter token for one filter, without it for two), so a
+// grant this misses is the grant the Job would miss.
 func a2aPreCreateLikeTheProvisionJob(t *testing.T, url string, log *a2aServerLog) {
 	t.Helper()
 	_, js := a2aConnectAs(t, url, "provision", a2aProvisionStandInPW)

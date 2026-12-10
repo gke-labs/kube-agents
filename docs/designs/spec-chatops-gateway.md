@@ -3348,11 +3348,20 @@ nack route has no caller here), and posts through the passthrough. The gateway o
 for Teams. The public endpoint is its own pod, the Teams inbound receiver (`a2a/teamsinbound`,
 rendered by the operator under `spec.integration.teams.inbound`, behind an Ingress the admin
 owns): it verifies Bot Framework's JWT against Microsoft's published keys, pins the tenant, and
-posts the activity to the broker's intake under a role that reaches that one route by POST
-(`teams-inbound`). It answers each activity the broker queues "accepted", except a message
+posts the activity to the broker's intake under a role (`teams-inbound`) that reaches two routes
+by POST: that intake and the socket-mode connect call. It answers each activity the broker queues "accepted", except a message
 action's click, which it answers with the dialog Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
-(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver. A second delivery
-method for the receiver, Microsoft's socket mode, is proposed in [teams-socket-mode.md](teams-socket-mode.md).
+(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver.
+
+The receiver has a second delivery method, Microsoft's socket mode, a preview
+(`spec.integration.teams.inbound.delivery: socket`; `https` is the default;
+[teams-socket-mode.md](teams-socket-mode.md) has the design). The receiver then
+opens no public listener and the operator renders no Service for it. For each of Microsoft's three
+geos it asks the broker for a ticket (`POST /v1/chat/teams/socket`, admitted to the `teams-inbound`
+role alone), the broker makes Microsoft's connect call with the bot's token, and the receiver opens
+a SignalR connection to the URL the ticket names. No activity on a socket is signed: the receiver
+checks the envelope's `botKey` against the app id where the HTTPS path verifies the JWT, and the
+channel and tenant checks, the broker's intake and everything after it are unchanged.
 
 Identity is Chat's rule with one allowance: the Entra object id Bot Framework asserts
 (`from.aadObjectId`, immutable; never the display name or UPN) is the principal, gated by

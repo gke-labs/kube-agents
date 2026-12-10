@@ -923,7 +923,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   configured via `allowedUsers` (or `allowAllUsers: true`). Supports Microsoft
   Adaptive Cards v1.5 with markdown fallback. `inbound.enabled: true` (with
   `tenantId`) runs the receiver that accepts the messages Microsoft delivers for
-  the bot; expose its Service with your own Ingress. Custom refs can likewise be
+  the bot; expose its Service with your own Ingress, or set
+  `inbound.delivery: socket` (a preview) to need none. Custom refs can likewise be
   preserved across `upgrade.sh` upgrades via `TF_VAR_extra_helm_values`.
 - **Git forges and repositories** — `platformAgent.integration.forges` lists
   the forges the agent talks to (`name`, `provider`, optional `host`,
@@ -1881,8 +1882,13 @@ set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes` and leeway-watch's thresholds), all
 optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
-at. Nothing yet holds it to script runs: a prompt task sent to it gets a model
-turn with no tools.
+at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
+prompt task on it (a chat turn, a delegation, a schedule's prompt run).
+Enabling it needs this chart's `AgentProfile` CRD. `helm upgrade` doesn't apply
+`crds/`, so on an install whose CRD predates `scriptsOnly`, `helm upgrade` and
+`helm install` fail at render until you apply them (`upgrade.sh` does).
+`helm template` can't read the installed CRD, so a tool that renders with it
+gets no such check: apply `crds/` first there too.
 
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
@@ -1989,7 +1995,8 @@ helm uninstall kube-agents -n kubeagents-system
   above a threshold that leaves room for an install's own values. This README
   and `examples/` are left out of the packaged chart (`.helmignore`) for the
   same reason, so `helm show readme` on the published chart prints nothing;
-  read them here.
+  read them here. The developer notes for `templates/_helpers.tpl` are kept out of the
+  package the same way, in [docs/helpers.md](docs/helpers.md), one section per define.
 
 - **Admission webhooks are off by default** (`operator.webhooks.enabled=false`)
   and the chart renders the full wiring when you turn them on: the webhook
