@@ -819,16 +819,22 @@ func TestABuiltinWhoseProfileIsNotInstalledIsNotRendered(t *testing.T) {
 
 // The shipped table holds three canaries, each a shadow run with local delivery and dry_run=true
 // forced: the two fleet-audit canaries at their Hermes jobs' times (agents/platform/cron/jobs.json),
-// and the project review's, on the project-planner profile weekly.
+// and the project review's, on the project-planner profile weekly. Its one live row, the project
+// review, TestTheLiveProjectReviewShipsSuspended covers.
 func TestTheShippedTableIsTheCanaries(t *testing.T) {
 	want := map[string]struct{ profile, schedule string }{
 		"compliance-audit-canary":        {"fleet-audit", "20 6 * * *"},
 		"fleet-consistency-drift-canary": {"fleet-audit", "20 8 * * 1"},
 		"project-review-canary":          {"project-planner", "0 7 * * 1"},
 	}
-	rows := builtinSchedules(builtinTestAgent())
+	var rows []builtinSchedule
+	for _, row := range builtinSchedules(builtinTestAgent()) {
+		if row.Name != projectReviewName {
+			rows = append(rows, row)
+		}
+	}
 	if len(rows) != len(want) {
-		t.Fatalf("shipped rows %d, want %d", len(rows), len(want))
+		t.Fatalf("shipped rows %d besides the live project review, want %d", len(rows), len(want))
 	}
 	for _, row := range rows {
 		w, ok := want[row.Name]
@@ -884,6 +890,53 @@ func TestTheProjectReviewCanaryRendersOnlyWhereThePlannerIsInstalled(t *testing.
 	}
 	if sched.Spec.Delivery.Mode != agentv1alpha1.AgentScheduleDeliveryLocal || sched.Spec.Parameters[builtinDryRunParameter] != "true" {
 		t.Errorf("%s spec = %+v, want local delivery and dry_run=true", projectReviewCanaryName, sched.Spec)
+	}
+}
+
+// The live project review ships suspended: it renders where the planner is installed, on the
+// canary's schedule, with chat delivery that stays silent when clean and no dry_run, and runs only
+// once an install's override sets suspend: false. Its name is the broker's schedule table key.
+func TestTheLiveProjectReviewShipsSuspended(t *testing.T) {
+	var row *builtinSchedule
+	for _, r := range builtinSchedules(builtinTestAgent()) {
+		if r.Name == projectReviewName {
+			row = &r
+		}
+	}
+	if row == nil {
+		t.Fatalf("the shipped table has no %s row", projectReviewName)
+	}
+	if row.Canary || row.RunNowOnly || !row.Spec.Suspend || row.Spec.ProfileRef.Name != projectPlannerProfileName || row.Spec.Schedule != "0 7 * * 1" {
+		t.Errorf("row %+v, want a suspended live row on %s at 0 7 * * 1", *row, projectPlannerProfileName)
+	}
+	agent := builtinTestAgent()
+	planner := &agentv1alpha1.AgentProfile{ObjectMeta: metav1.ObjectMeta{Name: projectPlannerProfileName, Namespace: agent.Namespace}}
+	c := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, planner).Build()
+	r := &PlatformAgentReconciler{Client: c, Scheme: c.Scheme(), BuiltinSchedules: builtinSchedules}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	var sched agentv1alpha1.AgentSchedule
+	key := client.ObjectKey{Namespace: agent.Namespace, Name: projectReviewName}
+	if err := c.Get(context.Background(), key, &sched); err != nil {
+		t.Fatalf("with the planner installed, %s wasn't rendered: %v", projectReviewName, err)
+	}
+	d := sched.Spec.Delivery
+	if !sched.Spec.Suspend || d.Mode != agentv1alpha1.AgentScheduleDeliveryChat || !d.SilentWhenClean || d.JobKey != projectReviewName {
+		t.Errorf("%s spec = %+v, want suspended, chat delivery, silent when clean, job key %s", projectReviewName, sched.Spec, projectReviewName)
+	}
+	if _, ok := sched.Spec.Parameters[builtinDryRunParameter]; ok {
+		t.Errorf("%s carries %s: %v, want none on the live row", projectReviewName, builtinDryRunParameter, sched.Spec.Parameters)
+	}
+	agent.Spec.Schedules = &agentv1alpha1.PlatformAgentSchedulesSpec{Overrides: []agentv1alpha1.AgentScheduleOverride{{Name: projectReviewName, Suspend: false}}}
+	if _, _, err := r.reconcileBuiltinSchedules(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), key, &sched); err != nil {
+		t.Fatal(err)
+	}
+	if sched.Spec.Suspend {
+		t.Errorf("with an override of suspend: false, %s is still suspended", projectReviewName)
 	}
 }
 

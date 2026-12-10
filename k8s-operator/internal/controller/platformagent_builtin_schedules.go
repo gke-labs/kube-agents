@@ -127,6 +127,18 @@ const (
 	projectReviewCanaryPrompt = "Run the weekly project review, following the project-review skill."
 )
 
+// The project review itself (#8281): the same weekly review, live, posting its digest to the home
+// channel and nothing when nothing changed. It ships suspended: an install opts in at install time
+// with an override, `platformAgent.schedules.overrides: [{name: project-review, suspend: false}]`
+// in the chart. Like its canary it renders only where the project-planner AgentProfile is
+// installed, and its report credential reaches the managed repositories only through the broker's
+// schedule table's read entry (REPORT_VCS_READ_SCHEDULES), never for a write.
+const (
+	projectReviewName     = "project-review"
+	projectReviewSchedule = projectReviewCanarySchedule
+	projectReviewPrompt   = projectReviewCanaryPrompt
+)
+
 // builtinSchedules is the install's built-in table. Onboarding (#5623) adds its row later.
 func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 	return []builtinSchedule{{
@@ -155,6 +167,20 @@ func builtinSchedules(*agentv1alpha1.PlatformAgent) []builtinSchedule {
 			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: projectPlannerProfileName},
 			Prompt:                projectReviewCanaryPrompt,
 			ActiveDeadlineSeconds: ptrInt64(1800),
+		},
+	}, {
+		Name: projectReviewName,
+		Spec: agentv1alpha1.AgentScheduleSpec{
+			Schedule:              projectReviewSchedule,
+			Suspend:               true,
+			ProfileRef:            agentv1alpha1.AgentScheduleProfileRef{Name: projectPlannerProfileName},
+			Prompt:                projectReviewPrompt,
+			ActiveDeadlineSeconds: ptrInt64(1800),
+			Delivery: agentv1alpha1.AgentScheduleDelivery{
+				Mode:            agentv1alpha1.AgentScheduleDeliveryChat,
+				SilentWhenClean: true,
+				JobKey:          projectReviewName,
+			},
 		},
 	}}
 }
