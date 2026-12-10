@@ -3698,10 +3698,15 @@ func TestEveryWakeGuideLeadsWithTheAskedFormat(t *testing.T) {
 func TestOnlyABareHandOffLineIsHeldBack(t *testing.T) {
 	rec := &SessionRecord{Tasks: []TaskRef{
 		{ID: "turn", Children: []string{"kid"}},
-		{ID: "kid", Role: taskRoleChild},
+		{ID: "kid", Role: taskRoleChild, StatusMsgID: "m-kid"},
 		{ID: "batch", Children: []string{"k1", "k2"}},
-		{ID: "k1", Role: taskRoleChild},
-		{ID: "k2", Role: taskRoleChild},
+		{ID: "k1", Role: taskRoleChild, StatusMsgID: "m-k1"},
+		{ID: "k2", Role: taskRoleChild, StatusMsgID: "m-k2"},
+		// A batch child (KeepActive) whose placeholder post failed: its
+		// own entry has no line id, and it never holds the active slot.
+		{ID: "batch-failed-line", Children: []string{"k3", "k4"}},
+		{ID: "k3", Role: taskRoleChild, StatusMsgID: "m-k3"},
+		{ID: "k4", Role: taskRoleChild},
 		{ID: "lineless-turn", Children: []string{"lineless-kid"}},
 		{ID: "lineless-kid", Role: taskRoleChild, Lineless: true},
 		{ID: "no-child"},
@@ -3724,6 +3729,7 @@ func TestOnlyABareHandOffLineIsHeldBack(t *testing.T) {
 		{"missing", "delegated to platform", false},
 		// The child's placeholder post failed: active with no line id.
 		{"failed-line-turn", "delegated to platform", false},
+		{"batch-failed-line", "delegated 2 tasks to cluster", false},
 	} {
 		if got := rec.handOffOnly(tc.task, tc.result); got != tc.want {
 			t.Errorf("handOffOnly(%q, %q) = %v, want %v", tc.task, tc.result, got, tc.want)

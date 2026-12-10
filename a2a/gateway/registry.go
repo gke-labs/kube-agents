@@ -1077,9 +1077,16 @@ func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
 		if !ok || child.Lineless {
 			return false
 		}
-		// A line whose placeholder post failed left no message: the child
-		// is active with no line id, and the room has seen nothing of it.
-		if rec.ActiveTask != nil && rec.ActiveTask.TaskID == id && rec.ActiveTask.StatusMsgID == "" {
+		// The child's line id: the active task's for a single child, the
+		// child's own entry's for a batch child (started KeepActive, which
+		// never holds the active slot). None means its placeholder post failed
+		// or the child gave up the slot before this terminal, so the room may
+		// have seen nothing of it, and the hand-off line posts.
+		line := child.StatusMsgID
+		if rec.ActiveTask != nil && rec.ActiveTask.TaskID == id {
+			line = rec.ActiveTask.StatusMsgID
+		}
+		if line == "" {
 			return false
 		}
 	}
