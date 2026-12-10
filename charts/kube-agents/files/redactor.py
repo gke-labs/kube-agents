@@ -309,7 +309,11 @@ class AuditRedactor:
     SLACK_TOKEN_PATTERN = re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}")
     # The token patterns whose open-ended body takes a glued key's letters
     # (#8714, #8828): `_redact_glued_kv_pairs` masks each such token up to the
-    # key first. JWT segments and fixed-length keys end before a key can glue on.
+    # key first. Not covered: a key glued to a JWT's last segment, whose mask
+    # takes the key, and one glued to a bearer or basic value with no listed
+    # token in it (`Bearer <value>token: v`), whose mask takes the key with the
+    # value; in both the value after the sign stays. Fixed-length keys end
+    # before a key can glue on.
     GLUED_TOKEN_PATTERNS = (
         GCP_OAUTH_TOKEN_PATTERN,
         GITHUB_TOKEN_PATTERN,
@@ -1170,9 +1174,15 @@ class AuditRedactor:
                     continue
                 name = cls.GLUED_KEY_NAME_PATTERN.search(line, found.start(), key_end)
                 if name is not None:
-                    # Masked up to the key's name, or the token's end when the
-                    # name starts after it (`ghp_<body>_token=v`).
-                    spans.append((found.start(), min(name.start(), found.end())))
+                    # Masked up to the key's name. Text between the token's end
+                    # and the name (`ghp_<body>-<more>_token=v`) goes with the
+                    # mask: left, inside a bearer value it stayed, since the
+                    # bearer rule then finds only the mask to take. A bare
+                    # joiner (`ghp_<body>_token=v`) stays, as before.
+                    kept_from = name.start()
+                    if kept_from > found.end() and not line[found.end():kept_from].strip("_-"):
+                        kept_from = found.end()
+                    spans.append((found.start(), kept_from))
         spans.sort()
         out: List[str] = []
         last = 0
