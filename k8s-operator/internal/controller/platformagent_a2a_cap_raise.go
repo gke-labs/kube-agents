@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"regexp"
 	"strconv"
 	"time"
@@ -298,10 +299,18 @@ func (r *PlatformAgentReconciler) openCapRaise(ctx context.Context, agent *agent
 	return r.writeCapRaiseRecord(ctx, agent, cm, rec)
 }
 
-// capRaiseImage is the image the Job runs: the operator's own, as for the
-// session-state compact (a2aKVCompactImage), so its binary is this
-// operator's version.
+// capRaiseImageEnvVar overrides the Job's image, read from the manager's own
+// env as OPERATOR_IMAGE is. A dev and test override: the chart leaves it
+// unset.
+const capRaiseImageEnvVar = "A2A_CAP_RAISE_IMAGE"
+
+// capRaiseImage is the image the Job runs: A2A_CAP_RAISE_IMAGE if set, else
+// the operator's own, as for the session-state compact (a2aKVCompactImage),
+// so its binary is this operator's version.
 func capRaiseImage() string {
+	if img := os.Getenv(capRaiseImageEnvVar); img != "" {
+		return img
+	}
 	return a2aKVCompactImage()
 }
 

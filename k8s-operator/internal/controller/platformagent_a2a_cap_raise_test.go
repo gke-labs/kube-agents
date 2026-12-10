@@ -452,3 +452,17 @@ func TestALateCapRaiseRunCreatesNoJob(t *testing.T) {
 		t.Errorf("record %+v, want closed expired", rec)
 	}
 }
+
+// Unset, the override leaves the Job on the compact's image; set, it names
+// the Job's image.
+func TestTheCapRaiseImageOverride(t *testing.T) {
+	t.Setenv(capRaiseImageEnvVar, "")
+	if got, want := capRaiseImage(), a2aKVCompactImage(); got != want {
+		t.Errorf("unset: %q, want the compact's %q", got, want)
+	}
+	t.Setenv(capRaiseImageEnvVar, "registry.example/k8s-operator:dev")
+	job := buildCapRaiseJob(a2aTestAgent(), capRaiseAttempt{RunID: "20261210-120000", TargetSeconds: 604800})
+	if got := job.Spec.Template.Spec.Containers[0].Image; got != "registry.example/k8s-operator:dev" {
+		t.Errorf("set: the Job runs %q", got)
+	}
+}
