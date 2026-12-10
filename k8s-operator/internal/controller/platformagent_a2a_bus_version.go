@@ -384,7 +384,10 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	// Current because the bus looks steady (#8951). A server that doesn't
 	// answer doesn't: alone it holds nothing on a bus that doesn't roll, and
 	// reading it each pass would cost a timeout every reconcile.
+	settledNow := false
 	if srv.read {
+		wasSettled := r.a2aBusServersSettled(agent)
+		settledNow = !wasSettled && recErr == nil && rec != nil && srv.answeredRun(rec.Version)
 		r.busServersSettled.Store(agent.UID, recErr == nil && rec != nil && srv.answeredRun(rec.Version))
 	}
 	switch {
@@ -517,6 +520,12 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 				}
 			}
 		}
+	}
+	if settledNow && requeue == 0 {
+		// This read is what a busReplicas change or a reshape held as a walk
+		// under way (a2aBusWalking) waits for, and the hold is decided before
+		// this guard in a pass: come back soon so it is decided again.
+		requeue = a2aBusWalkPoll
 	}
 	r.warnA2ABusVersion(agent, version)
 	if d.Record != nil {

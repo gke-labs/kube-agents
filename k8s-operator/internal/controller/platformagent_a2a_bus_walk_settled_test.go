@@ -4,10 +4,12 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -19,8 +21,8 @@ func TestServersBehindTheRecordAreReportedSteppingNotCurrent(t *testing.T) {
 	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
 	for pass := 1; pass <= 2; pass++ {
 		g := rig.reconcile()
-		if g.version.reason != a2aBusVersionReasonStepping || !strings.Contains(g.version.message, "2.12.15") {
-			t.Fatalf("pass %d = %+v, record %s; want Stepping naming the servers on 2.12.15", pass, g, rig.record())
+		if g.version.reason != a2aBusVersionReasonStepping || !strings.Contains(g.version.message, "2.12.15") || g.requeue != a2aBusWalkPoll {
+			t.Fatalf("pass %d = %+v, record %s; want Stepping naming the servers on 2.12.15, looking again in %v", pass, g, rig.record(), a2aBusWalkPoll)
 		}
 	}
 	rig.rolled("2.14.10")
@@ -63,9 +65,16 @@ func TestAnOperatorRestartCountsTheWalkUnderWayUntilItReadsTheServers(t *testing
 	if !rig.poller.r.a2aBusWalking(rig.agent()) {
 		t.Fatal("before any read the walk reads as done")
 	}
-	rig.reconcile()
+	// The pass whose read settles the walk comes back soon, so a change
+	// held for that read starts without waiting for an unrelated pass.
+	if g := rig.reconcile(); g.requeue == 0 {
+		t.Fatalf("the read that settled the walk = %+v; want a requeue", g)
+	}
 	if rig.poller.r.a2aBusWalking(rig.agent()) {
 		t.Fatal("a read found every server at the record and the walk still reads as under way")
+	}
+	if g := rig.reconcile(); g.requeue != 0 {
+		t.Fatalf("a settled steady bus = %+v; want no requeue", g)
 	}
 }
 
@@ -81,5 +90,33 @@ func restartBusPod(t *testing.T, rig *walkRig, name string) {
 	pod.Status.StartTime = &now
 	if err := rig.cl.Status().Update(context.Background(), pod); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// At the operator's version, a busReplicas change held for the first read
+// of the servers says so (not "from 2.14.10 to 2.14.10"), under a key of its
+// own, and a run already under way gets no such Event.
+func TestTheWaitForTheFirstReadIsNotedAsSuch(t *testing.T) {
+	t.Setenv(a2aNATSImageEnvVar, "")
+	m := newMigrationRig(t, busMigrationShrink, busMigrationPinning, 3, time.Now().Add(time.Hour))
+	m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.10")}
+	recorder := record.NewFakeRecorder(16)
+	m.r.Recorder = recorder
+	m.r.noteBusMigrationWaitsForWalk(m.agent, 1, 3)
+	if n := len(recorder.Events); n != 0 {
+		t.Fatalf("%d Events with a run under way, want none", n)
+	}
+	m.agent.Status.BusMigration = nil
+	m.r.noteBusMigrationWaitsForWalk(m.agent, 1, 3)
+	select {
+	case e := <-recorder.Events:
+		if strings.Contains(e, "from 2.14.10 to 2.14.10") || !strings.Contains(e, "read") {
+			t.Errorf("event %q, want one saying it waits for a read of the servers", e)
+		}
+	default:
+		t.Fatal("no Event for the change held for the first read")
+	}
+	if _, seen := m.r.busWalkMigrationNoted.Load(string(m.agent.UID) + "/2.14.10"); seen {
+		t.Error("the first-read note took the walk's own key for 2.14.10")
 	}
 }

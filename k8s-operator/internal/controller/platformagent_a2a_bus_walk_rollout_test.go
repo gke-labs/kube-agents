@@ -8,7 +8,9 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -219,6 +221,86 @@ func TestTheRollHoldsEdges(t *testing.T) {
 		}})
 		if msg, _ := m.r.a2aBusRollInFlight(context.Background(), m.agent); !strings.Contains(msg, "to be read") {
 			t.Fatalf("an unreadable StatefulSet: %q, want held until it is read", msg)
+		}
+	})
+}
+
+// A roll reverted to the current revision (kubectl rollout undo, or the
+// guard's repair back to the recorded image) reuses that revision, so the
+// StatefulSet reads current == update while pods on the abandoned revision
+// still roll back: a pod that isn't terminating and isn't on the update
+// revision is a roll in flight. A pod that is missing, or terminating, on a
+// settled revision isn't.
+func TestARollRevertedToTheCurrentRevisionStillHolds(t *testing.T) {
+	setPodRevision := func(t *testing.T, rig *walkRig, name, rev string) {
+		t.Helper()
+		pod := &corev1.Pod{}
+		if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: name}, pod); err != nil {
+			t.Fatal(err)
+		}
+		if pod.Labels == nil {
+			pod.Labels = map[string]string{}
+		}
+		pod.Labels[appsv1.ControllerRevisionHashLabelKey] = rev
+		if err := rig.cl.Update(context.Background(), pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setStatus := func(t *testing.T, rig *walkRig, updated int32) {
+		t.Helper()
+		sts := rig.sts()
+		sts.Status = appsv1.StatefulSetStatus{ObservedGeneration: sts.Generation, Replicas: 3, ReadyReplicas: 3, UpdatedReplicas: updated,
+			CurrentRevision: "rev-a", UpdateRevision: "rev-a"}
+		if err := rig.cl.Status().Update(context.Background(), sts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("reverted mid-roll", func(t *testing.T) {
+		rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+		setPodRevision(t, rig, "test-agent-a2a-nats-0", "rev-a")
+		setPodRevision(t, rig, "test-agent-a2a-nats-1", "rev-b")
+		setPodRevision(t, rig, "test-agent-a2a-nats-2", "rev-b")
+		setStatus(t, rig, 1)
+		if msg, _ := rig.poller.r.a2aBusRollInFlight(context.Background(), rig.agent()); !strings.Contains(msg, "1 of 3 updated") {
+			t.Fatalf("pods on another revision than current == update: %q, want held", msg)
+		}
+	})
+	t.Run("one pod missing on a settled revision", func(t *testing.T) {
+		rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+		setPodRevision(t, rig, "test-agent-a2a-nats-0", "rev-a")
+		setPodRevision(t, rig, "test-agent-a2a-nats-1", "rev-a")
+		pod := &corev1.Pod{}
+		if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-2"}, pod); err != nil {
+			t.Fatal(err)
+		}
+		if err := rig.cl.Delete(context.Background(), pod); err != nil {
+			t.Fatal(err)
+		}
+		setStatus(t, rig, 2)
+		if msg, _ := rig.poller.r.a2aBusRollInFlight(context.Background(), rig.agent()); msg != "" {
+			t.Fatalf("a missing pod on a settled revision: %q, want not held", msg)
+		}
+	})
+	t.Run("one pod terminating on a settled revision", func(t *testing.T) {
+		rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+		setPodRevision(t, rig, "test-agent-a2a-nats-0", "rev-a")
+		setPodRevision(t, rig, "test-agent-a2a-nats-1", "rev-a")
+		setPodRevision(t, rig, "test-agent-a2a-nats-2", "rev-a")
+		pod := &corev1.Pod{}
+		if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-2"}, pod); err != nil {
+			t.Fatal(err)
+		}
+		pod.Finalizers = append(pod.Finalizers, "test/hold")
+		pod.Labels[appsv1.ControllerRevisionHashLabelKey] = "rev-b"
+		if err := rig.cl.Update(context.Background(), pod); err != nil {
+			t.Fatal(err)
+		}
+		if err := rig.cl.Delete(context.Background(), pod); err != nil {
+			t.Fatal(err)
+		}
+		setStatus(t, rig, 2)
+		if msg, _ := rig.poller.r.a2aBusRollInFlight(context.Background(), rig.agent()); msg != "" {
+			t.Fatalf("a terminating pod on a settled revision: %q, want not held", msg)
 		}
 	})
 }

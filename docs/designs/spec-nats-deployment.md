@@ -120,11 +120,12 @@ controller hasn't observed its spec, or a server isn't on its new revision, Read
 that isn't Ready on a settled revision doesn't hold them, since a shrink is how a person brings
 such a bus down. The Event or refusal names the StatefulSet and how many servers are updated and
 Ready. A server whose pod is terminating or missing on a settled revision doesn't hold them either:
-the revisions decide, and the updated count only for a StatefulSet that reports none. The walk
-also counts as under way until a read of the servers finds every one that answers at the record,
-which covers servers held more than a released line apart under a steady StatefulSet, and an
-operator that has just restarted. Until then `A2ABusServerVersion` says `Stepping`, naming the
-servers behind, never `Current`.
+the revisions decide, and a pod that isn't terminating on another revision is a roll reverted to
+the current one. The walk also counts as under way until a read of the servers finds every one
+that answers at the record, which holds these changes over servers more than a released line
+apart under a steady StatefulSet, and after an operator restart until its first read. Until then
+`A2ABusServerVersion` says `Stepping`, naming the servers behind, never `Current`, unless the bus
+is held, when it is absent and `A2ABusImageHeld` says why.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
