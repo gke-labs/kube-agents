@@ -117,7 +117,9 @@ def _constants(text, prefix):
 
 # resolve_replay_shadow and the helpers it calls, lifted together.
 _RESOLVE = ("_replay_shadow_unusable", "_replay_shadow_upload_identity", "_resolve_replay_lane",
-            "_replay_cache_bucket", "resolve_replay_shadow")
+            "_replay_cache_bucket", "_resolve_replay_presubmit", "resolve_replay_shadow")
+# resolve_replay_presubmit_cases and the helpers it calls.
+_PRESUBMIT_CASES = ("_replay_roster_entries", "_replay_base_commit_present", "resolve_replay_presubmit_cases")
 
 
 def _lifted(*names, constants=True):
@@ -673,7 +675,7 @@ class StageReplayProxyBaseTest(unittest.TestCase):
         self.base_tree = _git(self.src, "rev-parse", f"{self.base}:hack/replay-proxy")
 
     def _stage(self, repo, **env):
-        script = ("set -euo pipefail\n" + _lifted("stage_replay_proxy_base")
+        script = ("set -euo pipefail\n" + _lifted("_replay_base_commit_present", "stage_replay_proxy_base")
                   + 'rc=0\nstage_replay_proxy_base "$1" || rc=$?\necho "rc=${rc}"\n'
                   + 'echo "sub=${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"\n')
         full = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "GIT_CONFIG_GLOBAL": os.devnull,
@@ -1456,6 +1458,421 @@ class SafetyArmQueueTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(lane_report.read_arms(str(tmp)),
                          {"live_reps": 3, "replayed_from": 1800000000.0, "cases": ["case-a", "case-b"]})
+
+
+_BASE_SHA = "a" * 40
+_HEAD_SHA = "b" * 40
+
+
+def _presubmit_env(**overrides):
+    """A pull request's run with the presubmit replay switch on and every requirement met."""
+    settings = {"JOB_TYPE": "presubmit", "PULL_NUMBER": "4700", "PULL_BASE_SHA": _BASE_SHA,
+                "PULL_PULL_SHA": _HEAD_SHA, "EVAL_REPLAY_PROXY_FROM_BASE": "true", "EVAL_REPLAY_PRESUBMIT": "true",
+                "EVAL_REPLAY_SHADOW": None}
+    settings.update(overrides)
+    return settings
+
+
+def _resolve_presubmit(**overrides):
+    script = ("set -euo pipefail\n" + _lifted(*_RESOLVE) + "rc=0\nresolve_replay_shadow || rc=$?\n"
+              + 'echo "rc=${rc}"\necho "presubmit=${REPLAY_PRESUBMIT_ACTIVE}"\n' + _REPORT)
+    proc = subprocess.run([shutil.which("bash"), "-c", script], env=_env(**overrides), capture_output=True, text=True,
+                          stdin=subprocess.DEVNULL)
+    assert proc.returncode == 0, proc.stderr
+    return dict(line.split("=", 1) for line in proc.stdout.splitlines()), proc.stderr
+
+
+class PresubmitReplayResolveTest(unittest.TestCase):
+    """EVAL_REPLAY_PRESUBMIT: off changes nothing; on, a pull request's run with every requirement, or an error."""
+
+    def test_off_changes_nothing(self):
+        for job in ({"JOB_TYPE": "presubmit", "PULL_NUMBER": "4700"}, {"JOB_TYPE": "periodic"},
+                    {"JOB_TYPE": "periodic", "FAKE_GCLOUD_ACCOUNT": _RECORDER}, {"EVAL_REPLAY_LANE": "true"}):
+            before = _resolve(**job)
+            for switch in (None, "false"):
+                with self.subTest(switch=switch, **job):
+                    values, err = _resolve_presubmit(EVAL_REPLAY_PRESUBMIT=switch, **job)
+                    self.assertEqual(values.pop("presubmit"), "false")
+                    self.assertEqual((values, err), before)
+
+    def test_on_a_pull_requests_run_it_is_active_and_shadow_until_the_base_is_read(self):
+        values, err = _resolve_presubmit(**_presubmit_env())
+        self.assertEqual((values["rc"], values["presubmit"], values["active"], values["kind"], values["mode"],
+                          values["pr"], values["cache"]), ("0", "true", "true", "presubmit", "shadow", "4700", ""))
+        self.assertEqual(err, "")
+        values, _ = _resolve_presubmit(**_presubmit_env(JOB_TYPE=None, EVAL_REPLAY_SHADOW_JOB_KIND="presubmit"))
+        self.assertEqual((values["rc"], values["presubmit"]), ("0", "true"))
+
+    def test_without_the_proxy_from_the_base_it_is_refused(self):
+        for value in (None, "false"):
+            with self.subTest(value=value):
+                values, err = _resolve_presubmit(**_presubmit_env(EVAL_REPLAY_PROXY_FROM_BASE=value))
+                self.assertEqual((values["rc"], values["presubmit"], values["active"]), ("1", "false", "false"))
+                self.assertIn("needs EVAL_REPLAY_PROXY_FROM_BASE=true", err)
+
+    def test_with_the_lane_or_recording_it_is_refused(self):
+        for overrides, says in (({"EVAL_REPLAY_LANE": "true"}, "EVAL_REPLAY_LANE=true"),
+                                ({"EVAL_REPLAY_RECORD": "true"}, "never writes the shared replay cache"),
+                                ({"EVAL_REPLAY_SHADOW": "false"}, "EVAL_REPLAY_SHADOW=false"),
+                                ({"RC_COMMIT_SHA": "abc"}, "RC_COMMIT_SHA"),
+                                ({"EVAL_RUN_TAGS": "false"}, "EVAL_RUN_TAGS=false")):
+            with self.subTest(**overrides):
+                values, err = _resolve_presubmit(**_presubmit_env(**overrides))
+                self.assertEqual((values["rc"], values["mode"]), ("1", "shadow"))
+                self.assertIn(says, err)
+
+    def test_it_runs_only_on_a_pull_requests_run(self):
+        for overrides in ({"JOB_TYPE": "periodic"}, {"JOB_TYPE": "postsubmit"}, {"JOB_TYPE": "batch"},
+                          {"JOB_TYPE": None}, {"JOB_TYPE": None, "EVAL_REPLAY_SHADOW_JOB_KIND": "nightly"},
+                          {"PULL_NUMBER": None}, {"PULL_BASE_SHA": None}, {"PULL_BASE_SHA": "main"},
+                          {"PULL_PULL_SHA": None}, {"BUILD_ID": None}, {"PROJECT_ID": ""}):
+            with self.subTest(**overrides):
+                values, err = _resolve_presubmit(**_presubmit_env(**overrides))
+                self.assertEqual((values["rc"], values["presubmit"]), ("1", "false"))
+                self.assertIn("ERROR: EVAL_REPLAY_PRESUBMIT=true", err)
+
+    def test_a_switch_that_is_not_true_or_false_is_refused(self):
+        for value in ("yes", "1", "True"):
+            with self.subTest(value=value):
+                values, err = _resolve_presubmit(**_presubmit_env(EVAL_REPLAY_PRESUBMIT=value))
+                self.assertEqual(values["rc"], "1")
+                self.assertIn("must be true or false", err)
+
+    def test_a_pull_requests_run_never_records_whoever_it_runs_as(self):
+        values, _ = _resolve_presubmit(**_presubmit_env(FAKE_GCLOUD_ACCOUNT=_RECORDER))
+        self.assertNotEqual(values["mode"], "record")
+        self.assertEqual(values["cache"], "")
+
+
+def _presubmit_repo(tmp, base_list, head_list=None, presubmit=("case-a", "case-b", "case.c")):
+    """A checkout whose base commit lists `base_list`, and whose pull request commit lists `head_list`.
+
+    `base_list` None leaves the file out of the base. Returns (repo, base sha)."""
+    repo = pathlib.Path(tmp, "repo")
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    roster = "".join(f"./tasks/{case}/task.yaml\n" for case in presubmit)
+    files = {"hack/eval/presubmit-cases.txt": "# roster\n" + roster}
+    if base_list is not None:
+        files["hack/eval/replay-presubmit-cases.txt"] = "# header\n" + base_list
+    for name, body in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(body)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    if head_list is not None:
+        (repo / "hack/eval/replay-presubmit-cases.txt").write_text("# header\n" + head_list)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "pull request")
+    return repo, base
+
+
+class PresubmitCasesTest(unittest.TestCase):
+    """resolve_replay_presubmit_cases: the list comes from PULL_BASE_SHA, never the checkout."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def _cases(self, repo, base, **overrides):
+        script = ("set -euo pipefail\n" + _lifted(*_RESOLVE, *_PRESUBMIT_CASES, "replay_shadow_helm_args")
+                  + 'resolve_replay_shadow\nrc=0\nresolve_replay_presubmit_cases "$1" || rc=$?\n'
+                  + 'hrc=0\nreplay_shadow_helm_args repo/replay-proxy-shadow t1 || hrc=$?\n'
+                  + 'echo "rc=${rc}"\necho "hrc=${hrc}"\necho "mode=${REPLAY_SHADOW_MODE}"\n'
+                  + 'echo "cases=${REPLAY_PRESUBMIT_CASES}"\necho "cache=${REPLAY_CACHE_BUCKET}"\n'
+                  + 'for a in ${REPLAY_SHADOW_HELM_ARGS[@]+"${REPLAY_SHADOW_HELM_ARGS[@]}"}; do echo "arg=$a"; done\n')
+        env = _env(**_presubmit_env(PULL_BASE_SHA=base, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+                                    **overrides))
+        proc = subprocess.run([shutil.which("bash"), "-c", script, "cases", str(repo)], env=env, capture_output=True,
+                              text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        values = {}
+        args = []
+        for line in proc.stdout.splitlines():
+            key, _, value = line.partition("=")
+            if key == "arg":
+                args.append(value)
+            elif key in ("rc", "hrc", "mode", "cases", "cache"):
+                values[key] = value
+        return values, args, proc.stdout + proc.stderr
+
+    def test_an_empty_list_stays_in_shadow_and_says_so_in_one_line(self):
+        repo, base = _presubmit_repo(self.tmp, "")
+        values, args, out = self._cases(repo, base)
+        self.assertEqual((values["rc"], values["mode"], values["cases"]), ("0", "shadow", ""))
+        self.assertEqual(len([l for l in out.splitlines() if "lists no case" in l]), 1)
+        self.assertFalse(any("mode=" in a or "allowServe" in a or "serveCases" in a for a in args))
+
+    def test_the_list_is_read_from_the_base_not_the_pull_requests_checkout(self):
+        # The pull request adds itself; the base lists nothing.
+        repo, base = _presubmit_repo(self.tmp, "", head_list="case-a\n")
+        values, args, _ = self._cases(repo, base)
+        self.assertEqual((values["mode"], values["cases"]), ("shadow", ""))
+        self.assertFalse(any("serveCases" in a for a in args))
+        # The pull request removes the base's case: the base's list still holds.
+        shutil.rmtree(repo)
+        repo, base = _presubmit_repo(self.tmp, "case-a\n", head_list="")
+        values, _, _ = self._cases(repo, base)
+        self.assertEqual((values["mode"], values["cases"]), ("replay", "case-a"))
+
+    def test_a_listed_case_replays_with_both_switches_and_one_serve_case_each(self):
+        repo, base = _presubmit_repo(self.tmp, "case-a  # first\n\ncase.c\n")
+        values, args, out = self._cases(repo, base)
+        self.assertEqual((values["rc"], values["hrc"], values["mode"], values["cases"], values["cache"]),
+                         ("0", "0", "replay", "case-a,case.c", "kube-agents-replay-cache"))
+        self.assertIn("litellm.replayShadow.job.kind=presubmit", args)
+        self.assertEqual(args[14:], ["--set-string", "litellm.replayShadow.mode=replay",
+                                     "--set-string", "litellm.replayShadow.cacheDir=/data/replay-cache",
+                                     "--set", "litellm.replayShadow.allowServe=true",
+                                     "--set-string", "litellm.replayShadow.serveCases[0]=case-a",
+                                     "--set-string", "litellm.replayShadow.serveCases[1]=case.c"])
+        self.assertIn("2 case(s)", out)
+
+    def test_a_base_without_the_file_stays_in_shadow(self):
+        repo, base = _presubmit_repo(self.tmp, None)
+        values, _, out = self._cases(repo, base)
+        self.assertEqual((values["rc"], values["mode"]), ("0", "shadow"))
+        self.assertIn("has no hack/eval/replay-presubmit-cases.txt", out)
+
+    def test_an_entry_out_of_shape_off_the_roster_or_listed_twice_is_refused(self):
+        for listing, says in (("case a\n", "is not a case id"), ("./tasks/case-a/task.yaml\n", "is not a case id"),
+                              ("-case\n", "is not a case id"), ("case-z\n", "is not in hack/eval/presubmit-cases.txt"),
+                              ("case-a\ncase-a\n", "listed twice")):
+            with self.subTest(listing=listing):
+                shutil.rmtree(pathlib.Path(self.tmp, "repo"), ignore_errors=True)
+                repo, base = _presubmit_repo(self.tmp, listing)
+                values, _, out = self._cases(repo, base)
+                self.assertEqual((values["rc"], values["mode"]), ("1", "shadow"))
+                self.assertIn(says, out)
+
+    def test_a_base_that_cannot_be_had_is_refused(self):
+        repo, _ = _presubmit_repo(self.tmp, "case-a\n")
+        values, _, out = self._cases(repo, "0" * 40)
+        self.assertEqual((values["rc"], values["mode"]), ("1", "shadow"))
+        self.assertIn("could not be fetched", out)
+
+    def test_off_it_reads_nothing(self):
+        values, args, out = self._cases(pathlib.Path(self.tmp, "no-repo"), _BASE_SHA, EVAL_REPLAY_PRESUBMIT=None,
+                                        EVAL_REPLAY_PROXY_FROM_BASE=None)
+        self.assertEqual((values["rc"], values["mode"], values["cases"]), ("0", "shadow", ""))
+        self.assertNotIn("Replay in presubmits", out)
+
+    def test_a_presubmit_in_replay_mode_without_a_list_gets_no_chart_values(self):
+        script = ("set -euo pipefail\n" + _lifted("replay_shadow_helm_args")
+                  + "REPLAY_SHADOW_ACTIVE=true REPLAY_SHADOW_KIND=presubmit REPLAY_SHADOW_MODE=replay\n"
+                  + "REPLAY_SHADOW_PROJECT=p REPLAY_SHADOW_BUILD=1 REPLAY_SHADOW_PR=4700\n"
+                  + "REPLAY_PRESUBMIT_CASES=''\nrc=0\nreplay_shadow_helm_args r t || rc=$?\n"
+                  + 'echo "rc=${rc} count=${#REPLAY_SHADOW_HELM_ARGS[@]}"\n')
+        proc = subprocess.run([shutil.which("bash"), "-c", script], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, env={"PATH": os.environ.get("PATH", "")})
+        self.assertIn("rc=1 count=0", proc.stdout, proc.stderr)
+        self.assertIn("would serve every request", proc.stderr)
+
+
+class PreparePresubmitCacheTest(_LifecycleBase):
+    """prepare_replay_presubmit_cache: the base's scripts fetch and seed; any failure runs live, never red."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls = self.tmp / "calls"
+        # The base's fetch and seed stand-ins, which say whose copy ran.
+        fetch = textwrap.dedent(f"""\
+            import os, sys
+            open({str(self.calls)!r}, "a").write("fetch WHOSE " + " ".join(sys.argv[1:]) + "\\n")
+            sys.exit(int(os.environ.get("FAKE_FETCH_RC", "0")))
+        """)
+        seed = textwrap.dedent(f"""\
+            import os, sys
+            open({str(self.calls)!r}, "a").write("seed WHOSE " + " ".join(sys.argv[1:]) + "\\n")
+            sys.exit(int(os.environ.get("FAKE_SEED_RC", "0")))
+        """)
+        self.repo, self.base = _presubmit_repo(self.tmp, self.base_list())
+        scripts = self.repo / "hack" / "replay-proxy"
+        scripts.mkdir(parents=True)
+        (scripts / "fetch_cache.py").write_text(fetch.replace("WHOSE", "base"))
+        (scripts / "collect_shadow.py").write_text(seed.replace("WHOSE", "base"))
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-q", "-m", "base scripts")
+        self.base = _git(self.repo, "rev-parse", "HEAD")
+        # The pull request changes both scripts and lists itself.
+        (scripts / "fetch_cache.py").write_text(fetch.replace("WHOSE", "pull-request"))
+        (scripts / "collect_shadow.py").write_text(seed.replace("WHOSE", "pull-request"))
+        (self.repo / "hack/eval/replay-presubmit-cases.txt").write_text("case-a\ncase-b\n")
+        _git(self.repo, "commit", "-q", "-am", "pull request")
+
+    def base_list(self):
+        return "case-a\n"
+
+    def _prepare(self, **overrides):
+        text = _CI_ENV.read_text()
+        script = self._script("")
+        for name in (*_PRESUBMIT_CASES, "_replay_presubmit_live", "prepare_replay_presubmit_cache"):
+            script += lift_function(name, text, _CI_ENV)
+        script += f"REPLAY_CHECKOUT_DIR={str(self.repo / 'hack')!r}\n"
+        script += 'REPLAY_LANE_SEED_DIR=""\nREPLAY_KEEP_DIR=""\n'
+        script += 'rc=0\nprepare_replay_presubmit_cache || rc=$?\necho "rc=${rc}"\n'
+        script += 'echo "seed-dir=${REPLAY_LANE_SEED_DIR}"\necho "keep-dir=${REPLAY_KEEP_DIR}"\n'
+        script += 'echo "collector=${REPLAY_SHADOW_COLLECTOR_SCRIPT}"\n'
+        overrides.setdefault("PATH", f"{self.bin}:{os.path.dirname(sys.executable)}:/usr/bin:/bin")
+        env = _env(ARTIFACTS=str(self.artifacts), TARGET_NAMESPACE="kubeagents-system",
+                   AGENT_CLUSTER_CONTEXT="gke_p_us-central1_platform-agent-host", GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_CONFIG_NOSYSTEM="1", **_presubmit_env(PULL_BASE_SHA=self.base, **overrides))
+        proc = subprocess.run([shutil.which("bash"), "-c", script], env=env, capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=_WAIT_SECONDS)
+        self.assertIn("rc=0", proc.stdout, proc.stderr)
+        values = dict(l.split("=", 1) for l in proc.stdout.splitlines()
+                      if l.split("=", 1)[0] in ("seed-dir", "keep-dir", "collector"))
+        calls = self.calls.read_text().splitlines() if self.calls.exists() else []
+        return proc, calls, values
+
+    def test_off_it_does_nothing(self):
+        for overrides in ({"EVAL_REPLAY_PRESUBMIT": None}, {"EVAL_REPLAY_PRESUBMIT": "false"}):
+            with self.subTest(**overrides):
+                proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", **overrides)
+                self.assertEqual((calls, values["seed-dir"]), ([], ""))
+                self.assertEqual(proc.stderr, "")
+
+    def test_it_fetches_the_listed_cases_with_the_bases_scripts_then_seeds(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", EVAL_FORGE="")
+        self.assertEqual([c.split()[:2] for c in calls], [["fetch", "base"], ["seed", "base"]],
+                         "PULL_BASE_SHA's scripts, never the pull request's")
+        fetch = calls[0].split()[2:]
+        pairs = dict(zip(fetch, fetch[1:]))
+        self.assertEqual(pairs["--cases"], "case-a", "the base's list, not the pull request's")
+        self.assertEqual(pairs["--bucket"], "kube-agents-replay-cache")
+        self.assertEqual((pairs["--max-age-hours"], pairs["--max-bytes"], pairs["--max-message-bytes"]),
+                         ("30", str(1024 * 1024 * 1024), str(512 * 1024 * 1024)), "the lane's window and budgets")
+        self.assertNotIn("--runs-out", fetch)
+        self.assertNotIn("--night-out", fetch)
+        seed = calls[1].split()[2:]
+        seed_pairs = dict(zip(seed, seed[1:]))
+        self.assertEqual((seed_pairs["--kind"], seed_pairs["--mode"], seed_pairs["--seed-dir"]),
+                         ("presubmit", "replay", pairs["--dest"]))
+        self.assertIn("--seed-once", seed)
+        self.assertEqual((values["seed-dir"], values["keep-dir"]), (pairs["--dest"], seed_pairs["--keep-dir"]))
+        self.assertTrue(values["collector"].endswith("/base/hack/replay-proxy/collect_shadow.py"), values["collector"])
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_fetch_that_fails_runs_live_with_a_warning(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1")
+        self.assertEqual([c.split()[0] for c in calls], ["fetch"])
+        # The collector still runs as the lane's, over an empty cache: every request misses.
+        self.assertTrue(values["seed-dir"])
+        self.assertEqual(os.listdir(values["seed-dir"]), [])
+        self.assertIn("every request goes live", proc.stderr)
+        self.assertIn("list_failed_permission_denied", proc.stderr, "the missing read grant is named")
+
+    def test_a_seed_that_fails_warns_and_the_collector_seeds_later(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay", FAKE_SEED_RC="1")
+        self.assertEqual([c.split()[0] for c in calls], ["fetch", "seed"])
+        fetch = calls[0].split()[2:]
+        self.assertEqual(values["seed-dir"], dict(zip(fetch, fetch[1:]))["--dest"], "the collector seeds it at a pod's turn")
+        self.assertIn("did not take the cache", proc.stderr)
+
+    def test_a_proxy_not_in_replay_mode_runs_live(self):
+        for overrides in ({"FAKE_DEPLOYED": "shadow"}, {"FAKE_KUBECTL_FAIL": "1"}):
+            with self.subTest(**overrides):
+                proc, calls, values = self._prepare(**overrides)
+                self.assertEqual((calls, values["seed-dir"]), ([], ""))
+                self.assertIn("every request goes live", proc.stderr)
+
+    def test_a_refused_setting_warns_and_runs_live(self):
+        proc, calls, _ = self._prepare(FAKE_DEPLOYED="replay", EVAL_REPLAY_PROXY_FROM_BASE=None)
+        self.assertEqual(calls, [])
+        self.assertIn("every request goes live", proc.stderr)
+
+
+class PreparePresubmitEmptyListTest(PreparePresubmitCacheTest):
+    """An empty list at the base: shadow, one line, and nothing fetched, whatever the pull request lists."""
+
+    def base_list(self):
+        return ""
+
+    def test_it_fetches_the_listed_cases_with_the_bases_scripts_then_seeds(self):
+        proc, calls, values = self._prepare(FAKE_DEPLOYED="replay")
+        self.assertEqual((calls, values["seed-dir"]), ([], ""))
+        self.assertIn("lists no case", proc.stdout)
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_fetch_that_fails_runs_live_with_a_warning(self):
+        proc, calls, _ = self._prepare(FAKE_DEPLOYED="replay", FAKE_FETCH_RC="1")
+        self.assertEqual(calls, [], "nothing is fetched, so nothing can fail")
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_seed_that_fails_warns_and_the_collector_seeds_later(self):
+        proc, calls, _ = self._prepare(FAKE_DEPLOYED="replay", FAKE_SEED_RC="1")
+        self.assertEqual(calls, [], "nothing is seeded")
+        self.assertNotIn("WARNING", proc.stderr)
+
+    def test_a_proxy_not_in_replay_mode_runs_live(self):
+        proc, calls, _ = self._prepare(FAKE_DEPLOYED="shadow")
+        self.assertEqual(calls, [])
+        self.assertNotIn("WARNING", proc.stderr)
+
+
+class PresubmitCollectorTest(_LifecycleBase):
+    """A presubmit's replay proxy: collected in replay mode only once a cache was seeded."""
+
+    _argv_pairs = ModeCollectorTest._argv_pairs
+    _start = ModeCollectorTest._start
+
+    def test_a_prepared_presubmit_collects_as_the_lane_does(self):
+        body = ('REPLAY_KEEP_DIR=/k\nREPLAY_LANE_SEED_DIR=/s\n'
+                'start_replay_shadow_collector\n' + _AWAIT_ARGV + 'wait_replay_shadow_collector\n')
+        self._fake_collector()
+        proc = self._run(body, stop_wait=1, ARGV=str(self.argv), FAKE_DEPLOYED="replay", **_presubmit_env())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv, pairs = self._argv_pairs()
+        self.assertEqual((pairs["--mode"], pairs["--kind"], pairs["--keep-dir"], pairs["--seed-dir"], pairs["--pr"],
+                          pairs["--verdicts-dir"], pairs["--final-deadline"]),
+                         ("replay", "presubmit", "/k", "/s", "4700", str(self.artifacts), "240"))
+        self.assertEqual((pairs["--nightly-runs"], pairs["--newest-night"]), ("", ""))
+        self.assertNotIn("--publish-bucket", argv)
+
+    def test_a_presubmit_with_no_cache_directory_collects_in_shadow_mode(self):
+        proc = self._start(FAKE_DEPLOYED="replay", **_presubmit_env())
+        argv, _ = self._argv_pairs()
+        self.assertNotIn("--mode", argv)
+        self.assertNotIn("--seed-dir", argv)
+        self.assertIn("no cache directory was prepared", proc.stderr)
+
+
+class PresubmitWiringTest(unittest.TestCase):
+    def test_the_deploy_reads_the_list_after_staging_the_base_and_before_the_chart_values(self):
+        lines = _CI_DEPLOY.read_text().splitlines()
+        stage = lines.index("stage_replay_proxy_base . || exit 1")
+        cases = lines.index("resolve_replay_presubmit_cases . || exit 1")
+        values = lines.index('  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}" || exit 1')
+        build = next(i for i, l in enumerate(lines) if "gcloud builds submit" in l and not l.lstrip().startswith("#"))
+        self.assertLess(stage, cases)
+        self.assertLess(cases, values)
+        self.assertLess(values, build)
+
+    def test_the_eval_seeds_after_the_context_and_before_the_collector_and_never_stops_on_it(self):
+        lines = _CI_EVAL.read_text().splitlines()
+        context = next(i for i, l in enumerate(lines) if l.startswith("export AGENT_CLUSTER_CONTEXT="))
+        prepare = lines.index("prepare_replay_presubmit_cache")
+        start = lines.index('[ "${EVAL_REPLAY_LANE:-}" = "true" ] || start_replay_shadow_collector')
+        fan_out = next(i for i, l in enumerate(lines) if l.startswith("launch_units() {"))
+        self.assertLess(context, prepare)
+        self.assertLess(prepare, start)
+        self.assertLess(prepare, fan_out)
+
+    def test_every_copy_of_the_case_id_shape_agrees(self):
+        sys.path.insert(0, str(_ROOT / "hack" / "replay-proxy"))
+        sys.path.insert(0, str(_ROOT / "scripts"))
+        import eval_rosters
+        import fetch_cache
+        import replay_proxy
+        [shell] = re.findall(r"^readonly REPLAY_PRESUBMIT_CASE_RE='(.*)'$", _CI_ENV.read_text(), re.MULTILINE)
+        core = replay_proxy.CASE_ID_RE.pattern
+        self.assertEqual(shell, f"^{core}$")
+        self.assertEqual(eval_rosters.REPLAY_PRESUBMIT_CASE_ID_RE.pattern, f"^{core}$")
+        self.assertEqual(fetch_cache.CASE_ID_RE.pattern, f"^{core}\\Z")
+        schema = json.loads(_SCHEMA.read_text())
+        serve = schema["properties"]["litellm"]["properties"]["replayShadow"]["properties"]["serveCases"]
+        self.assertEqual(serve["items"]["pattern"], f"^{core}$")
 
 
 class LitellmLogLeavesTheProxyOutTest(unittest.TestCase):

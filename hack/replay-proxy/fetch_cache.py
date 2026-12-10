@@ -95,6 +95,18 @@ sizes is charged as an empty file), and those removed after the download for
 want of room, at their real size. A slot removed for naming no arrived answer
 is not counted there. A limit the cache has outgrown shows as a number.
 
+`--cases a,b` (a pull request's replay, hack/ci-env.sh's
+prepare_replay_presubmit_cache) keeps the fetch to builds whose in-window
+records list a graded run of one of those cases (`runs`, each with its
+`case`), and leaves every other build's records out as `other_case_records`,
+whatever they confirm. The trust, window, mode, forge and version rules and
+both budgets are as without it. A record attributes its answers to its build,
+not to one run, so a kept build brings every answer its night produced, the
+other cases' included; the proxy serves only the listed cases' requests
+(REPLAY_SERVE_CASES), so the filter shortens the fetch and the seed and never
+widens what is served. A build none of whose records lists a run of a listed
+case is left out even when another case's run there produced the same answer.
+
 `--print-commit` downloads nothing but records, and prints the commit the
 newest recording night ran (each record's `job.commit`, publish_cache.py), so
 the lane's Prow job can check it out before anything else runs and replay the
@@ -276,6 +288,11 @@ GIT_TIMEOUT_SECONDS = 60.0
 # What `--ancestor-of` resolves to: a commit, never a tree or tag object.
 GIT_COMMIT_SUFFIX = "^{commit}"
 ANCESTOR_UNRESOLVED = "ancestor_unresolved"
+# --cases: one case id per entry, comma-separated, the shape the proxy takes in
+# REPLAY_SERVE_CASES (replay_proxy.CASE_ID_RE). An empty list is refused
+# rather than read as no filter.
+CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
+CASES_SEPARATOR = ","
 
 Run = Callable[..., Optional[subprocess.CompletedProcess]]
 
@@ -396,6 +413,9 @@ class Fetched:
     # The newest night of the lane's mode and forge (newest_night), as --night-out writes it.
     night_builds: List[str] = field(default_factory=list)
     night_commit_builds: Dict[str, List[str]] = field(default_factory=dict)
+    # --cases: in-window records of builds that graded none of the listed cases, and the builds kept.
+    other_case_records: int = 0
+    case_builds: List[str] = field(default_factory=list)
 
     def count(self, table: Dict[str, int], kind: str, n: int = 1) -> None:
         table[kind] = table.get(kind, 0) + n
@@ -532,8 +552,11 @@ class Fetcher:
     def __init__(self, *, bucket: str, version: str, run: Run, max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
                  max_bytes: int = DEFAULT_MAX_BYTES, max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
                  clock: Callable[[], float] = time.time,
-                 mode: str = P.MODE_NEXT, forge: str = P.DEFAULT_FORGE, ancestry: Optional[Ancestry] = None):
+                 mode: str = P.MODE_NEXT, forge: str = P.DEFAULT_FORGE, ancestry: Optional[Ancestry] = None,
+                 cases: Optional[Sequence[str]] = None):
         self.bucket = bucket
+        # --cases: objects come only from builds that graded one of these; None takes every build.
+        self.cases = frozenset(cases) if cases is not None else None
         # --ancestor-of: the night is chosen among builds whose commit this says is an ancestor.
         self.ancestry = ancestry
         # The lane's own install mode and forge: objects come only from records of the same.
@@ -706,6 +729,17 @@ class Fetcher:
         self._produced(record)
         self._produced_counts(record)
         return self._commit(record)
+
+    def _case_builds(self, records: Dict[str, object]) -> Set[str]:
+        """--cases: the builds whose records (key -> content) list a graded run of a listed case."""
+        out: Set[str] = set()
+        for key, record in records.items():
+            runs = record.get(P.RECORD_RUNS) if isinstance(record, dict) else None
+            if not isinstance(runs, list):
+                continue
+            if any(isinstance(r, dict) and r.get(P.RUN_CASE) in self.cases for r in runs):  # type: ignore[operator]
+                out.add(RECORD_KEY_RE.match(key).group(1))  # type: ignore[union-attr]
+        return out
 
     def night_commit(self) -> NightCommit:
         """The commit the newest night of the lane's mode and forge ran (module docstring, --print-commit).
@@ -894,6 +928,13 @@ class Fetcher:
                 if isinstance(runs, list):
                     result.verdict_records += 1
                     result.runs[build] = [r for r in runs if isinstance(r, dict)]
+            # Every in-window record, read once: --cases decides a build by all of them.
+            recent: Dict[str, object] = {}
+            for key in keys:
+                build = RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
+                recent[key] = P.read_json(os.path.join(stage, BUILDS_DIR, build, os.path.basename(key)))
+            kept = self._case_builds(recent) if self.cases is not None else set()
+            result.case_builds = sorted(kept)
             confirmed: Dict[str, Tuple[str, int, str]] = {}
             # Per build, the alternates its in-window records say it produced
             # (listed or counted), and its newest record's count of each (weight()).
@@ -904,7 +945,7 @@ class Fetcher:
             # Newest first, so what the bound leaves out is the oldest.
             for key in reversed(keys):
                 build = RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
-                record = P.read_json(os.path.join(stage, BUILDS_DIR, build, os.path.basename(key)))
+                record = recent[key]
                 if not isinstance(record, dict):
                     continue
                 result.records += 1
@@ -920,6 +961,9 @@ class Fetcher:
                 counts = self._produced_counts(record)
                 if not self._same_job(record):
                     result.other_job_records += 1
+                    continue
+                if self.cases is not None and build not in kept:
+                    result.other_case_records += 1
                     continue
                 produced_by.setdefault(build, set()).update(produced, counts)
                 for pair, count in counts.items():
@@ -1083,6 +1127,17 @@ def default_run(kind: str, cmd: Sequence[str], timeout: float, input: Optional[b
     return proc
 
 
+def parse_cases(text: str) -> Optional[List[str]]:
+    """--cases's ids, sorted and once each; None when any entry is not a case id, and [] for none."""
+    out: Set[str] = set()
+    for entry in text.split(CASES_SEPARATOR):
+        entry = entry.strip()
+        if not CASE_ID_RE.match(entry):
+            return None
+        out.add(entry)
+    return sorted(out)
+
+
 def print_commit(fetcher: Fetcher) -> int:
     """--print-commit: the newest night's commit on stdout and 0, or nothing on stdout and 1; counts on stderr."""
     summary: Dict[str, object] = {"event": "print_commit"}
@@ -1143,9 +1198,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--ancestor-of", default="",
                         help="choose the newest night among builds whose commit is this commit or an ancestor of it")
     parser.add_argument("--repo", default=os.curdir, help="the git repository --ancestor-of is resolved in")
+    parser.add_argument("--cases", default=None,
+                        help="comma-separated case ids: fetch only from builds that graded one of them")
     args = parser.parse_args(argv)
     if not args.print_commit and not args.dest:
         parser.error("--dest is required unless --print-commit")
+    cases = parse_cases(args.cases) if args.cases is not None else None
+    if args.cases is not None and not cases:
+        parser.error(f"--cases names no case, or one that is not a case id: {args.cases!r}")
+    if cases is not None and args.print_commit:
+        parser.error("--cases is for a fetch, not --print-commit")
     summary: Dict[str, object] = {"event": "fetch", "version": args.version}
     if not P.valid_bucket(args.bucket) or not P.NORMALIZER_VERSION_RE.match(args.version):
         summary["error"] = "bad_arguments"
@@ -1163,7 +1225,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     fetcher = Fetcher(bucket=args.bucket, version=args.version, run=default_run,
                       max_age_hours=args.max_age_hours, max_bytes=args.max_bytes,
                       max_message_bytes=args.max_message_bytes,
-                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry)
+                      mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry, cases=cases)
     if args.print_commit:
         return print_commit(fetcher)
     try:
@@ -1186,6 +1248,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     summary[SUMMARY_DISK] = result.disk
     summary[SUMMARY_DISK_BY_BUDGET] = result.disk_by_budget
     summary[SUMMARY_LEFT_OUT_BYTES] = result.left_out_bytes
+    if cases is not None:
+        summary.update(cases=sorted(cases), case_builds=len(result.case_builds),
+                       other_case_records=result.other_case_records)
     print(json.dumps(summary, sort_keys=True))
     return 0 if answers_arrived(args.dest) else 1
 

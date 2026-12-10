@@ -1,0 +1,15 @@
+# The cases a pull request's eval replays under EVAL_REPLAY_PRESUBMIT=true:
+# for these, the replay proxy serves the trusted nightly's recorded answers
+# instead of calling the model (REPLAY_SERVE_CASES), and every other request
+# goes live (hack/replay-proxy/README.md, "Replay in presubmits").
+#
+# hack/ci-env.sh reads this file from the pull request's base commit
+# (PULL_BASE_SHA), never from the pull request's checkout, so a pull request
+# cannot add itself: an edit here takes effect on the pull requests opened or
+# rebased after it merges. With no case listed, nothing is replayed and the
+# proxy stays in shadow mode.
+#
+# One case id per line (a task's directory under bench/tasks/); `#` starts a
+# comment, blank lines are skipped. Every entry must be a case in
+# presubmit-cases.txt and listed once; the script refuses anything else, and
+# scripts/test_eval_rosters.py checks the same before merge.

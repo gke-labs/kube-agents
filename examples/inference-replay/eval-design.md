@@ -1040,6 +1040,8 @@ before stage 3 of the rollout (turning replay on):
    match the live ones, the collision report
    from shadow mode has been reviewed, the eval crew has decided the three gate questions above, and
    #1730 is fixed (or they're happy with stripping the recent-work section from the key).
+   The switch a presubmit job turns it on with, case by case, is `EVAL_REPLAY_PRESUBMIT`
+   ([Replay in presubmits](../../hack/replay-proxy/README.md#replay-in-presubmits)).
 4. **Look at polling.** If shadow mode shows most of the remaining misses come from the `sleep 60`
    polling loop, fix the polling rather than the cache.
 

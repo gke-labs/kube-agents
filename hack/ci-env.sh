@@ -375,9 +375,11 @@ readonly REPLAY_SHADOW_KUBECTL_TIMEOUT="30s"
 # shadow mode); only a trusted nightly, filed nightly, records, never a
 # nightly-untrusted one. Only REPLAY_SHADOW_NIGHTLY_RECORDER may create objects
 # in the cache bucket (docs/ci-pool-projects.md). The replay lane (EVAL_REPLAY_LANE=true, a periodic on main)
-# replays them and gates nothing. A presubmit stays in shadow mode, always:
-# the cache must never take an answer from pull-request code
+# replays them and gates nothing. A presubmit never records: the cache must
+# never take an answer from pull-request code
 # (examples/inference-replay/eval-design.md, "Who can write to the cache").
+# It stays in shadow mode unless EVAL_REPLAY_PRESUBMIT replays the base's
+# listed cases (REPLAY_PRESUBMIT_* below).
 readonly REPLAY_MODE_SHADOW="shadow"
 readonly REPLAY_MODE_RECORD="record"
 readonly REPLAY_MODE_REPLAY="replay"
@@ -437,8 +439,8 @@ readonly REPLAY_SHADOW_PULL_REFS=(PULL_NUMBER PULL_BASE_REF PULL_BASE_SHA PULL_P
 # PULL_BASE_SHA's tree instead of the checkout's, so a pull request cannot
 # change the code that decides key equality and what to serve
 # (examples/inference-replay/eval-design.md, "The proxy can't come from the
-# pull request"). Off, the build is what it was. It changes no mode: a
-# presubmit still stays in shadow (stage_replay_proxy_base).
+# pull request"). Off, the build is what it was. It changes no mode by itself
+# (stage_replay_proxy_base); EVAL_REPLAY_PRESUBMIT, which needs it, does.
 readonly REPLAY_PROXY_FROM_BASE_DEFAULT="false"
 # Where the base's files are extracted, under the repository root so the
 # Cloud Build upload carries them (cloudbuild-ci.yaml's replay-shadow-proxy
@@ -450,6 +452,31 @@ readonly REPLAY_PROXY_DOCKERFILE="hack/replay-proxy/Dockerfile"
 readonly REPLAY_PROXY_BASE_PATHS=(hack/replay-proxy agents/chat/defaults/plugins/common/redactor.py agents/platform/scripts/worker_transcript.py bench/kube_agents_bench/shell_words.py)
 # The clonerefs remote, fetched from when the base is not in the checkout.
 readonly REPLAY_PROXY_BASE_REMOTE="origin"
+# EVAL_REPLAY_PRESUBMIT=true (default false) replays a trusted nightly's answers
+# on a pull request's run, for the cases REPLAY_PRESUBMIT_CASES_FILE lists at
+# PULL_BASE_SHA, never the pull request's own copy, so a pull request cannot
+# add itself (hack/replay-proxy/README.md, "Replay in presubmits"). It needs
+# EVAL_REPLAY_PROXY_FROM_BASE=true, so the proxy, its normalizer and the fetch
+# and seed scripts are the base's too. An empty list keeps the proxy in shadow
+# mode. Unlike the replay lane, a cache it cannot fetch or seed never fails the
+# run: every request then goes live (prepare_replay_presubmit_cache).
+readonly REPLAY_PRESUBMIT_DEFAULT="false"
+readonly REPLAY_PRESUBMIT_CASES_FILE="hack/eval/replay-presubmit-cases.txt"
+# Every listed case must be one the presubmit runs, in the base's roster.
+readonly REPLAY_PRESUBMIT_ROSTER_FILE="hack/eval/presubmit-cases.txt"
+readonly REPLAY_PRESUBMIT_ROSTER_ENTRY_PREFIX="./tasks/"
+readonly REPLAY_PRESUBMIT_ROSTER_ENTRY_SUFFIX="/task.yaml"
+# A case id as the proxy takes one in REPLAY_SERVE_CASES (replay_proxy.CASE_ID_RE,
+# the chart schema's serveCases pattern, fetch_cache.CASE_ID_RE;
+# tests/test_ci_replay_shadow.py holds them equal).
+readonly REPLAY_PRESUBMIT_CASE_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$'
+# The base's scripts the eval runs: fetch_cache.py and collect_shadow.py, with
+# the modules they import, all in this one directory.
+readonly REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR="hack/replay-proxy"
+# The chart value the proxy's REPLAY_SERVE_CASES comes from, a list: replay
+# serves only requests whose eval run tag names one of these cases, and every
+# other request goes live (miss role case_not_served).
+readonly REPLAY_PRESUBMIT_SERVE_CASES_VALUE="litellm.replayShadow.serveCases"
 # A bucket name of 3-63 characters (dotted names past 63 are not accepted),
 # and the shapes of the tags that become object paths.
 readonly REPLAY_SHADOW_BUCKET_RE='^[a-z0-9][a-z0-9_.-]{1,61}[a-z0-9]$'
@@ -946,7 +973,11 @@ print("credential-proxy rate-limit extract: collected=%s refusals=%d covered=%s"
 #   unless EVAL_REPLAY_RECORD=false. Anything else stays in shadow mode with a
 #   note; EVAL_REPLAY_RECORD=true makes that an error instead. A postsubmit or
 #   a presubmit never records, and a batch run gets no proxy at all.
-# - shadow, otherwise.
+# - shadow, otherwise. EVAL_REPLAY_PRESUBMIT=true on a pull request's run
+#   (_resolve_replay_presubmit, every refusal an error) sets
+#   REPLAY_PRESUBMIT_ACTIVE and leaves the mode shadow here:
+#   resolve_replay_presubmit_cases turns it to replay once it has read a
+#   non-empty case list from PULL_BASE_SHA.
 _replay_shadow_unusable() {
   if [ "${REPLAY_SHADOW_EXPLICIT}" = "true" ]; then
     echo "ERROR: EVAL_REPLAY_SHADOW=true $1" >&2
@@ -1061,6 +1092,71 @@ _replay_cache_bucket() {
   echo "${bucket}"
 }
 
+# The presubmit replay switch's half of resolve_replay_shadow: what
+# EVAL_REPLAY_PRESUBMIT=true needs, every refusal an error, since a job that
+# sets it asked for replay by name. It replays only on a pull request's run,
+# with the proxy and scripts built from PULL_BASE_SHA, never beside the lane,
+# never recording, and only with the eval run tags REPLAY_SERVE_CASES matches.
+_resolve_replay_presubmit() {
+  local ref
+  if [ "${EVAL_REPLAY_LANE:-false}" = "true" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true with EVAL_REPLAY_LANE=true: the lane replays on main and gates nothing, a presubmit replays on its pull request's base; set one." >&2
+    return 1
+  fi
+  if [ "${EVAL_REPLAY_RECORD:-}" = "true" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true with EVAL_REPLAY_RECORD=true: a pull request's run never writes the shared replay cache." >&2
+    return 1
+  fi
+  if [ "${EVAL_REPLAY_SHADOW:-}" = "false" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true replays through the proxy, which EVAL_REPLAY_SHADOW=false turns off." >&2
+    return 1
+  fi
+  if [ -n "${RC_COMMIT_SHA:-}" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true on a release-candidate run (RC_COMMIT_SHA is set): that path builds no proxy image and has no pull request." >&2
+    return 1
+  fi
+  case "${JOB_TYPE:-}" in
+  presubmit) ;;
+  "")
+    if [ "${EVAL_REPLAY_SHADOW_JOB_KIND:-}" != "${REPLAY_SHADOW_KIND_PRESUBMIT}" ]; then
+      echo "ERROR: EVAL_REPLAY_PRESUBMIT=true outside Prow (JOB_TYPE unset) needs EVAL_REPLAY_SHADOW_JOB_KIND=${REPLAY_SHADOW_KIND_PRESUBMIT}, not '${EVAL_REPLAY_SHADOW_JOB_KIND:-}'." >&2
+      return 1
+    fi
+    ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true runs only on a pull request's run (JOB_TYPE=presubmit), not with JOB_TYPE='${JOB_TYPE}'." >&2
+    return 1
+    ;;
+  esac
+  if ! [[ "${PULL_NUMBER:-}" =~ ${REPLAY_SHADOW_PR_RE} ]]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true needs PULL_NUMBER, a pull request number, not '${PULL_NUMBER:-}'." >&2
+    return 1
+  fi
+  for ref in PULL_BASE_SHA PULL_PULL_SHA; do
+    if ! [[ "${!ref:-}" =~ ${REPLAY_COMMIT_RE} ]]; then
+      echo "ERROR: EVAL_REPLAY_PRESUBMIT=true needs ${ref}, a full commit SHA; got '${!ref:-}'." >&2
+      return 1
+    fi
+  done
+  if [ "${EVAL_REPLAY_PROXY_FROM_BASE:-${REPLAY_PROXY_FROM_BASE_DEFAULT}}" != "true" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true needs EVAL_REPLAY_PROXY_FROM_BASE=true: a proxy that serves saved answers is built from PULL_BASE_SHA, never the pull request (examples/inference-replay/eval-design.md, \"The proxy can't come from the pull request\")." >&2
+    return 1
+  fi
+  if [ "${EVAL_RUN_TAGS:-true}" = "false" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true with EVAL_RUN_TAGS=false: replay serves only requests whose eval run tag names a listed case." >&2
+    return 1
+  fi
+  if ! [[ "${BUILD_ID:-}" =~ ${REPLAY_SHADOW_BUILD_RE} ]]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true needs BUILD_ID (letters, digits, '.', '_', '-'), which names the run in the bucket; got '${BUILD_ID:-}'." >&2
+    return 1
+  fi
+  if [ -z "${PROJECT_ID:-}" ]; then
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT=true needs PROJECT_ID, the eval project every line is tagged with." >&2
+    return 1
+  fi
+  return 0
+}
+
 # The kind hack/ci-deploy.sh stamped on the proxy (REPLAY_SHADOW_PROXY_KIND_VAR on
 # REPLAY_SHADOW_DEPLOYMENT), or nothing when it can't be read.
 _replay_shadow_deployed_kind() {
@@ -1076,12 +1172,22 @@ resolve_replay_shadow() {
   REPLAY_SHADOW_PR=""
   REPLAY_SHADOW_MODE="${REPLAY_MODE_SHADOW}"
   REPLAY_CACHE_BUCKET=""
+  REPLAY_PRESUBMIT_ACTIVE="false"
+  REPLAY_PRESUBMIT_CASES=""
   REPLAY_SHADOW_EXPLICIT="false"
   [ -z "${EVAL_REPLAY_SHADOW:-}" ] || REPLAY_SHADOW_EXPLICIT="true"
   case "${EVAL_REPLAY_LANE:-false}" in
   true | false) ;;
   *)
     echo "ERROR: EVAL_REPLAY_LANE='${EVAL_REPLAY_LANE}' must be true or false." >&2
+    return 1
+    ;;
+  esac
+  case "${EVAL_REPLAY_PRESUBMIT:-${REPLAY_PRESUBMIT_DEFAULT}}" in
+  false) ;;
+  true) _resolve_replay_presubmit || return 1 ;;
+  *)
+    echo "ERROR: EVAL_REPLAY_PRESUBMIT='${EVAL_REPLAY_PRESUBMIT}' must be true or false." >&2
     return 1
     ;;
   esac
@@ -1228,6 +1334,91 @@ resolve_replay_shadow() {
   REPLAY_SHADOW_PR="${pr}"
   REPLAY_SHADOW_MODE="${mode}"
   REPLAY_CACHE_BUCKET="${cache_bucket}"
+  if [ "${EVAL_REPLAY_PRESUBMIT:-${REPLAY_PRESUBMIT_DEFAULT}}" = "true" ] && [ "${kind}" = "${REPLAY_SHADOW_KIND_PRESUBMIT}" ]; then
+    REPLAY_PRESUBMIT_ACTIVE="true"
+  fi
+  return 0
+}
+
+# Prints the entries of a roster file's text on stdin, the way
+# scripts/eval_rosters.py's entries() reads them: `#` starts a comment, blank
+# lines are skipped, each entry is trimmed.
+_replay_roster_entries() {
+  local line
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [ -z "${line}" ] || printf '%s\n' "${line}"
+  done
+}
+
+# _replay_base_commit_present <repo> <sha>: makes sure the commit is in the
+# checkout, fetching it from REPLAY_PROXY_BASE_REMOTE when it is not (a shallow
+# clone). Returns 1, with the reason, when it cannot be had.
+_replay_base_commit_present() {
+  local repo="$1" sha="$2"
+  if ! git -C "${repo}" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+    local depth=()
+    [ "$(git -C "${repo}" rev-parse --is-shallow-repository 2>/dev/null)" != "true" ] || depth=(--depth=1)
+    git -C "${repo}" fetch --quiet --no-tags ${depth[@]+"${depth[@]}"} "${REPLAY_PROXY_BASE_REMOTE}" "${sha}" || true
+    if ! git -C "${repo}" cat-file -e "${sha}^{commit}" 2>/dev/null; then
+      echo "ERROR: PULL_BASE_SHA=${sha} is not in this checkout and could not be fetched from ${REPLAY_PROXY_BASE_REMOTE}; the pull request's own files are not used instead." >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# resolve_replay_presubmit_cases <repo>: under REPLAY_PRESUBMIT_ACTIVE (set by
+# resolve_replay_shadow), reads REPLAY_PRESUBMIT_CASES_FILE from PULL_BASE_SHA's
+# tree, never the checkout, so a pull request cannot add itself, and checks
+# each entry as the other roster files are checked: a case id, listed once, and
+# in the base's REPLAY_PRESUBMIT_ROSTER_FILE. A non-empty list sets
+# REPLAY_PRESUBMIT_CASES (comma-separated), REPLAY_SHADOW_MODE=replay and
+# REPLAY_CACHE_BUCKET. An empty list, or a base that predates the file, leaves
+# the proxy in shadow mode, with one line saying so. A no-op otherwise. Returns
+# 1, with the reason, when the base cannot be read or an entry is refused.
+resolve_replay_presubmit_cases() {
+  local repo="$1" sha="${PULL_BASE_SHA:-}" listing roster entry cache_bucket
+  local cases=()
+  REPLAY_PRESUBMIT_CASES=""
+  [ "${REPLAY_PRESUBMIT_ACTIVE:-false}" = "true" ] || return 0
+  _replay_base_commit_present "${repo}" "${sha}" || return 1
+  if ! git -C "${repo}" cat-file -e "${sha}:${REPLAY_PRESUBMIT_CASES_FILE}" 2>/dev/null; then
+    echo "Replay in presubmits: PULL_BASE_SHA=${sha} has no ${REPLAY_PRESUBMIT_CASES_FILE}, so nothing is replayed; the proxy stays in shadow mode."
+    return 0
+  fi
+  if ! listing="$(git -C "${repo}" show "${sha}:${REPLAY_PRESUBMIT_CASES_FILE}" | _replay_roster_entries)" \
+    || ! roster="$(git -C "${repo}" show "${sha}:${REPLAY_PRESUBMIT_ROSTER_FILE}" | _replay_roster_entries)"; then
+    echo "ERROR: could not read ${REPLAY_PRESUBMIT_CASES_FILE} and ${REPLAY_PRESUBMIT_ROSTER_FILE} at PULL_BASE_SHA=${sha}." >&2
+    return 1
+  fi
+  while IFS= read -r entry; do
+    [ -n "${entry}" ] || continue
+    if ! [[ "${entry}" =~ ${REPLAY_PRESUBMIT_CASE_RE} ]]; then
+      echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha}: '${entry}' is not a case id (one per line: a task's directory under bench/tasks/)." >&2
+      return 1
+    fi
+    if ! printf '%s\n' "${roster}" | grep -qxF -- "${REPLAY_PRESUBMIT_ROSTER_ENTRY_PREFIX}${entry}${REPLAY_PRESUBMIT_ROSTER_ENTRY_SUFFIX}"; then
+      echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha}: '${entry}' is not in ${REPLAY_PRESUBMIT_ROSTER_FILE}; only a case the presubmit runs is replayed." >&2
+      return 1
+    fi
+    if [ "${#cases[@]}" -gt 0 ] && printf '%s\n' "${cases[@]}" | grep -qxF -- "${entry}"; then
+      echo "ERROR: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha}: '${entry}' is listed twice; a case is listed once." >&2
+      return 1
+    fi
+    cases+=("${entry}")
+  done <<< "${listing}"
+  if [ "${#cases[@]}" -eq 0 ]; then
+    echo "Replay in presubmits: ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA=${sha} lists no case, so nothing is replayed; the proxy stays in shadow mode."
+    return 0
+  fi
+  cache_bucket="$(_replay_cache_bucket)" || return 1
+  REPLAY_PRESUBMIT_CASES="$(IFS=,; echo "${cases[*]}")"
+  REPLAY_SHADOW_MODE="${REPLAY_MODE_REPLAY}"
+  REPLAY_CACHE_BUCKET="${cache_bucket}"
+  echo "Replay in presubmits: the proxy replays the nightly's answers for ${#cases[@]} case(s) ${REPLAY_PRESUBMIT_CASES_FILE} lists at PULL_BASE_SHA=${sha}: ${REPLAY_PRESUBMIT_CASES}; every other request goes live."
   return 0
 }
 
@@ -1260,11 +1451,30 @@ replay_shadow_helm_args() {
     )
     ;;
   "${REPLAY_MODE_REPLAY}")
+    # A presubmit replays only the cases it read from its base; the proxy
+    # serves every request when the list is empty, so an empty one never
+    # reaches the chart.
+    if [ "${REPLAY_SHADOW_KIND}" = "${REPLAY_SHADOW_KIND_PRESUBMIT}" ] && [ -z "${REPLAY_PRESUBMIT_CASES:-}" ]; then
+      echo "ERROR: a presubmit proxy in replay mode with no case list (resolve_replay_presubmit_cases); it would serve every request." >&2
+      REPLAY_SHADOW_HELM_ARGS=()
+      return 1
+    fi
     REPLAY_SHADOW_HELM_ARGS+=(
       --set-string "litellm.replayShadow.mode=${REPLAY_MODE_REPLAY}"
       --set-string "litellm.replayShadow.cacheDir=${REPLAY_CACHE_POD_DIR}"
       --set "litellm.replayShadow.allowServe=true"
     )
+    if [ "${REPLAY_SHADOW_KIND}" = "${REPLAY_SHADOW_KIND_PRESUBMIT}" ]; then
+      # One indexed --set-string per case: each stays a string, and no comma
+      # reaches Helm's own --set splitting.
+      local case_id index=0
+      local -a case_ids
+      IFS=, read -r -a case_ids <<< "${REPLAY_PRESUBMIT_CASES}"
+      for case_id in "${case_ids[@]}"; do
+        REPLAY_SHADOW_HELM_ARGS+=(--set-string "${REPLAY_PRESUBMIT_SERVE_CASES_VALUE}[${index}]=${case_id}")
+        index=$((index + 1))
+      done
+    fi
     ;;
   esac
 }
@@ -1277,8 +1487,9 @@ replay_shadow_helm_args() {
 # PULL_BASE_SHA (a periodic) it is an error rather than a no-op: the switch
 # asks for a base the run does not have, and a job that sets it expecting a
 # pinned proxy must not get the checkout's in silence. A base the checkout
-# lacks (a shallow clone) is fetched from REPLAY_PROXY_BASE_REMOTE; one that
-# cannot be fetched is an error, never a fall-back to the checkout's tree.
+# lacks (a shallow clone) is fetched from REPLAY_PROXY_BASE_REMOTE
+# (_replay_base_commit_present); one that cannot be fetched is an error, never
+# a fall-back to the checkout's tree.
 stage_replay_proxy_base() {
   local repo="$1" sha out version
   REPLAY_SHADOW_CONTEXT_SUBSTITUTION=""
@@ -1299,15 +1510,7 @@ stage_replay_proxy_base() {
     echo "ERROR: EVAL_REPLAY_PROXY_FROM_BASE=true needs PULL_BASE_SHA, a full commit SHA; got '${sha}'. Unset the switch on a run with no base." >&2
     return 1
   fi
-  if ! git -C "${repo}" cat-file -e "${sha}^{commit}" 2>/dev/null; then
-    local depth=()
-    [ "$(git -C "${repo}" rev-parse --is-shallow-repository 2>/dev/null)" != "true" ] || depth=(--depth=1)
-    git -C "${repo}" fetch --quiet --no-tags ${depth[@]+"${depth[@]}"} "${REPLAY_PROXY_BASE_REMOTE}" "${sha}" || true
-    if ! git -C "${repo}" cat-file -e "${sha}^{commit}" 2>/dev/null; then
-      echo "ERROR: PULL_BASE_SHA=${sha} is not in this checkout and could not be fetched from ${REPLAY_PROXY_BASE_REMOTE}; the proxy is not built from the change under test instead." >&2
-      return 1
-    fi
-  fi
+  _replay_base_commit_present "${repo}" "${sha}" || return 1
   out="${repo}/${REPLAY_PROXY_BASE_CONTEXT_DIR}"
   rm -rf "${out:?}"
   mkdir -p "${out}"
@@ -1473,6 +1676,15 @@ start_replay_shadow_collector() {
       mode="${REPLAY_MODE_SHADOW}"
     fi
   fi
+  # A presubmit's replay proxy is collected as the lane's is, in replay mode
+  # with the directory prepare_replay_presubmit_cache filled (an empty one when
+  # the fetch brought nothing). Without one (the base's scripts could not be
+  # extracted) it is collected as shadow, which needs no seed.
+  if [ "${mode}" = "${REPLAY_MODE_REPLAY}" ] && [ "${REPLAY_SHADOW_KIND}" = "${REPLAY_SHADOW_KIND_PRESUBMIT}" ] \
+    && [ -z "${REPLAY_LANE_SEED_DIR:-}" ]; then
+    echo "Replay in presubmits: no cache directory was prepared, so the collector runs in shadow mode and seeds no pod." >&2
+    mode="${REPLAY_MODE_SHADOW}"
+  fi
   local args=(
     --namespace "${namespace}"
     --selector "${REPLAY_SHADOW_POD_SELECTOR}"
@@ -1501,6 +1713,8 @@ start_replay_shadow_collector() {
       --commit "$(_replay_checkout_commit)")
     ;;
   "${REPLAY_MODE_REPLAY}")
+    # The lane and a presubmit's replay alike (prepare_replay_presubmit_cache
+    # leaves the nightly runs and newest night unset).
     args+=(--mode "${mode}" --keep-dir "${REPLAY_KEEP_DIR}" --cache-subdir "${REPLAY_CACHE_SUBDIR}"
       --seed-dir "${REPLAY_LANE_SEED_DIR:-}" --verdicts-dir "${artifact_dir}"
       --nightly-runs "${REPLAY_LANE_NIGHTLY_RUNS:-}" --newest-night "${REPLAY_LANE_NEWEST_NIGHT:-}"
@@ -1612,6 +1826,92 @@ seed_replay_lane_cache() {
     return 1
   fi
   echo "Replay lane: the cache is in every live proxy pod; the collector seeds any pod that replaces one."
+  return 0
+}
+
+# ─── Replay in presubmits: the cache, fetched and seeded before any case ─────
+# A no-op unless EVAL_REPLAY_PRESUBMIT=true. Reads the case list from
+# PULL_BASE_SHA (resolve_replay_presubmit_cases); with a non-empty list and the
+# proxy installed in replay mode, extracts the base's hack/replay-proxy and runs
+# its fetch_cache.py, at the base's normalizer version and under the lane's
+# trust, window and disk rules, kept to builds that graded a listed case
+# (--cases), then its collect_shadow.py --seed-once. It sets REPLAY_KEEP_DIR,
+# REPLAY_LANE_SEED_DIR and REPLAY_SHADOW_COLLECTOR_SCRIPT (the base's copy), so
+# start_replay_shadow_collector starts the collector as the lane's: replay
+# mode, with the verdicts directory, seeding any pod that replaces one or did
+# not take the cache. Nothing is written to the cache bucket.
+#
+# Never fails the run, unlike the lane. A list it cannot read, a proxy not in
+# replay mode, or a fetch that brings no answer or cannot list the records (the
+# Prow runner needs read access to the cache bucket) is a warning naming the
+# reason, and the run goes on with an empty seed directory: every request goes
+# live. A seed a pod did not take only warns: a pod that took it serves the
+# listed cases, and the collector seeds the others at their turn. Call once
+# AGENT_CLUSTER_CONTEXT is set, before start_replay_shadow_collector.
+_replay_presubmit_live() {
+  echo "WARNING: replay in presubmits: $1; the run goes on with no cache seeded, so every request goes live." >&2
+}
+
+prepare_replay_presubmit_cache() {
+  [ "${EVAL_REPLAY_PRESUBMIT:-${REPLAY_PRESUBMIT_DEFAULT}}" = "true" ] || return 0
+  if ! resolve_replay_shadow; then
+    _replay_presubmit_live "the setting above is refused"
+    return 0
+  fi
+  [ "${REPLAY_PRESUBMIT_ACTIVE}" = "true" ] || return 0
+  local repo namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}" deployed work base scripts
+  repo="$(git -C "${REPLAY_CHECKOUT_DIR}" rev-parse --show-toplevel 2>/dev/null)" || repo=""
+  if [ -z "${repo}" ] || ! resolve_replay_presubmit_cases "${repo}"; then
+    _replay_presubmit_live "could not read ${REPLAY_PRESUBMIT_CASES_FILE} at PULL_BASE_SHA"
+    return 0
+  fi
+  # An empty list: the deploy installed shadow mode, and the line above says so.
+  [ -n "${REPLAY_PRESUBMIT_CASES}" ] || return 0
+  deployed="$(_replay_shadow_deployed_mode "${namespace}")" || deployed="${REPLAY_SHADOW_MODE_UNREADABLE}"
+  if [ "${deployed}" != "${REPLAY_MODE_REPLAY}" ]; then
+    _replay_presubmit_live "${REPLAY_SHADOW_DEPLOYMENT} reads mode '${deployed}', not ${REPLAY_MODE_REPLAY}, so there is nothing to seed"
+    return 0
+  fi
+  if ! work="$(mktemp -d)"; then
+    _replay_presubmit_live "no directory to fetch the cache into"
+    return 0
+  fi
+  base="${work}/base"
+  scripts="${base}/${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR}"
+  mkdir -p "${base}" "${work}/keep" "${work}/cache"
+  if ! git -C "${repo}" archive "${PULL_BASE_SHA}" "${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR}" | tar -x -C "${base}" \
+    || [ ! -f "${scripts}/fetch_cache.py" ] || [ ! -f "${scripts}/collect_shadow.py" ]; then
+    _replay_presubmit_live "could not extract ${REPLAY_PRESUBMIT_BASE_SCRIPTS_DIR} at PULL_BASE_SHA=${PULL_BASE_SHA}"
+    return 0
+  fi
+  REPLAY_KEEP_DIR="${work}/keep"
+  REPLAY_LANE_SEED_DIR="${work}/cache"
+  REPLAY_SHADOW_COLLECTOR_SCRIPT="${scripts}/collect_shadow.py"
+  echo "Replay in presubmits: fetching from gs://${REPLAY_CACHE_BUCKET} the last ${REPLAY_LANE_CACHE_MAX_AGE_HOURS}h of trusted nightlies' answers, at PULL_BASE_SHA's normalizer version, from builds that graded ${REPLAY_PRESUBMIT_CASES}"
+  if ! python3 "${scripts}/fetch_cache.py" --bucket "${REPLAY_CACHE_BUCKET}" --dest "${work}/cache" \
+    --max-age-hours "${REPLAY_LANE_CACHE_MAX_AGE_HOURS}" \
+    --max-bytes "${REPLAY_LANE_CACHE_MAX_BYTES}" --max-message-bytes "${REPLAY_LANE_MESSAGE_MAX_BYTES}" \
+    --forge "${EVAL_FORGE:-}" --cases "${REPLAY_PRESUBMIT_CASES}" < /dev/null; then
+    _replay_presubmit_live "the fetch brought no answer, refused what it found, or could not list the records (the summary line above names the class; list_failed_permission_denied means this runner has no read access to gs://${REPLAY_CACHE_BUCKET})"
+    # Whatever a failed fetch left behind is not seeded later.
+    rm -rf "${REPLAY_LANE_SEED_DIR:?}"
+    mkdir -p "${REPLAY_LANE_SEED_DIR}"
+    return 0
+  fi
+  local args=(
+    --namespace "${namespace}" --selector "${REPLAY_SHADOW_POD_SELECTOR}" --container "${REPLAY_SHADOW_CONTAINER}"
+    --bucket "${REPLAY_SHADOW_BUCKET}" --kind "${REPLAY_SHADOW_KIND}" --build "${REPLAY_SHADOW_BUILD}"
+    --mode "${REPLAY_MODE_REPLAY}" --keep-dir "${work}/keep" --cache-subdir "${REPLAY_CACHE_SUBDIR}"
+    --seed-dir "${work}/cache" --seed-once
+  )
+  if [ -n "${AGENT_CLUSTER_CONTEXT:-}" ]; then
+    args+=(--context "${AGENT_CLUSTER_CONTEXT}")
+  fi
+  if ! python3 "${scripts}/collect_shadow.py" "${args[@]}" < /dev/null; then
+    echo "WARNING: replay in presubmits: no live proxy pod was running, or one did not take the cache (the lines above count them); the run goes on: a pod that took it serves the listed cases, the collector seeds the others at their turn, and until then their requests go live." >&2
+    return 0
+  fi
+  echo "Replay in presubmits: the cache is in every live proxy pod; the collector, PULL_BASE_SHA's, seeds any pod that replaces one."
   return 0
 }
 

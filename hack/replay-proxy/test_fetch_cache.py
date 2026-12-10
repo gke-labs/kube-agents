@@ -685,6 +685,91 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(self.fetcher().fetch(self.dest).builds, ["101.2"])
 
 
+def _runs(*cases):
+    return [{"case": case, "rep": 1, "outcome": "pass"} for case in cases]
+
+
+class CasesFilterTest(FetchTest):
+    """--cases: a pull request's replay fetches only from builds that graded a listed case."""
+
+    def _main(self, *extra):
+        original = FC.default_run
+        FC.default_run = self.bucket
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                status = FC.main(["--bucket", BUCKET, "--dest", self.dest, "--version", VERSION, *extra])
+        except SystemExit as exc:
+            status = exc.code
+        finally:
+            FC.default_run = original
+        return status, out.getvalue(), err.getvalue()
+
+    def test_only_builds_that_graded_a_listed_case_give_objects_and_weights(self):
+        a, b, c = f"alts/{fp(1)}-{fp(7)}.json", f"alts/{fp(1)}-{fp(8)}.json", f"alts/{fp(2)}-{fp(9)}.json"
+        self.objects(VERSION, a, b, c)
+        # Build 100 graded "probe-a": its answers and its count come in.
+        self.record("100", 1, {VERSION: [a, b]}, runs=_runs("probe-a", "other"),
+                    produced={VERSION: {fp(1): [fp(7), fp(8)]}}, counts={VERSION: {fp(1): {fp(7): 2, fp(8): 1}}})
+        # Build 101 graded only other cases: neither its own answer nor its count of fp(7).
+        self.record("101", 1, {VERSION: [a, c]}, runs=_runs("other", "another"),
+                    produced={VERSION: {fp(1): [fp(7)], fp(2): [fp(9)]}},
+                    counts={VERSION: {fp(1): {fp(7): 5}, fp(2): {fp(9): 1}}})
+        result = self.fetcher(cases=["probe-a", "probe-b"]).fetch(self.dest)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.dest, "alts"))), [fp(1)])
+        self.assertEqual(self.weights(fp(1)), {fp(7): 2, fp(8): 1}, "build 101's count stays out")
+        self.assertEqual((result.case_builds, result.other_case_records), (["100"], 1))
+        unfiltered = self.fetcher().fetch(os.path.join(self.dest, "all"))
+        self.assertEqual(unfiltered.by_kind["alts"], 3, "without --cases every build counts")
+
+    def test_a_build_is_kept_when_any_of_its_in_window_records_lists_the_case(self):
+        older, newer = f"answers/{fp(1)}.json", f"answers/{fp(2)}.json"
+        self.objects(VERSION, older, newer)
+        # The case's run is graded in the second call; the first record's objects come in too.
+        self.record("100", 1, {VERSION: [older]}, runs=_runs("other"), created=NOW - HOUR)
+        self.record("100", 2, {VERSION: [newer]}, runs=_runs("other", "probe-a"))
+        result = self.fetcher(cases=["probe-a"]).fetch(self.dest)
+        self.assertEqual(result.downloaded, 2)
+        self.assertEqual(result.other_case_records, 0)
+
+    def test_no_build_of_a_listed_case_fetches_nothing_and_exits_1(self):
+        self.objects(VERSION, f"answers/{fp(1)}.json")
+        self.record("100", 1, {VERSION: [f"answers/{fp(1)}.json"]}, runs=_runs("other"))
+        status, out, _ = self._main("--cases", "probe-a")
+        summary = json.loads(out)
+        self.assertEqual(status, 1)
+        self.assertEqual((summary["cases"], summary["case_builds"], summary["other_case_records"]), (["probe-a"], 0, 1))
+        self.assertFalse(FC.answers_arrived(self.dest))
+
+    def test_the_summary_names_the_cases_and_the_builds_kept(self):
+        self.objects(VERSION, f"answers/{fp(1)}.json")
+        self.record("100", 1, {VERSION: [f"answers/{fp(1)}.json"]}, runs=_runs("probe-b"))
+        status, out, _ = self._main("--cases", " probe-b,probe-a,probe-b ")
+        summary = json.loads(out)
+        self.assertEqual(status, 0)
+        self.assertEqual((summary["cases"], summary["case_builds"]), (["probe-a", "probe-b"], 1))
+        status, out, _ = self._main()
+        self.assertNotIn("cases", json.loads(out), "without --cases the summary is what it was")
+
+    def test_an_empty_or_malformed_list_is_refused_never_read_as_every_case(self):
+        for value in ("", ",", "probe-a,", "probe a", "../x", "probe-a,probe/b", ".probe", "p" * 81):
+            with self.subTest(value=value):
+                status, _, err = self._main("--cases", value)
+                self.assertEqual(status, 2)
+                self.assertIn("--cases", err)
+        status, _, err = self._main("--cases", "probe-a", "--print-commit")
+        self.assertEqual(status, 2)
+
+    def test_the_filter_still_refuses_a_name_outside_the_layout_in_a_build_it_leaves_out(self):
+        self.record("101", 1, {VERSION: [("answers/../x.json", 1, "")]}, runs=_runs("other"))
+        with self.assertRaises(FC.Refused):
+            self.fetcher(cases=["probe-a"]).fetch(self.dest)
+
+    def test_the_case_shape_is_the_proxys(self):
+        import replay_proxy
+        self.assertEqual(FC.CASE_ID_RE.pattern, f"^{replay_proxy.CASE_ID_RE.pattern}\\Z")
+
+
 COMMIT_A, COMMIT_B, COMMIT_C = "a" * 40, "b" * 40, "c" * 40
 
 

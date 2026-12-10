@@ -1047,18 +1047,25 @@ A2A_OPERATOR_ENV_ARGS=()
 # refuses it on the release-candidate path, which builds nothing. Its mode is
 # record on a trusted nightly and replay on the replay lane (EVAL_REPLAY_LANE),
 # both of which build from main's checkout: the lane refuses any pull-request
-# ref, and a presubmit stays in shadow mode.
+# ref. A presubmit stays in shadow mode unless EVAL_REPLAY_PRESUBMIT replays
+# the cases its base lists, with the proxy built from that base.
 REPLAY_SHADOW_PROXY_URI=""
 REPLAY_SHADOW_HELM_ARGS=()
 if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
   REPLAY_SHADOW_PROXY_URI="${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}:${TAG}"
-  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}"
-  echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
 fi
 # EVAL_REPLAY_PROXY_FROM_BASE=true builds that image from PULL_BASE_SHA's
 # files, extracted under the directory step 4 uploads (the build's `.`);
 # stage_replay_proxy_base in ci-env.sh. Off, it sets nothing.
 stage_replay_proxy_base . || exit 1
+# EVAL_REPLAY_PRESUBMIT=true: the cases PULL_BASE_SHA lists decide replay or
+# shadow (resolve_replay_presubmit_cases in ci-env.sh), after the stage above
+# has the base in the checkout. Off, it sets nothing.
+resolve_replay_presubmit_cases . || exit 1
+if [ "${REPLAY_SHADOW_ACTIVE:-false}" = "true" ]; then
+  replay_shadow_helm_args "${AR_REPO}/${REPLAY_SHADOW_IMAGE_NAME}" "${TAG}" || exit 1
+  echo "Shadow replay proxy: goes in front of LiteLLM (${REPLAY_SHADOW_KIND}, ${REPLAY_SHADOW_MODE} mode, build ${REPLAY_SHADOW_BUILD}); EVAL_REPLAY_SHADOW=false turns it off"
+fi
 # Per-request eval run tags ride the proxy: on with it, off without it
 # (eval_run_tags_helm_args), and EVAL_RUN_TAGS=false turns them off alone.
 eval_run_tags_helm_args

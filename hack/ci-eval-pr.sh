@@ -1535,6 +1535,11 @@ start_agent_pod_watch
 # into the proxy pods and starts its collector at the fan-out, after its live
 # arm (seed_replay_lane_cache).
 prepare_replay_lane_cache || exit 1
+# Under EVAL_REPLAY_PRESUBMIT=true, the nightly's answers for the cases the
+# pull request's base lists are fetched and seeded before any case runs; a
+# cache it cannot fetch or seed only warns, and every request goes live
+# (hack/ci-env.sh). A no-op on every other run.
+prepare_replay_presubmit_cache
 # Under EVAL_REPLAY_SHADOW=true, the shadow proxy's lines and stored text go
 # to the private bucket from here on, while the eval runs (hack/ci-env.sh).
 [ "${EVAL_REPLAY_LANE:-}" = "true" ] || start_replay_shadow_collector
