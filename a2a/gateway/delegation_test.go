@@ -3730,3 +3730,16 @@ func TestOnlyABareHandOffLineIsHeldBack(t *testing.T) {
 		}
 	}
 }
+
+// TestAWakeThatMayDelegateEndsOnItsNextStep: a wake that may delegate is told
+// to close on the one obvious change as its closing next-step line, so an
+// answer synthesised from a fan-out's results still ends on the persona's
+// next step (#9074), after any asked-for opening at its start (#8908).
+func TestAWakeThatMayDelegateEndsOnItsNextStep(t *testing.T) {
+	for _, a := range []wakeAudience{wakeInChat, wakeSawResult, wakeUnseen} {
+		g := wakeReplyGuideFor(a, true)
+		if !strings.HasSuffix(g, "end your reply with it as your closing next-step line.") {
+			t.Errorf("audience %d: may-delegate guide %q doesn't end on the next-step line", a, g)
+		}
+	}
+}
