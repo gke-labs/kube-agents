@@ -10777,6 +10777,8 @@ class SlackRelay:
         def is_slack_url(value: str) -> bool:
             parsed = urllib.parse.urlparse(value)
             hostname = (parsed.hostname or "").lower()
+            if url_host_is_ip_literal(parsed):
+                return False
             return parsed.scheme == "https" and (
                 hostname == "slack.com" or hostname.endswith(".slack.com")
             )
@@ -10861,7 +10863,9 @@ TEAMS_SOCKET_URL_REFUSED_CHARS_RE = re.compile(r"[^\x21-\x7e]|\\")
 # An IP literal is not a name under TEAMS_SOCKET_SIGNALR_HOST, even when its
 # zone or its text ends with it, so a host that opens with the bracket or
 # holds one of these characters is refused. The receiver refuses the same
-# (socketHostIPLiteralPrefix, socketHostRefusedChars).
+# (socketHostIPLiteralPrefix, socketHostRefusedChars). url_host_is_ip_literal
+# reads both for the Slack file check and the Teams service URL check, and
+# refuses the bracket anywhere in the authority.
 TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX = "["
 TEAMS_SOCKET_HOST_REFUSED_CHARS = ":%["
 TEAMS_SOCKET_PROTOCOL_VERSION_MAX_CHARS = 32
@@ -10996,14 +11000,32 @@ TEAMS_MEMBER_ID_RE = re.compile(
 TEAMS_BOT_ID_PREFIX = "28:"
 
 
+def url_host_is_ip_literal(parsed: Any) -> bool:
+    """Whether a parsed URL names an IP literal as its host.
+
+    A host check that compares the end of the hostname would take an IP
+    literal whose zone or text ends with the allowed domain for a name under
+    it, so those checks refuse a URL this is true for.
+    """
+    host = (parsed.hostname or "").lower()
+    return TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX in parsed.netloc or any(
+        char in host for char in TEAMS_SOCKET_HOST_REFUSED_CHARS
+    )
+
+
 def is_trusted_teams_service_url(service_url: str) -> bool:
-    """Return True if service_url is HTTPS on an official Bot Framework host."""
+    """Return True if service_url is HTTPS on an official Bot Framework host.
+
+    An IP literal is refused, even when its zone or text ends with the domain.
+    """
     if not service_url or not isinstance(service_url, str):
         return False
     if "?" in service_url or "#" in service_url:
         return False
     parsed = urllib.parse.urlparse(service_url)
     if parsed.scheme != "https" or parsed.username or parsed.password:
+        return False
+    if url_host_is_ip_literal(parsed):
         return False
     host = (parsed.hostname or "").lower()
     return (
