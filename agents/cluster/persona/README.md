@@ -33,7 +33,7 @@ The profile worker sets `PROFILE_TASK_PROJECT`, `PROFILE_TASK_LOCATION` and
 `PROFILE_TASK_CLUSTER` from the task's parameters; the instructions' first step
 reads the target from them.
 
-Each skill's `SKILL.md` (and `workload-triage-scan/references/reporting.md`) is
+Each skill's `SKILL.md` (and [`workload-triage-scan/references/reporting.md`](skills/workload-triage-scan/references/reporting.md)) is
 its `agents/cluster/skills` source with only the edits
 `a2a/lib/persona/coreagent/cluster_persona_test.go` lists, except
 `version-control`, which has no cluster source: its `SKILL.md` is written for a
