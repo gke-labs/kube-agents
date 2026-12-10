@@ -56,6 +56,10 @@ func a2aBusSpecImageMovesUnsafely(spec string, floor a2aBusServerVersion, hasFlo
 	return false
 }
 
+// a2aBusRollFreezeNote is what the hold adds while the roll is frozen: the
+// StatefulSet's name.
+const a2aBusRollFreezeNote = "Meanwhile the operator has paused the roll of StatefulSet %s (its rollingUpdate partition is set to its replicas), so no further server moves onto that image; it releases the partition once the image is safe for every server. To move servers by hand one released line at a time, lower the partition one step at a time."
+
 // a2aBusRollPartition is the bus StatefulSet's rollingUpdate partition, 0
 // when unset.
 func a2aBusRollPartition(sts *appsv1.StatefulSet) int32 {
@@ -66,7 +70,9 @@ func a2aBusRollPartition(sts *appsv1.StatefulSet) int32 {
 }
 
 // setA2ABusRollFreeze sets the bus StatefulSet's partition to its replicas
-// (frozen) or 0, with a2aBusRollFreezeOwner, when it isn't already.
+// (frozen) or 0, with a2aBusRollFreezeOwner, when it isn't already. A freeze
+// only raises a partition of 0: one above 0 is already frozen, or lowered by
+// a person moving servers forward by hand, and is left.
 func (r *PlatformAgentReconciler) setA2ABusRollFreeze(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, frozen bool) error {
 	want := int32(0)
 	if frozen {
@@ -75,7 +81,10 @@ func (r *PlatformAgentReconciler) setA2ABusRollFreeze(ctx context.Context, agent
 			want = *sts.Spec.Replicas
 		}
 	}
-	if a2aBusRollPartition(sts) == want {
+	current := a2aBusRollPartition(sts)
+	if current == want || (frozen && current > 0) {
+		// Already as wanted; or frozen at a partition a person has lowered
+		// to move servers forward one at a time, which the freeze leaves.
 		return nil
 	}
 	patch := &unstructured.Unstructured{Object: map[string]any{

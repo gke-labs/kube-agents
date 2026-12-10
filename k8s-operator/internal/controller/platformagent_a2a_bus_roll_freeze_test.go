@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -48,6 +49,11 @@ func TestAHoldOverAHandSetImageTwoLinesUpFreezesTheRoll(t *testing.T) {
 	}
 	if p := busRollPartition(t, rig); p != 3 {
 		t.Fatalf("partition %d after the hold, want 3: the hand-set image keeps rolling servers on 2.12.15 onto 2.15.0", p)
+	}
+	// The hold says the roll is paused and how to move it on.
+	g := rig.reconcile()
+	if !strings.Contains(g.message, "partition") || !strings.Contains(g.message, "paused") {
+		t.Fatalf("message %q; want it to say the roll is paused at the partition and how to go on", g.message)
 	}
 }
 
@@ -116,5 +122,25 @@ func TestASettledBusWithAServerDownIsNotFrozen(t *testing.T) {
 	}
 	if p := busRollPartition(t, rig); p != 0 {
 		t.Fatalf("partition %d with one server down on a settled bus, want 0", p)
+	}
+}
+
+// A person moving servers forward by hand lowers the partition one step at
+// a time; the freeze doesn't raise it back while the hold lasts. It only
+// freezes a roll that isn't frozen (partition 0).
+func TestAPartitionLoweredByHandIsLeftWhileHeld(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", "nats:2.15.0-alpine", recJSON("2.12.15"))
+	rig.version["test-agent-a2a-nats-2"] = "2.15.0"
+	rig.reconcile()
+	sts := rig.sts()
+	two := int32(2)
+	sts.Spec.UpdateStrategy.RollingUpdate.Partition = &two
+	if err := rig.cl.Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-1")
+	rig.reconcile()
+	if p := busRollPartition(t, rig); p != 2 {
+		t.Fatalf("partition %d after a person lowered it to 2 during the hold, want 2", p)
 	}
 }

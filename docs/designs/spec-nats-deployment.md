@@ -121,6 +121,17 @@ that isn't Ready on a settled revision doesn't hold them, since a shrink is how 
 such a bus down. The Event or refusal names the StatefulSet and how many servers are updated and
 Ready.
 
+**Amended 12/10 (#8688):** a hold leaves the bus StatefulSet as it stands, so an image in its spec
+that would move a server against the hold rule kept rolling: a newer image set by hand, which can
+restart a server before the operator replaces it, or the operator's own image over servers more
+than a released line behind it. While the guard holds over such an image, the operator sets the
+StatefulSet's `rollingUpdate.partition` to its replicas, so no further server rolls and a pod
+recreated below the partition comes back at the current revision. It sets the partition back to 0
+once the image would move no server unsafely, and leaves a partition a person has lowered to move
+servers forward one at a time. The partition is written with its own field manager, never the
+operator's apply, so an operator from before this change, which applies the StatefulSet without an
+update strategy, leaves it as it stands after a rollback, and doesn't release it either.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field

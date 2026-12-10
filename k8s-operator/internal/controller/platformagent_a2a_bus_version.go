@@ -515,13 +515,14 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	// would move a server against the hold rule, the StatefulSet controller
 	// is kept from rolling it; it is released once the image is safe. Only on
 	// a pass that read the servers: without a read it stays as it stands.
+	frozen := false
 	if stsRead != nil && srv.read && srv.anyRead {
 		spec := live
 		if d.Image != "" {
 			spec = d.Image
 		}
 		floor, hasFloor := a2aBusFloor(rec, srv)
-		frozen := d.Refused != "" && d.Image == "" && a2aBusSpecImageMovesUnsafely(spec, floor, hasFloor, srv)
+		frozen = d.Refused != "" && d.Image == "" && a2aBusSpecImageMovesUnsafely(spec, floor, hasFloor, srv)
 		if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, frozen); err != nil {
 			return a2aBusGuard{}, err
 		}
@@ -559,6 +560,9 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		rec = d.Record
 	}
 	msg := a2aBusImageHeldMessage(want, d, rec, recErr)
+	if frozen {
+		msg += " " + fmt.Sprintf(a2aBusRollFreezeNote, a2aNATSName(agent))
+	}
 	if existing := meta.FindStatusCondition(agent.Status.Conditions, a2aBusImageHeldConditionType); existing == nil || existing.Message != msg {
 		r.recordEvent(agent, corev1.EventTypeWarning, a2aBusImageHeldReason, msg)
 	}
