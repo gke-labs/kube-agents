@@ -109,11 +109,21 @@ func (s *routeStore) seenOrigins() []originPut {
 // task came from, as the gateway's authority block names it.
 func submitFrom(t *testing.T, c *lib.Client, taskID, contextID, conversation, prompt string) *lib.Envelope {
 	t.Helper()
+	return submitFromVia(t, c, taskID, contextID, conversation, prompt, nil)
+}
+
+// submitFromVia is submitFrom with a via on the authority, as the gateway
+// writes on a child it minted on a delegation (nil for none).
+func submitFromVia(t *testing.T, c *lib.Client, taskID, contextID, conversation, prompt string, via map[string]any) *lib.Envelope {
+	t.Helper()
 	var auth map[string]any
 	if err := json.Unmarshal(authorityFor(t, mintFor(t, c, taskID, "platform")), &auth); err != nil {
 		t.Fatal(err)
 	}
 	auth["audience"] = map[string]any{"conversation": conversation, "kind": "dm"}
+	if via != nil {
+		auth["via"] = via
+	}
 	raw, err := json.Marshal(auth)
 	if err != nil {
 		t.Fatal(err)
@@ -939,6 +949,44 @@ func TestOnlyAConsoleOrA2ADoorTurnWaitsForItsCardsInTurn(t *testing.T) {
 	}
 	if waitsForCardsInTurn(nil) {
 		t.Error("waitsForCardsInTurn(nil) = true, want false")
+	}
+}
+
+// A session's single child, which the gateway marks waitCards, waits for its
+// cards in turn on every route (#8909): its answer is the delegating
+// session's wake. A batch's child carries no waitCards and does not, nor
+// does a via missing either name, which the gateway never writes.
+func TestADelegatedChildWaitsForItsCardsInTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		conversation string
+		via          map[string]any
+		want         bool
+	}{
+		{"a session's child on slack", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "session": "session-abc", "waitCards": true}, true},
+		{"a session's child on inject", "inject:eval-1", map[string]any{"taskId": "task-p", "session": "session-abc", "waitCards": true}, true},
+		{"a batch's child, or an older gateway's: no waitCards", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "session": "session-abc"}, false},
+		{"a via with no task", "slack:C0HOME/1712.0001", map[string]any{"session": "session-abc", "waitCards": true}, false},
+		{"a via with no session", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "waitCards": true}, false},
+		{"a via of blanks", "slack:C0HOME/1712.0001", map[string]any{"taskId": " ", "session": " ", "waitCards": true}, false},
+		{"no via, a chat turn", "slack:C0HOME/1712.0001", nil, false},
+	} {
+		block := map[string]any{"audience": map[string]any{"conversation": tc.conversation}}
+		if tc.via != nil {
+			block["via"] = tc.via
+		}
+		raw, err := json.Marshal(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := &lib.Envelope{ContextID: "ctx-d", Authority: raw}
+		if got := waitsForCardsInTurn(env); got != tc.want {
+			t.Errorf("%s: waitsForCardsInTurn = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// An authority that doesn't parse names no via.
+	if isDelegatedChild(&lib.Envelope{Authority: json.RawMessage(`{"via":`)}) {
+		t.Error("a malformed authority read as a delegated child")
 	}
 }
 

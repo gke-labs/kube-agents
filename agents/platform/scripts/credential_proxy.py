@@ -60,6 +60,7 @@ import feedback_broker
 import mcp_policy
 import providers
 import repo_ref
+import schedule_tool
 import scope_exclude
 import scope_policy
 import scoped_sa_pool
@@ -3904,6 +3905,12 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # admitted here yet: that is a new read path for them, argued in the change
     # that wires them, not by default. Profile workers are, for a task in hand
     # and only for mcp_policy.PROFILE_SERVER_TOOLS (_handle_mcp_relay, #3658).
+    # The schedule tool's route sits before it, matched whole (_route_matches):
+    # the tool a person's turn reaches on a session pod or a profile worker
+    # (docs/designs/scheduling-on-profiles.md §6), answered by the broker
+    # itself, which reads nothing and fails every verb closed in this release
+    # (_handle_schedule_tool). Not the gateway's: it holds no requester.
+    (schedule_tool.SCHEDULE_ROUTE, (CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE)),
     (mcp_policy.MCP_RELAY_PREFIX, (CALLER_ROLE_CHAT, CALLER_ROLE_PROFILE)),
     # The audit-report store (#5619), relayed to its listener on the gateway
     # pod. The shell reads every stream and writes only the install's publish
@@ -3964,6 +3971,9 @@ BROKER_FAILURE_KIND_BY_ROUTE: dict[str, str | None] = {
     "/v1/github": BROKER_FAILURE_FORGE_REFRESH_FAILED,
     API_RELAY_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
     mcp_policy.MCP_RELAY_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
+    # The schedule tool's route has a ROUTE_ROLES entry, so a label, of its
+    # own; it is an MCP route, and counts as the relay's do.
+    schedule_tool.SCHEDULE_ROUTE: BROKER_FAILURE_API_RELAY_FAILED,
     watcher_policy.WATCHER_GCP_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
     watcher_policy.WATCHER_K8S_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
     "/v1/chat/a2a": None,
@@ -4073,12 +4083,15 @@ _validate_route_roles(ROUTE_ROLES)
 
 def _route_matches(path: str, prefix: str) -> bool:
     """Whether ``path`` is under the ROUTE_ROLES entry ``prefix``: a prefix match,
-    except AUDIT_REPORTS_PREFIX, which matches itself and the paths below it.
+    except AUDIT_REPORTS_PREFIX, which matches itself and the paths below it,
+    and the schedule tool's route, which matches itself alone.
 
     _validate_route_roles' shadowing check stays a plain prefix test: it is the
     stricter of the two, so an entry it passes is reachable under either."""
     if prefix == AUDIT_REPORTS_PREFIX:
         return path == prefix or path.startswith(prefix + "/")
+    if prefix == schedule_tool.SCHEDULE_ROUTE:
+        return schedule_tool.is_route(path)
     return path.startswith(prefix)
 
 
@@ -7000,6 +7013,32 @@ class AdmissionYielded(Exception):
 
 
 @dataclass(frozen=True)
+class ScheduleClaims:
+    """The run claims the schedule tool reads (docs/designs/scheduling-on-profiles.md §6).
+
+    ``requester`` is the verified task_credential.TaskRequester and
+    ``interactive`` the verified interactive claim, copied from a task or
+    session credential that verified and bound. _admit_task and
+    _admit_session fill Principal.schedule_claims with them only for a
+    request to schedule_tool.SCHEDULE_ROUTE, so no other route's handler can
+    read them, and the route grants nothing with them yet: every verb fails
+    closed (schedule_tool.SCHEDULE_NOT_AVAILABLE).
+    """
+
+    requester: Any
+    interactive: bool
+
+
+def _schedule_claims(principal: Principal, claims: Any, carry: bool) -> Principal:
+    """``principal`` with the schedule tool's claims when ``carry`` and ``claims`` names a requester."""
+    if not carry or getattr(claims, "requester", None) is None:
+        return principal
+    return replace(
+        principal, schedule_claims=ScheduleClaims(requester=claims.requester, interactive=bool(claims.interactive))
+    )
+
+
+@dataclass(frozen=True)
 class Principal:
     """Who the broker believes is on the other end of a request.
 
@@ -7029,7 +7068,9 @@ class Principal:
     caller's verified task credential (#3889) fills it with the task and the
     credential's jti, and ``task`` and ``task_target`` with its claims
     (``task_target`` is None for a report credential, #5619; a claims-only
-    credential, #5624, fills none of them, ProfileTaskGate.admit). That
+    credential, #5624, fills none of them, ProfileTaskGate.admit).
+    ``schedule_claims`` is filled on the schedule tool's route alone
+    (ScheduleClaims), from the same verified credential. That
     credential arrives in a request header (TASK_CREDENTIAL_HEADER), never the
     body, and is bound to the pod the TokenReview attested before anything
     reads it (ProfileTaskGate). What must hold is that none of these fields is
@@ -7064,6 +7105,10 @@ class Principal:
     # and its target as a cluster triple; None without one.
     task: Any = None
     task_target: ClusterTarget | None = None
+    # The verified requester and interactive claims, on the schedule tool's
+    # route alone (ScheduleClaims); None on every other route, and without a
+    # credential that carries a requester.
+    schedule_claims: ScheduleClaims | None = None
     # The namespace of a task credential whose target has one; None for each
     # other credential. A caller with one is held to NAMESPACE_CREDENTIAL_ROUTES
     # and has no ``task_target``.
@@ -8342,7 +8387,7 @@ class ProfileTaskGate:
     def identities(self, identities: Mapping[str, Any]) -> None:
         self._identities = ProfileIdentities.fixed(identities)
 
-    def admit(self, principal: Principal, token: str | None) -> Principal:
+    def admit(self, principal: Principal, token: str | None, carry_schedule_claims: bool = False) -> Principal:
         """``principal`` with its task, or unchanged when no credential came.
 
         Raises TaskCredentialRefused for a credential that is present and
@@ -8362,8 +8407,14 @@ class ProfileTaskGate:
         like any other, so one minted for another pod, UID, profile or tier is
         refused, and is then no task: ``principal`` comes back unchanged, as
         with no credential, so its holder gets local-only commands and nothing
-        a task, or a report credential, reaches. No reader downstream sees its
-        claims; a later piece that reads them adds the field it needs.
+        a task, or a report credential, reaches.
+
+        ``carry_schedule_claims`` is the caller's word that the request is for
+        the schedule tool's route (schedule_tool.is_route): then a credential
+        naming a requester, claims-only or targeted, also fills
+        ``schedule_claims`` (ScheduleClaims), and nothing else changes. A
+        report credential fills none, and is refused on that route anyway
+        (REPORT_CREDENTIAL_ROUTES).
         """
         if token is None or not token.strip():
             # The authenticator bound the caller to the map a moment ago, and
@@ -8390,6 +8441,8 @@ class ProfileTaskGate:
             )
         except verifier.TaskCredentialError as exc:
             raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
+        if claims.claims_only and carry_schedule_claims:
+            return _schedule_claims(principal, claims, True)
         if claims.claims_only:
             return principal
         if claims.report_only:
@@ -8417,18 +8470,26 @@ class ProfileTaskGate:
             # The broker confines no route to a namespace: the caller gets no
             # cluster target, and the handler holds it to
             # NAMESPACE_CREDENTIAL_ROUTES. An empty namespace is one too.
-            return replace(
+            return _schedule_claims(
+                replace(
+                    principal,
+                    caller=f"task {claims.task} jti {claims.jti}",
+                    task=claims,
+                    task_target=None,
+                    task_namespace=claims.target.namespace,
+                ),
+                claims,
+                carry_schedule_claims,
+            )
+        return _schedule_claims(
+            replace(
                 principal,
                 caller=f"task {claims.task} jti {claims.jti}",
                 task=claims,
-                task_target=None,
-                task_namespace=claims.target.namespace,
-            )
-        return replace(
-            principal,
-            caller=f"task {claims.task} jti {claims.jti}",
-            task=claims,
-            task_target=target,
+                task_target=target,
+            ),
+            claims,
+            carry_schedule_claims,
         )
 
 
@@ -8583,14 +8644,17 @@ class SessionTurnGate:
         except task_credential.TaskCredentialError as exc:
             self.lifetime_problem = str(exc)
 
-    def admit(self, principal: Principal, token: str | None) -> Principal:
+    def admit(self, principal: Principal, token: str | None, carry_schedule_claims: bool = False) -> Principal:
         """``principal`` unchanged, or TaskCredentialRefused.
 
         No credential, or a blank one, is the session role as it was. A
         present one must verify under the session-signing key alone, be
         claims-only, name the TokenReview's pod and UID and the session
         profile, and be one the revocation process still honours (its turn
-        has not ended); anything else refuses the request.
+        has not ended); anything else refuses the request. With
+        ``carry_schedule_claims`` (the request is for the schedule tool's
+        route) a credential that passes all of that also fills
+        ``schedule_claims``, as ProfileTaskGate.admit does.
         """
         if token is None or not token.strip():
             return principal
@@ -8608,7 +8672,7 @@ class SessionTurnGate:
         except verifier.TaskCredentialError as exc:
             raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
         check_session_revocation(self.revocation_socket, claims.jti, claims.issued_at, self.revocation_timeout)
-        return principal
+        return _schedule_claims(principal, claims, carry_schedule_claims)
 
 
 def build_session_gate(
@@ -19830,6 +19894,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # when the authenticator confers that role. None: a session caller's
     # credential header is refused, and without one it is admitted as always.
     session_gate: SessionTurnGate | None = None
+    # Whether the schedule tool is offered (schedule_tool.enabled), set by
+    # serve() from SCHEDULE_TOOL_ENV in this process's own environment. Off:
+    # its route answers with the MCP relay's refusal for a server it doesn't
+    # know (_handle_schedule_tool).
+    schedule_tool_enabled: bool = False
     # The audit-report store's relay (#5619), set by serve() from
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
@@ -19944,7 +20013,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if token is not None:
                     raise TaskCredentialRefused("this broker verifies no task credentials")
                 return True
-            self.principal = gate.admit(principal, token)
+            # The schedule tool's claims are asked for on its route alone
+            # (ScheduleClaims); every other route admits as it always has.
+            if schedule_tool.is_route(self.path):
+                self.principal = gate.admit(principal, token, carry_schedule_claims=True)
+            else:
+                self.principal = gate.admit(principal, token)
         except TaskCredentialRefused as exc:
             LOGGER.warning(
                 "refused a task credential path=%s principal=%s pod=%s reason=%s",
@@ -20047,7 +20121,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             gate = self.session_gate
             if gate is None:
                 raise TaskCredentialRefused("this broker verifies no session credentials")
-            self.principal = gate.admit(principal, values[0])
+            if schedule_tool.is_route(self.path):
+                self.principal = gate.admit(principal, values[0], carry_schedule_claims=True)
+            else:
+                self.principal = gate.admit(principal, values[0])
         except TaskCredentialRefused as exc:
             LOGGER.warning(
                 "refused a session credential path=%s principal=%s pod=%s reason=%s",
@@ -20899,6 +20976,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # that reads as "no such route". The body is read only for a
             # route the policy allowed with a body check.
             self._handle_api_relay()
+            return
+        if schedule_tool.is_route(self.path):
+            self._handle_schedule_tool()
             return
         if self.path.startswith(mcp_policy.MCP_RELAY_PREFIX):
             self._handle_mcp_relay()
@@ -22431,6 +22511,81 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 )
                 return None
         return json.dumps(parsed, separators=(",", ":")).encode(), api_policy.body_resource(rule_id, parsed)
+
+    def _handle_schedule_tool(self) -> None:
+        """`POST /v1/mcp/schedule`: the schedule tool, answered here (schedule_tool).
+
+        Only the profile and session roles reach this (ROUTE_ROLES); the chat
+        role, which reached it as the relay's unknown server before, is now
+        refused by its role, CALLER_ROLE_FORBIDDEN, like any other role.
+
+        Off (schedule_tool_enabled false), the body is read under the relay's
+        bounds and answered with the relay's own refusal for a server it
+        doesn't know (mcp_relay_decision), without entering the relay: a
+        profile worker gets what it got before the route existed
+        (``caller.task-credential`` without a task, ``gcp.mcp.server`` with
+        one), and a session caller, refused by its role before, gets
+        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list,
+        and every call of the tool or its alias with
+        schedule_tool.SCHEDULE_NOT_AVAILABLE. Either way it reads no
+        AgentSchedule and calls nothing: no Kubernetes API, no relay, no
+        executor. ``principal.schedule_claims`` holds the verified requester
+        and interactive when the caller's credential carried them; nothing
+        here acts on them yet, and the answer is the same without them.
+        """
+        request_id = str(uuid.uuid4())
+        principal = self.principal
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            LOGGER.warning("schedule rejected request_id=%s reason=content-length", request_id)
+            self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid content length"})
+            return
+        if content_length <= 0 or content_length > self.max_request_bytes:
+            LOGGER.warning("schedule rejected request_id=%s reason=content-length", request_id)
+            self._json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": "MCP request is empty or exceeds the configured size limit"},
+            )
+            return
+        message = mcp_policy.parse(self.rfile.read(content_length))
+        if not self.schedule_tool_enabled:
+            # schedule_tool refuses, at import, a relayed server of this name,
+            # so the decision is a refusal and the reply its 403, as the
+            # relay's handler answers an unknown server.
+            decision, _ = mcp_relay_decision(principal, schedule_tool.SCHEDULE_SERVER, message)
+            LOGGER.warning("schedule off request_id=%s rule=%s", request_id, decision.rule_id)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": decision.rule_id,
+                    "message": decision.message,
+                },
+            )
+            return
+        rule, reply = schedule_tool.reply(message)
+        LOGGER.info(
+            "schedule request_id=%s principal=%s rule=%s",
+            request_id,
+            _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            _sanitize_for_logging(rule),
+        )
+        if reply is None and rule == schedule_tool.METHOD_INITIALIZED:
+            self.send_response(HTTPStatus.ACCEPTED)
+            self.send_header("Content-Length", "0")
+            self._end_headers()
+            return
+        if reply is None:
+            # A refused notification: JSON-RPC forbids a reply to one, so the
+            # refusal is the HTTP status, as the MCP relay answers it.
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {"status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": rule},
+            )
+            return
+        self._json(HTTPStatus.OK, reply)
 
     def _handle_mcp_relay(self) -> None:
         """`POST /v1/mcp/<server>`: one JSON-RPC message to a remote MCP server.
@@ -25084,6 +25239,7 @@ def serve(args: argparse.Namespace) -> None:
     if profile_source is not None and profile_source.reports_generation:
         CredentialProxyHandler.metrics.set_profile_gate_reader(profile_source.reading)
     CredentialProxyHandler.session_gate = build_session_gate(CredentialProxyHandler.authenticator)
+    CredentialProxyHandler.schedule_tool_enabled = schedule_tool.enabled(os.environ)
     if getattr(args, "unix_socket", "") and getattr(CredentialProxyHandler.authenticator, "pod_binding", None) is not None:
         # Read once, before the listener exists: the socket's peer header is
         # believed from this pid alone (EnvoyPeerCheck).
