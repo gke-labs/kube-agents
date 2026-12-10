@@ -2718,9 +2718,11 @@ profiles:
   # helper that reads every cluster in scope, as one task per cluster, each
   # confined to the cluster it names (project, cluster and location, all
   # required). Nothing sends it those tasks yet.
-  # Its tier is read and it is always scriptsOnly, neither a value: the
-  # gateway refuses a prompt task on it, and no chat session sees it as a
-  # delegate target. It can't run anything yet: it ships with an empty
+  # Its tiers are read and unattended and it is always scriptsOnly, none a
+  # value: the gateway refuses a prompt task on it, and no chat session sees
+  # it as a delegate target. Unattended is what lets a scheduled run hand it
+  # a child, and the AgentProfile CRD refuses unattended on it without
+  # scriptsOnly. It can't run anything yet: it ships with an empty
   # allowlist. At read the dispatcher runs only a script child, in Job mode,
   # on a cluster target (#8282), and nothing sends this profile one yet.
   # Tool images mounted on this profile alone (leeway, #5622) assume every

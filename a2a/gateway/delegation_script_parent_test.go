@@ -185,6 +185,13 @@ func TestAScriptParentsDelegationMeetsTheChecksAPromptParentsDoes(t *testing.T) 
 		{name: "a profile that doesn't delegate is refused",
 			cards:     []*lib.AgentCard{{Name: "fleet-audit", Tiers: []string{"read", "unattended"}}},
 			artifacts: one(scriptChildTask("p1", "us-east1", "prod")), wantNotice: "isn't set up to hand tasks on"},
+		// helpers-cluster's card lists unattended beside read, so a
+		// scheduled run's child passes the unattended-card rule; scriptsOnly
+		// still refuses a child that runs a prompt.
+		{name: "a prompt child to a scripts-only profile that takes scheduled work is refused",
+			cards:      []*lib.AgentCard{{Name: "helpers-cluster", Tiers: []string{"read", "unattended"}, ScriptsOnly: true, Parameters: clusterParams}},
+			artifacts:  one(lib.DelegateTask{Addressee: "helpers-cluster", Text: "read it", Parameters: targetParams("p1", "us-east1", "prod")}),
+			wantNotice: fmt.Sprintf(noticeProfileScriptsOnly, "helpers-cluster")},
 		{name: "a child whose profile takes no scheduled work is refused",
 			artifacts: one(lib.DelegateTask{Addressee: "readonly", Text: "look"}), wantNotice: fmt.Sprintf(noticeUnattendedChild, "readonly")},
 		{name: "a batch wider than the width is refused whole",

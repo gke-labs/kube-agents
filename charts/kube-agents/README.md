@@ -1896,10 +1896,12 @@ the install's deterministic helper scripts that read one target cluster, as
 script-run tasks. It is meant for a helper that reads every cluster in scope, as
 one task per cluster, each confined to the cluster it names; nothing sends it
 those tasks yet. Its parameters are that
-target, `project`, `cluster` and `location`, all required. Its one tier is
-`read`, and `spec.scriptsOnly` is always set; neither is a value. So the gateway
-refuses a prompt task sent to it, and no chat session sees it as a delegate
-target. It can't run anything yet: it ships with an empty allowlist. At `read`
+target, `project`, `cluster` and `location`, all required. Its tiers are
+`read` and `unattended`, and `spec.scriptsOnly` is always set; none is a value.
+So the gateway refuses a prompt task sent to it, and no chat session sees it as
+a delegate target. `unattended` is what lets a scheduled run hand it a child,
+and the AgentProfile CRD refuses that tier on `helpers` or `helpers-cluster`
+without `spec.scriptsOnly`. It can't run anything yet: it ships with an empty allowlist. At `read`
 the dispatcher runs only a script child, in Job mode, on a cluster target
 (#8282), and nothing sends this profile one yet. As a `scriptsOnly` profile it gets no warm pool. Its
 persona is the `persona-helpers-cluster` image, built from
