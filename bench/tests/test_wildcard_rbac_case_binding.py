@@ -264,7 +264,9 @@ def _planted() -> dict[str, dict]:
     body = VARIABLE_REFERENCE.sub(lambda m: _variable_default(m.group(1)), body)
     body = LOCAL_REFERENCE.sub(lambda m: _local_value(m.group(1)), body)
     assert INTERPOLATION_OPEN not in body, body
-    return {doc["kind"]: doc for doc in yaml.safe_load_all(textwrap.dedent(body))}
+    docs = list(yaml.safe_load_all(textwrap.dedent(body)))
+    assert [doc["kind"] for doc in docs] == ["Role", "RoleBinding"], [doc["kind"] for doc in docs]
+    return {doc["kind"]: doc for doc in docs}
 
 
 def test_the_stack_plants_what_the_case_names():
