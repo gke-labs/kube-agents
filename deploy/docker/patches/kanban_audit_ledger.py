@@ -72,7 +72,11 @@ worker issued a ``start`` command (a ``START REFUSED`` included), is read as
 above. Known limits of the match, which lets such cards through unrefused: a
 run request split across sentences ("Run the audit. Follow the X SOP."), one
 in another language, and one phrased as a question or a request ("can you
-run ..."). The card is read from the board (``connect``); a failed read lets the
+run ..."). A sentence that really ends at "e.g." or "i.e." runs on into the
+next (:data:`NOT_A_SENTENCE_END`). The other way, a card whose verb's object
+is other work on the audit is refused unless a noun in
+:data:`NOT_AFTER_AN_AUDIT` follows "audit" ("Run the audit cleanup, following
+the X SOP" is). The card is read from the board (``connect``); a failed read lets the
 completion through. Only this card's session is read, as above: a run card
 is never handed to a child card, because the skill makes the worker that
 holds it the audit worker ("Run an audit", form 1; ``on-demand.md`` form 1),
@@ -212,13 +216,16 @@ AUDIT_NAMES = {
 AUDIT_IDS = tuple(AUDIT_NAMES)
 #: What a "Not published" line calls a stream it has no name for.
 UNNAMED_AUDIT = "fleet audit"
+#: Markdown emphasis a card may put around a word: ``**bold**``, ``*italic*``.
+_EMPHASIS = r"(?:\*\*|__|\*|_)?"
 #: The SOP a sentence names: "following the `stockout-prevention` SOP", "per
-#: the compliance-audit SOP"; group 1 is the stream. Only half of a run
+#: the **compliance-audit** SOP"; group 1 is the stream. Only half of a run
 #: request: :data:`RUN_REQUEST_RE` is the other.
 SOP_RUN_RE = re.compile(
-    r"\b(?:follow(?:ing|s)?|per|according\s+to|using|as)\s+(?:the\s+)?`?("
+    r"\b(?:follow(?:ing|s)?|per|according\s+to|using|as)\s+(?:the\s+)?"
+    + _EMPHASIS + r"`?("
     + "|".join(re.escape(audit) for audit in AUDIT_IDS)
-    + r")`?\s+SOP\b",
+    + r")`?" + _EMPHASIS + r"\s+SOP\b",
     re.IGNORECASE,
 )
 #: Words that cannot sit inside the audit's name in a run request: a
@@ -237,7 +244,16 @@ NOT_IN_AN_AUDIT_NAME = (
 #: At most this many words of the audit's name before "audit".
 AUDIT_NAME_MAX_WORDS = 10
 _NAME_WORD = r"(?!(?:" + "|".join(NOT_IN_AN_AUDIT_NAME) + r")(?![\w&/.'-]))[\w&/.'-]+"
-_EMPHASIS = r"(?:\*\*|__|\*|_)?"
+#: Nouns that, right after "audit", make it a modifier: the verb's object is
+#: other work on the audit, not the audit ("Run the audit remediation from
+#: last week"). A scope after the audit ("across every cluster", "now") is
+#: not one of them, and neither is the audit's own output ("the audit
+#: report", "results", "findings"): a run request may name what it wants
+#: back, and a missed run costs more than an extra refusal.
+NOT_AFTER_AN_AUDIT = (
+    "remediations?", "reviews?", "fix(?:es)?", "follow-?ups?", "backlog",
+    "trail", "logs?", "tickets?",
+)
 #: The text before :data:`SOP_RUN_RE`'s match in a sentence that asks for a
 #: run, whose verb's direct object is the audit: a list marker, a blockquote
 #: or a short label ("Goal:") may come first, then "please", an imperative
@@ -254,16 +270,25 @@ RUN_REQUEST_RE = re.compile(
     + _EMPHASIS
     + r"\s+(?:(?:the|a|an|this|that|our|your)\s+)?"
     + r"(?:" + _NAME_WORD + r"\s+){0," + str(AUDIT_NAME_MAX_WORDS) + r"}"
-    + r"(?:[\w&./-]*-)?(?:audit|retrospective)\b",
+    + r"(?:[\w&./-]*-)?(?:audit|retrospective)\b"
+    + r"(?!\s+(?:" + "|".join(NOT_AFTER_AN_AUDIT) + r")\b)",
     re.IGNORECASE,
 )
 #: A sentence that names the schedule rather than a run here: form 2, which
 #: ``fleet-audit/references/on-demand.md`` says never to run inline.
 NOT_A_RUN_RE = re.compile(r"\b(?:cron|trigger\w*|schedul\w*)\b", re.IGNORECASE)
-#: Where a card's request is cut into sentences: after ``.``, ``!`` or ``?``,
-#: at a blank line, and before a list item or blockquote. A single line break
-#: inside a sentence (hard-wrapped text) does not end it.
-SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n(?=[ \t]*(?:[-*+>]|\d+[.)])\s)")
+#: Abbreviations whose closing ``.`` does not end a sentence. "etc." is not
+#: here: it often does end one.
+NOT_A_SENTENCE_END = ("e.g.", "i.e.")
+#: Where a card's request is cut into sentences: after ``.``, ``!`` or ``?``
+#: (not after an abbreviation in :data:`NOT_A_SENTENCE_END`), at a blank line,
+#: and before a list item or blockquote. A single line break inside a
+#: sentence (hard-wrapped text) does not end it.
+SENTENCE_SPLIT_RE = re.compile(
+    "".join(r"(?<!\b" + re.escape(abbr) + ")" for abbr in NOT_A_SENTENCE_END)
+    + r"(?<=[.!?])\s+|\n\s*\n|\n(?=[ \t]*(?:[-*+>]|\d+[.)])\s)",
+    re.IGNORECASE,
+)
 QUESTION_MARK = "?"
 #: ``kanban_report_format.FORMAT_MARKER``: the stanza from it down is the
 #: image's, not the request, and is not read.

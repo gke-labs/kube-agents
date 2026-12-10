@@ -89,6 +89,29 @@ progress is in the operator's memory; after a restart it resumes on the recorded
 its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
 through the guard; the rollback floor is 0.51.0.
 
+**Amended 12/09 (#8568, #8951):** the walk holds on the servers it reads, not only on the record
+and the StatefulSet's image. This replaces the 12/06 paragraph's sentences on a one-server bus's gate, a
+record the bus doesn't run, and a record below the running version. The gate needs at least one stream seen. A
+one-server bus is judged by its server alone and needs `BusStreamsPresent` True; a larger one is
+held by it only when it is False, not while it is Unknown (as without the exporter image). A
+record naming a version no hop or running image has holds the bus unless every server runs it,
+when the walk takes the next step. A StatefulSet image newer than the record doesn't decide where
+the walk starts; the servers do. A server that answers with a version above the record raises
+the record, which the operator never lowers. Any change of the bus image waits for every server
+to answer, except a roll back to the recorded version. That repair goes ahead unless an
+unanswering server started on an image above the record (or one with no version tag or a
+pre-release tag), its pod is missing or can't be read, or no server can be listed. The image must
+be no older than the newest of the record and every server that answers, and at most one released
+minor line above every server (2.13 was never released, so 2.12 to 2.14 is one line). Otherwise
+the bus is held, decided again on every reconcile. A hold offers a safe image when there is one.
+When servers are more than a line apart it says no image is safe and names the ways out, removing
+the annotation (which loses the bus's data) among them. A bus on the image the operator renders
+(a pin included), at its record and not walking, is read again only when a bus pod changes, and
+only once its last read found every server that answered at the record. Until then every
+reconcile reads it, so a hold is never reported `Current` because the bus looks steady. A server
+that doesn't answer doesn't keep it reading. So the walk never
+renders below what has run.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
@@ -1562,6 +1585,8 @@ write, so it does not stop a caller with Secret write access in the namespace, w
 already read the callout's issuer seed there. Anchoring the CA to something only the
 operator writes, such as a fingerprint in the status, is not done yet.
 
+**Update (#8701):** the A2A console is removed. The bus renders no websocket listener, its Service and fence drop 9222, and nats.conf renders no `console` login; the name stays reserved, so no narrowed pod can take its inbox prefix. What follows describes the listener as it was.
+
 **The websocket listener and the console (#3651).** The `websocket { }` block has its own
 `tls { }` on the same serving pair, since nats-server does not apply the top-level block
 to it. Its one in-cluster client is the console server, which dials it as `https` to the
@@ -1727,8 +1752,10 @@ and the property is what conformance tests.
   randomized exponential backoff with full jitter to connection and reconnection
   attempts. A NATS or callout restart otherwise turns every client into one synchronized
   thundering herd against the callout service and the API server behind its TokenReviews.
-  Test: force a reconnect storm across N clients; assert attempt timestamps spread rather
-  than align.
+  Each dial the server refuses is a callout request too. So once a rebuild's dials have
+  been refused for 25 seconds in a row, the cap rises from 5 to 30 seconds; a shorter refusal is
+  redialed as before (#8752). Test: force a reconnect storm across N clients; assert
+  attempt timestamps spread rather than align.
 
 ## Conformance
 

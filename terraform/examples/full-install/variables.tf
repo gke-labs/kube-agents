@@ -26,7 +26,7 @@ variable "create_cluster" {
 }
 
 variable "accept_no_network_policy" {
-  description = "With create_cluster = false, install onto a cluster that enforces no NetworkPolicy instead of refusing the plan. The cluster is left as it is; every NetworkPolicy the install ships — the agent's ingress and egress confinement, the shell sandbox's deny-all, LiteLLM's, the minter's, Hindsight's, the web console's — is accepted by the API server and enforced by nothing (and web_console_enabled = true is refused when NetworkPolicy is not enforced). The choice is stamped onto the PlatformAgent as the kubeagents.x-k8s.io/network-policy-enforcement annotation so it outlives the run, and the operator then runs no A2A console, which requires NetworkPolicy enforcement. install.sh sets this from --accept-no-network-policy. No effect on a created cluster or one that already enforces."
+  description = "With create_cluster = false, install onto a cluster that enforces no NetworkPolicy instead of refusing the plan. The cluster is left as it is; every NetworkPolicy the install ships — the agent's ingress and egress confinement, the shell sandbox's deny-all, LiteLLM's, the minter's, Hindsight's, the web console's — is accepted by the API server and enforced by nothing (and web_console_enabled = true is refused when NetworkPolicy is not enforced). The choice is stamped onto the PlatformAgent as the kubeagents.x-k8s.io/network-policy-enforcement annotation so it outlives the run. The operator doesn't act on it. install.sh sets this from --accept-no-network-policy. No effect on a created cluster or one that already enforces."
   type        = bool
   default     = false
 }
@@ -196,6 +196,69 @@ variable "enable_calendar_mode_advice" {
   description = "Create a project-level custom role carrying compute.advice.calendarMode alone (kubeAgentsCalendarModeAdvice) and bind it to the agent's service account beside its permission set. The permission is what `gcloud beta compute advice calendar-mode`, the capacity-obtainability skill's future-window probe, needs; no viewer role carries it, and the predefined roles that do carry reservation writes with it. Off by default: an install that never plans a future capacity window gets no new role."
   type        = bool
   default     = false
+}
+
+variable "billing_export" {
+  description = <<-EOT
+    Turn on the billing export queries: the agent's shell can then read the
+    install's own Cloud Billing export in BigQuery by named query, through the
+    credential broker (the PlatformAgent's spec.integration.billingExport).
+    This one input sets the chart value and has the kube-agents-iam module
+    create and bind the two custom roles the queries need, so both are set
+    together. Null, the default, sets neither.
+
+    job_project is where the query jobs run and are billed; location is the
+    BigQuery location of the export's dataset. standard_table and
+    detailed_table name the export tables as project.dataset.table; a table
+    that is a view lists every table it reads in view_sources and names its
+    partition column in partition_column. max_bytes_billed_per_query and
+    max_bytes_billed_per_day are byte quantities (for example "1Gi", "50Gi").
+    A table with no view_sources is the whole billing account's export, and
+    acknowledge_whole_account must then be true.
+
+    manage_iam_in_projects names the projects this apply administers for the
+    roles; null is every project the tables and the job project name. For a
+    project left out, the billing_export_grants_to_make output lists what its
+    owner must create and bind.
+  EOT
+  type = object({
+    job_project = string
+    location    = string
+    standard_table = object({
+      table            = string
+      view_sources     = optional(list(string), [])
+      partition_column = optional(string)
+    })
+    detailed_table = optional(object({
+      table            = string
+      view_sources     = optional(list(string), [])
+      partition_column = optional(string)
+    }))
+    max_bytes_billed_per_query = string
+    max_bytes_billed_per_day   = string
+    acknowledge_whole_account  = optional(bool, false)
+    manage_iam_in_projects     = optional(list(string))
+  })
+  default = null
+
+  # The two rules of the PlatformAgent's setting an operator most easily
+  # misses, held here so a value the CR would refuse does not bind IAM first.
+  # The setting's patterns and byte bounds stay the chart's to check.
+  validation {
+    condition = var.billing_export == null ? true : alltrue([
+      for table in concat([var.billing_export.standard_table], var.billing_export.detailed_table == null ? [] : [var.billing_export.detailed_table]) :
+      (length(table.view_sources) > 0) == (table.partition_column != null)
+    ])
+    error_message = "A billing_export table that is a view sets both view_sources and partition_column; a table that is the export itself sets neither."
+  }
+
+  validation {
+    condition = var.billing_export == null ? true : var.billing_export.acknowledge_whole_account || alltrue([
+      for table in concat([var.billing_export.standard_table], var.billing_export.detailed_table == null ? [] : [var.billing_export.detailed_table]) :
+      length(table.view_sources) > 0
+    ])
+    error_message = "A billing_export table with no view_sources is the whole billing account's export: set acknowledge_whole_account = true, or name a view with its view_sources."
+  }
 }
 
 variable "scoped_pool_enabled" {

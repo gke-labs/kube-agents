@@ -4,7 +4,7 @@
   "rules": [
     {
       "id": "task-credential",
-      "rule": "A worker reaches a cluster only with a task credential that verifies and is bound to its pod, pod UID, profile and tier; a report credential and a repository-read credential name no cluster and reach none.",
+      "rule": "A worker reaches a cluster only with a task credential that verifies and is bound to its pod, pod UID, profile and tier; a report credential and a repository-read credential name no cluster and reach none, and a credential whose target has a namespace reaches none through the broker.",
       "broker": {
         "file": "agents/platform/scripts/credential_proxy.py",
         "symbol": "class ProfileTaskGate:",
@@ -12,6 +12,7 @@
           "rule:credential_proxy.RULE_TASK_CREDENTIAL",
           "rule:credential_proxy.RULE_REPORT_CREDENTIAL_ROUTE",
           "rule:credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE",
+          "rule:credential_proxy.RULE_NAMESPACE_CREDENTIAL_ROUTE",
           "branch:credential_proxy.CredentialProxyHandler._authenticated*1"
         ]
       },

@@ -91,21 +91,21 @@ type busVerifier struct {
 	log  *slog.Logger
 }
 
-func (v busVerifier) CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (bool, error) {
+func (v busVerifier) CheckProfileRun(ctx context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, childScript string, claims capability.RunClaims) (capability.Response, error) {
 	nc := v.conn()
 	if nc == nil {
-		return false, fmt.Errorf("%w: the dispatcher is not connected to the bus", dispatch.ErrVerifierUnreachable)
+		return capability.Response{}, fmt.Errorf("%w: the dispatcher is not connected to the bus", dispatch.ErrVerifierUnreachable)
 	}
 	c, err := capability.NewClient(nc, natsUser)
 	if err != nil {
-		return false, err
+		return capability.Response{}, err
 	}
 	c.Log = v.log
-	checked, err := c.CheckProfileRunClaims(ctx, ref, profile, tier, target, trigger, claims)
+	answer, err := c.CheckProfileRunScript(ctx, ref, profile, tier, target, trigger, childScript, claims)
 	if capability.IsUnreachable(err) {
-		return false, fmt.Errorf("%w: %w", dispatch.ErrVerifierUnreachable, err)
+		return capability.Response{}, fmt.Errorf("%w: %w", dispatch.ErrVerifierUnreachable, err)
 	}
-	return checked, err
+	return answer, err
 }
 
 // errProfileNamespaceMoved ends the process when the config's profile

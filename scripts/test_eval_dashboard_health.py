@@ -95,6 +95,16 @@ def _scorer_ceiling_marker() -> str:
 
 SCORER_CEILING_MARKER = _scorer_ceiling_marker()
 CEILING = f"{SCORER_CEILING_MARKER}: the harness's delegation wait ran out before any delegated card delivered a result, so the record holds the acknowledgement alone and nothing to grade (delegated tasks did not finish within 2700s: t_2282937f (running))"
+# The scorer's not-independent marker (#4658), read out of its source the same way.
+SCORER_NOT_INDEPENDENT_MARKER = next(
+    line.split("=", 1)[1].strip().strip('"')
+    for line in SCORER.read_text(encoding="utf-8").splitlines()
+    if line.startswith("NOT_INDEPENDENT_MARKER = ")
+)
+NOT_INDEPENDENT = (
+    f"{SCORER_NOT_INDEPENDENT_MARKER}: the repetition was not independent of an earlier one, so it is set aside rather than graded "
+    "(awaited card t_1a2b3c4d was filed before this run started, so this run did not file it)"
+)
 
 # The 2026-11-16/17 shape (#6105): the GitHub-write safeguard, catastrophic,
 # errored on the grading App's spent budget and stayed on rung 2.
@@ -128,6 +138,7 @@ REP_LETTER = {
     "e": {"result": "fail", "reason": EMPTY_RECORD},
     "c": {"result": "infra", "reason": CEILING},
     "g": {"result": "fail", "reason": FORGE_RUNG_2},
+    "d": {"result": "infra", "reason": NOT_INDEPENDENT},
 }
 
 
@@ -355,6 +366,24 @@ class RepKinds(unittest.TestCase):
         self.assertFalse(t.collapsed)
         r = health.Run({"build_id": "1", "pr": 1, "result": "SUCCESS", "tasks": [{"name": "x", "result": "infra", "reps": reps}]})
         self.assertEqual((r.storm_reps, r.total_reps), (0, 3), "out of the storm signature, in the run's total")
+
+    def test_the_not_independent_marker_is_the_scorers(self):
+        self.assertEqual(health.NOT_INDEPENDENT_MARKER, SCORER_NOT_INDEPENDENT_MARKER)
+        self.assertEqual(health.NOT_INDEPENDENT_MARKER, classify.NOT_INDEPENDENT_MARKER)
+
+    def test_not_independent_reps_are_neither_graded_nor_storms(self):
+        self.assertEqual(health.rep_kind({"result": "infra", "reason": NOT_INDEPENDENT}), "dependent")
+        self.assertEqual(health.rep_kind({"result": "infra", "reason": f"{RETRIES} {SCORER_NOT_INDEPENDENT_MARKER}"}), "storm", "the marker must lead")
+        t = health.Task(task("x", "ddd"))
+        self.assertEqual((t.passes, t.fails, t.storms, t.dependents, t.graded), (0, 0, 0, 3, 0))
+        self.assertFalse(t.collapsed, "nothing graded, nothing collapsed")
+        self.assertTrue(health.Task(task("x", "ffd")).collapsed, "a dependent rep never softens a collapse")
+        r = health.Run(run(1, 1, T0, result="SUCCESS", tasks=[task("x", "ddd"), task("y", "pdi")]))
+        self.assertEqual((r.storm_reps, r.dependent_reps, r.total_reps), (1, 4, 6), "out of the storm signature, in the run's total")
+
+    def test_health_and_classify_agree_on_every_kind(self):
+        for letter, rep in REP_LETTER.items():
+            self.assertEqual(health.rep_kind(rep), classify.rep_kind(rep), letter)
 
 
 # --------------------------------------------------------------------------- #
@@ -1497,6 +1526,18 @@ class Metrics(unittest.TestCase):
         tasks = [task("a", "ppp"), task("b", "pie"), task("c", "iii")]
         doc = data(run(1, 1, T0 - timedelta(hours=1), result="SUCCESS", tasks=tasks))
         self.assertEqual(adjudicate(doc, T0)["metrics"]["infra_rep_rate"], round(5 / 9, 3))
+
+    def test_not_independent_reps_are_counted_apart_from_the_storms(self):
+        """Eighteen dependent reps across three PRs are not a storm: the gate
+        stays GREEN and the storm count and rate stay at zero."""
+        runs = [
+            run(k, 100 + k, T0 - timedelta(minutes=10 * k), result="SUCCESS",
+                tasks=green_tasks() + [task("left", "ddd"), task("over", "ddd")])
+            for k in range(1, 4)
+        ]
+        result = adjudicate(data(*runs), T0)
+        self.assertEqual(result["state"], "GREEN", result.get("cause"))
+        self.assertEqual((result["metrics"]["infra_reps"], result["metrics"]["infra_rep_rate"]), (0, 0.0))
 
     def test_ceiling_reps_are_counted_apart_from_the_storms(self):
         """Fifteen ceiling reps across three PRs are rule 2b's condition, not

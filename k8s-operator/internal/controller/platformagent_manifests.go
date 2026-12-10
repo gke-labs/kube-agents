@@ -3181,6 +3181,10 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	sidecars = a2aStripBusTokenMounts(sidecars)
 	sidecarVolumes = a2aStripBusTokenVolume(sidecarVolumes)
 	extraVolumes = a2aStripBusTokenVolume(extraVolumes)
+	// The bus CA bundle's name, which the pod always carries (#3698); see
+	// a2aStripCABundleVolume for why mounts naming it stay.
+	sidecarVolumes = a2aStripCABundleVolume(sidecarVolumes)
+	extraVolumes = a2aStripCABundleVolume(extraVolumes)
 
 	droppedSources := a2aBusCredentialVolumeNames(agent)
 	initContainers = stripContainerMountsNamed(initContainers, droppedSources)
@@ -4464,6 +4468,9 @@ func buildCredentialProxyPolicyConfigMap(agent *agentv1alpha1.PlatformAgent) *co
 	if forges := vcsForgesJSON(agent); forges != "" {
 		data[vcsForgesKey] = forges
 	}
+	if billing := billingExportJSON(agent); billing != "" {
+		data[billingExportKey] = billing
+	}
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -5125,6 +5132,9 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// the name: a CR env entry must not point the broker at a configuration
 	// the operator did not render.
 	envVars = append(envVars, buildVCSForgesEnv(agent)...)
+	// Reserved for the same reason: a CR env entry must not point the broker
+	// at a billing setting the operator did not render.
+	envVars = append(envVars, buildBillingExportEnv(agent)...)
 	// What the broker's own Pod changes about its configuration. The agent-API
 	// front door is gone — it stayed in the agent Pod, so none of its three
 	// variables are set here — Envoy listens on the Pod IP rather than loopback,
@@ -5528,6 +5538,9 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// the operator sets nothing, point it at a file that is not there and
 		// keep it from starting.
 		vcsForgesEnv,
+		// The same for the billing setting: set by the operator alone, so a CR
+		// entry cannot turn billing queries on against tables of its choosing.
+		billingExportEnv,
 		// The listen address is reserved for the placements as well as for the
 		// authentication: it is appended after this merge in every container
 		// the sidecar split into, and an operator who set it to 127.0.0.1
@@ -6129,13 +6142,17 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	// watcherTokenSourceNames. In either mode.
 	extraVolumeMounts = stripVolumeMountsNamed(extraVolumeMounts, watcherTokenSourceNames(agent))
 	extraVolumeMounts = a2aStripBusTokenVolumeMounts(extraVolumeMounts)
+	extraVolumeMounts = a2aStripCABundleMountPath(extraVolumeMounts)
 	extraVolumeMounts = stripVolumeMountsNamed(extraVolumeMounts, a2aBusCredentialVolumeNames(agent))
 
 	resources := resolveResources(agent.Spec.Deployment)
 
 	var userVolumeMounts []corev1.VolumeMount
 	if len(storages) > 0 {
-		userVolumeMounts = append(userVolumeMounts, buildCustomStorageVolumeMounts(storages)...)
+		// A storage mounted at the bus CA bundle's path collides with the
+		// operator's mount of it in this container (#3698); the claim and its
+		// volume stay, only the mount goes.
+		userVolumeMounts = append(userVolumeMounts, a2aStripCABundleMountPath(buildCustomStorageVolumeMounts(storages))...)
 	}
 	if len(extraVolumeMounts) > 0 {
 		userVolumeMounts = append(userVolumeMounts, extraVolumeMounts...)

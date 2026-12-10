@@ -1,6 +1,7 @@
 package hermesbridge
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -534,6 +535,98 @@ func TestAPI_AConsoleTurnSaysALostRouteForACardCarriedFromAnEarlierTurn(t *testi
 	}
 	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
 		t.Fatalf("answer = %q, want the route-lost note: turn 1's card is still running", got)
+	}
+}
+
+// A console card carried from turn 1 across a turn whose board read fails is
+// still running when turn 3 ends the task: that failed read settled nothing,
+// so the final answer carries the note (#8782).
+func TestAPI_AConsoleTurnSaysALostRouteForACardCarriedAcrossAFailedRead(t *testing.T) {
+	fastCardPolls(t)
+	_, url := startServer(t)
+	var b *Bridge
+	release := make(chan struct{})
+	stub := startLostRouteBridge(t, url, &b, map[int]<-chan struct{}{1: release}, 1)
+	readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+		switch len(stub.seen()) {
+		case 1:
+			return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}, nil
+		case 2:
+			return nil, errors.New("board unreadable")
+		default:
+			return nil, errKanbanNoBoard
+		}
+	})
+	c := gatewayClient(t, url)
+
+	origin := submitFrom(t, c, "task-console-failed-read", "ctx-console-failed-read", "console:tab-failed-read", "check the fleet")
+	waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+	sendSteer(t, c, origin, "any news?")
+	sendSteer(t, c, origin, "thanks")
+	waitFor(t, 10*time.Second, "both queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 2 })
+	close(release)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCompleted || len(stub.seen()) != 3 {
+		t.Fatalf("state %s, %d requests; want completed after three turns", task.State, len(stub.seen()))
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
+		t.Fatalf("answer = %q, want the route-lost note: turn 1's card is still running", got)
+	}
+}
+
+// A console card carried from turn 1 that the final turn's wait sees settle
+// and answers in turn is no longer running, so the answer carries no note.
+func TestAPI_AConsoleTurnDropsTheNoteForACarriedCardItsWaitSettles(t *testing.T) {
+	fastCardPolls(t)
+	_, url := startServer(t)
+	var b *Bridge
+	release := make(chan struct{})
+	stub := startLostRouteBridge(t, url, &b, map[int]<-chan struct{}{1: release}, 1)
+	readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+		if len(stub.seen()) >= 2 {
+			return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "done", Result: "3 pods"}}, nil
+		}
+		return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}, nil
+	})
+	c := gatewayClient(t, url)
+
+	origin := submitFrom(t, c, "task-console-settled", "ctx-console-settled", "console:tab-settled", "check the fleet")
+	waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+	sendSteer(t, c, origin, "thanks")
+	waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+	close(release)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+		t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; strings.Contains(got, routeLostNote) {
+		t.Fatalf("answer = %q, want no route-lost note: the carried card settled in this turn", got)
+	}
+}
+
+// The card wait reports settled only when a board read found no card left
+// running; a wait that gave up on the board, or on a filed card it never
+// saw, leaves the session's cards as they were.
+func TestCardWaitSaysSettledOnlyWhenABoardReadFindsNoneRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		filed       bool
+		board       func(poll int) ([]kanbanCardRow, error)
+		wantSettled bool
+	}{
+		{"no board", true, func(int) ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, false},
+		{"board unreadable", true, func(int) ([]kanbanCardRow, error) { return nil, errors.New("board unreadable") }, false},
+		{"filed card never on the board", true, func(int) ([]kanbanCardRow, error) { return nil, nil }, false},
+		{"no card filed or running", false, func(int) ([]kanbanCardRow, error) { return nil, nil }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastCardPolls(t)
+			readCardsWith(t, tc.board)
+			w := runCardWait(t, cardsBridge("http://unused.invalid"), context.Background(), tc.filed)
+			if !w.ok || w.settled != tc.wantSettled {
+				t.Fatalf("wait = (ok %v, settled %v), want ok and settled %v", w.ok, w.settled, tc.wantSettled)
+			}
+		})
 	}
 }
 

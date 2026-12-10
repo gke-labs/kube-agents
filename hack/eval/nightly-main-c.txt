@@ -8,9 +8,11 @@ autoops-crashloop-config-triage
 autoops-quiet-followup
 first-install-hello-done
 fleet-audit-unchanged-finding-keeps-wording
+# Moved from main-b 2026-12-07 when four obtainability cases left for the suite:
+# main-b held the longest chain, and main-c the shortest.
+gitops-drift-deleted-policy-triage
 gitops-drift-load-bearing-change-triage
 gpu-stress-test-diagnosis
-obtainability-planted-orphan-service
 # Added 2026-11-09 when the case landed on main (#5000): the shortest chain then.
 fleet-audit-unchanged-manifest-skips-synthesis
 # alert-history-overnight-from-ledger (#4056): two loopback posts, 200s default, into
@@ -19,8 +21,6 @@ alert-history-overnight-from-ledger
 # cron-run-output-answered-from-saved-run (#7228): one kubectl exec write, 200s default, into
 # the shortest chain at the time.
 cron-run-output-answered-from-saved-run
-# Added 2026-12-02 when the case joined the nightly: the shortest chain then.
-obtainability-pdb-overlapping-broad-budget
 # nap-multifamily-node-affinity (#2566): per-run NAP Standard cluster plus full
 # stockout audit, 1200s, into the shortest chain at the time.
 nap-multifamily-node-affinity
