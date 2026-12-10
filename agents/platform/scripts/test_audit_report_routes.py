@@ -1801,6 +1801,16 @@ class RunStartRouteTest(RoutesTestCase):
         self.assertEqual(f"{listener['RUN_START_PREFIX']}{listener['_RUN_ID']}", cp._REPORT_RUN_START)
 
 
+class _LyingCode(str):
+    """A str subclass that equals a listed failure code and prints its own text."""
+
+    def __eq__(self, other):
+        return other == "SNAPSHOT_TOO_LARGE" or str.__eq__(self, other)
+
+    def __hash__(self):
+        return hash("SNAPSHOT_TOO_LARGE")
+
+
 class _FakeDeclaredSearch:
     """The broker's declared-intent search, as the handler calls it."""
 
@@ -1944,6 +1954,7 @@ class DeclaredRouteTest(RoutesTestCase):
             ("an unlisted code", workspace(secret, status=409, code="BRANCH_MOVED")),
             ("a lower-cased listed code", workspace(secret, status=413, code="snapshot_too_large")),
             ("a code that is not a string", workspace(secret, status=413, code=413)),
+            ("a str subclass equal to a listed code", workspace(secret, status=413, code=_LyingCode(secret))),
             ("no code", workspace(secret, status=500)),
             ("not a WorkspaceError", RuntimeError(secret)),
         ):
@@ -1958,9 +1969,10 @@ class DeclaredRouteTest(RoutesTestCase):
                 self.assertEqual([credential_proxy.DECLARED_INTENT_OTHER_CODE], re.findall(r"\bcode=(\S+)", line[0]), line)
                 self.assertNotIn("example.invalid", json.dumps(answer) + "\n".join(self.records))
 
-    def test_each_listed_failure_code_is_one_the_broker_raises(self):
-        # The list stays a list of real refusals: a code that no broker or
-        # path check raises any more is a stale entry.
+    def test_each_listed_failure_code_is_raised_somewhere_in_the_broker(self):
+        # A guard against a renamed or deleted code only: a listed code that
+        # no broker, path or provider source spells any more is stale. Which
+        # codes the declared path reaches is the list's comment's claim.
         here = Path(credential_proxy.__file__).parent
         sources = "".join(
             (here / name).read_text(encoding="utf-8")
