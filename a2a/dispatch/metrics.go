@@ -1,0 +1,153 @@
+package dispatch
+
+import (
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+// The dispatcher's task metrics (docs/designs/profile-pod-telemetry.md, the
+// rows "Metrics" and "Health rules"): one count and one duration for each
+// task end, by profile, tier, kind and end. The chart's health rule reads
+// the dispatcher's own failures from them. The gateway's task counter is
+// unchanged: it counts a delegation chain once, under its root, so a profile
+// task has no count of its own there.
+const (
+	// metricsNamespace and metricsSubsystem prefix every series, beside the
+	// gateway's kubeagents_a2a_gateway_* names.
+	metricsNamespace = "kubeagents"
+	metricsSubsystem = "a2a_dispatcher"
+
+	taskEndsName     = "task_ends_total"
+	taskDurationName = "task_duration_seconds"
+
+	// metricsMaxRequestsInFlight caps concurrent scrapes, as the gateway's
+	// listener does (metricsMaxConnections in a2a/gateway/metrics.go).
+	metricsMaxRequestsInFlight = 16
+
+	// metricsLabelOther stands in for a kind outside the closed list.
+	metricsLabelOther = "other"
+)
+
+// The values of the end label. finished is the worker's final renewal,
+// which carries no state today, so it says the task ended and not how. Every
+// other end is one the dispatcher decided and wrote itself: a failure, by
+// its reason, a cancel (a stop, or an administrator ending the tier), or a
+// refusal at admission. The health rule reads the failed_ values only.
+const (
+	EndFinished       = "finished"
+	EndFailedDeadline = "failed_deadline"
+	EndFailedLease    = "failed_lease"
+	EndFailedNoWorker = "failed_no_worker"
+	EndFailedOther    = "failed_other"
+	EndCanceled       = "canceled"
+	EndRejected       = "rejected"
+)
+
+// metricsKinds is the kind label's closed list: the dispatcher's submit
+// kinds (lib.dispatcherSubmitKinds).
+var metricsKinds = []string{lib.SubmitKindTop, lib.SubmitKindChild}
+
+// taskDurationBuckets spans a quick lookup to the longest profile deadline
+// in practice: one second to two hours.
+var taskDurationBuckets = []float64{1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200}
+
+// Metrics holds the dispatcher's series on a registry of its own, so a test
+// builds as many as it likes and the listener serves only these.
+type Metrics struct {
+	registry     *prometheus.Registry
+	taskEnds     *prometheus.CounterVec
+	taskDuration *prometheus.HistogramVec
+}
+
+// NewMetrics registers the dispatcher's series.
+func NewMetrics() *Metrics {
+	labels := []string{"profile", "tier", "kind", "end"}
+	m := &Metrics{
+		registry: prometheus.NewRegistry(),
+		taskEnds: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: metricsNamespace, Subsystem: metricsSubsystem, Name: taskEndsName,
+			Help: "Profile tasks ended by this dispatcher process, by profile, tier, kind and end. " +
+				"finished is the worker's final renewal and says nothing of the outcome; " +
+				"every failed_, canceled and rejected end is the dispatcher's own.",
+		}, labels),
+		taskDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: metricsNamespace, Subsystem: metricsSubsystem, Name: taskDurationName,
+			Help: "Seconds from a worker's confirm of a profile task to its end, by profile, tier, kind and end. " +
+				"A task that never started (rejected, or canceled before a worker held it) has no duration.",
+			Buckets: taskDurationBuckets,
+		}, labels),
+	}
+	m.registry.MustRegister(m.taskEnds, m.taskDuration)
+	return m
+}
+
+// Handler serves the registry's series in the Prometheus exposition format.
+func (m *Metrics) Handler() http.Handler {
+	return promhttp.HandlerFor(m.registry, promhttp.HandlerOpts{MaxRequestsInFlight: metricsMaxRequestsInFlight})
+}
+
+// taskEnded counts one end, and its duration when ran is known (a task a
+// worker held). Profile and tier come from the install config, which bounds
+// them; a kind outside the closed list counts as other.
+func (m *Metrics) taskEnded(profile, tier, kind, end string, ran time.Duration, known bool) {
+	if m == nil {
+		return
+	}
+	if !slices.Contains(metricsKinds, kind) {
+		kind = metricsLabelOther
+	}
+	m.taskEnds.WithLabelValues(profile, tier, kind, end).Inc()
+	if known {
+		m.taskDuration.WithLabelValues(profile, tier, kind, end).Observe(max(ran, 0).Seconds())
+	}
+}
+
+// endOf names the end of a terminal the dispatcher wrote, in state with
+// reason.
+func endOf(state lib.TaskState, reason string) string {
+	switch state {
+	case lib.StateCanceled:
+		return EndCanceled
+	case lib.StateRejected:
+		return EndRejected
+	}
+	switch reason {
+	case ReasonDeadlineExceeded:
+		return EndFailedDeadline
+	case ReasonLeaseExpired:
+		return EndFailedLease
+	case ReasonNoWorker:
+		return EndFailedNoWorker
+	}
+	return EndFailedOther
+}
+
+// recordStart is when the worker confirmed the task, else its first
+// renewal, as deadlineLimit reads it; zero when the record says neither.
+func recordStart(rec lib.LeaseRecord) time.Time {
+	if !rec.ConfirmedAt.IsZero() {
+		return rec.ConfirmedAt
+	}
+	return rec.RenewedAt
+}
+
+// countSettled counts a held task once it is settled. The end its terminal
+// wrote is on the holding (publishTerminalRetry); a holding settled with
+// none ended on its worker's final renewal.
+func (d *Dispatcher) countSettled(h *holding, rec lib.LeaseRecord) {
+	end := h.end
+	if end == "" {
+		end = EndFinished
+	}
+	start := recordStart(rec)
+	d.metrics.taskEnded(h.profile, h.tier, h.kind, end, d.now().Sub(start), !start.IsZero())
+}
+
+// Metrics is the dispatcher's series, for its metrics listener.
+func (d *Dispatcher) Metrics() *Metrics { return d.metrics }

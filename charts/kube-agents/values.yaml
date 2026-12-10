@@ -1282,6 +1282,11 @@ platformAgent:
       # How long the A2A gateway's Slack connection reads down before the
       # alert fires; with Slack only.
       slackDisconnectedFor: 5m
+      # The share of one profile's task ends in a day that the dispatcher
+      # failed (a lost worker, a passed deadline, no worker for a Job), and
+      # the ends a day must have before that share is read.
+      profileTasksFailedRatio: 0.2
+      profileTasksFailedMinTasks: 5
       # Friction
       stalledOnboardingDays: 5
       stalledOnboardingSilentDays: 30

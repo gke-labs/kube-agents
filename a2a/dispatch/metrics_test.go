@@ -1,0 +1,240 @@
+package dispatch
+
+import (
+	"io"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	dto "github.com/prometheus/client_model/go"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+)
+
+// sample finds the series of family name with the task labels, nil when
+// none.
+func sample(t *testing.T, m *Metrics, name, profile, tier, kind, end string) *dto.Metric {
+	t.Helper()
+	families, err := m.registry.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	want := map[string]string{"profile": profile, "tier": tier, "kind": kind, "end": end}
+	for _, f := range families {
+		if f.GetName() != metricsNamespace+"_"+metricsSubsystem+"_"+name {
+			continue
+		}
+	metric:
+		for _, s := range f.GetMetric() {
+			for _, l := range s.GetLabel() {
+				if want[l.GetName()] != l.GetValue() {
+					continue metric
+				}
+			}
+			return s
+		}
+	}
+	return nil
+}
+
+// endsOf reads one series of the task counter.
+func endsOf(t *testing.T, m *Metrics, profile, tier, kind, end string) float64 {
+	t.Helper()
+	return sample(t, m, taskEndsName, profile, tier, kind, end).GetCounter().GetValue()
+}
+
+// durationsOf counts the duration samples of one series.
+func durationsOf(t *testing.T, m *Metrics, profile, tier, kind, end string) uint64 {
+	t.Helper()
+	return sample(t, m, taskDurationName, profile, tier, kind, end).GetHistogram().GetSampleCount()
+}
+
+// totalEnds sums every series of the task counter.
+func totalEnds(t *testing.T, m *Metrics) float64 {
+	t.Helper()
+	families, err := m.registry.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	var n float64
+	for _, f := range families {
+		if f.GetName() != metricsNamespace+"_"+metricsSubsystem+"_"+taskEndsName {
+			continue
+		}
+		for _, s := range f.GetMetric() {
+			n += s.GetCounter().GetValue()
+		}
+	}
+	return n
+}
+
+// Every terminal the dispatcher writes names one end; the failed_ ends are
+// the health rule's, so a failure never reads as a cancel or a refusal.
+func TestEndOfNamesEachDispatcherEnd(t *testing.T) {
+	cases := []struct {
+		state  lib.TaskState
+		reason string
+		want   string
+	}{
+		{lib.StateFailed, ReasonDeadlineExceeded, EndFailedDeadline},
+		{lib.StateFailed, ReasonLeaseExpired, EndFailedLease},
+		{lib.StateFailed, ReasonNoWorker, EndFailedNoWorker},
+		{lib.StateFailed, ReasonTerminalUnpublished, EndFailedOther},
+		{lib.StateCanceled, ReasonStopped, EndCanceled},
+		{lib.StateCanceled, ReasonTierEnded, EndCanceled},
+		{lib.StateRejected, ReasonVerifierRefused, EndRejected},
+		{lib.StateRejected, ReasonQueueTimeout, EndRejected},
+	}
+	for _, c := range cases {
+		if got := endOf(c.state, c.reason); got != c.want {
+			t.Errorf("endOf(%s, %s) = %s, want %s", c.state, c.reason, got, c.want)
+		}
+	}
+}
+
+// A kind outside the closed list counts as other; a duration is observed
+// only when it is known; a nil Metrics counts nothing and does not panic.
+func TestTaskEndedLabelsAndDurations(t *testing.T) {
+	m := NewMetrics()
+	m.taskEnded("p", "read", lib.SubmitKindTop, EndFinished, 3*time.Second, true)
+	m.taskEnded("p", "read", "made-up", EndRejected, 0, false)
+	if n := endsOf(t, m, "p", "read", lib.SubmitKindTop, EndFinished); n != 1 {
+		t.Errorf("finished = %v, want 1", n)
+	}
+	if n := endsOf(t, m, "p", "read", metricsLabelOther, EndRejected); n != 1 {
+		t.Errorf("rejected under other = %v, want 1", n)
+	}
+	if n := durationsOf(t, m, "p", "read", lib.SubmitKindTop, EndFinished); n != 1 {
+		t.Errorf("finished durations = %d, want 1", n)
+	}
+	if n := durationsOf(t, m, "p", "read", metricsLabelOther, EndRejected); n != 0 {
+		t.Errorf("rejected durations = %d, want none: the task never ran", n)
+	}
+	var none *Metrics
+	none.taskEnded("p", "read", lib.SubmitKindTop, EndFinished, time.Second, true)
+}
+
+// The handler serves both series by name.
+func TestMetricsHandlerServesTheSeries(t *testing.T) {
+	m := NewMetrics()
+	m.taskEnded("p", "read", lib.SubmitKindTop, EndFailedLease, time.Second, true)
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	body, _ := io.ReadAll(rec.Body)
+	for _, name := range []string{
+		`kubeagents_a2a_dispatcher_task_ends_total{end="failed_lease",kind="top",profile="p",tier="read"} 1`,
+		`kubeagents_a2a_dispatcher_task_duration_seconds_count{end="failed_lease",kind="top",profile="p",tier="read"} 1`,
+	} {
+		if !strings.Contains(string(body), name) {
+			t.Errorf("body lacks %s:\n%s", name, body)
+		}
+	}
+}
+
+// A task its worker finishes is counted once as finished, with a duration:
+// the worker's final renewal carries no state, so the end says only that it
+// ended.
+func TestAFinishedTaskIsCountedOnce(t *testing.T) {
+	b := newBus(t, "tse-0")
+	b.ensure("tse", 2, 0, "read")
+	b.worker("tse", "read", "tse-0", answerAccept, 1500*time.Millisecond)
+	d, _ := b.runDispatcher(testConfig(), oneProfile("tse", 2, "tse-0"), &fakeVerifier{})
+
+	b.submit("tse", "read", lib.SubmitKindTop, "task-1")
+	waitFor(t, 15*time.Second, "the finish counted", func() bool {
+		return endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndFinished) == 1
+	})
+	time.Sleep(time.Second)
+	if n := totalEnds(t, d.Metrics()); n != 1 {
+		t.Errorf("%v ends counted, want 1", n)
+	}
+	if n := durationsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndFinished); n != 1 {
+		t.Errorf("%d durations, want 1", n)
+	}
+}
+
+// A lost worker and a passed deadline are the dispatcher's failures, each
+// counted once under its own end.
+func TestTheDispatchersFailuresAreCountedByReason(t *testing.T) {
+	t.Run("lease", func(t *testing.T) {
+		b := newBus(t, "tse-0")
+		b.ensure("tse", 2, 0, "read")
+		w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
+		d, _ := b.runDispatcher(testConfig(), oneProfile("tse", 2, "tse-0"), &fakeVerifier{})
+		b.submit("tse", "read", lib.SubmitKindTop, "task-1")
+		waitFor(t, 10*time.Second, "the offer", func() bool { return w.offerCount() == 1 })
+		time.Sleep(1500 * time.Millisecond)
+		w.kill()
+		waitFor(t, 15*time.Second, "the lease failure counted", func() bool {
+			return endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndFailedLease) == 1
+		})
+		time.Sleep(time.Second)
+		if n := totalEnds(t, d.Metrics()); n != 1 {
+			t.Errorf("%v ends counted, want 1", n)
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		b := newBus(t, "tse-0")
+		b.ensure("tse", 2, 0, "read")
+		b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
+		ti := oneProfile("tse", 2, "tse-0")
+		ti.update(func(c *lib.DispatchConfig) { c.Profiles[0].ActiveDeadlineSeconds = 2 })
+		d, _ := b.runDispatcher(testConfig(), ti, &fakeVerifier{})
+		b.submit("tse", "read", lib.SubmitKindTop, "task-1")
+		waitFor(t, 15*time.Second, "the deadline failure counted", func() bool {
+			return endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndFailedDeadline) == 1
+		})
+		time.Sleep(time.Second)
+		if n := totalEnds(t, d.Metrics()); n != 1 {
+			t.Errorf("%v ends counted, want 1", n)
+		}
+		if n := durationsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndFailedDeadline); n != 1 {
+			t.Errorf("%d durations, want 1", n)
+		}
+	})
+}
+
+// A refusal at admission and a stop before a worker held the task end
+// tasks that never ran: each counted once, with no duration.
+func TestUnstartedEndsAreCountedWithoutADuration(t *testing.T) {
+	t.Run("rejected", func(t *testing.T) {
+		b := newBus(t, "tse-0")
+		b.ensure("tse", 2, 0, "read")
+		b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
+		d, _ := b.runDispatcher(testConfig(), oneProfile("tse", 2, "tse-0"), &fakeVerifier{refuse: map[string]bool{"cap-bad": true}})
+		b.submitWith("tse", "read", lib.SubmitKindTop, "task-refused", "cap-bad", nil)
+		waitFor(t, 15*time.Second, "the refusal counted", func() bool {
+			return endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndRejected) == 1
+		})
+		time.Sleep(time.Second)
+		if n := totalEnds(t, d.Metrics()); n != 1 {
+			t.Errorf("%v ends counted, want 1", n)
+		}
+		if n := durationsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndRejected); n != 0 {
+			t.Errorf("%d durations, want none", n)
+		}
+	})
+	t.Run("canceled", func(t *testing.T) {
+		b := newBus(t, "tse-0")
+		withStopStream(t, b)
+		b.ensure("tse", 2, 0, "read")
+		w := b.worker("tse", "read", "tse-0", answerAccept, time.Hour)
+		d, _ := b.runDispatcher(testConfig(), oneProfile("tse", 1, "tse-0"), &fakeVerifier{})
+		b.submit("tse", "read", lib.SubmitKindTop, "task-1")
+		waitFor(t, 10*time.Second, "task-1 running", func() bool { return w.startedTask("task-1") })
+		b.submit("tse", "read", lib.SubmitKindTop, "task-2") // over the cap of 1
+		time.Sleep(500 * time.Millisecond)
+		b.stop("tse", "task-2")
+		waitFor(t, 15*time.Second, "the cancel counted", func() bool {
+			return endsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndCanceled) == 1
+		})
+		time.Sleep(time.Second)
+		if n := totalEnds(t, d.Metrics()); n != 1 {
+			t.Errorf("%v ends counted, want 1: task-1 still runs", n)
+		}
+		if n := durationsOf(t, d.Metrics(), "tse", "read", lib.SubmitKindTop, EndCanceled); n != 0 {
+			t.Errorf("%d durations, want none", n)
+		}
+	})
+}

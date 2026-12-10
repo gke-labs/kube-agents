@@ -13,10 +13,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,6 +26,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
+	"golang.org/x/net/netutil"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 
@@ -73,6 +76,26 @@ const (
 	// Deployment names "status" and probes.
 	statusAddr    = ":8080"
 	statusTimeout = 5 * time.Second
+
+	// envMetricsPort is the metrics-only listener's port, which the operator
+	// renders from the constant that also declares the container port
+	// (a2aDispatcherMetricsPort in platformagent_a2a_dispatcher.go). Unset
+	// means no listener, which is what an older operator gets. The listener
+	// serves the task counter and duration (dispatch/metrics.go) on
+	// metricsPath and nothing else.
+	envMetricsPort = "A2A_DISPATCHER_METRICS_PORT"
+	metricsPath    = "/metrics"
+	// metricsPortMin and metricsPortMax bound the port: unprivileged, so the
+	// non-root container can bind it.
+	metricsPortMin = 1024
+	metricsPortMax = 65535
+	// metricsMaxConnections caps the listener's open connections, as the
+	// gateway's metrics listener does; a scrape holds one.
+	metricsMaxConnections = 16
+	// metricsTimeout bounds each scrape's read and write, and
+	// metricsIdleTimeout closes a kept-alive connection between scrapes.
+	metricsTimeout     = 10 * time.Second
+	metricsIdleTimeout = 10 * time.Second
 
 	clientName = "a2a-dispatcher"
 )
@@ -160,6 +183,8 @@ type settings struct {
 	// when the grants are bucketed; nil when every grant rides the one
 	// connection.
 	bucketAuth [][]nats.Option
+	// metricsPort is the metrics listener's port, 0 for no listener.
+	metricsPort int
 }
 
 // taskSigning loads the task-signing key from envTaskSigningSeedFile and the
@@ -209,6 +234,11 @@ func readSettings(getenv func(string) string) (settings, error) {
 	case s.configMap == "":
 		return s, fmt.Errorf("%s is required", envConfigMap)
 	}
+	port, err := metricsPort(getenv(envMetricsPort))
+	if err != nil {
+		return s, err
+	}
+	s.metricsPort = port
 	auth, err := authOptions(getenv)
 	if err != nil {
 		return s, fmt.Errorf("bus credentials: %w", err)
@@ -305,6 +335,17 @@ func serve(ctx context.Context, log *slog.Logger, s settings, kube kubernetes.In
 	// admission policy; other profiles' unattended tasks have no worker (the
 	// operator builds warm pools for the read tier only).
 	d.UseJobs(dispatch.NewKubeJobs(kube, store.Config))
+	if s.metricsPort != 0 {
+		msrv, err := serveMetrics(log, s.metricsPort, d.Metrics().Handler())
+		if err != nil {
+			return err
+		}
+		defer func() {
+			sctx, scancel := context.WithTimeout(context.Background(), statusTimeout)
+			defer scancel()
+			_ = msrv.Shutdown(sctx)
+		}()
+	}
 	pr.setDispatcher(d.Ready)
 	log.Info("dispatching", "configmap", s.configMap, "profileNamespace", profileNS)
 	if err := d.Run(ctx); err != nil {
@@ -450,6 +491,43 @@ func (p *probes) mux() *http.ServeMux {
 		_, _ = w.Write([]byte("ok"))
 	})
 	return mux
+}
+
+// metricsPort reads envMetricsPort's value: 0 when unset, else a port in
+// metricsPortMin-metricsPortMax.
+func metricsPort(value string) (int, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, nil
+	}
+	port, err := strconv.Atoi(value)
+	if err != nil || port < metricsPortMin || port > metricsPortMax {
+		return 0, fmt.Errorf("%s=%q is not a port in %d-%d", envMetricsPort, value, metricsPortMin, metricsPortMax)
+	}
+	return port, nil
+}
+
+// serveMetrics serves handler on metricsPath at port, on every interface:
+// its caller, the collector, is on the pod network. Every other path is 404,
+// and every method but GET (and HEAD) 405. A port that can't be bound is an
+// error, so a misdeclared port fails the start rather than go dark.
+func serveMetrics(log *slog.Logger, port int, handler http.Handler) (*http.Server, error) {
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return nil, fmt.Errorf("metrics listener: %w", err)
+	}
+	ln = netutil.LimitListener(ln, metricsMaxConnections)
+	mux := http.NewServeMux()
+	mux.Handle(http.MethodGet+" "+metricsPath, handler)
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: metricsTimeout, ReadTimeout: metricsTimeout,
+		WriteTimeout: metricsTimeout, IdleTimeout: metricsIdleTimeout}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error("metrics listener", "err", err)
+		}
+	}()
+	log.Info("metrics listening", "address", ln.Addr().String(), "path", metricsPath)
+	return srv, nil
 }
 
 func serveStatus(log *slog.Logger, p *probes) *http.Server {

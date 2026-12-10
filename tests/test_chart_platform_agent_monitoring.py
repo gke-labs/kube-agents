@@ -116,6 +116,15 @@ _SCRAPES = (
         "port_name": "a2a-metrics",
         "selector_keys": ("app",),
     },
+    # The profile dispatcher's metrics-only listener (a2aDispatcherMetricsPort).
+    {
+        "suffix": "-a2a-dispatcher-monitoring",
+        "sm_suffix": "-dispatch-metrics",
+        "deployment": "platformagent-a2a-dispatcher",
+        "container": "dispatcher",
+        "port_name": "metrics",
+        "selector_keys": ("app",),
+    },
     {
         "suffix": "-kube-proxy-monitoring",
         "sm_suffix": "-kube-metrics",

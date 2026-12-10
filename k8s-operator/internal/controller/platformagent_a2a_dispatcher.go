@@ -88,6 +88,17 @@ const (
 	a2aDispatcherContainerName = "dispatcher"
 	a2aDispatcherStatusPort    = 8080
 
+	// a2aDispatcherMetricsPort is the dispatcher's metrics-only listener
+	// (A2A_DISPATCHER_METRICS_PORT in a2a/cmd/dispatcher): its task counter
+	// and duration (a2a/dispatch/metrics.go), and nothing else. One constant
+	// renders the env var and the container port; the chart's
+	// <agent>-a2a-dispatcher-monitoring PodMonitoring scrapes the same number.
+	// No NetworkPolicy selects the dispatcher's pods, so the scrape needs no
+	// ingress rule (docs/designs/profile-pod-telemetry.md).
+	a2aDispatcherMetricsPort     int32 = 9098
+	a2aDispatcherMetricsPortName       = "metrics"
+	a2aDispatcherMetricsPortEnv        = "A2A_DISPATCHER_METRICS_PORT"
+
 	// a2aDispatchConfigKey is lib.DispatchConfigKey; this module can't
 	// import lib, and the dispatch-config test decodes the rendered
 	// ConfigMap into lib's type to hold the two equal.
@@ -420,10 +431,12 @@ func buildA2ADispatcherDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.De
 							// exactly when the callout splits its grants.
 							{Name: a2aDispatcherBucketedGrantsEnvVar, Value: strconv.FormatBool(a2aDispatcherBucketedGrants())},
 							tiersEnv,
+							{Name: a2aDispatcherMetricsPortEnv, Value: strconv.Itoa(int(a2aDispatcherMetricsPort))},
 						},
 						VolumeMounts: []corev1.VolumeMount{a2aBusTokenVolumeMount(), a2aNATSCABundleMount(),
 							{Name: a2aTaskSigningSeedVolume, MountPath: a2aTaskSigningSeedMountPath, ReadOnly: true}, tiersMount},
-						Ports: []corev1.ContainerPort{{Name: "status", ContainerPort: a2aDispatcherStatusPort}},
+						Ports: []corev1.ContainerPort{{Name: "status", ContainerPort: a2aDispatcherStatusPort},
+							{Name: a2aDispatcherMetricsPortName, ContainerPort: a2aDispatcherMetricsPort}},
 						ReadinessProbe: &corev1.Probe{
 							ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
 								Path: "/readyz", Port: intstr.FromInt32(a2aDispatcherStatusPort),

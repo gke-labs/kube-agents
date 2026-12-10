@@ -194,6 +194,19 @@ func TestTheDispatcherDeploymentRunsOneDispatcher(t *testing.T) {
 	if env["DISPATCH_CONFIGMAP"] != a2aDispatchConfigName(agent) {
 		t.Errorf("DISPATCH_CONFIGMAP = %q", env["DISPATCH_CONFIGMAP"])
 	}
+	// The metrics listener: the env var the process binds (envMetricsPort in
+	// a2a/cmd/dispatcher, the same literal) and the container port the
+	// chart's PodMonitoring scrapes come from one constant.
+	if env["A2A_DISPATCHER_METRICS_PORT"] != "9098" || a2aDispatcherMetricsPortEnv != "A2A_DISPATCHER_METRICS_PORT" {
+		t.Errorf("A2A_DISPATCHER_METRICS_PORT = %q", env["A2A_DISPATCHER_METRICS_PORT"])
+	}
+	declared := false
+	for _, p := range pod.Containers[0].Ports {
+		declared = declared || (p.Name == a2aDispatcherMetricsPortName && p.ContainerPort == a2aDispatcherMetricsPort)
+	}
+	if !declared {
+		t.Errorf("ports %+v declare no %s port %d", pod.Containers[0].Ports, a2aDispatcherMetricsPortName, a2aDispatcherMetricsPort)
+	}
 }
 
 // The config the dispatcher reads: every value resolved, refused profiles

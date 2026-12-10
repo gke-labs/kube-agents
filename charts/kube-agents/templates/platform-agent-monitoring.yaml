@@ -136,6 +136,29 @@ spec:
       interval: 30s
 ---
 {{- /*
+The profile dispatcher's metrics-only listener (a2aDispatcherMetricsPort in
+the operator): profile task ends and their durations by profile, tier, kind
+and end (a2a/dispatch/metrics.go). The selector is the operator's app label
+for the dispatcher's pod. No NetworkPolicy selects that pod, so the collector
+needs no rule to reach the port. Empty where the dispatcher does not run.
+*/}}
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: {{ .Values.platformAgent.name }}-a2a-dispatcher-monitoring
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: {{ .Values.platformAgent.name }}-a2a-dispatcher
+  endpoints:
+    - port: 9098
+      path: /metrics
+      interval: 30s
+---
+{{- /*
 The Kubernetes API proxy's metrics-only listener (kubeProxyMetricsPort in the
 operator): Kubernetes API requests, rejected requests by reason, Secret
 redaction counts, and request latency histograms.
@@ -435,6 +458,42 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
+  name: {{ .Values.platformAgent.name }}-dispatch-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: {{ .Values.platformAgent.name }}-dispatch-metrics
+    {{- include "kube-agents.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    app: {{ .Values.platformAgent.name }}-a2a-dispatcher
+  ports:
+    - name: metrics
+      port: 9098
+      targetPort: 9098
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ .Values.platformAgent.name }}-dispatch-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" . | nindent 4 }}
+    {{- with .Values.platformAgent.serviceMonitorLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app: {{ .Values.platformAgent.name }}-dispatch-metrics
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
+---
+apiVersion: v1
+kind: Service
+metadata:
   name: {{ .Values.platformAgent.name }}-kube-metrics
   namespace: {{ .Release.Namespace }}
   labels:
@@ -611,6 +670,25 @@ spec:
       app: {{ .Values.platformAgent.name }}-a2a-gateway
   podMetricsEndpoints:
     - port: a2a-metrics
+      path: /metrics
+      interval: 30s
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: {{ .Values.platformAgent.name }}-dispatch-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kube-agents.labels" . | nindent 4 }}
+    {{- with .Values.platformAgent.vmPodScrapeLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      app: {{ .Values.platformAgent.name }}-a2a-dispatcher
+  podMetricsEndpoints:
+    - port: metrics
       path: /metrics
       interval: 30s
 ---

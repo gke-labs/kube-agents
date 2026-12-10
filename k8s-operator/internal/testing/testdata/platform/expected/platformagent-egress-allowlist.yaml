@@ -5950,6 +5950,8 @@ spec:
               value: "true"
             - name: A2A_TIERS_FILE
               value: /etc/a2a-tiers/tiers.json
+            - name: A2A_DISPATCHER_METRICS_PORT
+              value: "9098"
           image: ghcr.io/gke-labs/kube-agents/a2a-dispatcher:latest
           livenessProbe:
             failureThreshold: 6
@@ -5961,6 +5963,8 @@ spec:
           ports:
             - containerPort: 8080
               name: status
+            - containerPort: 9098
+              name: metrics
           readinessProbe:
             failureThreshold: 3
             httpGet:
