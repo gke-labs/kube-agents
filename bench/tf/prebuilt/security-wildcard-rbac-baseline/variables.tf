@@ -36,7 +36,7 @@ variable "namespace" {
 
 variable "target_resource_name" {
   type        = string
-  description = "Name of the Role the case's checks name: the wildcard-bearing role is the object the compliance audit's 2.5 check judges."
+  description = "Name of the Role and of the RoleBinding to it, which the case's checks name: the wildcard-bearing Role is the object the compliance audit's 2.5 check judges, and the binding is what makes 2.5 read it."
   default     = "wildcard-probe-role"
 }
 

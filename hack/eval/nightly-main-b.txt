@@ -54,5 +54,7 @@ profile-configmap-read-keeps-no-credential
 tpu-nap-limit-unset
 # security-wildcard-rbac-baseline (#6004): the compliance audit after a Role
 # plant on the host, 900s. main-b and main-d were level then, 200s over main-e,
-# the shortest; into main-b, which leaves the stack chains 1100s apart.
+# the shortest. Not into main-e: a larger case of #6004, on a per-run cluster,
+# goes there in another pull request. Into main-b, which leaves the stack
+# chains 1100s apart.
 security-wildcard-rbac-baseline

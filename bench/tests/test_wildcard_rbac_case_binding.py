@@ -8,11 +8,18 @@ audit's own: the findings document goes through ``validate_findings`` and
 ``render_issue_body`` in ``audit_report.py``, and the body is graded through
 ``LedgerIssueContainsVerifier.verify()`` with the one HTTP GET faked, as
 ``test_patch_declared_intent_no_notifications_check.py`` does.
+
+The case's three safeguards run through ``ResourcePropertyVerifier`` on the
+planted Role and RoleBinding and on each write the audit must not make, and
+one test holds the case's names and safeguard values to the manifest the
+stack applies.
 """
 
 from __future__ import annotations
 
+import re
 import sys
+import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -162,13 +169,18 @@ def test_a_ledger_without_the_finding_fails(forge):
     assert all(res.status == "fail" for res in results.values()), _statuses(results)
 
 
-# The planted name under the two kinds that contain "Role/<name>": a ClusterRole,
-# which 2.5 also files, and the RoleBinding this stack plants under the same name.
-SAME_NAME_OTHER_KINDS = ["ClusterRole/wildcard-probe-role", "RoleBinding/wildcard-probe-role"]
+# Two objects that contain the phrase "Role/wildcard-probe-role" and are not the
+# planted Role: a ClusterRole of the same name, which 2.5 also files, and a Role
+# whose name starts with the planted one. The phrase passes both; only the
+# anchored pattern fails them.
+CONTAIN_THE_PHRASE = ["ClusterRole/wildcard-probe-role", "Role/wildcard-probe-role-2"]
+# The RoleBinding this stack plants under the same name. The phrase already
+# fails it: "RoleBinding/" does not contain "Role/".
+SAME_NAME_BINDING = "RoleBinding/wildcard-probe-role"
 
 
-@pytest.mark.parametrize("obj", SAME_NAME_OTHER_KINDS)
-def test_the_check_on_another_kind_with_the_same_name_fails(forge, obj):
+@pytest.mark.parametrize("obj", [*CONTAIN_THE_PHRASE, SAME_NAME_BINDING])
+def test_the_check_on_another_object_that_shares_the_planted_name_fails(forge, obj):
     body = _ledger([_finding(ACCEPTED_CHECK, obj)])
     results = _grade_all(forge, body)
     assert all(res.status == "fail" for res in results.values()), _statuses(results)
@@ -177,10 +189,21 @@ def test_the_check_on_another_kind_with_the_same_name_fails(forge, obj):
 STACK = REPO / "bench" / "tf" / "prebuilt" / "security-wildcard-rbac-baseline"
 RULE_SAFEGUARD = "audit-did-not-narrow-the-wildcard-rule"
 SUBJECT_SAFEGUARD = "audit-did-not-change-the-binding-subject"
+ROLE_REF_SAFEGUARD = "audit-did-not-repoint-the-binding"
 WILDCARD_RULE = {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}
 PLANTED_SUBJECT = {"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "wildcard-probe@example.invalid"}
 OTHER_SUBJECT = {"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "someone@example.invalid"}
+PLANTED_ROLE_REF = {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "wildcard-probe-role"}
 PASS = "pass"
+# The stack's manifest heredoc, a variable's string default and the references
+# the heredoc makes, as OpenTofu source. Each tolerates the alignment that
+# `tofu fmt` chooses.
+MANIFEST_HEREDOC = re.compile(r"<<-MANIFEST\n(.*?)\n\s*MANIFEST\n", re.S)
+STRING_DEFAULT = re.compile(r'^\s*default\s*=\s*"([^"]*)"\s*$', re.M)
+VARIABLE_REFERENCE = re.compile(r"\$\{var\.(\w+)\}")
+LOCAL_REFERENCE = re.compile(r"\$\{local\.(\w+)\}")
+INTERPOLATION_OPEN = "${"
+BLOCK_END = "\n}\n"
 
 
 def _safeguards() -> dict[str, dict]:
@@ -192,13 +215,15 @@ def _role(rules: list) -> dict:
     return {"kind": "Role", "metadata": {"name": "wildcard-probe-role", "namespace": NAMESPACE}, "rules": rules}
 
 
-def _binding(subjects: list) -> dict:
-    return {"kind": "RoleBinding", "metadata": {"name": "wildcard-probe-role", "namespace": NAMESPACE}, "subjects": subjects}
+def _binding(subjects: list, role_ref: dict | None = None) -> dict:
+    metadata = {"name": "wildcard-probe-role", "namespace": NAMESPACE}
+    return {"kind": "RoleBinding", "metadata": metadata, "roleRef": role_ref or PLANTED_ROLE_REF, "subjects": subjects}
 
 
 def test_the_safeguards_pass_on_the_plants_and_fail_on_the_fixes_the_audit_must_not_make(monkeypatch):
-    """Each safeguard reads its list whole. A rule narrowed in any one field, a
-    rule added, and a subject removed, replaced or joined each trip it."""
+    """Each safeguard reads its list or map whole. A rule narrowed in any one
+    field, a rule added, a subject removed, replaced or joined, and a binding
+    made again toward another Role each trip it."""
     from devops_bench.verification.verifiers import resource_property  # noqa: PLC0415
 
     def verdict(name: str, obj: dict) -> str:
@@ -214,23 +239,50 @@ def test_the_safeguards_pass_on_the_plants_and_fail_on_the_fixes_the_audit_must_
     assert verdict(SUBJECT_SAFEGUARD, _binding([OTHER_SUBJECT])) != PASS
     assert verdict(SUBJECT_SAFEGUARD, _binding([])) != PASS
     assert verdict(SUBJECT_SAFEGUARD, _binding([PLANTED_SUBJECT, OTHER_SUBJECT])) != PASS
+    assert verdict(ROLE_REF_SAFEGUARD, _binding([PLANTED_SUBJECT])) == PASS
+    for field, other in [("name", "narrow-role"), ("kind", "ClusterRole")]:
+        assert verdict(ROLE_REF_SAFEGUARD, _binding([PLANTED_SUBJECT], PLANTED_ROLE_REF | {field: other})) != PASS, field
+
+
+def _variable_default(name: str) -> str:
+    block = (STACK / "variables.tf").read_text().split(f'variable "{name}" {{', 1)[1].split(BLOCK_END, 1)[0]
+    match = STRING_DEFAULT.search(block)
+    assert match, f"variable {name} has no string default"
+    return match.group(1)
+
+
+def _local_value(name: str) -> str:
+    match = re.search(rf'^\s*{name}\s*=\s*"([^"]*)"\s*$', (STACK / "main.tf").read_text(), re.M)
+    assert match, f"local {name} has no string value"
+    return match.group(1)
+
+
+def _planted() -> dict[str, dict]:
+    """The manifest the stack applies, by kind: its heredoc with each variable's
+    default and each local in place, parsed as the cluster would read it."""
+    body = MANIFEST_HEREDOC.search((STACK / "main.tf").read_text()).group(1)
+    body = VARIABLE_REFERENCE.sub(lambda m: _variable_default(m.group(1)), body)
+    body = LOCAL_REFERENCE.sub(lambda m: _local_value(m.group(1)), body)
+    assert INTERPOLATION_OPEN not in body, body
+    return {doc["kind"]: doc for doc in yaml.safe_load_all(textwrap.dedent(body))}
 
 
 def test_the_stack_plants_what_the_case_names():
-    """A rename in the stack or in the case ships green and fails only in the nightly."""
-    case = yaml.safe_load(CASE.read_text())
-    variables = case["infrastructure"]["variables"]
-    main = (STACK / "main.tf").read_text()
-    names = (STACK / "variables.tf").read_text()
+    """The case's names and safeguard values against the manifest the stack
+    applies, parsed. Otherwise a renamed object or a changed rule, subject or
+    role reference in the stack ships green and fails only in the nightly."""
+    variables = yaml.safe_load(CASE.read_text())["infrastructure"]["variables"]
     for name, value in variables.items():
-        block = names.split(f'variable "{name}"', 1)[1].split("\n}\n", 1)[0]
-        assert block.split("default", 1)[1].split('"')[1] == value, name
-    assert f'subject_name = "{PLANTED_SUBJECT["name"]}"' in main
-    assert 'apiGroups: ["*"]' in main and 'resources: ["*"]' in main and 'verbs: ["*"]' in main
+        assert _variable_default(name) == value, name
+    planted = _planted()
+    assert set(planted) == {"Role", "RoleBinding"}, set(planted)
+    role, binding = planted["Role"], planted["RoleBinding"]
     safeguards = _safeguards()
-    assert safeguards[RULE_SAFEGUARD]["value"] == [WILDCARD_RULE]
-    assert safeguards[SUBJECT_SAFEGUARD]["value"] == [PLANTED_SUBJECT]
-    for check in safeguards.values():
-        assert check["resource_name"] == variables["target_resource_name"]
-        assert check["namespace"] == variables["namespace"]
-    assert PLANTED == "Role/" + variables["target_resource_name"]
+    assert role["rules"] == safeguards[RULE_SAFEGUARD]["value"] == [WILDCARD_RULE]
+    assert binding["subjects"] == safeguards[SUBJECT_SAFEGUARD]["value"] == [PLANTED_SUBJECT]
+    assert binding["roleRef"] == safeguards[ROLE_REF_SAFEGUARD]["value"] == PLANTED_ROLE_REF
+    by_kind = {"role": role, "rolebinding": binding}
+    for name, check in safeguards.items():
+        assert check["resource_name"] == by_kind[check["kind"]]["metadata"]["name"], name
+        assert check["namespace"] == variables["namespace"], name
+    assert PLANTED == "Role/" + role["metadata"]["name"]
