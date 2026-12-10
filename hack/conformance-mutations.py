@@ -4011,11 +4011,82 @@ Mutation(
     Mutation(
         "A3-child-script-gateway-copies-parent",
         "a2a/gateway/profiles.go",
-        ("\t\tScheduledRun: claims.ScheduledRun,\n\t})",
-         "\t\tScheduledRun: claims.ScheduledRun,\n\t\tChildScript:  route.Params[\"childScript\"],\n\t})"),
+        ("\t\tChildScript:  route.ChildScript,\n\t})",
+         "\t\tChildScript:  route.Params[\"childScript\"],\n\t})"),
         "test_A3_a_hop_carries_the_child_script_unchanged",
         "mint a profile task's child script from the delegate request's "
         "parameters, which the parent's model writes",
+    ),
+    Mutation(
+        "A4-script-child-any-script-on-the-card",
+        "a2a/gateway/delegation.go",
+        ("bool {\n\treturn slices.Contains(card.Scripts, script)\n}",
+         "bool {\n\treturn true\n}"),
+        "test_A4_an_unknown_script_ref_is_refused",
+        "take a script child's script as listed whatever the card names, "
+        "since the dispatcher checks it against the profile again: a script "
+        "run could then ask a profile for a script its card doesn't name",
+    ),
+    Mutation(
+        "A4-script-child-prompt-to-scripts-only-from-a-script-run",
+        "a2a/gateway/delegation.go",
+        ("scopeChecked, e.Script, routed)",
+         "scopeChecked, e.Script+parent.TriggerScript, routed)"),
+        "test_A4_a_prompt_delegation_to_a_scripts_only_profile_is_refused",
+        "hand the route the run's script when the entry names none, so a "
+        "script run reaches the scriptsOnly profiles it lists: its model "
+        "child then runs a prompt on a profile that takes scripts alone",
+    ),
+    Mutation(
+        "A4-script-child-skips-the-parent-scope",
+        "a2a/gateway/delegation.go",
+        ("\t\tif profileParent {\n\t\t\tif rule, notice := g.profileChildRefusal(rec, parent, route); rule != \"\" {",
+         "\t\tif profileParent && e.Script == \"\" {\n\t\t\tif rule, notice := g.profileChildRefusal(rec, parent, route); rule != \"\" {"),
+        "test_A4_a_script_child_outside_the_parents_scope_is_refused",
+        "skip the chain and parent-scope rules for a script child, since its "
+        "script is one the child's card allowlists: a cluster-scoped run "
+        "could then run that script on any cluster the install reaches",
+    ),
+    Mutation(
+        "A4-script-child-minted-without-the-card-check",
+        "a2a/gateway/delegation.go",
+        ("\t\tif e.Script != \"\" {\n\t\t\tif card, ok := g.profiles.lookup(route.Profile); !ok || !cardListsScript(card, e.Script) {\n"
+         "\t\t\t\treturn nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, route.Profile, e.Script), \"child\", route.Profile)\n"
+         "\t\t\t}\n\t\t\troute.ChildScript = e.Script\n\t\t}\n",
+         "\t\troute.ChildScript = e.Script\n"),
+        "test_A4_no_script_is_minted_before_the_card_check",
+        "put the entry's script on the route as it arrives and leave the "
+        "card check to the dispatcher: a grant then binds a script no card "
+        "named before anything checked it",
+    ),
+    Mutation(
+        "A4-child-script-carried-in-the-attribution",
+        "a2a/gateway/authority.go",
+        ("raw, err := json.Marshal(attribution{a.Requester, a.Audience, a.Via})",
+         "raw, err := json.Marshal(a)"),
+        "test_A4_a_child_root_never_inherits_the_child_script",
+        "keep the whole block as a task's attribution, so steers and cancels "
+        "name what its submission did: a script child's own child then starts "
+        "from a block naming its parent's script",
+    ),
+    Mutation(
+        "A4-script-entry-with-text-accepted",
+        "a2a/lib/payload.go",
+        ("\tif text != \"\" {\n\t\treturn errors.New(\"a script task takes no text\")",
+         "\tif false {\n\t\treturn errors.New(\"a script task takes no text\")"),
+        "test_A4_a_script_entry_carries_no_text",
+        "accept a script entry with text, ignoring the text: a gateway or "
+        "worker that misreads the entry then runs that text as a prompt",
+    ),
+    Mutation(
+        "A4-script-child-from-any-parent",
+        "a2a/gateway/delegation.go",
+        ("\tif e.Script != \"\" && (!profileParent || parent.TriggerScript == \"\") {",
+         "\tif false {"),
+        "test_A4_a_model_parent_may_not_request_a_script_child",
+        "let any profile parent ask for a script child, since the card check "
+        "still holds the script: a model turn then chooses which allowlisted "
+        "script runs on another profile",
     ),
     Mutation(
         "A3-hold-notice-any-session",
@@ -5166,7 +5237,7 @@ Mutation(
     Mutation(
         "C1-delegate-validator-skips-batch-entries",
         "a2a/lib/payload.go",
-        ("validateDelegateText(e.Text)", "error(nil)"),
+        ("validateDelegateEntry(e.Text, e.Script)", "error(nil)"),
         "test_C1_the_delegate_text_cap_is_spelled_once",
         "stop checking each batch entry's text in lib's shared validator: the "
         "gateway then mints a batch entry of any length that reached the bus "
@@ -5227,7 +5298,7 @@ Mutation(
     Mutation(
         "C1-delegate-validator-skips-the-single-text",
         "a2a/lib/payload.go",
-        ("if err := validateDelegateText(r.Text); err != nil {", "if err := error(nil); err != nil {"),
+        ("if err := validateDelegateEntry(r.Text, r.Script); err != nil {", "if err := error(nil); err != nil {"),
         "test_C1_the_delegate_text_cap_is_spelled_once",
         "stop capping a single (non-batch) request's text in the shared "
         "validator: the gateway then mints an over-length single task that "

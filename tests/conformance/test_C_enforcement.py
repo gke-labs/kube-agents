@@ -2362,33 +2362,77 @@ class C1IsolationIsStructural(unittest.TestCase):
                 f"{what} spells the reserved artifact name by hand instead of through lib.ArtifactDelegate",
             )
 
+    #: Every line of the delegation path naming a script (comments dropped,
+    #: whitespace collapsed): the script child's own (#8282). Its rule
+    #: tokens, the batch-of-one collapse carrying the entry's script, the
+    #: script-run parent check, the entry's script handed to the route (so a
+    #: scriptsOnly profile takes a script child alone), the card check and
+    #: the one assignment of the checked script to the route.
+    DELEGATION_SCRIPT_LINES = (
+        'ruleDelegationScriptParent = "delegation.script-parent"',
+        'ruleDelegationUnknownScript = "delegation.unknown-script"',
+        "req = lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}",
+        'if e.Script != "" && (!profileParent || parent.TriggerScript == "") {',
+        "return nil, refuseEntry(ruleDelegationScriptParent, noticeDelegationRefusedFor+noticeScriptChildParent)",
+        "if route, err = g.profileRouteRunning(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked, e.Script, routed); err != nil {",
+        'if e.Script != "" {',
+        "if card, ok := g.profiles.lookup(route.Profile); !ok || !cardListsScript(card, e.Script) {",
+        "return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, "
+        'route.Profile, e.Script), "child", route.Profile)',
+        "route.ChildScript = e.Script",
+        "func cardListsScript(card lib.AgentCard, script string) bool {",
+        "return slices.Contains(card.Scripts, script)",
+    )
+
+    @staticmethod
+    def _script_lines(key: str) -> list[str]:
+        """The lines of a source naming a script, comments dropped and
+        whitespace collapsed."""
+        code = "\n".join(line.split("//", 1)[0] for line in h.text(key).splitlines())
+        return [" ".join(line.split()) for line in code.splitlines() if re.search(r"(?i)script", line)]
+
     def test_C_the_gateways_delegation_checks_read_no_script(self) -> None:
-        """A script run fans out through the same checks as a prompt run.
+        """A script run's model children meet the same checks as a prompt run's.
 
         A script run (an AgentSchedule's `spec.script`) is a trigger run whose
         task record is shaped like a prompt run's. The gateway takes its
-        delegation on the same path, and no check on it reads the script:
-        not the scope, exclusion, width, rounds, depth, tier or
-        parent-scope rule (#8282). A branch keyed on the script (the trigger
-        run's `Script`, the record's `TriggerRuns`, a script route) would
-        give a script parent a check a prompt parent doesn't get, or skip
-        one it does. The script name stays in the trigger run's grant, where
-        the worker adapter reads it.
+        delegation on the same path, and no check of a model child (an entry
+        with text) reads the parent's script: not the scope, exclusion,
+        width, rounds, depth, tier or parent-scope rule. A branch keyed on
+        the script (the trigger run's `Script`, the record's `TriggerRuns`, a
+        script route) would give a script parent's model child a check a
+        prompt parent's doesn't get, or skip one it does.
+
+        The one thing a script run may ask that a prompt run may not is a
+        script child (#8282): an entry naming a script, from a parent whose
+        record names its run's script (TaskRef.TriggerScript), checked
+        against the child's card and then carried to its grant. Those lines
+        are listed (DELEGATION_SCRIPT_LINES), and every one of them is keyed
+        on the entry's script, never on the parent's alone.
 
         A tripwire, not a proof: it reads the two files the delegation path
-        lives in, with comments stripped, for any mention of a script, the
-        record's trigger runs or the authority's trigger. Neither file names
-        one today. A branch behind a helper elsewhere, under a name that
-        mentions none of them, gets past it; the Go test
+        lives in, with comments stripped, for any mention of a script beyond
+        that list, the record's trigger runs or the authority's trigger. A
+        branch behind a helper elsewhere, under a name that mentions none of
+        them, gets past it; the Go test
         TestAScriptParentsDelegationMeetsTheChecksAPromptParentsDoes compares
-        what a script parent's delegation comes to with a prompt parent's.
+        what a script parent's delegation of model children comes to with a
+        prompt parent's.
         """
-        code = {
-            key: "\n".join(line.split("//", 1)[0] for line in h.text(key).splitlines())
-            for key in ("a2a_gateway_delegation", "a2a_gateway_delegation_chain")
-        }
-        for key, src in code.items():
-            for pattern in (r"(?i)script", r"\bTriggerRuns\b", r"\.Trigger\b"):
+        unlisted = [line for line in self._script_lines("a2a_gateway_delegation") if line not in self.DELEGATION_SCRIPT_LINES]
+        self.assertEqual(
+            unlisted, [],
+            "delegation.go reads a script outside the script child's own lines: the delegation "
+            "checks must not tell a script parent's model child from a prompt parent's",
+        )
+        self.assertEqual(
+            self._script_lines("a2a_gateway_delegation_chain"), [],
+            "delegation_chain.go reads a script: the chain and parent-scope rules must not tell a "
+            "script child or a script parent from any other",
+        )
+        for key in ("a2a_gateway_delegation", "a2a_gateway_delegation_chain"):
+            src = "\n".join(line.split("//", 1)[0] for line in h.text(key).splitlines())
+            for pattern in (r"\bTriggerRuns\b", r"\.Trigger\b"):
                 self.assertIsNone(
                     re.search(pattern, src),
                     f"{h.path_of(key).name} reads {pattern!r}: the delegation checks must not tell a script parent from a prompt parent",
@@ -2550,15 +2594,23 @@ class C1IsolationIsStructural(unittest.TestCase):
         )
         self.assertNotRegex(gateway, magic_number, "the gateway's handleDelegateRequest hand-spells the delegate text cap")
 
+        # Each entry goes through validateDelegateEntry, which sends a model
+        # child's text to validateDelegateText; a script child's entry takes
+        # no text at all (test_A4_a_script_entry_carries_no_text).
         validate = _go_code(payload, "ValidateDelegateRequest")
         self.assertIn(
-            "validateDelegateText(r.Text)", validate,
+            "validateDelegateEntry(r.Text, r.Script)", validate,
             "lib.ValidateDelegateRequest no longer caps a single task's text",
         )
         self.assertRegex(
             validate,
-            r"for\s+\w+,\s*(\w+)\s*:=\s*range\s+r\.Tasks\s*\{[^}]*validateDelegateText\(\1\.Text\)",
+            r"for\s+\w+,\s*(\w+)\s*:=\s*range\s+r\.Tasks\s*\{[^}]*validateDelegateEntry\(\1\.Text,\s*\1\.Script\)",
             "lib.ValidateDelegateRequest no longer caps every batch entry's text",
+        )
+        self.assertRegex(
+            _go_code(payload, "validateDelegateEntry"),
+            r"if\s+script\s*==\s*\"\"\s*\{\s*return\s+validateDelegateText\(text\)\s*\}",
+            "lib's validateDelegateEntry no longer caps a model child's text",
         )
         text_check = _go_code(payload, "validateDelegateText")
         self.assertRegex(
@@ -2589,10 +2641,13 @@ class C1IsolationIsStructural(unittest.TestCase):
         struct = payload.split("type DelegateRequest struct {")[1].split("\n}")[0]
         # A tag's name runs to its first comma or quote: `json:"parameters,omitempty"`.
         all_tags = sorted(re.findall(r'`json:"(\w+)[,"]', struct))
-        # Named in full, so a fifth field fails here rather than slipping past:
-        # one task's three fields, and `tasks`, the batch (#5682).
+        # Named in full, so a sixth field fails here rather than slipping past:
+        # one task's four fields, and `tasks`, the batch (#5682). `script` is a
+        # script child's (#8282), which only a script run's own client sends:
+        # the model's tool never offers it, so it is in the struct and not in
+        # the schema.
         self.assertEqual(
-            ["addressee", "parameters", "tasks", "text"],
+            ["addressee", "parameters", "script", "tasks", "text"],
             all_tags,
             "lib.DelegateRequest's wire shape changed; this test compared nothing",
         )
@@ -2609,8 +2664,12 @@ class C1IsolationIsStructural(unittest.TestCase):
         # top and as each batch item's. A property opens its own line;
         # `additionalProperties` inside one doesn't.
         properties = sorted(re.findall(r'^\s*"(\w+)":\s*map\[string\]any\{"type": "(?:string|object)"', schema, re.M))
+        self.assertNotIn(
+            '"script"', schema,
+            "the model's delegate tool offers a script; only a script run asks for a script child",
+        )
         self.assertEqual(
-            entry_tags,
+            [t for t in entry_tags if t != "script"],
             properties,
             "the tool schema's task properties no longer match lib.DelegateRequest's json tags",
         )
@@ -2630,7 +2689,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertIsNotNone(required_block, "delegateToolSchema's required list moved or changed shape")
         required = sorted(re.findall(r'"(\w+)"', required_block.group(1)))
         self.assertEqual(
-            [t for t in entry_tags if t != "parameters"],
+            [t for t in entry_tags if t not in ("parameters", "script")],
             required,
             "the tool schema's required list no longer matches lib.DelegateRequest's json tags",
         )
