@@ -3521,16 +3521,22 @@ counters on the broker, which now has a metrics surface for them to join: the
 `kubeagents_*` families the credential-proxy Pod serves and the chart's
 `<name>-credential-proxy-monitoring` scrapes
 ([Concepts → Observability](../site/src/content/docs/concepts/observability.md)).
-The per-provider throttle counters that section assigns to the broker have not
-been added to it, so until they are, an install approaching its token quota is
-visible in the broker's logs and, by status code alone, as `429`s under
-`endpoint="/v1/vcs"` in `kubeagents_credential_proxy_requests_total`, the route
-family every forge verb travels (`/v1/forge` reaches only the credential
-refresh, which spends no quota). The per-verb `kubeagents_vcs_requests_total{verb,status,provider}` names the failing verb and forge, not the cause: a `429` lands as `status="error"` under its verb. The refusal is also thinner than it could
+The quota itself is now a pair of gauges per provider and quota (`resource`),
+`kubeagents_vcs_forge_quota_limit` and `kubeagents_vcs_forge_quota_remaining`,
+kept by the broker's forge-call budget
+([Repository scale, section 5](repository-scale.md#5-one-forge-call-budget)),
+so an install approaching its token quota shows there. The per-provider
+counter of the forge's own throttles that section assigns to the broker has
+still not been added: a throttle is visible in the broker's logs and, by
+status code alone, as `429`s under `endpoint="/v1/vcs"` in
+`kubeagents_credential_proxy_requests_total`, the route family every forge verb
+travels (`/v1/forge` reaches only the credential refresh, which spends no
+quota). The per-verb `kubeagents_vcs_requests_total{verb,status,provider}` names the failing verb and forge, not the cause: a `429` lands as `status="error"` under its verb. The forge's refusal is also thinner than it could
 be: `FORGE_UNAVAILABLE` tells a caller the same call may work later without
-telling it when, and the `Retry-After` and `RateLimit-*` values both forges
-return are read to classify the failure and then dropped rather than carried
-into the error.
+telling it when. Each transport reads `Retry-After` and the `RateLimit-*`
+values for the budget, which holds lower-priority jobs by them, and does not
+carry them into the forge's refusal; only a call the budget itself holds
+answers with a time, `retry_at`.
 
 `publish` proves ancestry, not authorship. The revisions in the bundle carry
 whatever author the sandbox's git wrote, and the broker does not sign or rewrite

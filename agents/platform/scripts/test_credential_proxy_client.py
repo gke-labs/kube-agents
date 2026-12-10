@@ -1711,7 +1711,7 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertEqual(self.TOKEN, sent["request"].get_header("X-kube-agents-task-credential"))
         self.assertNotIn(self.TOKEN, json.dumps(sent["payload"]), "the credential goes in a header, never the body")
 
-    def run_vcs_call(self, environ):
+    def run_vcs_call(self, environ, **vcs_kwargs):
         captured = {}
 
         def fake_open(request, *args, **kwargs):
@@ -1722,9 +1722,16 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         with patch.dict("os.environ", environ, clear=False):
             with patch.object(credential_proxy_client, "open_broker_request", fake_open):
                 captured["answer"] = credential_proxy_client.vcs_call(
-                    self.LOCAL_ENDPOINT, "proposal-create", {"repository": "acme/infra"}
+                    self.LOCAL_ENDPOINT, "proposal-create", {"repository": "acme/infra"}, **vcs_kwargs
                 )
         return captured
+
+    def test_a_vcs_call_names_its_job_in_a_header_only_when_given_one(self):
+        named = self.run_vcs_call({credential_proxy_client.TASK_TOKEN_FILE_ENV: ""}, job="issue-poll")
+        self.assertEqual("issue-poll", named["request"].get_header("X-kube-agents-forge-job"))
+        self.assertNotIn("issue-poll", json.dumps(named["payload"]))
+        unnamed = self.run_vcs_call({credential_proxy_client.TASK_TOKEN_FILE_ENV: ""})
+        self.assertIsNone(unnamed["request"].get_header("X-kube-agents-forge-job"))
 
     def test_a_vcs_call_sends_the_credential_in_its_header(self):
         # The broker refuses a profile caller's version-control verbs without

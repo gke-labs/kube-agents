@@ -56,6 +56,7 @@ import billing_export
 import command_policy
 import credential_shapes
 import feedback_broker
+import forge_budget
 import mcp_policy
 import providers
 import repo_ref
@@ -424,6 +425,10 @@ BROKER_RESIDENT_RESERVE_BYTES = 192 * MEBIBYTE
 # output cap: the two capped stream buffers, their decoded text, the JSON body
 # and its encoding. Charged for the slots in use, not for the cap.
 OUTPUT_COPIES_PER_COMMAND = 6
+# Room above the output cap for the status line and headers a forge CLI prints
+# before the body when the broker reads its quota (`Forge.cli_headers_args`):
+# about 1.5 KB from `gh api --include`. A body that fit the cap still fits.
+FORGE_CLI_HEAD_ALLOWANCE_BYTES = 4096
 # The fewest requests a budget may admit at once and still be used. Under
 # this the broker treats the budget as absent and admits by slot alone, as it
 # did before the budget existed: a listing phase that cannot run two at once
@@ -1635,6 +1640,18 @@ VCS_REQUESTS_METRIC = "kubeagents_vcs_requests_total"
 VCS_VERB_LABEL = "verb"
 VCS_PROVIDER_LABEL = "provider"
 VCS_PROVIDER_NONE = "none"
+# The forge-call budget's series (`forge_budget`): API calls the broker sent to
+# a forge, by the priority of the job that asked and the provider; calls the
+# broker held for budget, by priority; and each request quota a provider last
+# reported, by provider and resource, of that quota's scopes the one with the
+# least remaining. Closed label sets: the four priorities, VCS_PROVIDERS else
+# LABEL_OTHER, and VCS_QUOTA_RESOURCES else LABEL_OTHER.
+VCS_FORGE_CALLS_METRIC = "kubeagents_vcs_forge_calls_total"
+VCS_FORGE_CALLS_HELD_METRIC = "kubeagents_vcs_forge_calls_held_total"
+VCS_FORGE_QUOTA_LIMIT_METRIC = "kubeagents_vcs_forge_quota_limit"
+VCS_FORGE_QUOTA_REMAINING_METRIC = "kubeagents_vcs_forge_quota_remaining"
+VCS_PRIORITY_LABEL = "priority"
+VCS_RESOURCE_LABEL = "resource"
 DECISION_MEMORY_CHECKS_METRIC = "kubeagents_credential_proxy_decision_memory_checks_total"
 DECISION_MEMORY_VERDICT_LABEL = "verdict"
 DECISION_MEMORY_VERDICT_ALLOW = "allow"
@@ -1663,6 +1680,9 @@ CLAIM_TOKEN_BYTES = 32
 # ships (providers.AVAILABLE), which is also the set the registry admits a
 # configured forge from, so a configured forge's name is always in it.
 VCS_PROVIDERS = frozenset(cls.name for cls in providers.AVAILABLE)
+# The quota names a quota gauge may carry as its `resource` label: the ones the
+# shipped providers declare (`Forge.quota_resources`).
+VCS_QUOTA_RESOURCES = frozenset(name for cls in providers.AVAILABLE for name in cls.quota_resources)
 # The label keys of the proposal readings the sweep sets (vcs_readings.py;
 # the series names live there, beside the vocabularies these keys carry). The
 # operator filters `state`, `actor`, `outcome`, `le` and `reading` by these
@@ -16185,6 +16205,7 @@ class CommandExecutor:
             stdin=stdin,
             cwd=str(self.vcs_root),
             containment_root=self.vcs_root,
+            output_allowance_bytes=FORGE_CLI_HEAD_ALLOWANCE_BYTES,
         )
         return subprocess.CompletedProcess(
             argv, result.exit_code, result.stdout, result.stderr
@@ -17502,8 +17523,12 @@ class CommandExecutor:
         authors_kubeconfig: bool = False,
         stop: Callable[[], bool] | None = None,
         gcloud_attribution: str | None = None,
+        output_allowance_bytes: int = 0,
     ) -> ExecutionResult:
         """Run a command. `kubeconfig_path` is already resolved and trusted.
+
+        `output_allowance_bytes` is kept of each stream above the output cap,
+        for a command whose output opens with something that is not its answer.
 
         Callers hand this an absolute path the proxy itself owns; containment and
         regeneration happen in `execute` so that nothing reaching this point is
@@ -17665,7 +17690,7 @@ class CommandExecutor:
             captured = _capture_output(
                 process,
                 stdin=stdin.encode("utf-8") if stdin is not None else None,
-                limit=self.max_output_bytes,
+                limit=self.max_output_bytes + output_allowance_bytes,
                 timeout=effective_timeout,
                 caller=caller,
                 # The caller's own check (the snapshot clone's ceiling), or
@@ -17681,8 +17706,8 @@ class CommandExecutor:
                 executable if executable in self.ALLOWED_EXECUTABLES else LABEL_OTHER,
                 captured.peak_rss_bytes,
             )
-        stdout_text, stdout_cut = _bounded_text(captured.stdout, self.max_output_bytes)
-        stderr_text, stderr_cut = _bounded_text(captured.stderr, self.max_output_bytes)
+        stdout_text, stdout_cut = _bounded_text(captured.stdout, self.max_output_bytes + output_allowance_bytes)
+        stderr_text, stderr_cut = _bounded_text(captured.stderr, self.max_output_bytes + output_allowance_bytes)
         # Taken before the notes below are appended, which is where the output
         # was cut: by the cap, or by the kill of a command that timed out or was
         # stopped (the drain, a caller's ceiling) mid-write, which can end
@@ -17795,6 +17820,12 @@ def build_vcs_broker(
     assert_disjoint_roots(
         executor.vcs_root, executor.workspace_dir, purpose="version-control scratch"
     )
+    # One count for every API call this process sends to a forge: the request
+    # path's two transports, the readings sweep's, and the identity lookups
+    # each makes. The metrics endpoint reports it.
+    budget = forge_budget.ForgeBudget(calls_per_window=forge_budget.calls_per_hour_setting())
+    if metrics is not None:
+        metrics.forge_budget = budget
     broker = vcs_broker.VcsBroker(
         executor.vcs_root,
         git_runner=executor.execute_vcs_git,
@@ -17820,6 +17851,7 @@ def build_vcs_broker(
         cluster_exclusions=getattr(executor, "exclusions", None),
         auto_label_risk=True,
         track_record_reader=vcs_broker.read_track_record,
+        budget=budget,
         on_decision_memory_check=(
             metrics.record_decision_memory_check if metrics is not None else None
         ),
@@ -17871,7 +17903,14 @@ class _SweepTransport:
             return call()
 
 
-def sweep_transport_for(executor: CommandExecutor, forge, repo: str, *, opener: Callable[..., Any] | None = None):
+def sweep_transport_for(
+    executor: CommandExecutor,
+    forge,
+    repo: str,
+    *,
+    opener: Callable[..., Any] | None = None,
+    budget: forge_budget.ForgeBudget | None = None,
+):
     """The transport the readings sweep reads `repo` through, never the write credential's.
 
     GitHub, on either host: an in-process HTTP transport presenting the sweep
@@ -17915,10 +17954,15 @@ def sweep_transport_for(executor: CommandExecutor, forge, repo: str, *, opener: 
             ca_source=forge.ca_source,
             whoami_graphql=whoami_graphql,
             quota_from_headers=getattr(forge, "quota_from_headers", None),
+            resource_quota_from_headers=getattr(forge, "resource_quota_from_headers", None),
         )
-        return _SweepTransport(transport, lambda: executor.drop_sweep_credential(forge.name, repo))
+        # Counted inside the retry, so a call asked twice counts twice.
+        return _SweepTransport(
+            forge_budget.metered(budget, transport, forge, repo),
+            lambda: executor.drop_sweep_credential(forge.name, repo),
+        )
     if forge.transport == FORGE_HTTP_TRANSPORT and forge.api_url:
-        return providers.HttpTransport(
+        return forge_budget.metered(budget, providers.HttpTransport(
             forge.api_url,
             lambda: forge.credential.headers(repo),
             forge.error_overrides,
@@ -17932,7 +17976,8 @@ def sweep_transport_for(executor: CommandExecutor, forge, repo: str, *, opener: 
             ca_source=forge.ca_source,
             allow_http=(forge.scheme == FORGE_HTTP_SCHEME),
             quota_from_headers=getattr(forge, "quota_from_headers", None),
-        )
+            resource_quota_from_headers=getattr(forge, "resource_quota_from_headers", None),
+        ), forge, repo)
     raise providers.ForgeUnsupported(f"{forge.name} has no HTTP transport for the readings sweep")
 
 
@@ -17989,7 +18034,9 @@ def start_readings_sweep(executor: CommandExecutor, broker) -> None:
         return
     sweep = vcs_readings.ReadingsSweep(
         registry=broker.registry,
-        transport_for=lambda forge, repo: sweep_transport_for(executor, forge, repo),
+        transport_for=lambda forge, repo: sweep_transport_for(
+            executor, forge, repo, budget=getattr(broker, "forge_budget", None)
+        ),
         metrics=CredentialProxyHandler.metrics,
         managed_repositories=sweep_repositories,
         app_credential=sweep_app_credential,
@@ -18585,6 +18632,8 @@ class ProxyMetrics:
         self._tool_invocations: dict[tuple[str, str, str], int] = {}
         self._requests: dict[tuple[str, str], int] = {}
         self._vcs: dict[tuple[str, str, str], int] = {}
+        # The forge-call budget whose counts `render` reports; None renders none.
+        self.forge_budget: forge_budget.ForgeBudget | None = None
         self._decision_memory_checks: dict[str, int] = {}
         # The sweep's last reading of each kind, None until the first; a
         # withheld reading leaves the previous one here.
@@ -18920,6 +18969,55 @@ class ProxyMetrics:
         with self._lock:
             self._failures[(kind, tool)] = self._failures.get((kind, tool), 0) + 1
 
+    def _forge_budget_lines(self) -> list[str]:
+        """The forge-call budget's series, or none when no budget is wired."""
+        budget = self.forge_budget
+        if budget is None:
+            return []
+
+        def provider_label(provider: str) -> str:
+            return provider if provider in VCS_PROVIDERS else LABEL_OTHER
+
+        calls: dict[tuple[int, str], int] = {}
+        for (priority, provider), count in budget.calls().items():
+            key = (priority, provider_label(provider))
+            calls[key] = calls.get(key, 0) + count
+        lines = [
+            f"# HELP {VCS_FORGE_CALLS_METRIC} API calls the broker sent to a forge, by the priority of the job that asked (1 is a caller that named no job) and provider.",
+            f"# TYPE {VCS_FORGE_CALLS_METRIC} counter",
+        ]
+        for (priority, provider), count in sorted(calls.items()):
+            lines.append(
+                f'{VCS_FORGE_CALLS_METRIC}{{{VCS_PRIORITY_LABEL}="{priority}",'
+                f'{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}"}} {count}'
+            )
+        lines += [
+            f"# HELP {VCS_FORGE_CALLS_HELD_METRIC} Forge API calls the broker held to keep the request quota for higher priorities, by priority. A held call was not sent.",
+            f"# TYPE {VCS_FORGE_CALLS_HELD_METRIC} counter",
+        ]
+        held = budget.held_calls()
+        for priority in forge_budget.HELD_PRIORITIES:
+            lines.append(f'{VCS_FORGE_CALLS_HELD_METRIC}{{{VCS_PRIORITY_LABEL}="{priority}"}} {held.get(priority, 0)}')
+        quotas: dict[tuple[str, str], tuple[int, int]] = {}
+        for (provider, resource), (limit, remaining) in budget.quotas().items():
+            label = (provider_label(provider), resource if resource in VCS_QUOTA_RESOURCES else LABEL_OTHER)
+            if label not in quotas or remaining < quotas[label][1]:
+                quotas[label] = (limit, remaining)
+        for metric, index, what in (
+            (VCS_FORGE_QUOTA_LIMIT_METRIC, 0, "The limit of a request quota"),
+            (VCS_FORGE_QUOTA_REMAINING_METRIC, 1, "What is left of a request quota"),
+        ):
+            lines += [
+                f"# HELP {metric} {what} a provider last reported, by provider and by which of its quotas (resource): of that quota's scopes, the one with the least remaining. Absent until a forge answer reports one.",
+                f"# TYPE {metric} gauge",
+            ]
+            for (provider, resource), reading in sorted(quotas.items()):
+                lines.append(
+                    f'{metric}{{{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}",'
+                    f'{VCS_RESOURCE_LABEL}="{_escape_label_value(resource)}"}} {reading[index]}'
+                )
+        return lines
+
     def render(self) -> str:
         with self._lock:
             invocations = sorted(self._tool_invocations.items())
@@ -19053,6 +19151,7 @@ class ProxyMetrics:
                 f'{TOOL_STATUS_LABEL}="{_escape_label_value(status)}",'
                 f'{VCS_PROVIDER_LABEL}="{_escape_label_value(provider)}"}} {count}'
             )
+        lines += self._forge_budget_lines()
         lines += [
             f"# HELP {DECISION_MEMORY_CHECKS_METRIC} Stage B OKF decision-memory guard checks evaluated on /v1/vcs/publish, by verdict (allow, warn, block, error).",
             f"# TYPE {DECISION_MEMORY_CHECKS_METRIC} counter",
@@ -23775,6 +23874,19 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             return
         result[CLAIM_TOKEN_FIELD] = self.claim_tokens.mint(url, repository, number)
 
+    def _forge_job(self) -> "contextlib.AbstractContextManager[None]":
+        """The block in which this request's forge calls are its named job's.
+
+        A request with no job header, a handler built without headers (the
+        route tests) and a broker with no budget all run as they did.
+        """
+        budget = getattr(self.vcs, "forge_budget", None)
+        if not isinstance(budget, forge_budget.ForgeBudget):
+            return contextlib.nullcontext()
+        headers = getattr(self, "headers", None)
+        named = headers.get(forge_budget.JOB_HEADER) if headers is not None else None
+        return budget.named(forge_budget.job_from_header(named))
+
     def _dispatch_vcs_post(self, verb: str) -> str:
         """Answer one version-control request and return its outcome label.
 
@@ -24083,7 +24195,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                         )
                         return TOOL_STATUS_BLOCKED
                 try:
-                    result = route(payload)
+                    # The job the caller named, for the forge-call budget: a
+                    # scheduling hint the route's forge calls are counted
+                    # under, and never part of whether the verb is allowed.
+                    with self._forge_job():
+                        result = route(payload)
                 except BaseException:
                     if fresh_branch is not None:
                         # The publish that would have made the branch failed;

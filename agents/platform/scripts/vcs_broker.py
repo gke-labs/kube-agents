@@ -83,6 +83,7 @@ import automerge_edit
 import automerge_eligibility
 import autonomy_target
 import clean_merges
+import forge_budget
 import okf_guard
 import risk_classifier
 import scope_exclude
@@ -1056,8 +1057,12 @@ class VcsBroker:
         on_decision_memory_check: Callable[[str], None] | None = None,
         allowed_commit_emails: Callable[[str, str], frozenset[str]] | None = None,
         track_record_reader: Callable[[str, str], tuple[int, int] | tuple[int, int, int] | None] | None = None,
+        budget: forge_budget.ForgeBudget | None = None,
     ) -> None:
         self.scratch_root = Path(scratch_root)
+        # The one count of forge API calls (`forge_budget`). Every transport
+        # this broker builds is counted by it; None counts nothing.
+        self.forge_budget = budget
         self.on_decision_memory_check = on_decision_memory_check
         self._allowed_commit_emails = allowed_commit_emails
         self._auto_label_risk = bool(auto_label_risk)
@@ -1158,9 +1163,21 @@ class VcsBroker:
         forge gets the runner; an HTTP forge gets an in-process client bounded
         by the same numbers, presenting its credential's headers for `repo`.
         """
+        # A broker built without a budget (a test that makes one piece by hand)
+        # gets the transport uncounted, as `forge_budget.metered` gives it.
+        return forge_budget.metered(getattr(self, "forge_budget", None), self._bare_transport(forge, repo), forge, repo)
+
+    def _bare_transport(self, forge: Forge, repo: str) -> Transport:
         if forge.transport == "cli" and forge.cli:
             return CliTransport(
-                self._cli_runner, forge.cli, forge.error_overrides, forge.cli_raw_read_args
+                self._cli_runner,
+                forge.cli,
+                forge.error_overrides,
+                forge.cli_raw_read_args,
+                headers_args=getattr(forge, "cli_headers_args", ()),
+                quota_from_headers=getattr(forge, "quota_from_headers", None),
+                resource_quota_from_headers=getattr(forge, "resource_quota_from_headers", None),
+                whoami_route=getattr(forge, "cli_whoami_route", ""),
             )
         if forge.transport == "http" and forge.api_url:
             return HttpTransport(
@@ -1177,6 +1194,7 @@ class VcsBroker:
                 ca_source=forge.ca_source,
                 allow_http=(forge.scheme == "http"),
                 quota_from_headers=getattr(forge, "quota_from_headers", None),
+                resource_quota_from_headers=getattr(forge, "resource_quota_from_headers", None),
             )
         raise ForgeUnsupported(
             f"{forge.name} declares the {forge.transport!r} transport, which "
