@@ -909,7 +909,7 @@ SOURCES: dict[str, Source] = {
     # ask becomes the reserved artifact on the bus.
     "a2a_worker_adapter": Source(
         "a2a/worker-adapter/adapter.go",
-        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts("),
+        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts(", "taskDir, err = turnDelegateTaskDir(cfg.SessionReuse)"),
     ),
     # A delegated child's verbatim collector record (#5620) and the parent's
     # saved copy of a child's end (#8359): C1's "a child's verbatim record
@@ -946,7 +946,7 @@ SOURCES: dict[str, Source] = {
     # put in the call itself.
     "a2a_worker_adapter_delegatetaskfile": Source(
         "a2a/worker-adapter/delegatetaskfile.go",
-        ("func readDelegateTaskFile(", "func expandDelegateCall(", "var delegateTaskFileName = regexp.MustCompile("),
+        ("func readDelegateTaskFile(", "func expandDelegateCall(", "var delegateTaskFileName = regexp.MustCompile(", "func turnDelegateTaskDir("),
     ),
     # The gateway's side of the delegate artifact: the switch that routes it
     # off the ordinary chat-rendering path, and the gateway's own copy of the

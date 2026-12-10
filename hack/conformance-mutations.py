@@ -4174,6 +4174,22 @@ Mutation(
         'read a text_file another user put in the directory',
     ),
     Mutation(
+        'A4-text-file-hard-link',
+        'a2a/worker-adapter/delegatetaskfile.go',
+        (' || st.Nlink != 1',
+         ''),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'read a text_file hard-linked to another of the worker\'s files',
+    ),
+    Mutation(
+        'A4-task-dir-shared-across-turns',
+        'a2a/worker-adapter/adapter.go',
+        ('turnDelegateTaskDir(cfg.SessionReuse)',
+         'turnDelegateTaskDir(false)'),
+        'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
+        'give every turn of a reused pod the same task directory, so a turn can send an earlier requester\'s task file',
+    ),
+    Mutation(
         'A4-text-file-unbounded-read',
         'a2a/worker-adapter/delegatetaskfile.go',
         ('io.ReadAll(io.LimitReader(r, lib.DelegateTextCap+1))',
