@@ -7880,6 +7880,7 @@ class TestCollectCluster(unittest.TestCase):
             "untargeted-compute-class-workload",
             "ingress-gateway-healthcheck-mismatch",
             "boot-disk-log-throughput",
+            "pid-exhaustion",
         }
         dump_commands = {
             c["command"]
@@ -7927,6 +7928,7 @@ class TestCollectCluster(unittest.TestCase):
             "untargeted-compute-class-workload",
             "ingress-gateway-healthcheck-mismatch",
             "boot-disk-log-throughput",
+            "pid-exhaustion",
         }
         dump_slugs = {c["check"] for c in result["commands"] if c["check"] not in extra_read_slugs}
         self.assertEqual({spec.slug for spec in collect.OBTAINABILITY_CHECKS} - extra_read_slugs, dump_slugs)
@@ -20597,6 +20599,365 @@ class KubeletLogTimeBoundTest(unittest.TestCase):
     def test_a_pool_read_of_another_cluster_keeps_the_filter_as_it_was(self):
         pool_filter = self.cluster_filter("prod") + ' AND resource.labels.node_name:"gke-prod-pool-1-"'
         self.assertEqual(self.issued_filter("prod", pool_filter), pool_filter)
+
+
+# The planted shape of the fleet role `multi-process-container` (bench/tf/fleet/fixtures.json):
+# a shell supervisor that starts two workers in the background, on the default pool.
+PID_SUPERVISOR_COMMAND = ["sh", "-c", "sleep infinity & sleep infinity & wait"]
+PID_OPEN_POOL = {"name": "default-pool", "status": "RUNNING", "config": {"machineType": "e2-standard-4"}}
+PID_LIMITED_POOL = {
+    "name": "limited",
+    "status": "RUNNING",
+    "config": {"machineType": "e2-highmem-8", "kubeletConfig": {"podPidsLimit": "4096"}},
+}
+PID_TAINTED_POOL = {
+    "name": "batch",
+    "status": "RUNNING",
+    "config": {"machineType": "n2-standard-8", "taints": [{"key": "dedicated", "value": "batch", "effect": "NO_SCHEDULE"}]},
+}
+
+
+def forking_worker(command=None, args=None, *, name="multi-process-worker", pool=None, init=False, **template_fields):
+    container = {"name": "supervisor", "resources": {"limits": {"memory": "32Mi"}}}
+    if command is not None:
+        container["command"] = command
+    if args is not None:
+        container["args"] = args
+    spec = {"containers": [{"name": "app", "resources": {}}]}
+    spec["initContainers" if init else "containers"] = [container]
+    if pool:
+        spec["nodeSelector"] = {"cloud.google.com/gke-nodepool": pool}
+    spec.update(template_fields)
+    return deployment(name, ns="seeded-shapes", **{"spec.template": {"spec": spec}})
+
+
+class TestPidExhaustion(unittest.TestCase):
+    """§3.35 (`pid-exhaustion`): a container whose command starts other
+    processes, on a pool it can run on that sets no pod PID limit."""
+
+    SLUG = "pid-exhaustion"
+
+    def _hits(self, *items, pools=(PID_OPEN_POOL,)):
+        dump = dump_of(*items)
+        workloads = collect.normalize_workloads(dump)
+        context = collect.build_context(dump, workloads)
+        context[collect.PID_POOLS_KEY] = list(pools)
+        return [h for w in workloads if (h := collect.check_pid_exhaustion(w, context)) is not None]
+
+    def test_planted_shape_is_flagged_with_the_pool_and_its_machine_type(self):
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND))
+        self.assertEqual(hit["object"], "Deployment/multi-process-worker")
+        self.assertNotIn("severity", hit)
+        self.assertIn("supervisor: runs a shell script that forks a background job", hit["excerpt"])
+        self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        self.assertIn("could exhaust the node's process IDs", hit["excerpt"])
+        self.assertIn("not a measured leak", hit["excerpt"])
+
+    def test_the_check_is_on_the_roster_at_minor_with_its_impact(self):
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == self.SLUG)
+        self.assertEqual((spec.kind, spec.severity, spec.autopilot_severity), ("workload", "minor", None))
+        self.assertIn("PIDPressure", spec.impact)
+
+    def test_a_pool_with_a_pod_pid_limit_is_not_flagged(self):
+        for limit in ("4096", 4096, "1"):
+            with self.subTest(limit=limit):
+                pool = {**PID_OPEN_POOL, "config": {"machineType": "e2-standard-4", "kubeletConfig": {"podPidsLimit": limit}}}
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[pool]), [])
+
+    def test_an_unset_zero_or_unreadable_limit_is_no_limit(self):
+        for kubelet in ({}, {"podPidsLimit": "0"}, {"podPidsLimit": "-1"}, {"podPidsLimit": "many"}, {"cpuManagerPolicy": "static"}):
+            with self.subTest(kubelet=kubelet):
+                pool = {**PID_OPEN_POOL, "config": {"machineType": "e2-standard-4", "kubeletConfig": kubelet}}
+                self.assertEqual(len(self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[pool])), 1)
+
+    def test_shell_scripts_that_start_background_jobs_are_flagged(self):
+        for command, args in (
+            (["sh", "-c", "worker & exec server"], None),
+            (["/bin/bash", "-c"], ["sleep 1 &\nwait"]),
+            (["sh"], ["-c", "a & b"]),
+            (["ash", "-ec", "w & wait"], None),
+            (["bash", "-lc", "w & wait"], None),
+            (["sh", "-x", "-c", "w & wait"], None),
+        ):
+            with self.subTest(command=command, args=args):
+                self.assertEqual(len(self._hits(forking_worker(command, args))), 1)
+        # A flag cluster without `c`, a long option, or a `-c` with no script names no script.
+        for argv in (["bash", "-e", "w & wait"], ["bash", "--norc", "w & wait"], ["sh", "-c"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._hits(forking_worker(argv)), [])
+
+    def test_and_lists_and_redirections_are_not_background_jobs(self):
+        for script in ("a && b", "run 2>&1", "run &> /dev/null", "run >& log", "run <&3", "a |& b", "exec server"):
+            with self.subTest(script=script):
+                self.assertEqual(self._hits(forking_worker(["sh", "-c", script])), [])
+
+    def test_an_ampersand_in_quotes_comments_or_positional_arguments_is_not_a_background_job(self):
+        for argv in (
+            ["sh", "-c", 'curl -fsS "http://svc/x?a=1&b=2" && exec app'],
+            ["sh", "-c", "sed 's/a/&/' file"],
+            ["sh", "-c", "exec app # not & here"],
+            ["sh", "-c", 'exec curl "$1"', "sh", "http://svc/x?a=1&b=2"],
+            ["sh", "-c", "echo a;# x & y"],
+            ["sh", "-c", "echo 'unclosed & quote"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self._hits(forking_worker(argv)), [])
+        (hit,) = self._hits(forking_worker(["sh", "-c", 'echo "a&b"; worker &']))
+        self.assertIn("forks a background job", hit["excerpt"])
+
+    def test_the_readiness_rules_fork_shapes_are_read(self):
+        for argv in (["sh", "-c", "(sidecar &); exec app"], ["sh", "-c", "n=${#items[@]}; worker & wait"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(len(self._hits(forking_worker(argv))), 1)
+        image = forking_worker()
+        image["spec"]["template"]["spec"]["containers"][0]["image"] = "docker.io/phusion/baseimage:focal"
+        (hit,) = self._hits(image)
+        self.assertIn("whose entrypoint is a supervisor", hit["excerpt"])
+
+    def test_a_process_supervisor_is_flagged_by_its_program_name(self):
+        for program in ("supervisord", "/usr/bin/supervisord", "s6-svscan", "runsvdir"):
+            with self.subTest(program=program):
+                (hit,) = self._hits(forking_worker([program, "-n"]))
+                self.assertIn(os.path.basename(program), hit["excerpt"])
+
+    def test_a_container_with_no_command_or_a_plain_program_is_not_flagged(self):
+        self.assertEqual(self._hits(forking_worker()), [])
+        # `args` are read as the readiness rule reads them, so the two name the same containers.
+        self.assertEqual(len(self._hits(forking_worker(args=["sh", "-c", "a & b"]))), 1)
+        self.assertEqual(self._hits(forking_worker(["server", "--port", "8080", "&"])), [])
+
+    def test_an_init_container_is_read(self):
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, init=True))
+        self.assertIn("supervisor:", hit["excerpt"])
+
+    def test_a_pool_selector_decides_which_pool_is_read(self):
+        both = [PID_OPEN_POOL, PID_LIMITED_POOL]
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, pool="limited"), pools=both), [])
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, pool="default-pool"), pools=both)
+        self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        self.assertNotIn("limited", hit["excerpt"])
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, pool="gone"), pools=both), [])
+
+    def test_required_affinity_and_other_labels_narrow_the_pools(self):
+        labelled = {**PID_LIMITED_POOL, "config": {**PID_LIMITED_POOL["config"], "labels": {"tier": "jobs"}}}
+        both = [PID_OPEN_POOL, labelled]
+        affinity = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "In", "values": ["limited"]}]}
+        ]}}}
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, affinity=affinity), pools=both), [])
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"tier": "jobs"}), pools=both), [])
+
+    def test_labels_gke_derives_from_pool_fields_decide_the_pools(self):
+        """GKE sets the OS, architecture, instance type, Spot, accelerator and zone labels
+        from pool fields; a selector on one of them is read against those fields."""
+        zoned = {**PID_OPEN_POOL, "locations": ["us-central1-a"]}
+
+        def zone_in(zone):
+            return {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "topology.kubernetes.io/zone", "operator": "In", "values": [zone]}]}
+            ]}}}
+
+        flagged = (
+            {"nodeSelector": {"kubernetes.io/os": "linux"}},
+            {"nodeSelector": {"kubernetes.io/arch": "amd64"}},
+            {"nodeSelector": {"node.kubernetes.io/instance-type": "e2-standard-4"}},
+            {"affinity": zone_in("us-central1-a")},
+        )
+        for fields in flagged:
+            with self.subTest(fields=fields):
+                (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields), pools=[zoned])
+                self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        not_flagged = (
+            {"nodeSelector": {"kubernetes.io/os": "windows"}},
+            {"nodeSelector": {"kubernetes.io/arch": "arm64"}},
+            {"nodeSelector": {"cloud.google.com/gke-spot": "true"}},
+            {"nodeSelector": {"cloud.google.com/gke-accelerator": "nvidia-l4"}},
+            {"affinity": zone_in("us-central1-b")},
+        )
+        for fields in not_flagged:
+            with self.subTest(fields=fields):
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields), pools=[zoned]), [])
+        # The derived label picks the limited pool it describes, not the open one beside it.
+        gpu = {"name": "gpu", "config": {"machineType": "g2-standard-8", "spot": True,
+               "accelerators": [{"acceleratorType": "nvidia-l4"}], "kubeletConfig": {"podPidsLimit": "4096"}}}
+        arm = {"name": "arm", "config": {"machineType": "t2a-standard-4", "kubeletConfig": {"podPidsLimit": "4096"}}}
+        for fields in (
+            {"nodeSelector": {"cloud.google.com/gke-accelerator": "nvidia-l4"}},
+            {"nodeSelector": {"cloud.google.com/gke-spot": "true"}},
+            {"nodeSelector": {"kubernetes.io/arch": "arm64"}},
+        ):
+            with self.subTest(pinned=fields):
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields), pools=[zoned, gpu, arm]), [])
+        # An Arm machine family is arm64: an amd64 selector does not reach an open Arm pool.
+        open_arm = {"name": "open-arm", "config": {"machineType": "c4a-standard-4"}}
+        limited_amd = {**PID_LIMITED_POOL}
+        amd64 = forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"kubernetes.io/arch": "amd64"})
+        self.assertEqual(self._hits(amd64, pools=[open_arm, limited_amd]), [])
+
+    def test_the_other_derived_labels_read_their_pool_fields(self):
+        pool = {"name": "p", "locations": ["us-central1-a"], "config": {
+            "machineType": "n2-standard-8", "imageType": "COS_CONTAINERD", "preemptible": True,
+            "workloadMetadataConfig": {"mode": "GKE_METADATA"}}}
+        windows = {"name": "w", "config": {"machineType": "n2-standard-8", "imageType": "WINDOWS_LTSC_CONTAINERD"}}
+        grace = {"name": "g", "config": {"machineType": "a4x-highgpu-4g"}}
+        axion = {"name": "x", "config": {"machineType": "n4a-standard-4"}}
+        gce_metadata = {"name": "m", "config": {"machineType": "n2-standard-8",
+            "workloadMetadataConfig": {"mode": "GCE_METADATA"}}}
+        cases = (
+            ({"cloud.google.com/machine-family": "n2"}, [pool], 1),
+            ({"cloud.google.com/machine-family": "e2"}, [pool], 0),
+            ({"node.kubernetes.io/instance-type": "n2-standard-4"}, [pool], 0),
+            ({"cloud.google.com/gke-preemptible": "true"}, [pool], 1),
+            ({"cloud.google.com/gke-os-distribution": "cos"}, [pool], 1),
+            ({"cloud.google.com/gke-os-distribution": "ubuntu"}, [pool], 0),
+            ({"iam.gke.io/gke-metadata-server-enabled": "true"}, [pool], 1),
+            ({"iam.gke.io/gke-metadata-server-enabled": "true"}, [gce_metadata], 0),
+            ({"kubernetes.io/os": "windows"}, [windows], 1),
+            ({"kubernetes.io/os": "linux"}, [windows], 0),
+            ({"kubernetes.io/arch": "arm64"}, [grace], 1),
+            ({"kubernetes.io/arch": "amd64"}, [grace], 0),
+            ({"kubernetes.io/arch": "arm64"}, [axion], 1),
+            ({"kubernetes.io/arch": "amd64"}, [axion], 0),
+        )
+        for selector, pools, expected in cases:
+            with self.subTest(selector=selector, pool=pools[0]["name"]):
+                hits = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector=selector), pools=pools)
+                self.assertEqual(len(hits), expected)
+
+    def test_an_n1_custom_or_shared_core_pool_is_in_the_n1_family(self):
+        for machine in ("custom-4-8192", "f1-micro", "g1-small"):
+            pool = {"name": "n1", "config": {"machineType": machine}}
+            for family, expected in (("n1", 1), ("custom", 0)):
+                with self.subTest(machine=machine, family=family):
+                    worker = forking_worker(PID_SUPERVISOR_COMMAND, nodeSelector={"cloud.google.com/machine-family": family})
+                    self.assertEqual(len(self._hits(worker, pools=[pool])), expected)
+
+    def test_a_gvisor_workload_reaches_only_sandbox_pools(self):
+        sandbox = {"name": "sandbox", "config": {"machineType": "n2-standard-8", "sandboxConfig": {"type": "GVISOR"},
+            "taints": [{"key": "sandbox.gke.io/runtime", "value": "gvisor", "effect": "NO_SCHEDULE"}]}}
+        limited_sandbox = {**sandbox, "config": {**sandbox["config"], "kubeletConfig": {"podPidsLimit": "4096"}}}
+        worker = forking_worker(PID_SUPERVISOR_COMMAND, runtimeClassName="gvisor")
+        # The open default pool is not one it can run on; its limited sandbox pool is.
+        self.assertEqual(self._hits(worker, pools=[PID_OPEN_POOL, limited_sandbox]), [])
+        (hit,) = self._hits(worker, pools=[PID_LIMITED_POOL, sandbox])
+        self.assertIn("sandbox (n2-standard-8)", hit["excerpt"])
+
+    def test_a_namespace_default_compute_class_decides_the_pools(self):
+        ns = {"kind": "Namespace", "metadata": {"name": "seeded-shapes",
+            "labels": {collect.DEFAULT_COMPUTE_CLASS_LABEL: "batch-cc"}}}
+        cc_pool = {"name": "cc", "config": {"machineType": "n2-standard-8",
+            "labels": {"cloud.google.com/compute-class": "batch-cc"},
+            "taints": [{"key": "cloud.google.com/compute-class", "value": "batch-cc", "effect": "NO_SCHEDULE"}]}}
+        limited_cc = {**cc_pool, "config": {**cc_pool["config"], "kubeletConfig": {"podPidsLimit": "4096"}}}
+        worker = forking_worker(PID_SUPERVISOR_COMMAND)
+        # Its pods land on the class's pool, not the open default pool.
+        self.assertEqual(self._hits(ns, worker, pools=[PID_OPEN_POOL, limited_cc]), [])
+        (hit,) = self._hits(ns, worker, pools=[PID_LIMITED_POOL, cc_pool])
+        self.assertIn("cc (n2-standard-8)", hit["excerpt"])
+
+    def test_a_selector_key_the_listing_does_not_decide_names_nothing(self):
+        not_in = {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+            {"matchExpressions": [{"key": "example.com/rack", "operator": "NotIn", "values": ["r1"]}]}
+        ]}}}
+        for fields in (
+            {"nodeSelector": {"cloud.google.com/compute-class": "batch"}},
+            {"nodeSelector": {"example.com/rack": "r1"}},
+            # Absent from every pool listing, NotIn would match every pool; the key is not decided.
+            {"affinity": not_in},
+            # The scheduling helpers read neither, so a pin by field or by Gt/Lt leaves the pools unknown.
+            {"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchFields": [{"key": "metadata.name", "operator": "In", "values": ["node-1"]}]}]}}}},
+            {"affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {"nodeSelectorTerms": [
+                {"matchExpressions": [{"key": "cloud.google.com/gke-nodepool", "operator": "Gt", "values": ["1"]}]}]}}}},
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND, **fields)), [])
+
+    def test_a_tolerated_taint_brings_its_pool_in(self):
+        pools = [PID_LIMITED_POOL, PID_TAINTED_POOL]
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND, tolerations=[{"operator": "Exists"}]), pools=pools)
+        self.assertIn("batch (n2-standard-8)", hit["excerpt"])
+        self.assertNotIn("limited", hit["excerpt"])
+
+    def test_with_no_selector_every_untainted_pool_is_read_and_tainted_ones_are_not(self):
+        self.assertEqual(
+            self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[PID_LIMITED_POOL, PID_TAINTED_POOL]),
+            [],
+        )
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[PID_OPEN_POOL, PID_LIMITED_POOL, PID_TAINTED_POOL])
+        self.assertIn("default-pool (e2-standard-4)", hit["excerpt"])
+        self.assertNotIn("batch", hit["excerpt"])
+        two_open = [PID_OPEN_POOL, {"name": "spare", "config": {}}]
+        (hit,) = self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=two_open)
+        self.assertIn("default-pool (e2-standard-4), spare (machine type not listed)", hit["excerpt"])
+
+    def test_no_pool_read_names_nothing(self):
+        self.assertEqual(self._hits(forking_worker(PID_SUPERVISOR_COMMAND), pools=[]), [])
+
+
+class TestPidExhaustionCollection(unittest.TestCase):
+    """The pool read behind §3.35: taken from the discovery listing or `node-pools list`,
+    not applicable on Autopilot, not evaluated when the read fails."""
+
+    SLUG = "pid-exhaustion"
+    CLUSTER = {"name": "prod-usc1", "project": "acme", "location": "us-central1", "autopilot": False}
+
+    def collect(self, pools_reply, cluster=None):
+        def run(argv, **kwargs):
+            if "get-credentials" in argv:
+                return Run(argv, 0, "", "", 0.1)
+            if argv[:2] == ["kubectl", "get"]:
+                return Run(argv, 0, json.dumps(dump_of(forking_worker(PID_SUPERVISOR_COMMAND))), "", 0.2)
+            if argv[:3] == ["gcloud", "container", "node-pools"] and "list" in argv:
+                return pools_reply(argv)
+            return Run(argv, 0, "", "", 0.01)
+
+        with TemporaryDirectory() as tmp, patch.object(collect, "KUBECONFIG_DIR", Path(tmp)), redirect_stderr(io.StringIO()):
+            return collect.collect_cluster(cluster or self.CLUSTER, "obtainability-audit", collect.OBTAINABILITY_CHECKS, run=run)
+
+    def candidates(self, result):
+        return [c for c in result.get("candidates") or [] if c["check"] == self.SLUG]
+
+    def test_an_open_pool_from_node_pools_list_yields_one_minor_candidate(self):
+        result = self.collect(lambda argv: Run(argv, 0, json.dumps([PID_OPEN_POOL]), "", 0.01))
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        (found,) = self.candidates(result)
+        self.assertEqual((found["object"], found["severity"]), ("Deployment/multi-process-worker", "minor"))
+        self.assertEqual(found["impact"], collect._IMPACT_PID_EXHAUSTION)
+        self.assertIs(found["impact_authoritative"], True)
+        # The record names the pool read that decided the check, after the workload dump.
+        command = next(c["command"] for c in result["commands"] if c["check"] == self.SLUG)
+        dump = next(c["command"] for c in result["commands"] if c["check"] == "no-requests")
+        self.assertTrue(command.startswith(dump + "; gcloud container node-pools list"), command)
+
+    def test_the_listing_pools_are_used_without_a_read_of_their_own(self):
+        cluster = {**self.CLUSTER, "listing_argv": ["gcloud", "container", "clusters", "list"], "listed_node_pools": [PID_LIMITED_POOL]}
+        refused = lambda argv: self.fail(f"read node pools again: {argv}")  # noqa: E731
+        self.assertEqual(self.candidates(self.collect(refused, cluster=cluster)), [])
+
+    def test_a_failed_pool_read_leaves_this_check_not_evaluated(self):
+        result = self.collect(lambda argv: Run(argv, 1, "", "PERMISSION_DENIED", 0.01))
+        self.assertEqual(result["outcome"], "collected", result.get("error"))
+        reasons = {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+        self.assertIn("node-pools list", reasons[self.SLUG])
+        self.assertTrue(reasons[self.SLUG].startswith(collect.UNDETERMINED_PREFIX))
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assertEqual(self.candidates(result), [])
+
+    def test_a_missing_readiness_predicate_leaves_this_check_not_evaluated(self):
+        with patch.object(collect, "_group_oom_kill_rule", side_effect=ImportError("no module")):
+            result = self.collect(lambda argv: Run(argv, 0, json.dumps([PID_OPEN_POOL]), "", 0.01))
+        reasons = {e["check"]: e["reason"] for e in result.get("checks_unevaluated") or []}
+        self.assertIn("readiness_rules.group_oom_kill", reasons[self.SLUG])
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assertEqual(self.candidates(result), [])
+
+    def test_autopilot_is_not_applicable(self):
+        result = self.collect(lambda argv: Run(argv, 0, json.dumps([PID_OPEN_POOL]), "", 0.01), cluster={**self.CLUSTER, "autopilot": True})
+        reasons = {e["check"]: e["reason"] for e in result.get("checks_not_applicable") or []}
+        self.assertEqual(reasons[self.SLUG], collect.PID_EXHAUSTION_AUTOPILOT_NA_REASON)
+        self.assertNotIn(self.SLUG, {c["check"] for c in result["commands"]})
+        self.assertEqual(self.candidates(result), [])
 
 
 if __name__ == "__main__":

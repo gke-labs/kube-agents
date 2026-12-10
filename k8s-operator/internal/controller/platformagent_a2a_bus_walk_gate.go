@@ -25,14 +25,20 @@ type a2aBusGateResult struct {
 
 // readA2ABusWalkGate reads whether the bus is current on hop: the StatefulSet
 // settled with no provision Job running, every server reporting hop from its
-// /varz, and, on a bus of more than one server, the meta group formed with
-// every server current and every stream's replicas current by its own
-// leader's report. A one-server bus needs its server at hop and
-// BusStreamsPresent True. It reads the servers only, never a client
+// /varz, BusStreamsPresent True on one server (not False on several), and, on a bus of more than one server, the
+// meta group formed with every server current and every stream's replicas
+// current by its own leader's report, with at least one stream seen. It reads the servers only, never a client
 // operation: an ephemeral consumer create can hang on these versions with a
 // server down (#7104), which says nothing about the hop. One read; the walk
 // counts reads (a2aBusWalkDwell), so a passing blip can't advance it.
 func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, hop a2aBusServerVersion) a2aBusGateResult {
+	return r.readA2ABusWalkGateFrom(ctx, agent, sts, hop, a2aBusServers{})
+}
+
+// readA2ABusWalkGateFrom is readA2ABusWalkGate deciding the servers' versions
+// from srv when it was read this reconcile, so the step is decided on the
+// same read the guard's final gate checks (the hold rule's one read).
+func (r *PlatformAgentReconciler) readA2ABusWalkGateFrom(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, hop a2aBusServerVersion, srv a2aBusServers) a2aBusGateResult {
 	fail := func(settled bool, format string, args ...any) a2aBusGateResult {
 		return a2aBusGateResult{Settled: settled, Failed: fmt.Sprintf(format, args...)}
 	}
@@ -45,7 +51,10 @@ func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent 
 	} else if state == busJobRunning {
 		return fail(true, "the provision Job is running")
 	}
-	versions, err := r.readA2ABusRunningVersions(ctx, agent, sts)
+	versions, err := srv.running, error(nil)
+	if !srv.read || len(srv.running) == 0 {
+		versions, err = r.readA2ABusRunningVersions(ctx, agent, sts)
+	}
 	if err != nil {
 		return fail(true, "the bus servers can't be listed")
 	}
@@ -62,10 +71,19 @@ func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent 
 		servers[v.Pod] = true
 	}
 	replicas := int(busServers(sts))
+	// A one-server bus is judged by its server alone, so it needs
+	// BusStreamsPresent True. A multi-server bus is judged from every
+	// server's /jsz below; there BusStreamsPresent holds the gate only when
+	// it is False (a stream the provision Job creates is missing), not while
+	// it is Unknown, as it stays without the exporter image.
+	c := meta.FindStatusCondition(agent.Status.Conditions, busStreamsPresentConditionType)
+	if replicas <= 1 && (c == nil || c.Status != metav1.ConditionTrue) {
+		return fail(true, "%s isn't True", busStreamsPresentConditionType)
+	}
+	if replicas > 1 && c != nil && c.Status == metav1.ConditionFalse {
+		return fail(true, "%s is False", busStreamsPresentConditionType)
+	}
 	if replicas <= 1 {
-		if c := meta.FindStatusCondition(agent.Status.Conditions, busStreamsPresentConditionType); c == nil || c.Status != metav1.ConditionTrue {
-			return fail(true, "%s isn't True", busStreamsPresentConditionType)
-		}
 		return a2aBusGateResult{Pass: true, Settled: true}
 	}
 	views, err := r.readA2ABusServerViews(ctx, agent, sts)
@@ -91,6 +109,15 @@ func (r *PlatformAgentReconciler) readA2ABusWalkGate(ctx context.Context, agent 
 			return fail(true, "server %s's streams can't be read", name)
 		}
 		byServer[name] = streams
+	}
+	seen := 0
+	for _, streams := range byServer {
+		seen += len(streams)
+	}
+	if seen == 0 {
+		// Every bus provisions streams; a read that decodes none is no
+		// evidence their replicas are current (#8571).
+		return fail(true, "no stream was seen in any server's /jsz")
 	}
 	if stream := a2aBusStreamNotAllCurrent(servers, byServer); stream != "" {
 		return fail(true, "stream %s doesn't have every replica current", stream)

@@ -474,6 +474,90 @@ MUTATIONS: list[Mutation] = [
         "caller with no task, so a stale credential degrades instead of failing",
     ),
     Mutation(
+        "A3-task-credential-key-untrusted",
+        "agents/platform/scripts/task_credential.py",
+        ("    public = keys.get(issuer)\n",
+         "    public = keys.get(issuer) or decode_cluster_public_key(issuer)\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "read the key from the credential when the gate does not have it, since "
+        "the signature is checked against that key below -- a credential then "
+        "names the key that it is checked with",
+    ),
+    Mutation(
+        "A3-task-credential-signature-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    except InvalidSignature as exc:\n"
+         "        raise TaskCredentialError(\"task credential signature does not verify\") from exc\n",
+         "    except InvalidSignature:\n"
+         "        pass\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "take a credential whose signature does not verify, since its issuer is a "
+        "key that the gate trusts -- the signature is what ties the claims to "
+        "that key",
+    ),
+    Mutation(
+        "A3-task-credential-expiry-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if not exp > now - skew:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "take a credential past its expiry, since the dispatcher mints one for "
+        "each task -- the expiry is what ends a credential with its task",
+    ),
+    Mutation(
+        "A3-task-credential-pod-unbound",
+        "agents/platform/scripts/task_credential.py",
+        ("        raise TaskCredentialError(\"the caller's ServiceAccount has no profile identity\")\n"
+         "    if not pod or claims.pod != pod:\n",
+         "        raise TaskCredentialError(\"the caller's ServiceAccount has no profile identity\")\n"
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the pod of the credential unread, since the pod UID is compared "
+        "on the next line -- the row holds each of the two on its own",
+    ),
+    Mutation(
+        "A3-task-credential-pod-uid-unbound",
+        "agents/platform/scripts/task_credential.py",
+        ("    if not pod_uid or claims.pod_uid != pod_uid:\n"
+         "        raise TaskCredentialError(\"task credential is for another pod UID\")\n"
+         "    if claims.profile != identity.profile:\n",
+         "    if False:\n"
+         "        raise TaskCredentialError(\"task credential is for another pod UID\")\n"
+         "    if claims.profile != identity.profile:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the pod UID of the credential unread, since the pod name is "
+        "compared on the line before -- a later pod can have the same name",
+    ),
+    Mutation(
+        "A3-task-credential-profile-unbound",
+        "agents/platform/scripts/task_credential.py",
+        ("    if claims.profile != identity.profile:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the profile of the credential unread, since the pod is compared "
+        "above -- the profile is what the caller's own identity entry names",
+    ),
+    Mutation(
+        "A3-task-credential-tier-unbound",
+        "agents/platform/scripts/task_credential.py",
+        ("    if claims.tier != identity.tier:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the tier of the credential unread, since the profile is compared "
+        "on the line before -- one profile has a caller for each of its tiers",
+    ),
+    Mutation(
+        "A3-exec-handler-drops-the-confined-command",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            argv, kubeconfig_context = confined.argv, confined.kubeconfig_context\n",
+         "            kubeconfig_context = confined.kubeconfig_context\n"),
+        "test_A3_the_exec_handler_confines_a_profile_call_to_the_target_of_its_credential",
+        "call the confinement, keep its context and run the command as the "
+        "caller sent it, since the call is still there for the row that reads "
+        "the source -- the command that runs is then not the one that the "
+        "confinement gave back",
+    ),
+    Mutation(
         "A3-profile-reports-the-dial",
         "agents/platform/scripts/credential_proxy.py",
         ('    (DIAL_PATH, (CALLER_ROLE_CHAT,)),\n',
@@ -573,6 +657,55 @@ MUTATIONS: list[Mutation] = [
         "test_A3_a_repo_read_credential_reaches_the_version_control_read_verbs_alone",
         "read a repository-read credential as a task on the MCP relay, "
         "since the route gate closes the relay to it anyway",
+    ),
+    Mutation(
+        "A3-namespace-credential-any-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if self.principal.task_namespace is not None and not namespace_credential_permits(self.command, self.path):\n",
+         "        if False:\n"),
+        "test_A3_a_namespace_credential_reaches_the_documentation_relay_alone",
+        "let a credential with a namespace target reach every route, since "
+        "the worker's kubectl goes to the proxy -- until an install sends it "
+        "to /v1/exec, where no rule holds a command to the namespace",
+    ),
+    Mutation(
+        "A3-namespace-target-as-a-cluster-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims.target.namespace is not None:\n",
+         "        if False:\n"),
+        "test_A3_a_namespace_credential_reaches_the_documentation_relay_alone",
+        "drop the namespace branch of admit in a rebase over another target "
+        "shape, since a namespace target names a cluster too and the cluster "
+        "rules already confine it",
+    ),
+    Mutation(
+        "A3-namespace-target-empty-as-a-cluster-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims.target.namespace is not None:\n",
+         "        if claims.target.namespace:\n"),
+        "test_A3_a_namespace_credential_reaches_the_documentation_relay_alone",
+        "test the namespace for truth, the usual way to ask for a string -- "
+        "so a target whose namespace reads as empty is a plain cluster task",
+    ),
+    Mutation(
+        "A3-target-attribute-check-dropped",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if frozenset(field.name for field in dataclass_fields(claims.target)) != TASK_TARGET_ATTRIBUTES:\n",
+         "        if False:\n"),
+        "test_A3_a_namespace_credential_reaches_the_documentation_relay_alone",
+        "drop the check of the target's attributes, since the verifier "
+        "already refuses a key it does not know -- so the next attribute the "
+        "verifier learns is read here as a target without it",
+    ),
+    Mutation(
+        "A3-namespace-allowlist-takes-each-mcp-server",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("POST", re.compile(re.escape(mcp_policy.MCP_RELAY_PREFIX + NAMESPACE_CREDENTIAL_MCP_SERVER))),\n',
+         '    ("POST", re.compile(re.escape(mcp_policy.MCP_RELAY_PREFIX) + "[a-z_]+")),\n'),
+        "test_A3_a_namespace_credential_reaches_the_documentation_relay_alone",
+        "list the MCP relay by its prefix, since the profile table already "
+        "narrows the servers -- and the gke server then answers a task that "
+        "is held to one namespace",
     ),
     Mutation(
         "A3-claims-only-admitted-as-a-task",
@@ -1223,6 +1356,16 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_relay_handler_asks_the_profile_check",
         "drop the handler's call and keep the check itself, so each row that "
         "calls the function stays green while the relay holds a profile to nothing",
+    ),
+    Mutation(
+        "A3-relay-handler-skips-the-answer-redaction",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            reply_body, redacted = redact_reply_body(upstream.body, principal.role if principal else None)\n',
+         '            reply_body, redacted = upstream.body, 0\n'),
+        "test_A3_the_relay_handler_redacts_the_answer_for_a_caller_whose_model_reads_it",
+        "write the upstream's bytes as they came and keep redact_reply_body "
+        "itself, so each row that calls the function stays green while the "
+        "relay's answer goes through no redaction for any role",
     ),
     Mutation(
         "A3-relay-strip-reads-one-letter-case",
@@ -3253,6 +3396,56 @@ Mutation(
         "so its credential goes on to that domain's hosts",
     ),
     Mutation(
+        "C3-billing-group-unchecked",
+        "agents/platform/scripts/billing_catalogue.py",
+        ("        if not isinstance(value, str) or value not in parameter.choices:\n",
+         "        if not isinstance(value, str):\n"),
+        "test_C3_a_billing_query_carries_no_caller_text_into_its_statement",
+        "stop holding a grouping to the query's own list of choices",
+    ),
+    Mutation(
+        "C3-billing-dry-run-statement-type",
+        "agents/platform/scripts/billing_export.py",
+        ("    if query.get(\"statementType\") != STATEMENT_SELECT:\n",
+         "    if False and query.get(\"statementType\") != STATEMENT_SELECT:\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "trust the catalogue's text to be a SELECT rather than BigQuery's "
+        "classification of it",
+    ),
+    Mutation(
+        "C3-billing-dry-run-tables",
+        "agents/platform/scripts/billing_export.py",
+        ("    if not read or not read <= allowed:\n", "    if not read:\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "accept whatever tables the dry run lists, so a view in the setting's "
+        "place reads any table the broker's identity can",
+    ),
+    Mutation(
+        "C3-billing-dry-run-skipped",
+        "agents/platform/scripts/billing_export.py",
+        ("        problem = dry_run_problem(setting, plan, dry.body)\n",
+         "        problem = None\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "send the dry run and ignore what it says",
+    ),
+    Mutation(
+        "C3-billing-results-job-check",
+        "agents/platform/scripts/billing_export.py",
+        ("            refusal = self._job_problem(job_id, call, REQUEST_DEADLINE_S)\n",
+         "            refusal = None\n"),
+        "test_C3_a_billing_results_page_is_read_only_from_a_job_this_install_made",
+        "read the results page without reading the job first, on the ground "
+        "that BigQuery refuses another identity's job anyway",
+    ),
+    Mutation(
+        "C3-billing-results-labels",
+        "agents/platform/scripts/billing_export.py",
+        ("        if not isinstance(labels, Mapping) or labels.get(LABEL_OWNER) != LABEL_OWNER_VALUE or labels.get(LABEL_INSTALL) != install_label(setting):\n",
+         "        if not isinstance(labels, Mapping):\n"),
+        "test_C3_a_billing_results_page_is_read_only_from_a_job_this_install_made",
+        "accept any job the broker's identity can read as a billing query's",
+    ),
+    Mutation(
         "C3-policy-reads-a-file",
         "agents/platform/scripts/command_policy.py",
         ('    for token in argv[1:]:\n        name, _, _ = token.partition("=")\n        if name == "--kuberc":',
@@ -4041,6 +4234,51 @@ Mutation(
         "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
         "let the subject agreement admit every non-final status on a "
         "supervisor subject, not only the dispatcher's hold notice",
+    ),
+    Mutation(
+        "A3-read-script-runs-without-the-claim",
+        "a2a/dispatch/admission.go",
+        ("\t\tif !d.cfg.unattendedFor(prof, tier) || d.jobs == nil || !prof.HasJobTemplate(tier) {\n",
+         "\t\tif d.jobs == nil || !prof.HasJobTemplate(tier) {\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "let a trigger's script run at the read tier in Job mode, so a read "
+        "task runs a script with no child-script claim the verifier compared",
+    ),
+    Mutation(
+        "A3-child-script-copied-unchecked",
+        "a2a/dispatch/admission.go",
+        ("\tif !answer.ChildScriptChecked {\n\t\treturn \"\"\n\t}\n\treturn script\n",
+         "\treturn script\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "copy the child script into the credential whatever the verifier's "
+        "answer, so a verifier from before the claim passes it unchecked",
+    ),
+    Mutation(
+        "A3-child-script-taken-from-params",
+        "a2a/dispatch/admission.go",
+        ("\tif childScript != \"\" {\n\t\tsc, ok := prof.Script(childScript)\n",
+         "\tif childScript == \"\" {\n\t\tchildScript = params[\"script\"]\n\t}\n\tif childScript != \"\" {\n\t\tsc, ok := prof.Script(childScript)\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "take the child script from the request's parameters when the "
+        "authority block names none",
+    ),
+    Mutation(
+        "A3-child-script-cache-skips-the-flag",
+        "a2a/dispatch/admission.go",
+        ("\t\treturn d.withChildScript(adm, childScript, p.answer)\n",
+         "\t\tadm.childScript = childScript\n\t\treturn adm, nil, nil\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "let a cached permit hand on the child script without the "
+        "verifier's flag, so a retry runs a script the verifier never compared",
+    ),
+    Mutation(
+        "A3-child-script-minted-from-the-confirm",
+        "a2a/dispatch/dispatcher.go",
+        ("\t\t\t\tproxy.ChildScript = h.childScript\n",
+         "\t\t\t\tproxy.ChildScript = h.childScript\n\t\t\t\tif h.script != nil {\n\t\t\t\t\tproxy.ChildScript = h.script.Name\n\t\t\t\t}\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "put the confirm's script on the credential in place of the admitted "
+        "child script, so the credential no longer checks the confirm",
     ),
     Mutation(
         "A3-run-claims-a2a-door-listed",

@@ -278,6 +278,7 @@ NUMBER_WORDS = {
             "thirty-two",
             "thirty-three",
             "thirty-four",
+            "thirty-five",
         )
     )
 }

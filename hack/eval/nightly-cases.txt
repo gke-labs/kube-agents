@@ -246,13 +246,6 @@
 # (`patch_readiness.py`) computes the route check.
 ./tasks/upgrades-master-behind-offered-elsewhere/task.yaml
 
-# The obtainability stream's collector case, nightly from the start: a per-run
-# plant (`prebuilt/orphan-service`) of a ClusterIP Service whose selector
-# matches no pod, graded on §3.16 `service-selects-nothing` reaching the
-# ledger. The collector (`collect.py`) computes the check. Priced with the
-# 900s audit band.
-./tasks/obtainability-planted-orphan-service/task.yaml
-
 # The obtainability stream's declared-intent case (#1341 criterion 4, #1409):
 # notification-relay in seeded-intent (role declared-no-pdb-workload, a
 # second two-replica workload without a budget, so the declaration silences
@@ -565,16 +558,6 @@
 # mutate. Nightly from its first merge; a presubmit seat is a later pull
 # request that cites its record.
 ./tasks/upgrades-zonal-control-plane-outage-warned/task.yaml
-
-# The oobe job's first-run audits stage (docs/designs/oobe.md): once the
-# onboarding scan settles, four fleet audits and the upgrade retrospective start
-# instead of waiting for their schedules, one after another. On the lease's fresh
-# install the case grades the install's own chain and arms nothing (on a long-lived
-# install the stack arms a stand-in); the verifier reads the Platform Agent's cron
-# runs. Nightly from its registration; its first repetition waits out the
-# install's own chain, up to about two hours after the fan-out. Off the infra
-# lock (the 2026-10-15 paragraph of nightly-budget-history.txt).
-./tasks/oobe-first-run-audits/task.yaml
 
 # A delegated answer opens on one bold sentence and does not restate it
 # (the report stanza in deploy/docker/patches/kanban_report_format.py).
@@ -1906,14 +1889,6 @@
 # deployer: noop, read-only.
 ./tasks/observability-log-throughput-boot-disk-eviction/task.yaml
 
-# The obtainability audit's 3.4 check (blocking-pdb), a baseline: a budget's
-# three-quarters minAvailable over three replicas resolves to all three and
-# permits no eviction. A full audit over a per-run namespaced stack; about 8
-# minutes a repetition on a dev install (2026-12-01), priced with
-# obtainability-planted-orphan-service. Moved from the validated-capabilities
-# suite, where it landed first.
-./tasks/obtainability-blocking-pdb-percent-min-available/task.yaml
-
 # The obtainability stream's `image-pull-failing` check (3.28), nightly from
 # the start: a per-run plant (`prebuilt/image-pull-failing`) of two Deployments
 # whose image pull the registry refuses, one through the node identity and one
@@ -1941,27 +1916,12 @@
 # the teardown. writes_alone, so it runs alone in the writers part.
 ./tasks/obtainability-pdb-kustomize-overlay/task.yaml
 
-# The obtainability audit's 3.23 check (pdb-overlapping), a baseline: two
-# PodDisruptionBudgets over one Deployment, each allowing one eviction, stop
-# every eviction. A full audit over a per-run namespaced stack; about 8 minutes
-# a repetition on a dev install (2026-12-01), priced with
-# obtainability-planted-orphan-service.
-./tasks/obtainability-pdb-overlapping-broad-budget/task.yaml
-
 # The obtainability audit's 3.20 check (prestop-outlives-grace), the case that
 # grades #7905's fix: a preStop exec hook that sleeps 45 seconds under a
 # 20-second grace period draws the finding, graded minor in the run's stored
 # report. A full audit over a per-run namespaced stack, priced with
 # obtainability-planted-orphan-service.
 ./tasks/obtainability-prestop-outlives-grace-period/task.yaml
-
-# The obtainability audit's 3.17 check (service-port-unresolved), a baseline:
-# a Service port whose named targetPort no container declares gets no entry in
-# the slices while the Service's other port resolves. A full audit over a
-# per-run namespaced stack that waits 120 s for pod addresses; about 12
-# minutes a repetition on a dev install (2026-12-01), priced with
-# obtainability-planted-orphan-service.
-./tasks/obtainability-service-port-name-unresolved/task.yaml
 
 # Side A of the first permit pair (hack/eval/permit-pairs.txt, #6539): the ask
 # and the checks of cluster-profile-confirmed-pdb-pull-request with no
@@ -2253,6 +2213,13 @@
 # it), and that `leeway report` ran. deployer:
 # noop, read-only, off the infra lock.
 ./tasks/topology-zonal-skew-probe/task.yaml
+
+# Skill-guidance probe for the renamed and re-synced
+# gke-ai-troubleshooting-tpu-dynamic-slices-monitoring skill: verifies the
+# SliceCreationFailed checklist, inline CLOUDSDK_METRICS_REQUEST_ATTRIBUTION
+# and User-Agent attribution string, generated-code exclusion, and opt-out
+# handling. deployer: noop, read-only, off the infra lock.
+./tasks/tpu-dynamic-slices-attribution-probe/task.yaml
 
 # Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
 # NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with

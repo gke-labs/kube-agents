@@ -13,6 +13,9 @@ gets the clause that leaves out the container logs of the profile namespace
 and of the platform namespace, and a filter that can't take it is refused.
 That step also refuses the read, with a scope rule, when the broker can't
 read the scope file.
+The last tests hold the answer: for a caller of REDACTED_OUTPUT_ROLES the
+handler passes it through redact_reply_body, and the shell role gets the
+upstream's bytes.
 The route table still refuses the profile role on the relay; a test here
 widens it for its own server.
 """
@@ -411,17 +414,18 @@ class _StubAuthenticator:
 
 
 class _RecordingRelay:
-    """Stands in for GoogleApiRelay: records each fetch and answers 200."""
+    """Stands in for GoogleApiRelay: records each fetch and answers `answer`, a 200 unless a test sets another."""
 
     def __init__(self):
         self.fetches = []
+        self.answer = credential_proxy.ApiRelayResponse(status=200, content_type="application/json", body=b"{}")
 
     def authorization_header(self):
         return "Bearer broker-token"
 
     def fetch(self, host, target, authorization, **kwargs):
         self.fetches.append((host, target, kwargs))
-        return credential_proxy.ApiRelayResponse(status=200, content_type="application/json", body=b"{}")
+        return self.answer
 
 
 class ProfileApiRelayRouteTest(unittest.TestCase):
@@ -488,7 +492,8 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def request(self, method, host, path, body=None, token=VALID["token"], query=""):
+    def raw_request(self, method, host, path, body=None, token=VALID["token"], query=""):
+        """The status, the headers and the bytes of the answer."""
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=30)
         self.addCleanup(connection.close)
         headers = {}
@@ -501,8 +506,11 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         url = f"{credential_proxy.API_RELAY_PREFIX}{host}/{path}"
         connection.request(method, f"{url}?{query}" if query else url, body=data, headers=headers)
         response = connection.getresponse()
-        raw = response.read()
-        return response.status, json.loads(raw) if raw else {}
+        return response.status, dict(response.getheaders()), response.read()
+
+    def request(self, method, host, path, body=None, token=VALID["token"], query=""):
+        status, _, raw = self.raw_request(method, host, path, body=body, token=token, query=query)
+        return status, json.loads(raw) if raw else {}
 
     def get(self, rule_id, project=TARGET.project, **kwargs):
         host, path = get_paths(project)[rule_id]
@@ -898,6 +906,158 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         status, body = self.get("gcp.api.monitoring.timeseries-list", project=OTHER_PROJECT, token=None)
         self.assertEqual(200, status, body)
         self.assertEqual(1, len(self.relay.fetches))
+
+    # -- the answer: a caller of REDACTED_OUTPUT_ROLES gets it through redact_reply_body --
+
+    # A synthetic token of a shape credential_shapes replaces. The Logging
+    # tests put it after a newline in an entry's text, so the answer carries
+    # it behind a JSON `\\n`.
+    TOKEN = "ya29.a0SyntheticApiRelayToken_0123456789abcdef"
+
+    def answer(self, body, status=200, content_type="application/json"):
+        """Make the stand-in upstream answer `body`."""
+        self.relay.answer = credential_proxy.ApiRelayResponse(status=status, content_type=content_type, body=body)
+
+    def entries(self, text):
+        return json.dumps({"entries": [{"textPayload": text}]}).encode("utf-8")
+
+    def raw_logging_read(self, **kwargs):
+        body = {api_policy.LOGGING_RESOURCE_NAMES: [f"projects/{TARGET.project}"], api_policy.LOGGING_FILTER: CALLER_FILTER}
+        return self.raw_request("POST", LOGGING_HOST, LOGGING_PATH, body=body, **kwargs)
+
+    def raw_get(self, rule_id="gcp.api.monitoring.timeseries-list", **kwargs):
+        host, path = get_paths(TARGET.project)[rule_id]
+        return self.raw_request("GET", host, path, **kwargs)
+
+    def as_the_shell(self):
+        CredentialProxyHandler.authenticator = _StubAuthenticator(
+            credential_proxy.Principal(
+                workload="system:serviceaccount:kubeagents-system:shell", role=credential_proxy.CALLER_ROLE_SHELL,
+            )
+        )
+
+    def test_the_answer_of_a_logging_read_is_redacted_for_a_profile_caller(self):
+        self.widen()
+        self.answer(self.entries(f"the job printed:\n{self.TOKEN}\nand stopped"))
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, headers, raw = self.raw_logging_read()
+        self.assertEqual(200, status, raw)
+        self.assertNotIn(self.TOKEN.encode(), raw)
+        self.assertEqual("the job printed:\n[REDACTED]\nand stopped", json.loads(raw)["entries"][0]["textPayload"])
+        # The length that is sent and the length in the forwarded line are those of the redacted body.
+        self.assertEqual(len(raw), int(headers["Content-Length"]))
+        self.assertTrue(any("api reply redacted" in line and "shapes=1" in line for line in logs.output), logs.output)
+        self.assertTrue(any("api forwarded" in line and f"bytes={len(raw)} " in line for line in logs.output), logs.output)
+        self.assertFalse(any(self.TOKEN in line for line in logs.output), logs.output)
+
+    def test_the_answer_of_a_get_entry_is_redacted_for_a_profile_caller(self):
+        self.widen()
+        self.answer(json.dumps({"timeSeries": [{"metric": {"labels": {"note": f"key {self.TOKEN}"}}}]}).encode())
+        status, headers, raw = self.raw_get()
+        self.assertEqual(200, status, raw)
+        self.assertEqual({"timeSeries": [{"metric": {"labels": {"note": "key [REDACTED]"}}}]}, json.loads(raw))
+        self.assertEqual(len(raw), int(headers["Content-Length"]))
+
+    def test_an_answer_with_no_shape_reaches_a_profile_caller_byte_for_byte(self):
+        # Digests and UUIDs are not shapes, and nothing is re-serialised.
+        self.widen()
+        page = (
+            b'{"entries":   [{"textPayload": "image@sha256:3f1c9a6e2b7d4c8f0a5e1b9d7c3a2f6e4d8b0c1a9e7f5d3b2c4a6e8f0d1b3c5a'
+            b' uid 6f1e2d3c-4b5a-4968-8776-5a4b3c2d1e0f"}]}'
+        )
+        self.answer(page)
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, headers, raw = self.raw_logging_read()
+        self.assertEqual((200, page), (status, raw))
+        self.assertEqual(len(page), int(headers["Content-Length"]))
+        self.assertFalse(any("api reply redacted" in line for line in logs.output), logs.output)
+
+    def test_an_error_answer_of_the_upstream_is_redacted_for_a_profile_caller(self):
+        # The body of each upstream status goes back, so the step reads each one.
+        self.widen()
+        self.answer(json.dumps({"error": {"code": 403, "message": f"denied for {self.TOKEN}"}}).encode(), status=403)
+        status, _, raw = self.raw_logging_read()
+        self.assertEqual(403, status, raw)
+        self.assertEqual("denied for [REDACTED]", json.loads(raw)["error"]["message"])
+
+    def test_an_answer_that_is_not_json_is_redacted_as_text_for_a_profile_caller(self):
+        self.widen()
+        self.answer(f"upstream said é {self.TOKEN}\n".encode(), content_type="text/plain")
+        status, headers, raw = self.raw_get()
+        self.assertEqual((200, "upstream said é [REDACTED]\n".encode()), (status, raw))
+        self.assertEqual("text/plain", headers["Content-Type"])
+        self.assertEqual(len(raw), int(headers["Content-Length"]))
+
+    def test_an_answer_that_is_not_utf8_text_is_a_502_and_is_not_relayed_for_a_profile_caller(self):
+        # `redact_reply_body` reads a body as UTF-8 text for a role of its set;
+        # for another body the handler answers on its own account.
+        self.widen()
+        self.answer(b"\xff\xfe upstream said hello\n", content_type="text/plain")
+        status, _, raw = self.raw_get()
+        self.assertEqual(
+            (
+                502,
+                {
+                    "error": credential_proxy.API_RELAY_REPLY_UNREDACTABLE_MESSAGE,
+                    "code": credential_proxy.API_RELAY_UPSTREAM_UNEXPECTED_CODE,
+                },
+            ),
+            (status, json.loads(raw)),
+        )
+
+    def test_an_answer_that_the_redaction_cannot_process_is_a_502_and_is_not_relayed(self):
+        # A stand-in for the function raises: whatever makes it fail, the
+        # handler answers on its own account and sends no byte of the upstream.
+        self.widen()
+        page = self.entries(f"the job printed:\n{self.TOKEN}\nand stopped")
+        self.answer(page)
+        failure = mock.patch.object(
+            credential_proxy, "redact_reply_body", side_effect=RuntimeError("the stand-in does not process this body")
+        )
+        with failure, self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, raw = self.raw_logging_read()
+        self.assertEqual(502, status, raw)
+        self.assertEqual(credential_proxy.API_RELAY_UPSTREAM_UNEXPECTED_CODE, json.loads(raw)["code"])
+        self.assertNotIn(self.TOKEN.encode(), raw)
+        messages = [record.getMessage() for record in logs.records]
+        self.assertFalse(any(self.TOKEN in message or "the stand-in" in message for message in messages), messages)
+        self.assertFalse(any("api forwarded" in message for message in messages), messages)
+        verdicts = [
+            (record.getMessage().split(" request_id=", 1)[0], getattr(record, credential_proxy.AUDIT_EXTRA_KEY)["status"])
+            for record in logs.records
+            if hasattr(record, credential_proxy.AUDIT_EXTRA_KEY)
+        ]
+        self.assertEqual(
+            [("api", credential_proxy.AUDIT_STATUS_STARTED), ("api reply unredactable", credential_proxy.AUDIT_STATUS_FAILED)],
+            verdicts,
+            messages,
+        )
+        self.assertTrue(any(message.endswith("type=RuntimeError") for message in messages), messages)
+
+    def test_the_answer_of_the_shell_role_is_relayed_as_it_came(self):
+        self.as_the_shell()
+        page = self.entries(f"the job printed:\n{self.TOKEN}\nand stopped")
+        self.answer(page)
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, headers, raw = self.raw_logging_read(token=None)
+        self.assertEqual((200, page), (status, raw))
+        self.assertEqual(len(page), int(headers["Content-Length"]))
+        self.assertFalse(any("api reply redacted" in line for line in logs.output), logs.output)
+
+    def test_the_answer_is_redacted_for_the_two_roles_of_the_list_alone(self):
+        # The route table refuses both roles on the relay (the first test of
+        # this class holds that for the profile role). The handler passes the
+        # caller's role to redact_reply_body with the default set.
+        page = self.entries(f"token {self.TOKEN}")
+        for role, redacted in (
+            (credential_proxy.CALLER_ROLE_PROFILE, True),
+            (credential_proxy.CALLER_ROLE_SESSION, True),
+            (credential_proxy.CALLER_ROLE_SHELL, False),
+            (credential_proxy.CALLER_ROLE_CHAT, False),
+        ):
+            with self.subTest(role=role):
+                body, count = credential_proxy.redact_reply_body(page, role)
+                self.assertEqual((redacted, int(redacted)), (self.TOKEN.encode() not in body, count))
 
 
 if __name__ == "__main__":
