@@ -138,7 +138,7 @@ if [ "${entries}" != "${artifact_file}" ] || [ -L "${artifact_file}" ] || [ ! -f
 fi
 
 # One copy, private to this run. Every check below reads the copy, and the copy is what goes into
-# the checkout and into the issue, so the bytes checked are the bytes handed on.
+# the checkout, and its SHA-256 goes into the issue, so the bytes checked are the bytes named.
 candidate="$(mktemp)"
 main_header="$(mktemp)"
 candidate_entries="$(mktemp)"
