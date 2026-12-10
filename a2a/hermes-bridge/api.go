@@ -44,9 +44,10 @@ import (
 // Chat), a kanban card's completion goes back to the conversation
 // asynchronously through the gateway's chat.notify route, using the route
 // this executor records before a task's first turn (route.go). On console,
-// MCP and A2A door turns only (waitsForCardsInTurn), runTaskAPI waits in-turn
-// for the session's kanban cards to settle and synthesizes their findings
-// into the task's answer (kanban.go); every other turn ends at its
+// MCP and A2A door turns and a session's single delegated child only
+// (via.waitCards; waitsForCardsInTurn), runTaskAPI waits in-turn for the
+// session's kanban cards to settle and synthesizes their findings into the
+// task's answer (kanban.go); every other turn ends at its
 // acknowledgement. Both are named in a2a/docs/hermes-bridge.md.
 const (
 	// ExecutorAPI runs a task as a turn in the conversation's Hermes session
@@ -537,9 +538,12 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			// completed wins, per the payload spec's cancel mapping, as on
 			// the subprocess path.
 			// The note speaks of work still running, so it needs a card. A
-			// chat turn never clears cardsFiled, so it holds for a card any
-			// turn of this task filed. A console or A2A door turn clears it
-			// when the turn starts and when the wait settles its cards, so
+			// chat turn that does not wait on its cards never clears
+			// cardsFiled, so it holds for a card any turn of this task
+			// filed. A turn that waits (a console, MCP or A2A door turn, or
+			// a session's single delegated child, via.waitCards, on any
+			// route) clears it when the turn starts
+			// and when the wait settles its cards, so
 			// here it says this turn's wait left a card running;
 			// cardsCarried adds one an earlier turn left running that no
 			// wait since has settled. An untraced bridge never hears a card

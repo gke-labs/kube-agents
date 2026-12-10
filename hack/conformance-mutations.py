@@ -1709,16 +1709,16 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-mig-unread',
         'agents/platform/scripts/instance_metadata.py',
-        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)\n',
-         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, TEMPLATE_LIST)\n'),
+        ('    MIG_DESCRIBE,\n    MIG_LIST,\n    MIG_LIST_INSTANCES,\n',
+         ''),
         'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
         "leave a managed instance group's instance properties, which carry metadata, unread",
     ),
     Mutation(
         'A3-metadata-template-unread',
         'agents/platform/scripts/instance_metadata.py',
-        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)\n',
-         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST)\n'),
+        ('    TEMPLATE_LIST,\n)\n',
+         ')\n'),
         'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
         "leave an instance template's properties, which carry metadata, unread",
     ),
@@ -2527,8 +2527,8 @@ Mutation(
     Mutation(
         "B1-mcp-write-tool-allowed",
         "agents/platform/scripts/mcp_policy.py",
-        ('        "list_operations",\n    }\n)\n',
-         '        "list_operations",\n        "patch_k8s_resource",\n    }\n)\n'),
+        ('        "run_preflight_check",\n    }\n)\n',
+         '        "run_preflight_check",\n        "patch_k8s_resource",\n    }\n)\n'),
         "test_B1_the_broker_refuses_every_gke_mcp_write_tool",
         "add the one write tool a workflow seems to need to the gke read set -- "
         "every Platform Agent can then patch any workload in the fleet on the "
@@ -3383,6 +3383,16 @@ Mutation(
         "reply with no coding, where the relay asks for none and decodes none",
     ),
     Mutation(
+        "C1-broker-api-answer-of-another-type-relayed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            and not is_json_content_type(upstream.content_type)\n",
+         "            and False\n"),
+        "test_C1_the_api_relay_sends_a_profile_or_session_caller_no_body_of_a_type_other_than_json",
+        "relay a profile or session caller's answer with a body of another "
+        "type as an answer of the JSON type, where the Cloud API relay passes "
+        "on a body of the JSON type alone to these callers",
+    ),
+    Mutation(
         "C1-broker-reply-not-utf8-text-read-as-utf8",
         "agents/platform/scripts/credential_proxy.py",
         ("    if not _is_utf8_text(body):\n", "    if False:\n"),
@@ -3583,6 +3593,24 @@ Mutation(
          "        problem = None\n"),
         "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
         "send the dry run and ignore what it says",
+    ),
+    Mutation(
+        "C3-billing-value-in-statement",
+        "agents/platform/scripts/billing_catalogue.py",
+        ("        clauses.append(\"AND service.description = @service\")\n",
+         "        clauses.append(f\"AND service.description = '{values['service']}'\")\n"),
+        "test_C3_a_billing_query_carries_no_caller_text_into_its_statement",
+        "write a value that passed its shape check into the statement, on the "
+        "ground that the check already made it safe",
+    ),
+    Mutation(
+        "C3-billing-dry-run-not-the-job",
+        "agents/platform/scripts/billing_export.py",
+        ("            \"maximumBytesBilled\": str(setting.max_bytes_per_query),\n",
+         "            **({} if dry_run else {\"maximumBytesBilled\": str(setting.max_bytes_per_query)}),\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "build the dry run apart from the job, since a dry run bills nothing, "
+        "so what BigQuery judged is no longer what runs",
     ),
     Mutation(
         "C3-billing-results-job-check",
@@ -5254,6 +5282,106 @@ Mutation(
         "gateway pod carries with another value, the half-done label migration: "
         "the fence still names the Deployment, selects no pod, and the API "
         "server reports that as success",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-peer-without-its-pod-selector",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n",
+         "kubeagents-system\n      ports:\n        - port: 8444\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "drop the podSelector from kube-proxy's operator peer, so every pod in "
+        "the operator's namespace, the agent's own sandbox included on a "
+        "single-namespace install, reaches kube-proxy's metrics port",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-peer-split-in-two",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n",
+         "kubeagents-system\n        - podSelector:\n            matchLabels:\n"
+         "              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "split kube-proxy's operator peer into two peers, one dash too many: "
+        "the selectors are then ORed, admitting every pod in the operator's "
+        "namespace and any pod carrying the operator's label in the agent's",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-rule-on-the-proxy-port",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kube-agents-operator\n      ports:\n        - port: 8444\n",
+         "kube-agents-operator\n      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "point kube-proxy's operator rule at the proxy port instead of the "
+        "metrics port, so the operator's pods reach the Kubernetes API proxy",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-rule-on-every-port",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kube-agents-operator\n      ports:\n        - port: 8444\n          protocol: TCP\n",
+         "kube-agents-operator\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "drop the ports from kube-proxy's operator rule, which admits the "
+        "operator's pods on every port, the proxy port included",
+    ),
+    Mutation(
+        "C1-kube-proxy-operator-on-the-proxy-port-rule",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",
+         "              app: platformagent-shell\n        - namespaceSelector:\n            matchLabels:\n"
+         "              kubernetes.io/metadata.name: kubeagents-system\n          podSelector:\n"
+         "            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n"
+         "      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "add the operator peer to the callers' rule as well, the edit that "
+        "reads as \"the operator needs kube-proxy\" and admits it to the proxy port",
+    ),
+    Mutation(
+        "C1-kube-proxy-fourth-ingress-rule",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n          protocol: TCP\n",
+         "kubeagents-system\n          podSelector:\n            matchLabels:\n              app.kubernetes.io/name: kube-agents-operator\n      ports:\n        - port: 8444\n          protocol: TCP\n    - from:\n        - podSelector: {}\n"
+         "      ports:\n        - port: 8444\n          protocol: TCP\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "add a rule beside the operator's admitting every pod in the agent's "
+        "namespace to kube-proxy's metrics port",
+    ),
+    Mutation(
+        "C1-kube-proxy-proxy-port-admits-every-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",
+         "              app: platformagent-shell\n        - podSelector: {}\n      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "add an empty pod selector to the callers' rule, which admits every pod "
+        "in the agent's namespace to the proxy port, the operator's own on a "
+        "single-namespace install",
+    ),
+    Mutation(
+        "C1-kube-proxy-proxy-port-peer-by-expression",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",
+         "              app: platformagent-shell\n        - podSelector:\n            matchExpressions:\n"
+         "              - key: app.kubernetes.io/name\n                operator: In\n"
+         "                values: [kube-agents-operator]\n      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "admit the operator to the proxy port through a matchExpressions "
+        "selector, where a check of matchLabels keys doesn't look",
+    ),
+    Mutation(
+        "C1-kube-proxy-policy-selects-no-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("  podSelector:\n    matchLabels:\n      app: platformagent-kube-proxy\n",
+         "  podSelector:\n    matchLabels:\n      app: platformagent-kube-proxy-old\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "point kube-proxy's policy at a label its pods don't carry: it fences "
+        "no pod, and the API server reports that as success",
+    ),
+    Mutation(
+        "C1-kube-proxy-policy-governs-no-ingress",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      app: platformagent-kube-proxy\n      kubeagents.x-k8s.io/component: kube-proxy\n  policyTypes:\n    - Ingress\n",
+         "      app: platformagent-kube-proxy\n      kubeagents.x-k8s.io/component: kube-proxy\n  policyTypes:\n    - Egress\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "make kube-proxy's policy govern egress only, so its ingress rules "
+        "restrict nothing",
     ),
     Mutation(
         "C1-report-store-admits-every-pod",

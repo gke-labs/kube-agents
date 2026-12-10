@@ -173,6 +173,12 @@ The profile:
   refuse the `unattended` tier and a parameter with the name `project`, `location` or
   `cluster`. Each of those makes the profile a pin, gives it a cluster target, starts a Job
   task, or gives its tasks a path that row 4 does not see.
+- Proposed: the operator refuses a bound profile that lists a Tier of the mode `unattended`
+  under another name, because the rule of the CRD reads only the tier name. The operator then
+  renders nothing for the profile, and its condition `IdentityReady` gives the reason. The
+  other way: the operator leaves that tier out and renders the other tiers of the profile.
+  This is a line of the build: `resolveOneAgentProfile` in
+  `k8s-operator/internal/controller/agentprofile_identities.go` refuses such a profile.
 - A later field of an AgentProfile does not reach a bound profile on the day it merges. A test
   fails when the type gets a field that is neither on the closed list nor in the rules; a
   design then gives the field a line here. The other way: a list of refused fields only.
@@ -684,7 +690,9 @@ The first three items are the three checks of "Done when" 9.
   between two tasks (row 8). An operator renders the gate and gives a worker no route, so that
   the worker's `kubectl` goes to the broker (row 5). Named so far, as proposals: the rows of the
   table of [The request rule](#the-request-rule) that start with "Proposed" (row 4); the bullet
-  of [What the teams share](#what-the-teams-share) that starts with "Proposed" (row 8).
+  of [What the teams share](#what-the-teams-share) that starts with "Proposed" (row 8); the line
+  of [The profile and the binding](#the-profile-and-the-binding) on a Tier of the mode
+  `unattended` under another name (row 1).
 
 ## Options for the task bound
 
