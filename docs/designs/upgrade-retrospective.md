@@ -452,7 +452,9 @@ Each has one read that decides it and a set of reads that feed it:
   (the window's anchors). A failure there is the check unevaluated with the read in
   `limitations`, and the cluster's gate `pending`.
 - Info alone, no limitation: the server config (the next upgrade) and the storage, webhook and
-  endpoint-slice lists (the risks table); a failure there is a "Reads that failed" line.
+  endpoint-slice lists (the risks table); a failure there is a "Reads that failed" line. The
+  webhook list also counts as failed when it returned a configuration and the readiness module
+  that entry 7 grades it with does not import.
 
 The rules for a failed read follow from the map. A deciding read that ran and failed, in a review
 or in a re-check, puts its checks in `checks_unevaluated[]` with the read, names the read in

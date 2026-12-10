@@ -18,18 +18,22 @@
 #
 # The collector's entry-7 shape, `webhook_shapes` (SHAPE_CHECKS: fail-closed webhooks
 # whose Service has no ready endpoint), files such a webhook even when its rules match
-# no write a node upgrade makes, since the catalogue's before-shape names no rules (a
-# GKE add-on's own configuration excepted, which the add-on manager restores): high for
-# the catalogue's full shape on rules that match a write a node drain or a node join
-# makes (`UPGRADE_PATH_TARGETS` in the fleet-upgrade-verification skill's
-# `upgrade_readiness.py` lists them), and medium short of that. The gate's one
-# rule names `configmaps`, which is not on that list, so it is filed at medium, its
-# evidence ending `its rules match no write a node upgrade makes`: in seeded-b's risks
-# table on a run that reviews the cluster, and as its `kind: risk` guard while the
-# cluster is unchanged. The two failure readings are not expected, since a gate on
-# ConfigMaps stalls no drain. A store whose guards an older collector wrote holds no
-# guard for the gate until a run reviews seeded-b again: its first full run after a
-# reset, a run after an upgrade operation on it, or a `--cluster` run naming it.
+# no write the readiness report blocks on, since the catalogue's before-shape names no
+# rules (a GKE add-on's own configuration excepted, which the add-on manager restores):
+# high for the catalogue's full shape on rules that match a write a node drain or a
+# node join makes (`UPGRADE_PATH_TARGETS` in the fleet-upgrade-verification skill's
+# `upgrade_readiness.py`), a bootstrap RBAC write a new master's start-up reconciles
+# (`CONTROL_PLANE_CLUSTER_WRITES` and `CONTROL_PLANE_KUBE_SYSTEM_WRITES`, matched by
+# `kube_system_write_matches`), or, on a control plane at GKE 1.35 or later, a system
+# CRD write (`system_crd_write_matches`), and medium short of that. The gate's one
+# rule names `configmaps`, which is on none of them, so it is filed at medium, its
+# evidence ending `its rules match no write a node upgrade makes`: in seeded-b's
+# risks table on a run that reviews the cluster, and as its `kind: risk` guard
+# while the cluster is unchanged. The two failure readings are not expected, since
+# a gate on ConfigMaps stalls no drain. A store whose guards an older collector
+# wrote holds no guard for the gate until a run reviews seeded-b again: its first
+# full run after a reset, a run after an upgrade operation on it, or a `--cluster`
+# run naming it.
 #
 # The declared line, the form the design names for the catalogue's scenario cases:
 #

@@ -2547,8 +2547,8 @@
 # plants it: seeded-b's seeded-fail-closed-gate (role readiness-failclosed-webhook),
 # graded on one declared line plus the route check. The collector's webhook shape
 # files a fail-closed webhook whose Service has no ready endpoint even when its rules
-# match no write a node upgrade makes, at medium, as for the gate's one rule on
-# ConfigMaps. deployer: noop; holds the `upgrade-retrospective` stream.
+# match no write the readiness report blocks on, at medium, as for the gate's one
+# rule on ConfigMaps. deployer: noop; holds the `upgrade-retrospective` stream.
 ./tasks/upgrades-retrospective-failclosed-webhook/task.yaml
 
 # The retrospective's gate (#3535): the seeded report's first-upgraded cluster
