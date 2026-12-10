@@ -23,10 +23,13 @@ from another place, or, where the project publishes no text, the file in which
 it states its license. It also fails on:
 
 - an exceptions line for a distribution that carries its own text, or whose
-  installed version is not the line's, or whose file is missing or empty;
+  file is missing or empty;
+- an exceptions line for a version that is not installed, when another version
+  of that distribution is: a line left from a bump;
 - with `--strict`, an exceptions line for a distribution that is not
-  installed. Without it such a line is no fault, so that builds of different
-  images can share one list;
+  installed at any version. Without it such a line is no fault, so that builds
+  of different images can share one list. Two images that install different
+  versions of one distribution cannot share a line for it;
 - a metadata directory with no metadata file, name or version, and a name or
   version that would put its directory outside `<out-dir>`;
 - two copies of one distribution and version whose license files differ.
@@ -230,23 +233,25 @@ def plan(
     planned: dict[str, dict[str, Path]] = {}
     packages = list(packages)
     installed = {(package.name, package.version) for package in packages}
-    # The lines of an installed name that are for a version that is not installed.
-    moved: dict[str, list[str]] = {}
+    # The lines no installed package takes, by name; `reported` holds the ones a package's own fault names.
+    unclaimed: dict[str, list[str]] = {}
     for name, version in sorted(set(exceptions) - installed):
-        moved.setdefault(name, []).append(version)
+        unclaimed.setdefault(name, []).append(version)
+    reported: set[str] = set()
     for package in packages:
         files = package.license_files()
         exception = exceptions.get((package.name, package.version))
         if has_license_text(files):
-            if exception is not None or package.name in moved:
+            if exception is not None:
                 faults.append(f"{package.label} carries its own license text; remove its line from {exceptions_path}")
         elif exception is not None and not is_text(exception.text):
             faults.append(f"{package.label}: the file its exceptions line names is missing or empty: {exception.text}")
         elif exception is not None:
             files[exception.text.name] = exception.text
-        elif package.name in moved:
+        elif package.name in unclaimed:
+            reported.add(package.name)
             faults.append(
-                f"{package.label}: its line in {exceptions_path} is for version {', '.join(moved[package.name])}; "
+                f"{package.label}: its line in {exceptions_path} is for version {', '.join(unclaimed[package.name])}; "
                 "check that the file it names is still right for this version, then move the line"
             )
         else:
@@ -266,9 +271,15 @@ def plan(
             inside = sorted(other for other in kept if other.startswith(relative + PATH_PREFIX_END))
             if inside:
                 faults.append(f"{label}: {relative} is a license file, and also the directory of {inside[0]}")
-    if strict:
-        installed_names = {name for name, _ in installed}
-        for name in sorted({name for name, _ in exceptions} - installed_names):
+    installed_names = {name for name, _ in installed}
+    for name, versions in sorted(unclaimed.items()):
+        if name in reported:
+            continue
+        if name in installed_names:
+            # Another version of the name is installed: the line is left from a bump, whatever --strict says.
+            for version in versions:
+                faults.append(f"{exceptions_path} has a line for {name} at version {version}, which is not installed; remove the line")
+        elif strict:
             faults.append(f"{exceptions_path} has a line for {name}, which is not installed; remove the line")
     if not planned:
         faults.append(f"no package in {searched}")

@@ -146,7 +146,8 @@ class PythonNoticesTest(unittest.TestCase):
             "a line with one field": ("bare==1.0\n", "expected `<name>==<version> <path"),
             "a line with no version": ("bare TEXT\n", "expected `<name>==<version> <path"),
             "two lines for one version": ("bare==1.0 TEXT\nBare==1.0 TEXT\n", "a second line for bare==1.0"),
-            "a line for a version that is gone, beside the right one": ("bare==1.0 TEXT\nhas-one==0.9 TEXT\n", "has-one-1.0 carries its own license text"),
+            "a line left from a bump to a version with text": ("bare==1.0 TEXT\nhas-one==0.9 TEXT\n", "has a line for has-one at version 0.9, which is not installed"),
+            "a line left beside the right one": ("bare==1.0 TEXT\nbare==0.9 TEXT\n", "has a line for bare at version 0.9, which is not installed"),
             "a list that is not there": (None, "the exceptions file is not there"),
         }
         for name, (text, message) in cases.items():
@@ -173,6 +174,11 @@ class PythonNoticesTest(unittest.TestCase):
             "pkg==1.0 ONE\n": "pkg-2.0 (",
             "pkg==1.0 ONE\npkg==3.0 TWO\n": "pkg-2.0: its line in",
         }
+        # The fault of a line names the package that has no line, and no other package.
+        exceptions.write_text("pkg==1.0 ONE\npkg==3.0 TWO\n")
+        stderr = self.run_save("--exceptions", str(exceptions)).stderr
+        self.assertNotIn("carries its own license text", stderr)
+        self.assertNotIn("has a line for pkg", stderr)
         for text, message in cases.items():
             with self.subTest(text):
                 exceptions.write_text(text)
