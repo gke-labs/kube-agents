@@ -1103,6 +1103,9 @@ spec:
     {{- end }}
   {{- end }}
   {{- with .Values.platformAgent.networkPolicy }}
+  {{- if .agentAPIClients }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.networkPolicy.agentAPIClients" "path" (list "networkPolicy") "field" "agentAPIClients") }}
+  {{- end }}
   networkPolicy:
     {{- toYaml . | nindent 4 }}
   {{- end }}

@@ -5256,6 +5256,16 @@ Mutation(
         "while the numbered rule still reads narrow",
     ),
     Mutation(
+        "C1-agent-api-door-port-renamed",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("            - containerPort: 8643\n              name: proxy-api\n",
+         "            - containerPort: 8643\n              name: agent-api\n"),
+        "test_C1_only_the_web_console_reaches_the_agent_api_door_by_default",
+        "rename the door's port, since nothing refers to it by name -- a rule "
+        "admitting the new name then reaches the door while the check still "
+        "looks for the old one",
+    ),
+    Mutation(
         "C1-report-store-range-takes-in-8700",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("      ports:\n        - port: 8700\n          protocol: TCP\n",

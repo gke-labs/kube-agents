@@ -1308,13 +1308,17 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual(len(gateways), 1, "the golden does not render one pod carrying agent-api-auth")
         gateway = gateways[0]
         pod_labels = gateway["spec"]["template"]["metadata"]["labels"]
-        declared = {
-            c["name"]
+        # Every port entry on the door's number or carrying its name: a second
+        # name on 8643 would let a rule admitting that name reach the door unseen.
+        declared = [
+            (c["name"], p.get("name"), p.get("containerPort"))
             for c in h.containers_of(gateway)
             for p in c.get("ports") or []
-            if p.get("containerPort") == port
-        }
-        self.assertEqual(declared, {"agent-api-auth"}, "the agent API port is not agent-api-auth's alone")
+            if p.get("name") == port_name or p.get("containerPort") == port
+        ]
+        self.assertEqual(
+            declared, [("agent-api-auth", port_name, port)], "the agent API port is not agent-api-auth's alone"
+        )
 
         def selects_gateway(policy: dict) -> bool:
             chosen = policy["spec"].get("podSelector") or {}

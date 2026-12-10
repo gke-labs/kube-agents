@@ -699,6 +699,17 @@ class MonitoringRenderTest(unittest.TestCase):
         cr = next(d for d in docs if d.get("kind") == "PlatformAgent")
         self.assertEqual(cr["spec"]["networkPolicy"]["agentAPIClients"], [{"podLabels": {"app": "my-client"}}])
 
+    def test_agent_api_clients_are_guarded_against_an_older_crd(self):
+        # helm upgrade leaves CRDs alone; against one without the field the API
+        # server prunes the entries and the operator narrows the door without
+        # them. `lookup` is empty under helm template, so pin the guard as text.
+        cr = (_CHART / "templates" / "platform-agent-cr.yaml").read_text(encoding="utf-8")
+        self.assertIn(
+            '{{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.networkPolicy.agentAPIClients" '
+            '"path" (list "networkPolicy") "field" "agentAPIClients") }}',
+            cr,
+        )
+
     def test_an_agent_api_client_without_labels_fails_the_render(self):
         # Rendered, any of these is an empty pod selector: every pod in the
         # namespace admitted to the agent API.

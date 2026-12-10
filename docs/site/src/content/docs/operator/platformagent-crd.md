@@ -1684,10 +1684,12 @@ Configures the operator-generated egress `NetworkPolicy`.
   the web console, that may connect to the agent API on port `8643`. Each entry's `podLabels` (1 to 8
   labels) must all match. The generated gateway policy admits `8643` from pods labelled
   `app.kubernetes.io/name: web-console` and from these entries, and from no other pod; the API key is
-  still required on every request. A port-forward, `kubectl exec` or a loopback caller in the
-  gateway pod does not cross the policy and needs no entry. An entry with a label the API server
-  would refuse is dropped and logged, so it never blocks the rest of the policy. Like the rest of this block, it limits
-  nothing on a cluster that does not enforce NetworkPolicy.
+  still required on every request.
+
+  A port-forward, `kubectl exec` or a loopback caller in the gateway pod does not cross the policy and
+  needs no entry. An entry with a label the API server would refuse is dropped and logged, so it never
+  blocks the rest of the policy. Like the rest of this block, it limits nothing on a cluster that does
+  not enforce NetworkPolicy.
 
 Annotations (`kubeagents.x-k8s.io/dns-cluster-ip` and `kubeagents.x-k8s.io/metadata-daemon-ip`) remain
 available as escape hatches and take precedence over `spec.networkPolicy`.
