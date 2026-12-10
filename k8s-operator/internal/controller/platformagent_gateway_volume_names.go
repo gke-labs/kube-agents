@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -45,10 +46,9 @@ import (
 // (scheduleDestinationsMounted). Each is reserved only when the render emits
 // it; a CR volume under either name on another agent collides with nothing.
 //
-// spec.deployment.storages is not covered here: each storage renders a volume
-// named <name>-vol, and in StatefulSet mode a RWO one becomes a claim template
-// the StatefulSet controller substitutes for a same-named pod volume rather
-// than refusing. That is #9045.
+// spec.deployment.storages is covered by StorageDropped below (#9045): each
+// storage renders a volume named <name>-vol, which can land on one of these
+// names too.
 //
 // TestEveryGatewayVolumeNameIsReserved renders the pod and fails on an
 // operator volume none of these, ReservedVolumeNames, or the CA name covers.
@@ -143,4 +143,58 @@ func gatewayStripCredentialMounts(containers []corev1.Container, sidecars bool) 
 // platform-agent and dashboard containers: neither is the declared bridge.
 func gatewayStripCredentialVolumeMounts(mounts []corev1.VolumeMount) []corev1.VolumeMount {
 	return stripMatching(mounts, func(m corev1.VolumeMount) bool { return GatewayVolumeMountRefused(m.Name, false) })
+}
+
+// storageVolumeNameSuffix is what a storage's name gets to name its pod volume
+// (buildCustomStorageVolumes, buildCustomStorageVolumeMounts and, in
+// StatefulSet mode, buildRWOVolumeClaimTemplates).
+const storageVolumeNameSuffix = "-vol"
+
+// StorageVolumeName is the agent Pod volume a storage renders as.
+func StorageVolumeName(storageName string) string { return storageName + storageVolumeNameSuffix }
+
+// StorageVolumeNameCollides reports whether a storage's volume lands on a
+// volume the operator renders into the agent Pod: platform-agent-data,
+// -config, -managed, -scope and -resolved-scope do today. Two volumes of one
+// name are a Deployment the API server refuses, so every reconcile of the CR
+// fails (#9045).
+func StorageVolumeNameCollides(agent *agentv1alpha1.PlatformAgent, storageName string) bool {
+	return GatewayVolumeNameReserved(agent, StorageVolumeName(storageName))
+}
+
+// StorageVolumeNameInvalid reports whether a storage's volume name is not one
+// the API server takes: a volume name is a DNS-1123 label (lowercase letters,
+// digits and '-', starting and ending with a letter or digit, at most 63
+// characters), so a storage name over 59 characters, or one with a '.' or an
+// upper-case letter, gives a refused Deployment the same way (#9045).
+func StorageVolumeNameInvalid(storageName string) bool {
+	return len(validation.IsDNS1123Label(StorageVolumeName(storageName))) > 0
+}
+
+// StorageDropped reports whether the render leaves a storage out of the agent
+// Pod: its volume, its mount, its claim template and its claim. The webhook
+// refuses such a storage; this holds where the webhook did not run. No
+// ratchet: a stored storage under such a name gave a Deployment the API server
+// refused (the StatefulSet path, where it would not have been, is unreachable
+// while supportedGatewayReplicas is 1), so it never applied.
+func StorageDropped(agent *agentv1alpha1.PlatformAgent, storageName string) bool {
+	return StorageVolumeNameCollides(agent, storageName) || StorageVolumeNameInvalid(storageName)
+}
+
+// renderedStorages is spec.deployment.storages without the ones the render
+// leaves out, in order: those StorageDropped names and those whose claim is a
+// managed claim (managedClaimStorage). Every storage builder reads it rather
+// than the spec, so a dropped storage gets no volume, no mount, no claim and
+// no claim template.
+func renderedStorages(agent *agentv1alpha1.PlatformAgent) []agentv1alpha1.StorageSpec {
+	if agent.Spec.Deployment == nil {
+		return nil
+	}
+	var kept []agentv1alpha1.StorageSpec
+	for _, st := range agent.Spec.Deployment.Storages {
+		if !StorageDropped(agent, st.Name) && !managedClaimStorage(agent, st) {
+			kept = append(kept, st)
+		}
+	}
+	return kept
 }

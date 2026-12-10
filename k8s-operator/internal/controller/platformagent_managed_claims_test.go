@@ -310,3 +310,67 @@ func TestEveryClaimBuilderIsCoveredByTheManagedClaimTest(t *testing.T) {
 		}
 	}
 }
+
+// One kept-storage list serves both drops: a storage naming a managed claim
+// and one StorageDropped names are both left out of every builder, a storage
+// both are reported under both, and ManagedClaimEntryDropped ranks above
+// StorageEntryDropped.
+func TestTheRenderedStoragesDropForEitherReason(t *testing.T) {
+	agent := a2aTestAgent()
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{Storages: []agentv1alpha1.StorageSpec{
+		{Name: "cache", MountPath: "/s/cache"},
+		{Name: "data-other-shell-0", MountPath: "/s/managed"},
+		{Name: "my.cache", MountPath: "/s/invalid"},
+		{Name: "x-bus-stage-Both", MountPath: "/s/both"},
+	}}
+	pod := renderGatewayPod(agent)
+	var vols []string
+	for _, v := range pod.Volumes {
+		if strings.HasSuffix(v.Name, storageVolumeNameSuffix) && v.Name != platformAgentDataVolumeName && v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName != agent.Name+"-data" && v.PersistentVolumeClaim.ClaimName != agentv1alpha1.SystemMetadataClaimName {
+			vols = append(vols, v.Name)
+		}
+	}
+	if want := []string{"cache-vol"}; !slices.Equal(vols, want) {
+		t.Errorf("storage volumes = %v, want %v", vols, want)
+	}
+	agentContainer := gatewayTestContainer(pod.Containers, a2aAgentContainerName)
+	if agentContainer == nil {
+		t.Fatal("the platform-agent container is not in the pod")
+	}
+	for _, m := range agentContainer.VolumeMounts {
+		if strings.HasPrefix(m.MountPath, "/s/") && m.MountPath != "/s/cache" {
+			t.Errorf("platform-agent still mounts a dropped storage at %s", m.MountPath)
+		}
+	}
+	pvcs, err := buildCustomPVCs(agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims []string
+	for _, p := range pvcs {
+		claims = append(claims, p.Name)
+	}
+	if want := []string{"cache"}; !slices.Equal(claims, want) {
+		t.Errorf("claims = %v, want %v", claims, want)
+	}
+
+	if r := volumesDroppedReason(agent); r != managedClaimDroppedReason {
+		t.Errorf("reason = %q, want %q", r, managedClaimDroppedReason)
+	}
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete)
+	for _, e := range []string{
+		`spec.deployment.storages[1] "data-other-shell-0" (claim "data-other-shell-0")`,
+		`spec.deployment.storages[3] "x-bus-stage-Both" (claim "x-bus-stage-Both")`,
+		`spec.deployment.storages[2] "my.cache" (volume "my.cache-vol" is not a valid volume name)`,
+		`spec.deployment.storages[3] "x-bus-stage-Both" (volume "x-bus-stage-Both-vol" is not a valid volume name)`,
+	} {
+		if !strings.Contains(msg, e) {
+			t.Errorf("message does not name %s: %q", e, msg)
+		}
+	}
+
+	agent.Spec.Deployment.Storages = []agentv1alpha1.StorageSpec{{Name: "my.cache", MountPath: "/s/invalid"}}
+	if r := volumesDroppedReason(agent); r != storageDroppedReason {
+		t.Errorf("with only a refused storage, reason = %q, want %q", r, storageDroppedReason)
+	}
+}

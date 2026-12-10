@@ -32,18 +32,6 @@ func managedClaimStorage(agent *agentv1alpha1.PlatformAgent, st agentv1alpha1.St
 	return agentv1alpha1.ManagedClaimName(agent.Name, st.Name)
 }
 
-// renderedStorages is spec.deployment.storages without the storages the render
-// leaves out. Every storage builder reads it, so a dropped storage gets no
-// volume, no mount, no claim and no claim template.
-func renderedStorages(agent *agentv1alpha1.PlatformAgent) []agentv1alpha1.StorageSpec {
-	if agent.Spec.Deployment == nil {
-		return nil
-	}
-	return stripMatching(agent.Spec.Deployment.Storages, func(st agentv1alpha1.StorageSpec) bool {
-		return managedClaimStorage(agent, st)
-	})
-}
-
 // managedClaimVolumeNames is the set of pod volume names the render leaves
 // out for naming a managed claim: each such volume on either list, and the
 // volume of each such storage. The CR's mounts naming one go with it, or the
@@ -68,7 +56,7 @@ func managedClaimVolumeNames(agent *agentv1alpha1.PlatformAgent) map[string]bool
 	}
 	for _, st := range agent.Spec.Deployment.Storages {
 		if managedClaimStorage(agent, st) {
-			add(st.Name + "-vol")
+			add(StorageVolumeName(st.Name))
 		}
 	}
 	return names

@@ -9,13 +9,28 @@
 # uv, and the build takes the packages of this file out of it, so a line can
 # name a release that is a few days old.
 #
-# A line raises a package that Hermes' venv holds. The build fails on a name
-# the venv does not hold, on a line whose version Hermes already ships or has
-# passed (drop the line; a Hermes bump is when that happens), and when the
-# install moves a package that has no line here. That last rule is why yarl
-# has a line: aiohttp 3.14.5 needs a newer yarl than Hermes ships, and without
-# the line the build would take whichever yarl is newest that day. typing-extensions
-# has a line for the same reason: anyio 4.16.0 needs 4.16.0 or later.
+# A line raises a package that Hermes' venv holds. The build fails on a line
+# whose version Hermes already ships or has passed (drop the line; a Hermes
+# bump is when that happens), and when the install moves a package that has no
+# line here. That last rule is why yarl has a line: aiohttp 3.14.5 needs a
+# newer yarl than Hermes ships, and without the line the build would take
+# whichever yarl is newest that day. typing-extensions has a line for the same
+# reason: anyio 4.16.0 needs 4.16.0 or later.
+#
+# A line can also name a package the venv does not hold, when a raised package
+# adds it as a dependency. The build does not install such a line by name, and
+# fails if no raised package brought it. opentelemetry-exporter-http-transport
+# and opentelemetry-exporter-otlp-common are these: the OTLP exporter needs
+# both from 1.45.0.
+#
+# The OpenTelemetry packages move together, because each pins the others
+# exactly. They are held below 1.46 (0.67b0 for the three on that scheme).
+# 1.46.0 removes the trace_id and span_id arguments of LogRecord, which Hermes'
+# gateway-health export passes (agent/monitoring/gateway_health_export.py), and
+# LoggingHandler, which the hermes_otel plugin imports for capture_logs. The
+# hold goes when the Hermes pin and HERMES_OTEL_REF use opentelemetry.logs;
+# remove the ignore entries in .github/dependabot.yml with it, except the
+# opentelemetry-api one, which the admin console also needs (see there).
 #
 # Hermes pins certifi, pillow and pyjwt exactly in its core requirements, and
 # aiohttp, brotlicffi, httpx2, mcp and pyasn1 in its extras, so `uv pip check`
@@ -36,6 +51,14 @@ mcp==2.3.0
 mcp-types==2.3.0
 multidict==7.2.1
 oauthlib==4.0.1
+opentelemetry-api==1.45.3
+opentelemetry-exporter-http-transport==0.66b3
+opentelemetry-exporter-otlp-common==0.66b3
+opentelemetry-exporter-otlp-proto-common==1.45.3
+opentelemetry-exporter-otlp-proto-http==1.45.3
+opentelemetry-proto==1.45.3
+opentelemetry-sdk==1.45.3
+opentelemetry-semantic-conventions==0.66b3
 pillow==13.0.0
 pyasn1==0.6.5
 pyjwt==2.15.1

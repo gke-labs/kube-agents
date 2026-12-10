@@ -299,7 +299,16 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 			allErrs = append(allErrs, validateForgeCredentialSource(vol, platformAgent.Spec.Integration, depPath.Child("sidecarVolumes").Index(i))...)
 		}
 
-		// 2db. A volume source may not name a claim the operator or the chart
+		// 2db. Storages: each renders a volume named <name>-vol into the agent
+		// Pod, which can land on an operator volume's name or not be a valid
+		// volume name at all; either is a Deployment the API server refuses
+		// (#9045). The render leaves such a storage out as well. No ratchet: a
+		// stored one never applied.
+		for i, st := range platformAgent.Spec.Deployment.Storages {
+			allErrs = append(allErrs, validateStorageVolumeName(platformAgent, st.Name, depPath.Child("storages").Index(i).Child("name"))...)
+		}
+
+		// 2dc. A volume source may not name a claim the operator or the chart
 		// manages for another component: a persistentVolumeClaim volume on
 		// either list, or a storage, whose claim is its name. One the stored
 		// object already had is admitted with a warning, since it may have
@@ -720,6 +729,28 @@ func validateReservedVolumeName(agent *agentv1alpha1.PlatformAgent, name string,
 		path, fmt.Sprintf("volume name %q is reserved by the operator", name),
 	)}
 }
+
+// validateStorageVolumeName refuses a storage whose volume,
+// controller.StorageVolumeName, is an operator volume of the agent Pod or not
+// a valid volume name. See controller.StorageDropped.
+func validateStorageVolumeName(agent *agentv1alpha1.PlatformAgent, name string, path *field.Path) field.ErrorList {
+	volume := controller.StorageVolumeName(name)
+	switch {
+	case controller.StorageVolumeNameInvalid(name):
+		return field.ErrorList{field.Invalid(path, name, fmt.Sprintf(storageVolumeNameInvalidFmt, volume))}
+	case controller.StorageVolumeNameCollides(agent, name):
+		return field.ErrorList{field.Forbidden(path, fmt.Sprintf(storageVolumeNameReservedFmt, volume))}
+	}
+	return nil
+}
+
+// The two refusals validateStorageVolumeName gives.
+const (
+	storageVolumeNameReservedFmt = "this storage renders the volume %q, a name the operator renders into the agent Pod; " +
+		"two volumes of one name are refused, so rename the storage"
+	storageVolumeNameInvalidFmt = "this storage renders the volume %q, which is not a valid volume name: lowercase " +
+		"letters, digits and '-', starting with a letter or digit, at most 63 characters, so a storage name of at most 59"
+)
 
 // reservedCAMountPathFmt is the refusal for a user mount at the bus CA
 // bundle's path, on extraVolumeMounts or storages.
