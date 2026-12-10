@@ -2682,3 +2682,324 @@ console.log(JSON.stringify({
 		t.Errorf("renderAlertsEmptyStateHtml output checks = %s, want %s", got, want)
 	}
 }
+
+func TestPageResponsiveLayoutAdaptsToViewportAndTouch(t *testing.T) {
+	page := pageSource(t)
+
+	for _, want := range []string{
+		`viewport-fit=cover`,
+		`height: 100dvh;`,
+		`@media (hover: none), (pointer: coarse)`,
+		`@media (max-width: 1023px)`,
+		`@media (max-width: 767px)`,
+		`@media (max-height: 500px) and (max-width: 1023px)`,
+		`id="btn-nav-toggle"`,
+		`id="btn-rail-close"`,
+		`id="rail-backdrop"`,
+		`id="side-backdrop"`,
+		`id="mobile-agent-badge"`,
+		`id="btn-mobile-tools"`,
+		`class="side-repos-head"`,
+		`class="quick-repo-row"`,
+		`class="repo-fields-grid"`,
+		`class="custom-repo-fields"`,
+		`class="add-pr-fields"`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("index.html is missing responsive layout marker %q", want)
+		}
+	}
+
+	leadingBlock := cssBlock(t, page, ".topbar-leading")
+	if !strings.Contains(leadingBlock, "min-width: 140px;") {
+		t.Errorf(".topbar-leading must preserve desktop min-width: 140px to prevent topbar overlap:\n%s", leadingBlock)
+	}
+
+	tabletBlock := pageSnippet(t, "@media (max-width: 1023px) {", "@media (max-width: 767px) {")
+	for _, want := range []string{
+		"grid-template-columns: minmax(0, 1fr);",
+		"min-width: 0;",
+		"max-width: 100%;",
+		"visibility: hidden;",
+		"pointer-events: none;",
+		"transform: translateX(-100%);",
+		"body.nav-open .rail",
+		"visibility: visible;",
+		"pointer-events: auto;",
+		"body.mobile-tools-open .header-actions",
+		"position: static;",
+		"env(safe-area-inset-left)",
+		"env(safe-area-inset-right)",
+		"env(safe-area-inset-bottom)",
+		"body.side-open .side-backdrop",
+	} {
+		if !strings.Contains(tabletBlock, want) {
+			t.Errorf("tablet/mobile media block is missing %q", want)
+		}
+	}
+
+	phoneBlock := pageSnippet(t, "@media (max-width: 767px) {", "@media (max-height: 500px)")
+	for _, want := range []string{
+		"font-size: 16px !important;",
+		".repo-fields-grid,",
+		".custom-repo-fields,",
+		".add-pr-fields",
+	} {
+		if !strings.Contains(phoneBlock, want) {
+			t.Errorf("phone media block is missing %q", want)
+		}
+	}
+
+	script := pageJS(t,
+		"MOBILE_BREAKPOINT_PX",
+		"TABLET_BREAKPOINT_PX",
+		"DEFAULT_VIEWPORT_WIDTH_PX",
+		"DESKTOP_PROMPT_PLACEHOLDER",
+		"MOBILE_PROMPT_PLACEHOLDER",
+		"DESKTOP_SIDE_PLACEHOLDER",
+		"MOBILE_SIDE_PLACEHOLDER",
+		"agentBadgeState",
+		"getViewportMode",
+		"closeSideForNarrowViewport",
+		"setNavOpen",
+		"setMobileToolsOpen",
+		"syncNavUnreadDot",
+		"renderAgentBadge",
+		"applyResponsiveLayout",
+		"checkStatus",
+		"openSide",
+		"closeSide",
+		"selectChannel",
+		"selectThread",
+		"submitMessage",
+		"useSkillInChat",
+		"openFeedback",
+	) + `
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...cs) => cs.forEach((c) => s.add(c)),
+    remove: (...cs) => cs.forEach((c) => s.delete(c)),
+    contains: (c) => s.has(c),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (s.has(c)) { s.delete(c); return false; }
+        s.add(c); return true;
+      }
+      if (force) s.add(c); else s.delete(c);
+      return Boolean(force);
+    },
+  };
+}
+function makeEl() {
+  const attrs = {};
+  return {
+    className: "",
+    title: "",
+    innerText: "",
+    placeholder: "",
+    value: "",
+    hidden: false,
+    dataset: {},
+    classList: makeClassList(),
+    focus: () => {},
+    setAttribute: (k, v) => { attrs[k] = String(v); },
+    getAttribute: (k) => attrs[k],
+  };
+}
+const els = {};
+const $ = (id) => (els[id] ||= makeEl());
+const CHANNEL_NAMES = ["alerts", "scheduled"];
+const channelPosts = { alerts: [], scheduled: [] };
+let channelUnread = { alerts: 0, scheduled: 2 };
+let threads = [{ id: "t1", title: "Thread 1", started: false, unread: false, unreadFrom: 0 }];
+let view = "alerts";
+let activeId = "t1";
+let switchToken = 0;
+let paneToken = 0;
+let feedNew = new Set();
+let feedIds = new Set();
+let feedbackKind = "bug";
+let assistUndo = null;
+let lastRelease = { running: "0.54.0" };
+const VIEW_KEY = "view";
+const ACTIVE_KEY = "active";
+const pane = { mode: null, id: "", latestId: null, lastMsgId: 0 };
+const pending = { side: null };
+const inflight = {};
+const notices = {};
+const bodyClassList = makeClassList();
+const docEl = { clientWidth: 390 };
+global.document = { documentElement: docEl, body: { classList: bodyClassList }, hidden: false };
+global.sessionStorage = { setItem: () => {} };
+global.window = { innerWidth: 390 };
+
+// Stubs for surrounding app helpers not under test here.
+const showView = () => {};
+const postUnread = () => false;
+const recountChannels = () => {};
+const renderFeed = () => {};
+const threadsChanged = () => {};
+const refreshSkillsBars = () => {};
+const renderSideRepos = () => {};
+const findThread = (id) => threads.find((t) => t.id === id) || null;
+const saveThreads = () => {};
+const showIntro = () => {};
+const clearStream = () => {};
+const appendMessage = () => {};
+const showPending = () => {};
+const startInflight = () => ({});
+const nowSeconds = () => 1000;
+const threadTitle = (t) => t;
+const isThreadBusy = () => false;
+const handleSlashCommand = () => false;
+const onScreen = () => true;
+const removePending = () => {};
+const playChime = () => {};
+const deliver = () => {};
+const settleAfterReply = async () => {};
+const fetchInsights = () => {};
+const runTurn = async () => ({ reply: "ok" });
+const closeSkillModal = () => {};
+const updateComposer = () => {};
+const updateSideComposer = () => {};
+const newChat = () => { view = "thread"; };
+const isFeedbackKind = () => true;
+const setAssistBusy = () => {};
+const renderAssistLabels = () => {};
+const renderFeedbackPreview = () => {};
+const fetchEnvironment = async () => ({});
+const fetchRelease = async () => ({});
+const fetchLatestUsageReport = async () => ({});
+const readBody = async (r) => r.json();
+
+let mockStatusResp = null;
+global.fetch = async () => {
+  if (mockStatusResp instanceof Error) throw mockStatusResp;
+  return { ok: true, status: 200, json: async () => mockStatusResp };
+};
+
+(async () => {
+  // 1. Exact breakpoint boundaries.
+  const boundaries = {};
+  for (const w of [390, 767, 768, 1023, 1024, 1440]) {
+    window.innerWidth = w;
+    docEl.clientWidth = w;
+    boundaries[w] = getViewportMode();
+  }
+
+  // 2. Phone layout, badge states via checkStatus, mutual exclusion & export-menu reset.
+  window.innerWidth = 390;
+  docEl.clientWidth = 390;
+  applyResponsiveLayout();
+  const phonePromptShort = $("prompt-input").placeholder === MOBILE_PROMPT_PLACEHOLDER;
+  const phoneSideShort = $("side-input").placeholder === MOBILE_SIDE_PLACEHOLDER;
+
+  mockStatusResp = { agent: { healthy: true, detail: "HTTP 200" } };
+  await checkStatus();
+  const reachableBadge = { cls: $("mobile-agent-badge").className, text: $("mobile-agent-status-text").innerText, desktop: $("agent-status-text").innerText };
+
+  mockStatusResp = { agent: { healthy: false, detail: "503" } };
+  await checkStatus();
+  const unreachableBadge = { cls: $("mobile-agent-badge").className, text: $("mobile-agent-status-text").innerText };
+
+  mockStatusResp = new Error("network down");
+  await checkStatus();
+  const errorBadge = { cls: $("mobile-agent-badge").className, text: $("mobile-agent-status-text").innerText };
+
+  setNavOpen(true);
+  const navOpened = bodyClassList.contains("nav-open") && $("btn-nav-toggle").getAttribute("aria-expanded") === "true";
+  setMobileToolsOpen(true);
+  $("export-menu").hidden = false;
+  const toolsExclusive = bodyClassList.contains("mobile-tools-open") && !bodyClassList.contains("nav-open");
+  setMobileToolsOpen(false);
+  const exportHiddenOnClose = $("export-menu").hidden === true;
+
+  // 3. Unread dot for off-screen channel and unread thread.
+  syncNavUnreadDot();
+  const unreadOffscreenChannel = $("btn-nav-toggle").classList.contains("has-unread");
+  channelUnread = { alerts: 3, scheduled: 0 };
+  syncNavUnreadDot();
+  const ignoresActiveChannelUnread = !$("btn-nav-toggle").classList.contains("has-unread");
+  threads[0].unread = true;
+  syncNavUnreadDot();
+  const unreadThreadLightsDot = $("btn-nav-toggle").classList.contains("has-unread");
+  threads[0].unread = false;
+
+  // 4. Integration hooks: openSide/closeSide, selectChannel, selectThread, submitMessage, useSkillInChat, openFeedback.
+  setNavOpen(true);
+  openSide("skills");
+  const openSideState = bodyClassList.contains("side-open") && !bodyClassList.contains("nav-open") && pane.mode === "skills";
+  selectChannel("scheduled");
+  const selectChannelClosedSide = pane.mode === null && !bodyClassList.contains("side-open");
+
+  openSide("roster");
+  await selectThread("t1");
+  const selectThreadClosedSide = pane.mode === null && !bodyClassList.contains("side-open");
+
+  openSide("about");
+  view = "thread";
+  useSkillInChat("gke-audit");
+  const useSkillClosedSide = pane.mode === null && !bodyClassList.contains("side-open");
+
+  openSide("repos");
+  await submitMessage("check cluster");
+  const submitMessageClosedSide = pane.mode === null && !bodyClassList.contains("side-open");
+
+  setMobileToolsOpen(true);
+  openFeedback("bug", "test");
+  const feedbackClosedTools = !bodyClassList.contains("mobile-tools-open");
+
+  // 5. Tablet keeps full status text & desktop placeholder; desktop clears overlays & keeps side pane open on navigation.
+  window.innerWidth = 768;
+  docEl.clientWidth = 768;
+  mockStatusResp = { agent: { healthy: true, detail: "ok" } };
+  await checkStatus();
+  applyResponsiveLayout();
+  const tabletBadgeFull = $("mobile-agent-status-text").innerText === "Agent reachable";
+  const tabletPromptFull = $("prompt-input").placeholder === DESKTOP_PROMPT_PLACEHOLDER;
+
+  setMobileToolsOpen(true);
+  $("export-menu").hidden = false;
+  window.innerWidth = 1440;
+  docEl.clientWidth = 1440;
+  applyResponsiveLayout();
+  const desktopClearedOverlays = !bodyClassList.contains("nav-open") && !bodyClassList.contains("mobile-tools-open") && $("export-menu").hidden === true;
+  setNavOpen(true);
+  const desktopBlocksDrawer = !bodyClassList.contains("nav-open");
+  openSide("skills");
+  selectChannel("alerts");
+  const desktopKeepsSideOpen = pane.mode === "skills";
+
+  console.log(JSON.stringify({
+    boundaries,
+    phonePromptShort,
+    phoneSideShort,
+    reachableOK: reachableBadge.cls.includes("badge-green") && reachableBadge.text === "Reachable" && reachableBadge.desktop === "Agent reachable",
+    unreachableOK: unreachableBadge.cls.includes("badge-amber") && unreachableBadge.text === "Offline",
+    errorOK: errorBadge.cls.includes("badge-red") && errorBadge.text === "Offline",
+    navOpened,
+    toolsExclusive,
+    exportHiddenOnClose,
+    unreadOffscreenChannel,
+    ignoresActiveChannelUnread,
+    unreadThreadLightsDot,
+    openSideState,
+    selectChannelClosedSide,
+    selectThreadClosedSide,
+    useSkillClosedSide,
+    submitMessageClosedSide,
+    feedbackClosedTools,
+    tabletBadgeFull,
+    tabletPromptFull,
+    desktopClearedOverlays,
+    desktopBlocksDrawer,
+    desktopKeepsSideOpen,
+  }));
+})();
+`
+	want := `{"boundaries":{"390":"mobile","767":"mobile","768":"tablet","1023":"tablet","1024":"desktop","1440":"desktop"},"phonePromptShort":true,"phoneSideShort":true,"reachableOK":true,"unreachableOK":true,"errorOK":true,"navOpened":true,"toolsExclusive":true,"exportHiddenOnClose":true,"unreadOffscreenChannel":true,"ignoresActiveChannelUnread":true,"unreadThreadLightsDot":true,"openSideState":true,"selectChannelClosedSide":true,"selectThreadClosedSide":true,"useSkillClosedSide":true,"submitMessageClosedSide":true,"feedbackClosedTools":true,"tabletBadgeFull":true,"tabletPromptFull":true,"desktopClearedOverlays":true,"desktopBlocksDrawer":true,"desktopKeepsSideOpen":true}`
+	if got := runPageJS(t, script); got != want {
+		t.Errorf("responsive layout JS checks = %s, want %s", got, want)
+	}
+}
