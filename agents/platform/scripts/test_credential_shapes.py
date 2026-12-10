@@ -638,11 +638,14 @@ class WrappedTokenTest(unittest.TestCase):
     def test_a_cut_anywhere_in_a_token_wrapped_across_three_lines_leaves_no_fragment(self) -> None:
         import credential_proxy
 
-        text = f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST}"
-        for cut in range(text.index("\n"), len(text) + 1):
-            with self.subTest(cut=cut):
-                out, _ = credential_proxy.redact_tool_output(text[:cut] + "\n[cut]", cut_at=cut)
-                self.assertEqual("v: ", out.replace(cs.REDACTED, "").replace("[cut]", "").replace("\n", ""))
+        # With and without blanks after the first line's joiner (#9003).
+        for blanks in ("", " \t"):
+            text = f"v: {WRAPPED_HEAD}{blanks}\nMID-\n{WRAPPED_REST}"
+            for cut in range(text.index("\n"), len(text) + 1):
+                with self.subTest(blanks=repr(blanks), cut=cut):
+                    out, _ = credential_proxy.redact_tool_output(text[:cut] + "\n[cut]", cut_at=cut)
+                    kept = out.replace(cs.REDACTED, "").replace("[cut]", "").replace("\n", "")
+                    self.assertEqual("v: ", kept.replace(blanks, "") if blanks else kept)
 
     def test_a_cut_inside_a_short_heads_rest_leaves_no_fragment(self) -> None:
         # Each head is short of its shape's minimum on its own line, so only
@@ -669,13 +672,28 @@ class WrappedTokenTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail(text))
 
+    def test_blanks_after_a_cut_wrapped_heads_joiner_are_its_lines_end(self) -> None:
+        # As the uncut pass reads them (#9003): spaces or tabs between the
+        # joiner and the break, before a cut inside the next line or right
+        # after a `\r`, leave the token a wrapped one.
+        for text in ("v: xoxb-SYN- \nNOT", "v: xoxb-SYN-\t\nNOT", "v: xoxb-SYN- \t \r\n  NOT", "v: xoxb-SYN- \r"):
+            with self.subTest(text=text):
+                self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail(text))
+        # Blanks after a head ending in a letter or digit are no wrap.
+        self.assertEqual(("v: xoxb-SYN0 \nNOT", 0), cs.redact_cut_tail("v: xoxb-SYN0 \nNOT"))
+
     def test_a_cut_wrapped_tail_goes_from_the_earliest_lead(self) -> None:
         # Failing closed: a glued prefix the uncut pass keeps goes with a cut
         # token, from the earliest lead whose alphabet runs to the break.
         self.assertEqual((f"v: {cs.REDACTED}", 1), cs.redact_cut_tail("v: AIza-xoxb-SYN-\nNOT"))
 
     def test_a_cut_wrapped_tail_is_read_in_linear_time(self) -> None:
-        for text in ("eyJ" * 1_000_000 + "-\nAB", "xoxb-" * 600_000 + "\nAB", "a" * 3_000_000 + "-\nAB"):
+        for text in (
+            "eyJ" * 1_000_000 + "-\nAB",
+            "xoxb-" * 600_000 + "\nAB",
+            "a" * 3_000_000 + "-\nAB",
+            "v: xoxb-SYN-" + " " * 3_000_000 + "\nAB",
+        ):
             with self.subTest(text=text[:16]):
                 started = time.monotonic()
                 cs.redact_cut_tail(text)

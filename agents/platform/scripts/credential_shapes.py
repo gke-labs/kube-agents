@@ -659,9 +659,16 @@ def _cut_wrapped_start(text: str) -> int | None:
     from the break once, so the work is linear in the last line.
     """
     tail = _CUT_WRAPPED_REST.search(text, max(0, len(text) - CUT_TAIL_WINDOW_CHARS))
-    if tail is None or tail.start() == 0 or text[tail.start() - 1] not in WRAPPED_TOKEN_JOINERS:
+    if tail is None:
         return None
+    # Blanks between the joiner and the break are still the line's end, as
+    # the uncut pass reads them (`_wrapped_token_span`, #9003). Walked back
+    # from the break, so a long run of blanks is read once.
     brk = tail.start()
+    while brk > 0 and text[brk - 1] in _BLANKS:
+        brk -= 1
+    if brk == 0 or text[brk - 1] not in WRAPPED_TOKEN_JOINERS:
+        return None
     run = len(tail.group(0).lstrip("\r\n \t"))
     line_start = max(text.rfind("\n", 0, brk) + 1, brk - CUT_TAIL_WINDOW_CHARS)
     best = None
