@@ -77,6 +77,8 @@ NAME_SEPARATORS = re.compile(r"[-_.]+")
 # What a name or a version may not hold: it becomes a directory name under the output directory.
 PATH_SEPARATORS = ("/", "\\")
 PARENT_DIRECTORY = ".."
+#: What follows a directory in a relative output path (a POSIX path).
+PATH_PREFIX_END = "/"
 COMMENT_PREFIX = "#"
 # Between the name and the version of an exceptions line.
 EXCEPTION_VERSION_SEPARATOR = "=="
@@ -188,11 +190,16 @@ class ExceptionLine:
 
 def read_exceptions(
     path: Path | None, normalized: Callable[[str], str] = normalize, separator: str = EXCEPTION_VERSION_SEPARATOR
-) -> dict[str, ExceptionLine]:
-    """`<name><separator><version> <path>` lines: the path is absolute (a file of the image) or relative to the list."""
-    exceptions: dict[str, ExceptionLine] = {}
+) -> dict[tuple[str, str], ExceptionLine]:
+    """`<name><separator><version> <path>` lines, by name and version: two versions of one name can each have a line.
+
+    The path is absolute (a file of the image) or relative to the list.
+    """
+    exceptions: dict[tuple[str, str], ExceptionLine] = {}
     if path is None:
         return exceptions
+    if not path.is_file():
+        raise NoticesError(f"{path}: the exceptions file is not there")
     for number, line in enumerate(path.read_text(encoding=ENCODING).splitlines(), start=1):
         line = line.strip()
         if not line or line.startswith(COMMENT_PREFIX):
@@ -202,14 +209,18 @@ def read_exceptions(
         if len(fields) != 2 or not found or not name or not version:
             raise NoticesError(f"{path}:{number}: expected `<name>{separator}<version> <path of the file to ship>`")
         name = normalized(name)
-        if name in exceptions:
-            raise NoticesError(f"{path}:{number}: a second line for {name}")
-        exceptions[name] = ExceptionLine(version, path.parent / fields[1])
+        if (name, version) in exceptions:
+            raise NoticesError(f"{path}:{number}: a second line for {name}{separator}{version}")
+        exceptions[(name, version)] = ExceptionLine(version, path.parent / fields[1])
     return exceptions
 
 
 def plan(
-    packages: Iterable, exceptions_path: Path | None, exceptions: dict[str, ExceptionLine], strict: bool, searched: str
+    packages: Iterable,
+    exceptions_path: Path | None,
+    exceptions: dict[tuple[str, str], ExceptionLine],
+    strict: bool,
+    searched: str,
 ) -> dict[str, dict[str, Path]]:
     """The files to write for each package, by its label; every fault of the packages and the list in one error.
 
@@ -217,36 +228,47 @@ def plan(
     """
     faults: list[str] = []
     planned: dict[str, dict[str, Path]] = {}
-    seen: set[str] = set()
+    packages = list(packages)
+    installed = {(package.name, package.version) for package in packages}
+    # The lines of an installed name that are for a version that is not installed.
+    moved: dict[str, list[str]] = {}
+    for name, version in sorted(set(exceptions) - installed):
+        moved.setdefault(name, []).append(version)
     for package in packages:
-        seen.add(package.name)
         files = package.license_files()
-        exception = exceptions.get(package.name)
+        exception = exceptions.get((package.name, package.version))
         if has_license_text(files):
-            if exception is not None:
+            if exception is not None or package.name in moved:
                 faults.append(f"{package.label} carries its own license text; remove its line from {exceptions_path}")
-        elif exception is None:
+        elif exception is not None and not is_text(exception.text):
+            faults.append(f"{package.label}: the file its exceptions line names is missing or empty: {exception.text}")
+        elif exception is not None:
+            files[exception.text.name] = exception.text
+        elif package.name in moved:
+            faults.append(
+                f"{package.label}: its line in {exceptions_path} is for version {', '.join(moved[package.name])}; "
+                "check that the file it names is still right for this version, then move the line"
+            )
+        else:
             faults.append(
                 f"{package.label} ({package.where}) carries no license text; "
                 "add a line for it to the exceptions file, with where its text is"
             )
-        elif exception.version != package.version:
-            faults.append(
-                f"{package.label}: its line in {exceptions_path} is for version {exception.version}; "
-                "check that the file it names is still right for this version, then move the line"
-            )
-        elif not is_text(exception.text):
-            faults.append(f"{package.label}: the file its exceptions line names is missing or empty: {exception.text}")
-        else:
-            files[exception.text.name] = exception.text
         kept = planned.setdefault(package.label, {})
         for relative, source in files.items():
             # Two copies of one version may ship: the notices hold one of each file, and the copies must agree on it.
             if relative in kept and kept[relative].read_bytes() != source.read_bytes():
                 faults.append(f"two copies of {package.label} carry a different {relative}: {kept[relative]} and {source}")
             kept.setdefault(relative, source)
+    for label, kept in planned.items():
+        for relative in sorted(kept):
+            # One output path cannot be a file and the directory of another file.
+            inside = sorted(other for other in kept if other.startswith(relative + PATH_PREFIX_END))
+            if inside:
+                faults.append(f"{label}: {relative} is a license file, and also the directory of {inside[0]}")
     if strict:
-        for name in sorted(set(exceptions) - seen):
+        installed_names = {name for name, _ in installed}
+        for name in sorted({name for name, _ in exceptions} - installed_names):
             faults.append(f"{exceptions_path} has a line for {name}, which is not installed; remove the line")
     if not planned:
         faults.append(f"no package in {searched}")
@@ -255,15 +277,16 @@ def plan(
     return planned
 
 
+
 def write(out: Path, planned: dict[str, dict[str, Path]], readme_name: str, readme_text: str) -> None:
     """Copy each label's files under `out`, with a README, as files any user can read."""
-    out.mkdir(parents=True, exist_ok=True)
     root = out.resolve()
     targets = {out / label / relative: source for label, files in planned.items() for relative, source in files.items()}
     for target in targets:
-        # The last check on a path that a package's own metadata made.
+        # The last check on a path that a package's own metadata made, before the first write.
         if root not in target.resolve().parents:
             raise NoticesError(f"{target} is outside {out}; nothing was written")
+    out.mkdir(parents=True, exist_ok=True)
     out.chmod(DIR_MODE)
     for target, source in targets.items():
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -304,6 +327,10 @@ def main(argv: list[str]) -> int:
         count = save(args.out, args.site_packages or default_site_packages(), args.exceptions, args.strict)
     except NoticesError as error:
         print(f"python_notices.py: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
+        # A file the plan named could not be read or written; the output directory may hold a part of the notices.
+        print(f"python_notices.py: {error}; the notices are not complete", file=sys.stderr)
         return 1
     print(f"python_notices.py: license files of {count} distributions in {args.out}")
     return 0

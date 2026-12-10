@@ -27,10 +27,15 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 DOCS_PAGE = REPO_ROOT / "docs" / "site" / "src" / "content" / "docs" / "reference" / "third-party-software.md"
 NOTICES_DIR = "/usr/share/licenses/python-packages"
 SAVE = re.compile(r"python_notices\.py save (\S+)")
-#: What changes the installed packages: pip, pip3 or `uv pip` installing or
-#: removing, `uv sync` and `uv add`. `uv pip install --show-settings` prints
+#: What changes the installed packages: pip, pip3, a versioned pip (pip3.14)
+#: or `uv pip` installing or removing, with or without options before the
+#: subcommand, `uv sync` and `uv add`. `uv pip install --show-settings` prints
 #: uv's settings and installs nothing.
-INSTALL = re.compile(r"\bpip3? (?:install|uninstall)\b(?! --show-settings)|\buv (?:sync|add)\b")
+INSTALL = re.compile(
+    r"\bpip(?:3(?:\.\d+)?)?(?:\s+-\S+)*\s+(?:install|uninstall)\b(?! --show-settings)|\buv(?:\s+-\S+)*\s+(?:sync|add)\b"
+)
+#: An `rm`, with or without options, of one path and nothing longer.
+REMOVES = r"\brm(?:\s+-\S+)*\s+{path}(?=\s|;|&|\||$)"
 #: A file put into a site-packages directory by hand: a COPY or ADD that names
 #: one, or a command of a RUN that writes to one.
 SITE_PACKAGES_WRITE = re.compile(
@@ -87,7 +92,7 @@ def faults(stage_instructions: list[str], uninstall: str | None, script_path: st
         found.append("a package install comes after the save")
     if uninstall is not None and not 0 <= run.find(uninstall) < save_at:
         found.append(f"`{uninstall}` does not come before the save")
-    if script_path is not None and f"rm {script_path}" not in run[save_at:]:
+    if script_path is not None and not re.search(REMOVES.format(path=re.escape(script_path)), run[save_at:]):
         found.append(f"the RUN does not remove {script_path} after the save")
     return found
 
@@ -104,6 +109,11 @@ class ImagePythonNoticesTest(unittest.TestCase):
             "RUN python3 -m pip install x",
             "RUN pip3 install x",
             "RUN pip uninstall -y x",
+            "RUN pip --no-cache-dir install x",
+            "RUN pip -q install x",
+            "RUN pip3.14 install x",
+            "RUN uv pip --no-cache install x",
+            "RUN uv --quiet sync",
             "RUN /usr/local/bin/uv pip install x",
             "RUN uv pip uninstall x",
             "RUN uv sync --frozen",
@@ -125,6 +135,16 @@ class ImagePythonNoticesTest(unittest.TestCase):
         ):
             with self.subTest(instruction):
                 self.assertFalse(changes_packages(instruction))
+
+    def test_the_script_is_removed_by_an_rm_of_that_path_only(self):
+        stage = "RUN pip uninstall -y pip && python3 -B /tmp/python_notices.py save /usr/share/licenses/python-packages && {rm}"
+        check = lambda rm: faults([stage.format(rm=rm)], "pip uninstall -y pip", "/tmp/python_notices.py")  # noqa: E731
+        for rm in ("rm /tmp/python_notices.py", "rm -f /tmp/python_notices.py", "rm -f -- /tmp/python_notices.py && true", "rm /tmp/python_notices.py; true"):
+            with self.subTest(rm):
+                self.assertEqual(check(rm), [])
+        for rm in ("rm /tmp/python_notices.py.bak", "rm -f /tmp/python_notices.pyc", "echo rm /tmp/other", "true"):
+            with self.subTest(rm):
+                self.assertEqual(check(rm), ["the RUN does not remove /tmp/python_notices.py after the save"])
 
     def test_replay_proxy(self):
         text = (REPO_ROOT / REPLAY_PROXY).read_text()

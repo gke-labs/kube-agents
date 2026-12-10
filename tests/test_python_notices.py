@@ -10,6 +10,7 @@ in, each fault, and the exceptions list.
 
 from __future__ import annotations
 
+import os
 import pathlib
 import stat
 import subprocess
@@ -144,16 +145,71 @@ class PythonNoticesTest(unittest.TestCase):
             "a line for another version": ("bare==0.9 TEXT\n", "bare-1.0: its line in"),
             "a line with one field": ("bare==1.0\n", "expected `<name>==<version> <path"),
             "a line with no version": ("bare TEXT\n", "expected `<name>==<version> <path"),
-            "two lines for one distribution": ("bare==1.0 TEXT\nBare==1.0 TEXT\n", "a second line for bare"),
+            "two lines for one version": ("bare==1.0 TEXT\nBare==1.0 TEXT\n", "a second line for bare==1.0"),
+            "a line for a version that is gone, beside the right one": ("bare==1.0 TEXT\nhas-one==0.9 TEXT\n", "has-one-1.0 carries its own license text"),
+            "a list that is not there": (None, "the exceptions file is not there"),
         }
         for name, (text, message) in cases.items():
             with self.subTest(name):
                 exceptions = self.root / "exceptions.txt"
-                exceptions.write_text(text)
+                exceptions.unlink(missing_ok=True)
+                if text is not None:
+                    exceptions.write_text(text)
                 result = self.run_save("--exceptions", str(exceptions))
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
                 self.assertFalse(self.out.exists())
+
+    def test_two_versions_of_one_name_can_each_have_a_line(self):
+        _distribution(self.site, "pkg", "1.0", {})
+        _distribution(self.site / "host" / "_vendor", "pkg", "2.0", {})
+        _distribution(self.site, "host", "1.0", {"LICENSE": "h"})
+        (self.root / "ONE").write_text("one")
+        (self.root / "TWO").write_text("two")
+        exceptions = self.root / "exceptions.txt"
+        cases = {
+            "pkg==1.0 ONE\npkg==2.0 TWO\n": None,
+            "pkg==1.0 ONE\n": "pkg-2.0 (",
+            "pkg==1.0 ONE\npkg==3.0 TWO\n": "pkg-2.0: its line in",
+        }
+        for text, message in cases.items():
+            with self.subTest(text):
+                exceptions.write_text(text)
+                result = self.run_save("--exceptions", str(exceptions))
+                if message is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(self.saved(), ["README", "host-1.0/LICENSE", "pkg-1.0/ONE", "pkg-2.0/TWO"])
+                else:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(message, result.stderr)
+
+    def test_one_version_with_text_and_one_without_takes_one_line(self):
+        _distribution(self.site, "pkg", "1.0", {})
+        _distribution(self.site / "host" / "_vendor", "pkg", "2.0", {"LICENSE": "own"})
+        _distribution(self.site, "host", "1.0", {"LICENSE": "h"})
+        (self.root / "ONE").write_text("one")
+        exceptions = self.root / "exceptions.txt"
+        exceptions.write_text("pkg==1.0 ONE\n")
+        result = self.run_save("--exceptions", str(exceptions))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.saved(), ["README", "host-1.0/LICENSE", "pkg-1.0/ONE", "pkg-2.0/LICENSE"])
+
+    def test_a_license_file_that_is_also_a_directory_of_one_fails_and_writes_nothing(self):
+        _distribution(self.site, "mixed", "1.0", {"licenses/COPYING/MIT.txt": "m", "COPYING": "c"})
+        result = self.run_save()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("mixed-1.0: COPYING is a license file, and also the directory of COPYING/MIT.txt", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.out.exists())
+
+    def test_a_file_that_cannot_be_written_fails_without_a_traceback(self):
+        _distribution(self.site, "has-one", "1.0", {"LICENSE": "a"})
+        self.out.write_text("a file where the directory goes")
+        result = self.run_save()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("python_notices.py: ", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_a_directory_with_no_distribution_fails(self):
         result = self.run_save()
@@ -259,9 +315,35 @@ class PythonNoticesTest(unittest.TestCase):
                 self.assertNotIn(literal, body)
 
     def test_the_default_is_the_running_interpreter(self):
-        result = subprocess.run([sys.executable, "-B", str(SCRIPT), "save", str(self.out)], capture_output=True, text=True, check=False)
-        self.assertIn("python_notices.py: ", result.stdout + result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
+        """With no --site-packages the script reads the purelib and platlib of the interpreter that runs it.
+
+        A sitecustomize on PYTHONPATH points both at the test's directory, so
+        the run does not read the packages of the developer's interpreter.
+        """
+        _distribution(self.site, "has-one", "1.0", {"LICENSE": "a"})
+        custom = self.root / "custom"
+        custom.mkdir()
+        (custom / "sitecustomize.py").write_text(
+            "import sysconfig\n"
+            "_paths = sysconfig.get_paths\n"
+            f"sysconfig.get_paths = lambda *a, **k: {{**_paths(*a, **k), 'purelib': {str(self.site)!r}, 'platlib': {str(self.site)!r}}}\n"
+        )
+        run = lambda env: subprocess.run(  # noqa: E731
+            [sys.executable, "-B", str(SCRIPT), "save", str(self.out)], capture_output=True, text=True, check=False, env=env
+        )
+        result = run({**os.environ, "PYTHONPATH": str(custom)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.saved(), ["README", "has-one-1.0/LICENSE"])
+
+    def test_the_default_paths_are_purelib_and_platlib(self):
+        script = (
+            "import sys, sysconfig; sys.argv = ['x']; import importlib.util as u;"
+            f"s = u.spec_from_file_location('python_notices', {str(SCRIPT)!r}); m = u.module_from_spec(s); s.loader.exec_module(m);"
+            "p = sysconfig.get_paths(); from pathlib import Path;"
+            "assert m.default_site_packages() == sorted({Path(p['purelib']), Path(p['platlib'])}), m.default_site_packages()"
+        )
+        result = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_the_copies_match_the_script(self):
         for rel in SCRIPT_COPIES:
