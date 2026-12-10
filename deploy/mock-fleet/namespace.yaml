@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mock-fleet
+  labels:
+    app.kubernetes.io/part-of: kube-agents-mock-fleet
+    pod-security.kubernetes.io/enforce: restricted

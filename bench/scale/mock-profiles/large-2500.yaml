@@ -1,0 +1,34 @@
+name: large-2500
+description: Hyperscale stress profile exercising 2,500 clusters, 100k nodes, and 500 repositories.
+fleet:
+  clusters: 2500
+  nodes_per_cluster: 40
+  node_pools_per_cluster: 16
+  namespaces_per_cluster: 20
+  pods_per_cluster: 2000
+  deployments_per_cluster: 200
+  stateful_sets_per_cluster: 15
+  daemon_sets_per_cluster: 8
+  cron_jobs_per_cluster: 20
+  services_per_cluster: 200
+  events_per_cluster: 250
+  github_repos: 500
+  github_open_issues_per_repo: 100
+  github_closed_issues_per_repo: 500
+  github_open_prs_per_repo: 100
+  github_closed_prs_per_repo: 500
+  github_comments_per_pr: 50
+  github_comments_per_ledger_issue: 500
+  pubsub_batch_bytes: 4194304
+  pubsub_node_lease_ratio: 0.99
+chaos:
+  throttle_every_n: 0
+thresholds:
+  tier1_stability:
+    max_restarts: 0
+    max_unmocked_egress: 0
+    max_watcher_rss_mib: 4096
+    max_kube_proxy_rss_mib: 1024
+  tier2_latency:
+    max_watcher_sync_seconds: 180
+    max_paged_pod_walk_seconds: 30

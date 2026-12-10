@@ -13,28 +13,33 @@
 // limitations under the License.
 
 // Package fakeapiserver is a Kubernetes API server for tests at fleet scale:
-// one httptest.Server per fake cluster, serving core Nodes, Pods and Events
-// from a seeded generator rather than a stored dataset, over the wire a real
-// client-go sees. It paginates with limit and continue, streams watches with
-// bookmarks and watch-list initial events, answers in JSON or protobuf as the
-// Accept header asks, keeps a compaction floor below which a resource version
-// is 410 Gone, and injects the faults a reflector has to live through: 429s
-// with Retry-After on the first requests, and the expiry of every open watch.
+// either a standalone httptest.Server (New) or a socketless http.Handler
+// (NewHandler) per fake cluster, serving core Nodes, Pods, Events, Namespaces,
+// Services, and workload/autoscaling/policy resources (Deployments,
+// ReplicaSets, StatefulSets, DaemonSets, Jobs, CronJobs, HPAs, PDBs,
+// ResourceQuotas) plus discovery from a seeded generator rather than a stored
+// dataset, over the wire a real client-go sees. It paginates with limit and
+// continue, streams watches with bookmarks and watch-list initial events,
+// answers in JSON or protobuf as the Accept header asks, keeps a compaction
+// floor below which a resource version is 410 Gone, and injects the faults a
+// reflector has to live through: 429s with Retry-After on the first requests
+// (or every N-th request), and the expiry of every open watch.
 //
 // The event watcher reads Events, and one named Pod's metadata for its owner
 // lookup, which this fake answers 404 (the Pod reads as having no owner);
-// Nodes and Pods are served, at the sizes the issue of fleet scale names, for
-// the collectors that page through them, which have no Go consumer here yet.
-// The generator has one more consumer: cmd/kwok-seed creates its Nodes, Pods
-// and Events on a real API server for the scale lane under tests/scale/kwok.
+// Nodes, Pods, and extended workload resources are served, at the sizes the
+// issue of fleet scale names, for the collectors and multi-cluster scale twins
+// (mocks/fleet) that page through them. The generator has one more consumer:
+// cmd/kwok-seed creates its Nodes, Pods and Events on a real API server for
+// the scale lane under tests/scale/kwok.
 //
-// What it does not do: selectors beyond `reason=<value>` on Events (every other request sees every object), namespaced
-// paths (the three resources are served at the cluster scope only), writes
-// (AddEvent is the one way an object appears after start), and any resource
-// beyond the three and the SelfSubjectAccessReview the event watcher's
-// preflight asks for, which is always allowed. Unlike the API server, `limit`
-// is honoured for every request, resourceVersion="0" included, so a paging
-// client pages.
+// What it does not do: selectors beyond `reason=<value>` on Events (every other
+// request sees every object), namespaced paths (resources are served at the
+// cluster scope only), writes (AddEvent is the one way an object appears after
+// start), and any resource outside the registered kinds, discovery endpoints,
+// and the SelfSubjectAccessReview the event watcher's preflight asks for, which
+// is always allowed. Unlike the API server, `limit` is honoured for every
+// request, resourceVersion="0" included, so a paging client pages.
 package fakeapiserver
 
 import (
@@ -47,6 +52,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -117,6 +123,11 @@ const (
 	unsupportedFieldSelectorFormat = "field label not supported: %s"
 	throttledMessage               = "the server has received too many requests and has asked the client to try again later"
 	notFoundMessage                = "the server could not find the requested resource"
+	namespacedCoreGetParts         = 6
+	namespacedGroupGetParts        = 7
+	pathSegmentAPI                 = "api"
+	pathSegmentAPIs                = "apis"
+	pathSegmentNamespaces          = "namespaces"
 	reviewDecodeMessageFormat      = "the request body is not a SelfSubjectAccessReview: %v"
 	initialEventsEndValue          = "true"
 )
@@ -151,7 +162,7 @@ type Options struct {
 	// Seed drives the generator; two servers with one seed hold the same
 	// objects. Give each cluster of a fleet its own.
 	Seed int64
-	// Sizes is how many Nodes, Pods and Events the cluster starts with.
+	// Sizes is how many objects of each served resource the cluster starts with.
 	Sizes Sizes
 	// OnBacklog, when set, is called with true as a request starts handing
 	// out a backlog (a list page's body, or a watch-list stream's initial
@@ -194,10 +205,10 @@ type Counts struct {
 	Connections int64
 }
 
-// Server is one fake cluster. Its embedded httptest.Server's URL is the API
-// server's address; Config returns it as a rest.Config.
-type Server struct {
-	*httptest.Server
+// Handler is a socketless fake Kubernetes API server implementing http.Handler,
+// so a multi-cluster router (such as mocks/fleet) can serve thousands of
+// virtual clusters over one listener without opening a socket per cluster.
+type Handler struct {
 	gen       *Generator
 	onBacklog func(bool)
 	resources map[string]*kind
@@ -216,13 +227,22 @@ type Server struct {
 	// throttleLeft is how many more Event requests get a 429, with the
 	// Retry-After they carry.
 	throttleLeft      int
+	throttleEveryN    int64
+	throttleSeq       atomic.Int64
 	retryAfterSeconds int
 
 	requests, lists, watches, watchLists, throttled, expired atomic.Int64
 	watchListsRefused, connections                           atomic.Int64
 }
 
-// kind is one of the three served resources: its path, the generator for its
+// Server is one fake cluster. Its embedded httptest.Server's URL is the API
+// server's address; Config returns it as a rest.Config.
+type Server struct {
+	*httptest.Server
+	*Handler
+}
+
+// kind is one served resource: its path, the generator for its
 // i-th object, the versions it occupies and the typed list and bookmark
 // objects client-go decodes it into.
 type kind struct {
@@ -257,10 +277,10 @@ type continueToken struct {
 	Start           int64 `json:"start"`
 }
 
-// Start runs a fake cluster of opts and returns it listening. Close stops it.
-func Start(opts Options) *Server {
+// NewHandler returns a socketless fake cluster handler configured by opts.
+func NewHandler(opts Options) *Handler {
 	gen := NewGenerator(opts.Seed, opts.Sizes)
-	s := &Server{
+	h := &Handler{
 		gen:                  gen,
 		onBacklog:            opts.OnBacklog,
 		watchListUnsupported: opts.WatchListUnsupported,
@@ -269,7 +289,7 @@ func Start(opts Options) *Server {
 		resources:            map[string]*kind{},
 	}
 	var base int64
-	for _, r := range []*kind{
+	kinds := []*kind{
 		{
 			path: nodesPath, gv: corev1.SchemeGroupVersion, count: opts.Sizes.Nodes,
 			generate: func(i int) runtime.Object { return gen.Node(i) },
@@ -306,19 +326,28 @@ func Start(opts Options) *Server {
 			},
 			newEmpty: func() runtime.Object { return &corev1.Event{} },
 		},
-	} {
+	}
+	kinds = append(kinds, extendedKinds(gen, opts.Sizes)...)
+	for _, r := range kinds {
 		r.base = base
 		base += int64(r.count)
-		s.resources[r.path] = r
+		h.resources[r.path] = r
 	}
-	s.rv = base
-	if s.rv < firstResourceVersion {
-		s.rv = firstResourceVersion
+	h.rv = base
+	if h.rv < firstResourceVersion {
+		h.rv = firstResourceVersion
 	}
-	s.Server = httptest.NewUnstartedServer(http.HandlerFunc(s.serveHTTP))
+	return h
+}
+
+// Start runs a fake cluster of opts and returns it listening. Close stops it.
+func Start(opts Options) *Server {
+	h := NewHandler(opts)
+	s := &Server{Handler: h}
+	s.Server = httptest.NewUnstartedServer(h)
 	s.Server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
-			s.connections.Add(1)
+			h.connections.Add(1)
 		}
 	}
 	s.Server.Start()
@@ -358,7 +387,7 @@ func (s *Server) Config() *rest.Config {
 
 // Generator is the generator the server serves from, for a test that wants
 // to know what the i-th object is.
-func (s *Server) Generator() *Generator { return s.gen }
+func (s *Handler) Generator() *Generator { return s.gen }
 
 // Close ends every open watch and stops the server. httptest's Close waits
 // for the handlers, and a watch handler returns when its connection does, so
@@ -369,7 +398,7 @@ func (s *Server) Close() {
 }
 
 // Counts is what the server has been asked so far.
-func (s *Server) Counts() Counts {
+func (s *Handler) Counts() Counts {
 	return Counts{
 		Requests:   s.requests.Load(),
 		Lists:      s.lists.Load(),
@@ -385,7 +414,7 @@ func (s *Server) Counts() Counts {
 
 // ResourceVersion is the newest version the server holds, as a list would
 // report it.
-func (s *Server) ResourceVersion() string {
+func (s *Handler) ResourceVersion() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return strconv.FormatInt(s.rv, resourceVersionBase)
@@ -397,7 +426,7 @@ func (s *Server) ResourceVersion() string {
 // lands on the reflector's requests and not on the preflight's reviews, and
 // a client-go request without a body retries a 429 on its own after the
 // Retry-After, so a reflector sees the throttle as latency.
-func (s *Server) ThrottleFirst(k int, retryAfter time.Duration) {
+func (s *Handler) ThrottleFirst(k int, retryAfter time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.throttleLeft = k
@@ -407,9 +436,23 @@ func (s *Server) ThrottleFirst(k int, retryAfter time.Duration) {
 	}
 }
 
+// ThrottleEveryN answers every N-th request (when N > 0) with 429 and
+// Retry-After, for steady chaos fault injection. Pass 0 to disable.
+func (s *Handler) ThrottleEveryN(n int64, retryAfter time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.throttleEveryN = n
+	if n > 0 {
+		s.retryAfterSeconds = int(math.Ceil(retryAfter.Seconds()))
+		if s.retryAfterSeconds < 1 {
+			s.retryAfterSeconds = 1
+		}
+	}
+}
+
 // AddEvent appends ev to the cluster at the next resource version and
 // delivers it to every open Event watch. It returns the version assigned.
-func (s *Server) AddEvent(ev corev1.Event) string {
+func (s *Handler) AddEvent(ev corev1.Event) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rv++
@@ -431,7 +474,7 @@ func (s *Server) AddEvent(ev corev1.Event) string {
 // last saw included, is answered 410 too, and the client has to start again
 // from the newest state. That is the sequence a reflector sees when the API
 // server's watch cache drops its window.
-func (s *Server) Expire() {
+func (s *Handler) Expire() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rv++
@@ -449,8 +492,12 @@ func (st *stream) signal() {
 	}
 }
 
-func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
+// ServeHTTP serves one Kubernetes API request against this virtual cluster.
+func (s *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.requests.Add(1)
+	if s.serveDiscovery(w, r) {
+		return
+	}
 	format := negotiate(r.Header.Get(acceptHeader))
 	if r.URL.Path == selfSubjectAccessReviewPath {
 		s.serveAccessReview(format, w, r)
@@ -458,6 +505,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	res, ok := s.resources[r.URL.Path]
 	if !ok {
+		if r.Method == http.MethodGet && s.serveNamespacedGet(format, w, r) {
+			return
+		}
 		format.writeStatus(w, &metav1.Status{Status: metav1.StatusFailure, Code: http.StatusNotFound, Reason: metav1.StatusReasonNotFound, Message: notFoundMessage})
 		return
 	}
@@ -465,7 +515,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		format.writeStatus(w, &apierrors.NewMethodNotSupported(schema.GroupResource{Resource: r.URL.Path}, r.Method).ErrStatus)
 		return
 	}
-	if res.live && s.takeThrottle(w, format) {
+	if s.takeThrottle(w, format, res.live) {
 		return
 	}
 	if r.URL.Query().Get(paramWatch) == paramTrue {
@@ -475,17 +525,58 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	s.serveList(res, format, w, r)
 }
 
-// takeThrottle answers the request 429 and reports true while a throttle is
-// armed.
-func (s *Server) takeThrottle(w http.ResponseWriter, format wireFormat) bool {
-	s.mu.Lock()
-	if s.throttleLeft <= 0 {
-		s.mu.Unlock()
+// serveNamespacedGet handles single-object GETs such as
+// /api/v1/namespaces/{ns}/{resource}/{name} and
+// /apis/{group}/{version}/namespaces/{ns}/{resource}/{name} so callers like
+// drift-detector's live-object join receive either the generated object or a
+// structured NotFound Status carrying Details.Name.
+func (s *Handler) serveNamespacedGet(format wireFormat, w http.ResponseWriter, r *http.Request) bool {
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	var collectionPath, ns, resourceName, objName string
+	switch {
+	case len(parts) == namespacedCoreGetParts && parts[0] == pathSegmentAPI && parts[2] == pathSegmentNamespaces:
+		collectionPath = "/" + parts[0] + "/" + parts[1] + "/" + parts[4]
+		ns, resourceName, objName = parts[3], parts[4], parts[5]
+	case len(parts) == namespacedGroupGetParts && parts[0] == pathSegmentAPIs && parts[3] == pathSegmentNamespaces:
+		collectionPath = "/" + parts[0] + "/" + parts[1] + "/" + parts[2] + "/" + parts[5]
+		ns, resourceName, objName = parts[4], parts[5], parts[6]
+	default:
 		return false
 	}
-	s.throttleLeft--
+	res, ok := s.resources[collectionPath]
+	if !ok {
+		return false
+	}
+	if dash := strings.LastIndex(objName, "-"); dash >= 0 {
+		if idx, err := strconv.Atoi(objName[dash+1:]); err == nil && idx >= 0 && idx < res.count {
+			obj := res.generate(idx)
+			if acc, err := meta.Accessor(obj); err == nil && acc.GetName() == objName && acc.GetNamespace() == ns {
+				acc.SetResourceVersion(strconv.FormatInt(res.base+int64(idx)+1, 10))
+				_ = format.writeObject(w, http.StatusOK, res.gv, obj)
+				return true
+			}
+		}
+	}
+	format.writeStatus(w, &apierrors.NewNotFound(schema.GroupResource{Group: res.gv.Group, Resource: resourceName}, objName).ErrStatus)
+	return true
+}
+
+// takeThrottle answers the request 429 and reports true while a throttle is
+// armed.
+func (s *Handler) takeThrottle(w http.ResponseWriter, format wireFormat, isLive bool) bool {
+	s.mu.Lock()
+	var fire bool
+	if isLive && s.throttleLeft > 0 {
+		s.throttleLeft--
+		fire = true
+	} else if s.throttleEveryN > 0 && s.throttleSeq.Add(1)%s.throttleEveryN == 0 {
+		fire = true
+	}
 	seconds := s.retryAfterSeconds
 	s.mu.Unlock()
+	if !fire {
+		return false
+	}
 	s.throttled.Add(1)
 	w.Header().Set(retryAfterHeader, strconv.Itoa(seconds))
 	format.writeStatus(w, &apierrors.NewTooManyRequests(throttledMessage, seconds).ErrStatus)
@@ -495,7 +586,7 @@ func (s *Server) takeThrottle(w http.ResponseWriter, format wireFormat) bool {
 // serveAccessReview allows every SelfSubjectAccessReview, echoing the review
 // it was sent with status.allowed set, as a cluster whose identity holds the
 // permission does.
-func (s *Server) serveAccessReview(format wireFormat, w http.ResponseWriter, r *http.Request) {
+func (s *Handler) serveAccessReview(format wireFormat, w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		format.writeStatus(w, &apierrors.NewMethodNotSupported(schema.GroupResource{Group: authorizationv1.GroupName, Resource: r.URL.Path}, r.Method).ErrStatus)
 		return
@@ -536,7 +627,7 @@ func parseResourceVersion(raw string) (int64, error) {
 
 // expiredStatus is the 410 the API server returns for a version below its
 // compaction floor, counted.
-func (s *Server) expiredStatus(requested, floor int64) *metav1.Status {
+func (s *Handler) expiredStatus(requested, floor int64) *metav1.Status {
 	s.expired.Add(1)
 	return &apierrors.NewResourceExpired(fmt.Sprintf(expiredMessageFormat, requested, floor)).ErrStatus
 }
@@ -551,7 +642,7 @@ type snapshot struct {
 }
 
 // snapshotLocked takes the state at version for res. Caller holds s.mu.
-func (s *Server) snapshotLocked(res *kind, version int64) snapshot {
+func (s *Handler) snapshotLocked(res *kind, version int64) snapshot {
 	snap := snapshot{version: version}
 	snap.generated = version - res.base
 	if snap.generated < 0 {
@@ -589,7 +680,7 @@ func (snap snapshot) object(res *kind, j int64) runtime.Object {
 	return snap.added[j-snap.generated].DeepCopy()
 }
 
-func (s *Server) serveList(res *kind, format wireFormat, w http.ResponseWriter, r *http.Request) {
+func (s *Handler) serveList(res *kind, format wireFormat, w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	var limit int64
 	if raw := q.Get(paramLimit); raw != "" {
@@ -694,10 +785,14 @@ func (s *Server) serveList(res *kind, format wireFormat, w http.ResponseWriter, 
 	}
 	s.backlog(true)
 	defer s.backlog(false)
+	if wantsPartialMetadataList(r.Header.Get(acceptHeader)) {
+		_ = writePartialMetadataList(w, items, lm)
+		return
+	}
 	_ = format.writeObject(w, http.StatusOK, res.gv, res.newList(items, lm))
 }
 
-func (s *Server) backlog(inFlight bool) {
+func (s *Handler) backlog(inFlight bool) {
 	if s.onBacklog != nil {
 		s.onBacklog(inFlight)
 	}
@@ -732,7 +827,7 @@ func decodeContinue(token string) (continueToken, error) {
 // goes on with whatever is added, until the client leaves, the timeout
 // passes or Expire ends it. From a resource version, it begins with the
 // Events added since that version.
-func (s *Server) serveWatch(res *kind, format wireFormat, w http.ResponseWriter, r *http.Request) {
+func (s *Handler) serveWatch(res *kind, format wireFormat, w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	requested, err := parseResourceVersion(q.Get(paramResourceVersion))
 	if err != nil {

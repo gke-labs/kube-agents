@@ -49,6 +49,7 @@ _MODULE_CHECKS = {
     "hack/ghes-proxy": ("ghes-proxy-test.yml", "Test", None),
     "kube-proxy": ("kube-proxy-test.yml", "Test", None),
     "hack/chart-release-size": ("chart-release-size-test.yml", "Test", None),
+    "mocks/fleet": ("mock-fleet-test.yml", "Test", None),
 }
 #: How the pin module's own step runs the scanner, with no build step.
 _PIN_MODULE_RUN = re.compile(r"^go run github\.com/securego/gosec/v2/cmd/gosec ")
