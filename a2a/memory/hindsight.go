@@ -189,6 +189,11 @@ func (h *HindsightClient) EnsureBank(ctx context.Context) error {
 // RetainRecord upserts one OKF record into Hindsight with document_id="okf:<repo>:<id>"
 // and update_mode="replace".
 func (h *HindsightClient) RetainRecord(ctx context.Context, repoID string, rec Record) error {
+	if rec.IsProject() {
+		// The bank is shared: every admitted pod can recall any of it. Project
+		// memory stays out of it, and is served only by the named planner's recall.
+		return nil
+	}
 	text := rec.RenderForIndex()
 	ctxTitle := fmt.Sprintf("%s: %s", rec.Meta.ID, rec.Meta.Title)
 	if len(ctxTitle) > maxContextTitleLen {

@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -129,6 +130,11 @@ const resetTimeout = 30 * time.Second
 // its view lagged.
 const declineBusy = "busy: this pod already holds a task"
 
+// errNoTaskCredential ends a task whose confirm carries no task credential.
+// The pod connection holds no grant on a task subject (#3889), so the task's
+// events and input have no connection to go on.
+var errNoTaskCredential = errors.New("the confirm carries no task credential, and a task runs on a task connection only")
+
 // RunProfileWorker serves dispatched tasks until ctx ends or, with OneShot,
 // after the first. A SIGTERM during a task is the eviction path execute
 // already has: the task fails as worker-evicted and the final renewal goes
@@ -151,6 +157,10 @@ func RunProfileWorker(ctx context.Context, cfg Config, pw ProfileWorkerConfig) e
 	}
 	// Before the bus: a kube-proxy the pod names but can't be reached
 	// through stops the worker before it can be offered a task.
+	pw.KubeProxy.ActiveSkillFile = strings.TrimSpace(pw.KubeProxy.ActiveSkillFile)
+	if pw.KubeProxy.ActiveSkillFile == "" {
+		pw.KubeProxy.ActiveSkillFile = ActiveSkillPathForTokenFile(pw.TaskTokenFile)
+	}
 	kubeProxy, err := startKubeProxyLoopback(pw.KubeProxy, cfg.Logger)
 	if err != nil {
 		return err
@@ -262,6 +272,9 @@ func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, [
 	}
 	if err := render.CheckOutput(out); err != nil {
 		return nil, nil, err
+	}
+	if p.Manifest.Answer != nil {
+		out.AnswerOpensWith = slices.Clone(p.Manifest.Answer.OpensWith)
 	}
 	skills := make([]string, 0, len(p.Skills))
 	for _, s := range p.Skills {
@@ -561,9 +574,10 @@ func (w *profileWorker) publish(subject string, v any) error {
 }
 
 // start runs the confirmed task through execute and returns where its
-// outcome arrives. With a task credential, the task's events and input go
-// on a task connection that reaches only that task; without one (a
-// dispatcher with no signing key), on the pod connection.
+// outcome arrives. The task's events and input go on a task connection that
+// reaches only that task, which the confirm's task credential opens. A
+// confirm with no credential (a dispatcher with no signing key) runs
+// nothing: the pod connection reaches no task subject.
 func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	cfg := w.cfg
 	cfg.TaskID = h.offer.TaskID
@@ -571,20 +585,25 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	cfg.HarnessEnv = append([]string(nil), w.cfg.HarnessEnv...)
 	// A profile task's tool calls go on the worker's log (toollog.go).
 	cfg.ToolLines = &ToolLines{Skills: w.skills}
+	cfg.VerbatimResults = verbatimFor(h.offer.Kind, w.cfg.VerbatimResults)
 	h.done = make(chan turnOutcome, 1)
-	bus, closeTaskBus := w.b, func() {}
-	if h.taskCredential != "" {
-		cfg.TaskStem = lib.TaskConsumerStem(cfg.PodName, cfg.TaskID)
-		tb, closeTB, err := dialTaskBus(ctx, cfg, h.taskCredential)
-		if err != nil {
-			// Fail closed: nothing runs on the pod connection's wider
-			// grants, renewals stop when the loop releases the task, and
-			// the dispatcher fails it as lease-expired.
-			w.cfg.Logger.Error("the task connection was refused; not running the task", "task", cfg.TaskID, "err", err)
-			h.done <- turnOutcome{err: err}
-			return h.done
-		}
-		bus, closeTaskBus = tb, closeTB
+	if h.taskCredential == "" {
+		// Fail closed, as for a refused task connection below: nothing
+		// runs on the pod connection, renewals stop when the loop
+		// releases the task, and the dispatcher fails it as lease-expired.
+		w.cfg.Logger.Error("the confirm carries no task credential; not running the task", "task", cfg.TaskID)
+		h.done <- turnOutcome{err: errNoTaskCredential}
+		return h.done
+	}
+	cfg.TaskStem = lib.TaskConsumerStem(cfg.PodName, cfg.TaskID)
+	bus, closeTaskBus, err := dialTaskBus(ctx, cfg, h.taskCredential)
+	if err != nil {
+		// Fail closed: nothing runs on the pod connection, renewals stop
+		// when the loop releases the task, and the dispatcher fails it as
+		// lease-expired.
+		w.cfg.Logger.Error("the task connection was refused; not running the task", "task", cfg.TaskID, "err", err)
+		h.done <- turnOutcome{err: err}
+		return h.done
 	}
 	var plan turnPlan
 	// The persona's MCP servers go in each turn's envelope (core-agent
@@ -593,6 +612,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	// persona-render init, so the worker writes no per-task copy of it.
 	if w.persona != nil {
 		cfg.PersonaMCP = w.persona.MCPServers
+		cfg.AnswerOpensWith = w.persona.AnswerOpensWith
 	}
 	removeToken := w.writeTaskToken(h.proxyToken)
 	endKubeProxy := w.beginKubeProxyTask(&cfg, h)
@@ -786,8 +806,9 @@ func (w *profileWorker) makeWriteRefusalFile(cfg *Config) func() {
 
 // makeActiveSkillFile binds the per-task active-skill file beside
 // TaskTokenFile (on the task-token tmpfs off /scratch) so core-agent-harness
-// can record loaded skills for mcp-relay and credential_proxy_client. Any
-// leftover file from an earlier task is removed first and again on task exit.
+// can record loaded skills for mcp-relay, credential_proxy_client, and
+// KubeProxyLoopback. Any leftover file from an earlier task is removed first
+// and again on task exit.
 func (w *profileWorker) makeActiveSkillFile(cfg *Config) func() {
 	path := ActiveSkillPathForTokenFile(w.pw.TaskTokenFile)
 	if path == "" {
@@ -919,13 +940,16 @@ func taskParameters(origin *lib.Envelope) (map[string]string, error) {
 }
 
 // scriptMarker is the script a held task is marked with, and what marks
-// it: the task credential's trigger, else the submission's own (its
-// authority block's trigger, which admission checked). Both are "" for a
-// model task.
+// it: the task credential's trigger or child script (#8282), else the
+// submission's own (its authority block's trigger or child script, which
+// admission checked). Both are "" for a model task.
 func scriptMarker(h *held) (from, script string, err error) {
 	if h.proxyToken != "" {
 		if tr, err := taskcred.UnverifiedTrigger(h.proxyToken); err == nil && tr != nil && tr.Script != "" {
 			return "task credential", tr.Script, nil
+		}
+		if cs, err := taskcred.UnverifiedChildScript(h.proxyToken); err == nil && cs != "" {
+			return "task credential", cs, nil
 		}
 	}
 	if h.origin != nil {
@@ -937,6 +961,13 @@ func scriptMarker(h *held) (from, script string, err error) {
 		}
 		if tr != nil && tr.Script != "" {
 			return "submission's trigger", tr.Script, nil
+		}
+		cs, err := capability.ChildScriptFromAuthority(h.origin.Authority)
+		if err != nil {
+			return "", "", err
+		}
+		if cs != "" {
+			return "submission's child script", cs, nil
 		}
 	}
 	return "", "", nil
@@ -994,6 +1025,14 @@ func (w *profileWorker) serveReadiness(addr string, ln net.Listener) (func(), er
 	// Alive while its bus connection is: one that has closed for good (it
 	// reconnects forever, so only a fatal error closes it) can't take a task
 	// again, so liveness fails and the kubelet restarts the worker.
+	//
+	// A bus that refuses the worker's credential after it has connected does
+	// not close the connection: the raw connection ignores nats.go's close
+	// after repeated authentication errors (dialBus). With a projected token (BusTokenFile) it reads the
+	// file again on every dial, so a rotated token is picked up without a
+	// restart; a static user and password is what a restart would dial with
+	// too. A worker refused for good therefore stays alive but not Ready,
+	// and takes no offers; the kubelet does not restart it.
 	mux.HandleFunc("/healthz", func(rw http.ResponseWriter, _ *http.Request) {
 		if w.b.nc.IsClosed() {
 			http.Error(rw, "the bus connection is closed", http.StatusServiceUnavailable)

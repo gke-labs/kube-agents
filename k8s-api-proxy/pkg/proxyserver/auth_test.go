@@ -72,6 +72,7 @@ var proxyEnvVars = []string{
 	mtlsClientCAFileEnv, mtlsIdentitySourceEnv, mtlsAllowedIdentitiesEnv, mtlsRequiredURIPrefixEnv,
 	headerClientCAFileEnv, headerNameSourceEnv, headerAllowedNamesEnv, headerUsernameHeadersEnv,
 	headerUIDHeadersEnv, headerGroupHeadersEnv, headerPartitionHeadersEnv, headerAllowedPartitionsEnv,
+	connectFailureTTLEnv,
 }
 
 func clearProxyEnv(t *testing.T) {

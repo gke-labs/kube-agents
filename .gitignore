@@ -87,7 +87,6 @@ k8s-operator/cmd/k8s-event-watcher/k8s-event-watcher
 a2a/a2a
 a2a/cmd/a2a/a2a
 a2a/cmd/authcallout/authcallout
-a2a/cmd/console/console
 a2a/cmd/gateway/gateway
 a2a/cmd/hermes-bridge/hermes-bridge
 a2a/cmd/worker-adapter/worker-adapter
@@ -122,7 +121,7 @@ k8s-operator/cmd/kwok-seed/kwok-seed
 !.claude/skills
 !.claude/rules
 
-# The scale lane's local baseline records (tests/scale/kwok/baseline.sh); CI uploads them as artifacts.
+# The scale lane's local records (tests/scale/kwok/baseline.sh and saturation.sh); CI uploads them as artifacts.
 tests/scale/kwok/results/
 
 # The replay proxy's base-commit build context (hack/ci-env.sh stage_replay_proxy_base).

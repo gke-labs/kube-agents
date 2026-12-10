@@ -461,6 +461,10 @@ func (p *Process) ClusterPort() int {
 	return port
 }
 
+// MonitorURL is the child's monitoring endpoint, http://127.0.0.1:<port>,
+// for a test that reads it as the operator reads a server's.
+func (p *Process) MonitorURL() string { return p.monitorURL }
+
 // Pid is the child's process id (and its process group's).
 func (p *Process) Pid() int { return p.cmd.Process.Pid }
 

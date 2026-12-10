@@ -503,8 +503,12 @@ _NON_SECRET_VALUE_RE = re.compile(
 # `scheme://user:password@host`. No field name announces this one — it arrives
 # inside a `--model-url=` argument or a connection string — so it is redacted
 # on shape wherever it appears, like a self-identifying token. The host survives
-# because it is the half of the finding worth reading.
-_URL_CREDENTIAL_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+:)[^\s@/]+(@)")
+# because it is the half of the finding worth reading. The match starts at the
+# literal `://`, not at the scheme: a scheme start can sit at every word
+# boundary of a long run, and each one read the rest of the run before failing,
+# which made the search quadratic. The scheme is kept either way, and a
+# credential after a missing or malformed scheme is redacted too.
+_URL_CREDENTIAL_RE = re.compile(r"(://[^\s:/@]+:)[^\s@/]+(@)")
 
 
 # Token shapes that identify themselves. Redacted anywhere they appear, because

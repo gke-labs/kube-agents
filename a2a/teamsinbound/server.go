@@ -117,6 +117,9 @@ type Server struct {
 	refusals *prometheus.CounterVec
 	now      func() time.Time
 
+	// socket is socket mode's state: nil under https delivery.
+	socket *socketMode
+
 	// refusalMu guards the per-reason log window below.
 	refusalMu   sync.Mutex
 	refusalLast map[string]time.Time
@@ -145,9 +148,8 @@ func NewServer(cfg Config, log *slog.Logger) *Server {
 	for _, r := range []string{reasonMethod, reasonBearer, reasonBody, reasonToken, reasonTenant, reasonChannel, reasonOversize} {
 		refusals.WithLabelValues(r)
 	}
-	return &Server{
+	s := &Server{
 		cfg:      cfg,
-		verifier: NewVerifier(cfg.AppID, cfg.OpenIDConfigURL),
 		relay:    &http.Client{Timeout: relayTimeout},
 		log:      log,
 		registry: reg,
@@ -158,9 +160,20 @@ func NewServer(cfg Config, log *slog.Logger) *Server {
 		refusalLast: map[string]time.Time{},
 		refusalHeld: map[string]int{},
 	}
+	if cfg.Delivery == DeliverySocket {
+		// Socket mode starts no signature verifier: nothing arrives signed.
+		for _, r := range []string{reasonBotKey, reasonProtocolVersion} {
+			refusals.WithLabelValues(r)
+		}
+		s.socket = newSocketMode(reg)
+		return s
+	}
+	s.verifier = NewVerifier(cfg.AppID, cfg.OpenIDConfigURL)
+	return s
 }
 
-// Verifier is the server's token verifier, for Warm at startup.
+// Verifier is the server's token verifier, for Warm at startup. Nil under
+// socket delivery, which has none.
 func (s *Server) Verifier() *Verifier { return s.verifier }
 
 // Handler is the public listener: EventsPath and nothing else.
@@ -175,6 +188,15 @@ func (s *Server) StatusHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(HealthzPath, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc(ReadyzPath, func(w http.ResponseWriter, _ *http.Request) {
+		if s.socket != nil {
+			// Socket mode is ready when at least one geo is connected.
+			if s.socket.anyReady() {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.Error(w, "no socket to Microsoft is ready yet", http.StatusServiceUnavailable)
+			return
+		}
 		if s.verifier.Ready() {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -266,12 +288,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 // refusalLogInterval per reason, with the count held back since the last
 // line. The message never carries the token or the body.
 func (s *Server) refuse(w http.ResponseWriter, status int, reason, msg string) {
+	s.noteRefusal(status, reason, msg)
+	http.Error(w, msg, status)
+}
+
+// noteRefusal counts a refusal and logs it within the per-reason window.
+func (s *Server) noteRefusal(status int, reason, msg string) {
 	s.requests.WithLabelValues(outcomeRefused).Inc()
 	s.refusals.WithLabelValues(reason).Inc()
 	if held, ok := s.refusalLogDue(reason); ok {
 		s.log.Warn("teams inbound: request refused", "reason", reason, "status", status, "detail", msg, "held_back", held)
 	}
-	http.Error(w, msg, status)
 }
 
 // refusalLogDue reports whether a refusal under reason gets a log line now,

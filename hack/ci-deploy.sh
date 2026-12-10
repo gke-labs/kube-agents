@@ -382,7 +382,7 @@ readonly SANDBOX_SSH_KEY_COMMENT="kube-agents-ci-eval"
 #   - section 2b refuses a fan-out the bridge cannot be given as its
 #     concurrency, before anything is built, and sizes the CR's maxSessions
 #     so the first provisioning Job's budget holds the bridge's workers;
-#   - step 4 also builds the A2A gateway, auth callout, worker and console
+#   - step 4 also builds the A2A gateway, auth callout, worker and tools
 #     images from a2a/Dockerfile.* (the pull request's own builds, the same
 #     way the images above are; the operator would derive these same
 #     references from its own image, and step 5 names them anyway so the
@@ -780,15 +780,16 @@ readonly MODE_NEXT_ENTRYPOINT_SCAN_LINES=400
 readonly MODE_NEXT_ENTRYPOINT_MATCH_LINES=40
 # The operator's override variables (a2aGatewayImage and a2aWorkerImage in
 # platformagent_a2a_manifests.go, a2aCalloutImage in platformagent_a2a_callout.go,
-# a2aVerifierImage in platformagent_a2a_verifier.go, a2aConsoleImage in
-# platformagent_a2a_console.go) and the repository names step 4 pushes the
-# builds under, and the AgentProfile dispatcher's (a2aDispatcherImage in
-# platformagent_a2a_dispatcher.go), which runs by default.
+# a2aVerifierImage in platformagent_a2a_verifier.go, a2aToolsImage in
+# platformagent_a2a_mcp.go for the MCP server and curator) and the repository
+# names step 4 pushes the builds under, and the AgentProfile dispatcher's
+# (a2aDispatcherImage in platformagent_a2a_dispatcher.go), which runs by
+# default.
 readonly A2A_GATEWAY_IMAGE_ENV_VAR="A2A_GATEWAY_IMAGE"
 readonly A2A_CALLOUT_IMAGE_ENV_VAR="A2A_CALLOUT_IMAGE"
 readonly A2A_WORKER_IMAGE_ENV_VAR="A2A_WORKER_IMAGE"
 readonly A2A_VERIFIER_IMAGE_ENV_VAR="A2A_VERIFIER_IMAGE"
-readonly A2A_CONSOLE_IMAGE_ENV_VAR="A2A_CONSOLE_IMAGE"
+readonly A2A_TOOLS_IMAGE_ENV_VAR="A2A_TOOLS_IMAGE"
 readonly A2A_TEAMS_INBOUND_IMAGE_ENV_VAR="A2A_TEAMS_INBOUND_IMAGE"
 readonly A2A_DISPATCHER_IMAGE_ENV_VAR="A2A_DISPATCHER_IMAGE"
 # Two of the rendered bridge's four operator settings (a2aBridgeImageEnvVar
@@ -805,7 +806,7 @@ readonly A2A_GATEWAY_IMAGE_NAME="a2a-gateway"
 readonly A2A_CALLOUT_IMAGE_NAME="a2a-authcallout"
 readonly A2A_WORKER_IMAGE_NAME="a2a-worker"
 readonly A2A_VERIFIER_IMAGE_NAME="a2a-verifier"
-readonly A2A_CONSOLE_IMAGE_NAME="a2a-console"
+readonly A2A_TOOLS_IMAGE_NAME="a2a-tools"
 readonly A2A_TEAMS_INBOUND_IMAGE_NAME="a2a-teams-inbound"
 readonly A2A_DISPATCHER_IMAGE_NAME="a2a-dispatcher"
 # The cluster AgentProfile's persona image (a2a/Dockerfile.persona-cluster,
@@ -2187,7 +2188,7 @@ A2A_GATEWAY_URI="${A2A_IMAGE_PREFIX}/${A2A_GATEWAY_IMAGE_NAME}:${TAG}"
 A2A_CALLOUT_URI="${A2A_IMAGE_PREFIX}/${A2A_CALLOUT_IMAGE_NAME}:${TAG}"
 A2A_WORKER_URI="${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}:${TAG}"
 A2A_VERIFIER_URI="${A2A_IMAGE_PREFIX}/${A2A_VERIFIER_IMAGE_NAME}:${TAG}"
-A2A_CONSOLE_URI="${A2A_IMAGE_PREFIX}/${A2A_CONSOLE_IMAGE_NAME}:${TAG}"
+A2A_TOOLS_URI="${A2A_IMAGE_PREFIX}/${A2A_TOOLS_IMAGE_NAME}:${TAG}"
 A2A_TEAMS_INBOUND_URI="${A2A_IMAGE_PREFIX}/${A2A_TEAMS_INBOUND_IMAGE_NAME}:${TAG}"
 A2A_BRIDGE_URI="${A2A_IMAGE_PREFIX}/${A2A_BRIDGE_IMAGE_NAME}:${TAG}"
 A2A_DISPATCHER_URI="${A2A_IMAGE_PREFIX}/${A2A_DISPATCHER_IMAGE_NAME}:${TAG}"
@@ -2210,8 +2211,11 @@ A2A_OPERATOR_ENV_ARGS=(
   # reads as a broken product rather than a missing override.
   --set-string "operator.extraEnv[3].name=${A2A_VERIFIER_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[3].value=${A2A_VERIFIER_URI}"
-  --set-string "operator.extraEnv[4].name=${A2A_CONSOLE_IMAGE_ENV_VAR}"
-  --set-string "operator.extraEnv[4].value=${A2A_CONSOLE_URI}"
+  # The tools image the MCP server (on by default) and the opt-in curator run
+  # from, from this build: unoverridden, the operator derives it from the
+  # operator's registry and tag, which on this lane is a CI tag ghcr never has.
+  --set-string "operator.extraEnv[4].name=${A2A_TOOLS_IMAGE_ENV_VAR}"
+  --set-string "operator.extraEnv[4].value=${A2A_TOOLS_URI}"
   --set-string "operator.extraEnv[5].name=${A2A_INJECT_BACKEND_ENV_VAR}"
   --set-string "operator.extraEnv[5].value=${A2A_INJECT_BACKEND_ON}"
   # The rendered bridge: its image and the concurrency section 2b admitted
@@ -2270,14 +2274,19 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[13].value=${A2A_TEAMS_INBOUND_URI}"
 )
 
-# The fleet-audit lane (#7832): EVAL_FLEET_AUDIT_LANE=true, read here and in
-# hack/ci-eval-pr.sh, runs hack/eval/fleet-audit-lane-cases.txt, the
-# scheduled-audit canaries. They need three things no other lane renders: the
-# fleet-audit profile, the AgentSchedule reconciler (A2A_AGENT_SCHEDULES, off
-# by default) that renders the canary's built-in schedule on it, and
+# The fleet-audit lane (#7832): EVAL_FLEET_AUDIT_LANE, which hack/ci-env.sh
+# turns on for the nightly's main-c shard and hack/ci-eval-pr.sh reads too,
+# adds hack/eval/fleet-audit-lane-cases.txt, the scheduled-audit canaries, to
+# that shard. They need the fleet-audit profile, the AgentSchedule reconciler
+# (A2A_AGENT_SCHEDULES; the chart turns it on, and this sets it outright) and
 # `unattended` on the cluster profile's card, since a scheduled run's
-# children are offered only profiles that list it and run at read. This is a
-# CI opt-in for this lane's install, not a change to the chart's defaults.
+# children are offered only profiles that list it and run at read. The
+# canaries' built-in schedules (compliance-audit-canary daily, and
+# fleet-consistency-drift-canary weekly, both rendered with the fleet-audit
+# profile) are suspended: their crons would otherwise fire real runs in the
+# middle of the shard, and a case fires one by run-now, which runs a
+# suspended schedule. This is a CI opt-in for this install, not a
+# change to the chart's defaults.
 EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
 FLEET_AUDIT_LANE_HELM_SETS=()
 case "${EVAL_FLEET_AUDIT_LANE}" in
@@ -2298,8 +2307,12 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
     FLEET_AUDIT_LANE_HELM_SETS=(
       --set "profiles.fleetAudit.enabled=true"
       --set "profiles.cluster.allowedTiers={read,unattended}"
+      --set-string "platformAgent.schedules.overrides[0].name=compliance-audit-canary"
+      --set "platformAgent.schedules.overrides[0].suspend=true"
+      --set-string "platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary"
+      --set "platformAgent.schedules.overrides[1].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit and drift canaries' crons (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -2314,7 +2327,7 @@ esac
 # a rebuild would not be grading the thing the release ships.
 if [ -n "${RC_COMMIT_SHA:-}" ]; then
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Skipping image builds: installing published images at ${RC_COMMIT_SHA:0:7} ==="
-  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and console images, the cluster, tse, fleet-audit, helpers and helpers-cluster personas, the helper scripts' leeway tools image and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
+  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and tools images, the cluster, tse, fleet-audit, helpers and helpers-cluster personas, the helper scripts' leeway tools image and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
@@ -2341,8 +2354,8 @@ else
   # The web console, built on every lane for the same reason: the deploy
   # installs it on every lane, at the reference section 2a gave the chart.
   WEB_CONSOLE_BUILD_SUBSTITUTIONS=",_WEB_CONSOLE_URI=${AR_REPO}/${WEB_CONSOLE_IMAGE_NAME}:${TAG}"
-  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_CONSOLE_URI=${A2A_CONSOLE_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_TOOLS_LEEWAY_URI=${TOOLS_LEEWAY_URI}"
-  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, console and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers and helpers-cluster personas, the helper scripts' leeway tools image and the Hermes bridge sidecar"
+  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_TOOLS_LEEWAY_URI=${TOOLS_LEEWAY_URI}"
+  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers and helpers-cluster personas, the helper scripts' leeway tools image and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
   if [ -n "${REPLAY_SHADOW_PROXY_URI:-}" ]; then
     REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"
