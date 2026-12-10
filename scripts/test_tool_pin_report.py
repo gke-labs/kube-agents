@@ -77,11 +77,18 @@ ARG GH_VERSION=2.106.0
 ARG GH_SHA256_AMD64={"1" * 64}
 ARG GH_SHA256_ARM64={"2" * 64}
 RUN gh version
+# 1
+# 2
+# 3
+ARG GH_LICENSE_SHA256={"4" * 64}
 """
 # The tools with a pin of their license text, in the order of the report.
-LICENSE_TOOLS = ["yq"]
+LICENSE_TOOLS = ["yq", "gh"]
 # The address of the license text of each tool with a pin of it.
-LICENSE_ADDRESSES = {"yq": "https://raw.githubusercontent.com/mikefarah/yq/v{version}/LICENSE"}
+LICENSE_ADDRESSES = {
+    "yq": "https://raw.githubusercontent.com/mikefarah/yq/v{version}/LICENSE",
+    "gh": "https://raw.githubusercontent.com/cli/cli/v{version}/LICENSE",
+}
 # One line of the `checksums` file of yq: the file, then one column for each kind of hash.
 YQ_CHECKSUM_LINE = (
     "{file}  20e46a94  4a4fd2679bbe2da9e36a2cad4d3798a8  1fe22dcaf828801245395a0e256efe1b6ffdf1b9  {sha256}  {other}\n"
@@ -357,7 +364,7 @@ class ChecksumTest(unittest.TestCase):
     def test_each_address_is_fetched_one_time(self):
         # helm has a checksum file for each download (4 addresses); yq, tofu and gh have one
         # checksum file for the two arches (3 addresses). A license text is one more.
-        for name, addresses in (("helm", 4), ("yq", 3 + 1), ("tofu", 3), ("gh", 3)):
+        for name, addresses in (("helm", 4), ("yq", 3 + 1), ("tofu", 3), ("gh", 3 + 1)):
             fetch = FakeFetch()
             publish(fetch.table, name, self.VERSIONS[name])
             report.verified_sums(tool(name), self.VERSIONS[name], fetch)
@@ -646,7 +653,7 @@ class ReportTest(ReportCase):
  # 2
 --- a/deploy/docker/Dockerfile
 +++ b/deploy/docker/Dockerfile
-@@ -1,5 +1,5 @@
+@@ -1,9 +1,9 @@
  FROM base
 -ARG GH_VERSION=2.106.0
 -ARG GH_SHA256_AMD64={"1" * 64}
@@ -655,6 +662,11 @@ class ReportTest(ReportCase):
 +ARG GH_SHA256_AMD64={gh["amd64"]}
 +ARG GH_SHA256_ARM64={gh["arm64"]}
  RUN gh version
+ # 1
+ # 2
+ # 3
+-ARG GH_LICENSE_SHA256={"4" * 64}
++ARG GH_LICENSE_SHA256={gh["license"]}
 """,
         )
 

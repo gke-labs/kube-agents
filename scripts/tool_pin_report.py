@@ -3,9 +3,9 @@
 
 The tools are helm, yq and tofu (`deploy/sandbox/Dockerfile`) and gh
 (`deploy/docker/Dockerfile`). Each has three `ARG` lines: a version and the
-sha256 of its download for amd64 and for arm64. yq has a fourth: the sha256 of
-the license text that the image ships, which the build reads from the source
-repository at the tag of the version. For each tool, the report shows:
+sha256 of its download for amd64 and for arm64. yq and gh have a fourth: the
+sha256 of the license text that the image ships, which the build reads from the
+source repository at the tag of the version. For each tool, the report shows:
 
 - the pin;
 - the newest patch release on the line of the pin that can move now (`3.22.1`
@@ -111,6 +111,7 @@ TOOLS = (
         "file": "gh_{version}_linux_{arch}.deb",
         "url": GITHUB_DOWNLOAD_URL,
         "checksums": "gh_{version}_checksums.txt",
+        "license": {"arg": "GH_LICENSE_SHA256", "url": GITHUB_LICENSE_URL},
     },
 )
 # The key of a tool that holds the pin of its license text.

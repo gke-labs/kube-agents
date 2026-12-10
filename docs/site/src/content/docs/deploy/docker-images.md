@@ -277,6 +277,11 @@ Before the copy, the build upgrades every Debian package in the Hermes files to 
 
 The same step replaces the Node.js binary of the Hermes files, `/usr/local/bin/node`, with the one of a pinned release from `nodejs.org` (`NODE_VERSION` in the Dockerfile). The build checks the download against a SHA-256 digest that the Dockerfile pins for each platform. The pin is a floor: when the Hermes files hold that release or a newer one, the build keeps their binary and does not reach `nodejs.org`. Move `NODE_VERSION` and the two digests in the Dockerfile to take a newer Node.js release.
 
+The build also downloads license files that the images ship, and checks each download against a SHA-256 digest that the Dockerfile pins. No build argument points these downloads at a mirror, so the build must reach `dl.k8s.io` and `raw.githubusercontent.com`:
+
+- `credential-proxy`: the license files of kubectl, in the `kubernetes.tar.gz` of its release on `dl.k8s.io`, and the license files of the GitHub CLI and of Envoy on `raw.githubusercontent.com`.
+- `agent-sandbox`: the license files of kubectl, from the same archive on `dl.k8s.io`, and the license file of `yq` on `raw.githubusercontent.com`.
+
 The image holds no lockfile, and it leaves out three sets of tests: Hermes' own, `mcp-remote`'s own, and this repository's test modules. The copy leaves out Hermes' `uv.lock`, its `package-lock.json` files, its `pyproject.toml` and its tests, and `mcp-remote` comes without its lockfiles and tests. The root `.dockerignore` keeps this repository's `test_*.py` modules under `agents/` out of every image built from the repository root, which includes the sandbox and worker images. Nothing in the image reads the files that are left out.
 
 An image scanner reads a lockfile as a list of installed packages, at versions older than the ones the image holds, and reports the sample credentials in tests as secrets. The build fails if a lockfile, or a test from one of those three sets, is in the finished image.

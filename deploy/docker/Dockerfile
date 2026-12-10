@@ -3545,6 +3545,26 @@ ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c30
 ARG GH_VERSION=2.106.1
 ARG GH_SHA256_AMD64=a59bff59fb9652db1047e4574d0cdfb8be907fbc46921edea60555b3a43abcf8
 ARG GH_SHA256_ARM64=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e839a
+# The license files of the software here that no Debian package brings, under
+# /usr/share/licenses/<name>. kubectl's are the LICENSES tree of
+# kubernetes.tar.gz, the small archive of the same release on dl.k8s.io, as in
+# the shell sandbox (tests/test_image_tool_notices.py holds the images' digests
+# equal). gh's .deb has no copyright file and the envoy image has no license
+# file, so each is the file at the release's tag in the project's repository:
+# gh's LICENSE, and Envoy's LICENSE and NOTICE. Each download is checked
+# against a digest here; none differs by architecture. KUBERNETES_TAR_SHA256
+# moves with every kubectl version. The digests of gh and Envoy move only when
+# a release changes the text, and a bump that does so fails the build until
+# the digest moves. Neither project publishes the license files of what its binary
+# links (gh's Go modules, Envoy's C++ libraries), so the image has the
+# project's own only. google-cloud-cli is a Debian package with its own
+# copyright file, and carries the license files of what it bundles inside
+# /usr/lib/google-cloud-sdk.
+ARG ENVOY_VERSION
+ARG KUBERNETES_TAR_SHA256=bb8a1a397e444de470f559a0e4089bd73f0357ae2bf89331d34878133d3e007e
+ARG GH_LICENSE_SHA256=6da4adc42392c8485e40b4251c7e332fc3352df1947c9ffade71dd60b14a7a4f
+ARG ENVOY_LICENSE_SHA256=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
+ARG ENVOY_NOTICE_SHA256=329d90738f1ee3633da8e7439ea6f9624ec6274a9cbd72437aafa0e8df9de32e
 # `apt-get upgrade` because `install` leaves a package the python base already
 # holds at the base's version, even when Debian has published a security
 # update for it (openssl, for one). It runs on the same `apt-get update` as the
@@ -3600,6 +3620,21 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
     dpkg -i /tmp/gh.deb && \
     rm -f /tmp/gh.deb && \
     gh api --help | grep -q -- --allow-escape-sequences && \
+    install -d -m 0755 /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy && \
+    curl -fsSL --retry 8 --retry-all-errors -o /tmp/kubernetes.tar.gz "https://dl.k8s.io/v${KUBECTL_VERSION}/kubernetes.tar.gz" && \
+    echo "${KUBERNETES_TAR_SHA256}  /tmp/kubernetes.tar.gz" | sha256sum -c - && \
+    tar -xzf /tmp/kubernetes.tar.gz --no-same-owner --strip-components=2 -C /usr/share/licenses/kubectl kubernetes/LICENSES && \
+    rm -f /tmp/kubernetes.tar.gz /usr/share/licenses/kubectl/OWNERS && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/gh/LICENSE "https://raw.githubusercontent.com/cli/cli/v${GH_VERSION}/LICENSE" && \
+    echo "${GH_LICENSE_SHA256}  /usr/share/licenses/gh/LICENSE" | sha256sum -c - && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/envoy/LICENSE "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/LICENSE" && \
+    echo "${ENVOY_LICENSE_SHA256}  /usr/share/licenses/envoy/LICENSE" | sha256sum -c - && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/envoy/NOTICE "https://raw.githubusercontent.com/envoyproxy/envoy/${ENVOY_VERSION}/NOTICE" && \
+    echo "${ENVOY_NOTICE_SHA256}  /usr/share/licenses/envoy/NOTICE" | sha256sum -c - && \
+    chmod -R u=rwX,go=rX /usr/share/licenses/kubectl /usr/share/licenses/gh /usr/share/licenses/envoy && \
+    test -s /usr/share/licenses/kubectl/LICENSE && test -d /usr/share/licenses/kubectl/vendor && \
+    test -s /usr/share/licenses/gh/LICENSE && \
+    test -s /usr/share/licenses/envoy/LICENSE && test -s /usr/share/licenses/envoy/NOTICE && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /etc/envoy
 
@@ -3636,8 +3671,15 @@ RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSH
 #
 # Last, the package the Hermes copy leaves out for its licence (see the
 # no-telegram block in agent-base) is not here either.
+#
+# Between the two, the license files of each distribution the lock installed
+# go to /usr/share/licenses/python-packages (hack/licenses/python_notices.py),
+# and the build fails on a distribution that carries none. It runs once pip is
+# gone, so the directory lists what ships. The script comes from a mount on
+# /mnt, a directory the base image has, so nothing of it is in the layer.
 COPY deploy/docker/credential-proxy-requirements.txt /tmp/credential-proxy-requirements.txt
-RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
+RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    python3 -m pip install --no-cache-dir --disable-pip-version-check --require-hashes --only-binary :all: \
       -r /tmp/credential-proxy-requirements.txt && \
     rm -f /tmp/credential-proxy-requirements.txt && \
     python3 -m pip check && \
@@ -3646,6 +3688,7 @@ RUN python3 -m pip install --no-cache-dir --disable-pip-version-check --require-
     test -z "$(find /usr/local -xdev -iname 'pip-*.whl' -print -quit)" && \
     ! python3 -c "import pip" 2>/dev/null && \
     ! python3 -m ensurepip >/dev/null 2>&1 && \
+    python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages && \
     python3 -c "import httplib2; \
 assert httplib2.socks is not None, 'httplib2 has no proxy support: PySocks is not importable'; \
 assert httplib2.ProxyInfo(httplib2.socks.PROXY_TYPE_HTTP, 'proxy.invalid', 3128).isgood(), 'httplib2 would ignore a configured proxy'" && \
