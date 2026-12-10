@@ -279,7 +279,8 @@ func markerPrefix(s string) bool {
 // markerGluedEnd returns, for s starting with a marker (markerPrefix), the
 // length of the marker and the text glued straight onto it: the run up to a
 // blank, a line end, a quote, a backtick, a , ; ) } ] >, or where another
-// marker, a query's next parameter or an escaped line's key starts
+// marker, a query's next parameter, an escaped line's key or a credential
+// key starts
 // (markerGlueEndsAt), less the sentence punctuation that ends it (#9090). A
 // run with no letter or digit in it is not glued text, so the marker's own
 // length comes back.
@@ -298,22 +299,38 @@ func markerGluedEnd(s string) int {
 
 // markerGlueEndsAt says whether text glued onto a marker ends at s[i]: a
 // byte of markerGlueStops, a "[" that opens another marker or placeholder,
-// an "&" that opens a query's next parameter ("&name="), or an escaped line
-// break before another key and its separator.
+// an "&" that opens a query's next parameter ("&name="), an escaped line
+// break before another key and its separator, or another joiner before a
+// credential key and its separator.
 func markerGlueEndsAt(s string, i int) bool {
 	switch s[i] {
 	case '[':
 		return markerPrefix(s[i:])
 	case '&':
-		return markerGlueQueryParamPattern.MatchString(s[i+1:])
+		if markerGlueQueryParamPattern.MatchString(s[i+1:]) {
+			return true
+		}
 	case '\\':
 		// An escaped line break before another key and its separator
 		// (`\nAPI_TOKEN=`): the key is not glued text. Elsewhere the escape
-		// may be part of the value, so it does not end the run.
-		return i+1 < len(s) && (s[i+1] == 'n' || s[i+1] == 'r') &&
-			markerGlueEscapedKeyPattern.MatchString(s[i+2:])
+		// may be part of the value.
+		if i+1 < len(s) && (s[i+1] == 'n' || s[i+1] == 'r') &&
+			markerGlueEscapedKeyPattern.MatchString(s[i+2:]) {
+			return true
+		}
 	}
-	return strings.IndexByte(markerGlueStops, s[i]) >= 0
+	if strings.IndexByte(markerGlueStops, s[i]) >= 0 {
+		return true
+	}
+	// Any other joiner before a credential key and its separator
+	// ("|token: ", "/password="): the key and its value are not glued text,
+	// so they are left for the key-value rule.
+	c := s[i]
+	if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' {
+		return false
+	}
+	m := markerGlueSecretKeyPattern.FindStringSubmatch(s[i+1:])
+	return m != nil && inlineSecretKey(m[1])
 }
 
 // markerGlueStops are the bytes that end text glued onto a marker.
@@ -322,6 +339,11 @@ const markerGlueStops = " \t\r\n\"'`,;)}]>"
 // markerGlueQueryParamPattern is a query parameter's name and "=", as it
 // follows an "&".
 var markerGlueQueryParamPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.\-]*=`)
+
+// markerGlueSecretKeyPattern is a key and its separator as it follows a
+// joiner in glued text; markerGlueEndsAt ends the run there when the key
+// names a credential (inlineSecretKey).
+var markerGlueSecretKeyPattern = regexp.MustCompile(`^\\?["']?([A-Za-z0-9_.\-]+)\\?["']?[ \t*_]*[=:]`)
 
 // markerGlueEscapedKeyPattern is a key and its separator after an escaped
 // line break: what is left of the escape ("\r\n" leaves "\n"), then
