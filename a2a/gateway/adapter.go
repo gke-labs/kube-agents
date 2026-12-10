@@ -357,6 +357,21 @@ type WholeLineAnswerer interface {
 	AnswersWholeOnLine(conversation string) bool
 }
 
+// HandOffObserver is the optional extension an Adapter implements when its
+// caller is a program that grades a turn's answer: the inject door. It is told,
+// just ahead of the chain's terminal (TaskObserver.TaskTerminal), that the
+// chain's turn handed the ask to cards, so the turn's own result is the
+// hand-off acknowledgement and a card's report is the answer. Every chat
+// backend shows the acknowledgement as it always has and implements none.
+// Asked per conversation, so a wrapper (the mux, the side door) forwards it
+// to the backend that owns the conversation, and to nothing else.
+type HandOffObserver interface {
+	// ObservesHandOffs is whether conversation's backend takes the mark,
+	// so the relay keeps it on the chain's root only where it is read.
+	ObservesHandOffs(conversation string) bool
+	TaskHandedOff(conversation, taskID string)
+}
+
 // PieceSizer names the most bytes one post or edit to conversation carries
 // A backend that does not implement it takes discordChunk, Discord's cap,
 // which every other backend fits under; one whose cap is far above it

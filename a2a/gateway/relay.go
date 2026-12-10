@@ -1674,7 +1674,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// does), so the mark goes on the chain's root whichever task this
 		// is, and the chain's end (the wake, or the child's own end when no
 		// wake runs) takes it in consoleFrame.
-		if isConsoleConversation(rec.Key) && handedOff(s.Status.State, rs.handoff) {
+		if g.marksHandOffs(rec.Key) && handedOff(s.Status.State, rs.handoff) {
 			root, _ := rec.observedAs(taskID)
 			rec.markCardsPending(root)
 		}

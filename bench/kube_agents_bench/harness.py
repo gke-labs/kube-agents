@@ -1808,6 +1808,43 @@ def _lift_posts(text: str, posts: list[str], lifted: set[int]) -> str:
     return "\n\n".join(part.strip() for part in stretches if part.strip())
 
 
+def _lift_handoff_ack(result: AgentResult, fold: inject.Fold, *, profile: bool) -> None:
+    """Lift a platform turn's hand-off acknowledgement out of the graded text.
+
+    The door is driven as Discord is, and on Discord, as on Slack, a turn that
+    hands the ask to kanban cards posts its acknowledgement ("reviewing
+    inference-gpu.") and the card's report follows. That is what the person
+    reads, and it stays; but the acknowledgement is progress, not the answer,
+    and left ahead of the delivered report it would be graded as the answer's
+    opening. With the door's hand-off mark on the turn's terminal
+    (:attr:`inject.Fold.handed_to_cards`) and at least one report delivered
+    under its header, the turn's own posts are lifted, as a profile turn's
+    working note is (:func:`_session_child_fold`), and the graded text opens
+    on the report. With no mark (a door older than it, or a turn that answered
+    itself), or no report delivered, nothing changes: a turn whose card never
+    reported is graded on its acknowledgement alone and fails a check that
+    wants the answer. The session route and a profile-addressed turn have
+    their own folds and are left to them. Text that is not the turn's posts
+    joined (a deliverable adopted from the stream) is left as it is.
+    """
+    if not fold.handed_to_cards or fold.route == inject.ROUTE_SESSION or profile:
+        return
+    own = "".join(fold.shown_posts).strip()
+    if not own:
+        return
+
+    def lifted(text: str) -> str:
+        first = _DELIVERED_HEADER_LINE.search(text)
+        if first is None or text[: first.start()].strip() != own:
+            return text
+        return text[first.start() :].strip()
+
+    result.output = lifted(str(result.output or ""))
+    final = str(result.metadata.get("final_message") or "")
+    if final:
+        result.metadata["final_message"] = lifted(final)
+
+
 def _one_space(text: str) -> str:
     """``text`` with each run of whitespace made one space, and trimmed."""
     return " ".join(text.split())
@@ -6973,6 +7010,9 @@ class KubeAgentsHarness(AgentHarness):
                     return _infra_failure(str(exc))
             if not folds:
                 _fold_children(cards_found=False)
+            # A platform turn that handed the ask to cards: its acknowledgement
+            # is progress once a card's report is delivered (#8908).
+            _lift_handoff_ack(result, exchange.fold, profile=target is not None)
             if folds[0] or covered:
                 return result
             turns = 0
