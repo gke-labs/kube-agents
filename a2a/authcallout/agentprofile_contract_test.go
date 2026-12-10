@@ -251,4 +251,7 @@ func TestTheOperatorsCardCarriesTheRoutingFieldsLibReads(t *testing.T) {
 	if len(card.Scripts) != 1 || card.Scripts[0] != "stall-scan" {
 		t.Errorf("scripts = %v, want [stall-scan]: the operator's JSON name and lib's differ", card.Scripts)
 	}
+	if card.Concurrency != 2 {
+		t.Errorf("concurrency = %d, want 2: the operator's JSON name and lib's differ", card.Concurrency)
+	}
 }
