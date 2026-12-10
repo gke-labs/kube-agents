@@ -300,7 +300,8 @@ func (g *Gateway) offeredScripts(rec *SessionRecord, parent TaskRef, c lib.Agent
 		if len(out) == lib.DelegateTargetScriptsMax {
 			break
 		}
-		if lib.ValidateChildScript(sc) != nil || slices.Contains(out, sc) {
+		// A child script's shape (the lib validator's own test).
+		if !lib.ValidSubjectToken(sc) || slices.Contains(out, sc) {
 			continue
 		}
 		if _, no := g.delegateEntryCheck(rec, parent, true, lib.DelegateTask{Addressee: c.Name, Script: sc, Parameters: params}, scopeChecked); no == nil {
