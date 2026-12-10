@@ -4060,6 +4060,25 @@ Mutation(
         "named before anything checked it",
     ),
     Mutation(
+        "A4-script-child-repeated-branch-skips-the-checks",
+        "a2a/gateway/delegation.go",
+        ("\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
+         "\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
+        "test_A4_a_script_child_outside_the_parents_scope_is_refused",
+        "return a script child's route once its card names the script, since "
+        "the card check is the script child's own: it then skips the "
+        "unattended-card, pinned-tier and parent-scope rules, in a line the "
+        "row's list already holds",
+    ),
+    Mutation(
+        "C-delegation-script-branch-repeated",
+        "a2a/gateway/delegation.go",
+        ("\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n",
+         "\t\t\troute.ChildScript = e.Script\n\t\t}\n\t\tif e.Script != \"\" {\n\t\t\treturn route, nil\n\t\t}\n\t\tif profileParent && parent.belowSchedule() {\n"),
+        "test_C_the_gateways_delegation_checks_read_no_script",
+        "the same early return, behind a line the tripwire already lists",
+    ),
+    Mutation(
         "A4-child-script-carried-in-the-attribution",
         "a2a/gateway/authority.go",
         ("raw, err := json.Marshal(attribution{a.Requester, a.Audience, a.Via})",

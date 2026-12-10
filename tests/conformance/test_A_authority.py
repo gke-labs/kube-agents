@@ -989,7 +989,9 @@ class A4AScriptChildIsAskedForAndMintedOnlyAsChecked(unittest.TestCase):
         )
         body = h.go_function_body(h.text("a2a_gateway_delegation"), "delegateEntryCheck")
         lines = [" ".join(line.split("//", 1)[0].split()) for line in body.splitlines()]
-        allowed = {
+        # The exact lines, in order: a listed line repeated (a second
+        # `if e.Script != "" {` that returns early) fails as an unlisted one.
+        allowed = [
             'if e.Script != "" && (!profileParent || parent.TriggerScript == "") {',
             "return nil, refuseEntry(ruleDelegationScriptParent, noticeDelegationRefusedFor+noticeScriptChildParent)",
             "if route, err = g.profileRouteRunning(addressee, e.Parameters, tier, lib.SubmitKindChild, scopeChecked, e.Script, routed); err != nil {",
@@ -998,11 +1000,11 @@ class A4AScriptChildIsAskedForAndMintedOnlyAsChecked(unittest.TestCase):
             "return nil, refuseEntry(ruleDelegationUnknownScript, noticeDelegationRefusedFor+fmt.Sprintf(noticeUnknownScript, "
             'route.Profile, e.Script), "child", route.Profile)',
             "route.ChildScript = e.Script",
-        }
+        ]
         self.assertEqual(
-            [line for line in lines if "Script" in line and line not in allowed], [],
-            "delegateEntryCheck branches on a script outside the script child's own checks, so a "
-            "script child can skip a model child's rule",
+            [line for line in lines if "Script" in line], allowed,
+            "delegateEntryCheck branches on a script outside the script child's own checks, or "
+            "repeats one, so a script child can skip a model child's rule",
         )
         self.assertIn(
             "if !g.parentScopeHolds(capability.Scope(parent.Scope), route.Scope) {",

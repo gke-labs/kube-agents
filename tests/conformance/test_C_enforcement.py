@@ -2407,7 +2407,7 @@ class C1IsolationIsStructural(unittest.TestCase):
         script child (#8282): an entry naming a script, from a parent whose
         record names its run's script (TaskRef.TriggerScript), checked
         against the child's card and then carried to its grant. Those lines
-        are listed (DELEGATION_SCRIPT_LINES), and every one of them is keyed
+        are listed in order (DELEGATION_SCRIPT_LINES), and every one of them is keyed
         on the entry's script, never on the parent's alone.
 
         A tripwire, not a proof: it reads the two files the delegation path
@@ -2419,11 +2419,13 @@ class C1IsolationIsStructural(unittest.TestCase):
         what a script parent's delegation of model children comes to with a
         prompt parent's.
         """
-        unlisted = [line for line in self._script_lines("a2a_gateway_delegation") if line not in self.DELEGATION_SCRIPT_LINES]
+        # The exact lines, in order: a listed line repeated (a second
+        # `if e.Script != "" {` whose body skips the checks) fails as an
+        # unlisted one does.
         self.assertEqual(
-            unlisted, [],
-            "delegation.go reads a script outside the script child's own lines: the delegation "
-            "checks must not tell a script parent's model child from a prompt parent's",
+            self._script_lines("a2a_gateway_delegation"), list(self.DELEGATION_SCRIPT_LINES),
+            "delegation.go reads a script outside the script child's own lines, or repeats one: the "
+            "delegation checks must not tell a script parent's model child from a prompt parent's",
         )
         self.assertEqual(
             self._script_lines("a2a_gateway_delegation_chain"), [],
