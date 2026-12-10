@@ -66,6 +66,9 @@ updates:
   # proposes its lines too, after the cooldown below. That cooldown is the only
   # age gate on those lines: the image build takes them out of uv's own
   # release-age filter. A line is dropped when a Hermes bump reaches it.
+  # python-excluded-packages.txt in the same directory holds names with no
+  # version. The image build refuses a line there that carries one, so a
+  # proposal that adds a version does not build.
   - package-ecosystem: "pip"
     directories:
       - "/"
