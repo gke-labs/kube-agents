@@ -1078,11 +1078,18 @@ func scrubProseSecrets(s string, sink secretSink) string {
 	return scrubNormalized(s, sink, func(n string, code [][2]int, rec func(lo, hi int, named bool)) {
 		for _, m := range proseSecretPattern.FindAllStringSubmatchIndex(n, -1) {
 			lo, hi := m[4], m[5]
-			if markerPrefix(n[lo:]) {
-				// An earlier rule's marker, or the broker's: the value class
-				// stops before "]", so it would read "[redacted" as a value
-				// (#8092, #8920).
+			if strings.HasPrefix(n[lo:], Redacted) {
+				// An earlier rule's marker: the value class stops before
+				// "]", so it would read "[redacted" as a value (#8092).
 				continue
+			}
+			if markerPrefix(n[lo:]) {
+				// A marker in another letter case, such as the broker's, is
+				// skipped the same way, unless a code span holds it with more
+				// text: that span is the value, and is read as one (#8920).
+				if end, ok := codeSpanEnd(code, lo); !ok || strings.EqualFold(n[lo:end], Redacted) {
+					continue
+				}
 			}
 			if end, ok := codeSpanEnd(code, lo); ok && n[lo:end] != Redacted && proseValueRedacted(n[lo:end]) {
 				hi = end // a code-spanned value ends at its closing backtick

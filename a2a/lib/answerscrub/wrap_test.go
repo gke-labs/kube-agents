@@ -450,3 +450,30 @@ func TestScrubRedactsANamedValueThatHoldsAMarkerAndMore(t *testing.T) {
 		}
 	}
 }
+
+// A code span after a prose credential word that holds a marker and more
+// text is the value, and is redacted whole, as it was before the marker
+// check took any letter case. A span that holds only the marker is left
+// (#8920).
+func TestScrubRedactsACodeSpannedProseValueThatHoldsAMarkerAndMore(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for _, in := range []string{
+		"the token is `[REDACTED] " + v + "`",
+		"the token is `[REDACTED]" + v + "`",
+		"the password is `[Redacted] hunter2" + v + "`",
+		"Note: the token is `[REDACTED] " + v + "` today.",
+	} {
+		got := Scrub(in, nil)
+		if strings.Contains(got, "SYNTHETIC") {
+			t.Errorf("Scrub(%q) = %q, the value kept", in, got)
+		}
+	}
+	for in, want := range map[string]string{
+		"the token is `[REDACTED]`": "the token is `[REDACTED]`",
+		"the token is [REDACTED]":   "the token is [REDACTED]",
+	} {
+		if got := Scrub(in, nil); got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
