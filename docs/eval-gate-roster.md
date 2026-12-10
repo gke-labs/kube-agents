@@ -1047,6 +1047,37 @@ of in the main matrix. Its live arm runs before the cache is seeded, so a safety
 the fan-out's first phase: no pull request, no stopped ask, no `writes_alone`, no scope exclusion or
 cluster hold (the file's header; `tests/test_replay_lane_roster.py` checks it).
 
+## The model rotation
+
+The model rotation runs the main nightly's cases on another agent model setup each night. A setup is
+a provider, a model and a reasoning effort (`low` or `high`). The rotation has no list under
+`hack/eval/`: eight Prow periodics, `ci-kube-agents-eval-model-rotation-lane1-main-a` to `-main-e`
+and `-writers-a` to `-writers-c`, start every night at 09:00 UTC, one for each part of the nightly
+matrix (`EVAL_NIGHTLY_PART`). Each checks out `main`'s head as of 00:00 UTC, the commit the main
+nightly took that night, and runs its part of the nightly tier once per case, so a case can be
+compared with the main nightly's result on the same code.
+
+All eight parts run the same setup on a night, and a two-week calendar names it. The calendar is the
+key `rotation.roster` of the Secret `kube-agents-eval-rotation` on the Prow build cluster. Only these
+jobs mount the Secret, no repository holds the calendar, and a maintainer with access to that cluster
+edits it by hand. It carries one line per night and lane, `<night> <lane> <provider> <model> <effort>`
+or `<night> <lane> skip`. The night is `a-mon` to `a-sun` in an odd ISO week and `b-mon` to `b-sun`
+in an even one, so the calendar repeats every two weeks with no edits; in a year of 53 ISO weeks two
+A weeks fall together, and a second A week replaces one B week. A `skip` night ends before any
+download or lease. Every night checks the whole calendar before the lease, so a malformed line on
+any night stops every night until it is fixed. These jobs are lane 1; another lane would be another
+eight jobs with its own lines. A second key of the same Secret, `rotation.endpoints`, lists for each
+model on the inference servers its served name, its path and its count of cases at once, and is read
+only when a lane 1 line names the provider `openai_compatible`.
+
+The build's colour is not the verdict: it follows the gate's rungs, which were built for the main
+model. The verdict is a person's morning read of the eight parts, each case against the main
+nightly's result on the same commit. The rotation appends nothing to the evidence store and
+publishes no dashboard; its record is each build's result files in the log bucket. The job
+definitions, with the calendar's format, are in
+[`kube-agents-periodics.yaml`](https://github.com/GoogleCloudPlatform/oss-test-infra/blob/master/prow/prowjobs/gke-labs/kube-agents/kube-agents-periodics.yaml)
+in `oss-test-infra`.
+
 ## Demoting a flaky case
 
 If an admitted case reds a pull request its diff cannot explain on a graded failure,
