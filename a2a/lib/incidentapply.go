@@ -23,8 +23,9 @@ import (
 // `apply` is not an apply. incidentapply_test.go holds these patterns to the
 // hook's text.
 //
-// One form is this gateway's own: an option button's reply,
-// "<label> — apply Option B" (chat_message.TRIAGE_REPLY), counts when its
+// One form is this gateway's own: an option led by its label,
+// "<label> — apply Option B" (chat_message.TRIAGE_OFFER, and the reply of an
+// option button drawn before its reply named the option alone), counts when its
 // label is one of report's options, as the colon form's text does. Text of
 // that shape whose label is not ("yes — apply") is read as typed.
 func IsIncidentApply(text, report string) bool {
@@ -62,8 +63,8 @@ const (
 	incidentApplyTextEnd           = ".! "
 	incidentApplyRecommendedSuffix = " (recommended)"
 	incidentApplyQuestionEnd       = "?"
-	// triageButtonSep and the two actions are chat_message.TRIAGE_REPLY,
-	// TRIAGE_OPTION_ACTION and TRIAGE_SINGLE_ACTION.
+	// triageButtonSep and the two actions are chat_message.TRIAGE_OFFER
+	// and FIXED_OPTION_REPLY.
 	triageButtonSep          = " — "
 	triageButtonSingleAction = "apply"
 	// buttonClipMark is what the presenter's _clip ends a shortened label with.

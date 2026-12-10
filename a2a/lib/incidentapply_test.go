@@ -36,7 +36,7 @@ func TestIsIncidentApply(t *testing.T) {
 		"apply: Raise the memory limit to 128Mi",
 		"apply Option A: Raise the memory limit to 128Mi (recommended)",
 		"apply C: Scale &amp; wait",
-		// The next presenter's option buttons (chat_message.TRIAGE_REPLY).
+		// An option led by its label (chat_message.TRIAGE_OFFER).
 		"Restore the secret — apply Option B",
 		"Option A: Raise the memory limit to 128Mi — apply Option A",
 		"Raise the memory limit to… — apply Option A",
@@ -144,9 +144,8 @@ func TestIncidentApplyMirrorsTheHook(t *testing.T) {
 		t.Skipf("chat_message source not beside this module: %v", err)
 	}
 	for _, line := range []string{
-		`TRIAGE_REPLY = "{label} — {action}"`,
-		`TRIAGE_OPTION_ACTION = "apply Option {letter}"`,
-		`TRIAGE_SINGLE_ACTION = "apply"`,
+		`FIXED_OPTION_REPLY = re.compile(r"apply(?: Option [A-Z])?")`,
+		`TRIAGE_OFFER = "{label} — {reply}"`,
 	} {
 		if !strings.Contains(string(msg), line) {
 			t.Errorf("chat_message no longer carries %s; update triageButtonLabel to match", line)

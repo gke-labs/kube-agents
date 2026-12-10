@@ -545,8 +545,8 @@ prompt as typed; a steer queued during the task is not looked up, since its sess
 report, and a later message on the conversation is a new task and is.
 
 When the opening reply under an alert's report is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
-`_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option button's
-`<label> — apply Option B` whose label is one of the report's options), the bridge also records it, as the hook does
+`_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option led by its label,
+`<label> — apply Option B`, whose label is one of the report's options), the bridge also records it, as the hook does
 on the Hermes gateway: `POST /v1/incidents/apply` with the thread the key names (only a Slack, Google Chat or
 Teams thread; a session-keyed row is no alert's incident) and the address a card filed in this session carries,
 `card_chat_id` the session and `card_thread_id` the key, so the recurrence hold can find the fix card
