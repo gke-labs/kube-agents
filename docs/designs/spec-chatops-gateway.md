@@ -392,10 +392,15 @@ doesn't replace it; its first edit past submitted does. A restart drops the rela
 state; since the stream was just read empty, a child with none is taken as still submitted
 and given fresh state as the relay would give it, so the notice and the close below survive a
 rollout. Doors that read the line as data (`busyNoticeBackend`, by the delegating turn's
-backend) get none. At the first-event grace, a line that carries the notice is closed in place
-to "⚠️ **didn't start** — the cluster agent didn't start on this in 10 minutes; ask again to
-start a new request" instead of the grace's separate post, so no
-⏳ is left on a line nothing will move. A child first seen past the grace, after an outage, gets
+backend) get none. One rule holds at the first-event grace for every queue notice on a task's
+line (the dispatcher's hold notice and this waiting notice), on a direct
+turn as on a child: the line is closed in place to "⚠️ **didn't start** — the cluster agent
+didn't start on this in 10 minutes; ask again to start a new request" instead of the grace's
+separate post, so no ⏳ is left on a line nothing will move. The relay marks the record
+(`waitingNoticeAt`) when it puts a hold notice on the line, so the close finds it. The closed
+line doesn't name the task, as the post did; the gateway's log line at the grace does (`taskId`).
+No notice promises a start the grace may cut off: the hold notice says, by the agent's name,
+that it is busy with other requests or isn't starting new work right now. A child first seen past the grace, after an outage, gets
 no notice and the grace's post as before. The grace itself, its marker and its release are
 unchanged, and nothing is published.
 

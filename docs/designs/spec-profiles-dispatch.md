@@ -738,8 +738,9 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   sends it from the holds that wait for capacity: a breaker holding the task back, a cap, no
   worker taking it, or a hand-off that failed (`sayHeld`). It doesn't send one for a hold
   that waits on something other than capacity: no config for the profile, an unread lease, a
-  draining profile or an unreachable verifier. It says the workers are busy, or for a breaker, a failed
-  hand-off or a pool with no pod that they aren't starting, with no task id or reason code. It sends it at most once per hold
+  draining profile or an unreachable verifier. It says, by the profile's name, that the agent is busy
+  with other requests, or for a breaker, a failed hand-off or a pool with no pod that it isn't
+  starting new work right now, with no task id, reason code or promise of when it starts. It sends it at most once per hold
   (marked before the publish, since a timed-out publish may have been stored; kept in memory,
   so a restart may repeat it, as may a later capacity hold after a long wait on something else), only while the task is noted waiting, so before it is dispatched
   or ended, and under an envelope id of its own prefix with random bits, never a terminal's; readers tolerate a repeat, and the
