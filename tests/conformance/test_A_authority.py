@@ -5125,6 +5125,18 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
                 self.assertNotIn("a2aScheduleAskWildcard", body, f"{builder} names the schedule asks")
                 self.assertNotIn("a2aScheduleReplyWildcard", body, f"{builder} names the schedule answers")
                 self.assertNotIn("credential.schedule", body, f"{builder} names a schedule relay subject")
+                # And by match, not spelling: a wildcard such as `credential.>`
+                # or `>` in any of its literals reaches both subjects too. A
+                # piece joined with `+` is part of a longer subject, not a grant.
+                code = re.sub(r"//[^\n]*", "", body)
+                for literal in re.findall(r'(?<!\+)(?<!\+ )"([A-Za-z0-9_.*>$-]+)"(?!\s*\+)', code):
+                    if "." not in literal and literal not in ("*", ">"):
+                        continue
+                    for probe in (ask_probe, answer_probe):
+                        self.assertFalse(
+                            self._subject_matches(literal, probe),
+                            f"{builder}'s literal {literal!r} reaches {probe}",
+                        )
 
     def test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn(self) -> None:
         """The gateway's side of the turn-credential ask (#7878).

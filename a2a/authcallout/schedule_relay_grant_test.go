@@ -47,9 +47,13 @@ func TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone(t *testing.T) {
 	default:
 	}
 
-	// The gateway serves the asks.
+	// The gateway serves the asks, answering only a reply subject in the
+	// schedule namespace (lib.ValidScheduleReplySubject), as its handler must.
 	gw, gv := connectStatic(t, h, "gateway", renderedGatewayPassword)
 	if _, err := gw.Subscribe(lib.ScheduleAskWildcard, func(m *nats.Msg) {
+		if !lib.ValidScheduleReplySubject(m.Reply) {
+			return
+		}
 		_ = m.Respond([]byte("answered " + m.Subject))
 	}); err != nil {
 		t.Fatal(err)
