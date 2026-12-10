@@ -31,7 +31,7 @@ const (
 	adminUser           = "admin"
 	adminPass           = "admin-pw"
 	workerPW            = "worker-pw"
-	taskSubjectWildcard = "a2a.tasks.>"
+	taskSubjectWildcard = "a2a.tasks.*.*.*"
 )
 
 // testConfig is the dispatcher's process settings at test speed.
