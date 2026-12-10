@@ -9,10 +9,20 @@ and copies its module's LICENSE into the image. Held here: every such ARG
 default is what hack/licenses holds, each of those images still runs the step
 (found by glob, so a new one is covered), installs go-licenses only through the
 ARG, and each module's LICENSE is the root LICENSE byte for byte.
+
+The release archives (scripts/release/build_release_binaries.sh) run
+notices.sh too, for platforms other than linux and with a README of their own.
+NoticesScriptTest runs the script with a mock go-licenses and holds what an
+image build gets from it unchanged.
 """
 import pathlib
 import re
+import subprocess
+import tempfile
 import unittest
+
+from tests.testing.common import create_minimal_tools_bin, get_isolated_test_env
+from tests.testing.release import MOCK_DEPENDENCY_MODULE, MOCK_GO_LICENSES_LOG, create_mock_go_binary
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 _TOOL_DIR = REPO_ROOT / "hack" / "licenses"
@@ -56,6 +66,11 @@ _ROOT_CONTEXT = ("a2a/Dockerfile.worker",)
 _LICENSE_COPIES = ("a2a/LICENSE", "k8s-operator/LICENSE")
 #: Images built from a module root outside a2a/, which the glob doesn't reach.
 _OTHER_MODULE_CONTEXT = ("k8s-operator/Dockerfile",)
+
+
+#: What notices.sh exits with on a call it cannot read.
+_USAGE_EXIT = 2
+_OS_PACKAGES_LINE = "Operating system packages"
 
 
 def _module_context_dockerfiles() -> list[str]:
@@ -133,6 +148,77 @@ class LicenseNoticesTest(unittest.TestCase):
         for rel in _LICENSE_COPIES:
             with self.subTest(copy=rel):
                 self.assertEqual((REPO_ROOT / rel).read_bytes(), root, f"{rel} differs from the root LICENSE")
+
+
+
+class NoticesScriptTest(unittest.TestCase):
+    """hack/licenses/notices.sh, run with the mock go-licenses the mock go builds."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = pathlib.Path(temp.name)
+        self.bin_dir = create_minimal_tools_bin(self.base)
+        create_mock_go_binary(self.bin_dir)
+        self.module = self.base / "module"
+        self.module.mkdir()
+        self.out = self.base / "out"
+
+    def _save(self, env=None):
+        return subprocess.run(
+            ["sh", str(_TOOL_DIR / "notices.sh"), "save", str(self.module), str(self.out), "./cmd/example"],
+            capture_output=True,
+            text=True,
+            env=get_isolated_test_env(
+                overrides={"PATH": str(self.bin_dir), "GO_LICENSES_BIN": str(self.bin_dir / "mock-go-licenses"), **(env or {})},
+                absent=("GOOS", "GOARCH", "NOTICES_FOR", "LICENSE_FILE"),
+            ),
+            cwd=self.base,
+        )
+
+    def _calls(self):
+        return (self.bin_dir / MOCK_GO_LICENSES_LOG).read_text().splitlines()
+
+    def test_an_image_build_gets_linux_and_the_operating_system_packages_line(self):
+        proc = self._save()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self._calls()
+        self.assertEqual(len(calls), 2, calls)
+        for line in calls:
+            self.assertTrue(line.startswith("GOOS=linux GOARCH= CGO_ENABLED=0 "), line)
+        readme = (self.out / "README").read_text()
+        self.assertIn("software in this image built from", readme)
+        self.assertIn(f"{_OS_PACKAGES_LINE}, their licenses and their source: {_SOURCE_PAGE}", readme)
+        self.assertEqual((self.out / "LICENSE").read_bytes(), (REPO_ROOT / "LICENSE").read_bytes())
+        self.assertTrue((self.out / "third_party" / MOCK_DEPENDENCY_MODULE / "LICENSE").is_file())
+
+    def test_a_named_platform_is_the_one_checked_and_saved(self):
+        proc = self._save(env={"GOOS": "darwin", "GOARCH": "arm64"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = self._calls()
+        self.assertEqual(len(calls), 2, calls)
+        for line in calls:
+            self.assertTrue(line.startswith("GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 "), line)
+        self.assertEqual(
+            (self.out / "third_party" / MOCK_DEPENDENCY_MODULE / "LICENSE").read_text(),
+            "license of a darwin/arm64 dependency\n",
+        )
+
+    def test_an_archive_readme_names_no_operating_system_packages(self):
+        proc = self._save(env={"NOTICES_FOR": "archive"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        readme = (self.out / "README").read_text()
+        self.assertIn("software in this archive built from", readme)
+        self.assertIn("compiled into example\n", readme)
+        self.assertNotIn(_OS_PACKAGES_LINE, readme)
+        self.assertNotIn(_SOURCE_PAGE, readme)
+
+    def test_an_unknown_notices_for_is_refused_before_anything_is_written(self):
+        proc = self._save(env={"NOTICES_FOR": "tarball"})
+        self.assertEqual(proc.returncode, _USAGE_EXIT, proc.stderr)
+        self.assertIn("NOTICES_FOR is 'tarball'", proc.stderr)
+        self.assertFalse(self.out.exists())
+        self.assertFalse((self.bin_dir / MOCK_GO_LICENSES_LOG).exists())
 
 
 if __name__ == "__main__":

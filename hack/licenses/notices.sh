@@ -1,6 +1,6 @@
 #!/bin/sh
-# Third-party license notices for the Go binaries an image ships, and the
-# license gate on their dependencies.
+# Third-party license notices for the Go binaries an image or a release
+# archive ships, and the license gate on their dependencies.
 #
 #   hack/licenses/notices.sh check <module-dir> <package>...
 #   hack/licenses/notices.sh save  <module-dir> <out-dir> <package>...
@@ -18,7 +18,17 @@
 # unless GO_LICENSES_BIN names a binary already built from it. LICENSE_FILE
 # overrides where this repository's LICENSE is read from (an image build copies
 # it next to this script).
+#
+# The dependency set is the one a build without cgo has for GOOS (default
+# linux, which every image is) and GOARCH (default: the host's). NOTICES_FOR
+# names what ships the notices, which the README describes: image (the
+# default) or archive, a release archive of one binary, which has no operating
+# system packages to point at.
 set -eu
+
+DEFAULT_GOOS=linux
+NOTICES_FOR_IMAGE=image
+NOTICES_FOR_ARCHIVE=archive
 
 # Every Go module in this repository has a path under this prefix; the slash
 # keeps a third-party module named github.com/gke-labs/kube-agents-* out of it.
@@ -39,6 +49,14 @@ case "$mode" in
   *) usage ;;
 esac
 [ $# -ge 1 ] || usage
+notices_for=${NOTICES_FOR:-$NOTICES_FOR_IMAGE}
+case "$notices_for" in
+  "$NOTICES_FOR_IMAGE" | "$NOTICES_FOR_ARCHIVE") ;;
+  *)
+    echo "notices.sh: NOTICES_FOR is '$notices_for'; give $NOTICES_FOR_IMAGE or $NOTICES_FOR_ARCHIVE" >&2
+    exit 2
+    ;;
+esac
 
 allowed=$(grep -v '^[[:space:]]*\(#\|$\)' "$here/allowed-licenses.txt" | paste -sd, -)
 # Without pipefail the line above can't fail on its own: an unreadable or
@@ -59,8 +77,9 @@ if [ "$mode" = save ]; then
   mkdir -p "$out"
   out=$(cd "$out" && pwd)
 fi
-# The dependency set the images build: no cgo, linux.
-export CGO_ENABLED=0 GOOS=linux
+# The dependency set the binaries are built with: no cgo, and linux unless the
+# caller names another GOOS.
+export CGO_ENABLED=0 GOOS="${GOOS:-$DEFAULT_GOOS}"
 
 cd "$mod"
 "$bin" check "$@" --allowed_licenses="$allowed" --ignore "$REPO_MODULE_PREFIX"
@@ -74,12 +93,14 @@ cp "$license" "$out/LICENSE"
 mkdir -p "$out/third_party/go"
 cp "$(go env GOROOT)/LICENSE" "$(go env GOROOT)/PATENTS" "$out/third_party/go/"
 {
-  echo "Licenses for the software in this image built from $REPO_URL."
+  echo "Licenses for the software in this $notices_for built from $REPO_URL."
   echo
   echo "LICENSE: kube-agents, Apache License 2.0."
   printf 'third_party/: the license of each Go module compiled into%s\n' "$(for pkg in "$@"; do printf ' %s' "$(basename "$pkg")"; done)"
   echo "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go"
   echo "standard library and runtime, linked into each of them."
-  echo ""
-  echo "Operating system packages, their licenses and their source: $SOURCE_PAGE"
+  if [ "$notices_for" = "$NOTICES_FOR_IMAGE" ]; then
+    echo ""
+    echo "Operating system packages, their licenses and their source: $SOURCE_PAGE"
+  fi
 } > "$out/README"
