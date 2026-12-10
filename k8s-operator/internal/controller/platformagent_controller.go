@@ -342,18 +342,20 @@ const (
 	//
 	// Both status writers carry it, updateStatusReady and
 	// updateStatusDegraded, because the strip happens at render and the render
-	// is above both of them: three refusals park the CR on Degraded after the
+	// is above both of them: some refusals park the CR on Degraded after the
 	// Pod has already been written (A2AProvisionFailed, A2ATLSSecretHeld,
-	// ShellSandboxKeysMissing), and ShellSandboxKeysMissing is where a bare
+	// ShellSandboxKeysMissing, and A2ACredsSecretUnowned when the A2A stack's
+	// own ensure meets it), and ShellSandboxKeysMissing is where a bare
 	// `helm install` sits indefinitely -- the chart renders the sandbox's
 	// authorized-keys Secret only when a public key is supplied. That is the
 	// same chart-default install the webhook is off on, so the one park most
 	// likely to hold a dropped hostPath was the one saying nothing about it.
 	//
-	// The Degraded writer carries it on those three only. The other four
+	// The Degraded writer carries it on those only. The other
 	// refusals return before the render (ForbiddenVolumeMount,
 	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound,
-	// EgressAllowlistRefused), so the Pod left running on such a pass is
+	// EgressAllowlistRefused, and A2ACredsSecretUnowned where the ensure
+	// before the workload meets it), so the Pod left running on such a pass is
 	// whatever the previous pass rendered -- and on an operator rolled out
 	// over a CR whose Deployment a pre-fix render gave real hostPath mounts,
 	// writing the condition there would report the mounts gone while they are
@@ -1686,6 +1688,25 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// not whether; the ensure is idempotent and returns the Secret when it is
 	// there.
 	if _, err := r.ensureA2ACredsSecret(ctx, renderAgent); err != nil {
+		// A Secret at its name that this PlatformAgent does not control is
+		// refused, not adopted (its passwords are of unknown origin). That
+		// waits on a person deleting it, so the pass parks Degraded naming the
+		// Secret and the remedy rather than failing with nothing in status,
+		// and looks again on a timer: the delete raises no event this
+		// controller watches. It parks before the workload renders, so it
+		// takes step 11e's rescue and reconciles the network guardrails first.
+		var unowned *a2aCredsSecretUnownedError
+		if goerrors.As(err, &unowned) {
+			log.Info(unowned.Error())
+			guardrailErr := r.reconcileAgentNetworkGuardrails(ctx, renderAgent)
+			if statusErr := r.updateStatusDegraded(ctx, instance, reasonA2ACredsSecretUnowned, unowned.Error(), workloadNotRendered); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
+			if guardrailErr != nil {
+				return ctrl.Result{}, guardrailErr
+			}
+			return ctrl.Result{RequeueAfter: earlyRequeue(a2aCredsSecretUnownedRequeue)}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("failed to ensure A2A NATS creds: %w", err)
 	}
 	// 12a. The inference gateway's caller keys and their map, and whether
@@ -1776,6 +1797,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return ctrl.Result{}, statusErr
 		}
 		return ctrl.Result{RequeueAfter: earlyRequeue(a2aTLSSecretHeldRequeue)}, nil
+	}
+	// The A2A stack ensures the bus creds Secret again; one planted between
+	// the ensure before the workload and this one parks the same way.
+	var credsUnowned *a2aCredsSecretUnownedError
+	if goerrors.As(err, &credsUnowned) {
+		log.Info(credsUnowned.Error())
+		if statusErr := r.updateStatusDegraded(ctx, instance, reasonA2ACredsSecretUnowned, credsUnowned.Error(), workloadRendered); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{RequeueAfter: earlyRequeue(a2aCredsSecretUnownedRequeue)}, nil
 	}
 	if err != nil {
 		return ctrl.Result{}, err
@@ -5258,9 +5289,10 @@ func setBusProvisionedCondition(agent *agentv1alpha1.PlatformAgent, want bool, j
 // syncA2AConditions keeps the render-derived conditions true of this
 // pass on the paths that rendered the stack and then park Degraded
 // (A2AProvisionFailed, ShellSandboxKeysMissing), where updateStatusDegraded
-// is handed the CR and the refusal and nothing else. Not A2ATLSSecretHeld:
-// that park returns from inside reconcileA2A, before the bus is reconciled,
-// so the conditions this keeps are left as the last full pass wrote them. Without it an install
+// is handed the CR and the refusal and nothing else. Not A2ATLSSecretHeld,
+// nor A2ACredsSecretUnowned from the A2A stack's own ensure: those parks
+// return from inside reconcileA2A, before the bus is reconciled, so the
+// conditions this keeps are left as the last full pass wrote them. Without it an install
 // upgraded from an operator that darkened its gateway, parked on a failing
 // Job re-run, would keep the legacy NoChatBackend condition with the gateway
 // running, and an install parked on missing sandbox keys for a day would never record
@@ -7194,12 +7226,14 @@ const (
 	// ReservedServiceAccountName, ForbiddenVolumeMount,
 	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound.
 	brokerNotReconciled workloadRenderState = iota
-	// workloadNotRendered is the refusal between the broker's reconcile and the
-	// render, which returns with the workload untouched:
-	// EgressAllowlistRefused.
+	// workloadNotRendered is the refusals between the broker's reconcile and
+	// the render, which return with the workload untouched:
+	// EgressAllowlistRefused, and A2ACredsSecretUnowned from the ensure
+	// before the workload.
 	workloadNotRendered
-	// workloadRendered is the three refusals below the render:
-	// A2AProvisionFailed, A2ATLSSecretHeld, ShellSandboxKeysMissing.
+	// workloadRendered is the refusals below the render: A2AProvisionFailed,
+	// A2ATLSSecretHeld, ShellSandboxKeysMissing, and A2ACredsSecretUnowned
+	// when the A2A stack's own ensure meets a Secret planted mid-pass.
 	workloadRendered
 )
 

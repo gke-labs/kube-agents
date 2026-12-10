@@ -2757,12 +2757,40 @@ func (r *PlatformAgentReconciler) a2aReader() client.Reader {
 	return r.Client
 }
 
+const (
+	// reasonA2ACredsSecretUnowned parks the CR Degraded on an
+	// a2aCredsSecretUnownedError.
+	reasonA2ACredsSecretUnowned = "A2ACredsSecretUnowned"
+	// a2aCredsSecretUnownedRequeue is how soon a pass parked on it looks
+	// again. Deleting a Secret the PlatformAgent does not control raises no
+	// event it watches, so the timer is what picks up the remedy.
+	a2aCredsSecretUnownedRequeue = 30 * time.Second
+	// a2aCredsSecretUnownedMessageFormat is that condition's text: namespace,
+	// name.
+	a2aCredsSecretUnownedMessageFormat = "refusing to adopt unowned Secret %s/%s as the A2A bus credentials: it is not controlled by this PlatformAgent, " +
+		"so its passwords are of unknown origin. The agent workload and its bus are not reconciled until it is gone; " +
+		"delete it and the operator creates a fresh one (a controller reference is not a remedy: it would adopt those passwords as they are)"
+)
+
+// a2aCredsSecretUnownedError is a Secret at the bus credentials' name that this
+// PlatformAgent does not control. It is neither adopted nor repaired, so the
+// pass stops here and Reconcile parks Degraded with reasonA2ACredsSecretUnowned
+// and this message. It names the Secret and the remedy and nothing from the
+// Secret's data.
+type a2aCredsSecretUnownedError struct {
+	name types.NamespacedName
+}
+
+func (e *a2aCredsSecretUnownedError) Error() string {
+	return fmt.Sprintf(a2aCredsSecretUnownedMessageFormat, e.name.Namespace, e.name.Name)
+}
+
 // ensureA2ACredsSecret creates the per-user credential Secret once and then
 // leaves it alone: regenerating on reconcile would invalidate every connected
 // client every few seconds. The one thing it
 // changes on an existing Secret is a missing or empty key, which it fills.
 // An existing Secret at the name that this PlatformAgent doesn't control is
-// refused rather than adopted or repaired.
+// refused with an a2aCredsSecretUnownedError rather than adopted or repaired.
 func (r *PlatformAgentReconciler) ensureA2ACredsSecret(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*corev1.Secret, error) {
 	name := types.NamespacedName{Name: a2aCredsSecretName(agent), Namespace: agent.Namespace}
 	existing := &corev1.Secret{}
@@ -2772,7 +2800,7 @@ func (r *PlatformAgentReconciler) ensureA2ACredsSecret(ctx context.Context, agen
 		// for the callout keys and the door's token: one created by anything
 		// else is neither trusted for its passwords nor overwritten.
 		if !metav1.IsControlledBy(existing, agent) {
-			return nil, fmt.Errorf("refusing to adopt unowned Secret %s/%s as the A2A NATS credentials; delete it and the operator creates a fresh one (a controller reference is not a remedy: it would adopt passwords of unknown origin as they are)", name.Namespace, name.Name)
+			return nil, &a2aCredsSecretUnownedError{name: name}
 		}
 		repaired := false
 		if existing.Data == nil {
