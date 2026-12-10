@@ -6562,7 +6562,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-a0c60bf5
+  name: platformagent-a2a-provision-78df56f4
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -6697,7 +6697,7 @@ spec:
               fetchOriginAtSeq and docs/designs/spec-nats-deployment.md.\n$NATS stream
               info TASKS >/dev/null 2>&1 || $NATS stream add TASKS --allow-direct \\\n
               \ --subjects='a2a.tasks.>' --storage=file --retention=limits \\\n  --max-age=72h
-              --max-bytes=8589934592 --discard=old --replicas=\"${STREAM_REPLICAS}\" \\\n
+              --max-bytes=8388608K --discard=old --replicas=\"${STREAM_REPLICAS}\" \\\n
               \ --max-msgs-per-subject=4096 \\\n  --max-consumers=110 --defaults\n\n#
               The TASKS durables whose name and filter are fixed (#4173): the gateway's\n#
               event relay and the bridge's intake. Made here, so their readers bind to
@@ -6793,10 +6793,10 @@ spec:
               the Job ends Failed once its backoff is spent\n# (A2AProvisionFailed). Not
               exit 2: a Job failed by its podFailurePolicy is\n# what the bus reshape
               reads as the TASKS width refusal\n# (busProvisionRefusedOnlyForWidth), whatever
-              the code. natscli 0.1.5's\n# JSON escapes the subject's \">\" as \\u003e,
-              so both spellings count.\ncap_info=\"$($NATS stream info KV_cap --json |
-              tr -d ' \\t\\r\\n')\"\ncap_info_cfg=\"$(printf '%s' \"${cap_info}\" | sed
-              -e 's/,\"created\":.*//' -e 's/\"metadata\":{[^}]*}//')\"\ncap_info_age=\"$(printf
+              the code. natscli's JSON\n# (0.1.5 and 0.5.1 alike) escapes the subject's
+              \">\" as \\u003e, so both\n# spellings count.\ncap_info=\"$($NATS stream
+              info KV_cap --json | tr -d ' \\t\\r\\n')\"\ncap_info_cfg=\"$(printf '%s'
+              \"${cap_info}\" | sed -e 's/,\"created\":.*//' -e 's/\"metadata\":{[^}]*}//')\"\ncap_info_age=\"$(printf
               '%s' \"${cap_info_cfg}\" | grep -o '\"max_age\":[0-9]\\{1,\\}' | head -n1
               | cut -d: -f2 || true)\"\nif [ -z \"${cap_info_age}\" ] || [ \"${cap_info_cfg#\\{\\\"config\\\":}\"
               = \"${cap_info_cfg}\" ]; then\n  echo \"could not read the config off the
@@ -7016,7 +7016,7 @@ spec:
               above this render's 8589934592. It holds ${cap_held} bytes, half the\" >&2\n
               \   echo \"  new cap or more, and a lower that close to what it holds could
               evict. Once it holds less:\" >&2\n  fi\n  echo \"    nats stream edit TASKS
-              --max-bytes=8589934592\" >&2\n  report_findings=\"${report_findings}${report_findings:+,}\\\"tasks_max_bytes\\\":{\\\"live\\\":${cap_live},\\\"held\\\":${cap_held},\\\"want\\\":8589934592,\\\"safe\\\":${cap_safe}}\"\nfi\ncap_check
+              --max-bytes=8388608K\" >&2\n  report_findings=\"${report_findings}${report_findings:+,}\\\"tasks_max_bytes\\\":{\\\"live\\\":${cap_live},\\\"held\\\":${cap_held},\\\"want\\\":8589934592,\\\"safe\\\":${cap_safe}}\"\nfi\ncap_check
               TOPICS-JOURNAL 1073741824\nif [ \"${cap_over}\" = \"1\" ]; then\n  cap_safe=0\n
               \ if [ \"${cap_held}\" -lt $((1073741824 / 2)) ]; then\n    cap_safe=1\n
               \   echo \"NOTE: TOPICS-JOURNAL carries max_bytes=${cap_live}, above this
@@ -7138,7 +7138,7 @@ spec:
               value: "3"
             - name: CAP_BUCKET_MAX_AGE_SECONDS
               value: "604800"
-          image: natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375
+          image: natsio/nats-box:0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f
           name: provision
           resources:
             limits:
