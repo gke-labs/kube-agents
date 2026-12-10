@@ -845,7 +845,7 @@ does, and answers once they have ended or after 10 s; the bridge waits up to 15 
 session's turn meanwhile. A stopped turn's `kanban_create` is refused. A server without the
 route answers 404, logged, and the turn runs on. A shutdown and the deadline send no stop, and
 neither does a cancel that ends the wait between two refused attempts ("Executors" above), since
-no turn started.
+the server started no turn.
 Turns on one session run one at a time; a task still waiting for the previous turn
 when its deadline passes ends `reason: session-busy - waited <d> for the session's previous
 turn; no request was sent`, and one cancelled while waiting ends `canceled-before-start`. The
@@ -854,8 +854,8 @@ failures name themselves in the status message:
 | Reason                          | When                                                                                                                                                                                                 | Eval harness class |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
 | `hermes-rate-limited`           | the run cap's 429 once its retry runs out, any other 429, or `X-Hermes-Failure-Reason` naming the provider's rate limit or billing                                                                   | infrastructure     |
-| `hermes-api-unreachable`        | no response: still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed                                                                    | infrastructure     |
-| `hermes-api-refused`            | the drain's 503 once its retry runs out, or any other 4xx answer: the server refused the request before running a turn                                                                               | infrastructure     |
+| `hermes-api-unreachable`        | no response: a connection still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed                                                       | infrastructure     |
+| `hermes-api-refused`            | the drain's 503 once its retry runs out, or a 4xx answer other than a 429: the server refused the request before running a turn                                                                      | infrastructure     |
 | `session-busy`                  | the deadline passed while the task waited for the session's previous turn; no request was sent                                                                                                       | infrastructure     |
 | `hermes-api-failed`             | any other 5xx answer, or a 200 whose turn Hermes marks failed; the message carries the status, session and the error or a body tail                                                                  | persona            |
 | `hermes-api-unreadable`         | a 2xx answer that is not a chat completion with at least one choice                                                                                                                                  | persona            |
