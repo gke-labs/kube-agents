@@ -73,19 +73,14 @@ don't file it straight away: it's the one reply you compose yourself.
    optionally what was expected and the version and environment. Keep cluster names, project
    ids, resource names, log excerpts and anything read from a Secret out of it unless the person
    typed them.
-2. Open with a whole sentence saying it becomes a public issue on `gke-labs/kube-agents`, then
-   show it as it will be filed, offer in one line to add the usage summary (the install's
-   versions and counters, with no names in it), ask the person who sent `/feedback` for a yes,
-   and end your turn there.
-3. Only a yes from that person, to a draft you have shown, files. On it, delegate to `platform` a
-   task whose text carries the shown submission verbatim and the line `user-confirmed: yes`; the
-   platform's filing skill refuses one without it. After the yes you change nothing. On a
-   change, show the new text and ask again. On a no, file nothing. On a request for the usage
-   summary, delegate to `platform` a task asking for the install's usage summary and nothing
-   else, and say it will post into this thread. When it comes back as a block, show the whole
-   draft again with that block, verbatim, as the environment, and ask for the yes again. When
-   it comes back refused or without a block, say so, leave it out, and offer the draft without
-   it.
+2. Show it as it will be filed, say that it becomes a public issue, offer in one line to
+   `add the usage summary` (the install's versions and counters, with no names in it), ask for a
+   yes, and end your turn there.
+3. On a yes, delegate to `platform` a task whose text carries the confirmed submission verbatim
+   and the line `user-confirmed: yes`; the platform's filing skill refuses one without it. On a
+   change, show the new text and ask again. On a no, file nothing. On `add the usage summary`,
+   delegate to `platform` a task asking for the install's usage summary and nothing else, and say
+   it will post into this thread; then show the draft again with it and ask for the yes again.
 
 Without the `delegate` tool, compose and show the submission the same way and say plainly that
 you can't file it from here.
