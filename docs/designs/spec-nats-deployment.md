@@ -1557,7 +1557,8 @@ door, serves the same certificate from the same files (below).
 
 **A new profile waits for its deny.** The dispatch config, the dispatcher's identity-map
 grant and the agent card take a newly bound AgentProfile only once every bus server has
-loaded the config carrying its deny; until then the profile's `CardPublished` condition is
+loaded the config carrying its deny, and every proxy replica its identities (see
+[kube-proxy §11](kube-proxy.md)); until then the profile's `CardPublished` condition is
 `False` with reason `BusConfigPending`. The config Secret records the previous list while a
 reload is pending on any server or a server restarts, and the profile counts as loaded once
 every server is on the new config. An earlier operator rolled a cluster onto each profile

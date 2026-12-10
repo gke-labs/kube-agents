@@ -1146,6 +1146,106 @@ class C1IsolationIsStructural(unittest.TestCase):
                         "a peer is admitted to a port other than the metrics listener's",
                     )
 
+    def test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else(self) -> None:
+        """kube-proxy's metrics port admits the collector and the operator's pods,
+        and the operator reaches no other port.
+
+        The operator reads each kube-proxy replica's loaded profile map
+        generation from its pod IP on the metrics port (#8155), as it reads the
+        broker's. The policy selects kube-proxy's pods and governs their
+        ingress, and each peer of the proxy port's rule names the pods it
+        admits by plain labels. That rule must not widen kube-proxy's ingress past it: one
+        peer, the operator's pods in the operator's namespace (both selectors in
+        that one peer, so the namespace and the pod label must both match), on
+        the metrics port alone. The proxy port's rule admits only its callers
+        and never the operator. Read from every rendered golden, with the
+        operator in its default namespace.
+        """
+        labels = h.text("operator_metrics_peer")
+
+        def go_const(name: str) -> str:
+            match = re.search(rf"^\s*(?:const\s+)?{name}\s*=\s*\"([^\"]+)\"", labels, re.MULTILINE)
+            self.assertIsNotNone(match, f"{name} is no longer a string constant")
+            return match.group(1)
+
+        operator = [{
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kubeagents-system"}},
+            "podSelector": {"matchLabels": {go_const("operatorPodNameLabel"): go_const("operatorPodNameValue")}},
+        }]
+        collector = [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "gke-gmp-system"}}}]
+        goldens = dict(h.golden_documents())
+        goldens["golden_settled"] = h.yaml_documents("golden_settled")
+        for golden, documents in goldens.items():
+            with self.subTest(golden=golden):
+                deployments = [
+                    d for d in h.objects_of_kind(documents, "Deployment")
+                    if d["metadata"]["name"].endswith("-kube-proxy")
+                ]
+                policies = [
+                    p for p in h.objects_of_kind(documents, "NetworkPolicy")
+                    if p["metadata"]["name"].endswith("-kube-proxy")
+                ]
+                self.assertEqual(len(deployments), 1, "the golden renders no single kube-proxy Deployment")
+                self.assertEqual(len(policies), 1, "the golden renders no single kube-proxy NetworkPolicy")
+                ports = {
+                    p.get("name"): p["containerPort"]
+                    for c in h.containers_of(deployments[0]) for p in c.get("ports") or []
+                }
+                self.assertIn("kube-metrics", ports, "kube-proxy declares no metrics port")
+                self.assertIn("https", ports, "kube-proxy declares no proxy port")
+                metrics = [{"port": ports["kube-metrics"], "protocol": "TCP"}]
+                # The policy selects kube-proxy's pods, by labels they carry,
+                # and governs their ingress: one that selects no pod admits
+                # everything, and the API server reports that as success.
+                spec = policies[0]["spec"]
+                selector = spec.get("podSelector") or {}
+                required = selector.get("matchLabels") or {}
+                pod_labels = ((deployments[0]["spec"].get("template") or {}).get("metadata") or {}).get("labels") or {}
+                self.assertEqual(set(selector), {"matchLabels"}, "kube-proxy's policy selector is not plain matchLabels")
+                self.assertTrue(required, "kube-proxy's policy selects every pod in the namespace")
+                self.assertEqual(
+                    required, {key: pod_labels.get(key) for key in required},
+                    "kube-proxy's policy selects labels its pods do not carry: requires %r, pod carries %r"
+                    % (required, pod_labels),
+                )
+                self.assertIn("Ingress", spec.get("policyTypes") or [], "kube-proxy's policy governs no ingress")
+                rules = spec.get("ingress") or []
+                self.assertEqual(
+                    len(rules), 3,
+                    "kube-proxy's policy admits more than its callers, the collector and the operator",
+                )
+                self.assertEqual(
+                    rules[0].get("ports"), [{"port": ports["https"], "protocol": "TCP"}],
+                    "the callers' rule opens a port other than the proxy port",
+                )
+                for peer in rules[0].get("from") or [{}]:
+                    self.assertEqual(
+                        set(peer), {"podSelector"},
+                        "the proxy port admits a peer that is not a pod in the agent's namespace: %r" % peer,
+                    )
+                    # Plain, non-empty matchLabels: an empty selector admits
+                    # every pod in the namespace (the operator's own, on a
+                    # single-namespace install), and matchExpressions can name
+                    # the operator where this check doesn't look.
+                    self.assertEqual(
+                        set(peer["podSelector"]), {"matchLabels"},
+                        "a peer of the proxy port's rule is not plain matchLabels: %r" % peer,
+                    )
+                    self.assertTrue(
+                        peer["podSelector"]["matchLabels"],
+                        "a peer of the proxy port's rule selects every pod in the namespace",
+                    )
+                    self.assertNotIn(
+                        go_const("operatorPodNameLabel"), peer["podSelector"]["matchLabels"],
+                        "the proxy port admits the operator",
+                    )
+                self.assertEqual(rules[1], {"from": collector, "ports": metrics}, "the collector's rule changed")
+                self.assertEqual(
+                    rules[2], {"from": operator, "ports": metrics},
+                    "the operator's rule admits more than the operator's pods, in the operator's namespace, "
+                    "on the metrics port",
+                )
+
     # The audit-report store listener (#5619): its port and the name of it,
     # which the Service targets.
     _REPORT_STORE_PORT = 8700
