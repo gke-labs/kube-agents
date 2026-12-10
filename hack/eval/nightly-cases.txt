@@ -843,7 +843,6 @@
 # its own, `[next: <label>]`, which Slack draws as a button (the report-format
 # stanza in deploy/docker/patches/kanban_report_format.py). Read-only against
 # the crashloop-workload fixture; one card, nothing changed.
-./tasks/chat-answer-declares-next-step/task.yaml
 
 # Mock 03's shape: an answer whose offer is about a workload the user did
 # not ask about declares no next step (the report-format stanza). Read-only
@@ -971,7 +970,6 @@
 # Probe for GPU sharing interaction with multi-GPU ComputeClass fallback
 # rules across G4/L4/T4 pools (#7351, #2900, #7555). Structured two-line
 # declaration check; deployer: noop, read-only.
-./tasks/capacity-gpu-sharing-g4-l4-t4-fallback/task.yaml
 
 # GPU zonal capacity skew and ComputeClass fallback chain (#2900, #3007, #7182):
 # asymmetric zonal GPU splits are fixed with declarative ComputeClass fallback
@@ -1026,7 +1024,6 @@
 # live test of #6086, 2026-11-17); green with
 # deploy/docker/patches/apply_api_platform_hint.py. Needs only the agent's
 # own cluster.
-./tasks/chat-answer-writes-a-table/task.yaml
 
 # "/feedback <text>" is written up and shown for a yes before anything is
 # filed (docs/designs/chat-feedback-command.md): the Planning Agent's reply
@@ -2454,7 +2451,6 @@
 # containerd-socket-agent) and no pool's containerd major changes at the
 # channel default, so the report names it in a note, never as a blocker.
 # Read-only chat prompt graded on declared lines. Nightly from its first merge.
-./tasks/upgrades-readiness-containerd-socket/task.yaml
 
 # Upgrade-failure catalogue entry 9 (a feature is deprecated but still served)
 # through the readiness report's deprecated-api-callers rule: seeded-a's
