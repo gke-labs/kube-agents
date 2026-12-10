@@ -206,19 +206,29 @@ def output_format(argv: list[str]) -> str | None:
     return FORMAT_JSON if _metadata_read(argv) is not None else None
 
 
-def check_argv(argv: list[str]) -> None:
+def check_argv(argv: list[str], listing_clause: str | None = None) -> None:
     """Raise MetadataRefusal for a metadata read with a --filter other than a
     pinned one (or a TEMPLATE_TAG_FILTER on `instance-templates list`), or any
-    --sort-by or --flatten."""
+    --sort-by or --flatten.
+
+    `listing_clause` is the clause the proxy itself ANDed onto the filter for
+    an excluded cluster (cluster_metadata_scope.listing_clause), which names
+    node names only. Only that exact text is set aside, and the caller's part
+    is judged as above; a caller who writes the same words gets no pass."""
     read = _metadata_read(argv)
     if read is None:
         return
     words, flags = read
     if SORT_BY_FLAG in flags or FLATTEN_FLAG in flags:
         raise MetadataRefusal(UNREADABLE_FILTER)
-    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(flags.get(FILTER_FLAG, "")):
+    asked = flags.get(FILTER_FLAG)
+    if asked is not None and listing_clause:
+        asked = cluster_metadata_scope.caller_part_of_filter(asked, listing_clause)
+    if asked is None:
         return
-    if FILTER_FLAG in flags and flags[FILTER_FLAG] not in PINNED_FILTERS:
+    if words == TEMPLATE_LIST and TEMPLATE_TAG_FILTER.fullmatch(asked):
+        return
+    if asked not in PINNED_FILTERS:
         raise MetadataRefusal(UNREADABLE_FILTER)
 
 

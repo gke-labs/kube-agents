@@ -201,6 +201,19 @@ class ProfileApiRelayRefusalTest(unittest.TestCase):
             "a request with no principal is not a profile caller",
         )
 
+    def test_a_project_task_gets_no_relay_read(self):
+        # #6667: what the relay grants a project target is the broker-surface
+        # design's to decide (profile-reads-with-no-cluster.md row 16), so
+        # until it does, each entry of the set is refused, on the task's own
+        # project too.
+        principal = profile_principal(target=task_confinement.ProjectTarget(TARGET.project))
+        for rule_id, path, resource in self.each_read():
+            with self.subTest(rule=rule_id):
+                self.assertEqual(
+                    (task_confinement.RULE_TASK_TARGET, credential_proxy.PROFILE_API_RELAY_PROJECT_TASK),
+                    self.refusal(rule_id, path, resource, principal=principal),
+                )
+
     def test_the_two_cluster_entries_are_refused(self):
         for rule_id, path in gke_paths(TARGET.project).items():
             with self.subTest(rule=rule_id):

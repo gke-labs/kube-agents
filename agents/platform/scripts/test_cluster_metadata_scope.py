@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -551,6 +552,104 @@ class ListingScopeTest(unittest.TestCase):
         out = json.loads(cluster_metadata_scope.filtered_cluster_list(body, PROJECT, exclusions))
         self.assertEqual([c["id"] for c in out["clusters"]], ["2", "3"])
         self.assertEqual(out["missingZones"], [])
+
+    NODE = "gke-scratch-default-pool-87211b12-yw3r"
+    OTHER_NODE = "gke-other-default-pool-87211b12-yw3r"
+
+    def test_the_compute_node_listings_drop_an_excluded_clusters_nodes_by_name(self):
+        # #7066: a node VM, its boot disk and its pool's instance group are each
+        # named gke-<cluster>- (gk3- on Autopilot).
+        exclusions = self.exclusions(EXCLUDED)
+        clause = 'NOT name~"^gk[e3]-(scratch-)"'
+        for argv in (
+            ["gcloud", "compute", "instances", "list"],
+            ["gcloud", "compute", "instance-groups", "managed", "list", "--zones=us-central1-a"],
+            ["gcloud", "beta", "compute", "instances", "list"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.listing(argv, exclusions)[-1], f"--filter={clause}")
+        out = self.listing(["gcloud", "compute", "instances", "list", "--filter=status=RUNNING"], exclusions)
+        self.assertEqual(out[-1], f"--filter=(status=RUNNING) AND {clause}")
+        node = exclusions.node_name_pattern()
+        for name in (self.NODE, "gk3-scratch-pool-1-362a4fd7-6qhq", "gke-scratch-default-pool-87211b12-grp"):
+            with self.subTest(name=name):
+                self.assertRegex(name, node)
+        self.assertNotRegex(self.OTHER_NODE, node)
+
+    def test_a_disk_listing_drops_boot_disks_and_disks_attached_to_an_excluded_clusters_nodes(self):
+        out = self.listing(["gcloud", "compute", "disks", "list", "--project", PROJECT, "--format=json"], self.exclusions(EXCLUDED))
+        self.assertEqual(
+            out[-1], '--filter=NOT name~"^gk[e3]-(scratch-)" AND NOT users~"/instances/gk[e3]-(scratch-)"',
+        )
+        users = out[-1].split('"')[3]
+        url = f"https://www.googleapis.com/compute/v1/projects/{PROJECT}/zones/us-central1-a/instances/"
+        self.assertRegex(url + self.NODE, users)
+        self.assertNotRegex(url + self.OTHER_NODE, users)
+
+    def test_a_snapshot_listing_drops_snapshots_of_an_excluded_clusters_node_disks(self):
+        exclusions = self.exclusions(EXCLUDED)
+        out = self.listing(["gcloud", "compute", "snapshots", "list"], exclusions)
+        self.assertEqual(out[-1], '--filter=NOT sourceDisk~"/disks/gk[e3]-(scratch-)"')
+        tail = out[-1].split('"')[1]
+        disk = "https://www.googleapis.com/compute/v1/projects/{p}/zones/us-central1-a/disks/{d}"
+        self.assertRegex(disk.format(p=PROJECT, d=self.NODE), tail)
+        self.assertNotRegex(disk.format(p=PROJECT, d=self.OTHER_NODE), tail)
+        self.assertNotRegex(disk.format(p=PROJECT, d="data-gke-scratch-1"), tail)
+
+    def test_a_sole_tenant_node_listing_drops_a_node_hosting_an_excluded_clusters_node(self):
+        out = self.listing(
+            ["gcloud", "compute", "sole-tenancy", "node-groups", "list-nodes", "group-a", "--zone=us-central1-a"],
+            self.exclusions(EXCLUDED),
+        )
+        self.assertEqual(out[-1], '--filter=NOT instances~"/instances/gk[e3]-(scratch-)"')
+        tail = out[-1].split('"')[1]
+        url = f"https://www.googleapis.com/compute/v1/projects/{PROJECT}/zones/us-central1-a/instances/"
+        self.assertRegex(url + self.NODE, tail)
+        self.assertNotRegex(url + self.OTHER_NODE, tail)
+
+    def test_an_asset_search_drops_an_excluded_clusters_resources_and_its_nodes(self):
+        exclusions = self.exclusions(EXCLUDED)
+        out = self.listing(
+            ["gcloud", "asset", "search-all-resources", f"--scope=projects/{PROJECT}",
+             "--asset-types=container.googleapis.com/Cluster"],
+            exclusions,
+        )
+        cluster_term, node_term = (part.split('"')[1] for part in out[-1].split(" AND "))
+        dropped = (
+            f"//container.googleapis.com/projects/{PROJECT}/locations/us-central1/clusters/scratch",
+            f"//container.googleapis.com/projects/{PROJECT}/locations/us-central1/clusters/scratch/nodePools/default-pool",
+            f"//compute.googleapis.com/projects/{PROJECT}/zones/us-central1-a/instances/{self.NODE}",
+            f"//compute.googleapis.com/projects/{PROJECT}/zones/us-central1-a/disks/{self.NODE}",
+            f"//compute.googleapis.com/projects/{PROJECT}/zones/us-central1-a/instanceGroupManagers/gke-scratch-default-pool-87211b12-grp",
+        )
+        kept = (
+            f"//container.googleapis.com/projects/{PROJECT}/locations/us-central1/clusters/scratchy",
+            f"//compute.googleapis.com/projects/{PROJECT}/zones/us-central1-a/instances/{self.OTHER_NODE}",
+            f"//compute.googleapis.com/projects/{PROJECT}/zones/us-central1-a/instances/web-gke-scratch-1",
+        )
+        for name in dropped:
+            with self.subTest(dropped=name):
+                self.assertTrue(re.search(cluster_term, name) or re.search(node_term, name))
+        for name in kept:
+            with self.subTest(kept=name):
+                self.assertFalse(re.search(cluster_term, name) or re.search(node_term, name))
+
+    def test_the_new_listings_are_unchanged_with_nothing_excluded_and_on_help(self):
+        # The helper rewrites one scope file, so each case builds its own.
+        for clusters, argv in (
+            ((), ["gcloud", "compute", "instances", "list"]),
+            ((), ["gcloud", "asset", "search-all-resources"]),
+            ((EXCLUDED,), ["gcloud", "compute", "disks", "list", "--help"]),
+            ((EXCLUDED,), ["gcloud", "compute", "addresses", "list"]),
+            ((EXCLUDED,), ["gcloud", "compute", "instances", "list-usable"]),
+        ):
+            with self.subTest(argv=argv):
+                self.assertIs(self.listing(argv, self.exclusions(*clusters)), argv)
+
+    def test_a_node_listing_whose_filter_could_swallow_the_clause_is_refused(self):
+        with self.assertRaises(ExcludedCluster):
+            self.listing(["gcloud", "compute", "instances", "list", "--filter=(a"], self.exclusions(EXCLUDED))
+
 
 
 class NamespaceLogClauseTest(unittest.TestCase):

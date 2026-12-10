@@ -211,8 +211,8 @@ answer. Each other question of #5705 stays with that issue.
 
 - Verifier parity (rows 2 and 19): the fixtures hold both verifiers to the two target shapes and
   to the refusal of each other key set, of an empty `location` or `cluster`, and of a permit
-  beside a project target. One fixture shows that the verifiers of the release before refuse a
-  project target.
+  beside a project target. A test replays the release before's required target keys through the
+  whole verifier and shows each accepted project-target fixture refused.
 - The capability verifier (row 3): under a grant whose scope is `project/<id>`, a cluster target
   of that project is refused and the project target is admitted.
 - Conformance rows, each with its mutation: a project task's call that names another project

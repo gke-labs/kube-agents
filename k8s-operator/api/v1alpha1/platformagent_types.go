@@ -418,7 +418,11 @@ type ScopeExcludeSpec struct {
 	// by instance id alone stays in. A read of its node's serial port is
 	// refused. A session's
 	// or profile task's gcloud container clusters list and operations list
-	// leave it out as well (by name, so a same-named cluster elsewhere too).
+	// leave it out as well (by name, so a same-named cluster elsewhere too),
+	// its compute instances, disks, managed instance groups, snapshots and
+	// sole-tenant nodes listings leave out its nodes by their instance name,
+	// and its asset search leaves it out. The other Compute reads stay
+	// unfiltered; the security page names them.
 	// Every other caller's project-wide reads stay allowed (the project's
 	// cluster list, for one), and these still cover it through them only:
 	// the daily upgrade-readiness watch's version table (its in-cluster
