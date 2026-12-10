@@ -1,0 +1,2 @@
+change: "a Pub/Sub platform plugin route that names no sender gets a warning at startup"
+meets: "Only installs that enable the Pub/Sub platform plugin and add a route of their own. Such a route with no `sender` runs as before, and the gateway logs one warning for it at each start. A later release starts no run for a route that names no sender. Before that upgrade, add `sender: <name>` to the route (a DNS-1123 label of at most 40 characters), or remove the route. The route that ships for the stockout investigator needs no change."
