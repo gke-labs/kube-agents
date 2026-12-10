@@ -182,6 +182,56 @@ func TestAProjectRepositoryIsIndexedIntoTheProjectBankOnly(t *testing.T) {
 	}
 }
 
+// A record that fails ValidateRecord is never indexed into the project bank,
+// role: project or not, and each one is logged by id and counted as dropped.
+// The shared loader keeps an invalid project record for the shared sync's
+// delete; the project path must not retain it.
+func TestAProjectRecordThatFailsValidationIsNeverIndexed(t *testing.T) {
+	const repo = "acme/plans"
+	listProject(t, repo)
+	good := projectRecord("LES-2026-301", goodPR)
+	// An active lesson with no evidence.pull_request and an empty scope.
+	heldProject := projectRecord("LES-2026-300", goodPR)
+	heldProject.Meta.Status, heldProject.Meta.Scope = StatusActive, RecordScope{}
+	plain := heldProject
+	plain.Meta.ID, plain.Meta.Role = "LES-2026-302", ""
+	for _, r := range []*Record{&good, &heldProject, &plain} {
+		r.Meta.Repo = repo
+	}
+	if !HeldProjectRecord(heldProject) || len(ValidateRecord(plain)) == 0 {
+		t.Fatal("the fixtures no longer fail validation")
+	}
+	broker := projectBroker(t, projectSnapshot(t, good, heldProject, plain), "project")
+	hs := &projectHindsight{}
+	hsSrv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer hsSrv.Close()
+	cur, err := NewCurator(CuratorConfig{
+		RepoDir: t.TempDir(), VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops",
+		Hindsight: NewHindsightClient(hsSrv.URL, DefaultBankID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	cur.log = slog.New(slog.NewTextHandler(&logs, nil))
+
+	resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: repo})
+	if !resp.OK || !slices.Equal(resp.Upserted, []string{good.Meta.ID}) {
+		t.Fatalf("IndexRepo: %+v, want only the valid record upserted", resp)
+	}
+	if got := hs.retained[ProjectBankID]; !slices.Equal(got, []string{good.DocumentID(repo)}) {
+		t.Errorf("retained in the project bank: %v", got)
+	}
+	for _, id := range []string{heldProject.Meta.ID, plain.Meta.ID} {
+		if !strings.Contains(logs.String(), "id="+id+" refusal=\"the record is not valid\"") {
+			t.Errorf("%s was not logged as refused:\n%s", id, logs.String())
+		}
+	}
+	if !strings.Contains(logs.String(), "dropped=2") {
+		t.Errorf("the index run did not count both invalid records as dropped:\n%s", logs.String())
+	}
+}
+
 // The curator's list and the broker's must agree: a snapshot of a listed
 // repository the broker doesn't label project indexes nothing.
 func TestAProjectIndexRefusesASnapshotTheBrokerDoesNotLabelProject(t *testing.T) {

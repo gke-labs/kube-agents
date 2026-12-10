@@ -5681,6 +5681,14 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, ", project)
         self.assertLess(project.index('if why := SourcesRefusal(r.Meta.Sources); why != "" {'),
                         project.index("SyncProjectRecordsToHindsight("))
+        # Each knowledge record must also pass ValidateRecord: the shared
+        # loader keeps an invalid project record for the shared sync's
+        # delete, so the project path loads on its own and syncs only the
+        # records that passed.
+        self.assertNotIn("loadSingleDirRecordsForIndex(", project)
+        self.assertIn("if len(ValidateRecord(r)) != 0 {", project)
+        self.assertIn("for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {", project)
+        self.assertLess(project.index("if len(ValidateRecord(r)) != 0 {"), project.index("SyncProjectRecordsToHindsight("))
         self.assertNotIn("indexedRepoRecords", project)
         self.assertNotIn("contextRepoRecords", project)
         # Only that path asks the broker for a project snapshot: every other
