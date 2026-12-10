@@ -1507,8 +1507,9 @@ type AgentCard struct {
 	YieldToPinned bool `json:"yieldToPinned,omitempty"`
 	// ScriptsOnly says the profile runs script-run tasks alone (AgentProfile
 	// spec.scriptsOnly, #5622): the gateway refuses it any other submission,
-	// a chat turn, a delegation or a schedule run with a prompt, and leaves
-	// it off a delegating task's target list. A card from an operator that
+	// a chat turn, a model child or a schedule run with a prompt, and leaves
+	// it off a delegating task's target list but a script run's, which may
+	// hand it a script child (#8282). A card from an operator that
 	// predates the field doesn't say so, and the dispatcher's own refusal
 	// (DispatchProfile.ScriptsOnly) is the second check.
 	ScriptsOnly bool `json:"scriptsOnly,omitempty"`

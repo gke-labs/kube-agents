@@ -78,6 +78,12 @@ const (
 	// in a chain a schedule started: such a turn never gets the delegate
 	// tool (wakeMayDelegate), so one arriving anyway is refused here too.
 	noticeBelowScheduleSession = "a turn in a chain a schedule started doesn't delegate"
+	// noticeScriptChildParent refuses a script child (#8282) asked for by a
+	// task that isn't a script run.
+	noticeScriptChildParent = "only a scheduled script run can hand a script to another agent"
+	// noticeUnknownScript refuses a script child whose script the child
+	// profile's card doesn't name.
+	noticeUnknownScript = "%s has no script %s"
 	// noticeWakeNotGranted refuses a delegation from a wake the gateway
 	// didn't let delegate again (wakeMayDelegate): it has no delegate tool,
 	// so one arriving anyway is refused.
@@ -159,8 +165,10 @@ const profileGrantDelegate = "dispatcher"
 
 // mintTaskCapability mints a task's root grant: against the resolved profile
 // for a profile route, binding claims (runClaimsFor, the same value the
-// submission's authority block claims), and as mintCapability does for
-// everything else.
+// submission's authority block claims) and the route's child script, and as
+// mintCapability does for everything else. It is the one gateway writer of a
+// grant's ChildScript, which it takes from the route alone: a child's grant
+// is a fresh root, so nothing of the parent's grant reaches it.
 func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee string, route *profileRoute, claims capability.RunClaims) (*capability.Ref, error) {
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
@@ -173,11 +181,21 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 		Requester:    claims.Requester,
 		Interactive:  claims.Interactive,
 		ScheduledRun: claims.ScheduledRun,
+		ChildScript:  route.ChildScript,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &ref, nil
+}
+
+// routeChildScript is the child script a task's route carries, "" for a task
+// with no profile route.
+func routeChildScript(route *profileRoute) string {
+	if route == nil {
+		return ""
+	}
+	return route.ChildScript
 }
 
 // submissionPayload is the submission's message: the text, for a profile
@@ -361,6 +379,12 @@ type profileRoute struct {
 	// none. Only a trigger run sets it: a child task keeps its own
 	// profile's cap (#8121).
 	MaxTurns int32
+	// ChildScript is a script child's script (#8282), set only by
+	// delegateEntryCheck from that child's own delegate entry, once the
+	// child's card names it (cardListsScript). mintTaskCapability mints it
+	// into the child's grant and startTaskWith into its authority block;
+	// empty on every other route, so no other task's grant names one.
+	ChildScript string
 }
 
 // routeAuthors is the people a task is routed for, as its call site knows
@@ -679,9 +703,10 @@ func (g *Gateway) scriptRouteFor(addressee string, params map[string]string, tie
 // profileRouteRunning is profileRouteWith for a task that runs script, or a
 // model turn when script is "". Every route is resolved here, so a
 // scriptsOnly profile (AgentProfile spec.scriptsOnly, #5622) is refused a
-// chat turn, a delegation and a schedule run with a prompt alike, and a
+// chat turn, a model child and a schedule run with a prompt alike, and a
 // delegating task's target list (profileDelegateTargets, which probes
-// through here) never offers it.
+// through here) offers it only for a script child (#8282), whose script is
+// the delegate entry's own, checked against the card by delegateEntryCheck.
 func (g *Gateway) profileRouteRunning(addressee string, params map[string]string, tier capability.Tier, kind string, scopeChecked bool, script string, authors routeAuthors) (*profileRoute, error) {
 	if g.routeAuthorsHook != nil {
 		g.routeAuthorsHook(addressee, kind, authors)
