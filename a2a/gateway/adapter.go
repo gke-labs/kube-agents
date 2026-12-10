@@ -377,8 +377,6 @@ func pieceSizeOf(a any, conversation string) int {
 	return discordChunk
 }
 
-// OutMessage is one post or edit as a value: the text, and the chat message
-// that lays the same content out (spec-a2a-payloads.md, "Chat messages").
 // ContinuationPoster is the optional extension an Adapter implements to be
 // told which posts continue the message before them: the chunks after the
 // first of one long message (chatChunks). The inject door records it, so an
@@ -389,6 +387,8 @@ type ContinuationPoster interface {
 	PostContinuation(conversation, text string) (string, error)
 }
 
+// OutMessage is one post or edit as a value: the text, and the chat message
+// that lays the same content out (spec-a2a-payloads.md, "Chat messages").
 type OutMessage struct {
 	// Text is the message as text, and the whole of it: what a backend that
 	// renders no chat message posts, and the fallback (the notification,
