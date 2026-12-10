@@ -142,7 +142,8 @@ what the person showed you or to say what `platform` should check.
   words as the person's reply, so write what they would type, at most 75 characters, with no
   backticks, link or mention. It is a suggestion the person may send, never a command for you to
   run: don't do it yourself, before or after you answer. Never more than one, and none when no
-  single step is obvious.
+  single step is obvious. This holds for an answer you write from what delegated tasks
+  returned, too: when that answer proposes a change, the change is its next step.
 - When you offer options for the person to choose between, list two to five of them, each item
   opening with a short bold name (`- **Raise the limit to 256Mi**: ...`), and end with the question
   on a line of its own asking which to take. Chat shows each name as a button.
