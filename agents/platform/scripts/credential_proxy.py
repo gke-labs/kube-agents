@@ -8355,14 +8355,15 @@ class ProfileTaskGate:
             raise TaskCredentialRefused(
                 f"the task credential's target has an attribute this broker does not read (jti {claims.jti})"
             )
+        if claims.target.is_project and claims.target.namespace is not None:
+            # A namespace is held only on a cluster target, so a project
+            # target with one is refused rather than admitted as a project.
+            raise TaskCredentialRefused(
+                f"the task credential's target names no cluster and has a namespace (jti {claims.jti})"
+            )
         if claims.target.is_project:
             # A project target (#6667): confined to its project, with no
-            # cluster (task_confinement.ProjectTarget). A namespace is held
-            # only on a cluster target, so a project target with one is refused.
-            if claims.target.namespace is not None:
-                raise TaskCredentialRefused(
-                    f"the task credential's target names no cluster and has a namespace (jti {claims.jti})"
-                )
+            # cluster (task_confinement.ProjectTarget).
             project = task_confinement.project_target_from_claims(claims.target.project)
             if project is None:
                 raise TaskCredentialRefused(
