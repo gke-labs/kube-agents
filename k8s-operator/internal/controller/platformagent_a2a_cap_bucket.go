@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -103,6 +105,14 @@ const (
 	capBucketReasonHealthy = "Healthy"
 	// capBucketReasonNearFull: it holds a2aCapBucketNearFullPercent or more.
 	capBucketReasonNearFull = "NearFull"
+	// capBucketReasonUnprovisionedRoute: the bucket sources, mirrors or
+	// republishes, or another stream republishes into its subjects. The
+	// provision Job gives no stream any of these, and the capability
+	// verifier refuses every entry they put in the bucket (and every read
+	// while the bucket itself has one), so the condition says which.
+	capBucketReasonUnprovisionedRoute = "UnprovisionedRoute"
+	// capBucketRouteTextMax caps each route's text in the message.
+	capBucketRouteTextMax = 120
 	// a2aCapBucketNearFullPercent is the fill the condition turns False at.
 	a2aCapBucketNearFullPercent = 80
 )
@@ -134,7 +144,79 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 	if err != nil {
 		return err
 	}
+	if routes := capBucketRoutes(streams); len(routes) != 0 {
+		return p.setCondition(ctx, agent, capBucketRouteCondition(routes, capBucketAges(bucket.MaxAge, bound, driver)))
+	}
 	return p.setCondition(ctx, agent, capBucketCondition(held, limit, bucket.MaxAge, bound, driver))
+}
+
+// capBucketRoutes describes each route into or out of the cap bucket the
+// bus's stream report shows, in a stable order: the bucket's own sources,
+// mirror and republish, then each other stream whose republish destination
+// overlaps the bucket's subjects.
+func capBucketRoutes(streams map[string]a2aBusStream) []string {
+	capStream := "KV_" + a2aCapBucket
+	var routes []string
+	if b, ok := streams[capStream]; ok {
+		if b.Sources != 0 {
+			routes = append(routes, fmt.Sprintf("%s sources from %d other stream(s)", capStream, b.Sources))
+		}
+		if b.Mirror {
+			routes = append(routes, capStream+" mirrors another stream")
+		}
+		if b.RePublishDest != "" {
+			routes = append(routes, fmt.Sprintf("%s republishes onto %q", capStream, capBucketRouteText(b.RePublishDest)))
+		}
+	}
+	names := make([]string, 0, len(streams))
+	for name := range streams {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		dest := streams[name].RePublishDest
+		if name != capStream && dest != "" && subjectsOverlap(dest, "$KV."+a2aCapBucket+".>") {
+			routes = append(routes, fmt.Sprintf("stream %q republishes onto %q", capBucketRouteText(name), capBucketRouteText(dest)))
+		}
+	}
+	return routes
+}
+
+// capBucketRouteText is s cut to capBucketRouteTextMax bytes, so a long
+// stream name or subject can't grow the condition without bound.
+func capBucketRouteText(s string) string {
+	if len(s) <= capBucketRouteTextMax {
+		return s
+	}
+	return s[:capBucketRouteTextMax] + "..."
+}
+
+// subjectsOverlap reports whether some subject matches both NATS subject
+// patterns a and b ("*" one token, ">" one or more trailing tokens).
+func subjectsOverlap(a, b string) bool {
+	at, bt := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; ; i++ {
+		if i == len(at) || i == len(bt) {
+			return len(at) == len(bt)
+		}
+		x, y := at[i], bt[i]
+		if x == ">" || y == ">" {
+			return true
+		}
+		if x != "*" && y != "*" && x != y {
+			return false
+		}
+	}
+}
+
+// capBucketRouteCondition is A2ACapBucketHealthy while the bucket has a route
+// the provision Job does not give it. It takes precedence over the fill: the
+// verifier refuses capabilities meanwhile, which matters more than room.
+func capBucketRouteCondition(routes []string, ages string) metav1.Condition {
+	return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionFalse, Reason: capBucketReasonUnprovisionedRoute,
+		Message: fmt.Sprintf("The cap bucket has a route the provision Job does not give it: %s. "+
+			"The capability verifier refuses every entry such a route puts in the bucket, and refuses every capability while the bucket itself sources, mirrors or republishes. "+
+			"Remove the route from the named stream's config. %s", strings.Join(routes, "; "), ages)}
 }
 
 // capBucketFill is the fullest reading of the cap bucket among servers that

@@ -218,7 +218,7 @@ func TestReadinessIsFalseUntilTheBucketIsBound(t *testing.T) {
 	t.Cleanup(nc.Close)
 
 	var serving atomic.Bool
-	mux := readyMux(nc, &serving)
+	mux := readyMux(nc, &serving, &driftGuard{})
 
 	// Connected but still binding: the fresh-install window.
 	if got := probe(mux, "/readyz"); got != http.StatusServiceUnavailable {

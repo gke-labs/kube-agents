@@ -455,6 +455,31 @@ not from application code we have to write -- but a denial test worded as "the c
 fails against a correctly configured server, and the natural repair is to weaken it to "the connect
 succeeds", which asserts nothing at all.
 
+### Only a minter's write is an entry
+
+Besides a minter's write, the bucket can receive messages the server writes from stream config: a
+source copies another stream's messages in, and can rename their subjects; a republish on any stream
+in the account publishes that stream's messages again on other subjects, and the bucket stores
+whatever lands on `$KV.cap.>`.
+
+So the verifier accepts only a minter's write, and reports any such route:
+
+- **Per read.** It reads an entry by revision with its headers (`capability.NewStore`), and accepts
+  only one whose headers are those `Minter.Write` stores (`capability.MintedHeaders`). The server
+  stamps a sourced message with `Nats-Stream-Source`, and a republished one with `Nats-Stream`,
+  `Nats-Subject`, `Nats-Sequence` and `Nats-Last-Sequence`, so neither passes. A refused entry is a
+  refusal, as a missing one is.
+- **Per config.** Every 30 seconds it reads the bucket's config, and while a setting the
+  provisioning Job gives it is gone (deletes denied, new entries refused when full, its one subject,
+  one value per key, the byte floor, no source, mirror or republish, not sealed) it refuses every
+  capability and reports unready. Both clear when the setting is back.
+- **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
+  report shows the bucket sourcing, mirroring or republishing, or another stream republishing onto
+  its subjects.
+
+An entry such a route writes over a minted one at the same key (the bucket keeps one value per key)
+is refused, and so are references to the minted one: that fails closed.
+
 ### The subject prefix does not prove entitlement
 
 Worth stating separately, because two drafts of this design got it wrong in two different places

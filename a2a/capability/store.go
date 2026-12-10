@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -51,35 +53,94 @@ var VerifierAPISubjects = []string{
 	"$JS.API.STREAM.MSG.GET." + Stream,
 }
 
-// kvStore is the verifier's read side.
-type kvStore struct{ kv jetstream.KeyValue }
+// MintedHeaders is every header Minter.Write stores on an entry: the
+// expected-last-sequence-per-subject that makes the write a create. The read
+// side accepts an entry carrying these and nothing else of its own, so a
+// header added to Write must be added here, and TestAMintedEntryPassesTheGuard
+// fails until it is.
+var MintedHeaders = []string{jetstream.ExpectedLastSubjSeqHeader}
+
+// ErrBucketDrifted is what a store wrapped by the verifier's config check
+// returns while the bucket's config has lost a provisioned setting: every read
+// is refused until the setting is back (cmd/verifier capbucket.go).
+var ErrBucketDrifted = errors.New("capability: the bucket's config is not the provisioned one")
+
+// kvOperationHeader marks a KV delete or purge (the library's KV-Operation).
+const kvOperationHeader = "KV-Operation"
+
+// ErrNotMinted is what the store returns for a message in the bucket that
+// Minter.Write did not write: one the server copied in from another stream
+// (a source, which stamps Nats-Stream-Source) or republished into the
+// bucket's subjects (which stamps Nats-Stream, Nats-Subject, Nats-Sequence and
+// Nats-Last-Sequence), or one carrying any header of a publisher's own. The
+// bucket's own config is checked separately; this check is per read, so it
+// holds between those checks and for a republish set on another stream.
+var ErrNotMinted = errors.New("capability: the entry was not written by a minter")
+
+// checkMinted refuses m unless its headers are a minted entry's. A direct get
+// answers with the stream, subject, sequence and time stamp added as headers,
+// one value each; a message that already carried any of them (a republish)
+// answers with two, and a plain stream get returns only what was stored.
+// Header names are compared exactly: the server writes its own canonically,
+// and any other spelling is a publisher's and refused.
+func checkMinted(m *jetstream.RawStreamMsg, key string, revision uint64) error {
+	for name, vals := range m.Header {
+		ok := len(vals) == 1
+		switch name {
+		case jetstream.StreamHeader:
+			ok = ok && vals[0] == Stream
+		case jetstream.SubjectHeader:
+			ok = ok && vals[0] == Subject(key)
+		case jetstream.SequenceHeader:
+			ok = ok && vals[0] == strconv.FormatUint(revision, 10)
+		case jetstream.TimeStampHeaer:
+		default:
+			ok = ok && slices.Contains(MintedHeaders, name)
+		}
+		if !ok {
+			return fmt.Errorf("%w: header %q", ErrNotMinted, name)
+		}
+	}
+	return nil
+}
+
+// streamStore is the verifier's read side. It reads the bucket as a stream,
+// not through jetstream.KeyValue, because a KV entry exposes no headers and
+// checkMinted needs them. The grants are the same: STREAM.INFO to bind, and
+// DIRECT.GET or STREAM.MSG.GET to read by sequence.
+type streamStore struct{ stream jetstream.Stream }
 
 // NewStore binds the bucket for reading. Only the verification service calls
 // this; a broker that did would be refused by the server at the first get.
 func NewStore(ctx context.Context, js jetstream.JetStream) (Store, error) {
-	kv, err := js.KeyValue(ctx, Bucket)
+	st, err := js.Stream(ctx, Stream)
 	if err != nil {
 		return nil, fmt.Errorf("bind %s bucket: %w", Bucket, err)
 	}
-	return kvStore{kv: kv}, nil
+	return streamStore{stream: st}, nil
 }
 
-func (s kvStore) GetRevision(ctx context.Context, key string, revision uint64) ([]byte, error) {
+func (s streamStore) GetRevision(ctx context.Context, key string, revision uint64) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, storeGetTimeout)
 	defer cancel()
 	backoff := reachBackoffInitial
 	for {
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, storeGetAttemptTimeout)
-		e, err := s.kv.GetRevision(attemptCtx, key, revision)
+		m, err := s.stream.GetMsg(attemptCtx, revision)
 		cancelAttempt()
 		switch {
 		case err == nil:
-			return e.Value(), nil
-		case errors.Is(err, jetstream.ErrKeyNotFound), errors.Is(err, jetstream.ErrKeyDeleted), errors.Is(err, jetstream.ErrInvalidKey):
-			// GetRevision fetches by stream sequence and then checks the
-			// message's subject matches the key, so a pin that resolves to
-			// some other key's write lands here rather than returning the
-			// wrong entry. An invalid key name can never exist in the bucket.
+			// The sequence is the revision; the subject must be the key's,
+			// so a pin that resolves to some other key's write is not found
+			// rather than returned. A delete or purge marker is not an entry.
+			if m.Subject != Subject(key) || m.Header.Get(kvOperationHeader) != "" {
+				return nil, ErrNotFound
+			}
+			if err := checkMinted(m, key, revision); err != nil {
+				return nil, err
+			}
+			return m.Data, nil
+		case errors.Is(err, jetstream.ErrMsgNotFound):
 			return nil, ErrNotFound
 		case !isTransientStoreErr(err) || ctx.Err() != nil:
 			return nil, err

@@ -1968,6 +1968,12 @@ type a2aBusStream struct {
 	// MaxAge is the stream's configured max_age, read the same way; zero
 	// is no age, or no config reported.
 	MaxAge time.Duration
+	// RePublishDest is the destination of the stream's republish, "" for
+	// none; Sources counts the streams it sources from, and Mirror is true
+	// when it mirrors one. Read the same way, for A2ACapBucketHealthy.
+	RePublishDest string
+	Sources       int
+	Mirror        bool
 }
 
 // busMigrationStreamsOverCap says why a one to three migration can't start,
@@ -2070,6 +2076,11 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 				Config struct {
 					MaxConsumers int           `json:"max_consumers"`
 					MaxAge       time.Duration `json:"max_age"`
+					RePublish    *struct {
+						Dest string `json:"dest"`
+					} `json:"republish"`
+					Sources []json.RawMessage `json:"sources"`
+					Mirror  json.RawMessage   `json:"mirror"`
 				} `json:"config"`
 				State struct {
 					Bytes     int64     `json:"bytes"`
@@ -2085,7 +2096,12 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 	streams := map[string]a2aBusStream{}
 	for _, account := range jsz.AccountDetails {
 		for _, stream := range account.Streams {
-			streams[stream.Name] = a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers, MaxAge: stream.Config.MaxAge}
+			st := a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers, MaxAge: stream.Config.MaxAge,
+				Sources: len(stream.Config.Sources), Mirror: len(stream.Config.Mirror) != 0 && string(stream.Config.Mirror) != "null"}
+			if stream.Config.RePublish != nil {
+				st.RePublishDest = stream.Config.RePublish.Dest
+			}
+			streams[stream.Name] = st
 		}
 	}
 	return streams, nil
