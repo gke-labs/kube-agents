@@ -44,6 +44,10 @@ func TestIsIncidentApply(t *testing.T) {
 		// The button shape with a label that is no option: read as typed.
 		"yes — apply",
 		"ok — apply Option B",
+		// An empty label leaves only a lead of a dash and spaces, which the
+		// hook's _APPLY_LEAD consumes too: incident_context._is_apply answers
+		// true for " — apply Option B".
+		" — apply Option B",
 		// Leads RE2 needed spelling out for.
 		"@bot\u00a0apply",
 		"ok<@U1>apply",
@@ -71,7 +75,6 @@ func TestIsIncidentApply(t *testing.T) {
 		"",
 		// A button reply whose label is not this report's option.
 		"Delete the namespace — apply Option B",
-		" — apply Option B",
 		"Restore the secret — apply Option B please",
 	}
 	for _, text := range notApplies {
