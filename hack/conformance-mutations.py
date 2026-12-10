@@ -2471,8 +2471,8 @@ Mutation(
     Mutation(
         "B1-mcp-write-tool-allowed",
         "agents/platform/scripts/mcp_policy.py",
-        ('        "list_operations",\n    }\n)\n',
-         '        "list_operations",\n        "patch_k8s_resource",\n    }\n)\n'),
+        ('        "run_preflight_check",\n    }\n)\n',
+         '        "run_preflight_check",\n        "patch_k8s_resource",\n    }\n)\n'),
         "test_B1_the_broker_refuses_every_gke_mcp_write_tool",
         "add the one write tool a workflow seems to need to the gke read set -- "
         "every Platform Agent can then patch any workload in the fleet on the "
