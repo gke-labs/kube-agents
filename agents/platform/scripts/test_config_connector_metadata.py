@@ -92,9 +92,7 @@ class CheckCallTest(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 self.assertEqual(ccm.check_call("gke", call(ccm.DESCRIBE_TOOL, **arguments)), ccm.REFUSED_DESCRIBE)
         for arguments in ({"resourceType": "containercluster", "CustomColumns": "X:.spec"},
-                          {"resourceType": "containercluster", "custom_columns": "X:.spec"},
-                          # Go folds the long s and the Kelvin sign onto s and k.
-                          {"resourceType": "containercluster", "cu\u017ftomColumns": "X:.spec"}):
+                          {"resourceType": "containercluster", "custom_columns": "X:.spec"}):
             with self.subTest(arguments=arguments):
                 self.assertEqual(ccm.check_call("gke", call(**arguments)), ccm.REFUSED_COLUMNS)
         # A key the server may read as resourceType, beside one the broker reads.
@@ -105,6 +103,19 @@ class CheckCallTest(unittest.TestCase):
                 self.assertEqual(ccm.check_call("gke", call(**arguments)), ccm.REFUSED_ARGUMENTS)
                 self.assertIsNone(ccm.redact_reply("gke", call(**arguments), reply({"output": ""})))
         self.assertIsNone(ccm.check_call("gke", call(resourceType="pod", Output_Format="YAML")))
+        # Go folds the long s onto s; any key outside ASCII is refused.
+        for arguments in ({"resourceType": "containercluster", "cu\u017ftomColumns": "X:.spec"},
+                          {"re\u017fourceType": "pod"}):
+            with self.subTest(arguments=arguments):
+                self.assertEqual(ccm.check_call("gke", call(**arguments)), ccm.REFUSED_ARGUMENTS)
+
+    def test_a_resource_type_outside_ascii_reaches_the_two_kinds(self):
+        # Go lowercases U+0130 to i, so a RESTMapper resolves this to containerclusters.
+        for value in ("conta\u0130nerclusters", "gcpconta\u0130nernodepool", "pod\u212a"):
+            with self.subTest(value=value):
+                self.assertTrue(ccm.reaches_by_arguments(ccm._arguments({"resourceType": value})))
+        self.assertEqual(ccm.check_call("gke", call(resourceType="conta\u0130nerclusters", customColumns="M:.spec")),
+                         ccm.REFUSED_COLUMNS)
 
     def test_an_output_format_outside_the_four_is_refused_for_any_kind(self):
         for fmt in ("jsonpath={.spec.nodeConfig.metadata}", "go-template={{.spec}}", "custom-columns=X:.spec", "name", 7):
@@ -259,6 +270,14 @@ class RedactReplyTest(unittest.TestCase):
             reply({"output": 7}),
             json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": PLANTED}]}}).encode(),
             json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}).encode(),
+            # A batch, a text that isn't a string, nesting too deep, and repeated keys.
+            json.dumps([json.loads(reply({"output": yaml.safe_dump(CLUSTER)}))]).encode(),
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": 7}]}}).encode(),
+            b'{"jsonrpc": "2.0", "id": 1, "result": ' + b"[" * 100000 + b"]" * 100000 + b"}",
+            reply({"output": "[" * 100000 + "]" * 100000}),
+            reply({"output": json.dumps(CLUSTER)[:-1] + ', "apiVersion": "v1"}'}),
+            reply({"output": yaml.safe_dump(CLUSTER) + "apiVersion: v1\n"}),
+            b'{"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"output": "a"}, "structuredContent": {"output": "b"}}}',
         ):
             with self.subTest(body=body):
                 self.assertIsNone(ccm.redact_reply("gke", message, body))
@@ -274,11 +293,38 @@ class RedactReplyTest(unittest.TestCase):
             with self.subTest(message=message):
                 self.assertEqual(ccm.redact_reply(server, message, body), (body, False))
 
-    def test_no_resources_and_a_json_rpc_error_pass(self):
+    def test_no_resources_passes_and_a_json_rpc_error_keeps_its_code_alone(self):
         message = call(resourceType="containercluster", outputFormat="json")
         self.redacted(message, {"output": "No resources found in infra namespace."})
-        error = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "x"}}).encode()
-        self.assertEqual(ccm.redact_reply("gke", message, error), (error, True))
+        self.redacted(call(resourceType="containercluster"), {"output": "No resources found"})
+        error = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": PLANTED,
+                                                                  "data": PLANTED}}).encode()
+        out, reached = ccm.redact_reply("gke", message, error)
+        self.assertTrue(reached)
+        self.assertEqual(json.loads(out), {"jsonrpc": "2.0", "id": 1,
+                                           "error": {"code": -32000, "message": ccm.WITHHELD_ERROR}})
+
+    def test_keys_it_doesnt_know_are_dropped(self):
+        response = {"output": yaml.safe_dump(CLUSTER), "raw": {"k": PLANTED}}
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "extra": PLANTED, "result": {
+            "content": [{"type": "text", "text": json.dumps(response), "annotations": {"x": PLANTED}}],
+            "structuredContent": response, "_meta": {"raw": PLANTED}}}).encode()
+        out, _ = ccm.redact_reply("gke", call(resourceType="containercluster", outputFormat="yaml"), body)
+        self.assertNotIn(PLANTED.encode(), out)
+        reply_ = json.loads(out)
+        self.assertEqual(set(reply_), {"jsonrpc", "id", "result"})
+        self.assertEqual(set(reply_["result"]), {"content", "structuredContent"})
+        self.assertEqual(set(reply_["result"]["structuredContent"]), {"output"})
+
+    def test_an_all_namespaces_table_passes(self):
+        table = ("NAMESPACE   NAME   AGE   READY   STATUS     STATUS AGE\n"
+                 "infra       c      5m    True    UpToDate   5m\n")
+        self.redacted(call(resourceType="containercluster"), {"output": table})
+
+    def test_a_versioned_row_prefix_is_judged(self):
+        table = ("NAME                                                          AGE   STARTUP\n"
+                 "containercluster.v1beta1.container.cnrm.cloud.google.com/c   5m    " + PLANTED + "\n")
+        self.assertIsNone(ccm.redact_reply("gke", call(resourceType="all"), reply({"output": table})))
 
 
 if __name__ == "__main__":

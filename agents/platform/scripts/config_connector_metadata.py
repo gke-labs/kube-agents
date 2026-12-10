@@ -23,7 +23,10 @@ server could resolve to them (`reaches_by_arguments`). For such a call:
 
 Argument names are read as the server may read them, in any letter case and
 with or without underscores (``resourceType``, ``ResourceType``,
-``resource_type``); a call that names one argument twice that way is refused,
+``resource_type``); a call that names one argument twice that way, or names
+one with a character outside ASCII, is refused. A ``resourceType`` with a
+character outside ASCII reaches the two kinds, since Go folds some of those
+characters onto ASCII letters,
 and so is a ``get_k8s_resource`` call with an ``outputFormat`` outside table,
 wide, yaml and json, whatever its kind.
 
@@ -34,7 +37,9 @@ only what can be about the two kinds is judged: a YAML or JSON object of the
 two kinds is redacted, a describe whose object is one of them is refused, and
 so is a table read with ``customColumns``.
 
-Output with no object of the two kinds passes as it came.
+Output with no object of the two kinds passes as it came. In a reply that
+reaches the two kinds, keys this module doesn't know are dropped, a JSON-RPC
+error keeps only its code, and any shape it can't read is refused.
 
 Every check returns None, or a refusal the relay answers with.
 """
@@ -65,15 +70,20 @@ RESOURCE_TYPES = frozenset({
     "containernodepool", "containernodepools", "gcpcontainernodepool", "gcpcontainernodepools",
     "gcp", "all",
 })
-# The words whose table rows the server prefixes with the kind and group.
-ROW_PREFIXES = tuple(f"{word}.{GROUP}/" for word in ("containercluster", "containernodepool"))
+# The words a table row of the two kinds starts with (`containercluster.<group>/name`,
+# with or without a version).
+ROW_WORDS = frozenset({"containercluster", "containernodepool"})
+# The keys a reply may carry; others are dropped from a reply that reaches the two kinds.
+REPLY_KEYS = frozenset({"jsonrpc", "id", "result", "error"})
+RESULT_KEYS = frozenset({"content", "structuredContent", "isError"})
+RESPONSE_KEYS = {GET_TOOL: frozenset({"output", "errors"}), DESCRIBE_TOOL: frozenset({"description", "errors"})}
 
 # A table section of the two kinds may carry only these columns: the API
 # server's Name and the CRDs' printer columns, none of which reads spec.
-TABLE_COLUMNS = frozenset({"NAME", "AGE", "READY", "STATUS", "STATUS AGE"})
+TABLE_COLUMNS = frozenset({"NAMESPACE", "NAME", "AGE", "READY", "STATUS", "STATUS AGE"})
 TABLE_FORMATS = frozenset({"", "table", "wide"})
 PARSED_FORMATS = frozenset({"json", "yaml"})
-NO_RESOURCES = re.compile(r"^No resources found( in \S+ namespace)?\.$")
+NO_RESOURCES = re.compile(r"^No resources found( in \S+ namespace)?\.?$")
 COLUMN_GAP = re.compile(r" {2,}")
 
 REDACTED = "[REDACTED]"
@@ -143,7 +153,9 @@ def _arguments(arguments: Any) -> dict[str, Any]:
         return {}
     canonical: dict[str, Any] = {}
     for key, value in arguments.items():
-        name = _canonical(key) if isinstance(key, str) else key
+        if not isinstance(key, str) or not key.isascii():
+            raise Ambiguous(repr(key))
+        name = _canonical(key)
         if name in canonical:
             raise Ambiguous(name)
         canonical[name] = value
@@ -182,7 +194,7 @@ def reaches_by_arguments(arguments: dict[str, Any]) -> bool:
     that isn't a string reaches them: the server's reading of it is unknown.
     """
     value = arguments.get("resourcetype")
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value.isascii():
         return True
     for part in value.split(","):
         word = part.split("/", 1)[0].strip().casefold().split(".", 1)[0]
@@ -290,12 +302,37 @@ def redact_document(doc: Any) -> int:
     return 0
 
 
+def _no_duplicates(pairs: list[tuple[Any, Any]]) -> dict[Any, Any]:
+    obj: dict[Any, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise Unreadable("a key is repeated")
+        obj[key] = value
+    return obj
+
+
+def _yaml_loader() -> Any:
+    import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+
+    class Loader(yaml.SafeLoader):
+        """SafeLoader that refuses a repeated mapping key, which it would otherwise read last-wins."""
+
+    def mapping(loader: Any, node: Any, deep: bool = False) -> Any:
+        loader.flatten_mapping(node)
+        return _no_duplicates(
+            [(loader.construct_object(k, deep=deep), loader.construct_object(v, deep=deep)) for k, v in node.value]
+        )
+
+    Loader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, mapping)
+    return Loader
+
+
 def _redact_parsed(output: str, output_format: str) -> str:
     if NO_RESOURCES.match(output.strip()):
         return output
     if output_format == "json":
         try:
-            doc = json.loads(output)
+            doc = json.loads(output, object_pairs_hook=_no_duplicates)
         except ValueError as exc:
             raise Unreadable("the output is not JSON") from exc
         if not redact_document(doc):
@@ -304,7 +341,7 @@ def _redact_parsed(output: str, output_format: str) -> str:
     import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
 
     try:
-        docs = [doc for doc in yaml.safe_load_all(output) if doc is not None]
+        docs = [doc for doc in yaml.load_all(output, Loader=_yaml_loader()) if doc is not None]  # noqa: S506 - a SafeLoader subclass
     except yaml.YAMLError as exc:
         raise Unreadable("the output is not YAML") from exc
     if not sum(redact_document(doc) for doc in docs):
@@ -324,7 +361,7 @@ def check_table(output: str) -> None:
         if not lines or (len(lines) == 1 and NO_RESOURCES.match(lines[0].strip())):
             continue
         rows = [line.split(None, 1)[0] for line in lines[1:]]
-        if rows and all("/" in row and not row.startswith(ROW_PREFIXES) for row in rows):
+        if rows and all("/" in row and row.casefold().split(".", 1)[0].split("/", 1)[0] not in ROW_WORDS for row in rows):
             continue
         columns = [column.strip() for column in COLUMN_GAP.split(lines[0].strip())]
         unexpected = [column for column in columns if column not in TABLE_COLUMNS]
@@ -341,6 +378,8 @@ def _redact_response(tool: str, response: Any, output_format: str, by_arguments:
     """
     if not isinstance(response, dict):
         raise Unreadable("the response is not an object")
+    for key in set(response) - RESPONSE_KEYS[tool]:
+        del response[key]
     errors = response.get("errors")
     if errors is not None:
         if not isinstance(errors, list):
@@ -401,16 +440,23 @@ def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bo
     if output_format is None:
         return None
     try:
-        reply = json.loads(body)
-    except ValueError:
-        return None
-    result = reply.get("result") if isinstance(reply, dict) else None
-    if result is None:
-        # A JSON-RPC error object: the server's own, carrying no read.
-        return body, True
-    if not isinstance(result, dict):
-        return None
-    try:
+        reply = json.loads(body, object_pairs_hook=_no_duplicates)
+        if not isinstance(reply, dict):
+            raise Unreadable("the reply is not one JSON-RPC message")
+        for key in set(reply) - REPLY_KEYS:
+            del reply[key]
+        if "error" in reply:
+            # The server's own error: its code alone, since its message or
+            # data can quote the object.
+            error = reply["error"]
+            reply["error"] = {"code": error.get("code") if isinstance(error, dict) else None, "message": WITHHELD_ERROR}
+            reply.pop("result", None)
+            return json.dumps(reply).encode(), True
+        result = reply.get("result")
+        if not isinstance(result, dict):
+            raise Unreadable("result is not an object")
+        for key in set(result) - RESULT_KEYS:
+            del result[key]
         content = result.get("content") or []
         if not isinstance(content, list):
             raise Unreadable("content is not a list")
@@ -418,13 +464,15 @@ def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bo
             if not isinstance(entry, dict) or entry.get("type") != "text":
                 raise Unreadable("a content entry is not text")
             if result.get("isError"):
-                entry["text"] = WITHHELD_ERROR
+                entry.clear()
+                entry.update(type="text", text=WITHHELD_ERROR)
                 continue
-            try:
-                document = json.loads(entry.get("text", ""))
-            except ValueError as exc:
-                raise Unreadable("a text entry is not JSON") from exc
-            entry["text"] = json.dumps(_redact_response(tool, document, output_format, by_arguments, custom_columns))
+            text = entry.get("text", "")
+            if not isinstance(text, str):
+                raise Unreadable("a text entry is not a string")
+            document = json.loads(text, object_pairs_hook=_no_duplicates)
+            entry.clear()
+            entry.update(type="text", text=json.dumps(_redact_response(tool, document, output_format, by_arguments, custom_columns)))
         if "structuredContent" in result:
             if result.get("isError"):
                 result["structuredContent"] = {"errors": [{"message": WITHHELD_ERROR}]}
@@ -434,6 +482,7 @@ def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bo
                 )
         if not content and "structuredContent" not in result:
             raise Unreadable("the reply has neither carrier")
-    except Unreadable:
+    except Exception:  # noqa: BLE001 - every failure is the one answer, a refusal
+        # Unreadable, a parse error, a repeated key, or input nested too deep.
         return None
     return json.dumps(reply).encode(), True
