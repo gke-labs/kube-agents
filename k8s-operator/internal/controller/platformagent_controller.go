@@ -369,6 +369,7 @@ const (
 	watcherTokenDroppedReason    = "WatcherTokenVolumeDropped" // #nosec G101 -- Condition reason, not a credential
 	caBundleDroppedReason        = "A2ACABundleEntryDropped"
 	gatewayVolumeDroppedReason   = "OperatorVolumeEntryDropped"
+	managedClaimDroppedReason    = "ManagedClaimEntryDropped"
 	// hostPathDroppedEntryFormat renders one dropped entry as the author would
 	// find it in the spec: field, index, name, and the host path it asked for.
 	hostPathDroppedEntryFormat = "%s[%d] %q (hostPath %s)"
@@ -446,6 +447,17 @@ const (
 		"own containers, and by the declared bridge sidecar for the two the rendered bridge carries (" +
 		agentCredentialProxyTokenVolume + ", " + shellSandboxClientKeyVolume + "). A container that mounts any other " +
 		"operator volume by name gets the operator's volume. Remove the entries from the spec to clear this condition."
+	// managedClaimDroppedMessageFormat is the same condition's report of the
+	// volume sources the render leaves out for naming a claim the operator
+	// or the chart manages for another component, and the mounts of their
+	// volumes. The webhook refuses a new one and admits a stored one, so a
+	// CR reaches the drop when admission did not run or for an entry the
+	// stored object already had.
+	managedClaimDroppedEntryFormat   = "%s[%d] %q (claim %q)"
+	managedClaimDroppedMessageFormat = "Volume sources that name a claim the operator or the chart manages for another " +
+		"component are left out of the Pod template the operator renders, along with every volumeMount naming their " +
+		"volumes: %s. A PlatformAgent volume source may name the agent's own claims (<name>-data and system-metadata) " +
+		"and claims of its own, not those. Remove the entries from the spec to clear this condition."
 	hostPathDroppedEntrySeparator = ", "
 	// hostPathDroppedEntryBudget bounds the joined entries, and
 	// hostPathDroppedOverflowFormat counts whatever did not fit. Volume names
@@ -6525,8 +6537,10 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
 // mount is and no hostPath is, A2ACABundleEntryDropped when entries
-// shadowing the bus CA bundle are among them, and OperatorVolumeEntryDropped
-// when only the entries gatewayVolumeDroppedEntries names are.
+// shadowing the bus CA bundle are among them, ManagedClaimEntryDropped
+// when entries naming a managed claim are and none of those is, and
+// OperatorVolumeEntryDropped when only the
+// entries gatewayVolumeDroppedEntries names are.
 func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	if len(hostPathVolumes(agent)) > 0 {
 		return hostPathDroppedReason
@@ -6536,6 +6550,9 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	}
 	if len(caBundleDroppedEntries(agent)) > 0 {
 		return caBundleDroppedReason
+	}
+	if len(managedClaimDroppedEntries(agent)) > 0 {
+		return managedClaimDroppedReason
 	}
 	return gatewayVolumeDroppedReason
 }
@@ -6700,6 +6717,9 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	}
 	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
+	if entries := managedClaimDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(managedClaimDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
 	return strings.Join(parts, " ")
 }
