@@ -62,7 +62,7 @@ func TestTheCapBucketsRoutes(t *testing.T) {
 		t.Fatalf("a provisioned bus has routes %v", r)
 	}
 	got := capBucketRoutes(map[string]a2aBusStream{
-		capStream:      {Sources: 1, Mirror: true, RePublishDest: "x.>"},
+		capStream:      {Sources: 1, Mirror: true, SubjectTransform: true, RePublishDest: "x.>"},
 		a2aTasksStream: {RePublishDest: "$KV.cap.>"},
 		"TOPICS-STATE": {RePublishDest: ">"},
 		"DIRECTORY":    {RePublishDest: "a2a.agents.>"},
@@ -70,6 +70,7 @@ func TestTheCapBucketsRoutes(t *testing.T) {
 	want := []string{
 		`KV_cap sources from 1 other stream(s)`,
 		`KV_cap mirrors another stream`,
+		`KV_cap rewrites the subjects it stores`,
 		`KV_cap republishes onto "x.>"`,
 		`stream "TASKS" republishes onto "$KV.cap.>"`,
 		`stream "TOPICS-STATE" republishes onto ">"`,
@@ -107,7 +108,8 @@ func TestTheJszReportDecodesEachStreamsRoutes(t *testing.T) {
 	}
 	for _, cfg := range []*nats.StreamConfig{
 		{Name: a2aTasksStream, Subjects: []string{"a2a.tasks.>"}, RePublish: &nats.RePublish{Source: "a2a.tasks.>", Destination: "$KV.cap.>"}},
-		{Name: "KV_" + a2aCapBucket, Subjects: []string{"$KV.cap.>"}, Sources: []*nats.StreamSource{{Name: "OTHER"}}},
+		{Name: "KV_" + a2aCapBucket, Subjects: []string{"$KV.cap.>"}, Sources: []*nats.StreamSource{{Name: "OTHER"}},
+			SubjectTransform: &nats.SubjectTransformConfig{Source: "$KV.cap.hop.*.*", Destination: "$KV.cap.root.{{wildcard(2)}}"}},
 		{Name: "MIRRORED", Mirror: &nats.StreamSource{Name: a2aTasksStream}},
 	} {
 		if _, err := js.AddStream(cfg); err != nil {
@@ -128,6 +130,9 @@ func TestTheJszReportDecodesEachStreamsRoutes(t *testing.T) {
 	}
 	if n := got["KV_"+a2aCapBucket].Sources; n != 1 {
 		t.Errorf("KV_cap sources = %d", n)
+	}
+	if !got["KV_"+a2aCapBucket].SubjectTransform || got[a2aTasksStream].SubjectTransform {
+		t.Errorf("subject transform flags: KV_cap %v, TASKS %v", got["KV_"+a2aCapBucket].SubjectTransform, got[a2aTasksStream].SubjectTransform)
 	}
 	if !got["MIRRORED"].Mirror || got[a2aTasksStream].Mirror || got["KV_"+a2aCapBucket].Mirror {
 		t.Errorf("mirror flags: MIRRORED %v, TASKS %v, KV_cap %v", got["MIRRORED"].Mirror, got[a2aTasksStream].Mirror, got["KV_"+a2aCapBucket].Mirror)

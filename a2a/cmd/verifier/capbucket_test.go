@@ -36,10 +36,13 @@ func TestTheCapBucketsProvisionedSettings(t *testing.T) {
 		"subjects":             func(c *jetstream.StreamConfig) { c.Subjects = append(c.Subjects, "other.>") },
 		"max_msgs_per_subject": func(c *jetstream.StreamConfig) { c.MaxMsgsPerSubject = 2 },
 		"max_bytes":            func(c *jetstream.StreamConfig) { c.MaxBytes = 1 << 20 },
-		"republish":            func(c *jetstream.StreamConfig) { c.RePublish = &jetstream.RePublish{Source: ">", Destination: "x.>"} },
-		"sources":              func(c *jetstream.StreamConfig) { c.Sources = []*jetstream.StreamSource{{Name: "TASKS"}} },
-		"mirror":               func(c *jetstream.StreamConfig) { c.Mirror = &jetstream.StreamSource{Name: "TASKS"} },
-		"sealed":               func(c *jetstream.StreamConfig) { c.Sealed = true },
+		"subject_transform": func(c *jetstream.StreamConfig) {
+			c.SubjectTransform = &jetstream.SubjectTransformConfig{Source: "$KV.cap.hop.*.*", Destination: "$KV.cap.root.{{wildcard(2)}}"}
+		},
+		"republish": func(c *jetstream.StreamConfig) { c.RePublish = &jetstream.RePublish{Source: ">", Destination: "x.>"} },
+		"sources":   func(c *jetstream.StreamConfig) { c.Sources = []*jetstream.StreamSource{{Name: "TASKS"}} },
+		"mirror":    func(c *jetstream.StreamConfig) { c.Mirror = &jetstream.StreamSource{Name: "TASKS"} },
+		"sealed":    func(c *jetstream.StreamConfig) { c.Sealed = true },
 	} {
 		c := provisionedCapBucket()
 		mutate(&c)

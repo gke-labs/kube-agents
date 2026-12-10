@@ -460,7 +460,7 @@ succeeds", which asserts nothing at all.
 Besides a minter's write, the bucket can receive messages the server writes from stream config: a
 source copies another stream's messages in, and can rename their subjects; a republish on any stream
 in the account publishes that stream's messages again on other subjects, and the bucket stores
-whatever lands on `$KV.cap.>`.
+whatever lands on `$KV.cap.>`. A subject transform on the bucket itself rewrites a write's subject as it is stored, so a write to one key is kept under another; it leaves no header, so the config check below is what sees it.
 
 So the verifier accepts only a minter's write, and reports any such route:
 
@@ -471,10 +471,10 @@ So the verifier accepts only a minter's write, and reports any such route:
   refusal, as a missing one is.
 - **Per config.** Every 30 seconds it reads the bucket's config, and while a setting the
   provisioning Job gives it is gone (deletes denied, new entries refused when full, its one subject,
-  one value per key, the byte floor, no source, mirror or republish, not sealed) it refuses every
+  one value per key, the byte floor, no subject transform, source, mirror or republish, not sealed) it refuses every
   capability and reports unready. Both clear when the setting is back.
 - **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
-  report shows the bucket sourcing, mirroring or republishing, or another stream republishing onto
+  report shows the bucket sourcing, mirroring, rewriting subjects or republishing, or another stream republishing onto
   its subjects.
 
 An entry such a route writes over a minted one at the same key (the bucket keeps one value per key)

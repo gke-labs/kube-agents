@@ -1974,6 +1974,9 @@ type a2aBusStream struct {
 	RePublishDest string
 	Sources       int
 	Mirror        bool
+	// SubjectTransform is true when the stream rewrites the subjects of the
+	// messages it stores.
+	SubjectTransform bool
 }
 
 // busMigrationStreamsOverCap says why a one to three migration can't start,
@@ -2079,8 +2082,9 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 					RePublish    *struct {
 						Dest string `json:"dest"`
 					} `json:"republish"`
-					Sources []json.RawMessage `json:"sources"`
-					Mirror  json.RawMessage   `json:"mirror"`
+					Sources          []json.RawMessage `json:"sources"`
+					Mirror           json.RawMessage   `json:"mirror"`
+					SubjectTransform json.RawMessage   `json:"subject_transform"`
 				} `json:"config"`
 				State struct {
 					Bytes     int64     `json:"bytes"`
@@ -2097,7 +2101,7 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 	for _, account := range jsz.AccountDetails {
 		for _, stream := range account.Streams {
 			st := a2aBusStream{Bytes: stream.State.Bytes, Msgs: stream.State.Msgs, FirstTime: stream.State.FirstTime, MaxConsumers: stream.Config.MaxConsumers, MaxAge: stream.Config.MaxAge,
-				Sources: len(stream.Config.Sources), Mirror: len(stream.Config.Mirror) != 0 && string(stream.Config.Mirror) != "null"}
+				Sources: len(stream.Config.Sources), Mirror: jszObjectSet(stream.Config.Mirror), SubjectTransform: jszObjectSet(stream.Config.SubjectTransform)}
 			if stream.Config.RePublish != nil {
 				st.RePublishDest = stream.Config.RePublish.Dest
 			}
@@ -2106,6 +2110,10 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 	}
 	return streams, nil
 }
+
+// jszObjectSet is true when a /jsz config field holds an object rather than
+// being absent or null.
+func jszObjectSet(raw json.RawMessage) bool { return len(raw) != 0 && string(raw) != "null" }
 
 // reasonA2ABusMigrationLegUnknown is the Warning for a run whose leg this
 // operator does not run.

@@ -31,8 +31,8 @@ const (
 // capBucketDrift names each provisioned setting cfg no longer holds, in a
 // stable order; nil when it holds them all: deletes denied, new entries
 // refused rather than old ones dropped when full, the bucket's one subject,
-// one value per key, a byte limit not below the provision Job's, no
-// republish, source or mirror, and not sealed.
+// one value per key, a byte limit not below the provision Job's, no subject
+// transform, republish, source or mirror, and not sealed.
 func capBucketDrift(cfg jetstream.StreamConfig) []string {
 	var drift []string
 	if !cfg.DenyDelete {
@@ -43,6 +43,12 @@ func capBucketDrift(cfg jetstream.StreamConfig) []string {
 	}
 	if len(cfg.Subjects) != 1 || cfg.Subjects[0] != capability.SubjectPrefix+">" {
 		drift = append(drift, "subjects")
+	}
+	// A stream subject transform rewrites a write's subject as it is
+	// stored, so a write to one key would be kept under another. It leaves
+	// no header, so only this check sees it.
+	if cfg.SubjectTransform != nil {
+		drift = append(drift, "subject_transform")
 	}
 	if cfg.MaxMsgsPerSubject != 1 {
 		drift = append(drift, "max_msgs_per_subject")

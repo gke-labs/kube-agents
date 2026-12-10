@@ -152,7 +152,7 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 
 // capBucketRoutes describes each route into or out of the cap bucket the
 // bus's stream report shows, in a stable order: the bucket's own sources,
-// mirror and republish, then each other stream whose republish destination
+// mirror, subject transform and republish, then each other stream whose republish destination
 // overlaps the bucket's subjects.
 func capBucketRoutes(streams map[string]a2aBusStream) []string {
 	capStream := "KV_" + a2aCapBucket
@@ -163,6 +163,9 @@ func capBucketRoutes(streams map[string]a2aBusStream) []string {
 		}
 		if b.Mirror {
 			routes = append(routes, capStream+" mirrors another stream")
+		}
+		if b.SubjectTransform {
+			routes = append(routes, capStream+" rewrites the subjects it stores")
 		}
 		if b.RePublishDest != "" {
 			routes = append(routes, fmt.Sprintf("%s republishes onto %q", capStream, capBucketRouteText(b.RePublishDest)))
