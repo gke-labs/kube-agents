@@ -460,6 +460,11 @@ type PlatformAgentIntegrationSpec struct {
 	// Teams configures the Microsoft Teams integration.
 	// +optional
 	Teams *TeamsSpec `json:"teams,omitempty"`
+
+	// BillingExport lets the credential broker run its catalogue of read-only
+	// cost queries against the install's Cloud Billing export.
+	// +optional
+	BillingExport *BillingExportSpec `json:"billingExport,omitempty"`
 }
 
 // GoogleChatSpec contains the configuration for the Google Chat integration,

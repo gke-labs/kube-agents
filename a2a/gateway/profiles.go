@@ -841,17 +841,26 @@ func declaredParameters(card lib.AgentCard) string {
 // profile task, which is woken instead. A delivery that fails is logged and
 // the parent still holds the conversation again, so a stop reaches it.
 func (g *Gateway) deliverChildResult(ctx context.Context, rec *SessionRecord, child TaskRef, state lib.TaskState, result, reason string) bool {
+	handled, _ := g.handChildResult(ctx, rec, child, state, result, reason)
+	return handled
+}
+
+// handChildResult is deliverChildResult, and also reports whether the
+// parent was sent the end: not when it no longer reads, nor when the publish
+// failed. The relay posts a completed child's answer it held back for the
+// parent when it wasn't sent, so the answer is never shown nowhere (#7904).
+func (g *Gateway) handChildResult(ctx context.Context, rec *SessionRecord, child TaskRef, state lib.TaskState, result, reason string) (handled, sent bool) {
 	parent, ok := rec.TaskRefFor(child.ParentTaskID)
 	if !ok || parent.Tier == "" {
-		return false
+		return false, false
 	}
 	if !g.profileParentListens(ctx, &parent, child.ID) {
 		// Restoring it would hand the conversation a task the user already
 		// saw end, or steer the next message into one they stopped.
 		// Handled, so no session is woken.
-		return true
+		return true, false
 	}
-	g.sendChildResult(ctx, rec, parent, child, state, result, reason)
+	sent = g.sendChildResult(ctx, rec, parent, child, state, result, reason)
 	// The parent is running again: it holds the conversation, so a stop
 	// reaches it, a steer goes to it, and a new ask waits behind it. Its
 	// rolling line comes back from the entry that kept it while the child ran.
@@ -862,7 +871,7 @@ func (g *Gateway) deliverChildResult(ctx context.Context, rec *SessionRecord, ch
 		setParentLine(rec, parent.ID, "")
 		rec.Addressee = parent.Addressee
 	}
-	return true
+	return true, sent
 }
 
 // profileParentListens reports whether a profile parent still reads its .in:
@@ -885,6 +894,26 @@ func (g *Gateway) profileParentListens(ctx context.Context, parent *TaskRef, chi
 		return false
 	}
 	return true
+}
+
+// profileParentWaitsOn reports whether ref is a delegated child whose parent
+// is a profile task still waiting open on it: the parent deliverChildResult
+// would hand the child's end to. Unlike profileParentListens it logs nothing
+// and records nothing on the parent, so the relay can ask before it posts.
+// A parent whose executor said it closed the wait on the child's round
+// (WaitClosedRound) drops the child's end, so it isn't waiting.
+func (g *Gateway) profileParentWaitsOn(ctx context.Context, rec *SessionRecord, ref TaskRef) bool {
+	if ref.Role != taskRoleChild || ref.ParentTaskID == "" {
+		return false
+	}
+	parent, ok := rec.TaskRefFor(ref.ParentTaskID)
+	if !ok || parent.Tier == "" || parent.endedUnread || parent.Canceled || parent.TerminalObserved {
+		return false
+	}
+	if parent.WaitClosedRound > 0 && roundOf(ref.BatchRound) <= parent.WaitClosedRound {
+		return false
+	}
+	return !g.parentEnded(ctx, parent.ID)
 }
 
 // sendChildResult publishes a child's end to its profile parent, logs how

@@ -2269,6 +2269,104 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertFalse(decision.allowed)
 
+    def test_A3_a_namespace_credential_reaches_the_documentation_relay_alone(self) -> None:
+        # A credential whose target has a namespace
+        # (docs/designs/profile-namespace-bound.md, "Each other route"): no
+        # route of the broker confines to a namespace, so it reaches the
+        # documentation relay and nothing else. The real ProfileTaskGate
+        # marks such a target and gives it no cluster, and the handler holds
+        # the marked caller to the list; both are driven through _admit_task,
+        # with a verifier that returns a stand-in, since task_credential
+        # refuses the target key.
+        cp = h.credential_proxy
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+        relay = h.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"
+        target_type = h.task_credential.TaskTarget
+
+        @dataclasses.dataclass(frozen=True)
+        class TargetWithALaterAttribute(target_type):
+            zone: str = ""
+
+        class Refused(Exception):
+            pass
+
+        def gate_returning(target: object) -> object:
+            claims = types.SimpleNamespace(
+                claims_only=False, report_only=False, repo_read_only=False, target=target, task="t", jti="j",
+            )
+            gate = cp.ProfileTaskGate.__new__(cp.ProfileTaskGate)
+            gate._verifier = types.SimpleNamespace(
+                verify=lambda *a: claims, bind=lambda *a, **k: None, TaskCredentialError=Refused,
+            )
+            gate.trusted, gate.identities, gate.clock = (), {}, lambda: 0.0
+            gate.max_lifetime, gate.lifetime_problem = 600.0, None
+            return gate
+
+        def admit(gate: object, method: str, path: str) -> tuple[bool, object, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-credential-with-a-namespace-target"
+            handler.command, handler.path = method, path
+            handler.profile_gate = gate
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            admitted = handler._admit_task(principal)
+            return admitted, getattr(handler, "principal", None), replies
+
+        cluster = {"project": "proj-a", "location": "us-central1", "cluster": "c1"}
+        bound = gate_returning(target_type(**cluster, namespace="team-a"))
+        admitted, marked, replies = admit(bound, "POST", relay)
+        self.assertTrue(admitted, replies)
+        self.assertEqual("team-a", marked.task_namespace)
+        self.assertIsNone(marked.task_target, "a target with a namespace was admitted as a cluster task")
+        refused = [
+            ("POST", "/v1/exec"),
+            ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "gke"),
+            ("POST", h.mcp_policy.MCP_RELAY_PREFIX),
+            ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
+            ("GET", "/v1/audit-reports/compliance-audit/acme%2Fgitops/latest"),
+            ("GET", "/v1/a-route-added-later"),
+            ("GET", relay),
+            ("POST", relay + "/"),
+            ("POST", relay + "?x=1"),
+            ("POST", relay + "/x"),
+        ]
+        refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE])]
+        self.assertIn(("POST", "/v1/vcs/clone"), refused)
+        for method, path in refused:
+            with self.subTest(method=method, path=path):
+                admitted, _, replies = admit(bound, method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_NAMESPACE_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        self.assertEqual(1, len(cp.NAMESPACE_CREDENTIAL_ROUTES))
+        # Past the gate, the relay reads the marked caller as a task.
+        decision, _ = cp.mcp_relay_decision(marked, "developer_knowledge", {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_documents", "arguments": {"query": "x"}},
+        })
+        self.assertTrue(decision.allowed, decision)
+        # A cluster target has no mark and is not held to the list.
+        admitted, plain, replies = admit(gate_returning(target_type(**cluster)), "POST", "/v1/exec")
+        self.assertTrue(admitted, replies)
+        self.assertIsNone(plain.task_namespace)
+        self.assertIsNotNone(plain.task_target)
+        # An empty namespace is a namespace too: only None is a cluster task.
+        admitted, _, replies = admit(gate_returning(target_type(**cluster, namespace="")), "POST", "/v1/exec")
+        self.assertFalse(admitted)
+        self.assertEqual(cp.RULE_NAMESPACE_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        # A target with an attribute the gate does not read is refused whole,
+        # with a namespace and without one, and so is a namespace beside no
+        # cluster.
+        for target in (
+            TargetWithALaterAttribute(**cluster, namespace="team-a", zone="a"),
+            TargetWithALaterAttribute(**cluster),
+            target_type(project="proj-a", location="", cluster="", namespace="team-a"),
+        ):
+            with self.subTest(target=target):
+                admitted, _, replies = admit(gate_returning(target), "POST", relay)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_TASK_CREDENTIAL, replies[0][1]["rule"])
+
     def test_A3_a_claims_only_credential_is_admitted_as_no_task(self) -> None:
         # A claims-only credential (#5624): no target, a requester and
         # interactive, nothing else. The real ProfileTaskGate admits it as no
@@ -3281,6 +3379,79 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertLess(asked, handler.index('self._relay_authorization("api"'))
         self.assertLess(asked, handler.index("self._relay_fetch("))
+
+    def test_A3_the_relay_handler_redacts_the_answer_for_a_caller_whose_model_reads_it(self) -> None:
+        # The C1 rows hold redact_reply_body itself: the roles it redacts for,
+        # and what it removes. This one drives the handler with an upstream and
+        # a redaction that stand in, so a handler that stops passing its answer
+        # through the function, or does not send what the function returns, is
+        # red, and an edit of the function itself is those rows'. ROUTE_ROLES
+        # admits neither the profile role (the route row above) nor the session
+        # role on the relay: the handler is called as the route would call it
+        # once a role is admitted.
+        cp = h.credential_proxy
+        page = json.dumps({"timeSeries": [{"metric": {"labels": {"note": "as the upstream wrote it"}}}]}).encode()
+        # Shorter than the upstream's body, so a length of the wrong body is seen.
+        redacted_page = b'{"answer": "of the stand-in"}'
+        asked_with: list = []
+
+        def redaction(*args: object, **kwargs: object) -> tuple[bytes, int]:
+            asked_with.append((args, kwargs))
+            return redacted_page, 1
+
+        class Upstream:
+            def authorization_header(self) -> str:
+                return "Bearer broker-token"
+
+            def fetch(self, *args: object, **kwargs: object) -> object:
+                return cp.ApiRelayResponse(status=200, content_type="application/json", body=page)
+
+        def answer_for(role: str) -> tuple[dict, bytes]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = cp.Principal(
+                workload="system:serviceaccount:ns:caller", role=role, pod="p", pod_uid="u",
+                task=types.SimpleNamespace(report_only=False), task_target=self.TARGET,
+            )
+            handler.command = "GET"
+            handler.path = cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries?pageSize=5"
+            handler.headers = email.message.Message()
+            handler.universe_domain = cp.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+            handler.api_relay, handler.exclusions = Upstream(), self._relay_exclusions()
+            sent: dict = {"headers": {}, "refused": None}
+            handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
+            handler.send_response = lambda status: sent.update(status=int(status))
+            handler.send_header = lambda name, value: sent["headers"].update({name: value})
+            handler._end_headers = lambda: None
+            handler.wfile = io.BytesIO()
+            with mock.patch.object(cp, "redact_reply_body", redaction):
+                handler._handle_api_relay()
+            return sent, handler.wfile.getvalue()
+
+        # The handler asks for each caller, with the upstream's body, the
+        # caller's role and no set of its own: the function decides by the role
+        # (the shell's runtime redacts on its own side, and the function passes
+        # its bytes as they came).
+        for role in (cp.CALLER_ROLE_PROFILE, cp.CALLER_ROLE_SESSION, cp.CALLER_ROLE_SHELL):
+            with self.subTest(caller=role):
+                del asked_with[:]
+                sent, body = answer_for(role)
+                self.assertIsNone(sent["refused"])
+                self.assertEqual(200, sent["status"])
+                self.assertEqual([((page, role), {})], asked_with)
+                self.assertEqual(redacted_page, body)
+                # The length that is sent is the length of the body that is sent.
+                self.assertEqual(str(len(redacted_page)), sent["headers"]["Content-Length"])
+        # And the step reads the body that is sent: after the projection and the
+        # listing filter, ahead of the forwarded line and of the write.
+        source = h.text("credential_proxy")
+        handler = source[source.index("def _handle_api_relay"):]
+        handler = handler[: handler.index("\n    def ", 1)]
+        step = handler.index("reply_body, redacted = redact_reply_body(upstream.body, principal.role if principal else None)\n")
+        self.assertLess(handler.index("projection(upstream.body)"), step)
+        self.assertLess(handler.index("cluster_metadata_scope.filtered_cluster_list("), step)
+        self.assertLess(step, handler.index('"api forwarded request_id='))
+        self.assertLess(step, handler.index("self.wfile.write(reply_body)"))
+        self.assertNotIn("self.wfile.write(upstream.body)", handler)
 
     def test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads(self) -> None:
         # For each role, the relay removes the query keys that can put another

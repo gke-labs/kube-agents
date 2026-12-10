@@ -746,6 +746,24 @@ type TaskRef struct {
 	// loses nothing.
 	DelegationRound int      `json:"delegationRound,omitempty"`
 	EarlierChildren []string `json:"earlierChildren,omitempty"`
+	// WaitClosedRound is, on a profile parent, the latest delegation round
+	// whose wait its executor said it closed (lib.ChildWait.Closed): its
+	// children's results were delivered, or its deadline reserve delivered
+	// without some. A child of that round or an earlier one ending later is
+	// one the parent drops, so its answer posts to the room
+	// (profileParentWaitsOn, #7904). 0 while no wait has closed, and on a
+	// worker too old to say.
+	WaitClosedRound int `json:"waitClosedRound,omitempty"`
+}
+
+// markWaitClosed records that a profile parent's executor closed its wait
+// on round (lib.ChildWait.Closed). It never moves the mark back.
+func (rec *SessionRecord) markWaitClosed(taskID string, round int) {
+	for i := range rec.Tasks {
+		if rec.Tasks[i].ID == taskID && round > rec.Tasks[i].WaitClosedRound {
+			rec.Tasks[i].WaitClosedRound = round
+		}
+	}
 }
 
 // roundOf is a round as the record holds it: 0 (unset) is round one.

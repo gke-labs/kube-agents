@@ -579,6 +579,55 @@ MUTATIONS: list[Mutation] = [
         "since the route gate closes the relay to it anyway",
     ),
     Mutation(
+        "A3-namespace-credential-any-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if self.principal.task_namespace is not None and not namespace_credential_permits(self.command, self.path):\n",
+         "        if False:\n"),
+        "test_A3_a_namespace_credential_reaches_the_documentation_relay_alone",
+        "let a credential with a namespace target reach every route, since "
+        "the worker's kubectl goes to the proxy -- until an install sends it "
+        "to /v1/exec, where no rule holds a command to the namespace",
+    ),
+    Mutation(
+        "A3-namespace-target-as-a-cluster-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims.target.namespace is not None:\n",
+         "        if False:\n"),
+        "test_A3_a_namespace_credential_reaches_the_documentation_relay_alone",
+        "drop the namespace branch of admit in a rebase over another target "
+        "shape, since a namespace target names a cluster too and the cluster "
+        "rules already confine it",
+    ),
+    Mutation(
+        "A3-namespace-target-empty-as-a-cluster-task",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if claims.target.namespace is not None:\n",
+         "        if claims.target.namespace:\n"),
+        "test_A3_a_namespace_credential_reaches_the_documentation_relay_alone",
+        "test the namespace for truth, the usual way to ask for a string -- "
+        "so a target whose namespace reads as empty is a plain cluster task",
+    ),
+    Mutation(
+        "A3-target-attribute-check-dropped",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if frozenset(field.name for field in dataclass_fields(claims.target)) != TASK_TARGET_ATTRIBUTES:\n",
+         "        if False:\n"),
+        "test_A3_a_namespace_credential_reaches_the_documentation_relay_alone",
+        "drop the check of the target's attributes, since the verifier "
+        "already refuses a key it does not know -- so the next attribute the "
+        "verifier learns is read here as a target without it",
+    ),
+    Mutation(
+        "A3-namespace-allowlist-takes-each-mcp-server",
+        "agents/platform/scripts/credential_proxy.py",
+        ('    ("POST", re.compile(re.escape(mcp_policy.MCP_RELAY_PREFIX + NAMESPACE_CREDENTIAL_MCP_SERVER))),\n',
+         '    ("POST", re.compile(re.escape(mcp_policy.MCP_RELAY_PREFIX) + "[a-z_]+")),\n'),
+        "test_A3_a_namespace_credential_reaches_the_documentation_relay_alone",
+        "list the MCP relay by its prefix, since the profile table already "
+        "narrows the servers -- and the gke server then answers a task that "
+        "is held to one namespace",
+    ),
+    Mutation(
         "A3-claims-only-admitted-as-a-task",
         "agents/platform/scripts/credential_proxy.py",
         ("        if claims.claims_only:\n            return principal\n",
@@ -1227,6 +1276,16 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_relay_handler_asks_the_profile_check",
         "drop the handler's call and keep the check itself, so each row that "
         "calls the function stays green while the relay holds a profile to nothing",
+    ),
+    Mutation(
+        "A3-relay-handler-skips-the-answer-redaction",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            reply_body, redacted = redact_reply_body(upstream.body, principal.role if principal else None)\n',
+         '            reply_body, redacted = upstream.body, 0\n'),
+        "test_A3_the_relay_handler_redacts_the_answer_for_a_caller_whose_model_reads_it",
+        "write the upstream's bytes as they came and keep redact_reply_body "
+        "itself, so each row that calls the function stays green while the "
+        "relay's answer goes through no redaction for any role",
     ),
     Mutation(
         "A3-relay-strip-reads-one-letter-case",
@@ -3255,6 +3314,56 @@ Mutation(
         "let a broker that started with no answer from the metadata server "
         "keep the environment's value when the later answer contradicts it, "
         "so its credential goes on to that domain's hosts",
+    ),
+    Mutation(
+        "C3-billing-group-unchecked",
+        "agents/platform/scripts/billing_catalogue.py",
+        ("        if not isinstance(value, str) or value not in parameter.choices:\n",
+         "        if not isinstance(value, str):\n"),
+        "test_C3_a_billing_query_carries_no_caller_text_into_its_statement",
+        "stop holding a grouping to the query's own list of choices",
+    ),
+    Mutation(
+        "C3-billing-dry-run-statement-type",
+        "agents/platform/scripts/billing_export.py",
+        ("    if query.get(\"statementType\") != STATEMENT_SELECT:\n",
+         "    if False and query.get(\"statementType\") != STATEMENT_SELECT:\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "trust the catalogue's text to be a SELECT rather than BigQuery's "
+        "classification of it",
+    ),
+    Mutation(
+        "C3-billing-dry-run-tables",
+        "agents/platform/scripts/billing_export.py",
+        ("    if not read or not read <= allowed:\n", "    if not read:\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "accept whatever tables the dry run lists, so a view in the setting's "
+        "place reads any table the broker's identity can",
+    ),
+    Mutation(
+        "C3-billing-dry-run-skipped",
+        "agents/platform/scripts/billing_export.py",
+        ("        problem = dry_run_problem(setting, plan, dry.body)\n",
+         "        problem = None\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "send the dry run and ignore what it says",
+    ),
+    Mutation(
+        "C3-billing-results-job-check",
+        "agents/platform/scripts/billing_export.py",
+        ("            refusal = self._job_problem(job_id, call, REQUEST_DEADLINE_S)\n",
+         "            refusal = None\n"),
+        "test_C3_a_billing_results_page_is_read_only_from_a_job_this_install_made",
+        "read the results page without reading the job first, on the ground "
+        "that BigQuery refuses another identity's job anyway",
+    ),
+    Mutation(
+        "C3-billing-results-labels",
+        "agents/platform/scripts/billing_export.py",
+        ("        if not isinstance(labels, Mapping) or labels.get(LABEL_OWNER) != LABEL_OWNER_VALUE or labels.get(LABEL_INSTALL) != install_label(setting):\n",
+         "        if not isinstance(labels, Mapping):\n"),
+        "test_C3_a_billing_results_page_is_read_only_from_a_job_this_install_made",
+        "accept any job the broker's identity can read as a billing query's",
     ),
     Mutation(
         "C3-policy-reads-a-file",
