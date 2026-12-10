@@ -232,6 +232,11 @@ type Gateway struct {
 	// profiles is the AgentProfiles this gateway can address, kept from
 	// their cards on DIRECTORY (startProfileDirectory).
 	profiles *profileDirectory
+	// beforeProfileFullCount and profileFullDone are test hooks around the
+	// at-limit check (noticeProfileFull): called with the task id before
+	// its count and when it returns. Nil in production.
+	beforeProfileFullCount func(taskID string)
+	profileFullDone        func(taskID string)
 	// triggerLimits is the trigger ingress's per-trigger rate cap, made on
 	// first use (triggerLimiter).
 	triggerLimiterOnce sync.Once
@@ -4015,6 +4020,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// into its grant and onto its submission's authority block, which the
 	// verifier holds equal both ways. Whatever block the caller handed in
 	// is overwritten, so none is ever carried from another task.
+	// A script child's script (#8282) goes the same way, from the route
+	// alone: the block gets the value the grant is minted with, and a block
+	// handed in with another (a batch's shared one) is overwritten per task.
+	ts.Authority.ChildScript = routeChildScript(ts.Route)
 	claims := g.runClaimsFor(ts)
 	ts.Authority.RunClaims = authorityRunClaims(claims)
 	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)
@@ -4396,6 +4405,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ts.Role == "" {
 		g.observeTaskAccepted(rec.Key, taskID)
 	}
+	// A profile already running as many tasks as it takes says so on the
+	// line, from a count that runs off this path (#8830).
+	g.queueProfileFullCheck(rec, taskID)
 
 	// Session-addressed routes get an incarnation; fixed addressees (the
 	// Hermes-first "platform") have their own executor and spawn nothing.

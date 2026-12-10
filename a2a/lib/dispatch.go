@@ -53,7 +53,7 @@ const ProfileLeaseRefusedPod = "_refused"
 
 // DispatcherSession is the `from.session` of the terminals the profile
 // dispatcher writes on a profile task's `…supervisor` subject (a refusal at
-// admission, a lease or deadline failure). A consumer that names its
+// admission, a lease or deadline failure), and of its hold notice there. A consumer that names its
 // supervisor (AgreementPolicy.Supervisor) lists it in OtherSupervisors to
 // read them.
 const DispatcherSession = "dispatcher"
@@ -239,6 +239,13 @@ type DispatchAccept struct {
 	Accepted bool   `json:"accepted"`
 	// Reason says why an offer is declined.
 	Reason string `json:"reason,omitempty"`
+	// RestartsAfterTask says that the worker ends after each task that
+	// reached its start, so that the kubelet starts its container again.
+	// Only a profile worker that runs this way sets it (the worker adapter's
+	// RestartAfterTask), on each answer; every other worker leaves the key
+	// out. No reader uses it yet: the dispatcher decodes it and does nothing
+	// with it.
+	RestartsAfterTask bool `json:"restartsAfterTask,omitempty"`
 }
 
 // Validate reports the first way a is malformed, or nil.

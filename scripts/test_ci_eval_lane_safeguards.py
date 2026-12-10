@@ -361,6 +361,13 @@ class TwoPhaseFanOutTest(unittest.TestCase):
                 lifted_block(r"^case_repetitions\(\) \{.*?^\}$"),
                 lifted_block(r"^first_queued_rep\(\) \{.*?^\}$"),
                 lifted_block(r"^run_replay_lane_live_arm\(\) \{.*?^\}$"),
+                # The deferral (#5570): none of these cases is deferred, so the launcher
+                # starts nothing and the join returns at once.
+                lifted_block(r"^deferred_case_rep_seconds\(\) \{.*?^\}$"),
+                lifted_block(r"^unit_state_lock\(\) \{.*?^\}$"),
+                lifted_block(r"^deferred_cases_for_matrix\(\) \{.*?^\}$"),
+                lifted_block(r"^start_deferred_launcher\(\) \{.*?^\}$"),
+                lifted_block(r"^join_deferred_launcher\(\) \{.*?^\}$"),
                 lifted_block(r"^# Two phases on both lanes.*?^fi$"),
                 'echo "TOTAL=$((UNIT_TOTAL + WRITER_TOTAL))"',
             ]

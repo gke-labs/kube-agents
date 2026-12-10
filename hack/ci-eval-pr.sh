@@ -435,6 +435,50 @@ readonly EVAL_CHAIN_AUDITS_RUNNING_FILE="chain-audits-watch.running"
 # gateway check and an exec of a few seconds, though its retries can take longer; this
 # keeps most of Prow's five-minute grace for the artifacts.
 readonly EVAL_CHAIN_AUDITS_STOP_WAIT_SECONDS=60
+# The deferred units (deferred_case_rep_seconds, #5570): how often the launcher reads the
+# install's own first-run stage while it waits for the stage to finish. The stage marks its
+# audits minutes apart, so a minute's lag costs little.
+readonly EVAL_DEFERRED_STAGE_POLL_SECONDS=60
+# How long into the fan-out the launcher waits for the stage before recording the deferred
+# cases' repetitions as infrastructure. The oobe-first-run-audits stack's own_wait
+# (bench/tf/prebuilt/oobe-first-run-audits/main.tf), counted from the same start: launched
+# first in the first phase, the case gave up at about this point before the deferral too.
+readonly EVAL_DEFERRED_STAGE_WAIT_SECONDS=7800
+# How long join_deferred_launcher waits past that for the deferred units themselves: three
+# repetitions of about two minutes each once the stage is done, plus their stack's apply and
+# destroy, with room for a slow repetition. A launcher still running after it is left, and its
+# case is graded from whatever it recorded by then.
+readonly EVAL_DEFERRED_RUN_SECONDS=3600
+# There once the launcher has finished, whether it launched, recorded the repetitions as
+# infrastructure, or failed; join_deferred_launcher waits on it.
+readonly EVAL_DEFERRED_DONE_FILE="deferred-launcher.done"
+# Where the launcher and its units write, under ARTIFACT_DIR: not the job's stdout and stderr,
+# which a unit still running after this script ends would otherwise hold open, keeping the Prow
+# job running after its verdict. join_deferred_launcher prints it into the job log, or the EXIT
+# trap tails it (finish_deferred_launcher_on_exit).
+readonly EVAL_DEFERRED_LOG_FILE="deferred-launcher.log"
+# How long the EXIT trap waits for a launcher still running, so a deferred unit finishing its
+# stack's destroy gets that much more time before the job ends; a stuck one costs no more.
+readonly EVAL_DEFERRED_EXIT_WAIT_SECONDS=120
+# How much of the log the EXIT trap prints when the join has not printed it.
+readonly EVAL_DEFERRED_LOG_TAIL_LINES=200
+# Written when the run stops waiting for the launcher: by join_deferred_launcher at its bound, and
+# by the EXIT trap on every exit (a cancel, a deadline, an error). From then on the launcher starts
+# no further repetition and records nothing, and a repetition of its still running does not grade
+# the case (finish_case), so the case is graded once, by the pass after the fan-out.
+readonly EVAL_DEFERRED_ABANDONED_FILE="deferred-launcher.abandoned"
+# What own_stage_state prints when it cannot read the stage at all (no kubectl, no project,
+# a context outside the project): the launcher then launches at once and the case's stack
+# waits for the stage itself, as before the deferral.
+readonly EVAL_OWN_STAGE_UNAVAILABLE="unavailable"
+# own_stage.py's answer once the stage is done, and what own_stage_state prints for an
+# answer it could not get.
+readonly EVAL_OWN_STAGE_CLEAR="clear"
+readonly EVAL_OWN_STAGE_PENDING="pending"
+readonly EVAL_OWN_STAGE_UNREADABLE="unreadable"
+# The script own_stage_state pipes into the gateway: the one the case's own stack reads the
+# stage with, so the launcher and the stack agree on "done".
+readonly EVAL_OWN_STAGE_SCRIPT="bench/tf/prebuilt/oobe-first-run-audits/own_stage.py"
 readonly EVAL_PAUSE_AUDITS_POD_POLL_SECONDS=5
 # The bound on one exec that reads a gateway pod's PID 1 (ready_gateway_pod).
 readonly EVAL_PAUSE_AUDITS_PROBE_TIMEOUT=20s
@@ -1029,6 +1073,9 @@ profile_and_dump_on_exit() {
   # First, so the shadow proxy collector's last pass runs alongside the
   # captures below; waited for after them (hack/ci-env.sh). No-ops without one.
   signal_replay_shadow_collector
+  # Then, before anything slow: the deferred launcher outlives this shell's teardown, and must start
+  # nothing more once it begins (start_deferred_launcher).
+  [ -z "${STATE_DIR:-}" ] || [ ! -d "${STATE_DIR}" ] || : > "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"
   collect_bench_results
   report_partial_verdict
   # A run killed during the cluster phase: that phase's gateway log, before
@@ -1054,6 +1101,8 @@ profile_and_dump_on_exit() {
   # was captured above and publish_eval_dashboard never returns non-zero, so
   # this cannot change what Prow reports (errexit is already cleared above).
   publish_eval_dashboard
+  # Bounded: the launcher writes to its own log, so this is the only wait on it (start_deferred_launcher).
+  declare -F finish_deferred_launcher_on_exit >/dev/null && finish_deferred_launcher_on_exit
   # Last, after everything slow: the eval-lifetime Boskos heartbeat started
   # below the traps keeps the lease alive through this tail too. On a run
   # past boskosctl's 5h --timeout nothing else beats, and the tail is not
@@ -2862,6 +2911,238 @@ stop_chain_audits_watch() {
   done
   [ ! -e "${running}" ] || echo "WARNING: Scheduled audits: the fan-out watch's pass was still running after ${EVAL_CHAIN_AUDITS_STOP_WAIT_SECONDS}s; a first-run audit it pauses after the resume stays paused until the next eval run's resume or the oobe-first-run-audits arm lifts it, both from the record it writes after each pause" >&2
   return 0
+}
+
+# A deferred case waits for something the install does by itself, not for a lane, so it
+# runs outside the fan-out's lanes and its first repetition is not a lane parked on that wait
+# (#5570). Prints a deferred case's per-repetition seconds once it launches, and nothing for any
+# other case; scripts/eval_rosters.py reads these arms for the presubmit wall estimate.
+#
+# oobe-first-run-audits grades the install's own first-run chain: its first repetition waited
+# out the chain (35-80 minutes on the 2026-11-21 to 12-08 nightlies) holding one of the
+# EVAL_TASK_PARALLELISM lanes, then its three repetitions read the finished chain in about two
+# minutes each (110-250s on the same nights).
+#
+# A deferred case must have a stack: its units are the launcher's children, not the main shell's,
+# so stop_model_calls_on_cancel, which kills only the main shell's stackless units, never sees them,
+# and a stack's unit is never killed anyway (FANOUT_STACKLESS_UNIT_PIDS).
+deferred_case_rep_seconds() { # <task-name>
+  case "$1" in
+    oobe-first-run-audits) echo 300 ;;
+  esac
+}
+
+# The matrix's deferred cases, comma-separated. A case qualifies when deferred_case_rep_seconds
+# names it, it is a first-phase case, it has no replay-lane live arm, and no other case in the
+# matrix shares its state lock (unit_state_lock): before the deferral it launched first and held
+# that lock while it waited, which kept the cases that rewrite the same install state off it.
+# One that shares it (the onboarding cases beside oobe-first-run-audits in the base nightly)
+# runs in the first phase as before, and the log says why.
+deferred_cases_for_matrix() {
+  local i j name lock shared out=""
+  for i in "${!TASK_NAMES[@]}"; do
+    name="${TASK_NAMES[i]}"
+    [ -n "$(deferred_case_rep_seconds "${name}")" ] || continue
+    [ "$(unit_phase "${name}")" = "0" ] || continue
+    [ "$(first_queued_rep "${name}")" = "1" ] || continue
+    lock="$(unit_state_lock "${name}")"
+    shared=""
+    if [ -n "${lock}" ]; then
+      for j in "${!TASK_NAMES[@]}"; do
+        [ "${j}" != "${i}" ] || continue
+        if [ "$(unit_state_lock "${TASK_NAMES[j]}")" = "${lock}" ]; then
+          shared="${TASK_NAMES[j]}"
+          break
+        fi
+      done
+    fi
+    if [ -n "${shared}" ]; then
+      echo "Deferred units: ${name} runs in the first phase, not deferred: ${shared} shares its state lock (${lock})" >&2
+      continue
+    fi
+    out="${out:+${out},}${name}"
+  done
+  echo "${out}"
+}
+
+# The install's own first-run stage, read with the case's own own_stage.py: `clear` once it is
+# done, `pending` while it runs, EVAL_OWN_STAGE_UNREADABLE when the read failed, and
+# EVAL_OWN_STAGE_UNAVAILABLE when there is nothing to read it with. Pinned to
+# AGENT_CLUSTER_CONTEXT and refused for a context that does not name PROJECT_ID, as
+# wait_platform_runs is.
+own_stage_state() {
+  local ns="${TARGET_NAMESPACE:-}" ctx="${AGENT_CLUSTER_CONTEXT:-}" pod out
+  if [ -z "${PROJECT_ID:-}" ] || [ -z "${ctx}" ] || [ -z "${ns}" ] || ! command -v kubectl >/dev/null 2>&1; then
+    echo "${EVAL_OWN_STAGE_UNAVAILABLE}"
+    return 0
+  fi
+  case "${ctx}" in
+    "gke_${PROJECT_ID}_"*) ;;
+    *) echo "${EVAL_OWN_STAGE_UNAVAILABLE}"; return 0 ;;
+  esac
+  pod="$(ready_gateway_pod "${ctx}" "${ns}" "${EVAL_PAUSE_AUDITS_POD_WAIT_SECONDS}")" || {
+    echo "${EVAL_OWN_STAGE_UNREADABLE}"
+    return 0
+  }
+  out="$(kubectl --context "${ctx}" -n "${ns}" exec -i "${pod}" -c "${EVAL_GATEWAY_CONTAINER}" \
+    --request-timeout="${EVAL_SANDBOX_EXEC_TIMEOUT}" -- "${EVAL_GATEWAY_PYTHON}" - "${EVAL_GATEWAY_HOME}" \
+    < "${SCRIPT_DIR}/../${EVAL_OWN_STAGE_SCRIPT}" 2>/dev/null)" || out=""
+  case "${out}" in
+    "${EVAL_OWN_STAGE_CLEAR}" | "${EVAL_OWN_STAGE_PENDING}") echo "${out}" ;;
+    *) echo "${EVAL_OWN_STAGE_UNREADABLE}" ;;
+  esac
+}
+
+# The deferred launcher's body: waits until the install's own first-run stage is done, then runs
+# UNIT_QUEUE_DEFERRED one unit at a time. The wait is bounded by EVAL_DEFERRED_STAGE_WAIT_SECONDS
+# from the fan-out's start; past it, each deferred repetition is recorded as infrastructure with
+# the stage's last state, and its case graded, so the run ends rather than waiting on a stage that
+# never finishes. It stops early if the script that started it is gone.
+deferred_launcher_may_go() { # <owner pid>
+  kill -0 "$1" 2>/dev/null \
+    && [ ! -e "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}" ] \
+    && [ ! -e "${STATE_DIR}/${EVAL_CANCEL_MARKER}" ]
+}
+
+# LAUNCH_GATE for the launcher's own launch_units calls (run_deferred_units sets the owner).
+deferred_launcher_gate() {
+  deferred_launcher_may_go "${DEFERRED_LAUNCHER_OWNER}"
+}
+
+run_deferred_units() { # <owner pid>
+  local owner="$1" state elapsed line REP _COST IDX finished
+  [ -n "${UNIT_QUEUE_DEFERRED:-}" ] || return 0
+  # Its units inherit this: finish_case does not grade from them once the run abandons them.
+  export IN_DEFERRED_LAUNCHER=1
+  state="$(own_stage_state)"
+  elapsed=$(( $(date -u +%s) - EVAL_FANOUT_STARTED_EPOCH ))
+  while [ "${state}" != "${EVAL_OWN_STAGE_CLEAR}" ] && [ "${state}" != "${EVAL_OWN_STAGE_UNAVAILABLE}" ]; do
+    if [ "${elapsed}" -ge "${EVAL_DEFERRED_STAGE_WAIT_SECONDS}" ]; then
+      deferred_launcher_may_go "${owner}" || return 0
+      echo "WARNING: Deferred units: the install's own first-run stage is still ${state} ${elapsed}s into the fan-out; recording the repetitions of ${DEFERRED_CASES} as infrastructure" >&2
+      while read -r line; do
+        [ -n "${line}" ] || continue
+        read -r REP _COST IDX <<<"${line}"
+        record_unit_not_run "${TASK_NAMES[IDX]}" "${REP}" \
+          "deferred: the install's own first-run stage was still ${state} ${elapsed}s into the fan-out (EVAL_DEFERRED_STAGE_WAIT_SECONDS=${EVAL_DEFERRED_STAGE_WAIT_SECONDS}), so this case had no finished chain to grade"
+        echo "<<< [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] ${TASK_NAMES[IDX]} rep ${REP} not run: the install's first-run stage did not finish in time" >&2
+        finished="$(finished_rep_count "${TASK_NAMES[IDX]}")"
+        if [ "${finished}" -ge "$(case_repetitions "${TASK_NAMES[IDX]}")" ]; then
+          finish_case "${TASKS[IDX]}" "${TASK_NAMES[IDX]}"
+        fi
+      done <<<"${UNIT_QUEUE_DEFERRED}"
+      return 0
+    fi
+    deferred_launcher_may_go "${owner}" || return 0
+    sleep "${EVAL_DEFERRED_STAGE_POLL_SECONDS}"
+    state="$(own_stage_state)"
+    elapsed=$(( $(date -u +%s) - EVAL_FANOUT_STARTED_EPOCH ))
+  done
+  # A cancel, a deadline or an error during the last nap, or a join that gave up, launches nothing.
+  deferred_launcher_may_go "${owner}" || return 0
+  echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deferred units: the install's own first-run stage is ${state} ${elapsed}s into the fan-out; launching ${DEFERRED_CASES}, one unit at a time, outside the lanes"
+  # Sequence numbers past every unit the main shell launches: a unit's local ports derive from
+  # its sequence number (run_one_unit), and the main shell's next ones would otherwise repeat these.
+  UNIT_SEQ="${DEFERRED_UNIT_SEQ_BASE}"
+  # One repetition at a time, each after the same check, so a run that stops waiting mid-queue
+  # starts no further one. Read into an array first: a background unit would inherit a read
+  # loop's stdin.
+  local lines=()
+  while IFS= read -r line; do
+    [ -z "${line}" ] || lines+=("${line}")
+  done <<<"${UNIT_QUEUE_DEFERRED}"
+  # launch_units pauses (the minter budget, the stagger) before each start; LAUNCH_GATE makes it
+  # check again after them, so a stop that lands during a pause starts nothing.
+  DEFERRED_LAUNCHER_OWNER="${owner}"
+  LAUNCH_GATE=deferred_launcher_gate
+  for line in "${lines[@]}"; do
+    deferred_launcher_may_go "${owner}" || break
+    launch_units "${line}" 1 "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
+    wait
+  done
+}
+
+# Starts run_deferred_units outside the job table, as start_chain_audits_watch does: the first
+# phase's `jobs -rp` lane count and its bare `wait` would otherwise take the launcher for a unit,
+# and the writer phase, one unit at a time, would wait behind it. Its units run beside both
+# phases; a deferred case files no card and writes nothing to the forge on a lease, so its own
+# units do not cross the writers' exclusive window. The writers' card fence (fence_live_cards)
+# would archive a live card the install's first-run chain filed if the chain were still running
+# then, and the deferred case grades that chain; on the 2026-12 presubmits the chain overlapped
+# the writer phase in about half the builds and no fence there found a card live. The done file
+# is written on the launcher's exit, however it ends.
+deferred_launcher_log() {
+  echo "${ARTIFACT_DIR:-${STATE_DIR}}/${EVAL_DEFERRED_LOG_FILE}"
+}
+
+start_deferred_launcher() {
+  [ -n "${UNIT_QUEUE_DEFERRED:-}" ] || return 0
+  local done="${STATE_DIR}/${EVAL_DEFERRED_DONE_FILE}" owner=$$ log
+  log="$(deferred_launcher_log)"
+  rm -f "${done}"
+  # The path goes into the trap as text: an `exit` inside run_deferred_units runs the trap
+  # after this function's locals are gone.
+  (
+    (
+      # shellcheck disable=SC2064 # expanded now, on purpose
+      trap ": > $(printf '%q' "${done}")" EXIT
+      run_deferred_units "${owner}"
+    ) </dev/null >>"${log}" 2>&1 &
+  )
+  echo "Deferred units: the launcher for ${DEFERRED_CASES} writes to ${log}; the join prints it"
+}
+
+# Waits for the deferred launcher, before anything that replaces the gateway pod its cases read
+# (the scope phases) and before the verdicts. Bounded: EVAL_DEFERRED_STAGE_WAIT_SECONDS plus
+# EVAL_DEFERRED_RUN_SECONDS from the fan-out's start, after which the run goes on, the launcher is
+# told to launch and record nothing more (EVAL_DEFERRED_ABANDONED_FILE), and a repetition it never
+# recorded grades MISSING in the pass after the fan-out.
+join_deferred_launcher() {
+  [ -n "${UNIT_QUEUE_DEFERRED:-}" ] || return 0
+  local done="${STATE_DIR}/${EVAL_DEFERRED_DONE_FILE}" bound
+  bound=$(( EVAL_FANOUT_STARTED_EPOCH + EVAL_DEFERRED_STAGE_WAIT_SECONDS + EVAL_DEFERRED_RUN_SECONDS ))
+  [ -e "${done}" ] || echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] waiting for the deferred units (${DEFERRED_CASES})"
+  while [ ! -e "${done}" ]; do
+    if [ "$(date -u +%s)" -ge "${bound}" ]; then
+      show_deferred_launcher_log "so far"
+      : > "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}"
+      echo "WARNING: Deferred units: the launcher for ${DEFERRED_CASES} was still running $((EVAL_DEFERRED_STAGE_WAIT_SECONDS + EVAL_DEFERRED_RUN_SECONDS))s into the fan-out; going on without it; it starts no further repetition, and one still running finishes without grading the case" >&2
+      return 0
+    fi
+    sleep "${EVAL_PAUSE_AUDITS_POD_POLL_SECONDS}"
+  done
+  show_deferred_launcher_log
+}
+
+# The launcher's log into the job log, once (DEFERRED_LOG_SHOWN): whole from the join, its last
+# EVAL_DEFERRED_LOG_TAIL_LINES lines from the EXIT trap. The file stays in ARTIFACT_DIR either way.
+show_deferred_launcher_log() { # [what, for the header] [tail]
+  local log
+  [ -z "${DEFERRED_LOG_SHOWN:-}" ] || return 0
+  log="$(deferred_launcher_log)"
+  [ -s "${log}" ] || return 0
+  DEFERRED_LOG_SHOWN=1
+  echo "--- deferred launcher log${1:+ (${1})}: ${log} ---"
+  if [ -n "${2:-}" ]; then
+    tail -n "${EVAL_DEFERRED_LOG_TAIL_LINES}" "${log}"
+  else
+    cat "${log}"
+  fi
+  echo "--- end of deferred launcher log ---"
+}
+
+# From the EXIT trap, after the slow captures: a launcher still running (a deferred unit in its
+# stack's destroy, say) gets up to EVAL_DEFERRED_EXIT_WAIT_SECONDS more to finish, then its log is
+# tailed into the job log. It writes to its own file, so the job ends at the bound whatever it does.
+finish_deferred_launcher_on_exit() {
+  [ -n "${UNIT_QUEUE_DEFERRED:-}" ] && [ -n "${STATE_DIR:-}" ] || return 0
+  local done="${STATE_DIR}/${EVAL_DEFERRED_DONE_FILE}" waited=0
+  while [ ! -e "${done}" ] && [ "${waited}" -lt "${EVAL_DEFERRED_EXIT_WAIT_SECONDS}" ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  [ -e "${done}" ] || echo "WARNING: Deferred units: the launcher for ${DEFERRED_CASES} was still running ${EVAL_DEFERRED_EXIT_WAIT_SECONDS}s into the exit; the job ends without it (its log is below and in ARTIFACT_DIR)" >&2
+  show_deferred_launcher_log "at exit" tail
 }
 
 # A pod of the gateway, once it has settled: as many Ready, non-terminating pods as
@@ -5206,6 +5487,9 @@ unit_cost_hint() {
     # The same shape with a namespace as the subject (#3972). Unmeasured;
     # priced with its siblings.
     gitops-drift-unmanaged-object-triage) echo 900 ;;
+    # The same shape with a client-side-applied ConfigMap as the subject
+    # (#3476). Unmeasured; priced with its siblings.
+    gitops-drift-client-side-apply-triage) echo 900 ;;
     # The autoops-incident stack at three replicas, on the infra lock, and a
     # board read. Unmeasured; priced with autoops-warning-event-triage.
     incident-triage-workload-fold) echo 900 ;;
@@ -5235,9 +5519,13 @@ unit_cost_hint() {
     # A stack, but off the infra lock (infra_lock_exempt). On a lease its first
     # repetition waits out the install's own first-run chain, which ended
     # 52-115 min after the fan-out on the 2026-11-10 presubmits, and the other
-    # two read the same chain at once. Kept at 3000 to keep it the top of the
-    # list, so it launches first, its repetitions back to back; off the infra
-    # lock, it is in none of the stack chains this hint prices.
+    # two read the same chain at once. Where it is deferred
+    # (deferred_cases_for_matrix: the presubmit) it launches once that chain is
+    # done, outside the lanes, and this hint only orders its own queue. Where it
+    # is not (the base nightly, beside the onboarding cases that share its state
+    # lock), 3000 keeps it the top of the list, so it launches first, its
+    # repetitions back to back; off the infra lock, it is in none of the stack
+    # chains this hint prices.
     oobe-first-run-audits) echo 3000 ;;
     # Off the infra lock too (infra_lock_exempt), unmeasured: priced as
     # autoops-warning-event-triage, the same plant-then-card shape, so it
@@ -5261,7 +5549,7 @@ unit_cost_hint() {
     # lane yet.
     consistency-boot-disk-pool-outlier | consistency-kubelet-config-pool-outlier) echo 600 ;;
     # On the blocking roster since 2026-11-02 (#4095), the presubmit's one
-    # stack case: its tofu stack plants one alert policy, about 2s to apply
+    # case whose stack takes the infra lock: its tofu stack plants one alert policy, about 2s to apply
     # and 1s to destroy, so the unit is the agent turn. Measured on the
     # main-b nightlies 2026-10-27 to 11-02: median 201s, 43-974s over 21
     # repetitions (243s, 66-448s over the 15 on the newer agent model). Priced at
@@ -5356,6 +5644,7 @@ unit_cost_hint() {
     # (#1865) and unmeasured: the audit band.
     stockout-shared-reservation-consumers) echo 900 ;;
     stockout-shared-reservation-owner-reference) echo 900 ;;
+    stockout-shared-reservation-consumer-remediation) echo 900 ;;
     obtainability-pdb-kustomize-overlay) echo 900 ;;
     # The stockout audit of stockout-pinned-pool, registered 2026-11-10
     # unmeasured, plus a stack that plants one Config Connector object and
@@ -5652,6 +5941,7 @@ unit_delegation_timeout() {
     networking-orphaned-service-firewall-rule) echo 3000 ;;
     stockout-shared-reservation-consumers) echo 3000 ;;
     stockout-shared-reservation-owner-reference) echo 3000 ;;
+    stockout-shared-reservation-consumer-remediation) echo 3000 ;;
     obtainability-pdb-kustomize-overlay) echo 3000 ;;
     fleet-audit-manifest-fix-names-stalled-config-connector) echo 3000 ;;
     # A compliance-audit run on a pool install; a multi-stream audit took
@@ -6049,6 +6339,12 @@ record_case() { # <task-name>
 # JSON; anything else is left for the loop after the fan-out, and says so.
 finish_case() { # <task-path> <task-name>
   local task="$1" name="$2" status=0
+  # A deferred repetition still running when the run abandoned its launcher leaves the case to the
+  # pass after the fan-out, which may have graded it already.
+  if [ -n "${IN_DEFERRED_LAUNCHER:-}" ] && [ -e "${STATE_DIR}/${EVAL_DEFERRED_ABANDONED_FILE}" ]; then
+    echo "Deferred units: not grading ${name} from the launcher: the run stopped waiting for it, so the pass after the fan-out grades it" >&2
+    return 0
+  fi
   # Its own `local`: the words of one `local` are expanded before any of
   # them is assigned, so `${name}` on the same line as `name="$2"` is unbound.
   local block="${STATE_DIR}/${name}.grading"
@@ -6777,8 +7073,22 @@ UNIT_QUEUE_LIVE="$(
     fi
   done | sort -k2,2rn -k3,3n -k1,1n
 )"
+# The deferred cases (deferred_cases_for_matrix) leave the first phase's queue for their own,
+# which start_deferred_launcher runs once the install's own first-run stage is done. Both queues
+# test membership with [[ ]] rather than a case statement, whose pattern parenthesis ends a
+# command substitution early in bash 3.2.
+DEFERRED_CASES="$(deferred_cases_for_matrix)"
+UNIT_QUEUE_DEFERRED="$(
+  for i in "${!TASK_NAMES[@]}"; do
+    [[ ",${DEFERRED_CASES:-}," == *",${TASK_NAMES[i]},"* ]] || continue
+    for REP in $(seq 1 "$(case_repetitions "${TASK_NAMES[i]}")"); do
+      printf '%s %s %s\n' "${REP}" "$(unit_cost_hint "${TASK_NAMES[i]}")" "$i"
+    done
+  done | sort -k2,2rn -k3,3n -k1,1n
+)"
 UNIT_QUEUE="$(
   for i in "${!TASK_NAMES[@]}"; do
+    [[ ",${DEFERRED_CASES:-}," == *",${TASK_NAMES[i]},"* ]] && continue
     if [ "$(unit_phase "${TASK_NAMES[i]}")" = "0" ]; then
       for REP in $(seq "$(first_queued_rep "${TASK_NAMES[i]}")" "$(case_repetitions "${TASK_NAMES[i]}")"); do
         printf '%s %s %s\n' "${REP}" "$(unit_cost_hint "${TASK_NAMES[i]}")" "$i"
@@ -6807,6 +7117,7 @@ UNIT_QUEUE_CLUSTER="$(
 LIVE_TOTAL="$(printf '%s\n' "${UNIT_QUEUE_LIVE}" | grep -c . || true)"
 UNIT_TOTAL="$(printf '%s\n' "${UNIT_QUEUE}" | grep -c . || true)"
 WRITER_TOTAL="$(printf '%s\n' "${UNIT_QUEUE_WRITERS}" | grep -c . || true)"
+DEFERRED_TOTAL="$(printf '%s\n' "${UNIT_QUEUE_DEFERRED}" | grep -c . || true)"
 CLUSTER_TOTAL="$(printf '%s\n' "${UNIT_QUEUE_CLUSTER}" | grep -c . || true)"
 
 # Whether a unit takes lock-infra. TASK_HAS_STACK is "true" exactly for a
@@ -6920,6 +7231,12 @@ EOF_UNIT_QUEUE
         sleep "${pause}"
       fi
     fi
+    # LAUNCH_GATE, when set, is a command run after the pauses above and right before the start:
+    # the deferred launcher's, so a stop that lands during any of them starts nothing (#5570).
+    if [ -n "${LAUNCH_GATE:-}" ] && ! "${LAUNCH_GATE}"; then
+      echo "<<< [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] ${TASK_NAMES[IDX]} rep ${REP} not launched: ${LAUNCH_GATE} said stop" >&2
+      continue
+    fi
     echo ">>> [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] launching ${TASK_NAMES[IDX]} rep ${REP}/$(case_repetitions "${TASK_NAMES[IDX]}")"
     UNIT_SEQ=$((${UNIT_SEQ:-0} + 1))
     run_one_unit "${TASKS[IDX]}" "${TASK_NAMES[IDX]}" "${REP}" "${TASK_REUSE[IDX]}" "${TASK_HAS_STACK[IDX]}" "${UNIT_SEQ}" "${TASK_STREAMS[IDX]}" &
@@ -6946,12 +7263,15 @@ while IFS= read -r SCOPE_LINE; do
 done <<<"${SCOPE_HOLD_CASES:-}"
 SCOPE_TOTAL=$(( (${#SCOPE_EXCLUDE_LINES[@]} + ${#SCOPE_HOLD_LINES[@]}) * EVAL_REPETITIONS ))
 
-profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}"
+profile_begin "task fan-out: $((LIVE_TOTAL + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL + DEFERRED_TOTAL)) units, parallelism=${EVAL_TASK_PARALLELISM}${DEFERRED_CASES:+, deferred until the first-run stage of the install is done: ${DEFERRED_CASES}}"
 # The cards fence_live_cards may archive are the ones filed from here on (the
 # board's created_at, which the gateway pod stamps); the install's own earlier
 # cards are left alone.
 EVAL_FANOUT_STARTED_EPOCH="$(date -u +%s)"
 run_replay_lane_live_arm
+# The deferred units number themselves past every unit the main shell launches (run_deferred_units).
+DEFERRED_UNIT_SEQ_BASE=$((${UNIT_SEQ:-0} + UNIT_TOTAL + WRITER_TOTAL + SCOPE_TOTAL + CLUSTER_TOTAL))
+start_deferred_launcher
 launch_units "${UNIT_QUEUE}" "${EVAL_TASK_PARALLELISM}" "${EVAL_UNIT_LAUNCH_STAGGER_SECONDS}"
 wait
 if [ "${WRITER_TOTAL}" -gt 0 ]; then
@@ -6959,6 +7279,7 @@ if [ "${WRITER_TOTAL}" -gt 0 ]; then
   launch_units "${UNIT_QUEUE_WRITERS}" 1 "${WRITER_LAUNCH_PAUSE:-${EVAL_GITHUB_WRITE_SETTLE_SECONDS}}" fence
   wait
 fi
+join_deferred_launcher
 # A scope edit that does not take effect records the case's repetitions as
 # infrastructure rather than grading an install without the exclusion. A case
 # that also writes keeps the writer pause before each repetition. The gateway

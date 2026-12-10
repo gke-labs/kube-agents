@@ -1,0 +1,2 @@
+change: "the credential broker's log line for a failed declared-intent search names a refusal code"
+meets: "Every install. When the credential broker cannot compute a scheduled run's declared-intent record, its log line now ends with a code from a closed list, such as `code=SNAPSHOT_TOO_LARGE` for a repository over the snapshot ceiling, or `code=other`. Nothing else changes: the run still withholds its declarable postures. A rollback is safe and drops only the code from the line."

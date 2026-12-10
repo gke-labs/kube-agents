@@ -334,6 +334,17 @@ TASKS_DIR = REPO_ROOT / "bench" / "tasks"
 COST_HINT_FUNCTION_RE = re.compile(r"^unit_cost_hint\(\) \{\n(.*?)^\}$", re.MULTILINE | re.DOTALL)
 COST_HINT_ARM_RE = re.compile(r"^\s*([A-Za-z0-9_*|\s-]+?)\)\s*echo\s+(\d+)\s*;;", re.MULTILINE)
 DEFAULT_ARM = "*"
+# hack/ci-eval-pr.sh's deferred_case_rep_seconds: the cases the fan-out runs outside its lanes
+# once the install's own first-run stage is done, each with its seconds per repetition then.
+DEFERRED_FUNCTION_RE = re.compile(r"^deferred_case_rep_seconds\(\) \{[^\n]*\n(.*?)^\}$", re.MULTILINE | re.DOTALL)
+# hack/ci-eval-pr.sh's unit_state_lock: which cases share a state lock. A deferred case that
+# shares one with another case in the matrix is not deferred (deferred_cases_for_matrix).
+STATE_LOCK_FUNCTION_RE = re.compile(r"^unit_state_lock\(\) \{[^\n]*\n(.*?)^\}$", re.MULTILINE | re.DOTALL)
+STATE_LOCK_ARM_RE = re.compile(r'^\s*([A-Za-z0-9_|\s-]+?)\)\s*echo\s+"([A-Za-z0-9_-]+)"\s*;;', re.MULTILINE)
+# When a deferred case can start: the latest the install's own first-run chain ended after the
+# fan-out began on the 2026-11-10 presubmits (52-115 minutes, median 69; #5570), the figure
+# oobe-first-run-audits' stack sizes its own wait from.
+DEFERRED_READY_SECONDS = 115 * 60
 PARALLELISM_RE = re.compile(r'^EVAL_TASK_PARALLELISM="\$\{EVAL_TASK_PARALLELISM:-(\d+)\}"', re.MULTILINE)
 SETTLE_RE = re.compile(r"^readonly EVAL_GITHUB_WRITE_SETTLE_SECONDS=(\d+)$", re.MULTILINE)
 REPETITIONS_RE = re.compile(r'^EVAL_REPETITIONS="\$\{EVAL_REPETITIONS:-(\d+)\}"', re.MULTILINE)
@@ -371,6 +382,50 @@ def parse_cost_hints(script_text: str) -> tuple[dict[str, int], int]:
     if default is None:
         raise ValueError("unit_cost_hint() has no default arm")
     return hints, default
+
+
+def _function_arms(function_re: re.Pattern, arm_re: re.Pattern, script_text: str, what: str) -> dict[str, str]:
+    """A shell function's `case` arms as {case id: echoed value}, comments skipped; the first
+    arm naming a case wins, as in `case`."""
+    m = function_re.search(script_text)
+    if not m:
+        raise ValueError(f"no {what}() function in the script")
+    body = "\n".join(line for line in m.group(1).splitlines() if not line.lstrip().startswith("#"))
+    arms: dict[str, str] = {}
+    for arm in arm_re.finditer(body):
+        for name in (part.strip() for part in arm.group(1).split("|")):
+            if name:
+                arms.setdefault(name, arm.group(2))
+    return arms
+
+
+def parse_deferred_cases(script_text: str) -> dict[str, int]:
+    """deferred_case_rep_seconds's case arms as {case id: seconds per repetition}."""
+    arms = _function_arms(DEFERRED_FUNCTION_RE, COST_HINT_ARM_RE, script_text, "deferred_case_rep_seconds")
+    return {name: int(seconds) for name, seconds in arms.items()}
+
+
+def parse_state_locks(script_text: str) -> dict[str, str]:
+    """unit_state_lock's case arms as {case id: lock name}."""
+    return _function_arms(STATE_LOCK_FUNCTION_RE, STATE_LOCK_ARM_RE, script_text, "unit_state_lock")
+
+
+def deferred_in(cases: list[str], script_text: str) -> dict[str, int]:
+    """The cases of a matrix the fan-out defers, as hack/ci-eval-pr.sh's
+    deferred_cases_for_matrix picks them from the matrix's own cases, with their seconds per
+    repetition: a case deferred_case_rep_seconds names, unless another case in the matrix
+    shares its state lock. (The script also keeps a second-phase case and a replay-lane safety
+    case in its phase; neither is a deferred case today, and test_eval_rosters holds that.)"""
+    rep_seconds, locks = parse_deferred_cases(script_text), parse_state_locks(script_text)
+    deferred = {}
+    for case in cases:
+        if case not in rep_seconds:
+            continue
+        lock = locks.get(case)
+        if lock and any(other != case and locks.get(other) == lock for other in cases):
+            continue
+        deferred[case] = rep_seconds[case]
+    return deferred
 
 
 def _script_number(pattern: re.Pattern, script_text: str, what: str) -> int:
@@ -487,24 +542,37 @@ def presubmit_wall_estimate() -> dict[str, object]:
     the hints' answer, not a prediction of any one run. Priced at the
     script's default EVAL_REPETITIONS, whatever ``--repetitions`` says, since
     that is what the presubmit runs and what the budget is set against.
+
+    A deferred case (``deferred_in``) takes no lane: it starts once the install's own first-run
+    chain is done, DEFERRED_READY_SECONDS into the fan-out at the latest measured, and runs its
+    repetitions one after another at its own per-repetition price, beside both phases. It adds
+    only what of that runs past the end of phase two (``deferred tail``), nothing while the
+    phases outlast it.
     """
     script = CI_EVAL_SCRIPT.read_text(encoding="utf-8")
     repetitions = _script_number(REPETITIONS_RE, script, "EVAL_REPETITIONS default")
     hints, default = parse_cost_hints(script)
     parallelism = _script_number(PARALLELISM_RE, script, "EVAL_TASK_PARALLELISM default")
     settle = _script_number(SETTLE_RE, script, "EVAL_GITHUB_WRITE_SETTLE_SECONDS")
+    deferred = deferred_in(presubmit_cases(), script)
     first, second = [], []
     for case in presubmit_cases():
+        if case in deferred:
+            continue
         serial = requests_a_pull_request(case) or runs_alone(case)
         (second if serial else first).append(case)
     chain = {case: hints.get(case, default) * repetitions for case in presubmit_cases()}
     phase_one = max(-(-sum(chain[c] for c in first) // parallelism), max((chain[c] for c in first), default=0))
     phase_two = sum(chain[c] + settle * repetitions for c in second)
+    deferred_end = DEFERRED_READY_SECONDS + sum(seconds * repetitions for seconds in deferred.values()) if deferred else 0
+    deferred_tail = max(0, deferred_end - (phase_one + phase_two))
     return {
         "phase one": phase_one,
         "phase two": phase_two,
+        "deferred tail": deferred_tail,
         "overhead": PRESUBMIT_FIXED_OVERHEAD_SECONDS,
-        "total": phase_one + phase_two + PRESUBMIT_FIXED_OVERHEAD_SECONDS,
+        "total": phase_one + phase_two + deferred_tail + PRESUBMIT_FIXED_OVERHEAD_SECONDS,
+        "deferred": sorted(deferred),
         "requesting": second,
         "parallelism": parallelism,
         "repetitions": repetitions,
