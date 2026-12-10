@@ -1846,6 +1846,18 @@ func (g *Gateway) replayForTerminal(ctx context.Context, addressee, taskID strin
 	return g.client.TasksGet(ctx, addressee, taskID)
 }
 
+// replayForTerminalAt is replayForTerminal plus the subject the terminal
+// came on and when the stream stored it (lib.Client.TasksGetTerminal), zero
+// when the task is not final.
+func (g *Gateway) replayForTerminalAt(ctx context.Context, addressee, taskID string) (*lib.Task, string, time.Time, error) {
+	if g.terminalReplayHook != nil {
+		if err := g.terminalReplayHook(taskID); err != nil {
+			return nil, "", time.Time{}, err
+		}
+	}
+	return g.client.TasksGetTerminal(ctx, addressee, taskID)
+}
+
 // runReasonToken is the token a scheduled run's record carries for a
 // terminal message (lib.TriggerStatusReply.Reason): reasonToken's, when it is
 // one the gateway knows, in reasonSentences, reasonDetailShown,

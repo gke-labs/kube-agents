@@ -197,9 +197,15 @@ func readReportStoreToken(path string) (string, error) {
 // to the trailing message. Only a builtin schedule's run reads, by its own
 // stream, and only an envelope the broker stamped as this run's task's is
 // its report (envelopeMismatch).
-func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []any) *storedReport {
+//
+// miss says why there is none when the store answered and holds no report
+// of this run's: none at all, or the envelopeMismatch reason, fixed words
+// only. It is "" when a report was found and when nothing is known: a run
+// that reads no store, or a read that failed. A failed read is not an
+// absence, so the caller never fails a run on one (scheduledCauseNoStoredReport).
+func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []any) (report *storedReport, miss string) {
 	if g.reportStore == nil || ref.TriggerOrigin != lib.TriggerOriginBuiltin || ref.TriggerStream == "" {
-		return nil
+		return nil, ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, reportStoreTimeout)
 	defer cancel()
@@ -207,14 +213,14 @@ func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []an
 	switch {
 	case errors.Is(err, errReportStoreMissing):
 		g.log.Info("scheduled report: none in the store; posting the run's result", logArgs...)
-		return nil
+		return nil, reportStoreNoneMiss
 	case err != nil:
 		g.log.Warn("scheduled report: store read failed; posting the run's result", append(logArgs, "err", err)...)
-		return nil
+		return nil, ""
 	}
 	if why := g.envelopeMismatch(env, ref); why != "" {
 		g.log.Info("scheduled report: stored report is not this run's; posting the run's result", append(logArgs, "why", why)...)
-		return nil
+		return nil, why
 	}
 	out := &storedReport{Text: env.Report.Text, Silent: env.Report.Silent}
 	if out.Silent && strings.TrimSpace(out.Text) == "" {
@@ -227,8 +233,12 @@ func (g *Gateway) storedReportFor(ctx context.Context, ref TaskRef, logArgs []an
 			g.log.Warn("scheduled report: stored card over its cap; posting the text", append(logArgs, "bytes", len(card))...)
 		}
 	}
-	return out
+	return out, ""
 }
+
+// reportStoreNoneMiss is storedReportFor's miss when the store holds no
+// envelope at all for the run's stream.
+const reportStoreNoneMiss = "none in the store"
 
 // envelopeMismatch says why env is not ref's run's report, "" when it is:
 // it must be this audit's, and stamped by the broker as written by this

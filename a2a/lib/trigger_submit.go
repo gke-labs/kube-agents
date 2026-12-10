@@ -503,7 +503,11 @@ type TriggerStatusReply struct {
 	// Found is false when no record of the task remains: the reconciler
 	// reads that as Lost.
 	Found bool `json:"found"`
-	// State is the task's A2A state, and Terminal whether it has ended.
+	// State is the task's A2A state, and Terminal whether it has ended. A
+	// completed run the gateway fails for want of its stored report answers
+	// failed, with Reason no-stored-report; while such a run's record is
+	// not yet written its terminal is held back briefly (working, not
+	// Terminal). See a2a/gateway/trigger_ingress.go handleTriggerStatus.
 	State    TaskState `json:"state,omitempty"`
 	Terminal bool      `json:"terminal,omitempty"`
 	// EndedAt is when it ended, when Terminal.

@@ -1,0 +1,346 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gke-labs/kube-agents/a2a/lib"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+// storedReportSchedule is the trigger rig's compliance-audit built-in as the
+// watch reads it with the operator's stored-report annotation.
+func storedReportSchedule() scheduleView {
+	v := complianceSchedule()
+	v.StoredReportRequired = true
+	return v
+}
+
+// offsetClock is a schedule clock a test moves forward while the gateway
+// reads it.
+type offsetClock struct{ by atomic.Int64 }
+
+func (c *offsetClock) now() time.Time          { return time.Now().Add(time.Duration(c.by.Load())) }
+func (c *offsetClock) advance(d time.Duration) { c.by.Add(int64(d)) }
+
+// TestACompletedRunWithNoStoredReportIsFailed: a built-in run whose
+// schedule stores its report, that completed, and whose report the store
+// definitely does not hold (none at all, or an envelope that is not this
+// run's) is recorded with the no-stored-report cause, logged, and answered
+// failed with that reason, while its record still delivers the result text.
+func TestACompletedRunWithNoStoredReportIsFailed(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	cases := map[string]func(id string) (*reportEnvelope, error){
+		"none stored": func(string) (*reportEnvelope, error) { return nil, errReportStoreMissing },
+		"an earlier run's": func(id string) (*reportEnvelope, error) {
+			return stampedEnvelope(t, reportStoreWriterSchedule+id+":task-0123456789abcdef", id, now.Add(-24*time.Hour), storedReportJSON), nil
+		},
+		"an empty report": func(id string) (*reportEnvelope, error) {
+			return storedEnvelope(t, id, now, `"report":{"schema":"kube-agents.report/v1","text":"  "}`), nil
+		},
+	}
+	for name, answer := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			logs := &lockedBuffer{}
+			tr := startTriggerRigWithLogger(t, nil, slog.New(slog.NewTextHandler(logs, nil)))
+			tr.g.schedules = settledSource(storedReportSchedule())
+			tr.g.reportStore = &fakeReportStore{answer: answer}
+			s := goodScheduleSubmit()
+			taskID := runScheduled(t, tr, s, "I looked at a lot of files.", nil)
+			rep := waitForScheduledReport(t, tr.rig, "compliance-audit", taskID, "the record", func(*ScheduledReport) bool { return true })
+			if rep.Cause != scheduledCauseNoStoredReport || rep.State != lib.StateCompleted || rep.Text != "I looked at a lot of files." || rep.Source != "" {
+				t.Fatalf("record = %+v, want the result text with cause %s", rep, scheduledCauseNoStoredReport)
+			}
+			var got lib.TriggerStatusReply
+			waitFor(t, "the delivery in the status", func() bool {
+				got = tr.status(t, s, taskID)
+				return got.Delivery != ""
+			})
+			if !got.Terminal || got.State != lib.StateFailed || got.Reason != scheduledCauseNoStoredReport || got.Delivery != scheduledStoredNoHome {
+				t.Fatalf("status = %+v, want terminal, failed, reason %s, delivery %s", got, scheduledCauseNoStoredReport, scheduledStoredNoHome)
+			}
+			line := logs.String()
+			if !strings.Contains(line, "scheduled run ended without its report") || !strings.Contains(line, "cause="+scheduledCauseNoStoredReport) || !strings.Contains(line, "taskId="+taskID) {
+				t.Fatalf("log = %s, want the no-report line naming the task and cause", line)
+			}
+		})
+	}
+}
+
+// TestARunIsFailedForNoStoredReportOnlyWhenItIsKnown: nothing fails a run
+// short of knowing both halves. A store that could not be read is not an
+// absence; a schedule with no annotation, one the watch does not hold, a
+// watch not synced or absent, a run that found its report, and a run that
+// failed on its own all record no cause, and their status is the task's.
+func TestARunIsFailedForNoStoredReportOnlyWhenItIsKnown(t *testing.T) {
+	t.Parallel()
+	missing := func(string) (*reportEnvelope, error) { return nil, errReportStoreMissing }
+	unsynced := settledSource(storedReportSchedule())
+	unsynced.isSynced = false
+	cases := map[string]struct {
+		schedules scheduleSource
+		answer    func(string) (*reportEnvelope, error)
+		text      string
+	}{
+		"the store unreadable": {
+			schedules: settledSource(storedReportSchedule()),
+			answer:    func(string) (*reportEnvelope, error) { return nil, errors.New("dial tcp: connection refused") },
+			text:      "Two findings.",
+		},
+		"no annotation":     {schedules: settledSource(complianceSchedule()), answer: missing, text: "Two findings."},
+		"no such schedule":  {schedules: settledSource(), answer: missing, text: "Two findings."},
+		"a watch unsynced":  {schedules: unsynced, answer: missing, text: "Two findings."},
+		"no schedule watch": {schedules: nil, answer: missing, text: "Two findings."},
+		"the report stored": {
+			schedules: settledSource(storedReportSchedule()),
+			answer: func(id string) (*reportEnvelope, error) {
+				return storedEnvelope(t, id, time.Now().UTC(), storedReportJSON), nil
+			},
+			text: "Compliance audit: 2 critical findings — https://github.com/acme/gitops/issues/7",
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tr := startTriggerRig(t, nil)
+			if c.schedules != nil {
+				tr.g.schedules = c.schedules
+			}
+			tr.g.reportStore = &fakeReportStore{answer: c.answer}
+			s := goodScheduleSubmit()
+			taskID := runScheduled(t, tr, s, "Two findings.", nil)
+			rep := waitForScheduledReport(t, tr.rig, "compliance-audit", taskID, "the record", func(*ScheduledReport) bool { return true })
+			if rep.Cause != "" || rep.Text != c.text {
+				t.Fatalf("record = %+v, want no cause and text %q", rep, c.text)
+			}
+			var got lib.TriggerStatusReply
+			waitFor(t, "the delivery in the status", func() bool {
+				got = tr.status(t, s, taskID)
+				return got.Delivery != ""
+			})
+			if !got.Terminal || got.State != lib.StateCompleted || got.Reason != "" {
+				t.Fatalf("status = %+v, want terminal and completed with no reason", got)
+			}
+		})
+	}
+}
+
+// TestAFailedRunNeverReadsTheStoreOrTakesTheCause: a run that failed on its
+// own keeps its own reason; the cause is for completed runs only.
+func TestAFailedRunNeverReadsTheStoreOrTakesTheCause(t *testing.T) {
+	t.Parallel()
+	tr := startTriggerRig(t, nil)
+	tr.g.schedules = settledSource(storedReportSchedule())
+	store := &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return nil, errReportStoreMissing }}
+	tr.g.reportStore = store
+	rec, ref, s := builtinAuditRun(lib.StateFailed, false)
+	tr.g.deliverScheduledReport(context.Background(), rec, ref, goodRunTask, s, "", terminalTry{redeliverable: true, delivery: 1})
+	rep := readScheduledReport(t, tr.rig, "compliance-audit", goodRunTask)
+	if rep == nil || rep.Cause != "" {
+		t.Fatalf("record = %+v, want one with no cause", rep)
+	}
+	if asked := store.calls(); len(asked) != 0 {
+		t.Fatalf("a failed run asked the store for %q", asked)
+	}
+}
+
+// TestALaterTryThatFindsTheReportDropsTheCause: a first try that went back
+// untried with no report in the store records the cause; the next try reads
+// the store again, finds this run's report, and the cause is gone.
+func TestALaterTryThatFindsTheReportDropsTheCause(t *testing.T) {
+	t.Parallel()
+	tr := startTriggerRig(t, nil)
+	tr.g.schedules = settledSource(storedReportSchedule())
+	tr.g.setHomeReporters(&fakeHomeReporter{home: "C0HOME"})
+	var stored atomic.Bool
+	tr.g.reportStore = &fakeReportStore{answer: func(id string) (*reportEnvelope, error) {
+		if !stored.Load() {
+			return nil, errReportStoreMissing
+		}
+		return storedEnvelope(t, id, time.Now().UTC(), storedReportJSON), nil
+	}}
+	rec, ref, s := builtinAuditRun(lib.StateCompleted, false)
+	short, cancel := context.WithTimeout(context.Background(), scheduledKVReserve-time.Second)
+	defer cancel()
+	if !tr.g.deliverScheduledReport(short, rec, ref, goodRunTask, s, "Done.", terminalTry{redeliverable: true, delivery: 1}) {
+		t.Fatal("a first try with no time left was not handed back")
+	}
+	if rep := readScheduledReport(t, tr.rig, "compliance-audit", goodRunTask); rep == nil || rep.Cause != scheduledCauseNoStoredReport {
+		t.Fatalf("first try's record = %+v, want the cause", rep)
+	}
+	stored.Store(true)
+	tr.g.deliverScheduledReport(context.Background(), rec, ref, goodRunTask, s, "Done.", terminalTry{redeliverable: true, delivery: 2})
+	rep := readScheduledReport(t, tr.rig, "compliance-audit", goodRunTask)
+	if rep == nil || rep.Cause != "" || rep.Source != scheduledSourceStore {
+		t.Fatalf("second try's record = %+v, want the stored report and no cause", rep)
+	}
+}
+
+// TestTheStatusHoldsTheTerminalUntilTheRecordAndNeverPastItsBound: a run
+// whose schedule stores its report answers not yet terminal while it has no
+// record, so the operator never settles it before the record can fail it;
+// once the bound from the terminal has passed it answers terminal, completed,
+// with no record at all, so a record that is never written still settles the
+// run inside the operator's grace and never turns it lost. A run whose
+// schedule stores no report is never held.
+func TestTheStatusHoldsTheTerminalUntilTheRecordAndNeverPastItsBound(t *testing.T) {
+	t.Parallel()
+	if triggerStatusHoldMax >= 5*time.Minute {
+		t.Fatalf("the hold %v is not inside the operator's five-minute lost grace", triggerStatusHoldMax)
+	}
+	for name, annotated := range map[string]bool{"stores its report": true, "stores none": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			tr := startTriggerRig(t, nil)
+			clock := &offsetClock{}
+			tr.g.scheduleClock = clock.now
+			view := complianceSchedule()
+			view.StoredReportRequired = annotated
+			tr.g.schedules = settledSource(view)
+			tr.g.reportStore = &fakeReportStore{answer: func(string) (*reportEnvelope, error) { return nil, errReportStoreMissing }}
+			s := goodScheduleSubmit()
+			taskID := runScheduled(t, tr, s, "Two findings.", nil)
+			waitForScheduledReport(t, tr.rig, "compliance-audit", taskID, "the record", func(*ScheduledReport) bool { return true })
+			// The record not written yet: what the operator can see when it
+			// asks before the relay has handled the terminal.
+			kv, err := tr.client.KV(context.Background(), lib.ScheduledReportsBucket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := kv.Delete(context.Background(), scheduledReportKey("compliance-audit", taskID)); err != nil {
+				t.Fatal(err)
+			}
+			got := tr.status(t, s, taskID)
+			if annotated {
+				if got.Terminal || got.State != lib.StateWorking {
+					t.Fatalf("status inside the hold = %+v, want not yet terminal", got)
+				}
+			} else if !got.Terminal || got.State != lib.StateCompleted {
+				t.Fatalf("status of a run storing no report = %+v, want terminal and completed", got)
+			}
+			clock.advance(triggerStatusHoldMax + time.Second)
+			got = tr.status(t, s, taskID)
+			if !got.Terminal || got.State != lib.StateCompleted || got.Reason != "" || got.Delivery != "" {
+				t.Fatalf("status past the hold = %+v, want terminal, completed, no record", got)
+			}
+		})
+	}
+}
+
+// TestTheStoredReportAnnotationIsABuiltinsOnly: the watch reads the
+// annotation on a built-in, and never on a user schedule, nor at any other
+// value.
+func TestTheStoredReportAnnotationIsABuiltinsOnly(t *testing.T) {
+	t.Parallel()
+	yes := true
+	owner := metav1.OwnerReference{APIVersion: "kubeagents.x-k8s.io/v1alpha1", Kind: agentScheduleOwnerKind, Name: "platform-agent", UID: "uid", Controller: &yes}
+	cases := map[string]struct {
+		origin string
+		owned  bool
+		value  string
+		want   bool
+	}{
+		"a built-in, required":       {origin: lib.TriggerOriginBuiltin, owned: true, value: agentScheduleStoredReportRequired, want: true},
+		"a built-in, another value":  {origin: lib.TriggerOriginBuiltin, owned: true, value: "yes"},
+		"a built-in, none":           {origin: lib.TriggerOriginBuiltin, owned: true},
+		"a user schedule, required":  {origin: lib.TriggerOriginUser, value: agentScheduleStoredReportRequired},
+		"a builtin label, not owned": {origin: lib.TriggerOriginBuiltin, value: agentScheduleStoredReportRequired},
+	}
+	for name, c := range cases {
+		u := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kubeagents.x-k8s.io/v1alpha1", "kind": "AgentSchedule",
+			"spec": map[string]any{"profileRef": map[string]any{"name": "fleet-audit"}, "prompt": "Run."},
+		}}
+		u.SetName("compliance-audit-canary")
+		u.SetLabels(map[string]string{agentScheduleOriginLabel: c.origin})
+		if c.value != "" {
+			u.SetAnnotations(map[string]string{agentScheduleStoredReportAnnotation: c.value})
+		}
+		if c.owned {
+			u.SetOwnerReferences([]metav1.OwnerReference{owner})
+		}
+		v, ok := scheduleViewOf(u)
+		if !ok {
+			t.Fatalf("%s: not read", name)
+		}
+		if v.StoredReportRequired != c.want {
+			t.Errorf("%s: StoredReportRequired = %t, want %t", name, v.StoredReportRequired, c.want)
+		}
+	}
+}
+
+// TestExpectsStoredReportNeedsABuiltinRunOfItsOwnSchedule: the run must be
+// a built-in's (origin and stream recorded at submit) on its own schedule's
+// conversation in the install's namespace.
+func TestExpectsStoredReportNeedsABuiltinRunOfItsOwnSchedule(t *testing.T) {
+	t.Parallel()
+	g := &Gateway{cfg: &Config{Namespace: "kubeagents-system"}, schedules: settledSource(storedReportSchedule())}
+	rec, ref, _ := builtinAuditRun(lib.StateCompleted, false)
+	if !g.expectsStoredReport(rec, ref) {
+		t.Fatal("the annotated built-in's run is not expected to store its report")
+	}
+	userRef := ref
+	userRef.TriggerOrigin = lib.TriggerOriginUser
+	noStream := ref
+	noStream.TriggerStream = ""
+	for name, c := range map[string]struct {
+		rec *SessionRecord
+		ref TaskRef
+	}{
+		"a user-origin run":         {rec, userRef},
+		"no stream":                 {rec, noStream},
+		"another namespace":         {&SessionRecord{Key: "trigger:schedule/other/compliance-audit"}, ref},
+		"not a schedule's":          {&SessionRecord{Key: "slack:C0:1"}, ref},
+		"a nested name":             {&SessionRecord{Key: "trigger:schedule/kubeagents-system/a/b"}, ref},
+		"another schedule's record": {&SessionRecord{Key: "trigger:schedule/kubeagents-system/cost-audit"}, ref},
+		"no record":                 {nil, ref},
+	} {
+		if g.expectsStoredReport(c.rec, c.ref) {
+			t.Errorf("%s: expected to store its report", name)
+		}
+	}
+	notBuiltin := storedReportSchedule()
+	notBuiltin.Builtin = false
+	g.schedules = settledSource(notBuiltin)
+	if g.expectsStoredReport(rec, ref) {
+		t.Error("a schedule the watch does not read as built-in is expected to store its report")
+	}
+}
+
+// TestTheNoStoredReportCauseFitsTheOperatorsReasonPattern: the cause rides
+// the status reply as the run's reason, which the operator holds to the
+// AgentSchedule CRD's pattern; and the operator's annotation is the one the
+// gateway reads.
+func TestTheNoStoredReportCauseFitsTheOperatorsReasonPattern(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "k8s-operator", "api", "v1alpha1", "agentschedule_types.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile("(?m)\\+kubebuilder:validation:Pattern=`([^`]+)`\\s*\\n\\s*// \\+optional\\s*\\n\\s*Reason string").FindSubmatch(src)
+	if m == nil {
+		t.Fatal("AgentScheduleRun.Reason's kubebuilder pattern was not found in agentschedule_types.go")
+	}
+	if !regexp.MustCompile(string(m[1])).MatchString(scheduledCauseNoStoredReport) {
+		t.Fatalf("%q does not match the operator's reason pattern %s", scheduledCauseNoStoredReport, m[1])
+	}
+	op, err := os.ReadFile(filepath.Join("..", "..", "k8s-operator", "internal", "controller", "platformagent_builtin_schedules.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"` + agentScheduleStoredReportAnnotation + `"`, `"` + agentScheduleStoredReportRequired + `"`} {
+		if !strings.Contains(string(op), want) {
+			t.Errorf("the operator's built-in renderer does not name %s", want)
+		}
+	}
+}
