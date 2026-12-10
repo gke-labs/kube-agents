@@ -472,6 +472,10 @@ When `Config.RedactSecrets` is enabled (the default) and `RequestInfo` matches c
      - Annotation `kubectl.kubernetes.io/last-applied-configuration` in `metadata.annotations` (which otherwise contains the plaintext JSON of a `Secret` applied with `kubectl apply`) is deleted, and `kubeagents.x-k8s.io/redacted: "true (secret data values are redacted by kube-proxy)"` is added so `kubectl describe secret` explicitly indicates redaction.
    - If a buffered `secrets` response exceeds the 16 MiB payload cap or cannot be parsed as valid JSON, `kube-proxy` fails closed and returns `502 Bad Gateway` rather than forwarding unverified bytes; a watch event over 4 MiB ends the stream with an error event instead.
 
+### 7a. Config Connector node metadata (`pkg/k8sapiproxy/nodemetadata.go`)
+
+Under the same switch, reads of Config Connector `ContainerCluster` and `ContainerNodePool` objects (`container.cnrm.cloud.google.com`) come back with each `spec.nodeConfig.metadata` value replaced and its keys kept, and without the annotations that copy the object. The request is rewritten to plain JSON with no content encoding, and a reply the proxy can't read is refused with `502 Bad Gateway`. The rule, and the other read paths that apply it, are in [Config Connector node metadata](config-connector-node-metadata.md).
+
 ### 8. Header sanitization and streaming (`pkg/k8sapiproxy/headers.go`)
 
 On every incoming request, before invoking `UpstreamTransport`, `pkg/k8sapiproxy` strips:

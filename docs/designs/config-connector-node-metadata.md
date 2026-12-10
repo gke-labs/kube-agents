@@ -1,0 +1,54 @@
+# Config Connector node metadata: what a read returns
+
+**Status:** the rule below is in effect in kube-proxy.  The broker's MCP relay and the broker's own
+`kubectl` are to follow, citing this document.
+
+## Context
+
+Config Connector manages GKE clusters and node pools as Kubernetes objects: `ContainerCluster` and
+`ContainerNodePool` in the `container.cnrm.cloud.google.com` group.  Both carry the node metadata
+the customer sets on the cluster's nodes, at `spec.nodeConfig.metadata`, as a map of string to
+string.  We treat those values the way the GKE API path already treats the same field
+(`gcloud container clusters describe` and the gke MCP cluster and node-pool tools): keys are
+shown, values aren't.
+
+This document is the one statement of the rule.  Each read path that can return these objects
+applies it, and points here rather than restating it.
+
+## The rule
+
+For a read of a `ContainerCluster` or `ContainerNodePool`, at any version:
+
+- Each value under `spec.nodeConfig.metadata` becomes `[REDACTED]`.  Every key stays, so an
+  agent can still see which keys are set.
+- An annotation holding a copy of the object is dropped.  That's
+  `kubectl.kubernetes.io/last-applied-configuration`, plus any other annotation whose value parses
+  as a JSON object with a `spec` (the form other deploy tools use to record what they applied).
+- An object that had something redacted or dropped gets
+  `kubeagents.x-k8s.io/redacted: "true (node metadata values are redacted by kube-proxy)"`, the
+  same annotation key the Secret redaction uses.
+- Nothing else in the object changes.
+
+It covers every response that carries one of these objects: get, list, watch events, the `status`
+subresource, a Table row's embedded object, and the dry-run write responses kube-proxy admits.
+A PartialObjectMetadata response carries no spec, so only the annotation step applies.
+
+A reply the path can't read is refused, not passed through.  That means a body that isn't JSON,
+an object of some other kind, or a `spec`, `nodeConfig` or `metadata` of the wrong type.  kube-proxy
+answers with a 502 Status (a watch ends with an ERROR event), as its Secret redaction does.
+
+The rule is a list of two kinds.  It is not a walk of every custom resource, and other Config
+Connector kinds pass unchanged.
+
+## Where it applies
+
+| Path | Callers | Where |
+| --- | --- | --- |
+| kube-proxy | `kubectl` in the shell sandbox and session pods | `k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go`, on whenever `KUBE_PROXY_REDACT_SECRETS` is set (the operator always sets it) |
+| broker MCP relay | `get_k8s_resource` and `describe_k8s_resource` naming these kinds | TBD, follow-up change |
+| broker `kubectl` | profile tasks via `/v1/exec` | TBD, follow-up change |
+
+kube-proxy asks the API server for plain JSON on these resources (a Table or PartialObjectMetadata
+the caller asked for is kept), with no content encoding, so it can always read the reply.  A custom
+resource is served as JSON anyway, and `kubectl` converts to YAML on its side.  The redaction runs
+before the response cache stores anything.

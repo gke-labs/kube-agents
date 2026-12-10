@@ -257,6 +257,21 @@ func TestHandlerRedactsConfigConnectorNodeMetadata(t *testing.T) {
 		assertNoNodeMetadata(t, rec.Body.Bytes())
 	})
 
+	// A write, dry run or not, answers with the object.
+	for _, method := range []string{http.MethodPatch, http.MethodPut, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(containerClusterJSON), nil) }}
+			h, _ := newTestHandler(t, Config{Upstream: upstream, Policy: Policy{Mode: ModeReadWrite, RedactSecrets: true}})
+			req := httptest.NewRequest(method, clusterPath+"?dryRun=All", strings.NewReader(`{}`))
+			req.Header.Set(headerContentType, "application/merge-patch+json")
+			rec := serve(h, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("code = %d: %s", rec.Code, rec.Body.String())
+			}
+			assertNoNodeMetadata(t, rec.Body.Bytes())
+		})
+	}
+
 	t.Run("without RedactSecrets nothing changes", func(t *testing.T) {
 		upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(containerClusterJSON), nil) }}
 		h, _ := newTestHandler(t, Config{Upstream: upstream, Policy: Policy{Mode: ModeReadOnly}})
