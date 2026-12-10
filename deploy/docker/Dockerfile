@@ -295,6 +295,20 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # the programs and the browser directory again, since a later `apt-get install`
 # in that stage could bring one back.
 #
+# The first purge also takes python3-venv. That package brings the standard
+# library's ensurepip and, under /usr/share/python-wheels, the pip and
+# setuptools wheels that `python3 -m venv` copies into a new environment
+# (python3-pip-whl and python3-setuptools-whl). A scanner reports the pip in
+# that wheel, and Debian has no fixed package for trixie: its tracker marks the
+# finding a minor issue. Nothing here runs it: uv made Hermes'
+# venv and does every install of this file, no environment has a pip, and
+# nothing in the image calls `python3 -m venv` or ensurepip. uv and uvx make an
+# environment without either. After the purge `python3 -m venv` stops with
+# Debian's "ensurepip is not available" message, and `--without-pip` still
+# makes one. The checks fail the build if one of the three packages survives or
+# a pip or setuptools wheel is left under /usr, and the last RUN of `platform`
+# looks again.
+#
 # Last, four bumps for fixes that Hermes' pins do not have yet. uv is a tool
 # the image keeps (the build below uses it, and a configured MCP server may
 # start through uvx). npm is build-only: the mcp-remote-builder stage builds
@@ -439,7 +453,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     printf 'Types: deb\nURIs: %s/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: %s/debian-security/%s\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" > /tmp/snapshot.sources; \
     printf 'Dir::Etc::sourcelist "/tmp/snapshot.sources";\nDir::Etc::sourceparts "/dev/null";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "8";\n' > "${apt_config}"; \
     apt-mark manual libolm3 >/dev/null; \
-    apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev libffi-dev libolm-dev; \
+    apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev python3-venv libffi-dev libolm-dev; \
     apt-get purge -y --auto-remove docker-cli xvfb xfonts-scalable \
       fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei \
       libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libfontconfig1 libfreetype6 libgbm1 \
@@ -450,7 +464,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     test -z "$(apt-mark showhold)"; \
     simulated="$(apt-get -s dist-upgrade)"; \
     if printf '%s\n' "${simulated}" | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi; \
-    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64; do \
+    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64 python3-venv python3-pip-whl python3-setuptools-whl; do \
       if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then \
         echo "still installed after the purge: ${package}" >&2; exit 1; \
       fi; \
@@ -460,7 +474,10 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
         echo "still on PATH after the purge: ${program}" >&2; exit 1; \
       fi; \
     done; \
-    for package in python3 python3-venv python-is-python3 ca-certificates curl iputils-ping ripgrep libatomic1 libolm3 procps openssh-client xz-utils; do \
+    test ! -e /usr/share/python-wheels; \
+    test -z "$(find /usr \( -iname 'pip-*.whl' -o -iname 'setuptools-*.whl' \) -print -quit)"; \
+    if python3 -m ensurepip --version >/dev/null 2>&1; then echo "ensurepip still runs after the purge" >&2; exit 1; fi; \
+    for package in python3 python-is-python3 ca-certificates curl iputils-ping ripgrep libatomic1 libolm3 procps openssh-client xz-utils; do \
       dpkg-query -W -f='${db:Status-Abbrev}' "${package}" | grep -q '^ii' \
         || { echo "the purge took a package the image needs: ${package}" >&2; exit 1; }; \
     done; \
@@ -3299,6 +3316,10 @@ RUN set -eu; \
 # tree is back anywhere: hermes-pruned leaves them out of the copy agent-base
 # starts from, and a later install could bring them back.
 #
+# It fails the build if python3-venv or one of the two wheel packages it brings
+# is installed again, or /usr/share/python-wheels is there: hermes-cleaned
+# purges them, and a later `apt-get install` could bring them back.
+#
 # It fails the build on a lockfile anywhere in the image, and on a test under
 # /opt outside the venv, mcp-remote's packages and the document skills' suites,
 # which stay. The comment above hermes-cleaned says why neither ships and where
@@ -3324,6 +3345,10 @@ RUN set -eu; \
       if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then echo "a package brought ${package} back; it came only with dnsutils" >&2; exit 1; fi; \
     done; \
     test ! -e /opt/hermes/.playwright; \
+    for package in python3-venv python3-pip-whl python3-setuptools-whl; do \
+      if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then echo "purged in hermes-cleaned and back in the image: ${package}" >&2; exit 1; fi; \
+    done; \
+    test ! -e /usr/share/python-wheels; \
     test ! -e /root/.cache; test ! -e /root/.npm; \
     for program in npm npx corepack; do \
       if command -v "${program}" >/dev/null 2>&1; then echo "left out of agent-base and back in the image: ${program}" >&2; exit 1; fi; \
