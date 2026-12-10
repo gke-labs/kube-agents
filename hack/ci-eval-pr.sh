@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+export EVAL_FRONT_DOOR=session # DO-NOT-MERGE twin for #9064
 # ==============================================================================
 # Prow CI Evaluation Pipeline Script
 # ==============================================================================
