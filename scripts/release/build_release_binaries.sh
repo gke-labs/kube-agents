@@ -150,6 +150,11 @@ if [ -z "${GO_LICENSES_BIN}" ]; then
     exit 1
   fi
 fi
+# Absolute, since notices.sh runs it from inside the module directory.
+case "${GO_LICENSES_BIN}" in
+  /*) ;;
+  *) GO_LICENSES_BIN="$(cd "$(dirname "${GO_LICENSES_BIN}")" && pwd)/$(basename "${GO_LICENSES_BIN}")" ;;
+esac
 export GO_LICENSES_BIN
 
 # What build_binary_archives was doing when it failed, for the warning.

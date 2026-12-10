@@ -151,6 +151,31 @@ class LicenseNoticesTest(unittest.TestCase):
 
 
 
+_RELEASE_BUILD = REPO_ROOT / "scripts" / "release" / "build_release_binaries.sh"
+_LICENSE_CHECK = REPO_ROOT / ".github" / "workflows" / "license-check.yml"
+_RELEASE_SPEC = re.compile(r'^\s*"[\w-]+\|([\w/-]+)\|(\./cmd/[\w-]+)\|[^"]*\|([^"|]*)"\s*$', re.MULTILINE)
+_DARWIN_TARGETS = re.compile(r"GOOS: darwin\n\s+run: \|\n\s+status=0\n\s+for target in ((?:\"[^\"]+\"\s*)+); do")
+_DARWIN = "darwin/"
+
+
+class DarwinLicenseGateTest(unittest.TestCase):
+    """The pull-request gate checks, for darwin, each binary the release archives for darwin."""
+
+    def test_the_gate_checks_each_binary_archived_for_darwin(self) -> None:
+        archived = {
+            f"{module} {package}"
+            for module, package, platforms in _RELEASE_SPEC.findall(_RELEASE_BUILD.read_text())
+            if _DARWIN in platforms
+        }
+        self.assertTrue(archived, "no release binary is archived for darwin; the spec format changed")
+        targets = _DARWIN_TARGETS.search(_LICENSE_CHECK.read_text())
+        self.assertIsNotNone(targets, "license-check.yml has no darwin step in the form this test reads")
+        self.assertEqual(archived, set(re.findall(r'"([^"]+)"', targets.group(1))))
+
+    def test_a_change_to_the_release_build_runs_the_gate(self) -> None:
+        self.assertEqual(2, _LICENSE_CHECK.read_text().count('- "scripts/release/build_release_binaries.sh"'))
+
+
 class NoticesScriptTest(unittest.TestCase):
     """hack/licenses/notices.sh, run with the mock go-licenses the mock go builds."""
 

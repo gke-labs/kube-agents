@@ -118,7 +118,7 @@ mkdir -p ~/.local/bin
 install -m 0755 "kube-agents-mcp_${VERSION}_${OS}_${ARCH}/kube-agents-mcp" ~/.local/bin/
 ```
 
-The archive's `licenses/` directory holds the licenses of the third-party Go modules compiled into the bridge.
+An archive of a release that has it holds a `licenses/` directory with the licenses of the third-party Go modules compiled into the bridge. Earlier archives have none.
 
 `~/.local/bin` must be on your `PATH`; macOS doesn't put it there, so add it in your shell's profile, or install into another directory on your `PATH`. On Linux, `sha256sum -c -` takes the place of `shasum -a 256 -c -`.
 

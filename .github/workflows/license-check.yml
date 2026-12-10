@@ -3,8 +3,12 @@ name: License Check
 # The license of every Go dependency in this repository's modules is on
 # hack/licenses/allowed-licenses.txt. It runs hack/licenses/notices.sh check,
 # the same script and the same pinned go-licenses (hack/licenses/go.mod) the
-# image builds run to collect the notices they ship, so the gate and the
-# images can't disagree about what is allowed. A dependency outside the list
+# image builds and the release archive build run to collect the notices they
+# ship, so the gate and the builds can't disagree about what is allowed. The
+# modules are checked for linux, which is what the images are. The release
+# archives are also built for darwin, so the last step checks the two archived
+# binaries for darwin: a dependency that only a darwin file imports would
+# otherwise first fail the release build. A dependency outside the list
 # is added to it in a reviewed change, or replaced.
 #
 # Each Go module is found with git (any tracked go.mod but the tool pin's), so
@@ -18,6 +22,7 @@ on:
       - "**/go.mod"
       - "**/go.sum"
       - "hack/licenses/**"
+      - "scripts/release/build_release_binaries.sh"
       - ".github/workflows/license-check.yml"
   push:
     branches: [main]
@@ -25,6 +30,7 @@ on:
       - "**/go.mod"
       - "**/go.sum"
       - "hack/licenses/**"
+      - "scripts/release/build_release_binaries.sh"
       - ".github/workflows/license-check.yml"
   workflow_dispatch:
 
@@ -78,6 +84,27 @@ jobs:
             echo "::group::$mod"
             if ! hack/licenses/notices.sh check "$mod" ./...; then
               echo "::error::$mod: the license check failed; the log above names each dependency whose license is not on hack/licenses/allowed-licenses.txt, or the error that stopped the check"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $status
+
+      # The module and package of each binary in RELEASE_BINARY_SPECS
+      # (scripts/release/build_release_binaries.sh); tests/test_license_notices.py
+      # holds the two lists equal.
+      - name: Check the release binaries for darwin
+        env:
+          GO_LICENSES_BIN: ${{ runner.temp }}/go-licenses
+          GOOS: darwin
+        run: |
+          status=0
+          for target in "k8s-api-proxy ./cmd/k8s-api-proxy" "a2a ./cmd/kube-agents-mcp"; do
+            mod=${target%% *}
+            package=${target#* }
+            echo "::group::$mod $package (darwin)"
+            if ! hack/licenses/notices.sh check "$mod" "$package"; then
+              echo "::error::$mod $package: the license check for darwin failed; the log above names each dependency whose license is not on hack/licenses/allowed-licenses.txt, or the error that stopped the check"
               status=1
             fi
             echo "::endgroup::"
