@@ -183,7 +183,9 @@ func TestTheFleetAuditPersonasFileReferencesResolveOnTheWorker(t *testing.T) {
 			own = skillFiles[strings.SplitN(rest, "/", 2)[0]]
 		}
 		for i, line := range strings.Split(string(f.Data), "\n") {
-			prose := inlineCodeRE.ReplaceAllString(line, "")
+			// A code span becomes a placeholder, not nothing, so a backticked
+			// link label ([`reporting.md`]: ...) keeps the label a definition needs.
+			prose := inlineCodeRE.ReplaceAllString(line, "code")
 			var targets []string
 			for _, m := range markdownLinkRE.FindAllStringSubmatch(prose, -1) {
 				targets = append(targets, m[1])
