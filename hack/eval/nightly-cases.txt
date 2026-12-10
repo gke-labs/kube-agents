@@ -2488,8 +2488,8 @@
 # 2130580822363738112, main 654c59597) visited all 50 pool projects, 49
 # converged and 1 applied, none failed or unreached, and the fixture-state
 # scan of 2026-12-09T11:07Z reads the role healthy on all 50 with zero
-# project-level errors, none drifted or absent. Three units at a 300s hint.
-# Nightly from the merge that removes its FIXTURE_NOT_READY entry.
+# project-level errors, none drifted or absent. Three units at the 200s
+# default. Nightly from the merge that removes its FIXTURE_NOT_READY entry.
 ./tasks/upgrades-readiness-lb-drain-timeout/task.yaml
 
 # Catalogue entry 16 through the readiness report's network-dataplane rule: the
