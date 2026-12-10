@@ -163,7 +163,9 @@ func (g *Gateway) noticeProfileFull(key, taskID, profile string, child bool, lim
 		// got this one.
 		cur.ProfileFullAt = time.Time{}
 		if err := g.reg.Put(ctx, fresh); err != nil {
-			g.log.Error("at-limit notice: record write failed after the edit failed", "conversation", key, "err", err)
+			// A conflict here is a newer write, which keeps the mark: the
+			// line is left as it was before this fix, with no notice.
+			g.log.Warn("at-limit notice: record write failed after the edit failed", "conversation", key, "err", err)
 		}
 		return
 	}
