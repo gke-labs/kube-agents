@@ -18119,6 +18119,43 @@ class TestRemediationPrPaging(HarnessTestCase):
         with self.assertRaises(audit_report.GitHubLookupError):
             audit_report.list_remediation_prs("acme/fleet", AUDIT)
 
+    def test_human_closed_pr_outside_newest_window_blocks_repromotion_via_branch_fallback(self):
+        # An older human-rejected PR outside the newest MAX_PR_PAGE historical
+        # window must still be discovered via per-branch `source` lookup so
+        # `promotion_candidates` does not re-open a fix a human already closed.
+        finding = make_finding(
+            fid="f-rejected",
+            check="no-memory-limits",
+            obj="Deployment/web",
+            remediation={"kind": "manifest", "path": "clusters/c1/web.yaml"},
+        )
+        branch = audit_report.group_branch_for(AUDIT, [finding])
+        old_human_closed = pr(5, branch, state="CLOSED")
+        newer_closed_prs = [
+            pr(i + 100, f"platform-agent/fix-{AUDIT}-other-{i}", state="CLOSED")
+            for i in range(audit_report.MAX_PR_PAGE)
+        ]
+        self.harness.replies = {
+            f"proposal-list source={branch}": proposals_view([old_human_closed]),
+            "proposal-list state=all": proposals_view(newer_closed_prs, truncated=True),
+            "proposal-list state=open": proposals_view([]),
+        }
+        listed = audit_report.list_remediation_prs("acme/fleet", AUDIT, findings=[finding])
+        # Page bound stops the truncated `state=all` scan once MAX_PR_PAGE is reached.
+        all_calls = [
+            p
+            for call, p in zip(self.harness.calls, self.harness.payloads)
+            if call == ["forge", "proposal-list"]
+            and p.get("state") == "all"
+            and "source" not in p
+        ]
+        self.assertEqual(len(all_calls), 1)
+        pr_by_finding, _ = audit_report.reconcile_remediation_prs(AUDIT, [finding], listed)
+        self.assertIsNotNone(pr_by_finding["f-rejected"])
+        self.assertEqual(pr_by_finding["f-rejected"]["number"], 5)
+        plan = audit_report.promotion_candidates([finding], pr_by_finding)
+        self.assertEqual(plan.promote, [])
+
 
 # --------------------------------------------------------------------------- #
 # Acknowledging a /remediate that worked
