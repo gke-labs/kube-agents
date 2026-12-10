@@ -134,9 +134,16 @@ _VERTEX_WITHOUT_PLATFORM_AGENT = [
     "--set", "litellm.vertex.projectSecretRef.key=project-id",
     "--set", "litellm.vertex.sessionAffinity.enabled=true",
 ]
+_TEAM_BINDING = [
+    "--set", "admissionPolicy.teamBindingPrincipals[0]=ana@example.com",
+    "--set-json",
+    'teamBindings=[{"name":"payments","members":[{"backend":"slack","user":"U0ABC123"}],"clusters":[{"name":"prod",'
+    '"cluster":{"projectId":"ci-project","location":"us-central1","clusterName":"ci-cluster"},"namespaces":["payments"]}]}]',
+]
 # Each entry is one render. The name appears in the failure message.
 _VALUE_SETS = {
     "defaults": [],
+    "a team binding with a named principal": _TEAM_BINDING,
     "web console with environment": _WEB_CONSOLE_ENVIRONMENT,
     "web console with environment and both profiles": [
         *_WEB_CONSOLE_ENVIRONMENT, *_BOTH_PROFILES,
