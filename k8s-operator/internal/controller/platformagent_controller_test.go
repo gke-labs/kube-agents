@@ -5933,7 +5933,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	ctx := context.Background()
 
 	// 0. Sync with empty managed_repos on fresh ConfigMap — should be a no-op and preserve unmanaged-static.yaml
-	err := r.syncGithubTokenMinterConfigMap(ctx, agent, "", "")
+	err := r.syncGithubTokenMinterConfigMap(ctx, agent, "", "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with empty repos failed: %v", err)
 	}
@@ -5947,7 +5947,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	}
 
 	// 1. Sync with managed_repos JSON: repo-1 and repo-2
-	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed: %v", err)
 	}
@@ -5985,7 +5985,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	}
 
 	// 2. Remove repo-2 from managed_repos
-	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed: %v", err)
 	}
@@ -6012,7 +6012,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 	}
 
 	// 3. Sync with managed_repos including a cross-org repo (other-org/other-repo) — should skip creating other-repo.yaml
-	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed with cross-org repo: %v", err)
 	}
@@ -6042,7 +6042,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			},
 		},
 	}
-	err = r.syncGithubTokenMinterConfigMap(ctx, agentInferred, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/forbidden-org/forbidden-repo"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agentInferred, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/forbidden-org/forbidden-repo"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with inferred org failed: %v", err)
 	}
@@ -6069,7 +6069,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			},
 		},
 	}
-	err = r.syncGithubTokenMinterConfigMap(ctx, agentBadForge, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "")
+	err = r.syncGithubTokenMinterConfigMap(ctx, agentBadForge, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with an invalid forge failed: %v", err)
 	}
@@ -6097,7 +6097,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			},
 		},
 	}
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agentRefusedRepo, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agentRefusedRepo, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with a refused repository failed: %v", err)
 	}
 	if err := cl.Get(ctx, client.ObjectKey{Name: "github-token-minter-config", Namespace: "test-ns"}, updatedCM); err != nil {
@@ -6142,7 +6142,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 				Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{IntegrationSpec: integration},
 			},
 		}
-		if err := r.syncGithubTokenMinterConfigMap(ctx, agentMoved, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, ""); err != nil {
+		if err := r.syncGithubTokenMinterConfigMap(ctx, agentMoved, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/other-org/other-repo"}]`, "", ""); err != nil {
 			t.Fatalf("%s: syncGithubTokenMinterConfigMap failed: %v", name, err)
 		}
 		if err := cl.Get(ctx, client.ObjectKey{Name: "github-token-minter-config", Namespace: "test-ns"}, updatedCM); err != nil {
@@ -6161,7 +6161,7 @@ func TestSyncGithubTokenMinterConfigMap(t *testing.T) {
 			Integration: &agentv1alpha1.PlatformAgentIntegrationSpec{Slack: &agentv1alpha1.SlackSpec{}},
 		},
 	}
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agentChatOnly, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agentChatOnly, `[{"type":"github","url":"https://github.com/test-org/repo-1"}]`, "", ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap with a chat-only integration failed: %v", err)
 	}
 }
@@ -6218,7 +6218,7 @@ func TestSyncGithubTokenMinterConfigMap_AdoptsPreRenderedKeys(t *testing.T) {
 	ctx := context.Background()
 
 	// Reconcile with managed_repos containing repo-1 and repo-2
-	err := r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "")
+	err := r.syncGithubTokenMinterConfigMap(ctx, agent, `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"github","url":"https://github.com/test-org/repo-2"}]`, "", "")
 	if err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap failed: %v", err)
 	}
@@ -6386,7 +6386,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 	managed := `[{"type":"github","url":"https://github.com/test-org/gitops"}]`
 
 	// 1. A context repository renders a read-only key; the managed one keeps the write rendering.
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -6429,7 +6429,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 2. A second reconcile with the same lists changes nothing.
 	before := updatedCM.ResourceVersion
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, `[{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -6441,7 +6441,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 3. A repository in both lists is managed: write rendering, and absent from the read list.
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed,
-		`[{"type":"github","url":"https://github.com/test-org/gitops"},{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/test-org/gitops"},{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -6457,7 +6457,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 4. Removing the context entry prunes its key; a cross-org entry never renders one.
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed,
-		`[{"type":"github","url":"https://github.com/other-org/tf-live"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/other-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -6472,7 +6472,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextRepos(t *testing.T) {
 
 	// 5. Context entries alone, with no managed repository, still render.
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, "",
-		`[{"type":"github","url":"https://github.com/test-org/tf-live"},{"type":"github","url":"https://github.com/test-org/tf-modules"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/test-org/tf-live"},{"type":"github","url":"https://github.com/test-org/tf-modules"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	if err := cl.Get(ctx, key, updatedCM); err != nil {
@@ -6514,7 +6514,7 @@ func TestSyncGithubTokenMinterConfigMap_ContextReposNeedTheReadScope(t *testing.
 
 	if err := r.syncGithubTokenMinterConfigMap(ctx, agent,
 		`[{"type":"github","url":"https://github.com/test-org/gitops"}]`,
-		`[{"type":"github","url":"https://github.com/test-org/tf-live"}]`); err != nil {
+		`[{"type":"github","url":"https://github.com/test-org/tf-live"}]`, ""); err != nil {
 		t.Fatalf("sync failed: %v", err)
 	}
 	updatedCM := &corev1.ConfigMap{}
@@ -6568,7 +6568,7 @@ func TestSyncGithubTokenMinterConfigMap_NeverClaimsTheBaseTemplate(t *testing.T)
 			// Two reconciles: the second is the one that would read an
 			// overwritten template.
 			for i := 0; i < 2; i++ {
-				if err := r.syncGithubTokenMinterConfigMap(ctx, agent, lists.managed, lists.context); err != nil {
+				if err := r.syncGithubTokenMinterConfigMap(ctx, agent, lists.managed, lists.context, ""); err != nil {
 					t.Fatalf("sync %d failed: %v", i, err)
 				}
 			}
@@ -6691,7 +6691,7 @@ func TestSyncGithubTokenMinterConfigMap_UnparseableListLeavesTheConfigMapAlone(t
 			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
 			ctx := context.Background()
 
-			if err := r.syncGithubTokenMinterConfigMap(ctx, agent, tc.managedRepos, tc.contextRepos); err != nil {
+			if err := r.syncGithubTokenMinterConfigMap(ctx, agent, tc.managedRepos, tc.contextRepos, ""); err != nil {
 				t.Fatalf("syncGithubTokenMinterConfigMap returned an error for an unparseable list: %v", err)
 			}
 
@@ -6751,7 +6751,7 @@ func TestSyncGithubTokenMinterConfigMap_AnUnreadableEntryKeepsEveryTrackedPolicy
 	ctx := context.Background()
 
 	managed := `[{"type":"github","url":"ssh://git@github.com:test-org/repo-x"},{"type":"github","url":"https://github.com/test-org/repo-1"}]`
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, ""); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, "", ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap() = %v", err)
 	}
 	got := &corev1.ConfigMap{}
@@ -7158,7 +7158,7 @@ func TestSyncGithubTokenMinterConfigMap_AnotherForgesEntryDoesNotHoldPruning(t *
 
 	managed := `[{"type":"github","url":"https://github.com/test-org/repo-1"},{"type":"gitlab","url":"https://gitlab.com/test-org/project"}]`
 	contextRepos := `[{"type":"gitlab","url":"https://gitlab.com/test-org/docs"}]`
-	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, contextRepos); err != nil {
+	if err := r.syncGithubTokenMinterConfigMap(ctx, agent, managed, contextRepos, ""); err != nil {
 		t.Fatalf("syncGithubTokenMinterConfigMap() = %v", err)
 	}
 	got := &corev1.ConfigMap{}

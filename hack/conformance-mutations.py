@@ -467,6 +467,56 @@ MUTATIONS: list[Mutation] = [
         "on the line before -- one profile has a caller for each of its tiers",
     ),
     Mutation(
+        "A3-task-credential-audience-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if type(audience) is not str or audience != AUDIENCE:\n",
+         "    if type(audience) is not str:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "take a credential for another audience, since the claims that only this "
+        "audience carries are refused for another one above -- a credential that "
+        "the dispatcher minted for the NATS callout then opens the broker",
+    ),
+    Mutation(
+        "A3-task-credential-ceiling-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if exp - now > max_lifetime + skew:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the expiry out of the lifetime ceiling, since the span from the "
+        "issue time is compared below -- a credential whose issue time is inside "
+        "the skew then lives past the ceiling from now",
+    ),
+    Mutation(
+        "A3-task-credential-span-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if exp - iat > max_lifetime + skew:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the span out of the lifetime ceiling, since the expiry is compared "
+        "with now above -- a credential that was issued long ago then counts as a "
+        "short one",
+    ),
+    Mutation(
+        "A3-task-credential-profile-case-folded",
+        "agents/platform/scripts/task_credential.py",
+        ("    if claims.profile != identity.profile:\n",
+         "    if claims.profile.lower() != identity.profile.lower():\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "compare the profile with no regard to case, since a profile name is a "
+        "lowercase label -- the identity entry is then not compared as it is "
+        "written",
+    ),
+    Mutation(
+        "A3-task-credential-tier-by-prefix",
+        "agents/platform/scripts/task_credential.py",
+        ("    if claims.tier != identity.tier:\n",
+         "    if not identity.tier.startswith(claims.tier):\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "take a tier that the caller's tier starts with, since the tiers of one "
+        "profile share their first word -- a credential of one tier then binds "
+        "to the caller of another",
+    ),
+    Mutation(
         "A3-exec-handler-drops-the-confined-command",
         "agents/platform/scripts/credential_proxy.py",
         ("            argv, kubeconfig_context = confined.argv, confined.kubeconfig_context\n",
@@ -796,6 +846,54 @@ MUTATIONS: list[Mutation] = [
         "unpack whatever the broker returns, since the broker admitted the "
         "curator -- a caller that names a project repository managed then has "
         "its records indexed into the shared bank",
+    ),
+    Mutation(
+        "A3-configured-project-indexed",
+        "a2a/memory/curator.go",
+        ("\tif repoIsConfiguredProject(repoID) {\n",
+         "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "leave a configured project repository to the role match and the "
+        "broker's label -- the curator then asks the broker for a snapshot of "
+        "a repository it must never index, on a caller's assertion alone",
+    ),
+    Mutation(
+        "A3-project-list-in-worker-copy",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, ",
+         "var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey, "),
+        "test_A3_a_profile_worker_never_holds_the_project_repository_list",
+        "copy every repository list to the worker, as the managed and context "
+        "ones are -- every profile then reads which project repositories the "
+        "broker answers it as unregistered",
+    ),
+    Mutation(
+        "A3-worker-copy-keeps-moved-project-entry",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("clean, ok := profileWorkerRepoList(v, hidden)", "clean, ok := profileWorkerRepoList(v, nil)"),
+        "test_A3_a_profile_worker_never_holds_the_project_repository_list",
+        "copy the managed and context lists whole, since project_repos itself "
+        "is never copied -- a repository moved to the project role keeps its "
+        "old entry, and every profile reads its name",
+    ),
+    Mutation(
+        "A3-project-dreamed",
+        "a2a/memory/curator.go",
+        ("\tif repoIsConfiguredProject(cleanRepo) {\n", "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "leave the dream path to the broker's project label, since IndexRepo "
+        "already refuses -- a dream request then snapshots a project repository "
+        "and upserts on the label alone",
+    ),
+    Mutation(
+        "A3-curator-mount-drops-project-list",
+        "k8s-operator/internal/controller/platformagent_a2a_curator.go",
+        ("items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}",
+         "items := []corev1.KeyToPath{{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey}}"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "mount the list the curator already resolves roles from -- the project "
+        "refusal then reads no file and a caller's assertion indexes a project "
+        "repository",
     ),
     Mutation(
         "A3-report-read-any-role",

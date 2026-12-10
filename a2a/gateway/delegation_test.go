@@ -3743,3 +3743,37 @@ func TestAWakeThatMayDelegateEndsOnItsNextStep(t *testing.T) {
 		}
 	}
 }
+
+// viaOf reads a submitted task's authority via.
+func viaOf(t *testing.T, env *lib.Envelope) *AuthorityVia {
+	t.Helper()
+	var auth Authority
+	if err := json.Unmarshal(env.Authority, &auth); err != nil {
+		t.Fatal(err)
+	}
+	return auth.Via
+}
+
+// A session's single child on platform carries waitCards, so the executor
+// holds it while its cards run (#8909); a batch's children do not, since
+// they share the conversation's executor session, one turn at a time.
+func TestOnlyASessionsSingleChildOnPlatformIsAskedToWaitForItsCards(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	_, _, child := delegated(t, r, spawn, "slack:C1/t-waitcards-one", "")
+	if via := viaOf(t, child); via == nil || !via.WaitCards {
+		t.Fatalf("a single child's via = %+v, want waitCards", via)
+	}
+
+	b, bspawn := startBatchRig(t, 3)
+	exec, _, _ := sessionTurn(t, b, bspawn, "slack:C1/t-waitcards-batch", "x")
+	if err := exec.PublishArtifact(context.Background(), delegateBatchArtifact(t, platformTask("one"), platformTask("two"))); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		kid := b.awaitTask(t, targetPlatform)
+		if via := viaOf(t, kid); via == nil || via.WaitCards {
+			t.Fatalf("a batch child's via = %+v, want no waitCards", via)
+		}
+	}
+}
