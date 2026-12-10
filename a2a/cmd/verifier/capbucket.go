@@ -16,13 +16,10 @@ const (
 	// bucket with (`--max-bytes=256MiB`).
 	capBucketMinBytes = 256 << 20
 
-	// capBucketCheckInterval paces the config check. The per-read check
-	// (capability.ErrNotMinted) refuses an entry a source or a republish put
-	// in the bucket at the read; a subject transform on the bucket leaves no
-	// such mark, so this check is what sees one, and it bounds how long an
-	// entry written under one can be read before the check refuses it. A
-	// STREAM.INFO every 5 seconds from each of two replicas is 24 small reads
-	// a minute.
+	// capBucketCheckInterval paces the config check. A subject transform on
+	// the bucket leaves no header for the per-read check
+	// (capability.ErrNotMinted), so this check is what sees one. A STREAM.INFO
+	// every 5 seconds from each of two replicas is 24 small reads a minute.
 	capBucketCheckInterval = 5 * time.Second
 )
 
@@ -42,9 +39,8 @@ func capBucketDrift(cfg jetstream.StreamConfig) []string {
 	if len(cfg.Subjects) != 1 || cfg.Subjects[0] != capability.SubjectPrefix+">" {
 		drift = append(drift, "subjects")
 	}
-	// A stream subject transform rewrites a write's subject as it is
-	// stored, so a write to one key would be kept under another. It leaves
-	// no header, so only this check sees it.
+	// A stream subject transform rewrites subjects as they are stored. It
+	// leaves no header, so only this check sees it.
 	if cfg.SubjectTransform != nil {
 		drift = append(drift, "subject_transform")
 	}

@@ -460,7 +460,7 @@ succeeds", which asserts nothing at all.
 Besides a minter's write, the bucket can receive messages the server writes from stream config: a
 source copies another stream's messages in, and can rename their subjects; a republish on any stream
 in the account publishes that stream's messages again on other subjects, and the bucket stores
-whatever lands on `$KV.cap.>`. A subject transform on the bucket itself rewrites a write's subject as it is stored, so a write to one key is kept under another; it leaves no header, so the config check below is what sees it.
+whatever lands on `$KV.cap.>`. A subject transform on the bucket itself rewrites subjects as they are stored; it leaves no header, so the config check below is what sees it.
 
 So the verifier accepts only a minter's write, and reports any such route:
 
