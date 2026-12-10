@@ -391,18 +391,21 @@ func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent 
 	if st.ObservedGeneration >= sts.Generation && st.UpdatedReplicas >= want && (st.UpdateRevision == "" || st.CurrentRevision == st.UpdateRevision) {
 		return "", ""
 	}
-	return fmt.Sprintf("waiting for the bus StatefulSet %s to finish rolling out: %d of %d updated, %d ready", name, st.UpdatedReplicas, want, st.ReadyReplicas),
-		fmt.Sprintf("%d/%s", sts.Generation, st.UpdateRevision)
+	msg = fmt.Sprintf("waiting for the bus StatefulSet %s to finish rolling out: %d of %d updated, %d ready", name, st.UpdatedReplicas, want, st.ReadyReplicas)
+	if st.UpdatedReplicas >= want && st.ObservedGeneration >= sts.Generation {
+		// Every server took the new revision; the StatefulSet controller
+		// completes the roll only once each is Ready.
+		msg += " (it completes once every server on the new revision is Ready)"
+	}
+	return msg, fmt.Sprintf("%d/%s", sts.Generation, st.UpdateRevision)
 }
 
 // a2aBusRollInFlightForStart is a2aBusRollInFlight for a busReplicas change
-// that would start a run: "" when the counts agree or a run is under way,
-// whose own phases roll the bus.
+// that would start a run: "" when the counts agree or no run would start (a
+// run under way, whose own phases roll the bus, or a Failed one waiting for
+// a person).
 func (r *PlatformAgentReconciler) a2aBusRollInFlightForStart(ctx context.Context, agent *agentv1alpha1.PlatformAgent, running, want int) (msg, key string) {
-	if running == 0 || want == running {
-		return "", ""
-	}
-	if run := agent.Status.BusMigration; run != nil && !busMigrationTerminal(busMigrationPhase(run.Phase)) {
+	if running == 0 || want == running || !busMigrationWouldStart(agent, want) {
 		return "", ""
 	}
 	return r.a2aBusRollInFlight(ctx, agent)
