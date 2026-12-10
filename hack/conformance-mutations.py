@@ -3529,6 +3529,24 @@ Mutation(
         "send the dry run and ignore what it says",
     ),
     Mutation(
+        "C3-billing-value-in-statement",
+        "agents/platform/scripts/billing_catalogue.py",
+        ("        clauses.append(\"AND service.description = @service\")\n",
+         "        clauses.append(f\"AND service.description = '{values['service']}'\")\n"),
+        "test_C3_a_billing_query_carries_no_caller_text_into_its_statement",
+        "write a value that passed its shape check into the statement, on the "
+        "ground that the check already made it safe",
+    ),
+    Mutation(
+        "C3-billing-dry-run-not-the-job",
+        "agents/platform/scripts/billing_export.py",
+        ("            \"maximumBytesBilled\": str(setting.max_bytes_per_query),\n",
+         "            **({} if dry_run else {\"maximumBytesBilled\": str(setting.max_bytes_per_query)}),\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "build the dry run apart from the job, since a dry run bills nothing, "
+        "so what BigQuery judged is no longer what runs",
+    ),
+    Mutation(
         "C3-billing-results-job-check",
         "agents/platform/scripts/billing_export.py",
         ("            refusal = self._job_problem(job_id, call, REQUEST_DEADLINE_S)\n",
