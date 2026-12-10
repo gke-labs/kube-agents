@@ -873,6 +873,18 @@ func TestTheRetrospectiveCanaryMergesOnceAndNeverEditsAReview(t *testing.T) {
 	}
 }
 
+// The parent runs the skill's start and the slices command, and delegates, before it reads
+// anything (#8843): a parent whose first read failed left the prompt's steps, explored, and
+// never delegated, and the slices command is the one step before delegation that gives it a
+// turn to read in. start stays first, as the persona's skill says.
+func TestTheRetrospectiveCanaryRunsItsFirstCommandBeforeAnyRead(t *testing.T) {
+	line := "Run the skill's `start` and then the slices command below before you open a skill reference or read any file, since neither needs anything they hold, and delegate as soon as the slices print: the findings-document reference is for after the merge."
+	first := "First run `python3 " + upgradeRetroCollector + " --full"
+	if !strings.Contains(upgradeRetroCanaryPrompt, "\n\n"+line+" "+first) {
+		t.Errorf("the retrospective canary's prompt doesn't open its steps with %q right before its first command", line)
+	}
+}
+
 // The drift canary's prompt names the two collector modes the split runs on, and a collector
 // path the worker image carries.
 func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {

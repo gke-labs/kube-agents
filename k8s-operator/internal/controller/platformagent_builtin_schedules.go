@@ -126,6 +126,7 @@ const (
 	upgradeRetroCanarySchedule = "0 18 * * 0"
 	upgradeRetroCollector      = "/opt/kube-agents/scripts/fleet-audit/upgrade_retrospective.py"
 	upgradeRetroCanaryPrompt   = "Run the upgrade-retrospective fleet audit (audit id upgrade-retrospective) on every cluster the delegate tool lists as in scope.\n\n" +
+		"Run the skill's `start` and then the slices command below before you open a skill reference or read any file, since neither needs anything they hold, and delegate as soon as the slices print: the findings-document reference is for after the merge. " +
 		"First run `python3 " + upgradeRetroCollector + " --full --scope-projects <every in-scope cluster's project, comma-separated> --slices <project>/<location>/<cluster> ...`, naming every in-scope cluster. " +
 		"It prints one line per cluster: the cluster, a space, and that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE.\n\n" +
 		"Each cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
