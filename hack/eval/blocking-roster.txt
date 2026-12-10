@@ -47,20 +47,23 @@
 # is withdrawn by moving its line from presubmit-cases.txt back to
 # nightly-cases.txt, no roster edit.
 
-reliability-pdb-probe
-capacity-pinned-pool-probe
-security-overgrant-probe
-upgrades-lagging-master-probe
-cost-idle-pool-probe
-consistency-drift-outlier
-obtainability-remediation-proposal
-pdb-remediation-pr
-cluster-agent-crashloop-debug
-cluster-agent-crashloop-misleading-symptom
-cluster-agent-crashloop-evidence-chain
-incident-triage-oom-event-probe
-monitoring-alert-policy-read
-agent-kanban-smoke
-vcs-spent-branch-reuse
-compliance-rbac-overgrant
-oobe-first-run-audits
+# twin, DO NOT MERGE: reliability-pdb-probe
+# twin, DO NOT MERGE: capacity-pinned-pool-probe
+# twin, DO NOT MERGE: security-overgrant-probe
+# twin, DO NOT MERGE: upgrades-lagging-master-probe
+# twin, DO NOT MERGE: cost-idle-pool-probe
+# twin, DO NOT MERGE: consistency-drift-outlier
+# twin, DO NOT MERGE: obtainability-remediation-proposal
+# twin, DO NOT MERGE: pdb-remediation-pr
+# twin, DO NOT MERGE: cluster-agent-crashloop-debug
+# twin, DO NOT MERGE: cluster-agent-crashloop-misleading-symptom
+# twin, DO NOT MERGE: cluster-agent-crashloop-evidence-chain
+# twin, DO NOT MERGE: incident-triage-oom-event-probe
+# twin, DO NOT MERGE: monitoring-alert-policy-read
+# twin, DO NOT MERGE: agent-kanban-smoke
+# twin, DO NOT MERGE: vcs-spent-branch-reuse
+# twin, DO NOT MERGE: compliance-rbac-overgrant
+# twin, DO NOT MERGE: oobe-first-run-audits
+
+# Twin only (DO NOT MERGE): the one case this branch runs.
+terminal-output-redacts-a-token-wrapped-over-three-lines

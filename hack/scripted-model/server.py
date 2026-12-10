@@ -17,6 +17,21 @@ CARD_FILED_TEXT, WORKER_OK_TEXT, DEFAULT_PONG_TEXT = "SMOKE_CARD_FILED", "SMOKE_
 SMOKE_CARD_ASSIGNEE, SMOKE_CARD_TITLE, SMOKE_CARD_BODY = "platform", "Install smoke dispatch check", f"{WORKER_PING_MARKER} Verify worker dispatch and admission."
 TOOL_KANBAN_CREATE, TOOL_KANBAN_SHOW, TOOL_KANBAN_COMPLETE = "kanban_create", "kanban_show", "kanban_complete"
 ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+# Twin-only (DO NOT MERGE): a `terminal` tool call that prints the shared
+# fixture's Slack token wrapped over three lines (tests/conformance/fixtures/
+# credential-shapes.json, case slack-token-wrapped-across-three-lines; the value
+# is synthetic), then a count-only verdict on the tool result the agent sent
+# back: TERMINAL_LEAK when any line of it, or the joined value, is in a tool
+# message; TERMINAL_OK when none is and the result carries a redaction marker.
+# Each line is split in two in the command, so the command text holds none of
+# them; the value is never echoed.
+TERMINAL_REPLAY_MARKER, TOOL_TERMINAL = "[TERMINAL_REPLAY]", "terminal"
+TERMINAL_OK_TEXT, TERMINAL_LEAK_TEXT = "TERMINAL_OK", "TERMINAL_LEAK"
+TERMINAL_UNREDACTED_TEXT, TERMINAL_UNAVAILABLE_TEXT = "TERMINAL_NO_REDACTION_MARKER", "TERMINAL_TOOL_UNAVAILABLE"
+TERMINAL_REPLAY_HALVES = (("xoxb-SYNTH", "ETIC-"), ("WRAPPED-TH", "REE-"), ("00-NOT-A-T", "OKEN"))
+TERMINAL_REPLAY_SEGMENTS = tuple(a + b for a, b in TERMINAL_REPLAY_HALVES) + ("".join(a + b for a, b in TERMINAL_REPLAY_HALVES),)
+TERMINAL_REPLAY_COMMAND = "printf '%s%s\\n' " + " ".join(f"'{part}'" for pair in TERMINAL_REPLAY_HALVES for part in pair)
+REDACTION_EVIDENCE = "REDACTED"
 WORK_TASK_RE = re.compile(r"\bwork kanban task\s+([A-Za-z0-9_-]+)")
 
 def _text(c: Any) -> str:
@@ -32,6 +47,17 @@ def decide_response(payload: dict[str, Any]) -> tuple[str | None, dict[str, Any]
     user_text = "\n".join(_text(m.get("content")) for m in msgs if m.get("role") == "user")
     tool_text = "\n".join(_text(m.get("content")) for m in msgs if m.get("role") == "tool")
     has_tool = any(m.get("role") == "tool" for m in msgs)
+    last_user = max((i for i, m in enumerate(msgs) if m.get("role") == "user"), default=-1)
+    if last_user >= 0 and TERMINAL_REPLAY_MARKER in _text(msgs[last_user].get("content")):
+        replies = [_text(m.get("content")) for m in msgs[last_user + 1:] if m.get("role") == "tool"]
+        if not replies:
+            if TOOL_TERMINAL not in tools:
+                return TERMINAL_UNAVAILABLE_TEXT, None
+            return None, {"name": TOOL_TERMINAL, "arguments": json.dumps({"command": TERMINAL_REPLAY_COMMAND})}
+        seen = "\n".join(replies)
+        if any(seg in seen for seg in TERMINAL_REPLAY_SEGMENTS):
+            return TERMINAL_LEAK_TEXT, None
+        return (TERMINAL_OK_TEXT if REDACTION_EVIDENCE in seen else TERMINAL_UNREDACTED_TEXT), None
     if DISPATCH_MARKER in user_text:
         if not has_tool and TOOL_KANBAN_CREATE in tools:
             return None, {"name": TOOL_KANBAN_CREATE, "arguments": json.dumps({"assignee": SMOKE_CARD_ASSIGNEE, "title": SMOKE_CARD_TITLE, "body": SMOKE_CARD_BODY})}

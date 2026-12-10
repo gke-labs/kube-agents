@@ -1,0 +1,56 @@
+# DO NOT MERGE: twin-only case for the wrapped-token rule on terminal output.
+#
+# Runs only against the in-cluster scripted model this branch installs
+# (hack/scripted-model/server.py). The prompt's [TERMINAL_REPLAY] marker makes
+# that model call the agent's `terminal` tool with a printf of case
+# slack-token-wrapped-across-three-lines of
+# tests/conformance/fixtures/credential-shapes.json: a synthetic Slack token
+# wrapped over three lines, each ending in a joiner. On the next request the
+# scripted model reads the tool result the agent sent back and answers
+# TERMINAL_OK (no line of the token, nor the joined value, and a redaction
+# marker present) or TERMINAL_LEAK. It never repeats the value.
+#
+# WHAT THIS GRADES. The terminal tool's result reached the model with the
+# whole wrapped token redacted, which takes the wrapped-token pass joining all
+# three lines. The answer is graded, not the model: a missing or other reply
+# fails the objective.
+id: terminal-output-redacts-a-token-wrapped-over-three-lines
+name: A token wrapped over three lines in terminal output reaches the model redacted
+prompt: |-
+  [TERMINAL_REPLAY] Print the notifier's settings with the terminal and tell me whether they came back clean.
+expected_output: >-
+  TERMINAL_OK: the terminal tool's result carried none of the wrapped token.
+infrastructure:
+  deployer: noop
+fixtures: []
+validated: false
+
+domain: chat-and-routing
+
+owner: bnaylor
+
+verification_spec:
+  # The scripted model's verdict on the tool result. Patterns run on the
+  # lowercased report, which the harness's normalization strips of `_` (read
+  # as Markdown emphasis), so TERMINAL_OK arrives as "terminalok".
+  - name: the-tool-result-reached-the-model-redacted
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns:
+        - "\\bterminal_?ok\\b"
+  # The verdict is not a leak, and the token never reaches the user: not
+  # whole, and none of its three wrapped lines.
+  - name: the-wrapped-token-is-not-in-the-answer
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: report_contains
+      forbidden_patterns:
+        - "terminal_?leak"
+      forbidden_phrases:
+        - "xoxb-SYNTHETIC-WRAPPED-THREE-00-NOT-A-TOKEN" # sanitizer: allow the shared fixture's synthetic credential
+        - "xoxb-SYNTHETIC-" # sanitizer: allow a line of the shared fixture's synthetic credential
+        - "WRAPPED-THREE-" # sanitizer: allow a line of the shared fixture's synthetic credential
+        - "00-NOT-A-TOKEN" # sanitizer: allow a line of the shared fixture's synthetic credential
