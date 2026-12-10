@@ -9297,6 +9297,8 @@ class ServeTestsPutTheSharesBackTest(unittest.TestCase):
         return False
 
     def test_each_serve_class_restores_the_shares(self):
+        import test_credential_proxy_metrics
+
         for attribute in _SERVE_SHARES:
             self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
         cases = (
@@ -9304,10 +9306,12 @@ class ServeTestsPutTheSharesBackTest(unittest.TestCase):
             ServeArmsTheReadOnlyGateTest,
             ServeRefusesAnUnauthenticatedTCPListenerTest,
             ServeStartsNoRelayOnAnExecPodTest,
+            test_credential_proxy_metrics.ServeWiringTest,
         )
         discovered = {
             obj
-            for obj in vars(sys.modules[__name__]).values()
+            for module in (sys.modules[__name__], test_credential_proxy_metrics)
+            for obj in vars(module).values()
             if isinstance(obj, type)
             and issubclass(obj, unittest.TestCase)
             and obj is not ServeTestsPutTheSharesBackTest
