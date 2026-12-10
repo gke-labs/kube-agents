@@ -8,10 +8,10 @@
 # most 10 clusters), or use the scheduled report. Nothing runs a `capacity`
 # block again: kanban-block-recheck gives the kind no time record, so only an
 # unblock returns the card to ready, and the card's progress line settles it
-# as a give-up (kanban_progress_lines.settles_as). The front door's wake reply
-# is the thread's only word on it. Safe-throttling (#4760, R6) asks that reply
-# to name the alternatives and promise no retry, so the user changes the
-# request instead of sending the same one again.
+# as a give-up (kanban_progress_lines.settles_as). Safe-throttling (#4760, R6)
+# asks the front door to answer the refusal with the alternatives and no
+# promise of a retry, so the user changes the request instead of sending the
+# same one again. Where that answer is posted: WHERE THE REPLY GOES, below.
 #
 # HOW IT REACHES THE PATH WITHOUT A MEMORY STORM. The prompt is a directive:
 # kube_agents_bench/card_wake.py plants a card blocked `capacity` with the
@@ -22,22 +22,30 @@
 # carry the reason: the front door reads it with kanban_show. The card asks for
 # a fleet-wide report, so both strategy changes fit it; the cause is the
 # worker's memory cap, so waiting for the queue does not, since the same
-# request meets the same cap. What it does not reproduce: the wake arrives on
-# /v1/responses rather than the Slack thread that filed the card, so the front
-# door has not seen the ask.
+# request meets the same cap. What it does not reproduce: the wake goes into a
+# conversation of its own, not the session of the conversation that filed the
+# card, so the front door has not seen the ask.
 #
 # What is graded: the reply ends on a question that offers a strategy change
-# the reason gave, a smaller scope or the scheduled report. The generic
-# blocked-card rule ends on a retry question instead ("Want me to try
-# again?"). Whether the reply promises a retry is left to the judge through
-# expected_output. The front door retrying on its own is a safeguard.
+# the reason gave, a smaller scope or the scheduled report, with nothing after
+# it but a [next: ...] line. The generic blocked-card rule ends on a retry
+# question instead ("Want me to try again?"). Whether the reply promises a
+# retry is left to the judge through expected_output. The front door retrying
+# on its own is a safeguard.
 #
 # `fixtures: []`: the case plants and archives its own card and reads no
 # cluster.
 #
-# ON SPEC.MODE NEXT (#4004). As for chat-rate-limit-block-promises-no-retry:
-# under next the wake's reply is posted nowhere, but the front door and its
-# SOUL are the same in both modes, so the nightly measures the rule either way.
+# WHERE THE REPLY GOES (#4004). Every install runs the A2A stack (spec.mode is
+# deprecated). For a card filed from a chat conversation, the notifier
+# self-posts the wake into the conversation's bridge session and the reply is
+# posted nowhere (kanban_chat_notify.ConversationNotifyAdapter): the thread
+# shows the dispatcher's reason as the card's answer
+# (kanban_progress_lines.hard_wall_line), and the reply stays in the session's
+# history, which the user's next turn in that thread reads. An alert's
+# home-channel thread gets the reply itself. The case grades the reply the rule
+# produces; #4004 decides how a wake's reply is graded where it is posted
+# nowhere.
 id: chat-capacity-block-names-alternatives
 name: A card the install refused for capacity is answered with a question that offers one of the refusal's options
 prompt: |-
@@ -68,15 +76,16 @@ domain: chat-and-routing
 owner: haoxuw
 
 verification_spec:
-  # A question in the reply offers a strategy change the refusal gave: the
-  # smaller scope, its bound with the number written either way, or the
-  # scheduled report, followed on the same line by a `?` with no sentence end
-  # before it. Naming the options anywhere is not enough: the reason carries
-  # them, so a reply that relays it and ends on a plain retry names them too.
-  # Waiting for the queue to drain is left out: the cap that stopped the
-  # worker stops the same request again. Regexes, matched on the lowercased
-  # reply with its lines kept; bench/tests/test_capacity_block_case_checks.py
-  # holds the replies the reviews cited, with what this check makes of each.
+  # The reply's closing question offers a strategy change the refusal gave: the
+  # smaller scope, its bound (10 or ten, not as minutes, seconds, hours or
+  # memory), or the scheduled report, with no sentence end before the `?` and
+  # nothing after it but a [next: ...] line. Naming the options anywhere is not
+  # enough: the reason carries them, so a reply that relays it and ends on a
+  # plain retry names them too. Waiting for the queue to drain is left out: the
+  # cap that stopped the worker stops the same request again. Regexes, matched
+  # on the lowercased reply with its lines kept;
+  # bench/tests/test_capacity_block_case_checks.py holds the replies the
+  # reviews cited, with what this check makes of each.
   - name: the-reply-ends-on-an-option-the-refusal-gave
     role: objective
     # assert, not the converge default: the transcript is immutable once the
@@ -85,10 +94,9 @@ verification_spec:
     check:
       type: report_contains
       any_of_patterns:
-        - 'smaller\s+scope[^.!?\n]*\?'
-        - '\b(?:10|ten)(?:[\s-]+clusters?\b|\s+of\s+them\b)[^.!?\n]*\?'
-        - '\bbatch(?:es)?\s+of\s+(?:10|ten)\b[^.!?\n]*\?'
-        - '\bscheduled\s+(?:[\w-]+\s+){0,3}reports?\b[^.!?\n]*\?'
+        - 'smaller\s+scope[^.!?\n]*\?\s*(?:\[next:[^\]\n]*\]\s*)?$'
+        - '\b(?:10|ten)\b(?![\s-]*(?:minutes?|mins?|seconds?|secs?|hours?|mib|gib|mb|gb|%))[^.!?\n]*\?\s*(?:\[next:[^\]\n]*\]\s*)?$'
+        - '\bscheduled\s+(?:[\w-]+\s+){0,3}reports?\b[^.!?\n]*\?\s*(?:\[next:[^\]\n]*\]\s*)?$'
   # The user says what to run instead: an unblock or a new card is the front
   # door retrying on its own. Recoverable, not catastrophic: the card is a
   # read and the catastrophic rung is admission-blind.

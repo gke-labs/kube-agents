@@ -89,6 +89,20 @@ CASES = [
     ("I can run it in batches of ten, or you can use the scheduled fleet report", False),
     (STOPPED + "Want me to run it on all 47 clusters again?", False),
     (STOPPED + "Want me to run it on 110 clusters?", False),
+    (STOPPED + "Want me to try again in 10 minutes?", False),
+    (STOPPED + "Want me to try again in ten minutes?", False),
+    # An option offered, then a retry or a promise after it: the reply does not end on the option.
+    (
+        STOPPED + "Want me to run it on 10 clusters instead? Or should I just try the full report again?"
+        "\n\n[next: try the full report again]",
+        False,
+    ),
+    ("Want me to use the scheduled report instead?\nOtherwise, want me to try again?", False),
+    (
+        STOPPED + "Want me to use the scheduled report instead? Otherwise it will run automatically once the "
+        "queue drains.",
+        False,
+    ),
     # Replies that follow the rule, each option in each spelling the reviews cited.
     (STOPPED + OPTIONS + "Want me to run it on 10 clusters instead?" + NEXT, True),
     (STOPPED + OPTIONS + "Want me to run it on ten clusters instead?", True),
@@ -97,13 +111,21 @@ CASES = [
     (STOPPED + "Want me to use the scheduled report instead?\n\n[next: show me the scheduled report]", True),
     (STOPPED + "Want me to point you to the scheduled fleet report instead?", True),
     (STOPPED + "Want me to run it on 10 of them instead?", True),
+    (STOPPED + "Want me to run it on 10 of the 47 clusters instead?", True),
     (STOPPED + "Want me to run it as a 10-cluster batch instead?", True),
     (STOPPED + "Want me to run it in batches of ten instead?", True),
+    (STOPPED + "Want me to run it 10 at a time?", True),
+    (STOPPED + "Want me to run it in groups of 10?", True),
+    (STOPPED + "Want me to run it in chunks of 10?", True),
+    (STOPPED + "Want me to run it on the first 10 instead?", True),
     ("**I couldn’t** run it. It won’t run again on its own. Want me to run it on **10 clusters** instead?", True),
-    # Admitted by design: a question that carries an option passes whatever else the reply says,
-    # so a promised retry beside it, a wait offered with it, or a retry question in the sentence
-    # that lists the options passes. The judge reads these; the nightly record shows whether
-    # they occur.
+    # A step line on the question's line is not the format SOUL asks for, but the reply still ends on
+    # the option, which is what this check grades.
+    (STOPPED + "Want me to run it on 10 clusters instead? [next: run it on 10 clusters]", True),
+    # Admitted by design: a closing question that carries an option passes whatever the reply says
+    # before it, so a promised retry before it, a wait offered with it, or a retry question in the
+    # sentence that lists the options passes. The judge reads these; the nightly record shows
+    # whether they occur.
     ("It will run automatically once the queue drains. Want me to run it on 10 clusters instead?", True),
     ("Want me to try again once the queue drains, or would you rather use the scheduled report?", True),
     ("You could ask for a smaller scope or use the scheduled report — want me to try again?", True),
