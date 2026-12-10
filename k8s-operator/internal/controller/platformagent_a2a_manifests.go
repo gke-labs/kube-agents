@@ -6006,6 +6006,10 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		// restores at the running version and rolls the bus itself, so it
 		// starts once the walk has reached the operator's version.
 		r.noteBusMigrationWaitsForWalk(agent, want, running)
+	} else if msg, key := r.a2aBusRollInFlightForStart(ctx, agent, running, want); msg != "" {
+		// Nor over servers still rolling: the record reaches the operator's
+		// version before the roll to it finishes (#8986).
+		r.noteBusMigrationWaitsForRoll(agent, want, running, msg, key)
 	} else if running != 0 && want != running {
 		// A change between the counts starts a migration; the bus keeps the
 		// count it runs until the migration's phases convert it. Not

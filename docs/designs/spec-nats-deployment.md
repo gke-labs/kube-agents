@@ -103,6 +103,15 @@ progress is in the operator's memory; after a restart it resumes on the recorded
 its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
 through the guard; the rollback floor is 0.51.0.
 
+**Amended 12/10 (#8986):** the walk counts as done once the record reaches the operator's
+version, which a server read raises before the roll to it finishes, and an operator that restarts
+during the last roll has no walk progress to go on. So a busReplicas change and a bus reshape on
+a walked bus (a record, not a pin) also wait while the bus StatefulSet's roll hasn't finished: the
+controller hasn't observed its spec, or a server isn't on its new revision, Ready or not. A server
+that isn't Ready on a settled revision doesn't hold them, since a shrink is how a person brings
+such a bus down. The Event or refusal names the StatefulSet and how many servers are updated and
+Ready.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
