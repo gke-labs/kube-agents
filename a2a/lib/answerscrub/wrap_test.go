@@ -557,6 +557,16 @@ func TestScrubEndsGluedTextAtAMarkerAQueryParameterOrPunctuation(t *testing.T) {
 		"Bearer [REDACTED]-- then":                       "Bearer [REDACTED]-- then",
 		"api_key=[REDACTED]" + v + "[" + v:               "api_key=[redacted]",
 		"api_key=[REDACTED]" + v + "&" + v:               "api_key=[redacted]",
+		"the token is [REDACTED]" + v + "|next":          "the token is [redacted]|next",
+		`DB_PASSWORD=[REDACTED]\nAPI_TOKEN='` + v + `'`:  `DB_PASSWORD=[REDACTED]\nAPI_TOKEN='[redacted]'`,
+		`DB_PASSWORD=[REDACTED]\nAPI_TOKEN: ` + v:        `DB_PASSWORD=[REDACTED]\nAPI_TOKEN: [redacted]`,
+		"api_key=[REDACTED]" + v + "==":                  "api_key=[redacted]",
+		"api_key=[REDACTED]" + v + "/x.y=z":              "api_key=[redacted]",
+		`api_key=[REDACTED]` + v + `\nnext`:              `api_key=[redacted]\nnext`,
+		`token=**[REDACTED]\nnext**`:                     `token=**[REDACTED]\nnext**`,
+		`api_key=[REDACTED]` + v + `\tAPI_TOKEN=` + v:    "api_key=[redacted]",
+		`DB_PASSWORD=[REDACTED]\r\nAPI_TOKEN=` + v:       `DB_PASSWORD=[REDACTED]\r\nAPI_TOKEN=[redacted]`,
+		"api_key=[REDACTED]|token: " + v:                 "api_key=[REDACTED]|token: [redacted]",
 	} {
 		got := Scrub(in, nil)
 		if got != want {
@@ -564,6 +574,26 @@ func TestScrubEndsGluedTextAtAMarkerAQueryParameterOrPunctuation(t *testing.T) {
 		}
 		if strings.Contains(got, "]]") {
 			t.Errorf("Scrub(%q) = %q, a stray bracket", in, got)
+		}
+	}
+}
+
+// The marker an earlier rule wrote for a credential is this package's own:
+// the text after it, up to a blank or not, is left as written. Each input
+// here has no marker of its own.
+func TestScrubLeavesTheTextAfterAnEarlierRulesMarker(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for in, want := range map[string]string{
+		"|web|Bearer " + v + "|running|":                      "|web|Bearer [redacted]|running|",
+		"kubectl get pods --token " + v + "|grep Running":     "kubectl get pods --token [redacted]|grep Running",
+		"level=info|auth=Bearer " + v + "|request_id=42|ok=1": "level=info|auth=Bearer [redacted]|request_id=42|ok=1",
+	} {
+		got := Scrub(in, nil)
+		if got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+		if again := Scrub(got, nil); again != got {
+			t.Errorf("Scrub is not idempotent on %q: %q, then %q", in, got, again)
 		}
 	}
 }

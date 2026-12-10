@@ -278,10 +278,11 @@ func markerPrefix(s string) bool {
 
 // markerGluedEnd returns, for s starting with a marker (markerPrefix), the
 // length of the marker and the text glued straight onto it: the run up to a
-// blank, a line end, a quote, a backtick, a , ; ) } ] >, or where another
-// marker or a query's next parameter starts (markerGlueEndsAt), less the sentence
-// punctuation that ends it (#9090). A run with no letter or digit in it is
-// not glued text, so the marker's own length comes back.
+// blank, a line end, a quote, a backtick, a , ; ) } ] > |, or where another
+// marker, a query's next parameter or an escaped line break starts
+// (markerGlueEndsAt), less the sentence punctuation that ends it (#9090). A
+// run with no letter or digit in it is not glued text, so the marker's own
+// length comes back.
 func markerGluedEnd(s string) int {
 	n := len(Redacted)
 	end := n
@@ -297,19 +298,23 @@ func markerGluedEnd(s string) int {
 
 // markerGlueEndsAt says whether text glued onto a marker ends at s[i]: a
 // byte of markerGlueStops, a "[" that opens another marker or placeholder,
-// or an "&" that opens a query's next parameter ("&name=").
+// an "&" that opens a query's next parameter ("&name="), or an escaped line
+// break ("\n", "\r").
 func markerGlueEndsAt(s string, i int) bool {
 	switch s[i] {
 	case '[':
 		return markerPrefix(s[i:])
 	case '&':
 		return markerGlueQueryParamPattern.MatchString(s[i+1:])
+	case '\\':
+		// An escaped line break ends glued text as a line end does.
+		return i+1 < len(s) && (s[i+1] == 'n' || s[i+1] == 'r')
 	}
 	return strings.IndexByte(markerGlueStops, s[i]) >= 0
 }
 
 // markerGlueStops are the bytes that end text glued onto a marker.
-const markerGlueStops = " \t\r\n\"'`,;)}]>"
+const markerGlueStops = " \t\r\n\"'`,;)}]>|"
 
 // markerGlueQueryParamPattern is a query parameter's name and "=", as it
 // follows an "&".
@@ -1070,9 +1075,10 @@ func authSchemeCredentialLooksReal(scheme, credential string) bool {
 // the credential. The auth-scheme rule's value class stops at the marker's
 // "]", so it reads neither. It runs after the key-value rule, so a value
 // that rule takes whole (an Authorization line's rest) is already one
-// marker here. The next word is not read after this package's own marker:
-// that is an earlier rule's, whose value is already gone, so a second scrub
-// changes nothing.
+// marker here. Neither glued text nor the next word is read after this
+// package's own marker: that is an earlier rule's, whose value is already
+// gone, so the text after it is left as written and a second scrub changes
+// nothing.
 func scrubAuthSchemeMarkerValues(s string) string {
 	ms := authSchemeCredentialPattern.FindAllStringSubmatchIndex(s, -1)
 	if ms == nil {
@@ -1081,14 +1087,13 @@ func scrubAuthSchemeMarkerValues(s string) string {
 	var b strings.Builder
 	last := 0
 	for _, m := range ms {
-		if m[4] < last || !markerPrefix(s[m[4]:]) {
+		// This package's own marker is an earlier rule's, written for a
+		// value it already took: what follows it is read as written.
+		if m[4] < last || !markerPrefix(s[m[4]:]) || strings.HasPrefix(s[m[4]:], Redacted) {
 			continue
 		}
 		lo, hi := m[4], m[4]+markerGluedEnd(s[m[4]:])
 		if hi == m[4]+len(Redacted) {
-			if strings.HasPrefix(s[m[4]:], Redacted) {
-				continue
-			}
 			// Nothing glued on: the next word, past blanks, if it is a token.
 			after := s[hi:]
 			word := strings.TrimLeft(after, " \t")
