@@ -774,6 +774,45 @@ func TestValidateDelegateRequest(t *testing.T) {
 	}
 }
 
+// A script child's entry (#8282) names a script and carries no text: one with
+// text is malformed, whatever the text, so a stray text never becomes a
+// prompt; its script is held to the child script's own shape; and a model
+// child's entry keeps its text rules.
+func TestValidateDelegateRequestScriptEntries(t *testing.T) {
+	model := DelegateTask{Addressee: "auditor", Text: "x"}
+	script := DelegateTask{Addressee: "helpers", Script: "stall-scan"}
+	for name, tc := range map[string]struct {
+		req  DelegateRequest
+		want string
+	}{
+		"a single script child":             {req: DelegateRequest{Addressee: "helpers", Script: "stall-scan"}},
+		"a single script child with params": {req: DelegateRequest{Addressee: "helpers", Script: "stall-scan", Parameters: map[string]string{"cluster": "c1"}}},
+		"a batch mixing the two":            {req: DelegateRequest{Tasks: []DelegateTask{model, script}}},
+		"a single script child with text":   {req: DelegateRequest{Addressee: "helpers", Script: "stall-scan", Text: "run it"}, want: "takes no text"},
+		"a single script child with blank text": {req: DelegateRequest{Addressee: "helpers", Script: "stall-scan", Text: " "},
+			want: "takes no text"},
+		"a script entry with text": {req: DelegateRequest{Tasks: []DelegateTask{model, {Addressee: "helpers", Script: "stall-scan", Text: "x"}}},
+			want: "task 2: a script task takes no text"},
+		"a script name that is no label": {req: DelegateRequest{Addressee: "helpers", Script: "Stall_Scan"}, want: "DNS-1123"},
+		"a script name with a dot":       {req: DelegateRequest{Tasks: []DelegateTask{{Addressee: "helpers", Script: "a.b"}}}, want: "task 1"},
+		"a script beside tasks":          {req: DelegateRequest{Script: "stall-scan", Tasks: []DelegateTask{script}}, want: "either"},
+		"a model entry still needs text": {req: DelegateRequest{Tasks: []DelegateTask{script, {Addressee: "auditor"}}}, want: "task 2: text is required"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := ValidateDelegateRequest(tc.req)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("refused: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want one naming %q", err, tc.want)
+			}
+		})
+	}
+}
+
 // The width a turn may fan out to rides the delegateTargets part, absent
 // meaning one, and is held to the batch ceiling like everything else there.
 func TestDelegateTargetsCarryTheWidth(t *testing.T) {
@@ -1087,8 +1126,8 @@ func TestADelegateRequestDecodesStrictly(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{
-		`{"addressee":"platform","text":"x","script":"stall-scan"}`,
-		`{"tasks":[{"addressee":"platform","text":"x","script":"stall-scan"}]}`,
+		`{"addressee":"platform","text":"x","tier":"oncall"}`,
+		`{"tasks":[{"addressee":"platform","text":"x","tier":"oncall"}]}`,
 		`{"addressee":"platform","text":"x"} {}`,
 		`not json`,
 	} {
@@ -1153,5 +1192,84 @@ func TestAModelChildRequestMarshalsOnlyTheKnownKeys(t *testing.T) {
 	}
 	for _, e := range entries {
 		check(t, "a batch entry", e, "addressee", "text", "parameters")
+	}
+}
+
+// Entries carries a single request's script as its one entry's, so the
+// gateway checks a single script child as it does a batch's entry.
+func TestDelegateEntriesCarryTheScript(t *testing.T) {
+	got := DelegateRequest{Addressee: "helpers", Script: "stall-scan", Parameters: map[string]string{"cluster": "c1"}}.Entries()
+	want := []DelegateTask{{Addressee: "helpers", Script: "stall-scan", Parameters: map[string]string{"cluster": "c1"}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("entries = %+v, want %+v", got, want)
+	}
+}
+
+// A script child's request, single or batch, decodes strictly into the same
+// value: the script is a key the reader knows.
+func TestAScriptChildRequestDecodesStrictly(t *testing.T) {
+	for _, r := range []DelegateRequest{
+		{Addressee: "helpers", Script: "stall-scan", Parameters: map[string]string{"cluster": "c1"}},
+		{Tasks: []DelegateTask{{Addressee: "helpers", Script: "stall-scan"}, {Addressee: "auditor", Text: "x"}}},
+	} {
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ParseDelegateRequest(data)
+		if err != nil || !reflect.DeepEqual(got, r) {
+			t.Errorf("%s decoded %+v, %v; want %+v", data, got, err, r)
+		}
+	}
+}
+
+// The script-children advertisement rides a delegateTargets part only when
+// set: a part without it is the bytes it was, and a target's scripts and
+// scriptsOnly mark ride only a part that says it. Each script is a child
+// script's name, none twice, at most DelegateTargetScriptsMax, and a
+// scriptsOnly target lists at least one.
+func TestDelegateTargetsCarryTheScriptChildren(t *testing.T) {
+	want := DelegateTargets{ScriptChildren: true, Targets: []DelegateTarget{
+		{Name: "auditor"},
+		{Name: "helpers", Scripts: []string{"stall-scan", "drift-record"}, ScriptsOnly: true},
+		{Name: "cluster", Scripts: []string{"stall-scan"}},
+	}}
+	part, err := DelegateTargetsPart(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := DelegateTargetsOf([]Part{part})
+	if err != nil || !ok || !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %+v ok=%v err=%v, want %+v", got, ok, err, want)
+	}
+	plain, err := DelegateTargetsPart(DelegateTargets{Targets: []DelegateTarget{{Name: "auditor"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(plain.Data) != `{"delegateTargets":{"targets":[{"name":"auditor"}]}}` {
+		t.Fatalf("a part without script children is %s", plain.Data)
+	}
+	many := make([]string, DelegateTargetScriptsMax+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("s%d", i)
+	}
+	for name, bad := range map[string]DelegateTargets{
+		"scripts without the advertisement":      {Targets: []DelegateTarget{{Name: "helpers", Scripts: []string{"stall-scan"}}}},
+		"scripts only without the advertisement": {Targets: []DelegateTarget{{Name: "helpers", Scripts: []string{"stall-scan"}, ScriptsOnly: true}}},
+		"scripts only with no script":            {ScriptChildren: true, Targets: []DelegateTarget{{Name: "helpers", ScriptsOnly: true}}},
+		"a script that is no label":              {ScriptChildren: true, Targets: []DelegateTarget{{Name: "helpers", Scripts: []string{"Stall_Scan"}}}},
+		"a script twice":                         {ScriptChildren: true, Targets: []DelegateTarget{{Name: "helpers", Scripts: []string{"a", "a"}}}},
+		"too many scripts":                       {ScriptChildren: true, Targets: []DelegateTarget{{Name: "helpers", Scripts: many}}},
+	} {
+		if _, err := DelegateTargetsPart(bad); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		raw, err := json.Marshal(map[string]DelegateTargets{delegateTargetsKey: bad})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := DelegateTargetsOf([]Part{{Kind: "data", Data: raw}}); err == nil {
+			t.Errorf("%s: read back", name)
+		}
 	}
 }
