@@ -183,6 +183,18 @@ operator ignores the flag, tries to create the durable, and is refused. That hol
 rendered bridge too, whose image follows the agent's tag, and for a gateway image pinned
 older than the operator: roll the agent, bridge and gateway images with the operator.
 
+**Two operator volumes a declared bridge may mount.** The rendered bridge carries the agent
+container's mounts except the bus token, and two of them are credentials a task-executing
+bridge uses: `agent-credential-proxy-token` (the agent's token for the credential proxy,
+mounted at `/var/run/secrets/kubeagents/credential-proxy`) and `sandbox-ssh` (the staged key for
+the shell sandbox, at `/etc/sandbox-ssh`). A declared bridge mounts them by name, at the same
+paths, to do the same work. The operator renders both volumes into the pod; the bridge's entry
+names them and declares no volume of its own. The webhook refuses a mount of either on any
+other CR container, and on an init container or `extraVolumeMounts`, and the render leaves such
+a mount out of the Pod (`VolumesDropped` names it). The operator's other credential volumes
+(`event-watcher-ksa-token`, `event-watcher-kubeconfig`, `sandbox-ssh-secret`) are refused on
+every CR container, the declared bridge included.
+
 The bridge starts no Hermes process: each task is a request to the agent container's API
 server, which runs turns in one session one at a time. The bridge binary's own default is 2
 workers, matching the platform profile's `concurrency` in the profiles spec; the rendered
@@ -879,7 +891,9 @@ a status message is the bridge's own text. There are two passes:
      and a key naming a Secret object (`existingSecret`, `imagePullSecret`) do not, so a Secret's
      name is never tracked. Neither is a value with a space in it (`14 bytes` in
      `kubectl describe secret`, a phrase after a label), nor what the auth-scheme, password-file
-     and YAML-block rules catch, so an image digest is not.
+     and YAML-block rules catch on one line, so an image digest is not. A credential after an auth
+     scheme word wrapped past its line is tracked joined when it is token-shaped, and so is each
+     prefixed token in it.
 
    A value under 8 bytes is not tracked. Each pool has a fixed reserve: Secret data 384 entries
    and 768 KiB, shape-caught values 128 entries and 256 KiB. Each tool result has an allowance in
@@ -902,7 +916,11 @@ a status message is the bridge's own text. There are two passes:
    base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
    joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
    token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,
-   are read as more of the value, and so is the lone word after them.
+   are read as more of the value, and so is the lone word after them. A credential after an auth
+   scheme word (`Bearer`, `Basic` and the others the scheme-word rule names) is joined the same
+   way (`scrubWrappedAuthSchemeCredentials`): after an authorization key, whatever its shape, as the
+   key's own rule takes it; elsewhere judged joined as the scheme-word rule judges one, with plain
+   words after `Bearer` or `Basic` read as prose.
 
 The bridge sees a tool's result only through the activity door. Hermes's `post_tool_call`
 delivery carries the tool's whole result (`extra.result`). Under `cli` that comes from the

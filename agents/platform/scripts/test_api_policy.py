@@ -352,11 +352,10 @@ class LoggingEntriesListRouteTest(unittest.TestCase):
         self.assertEqual(ENTRIES_LIST_RULE, decision.rule_id)
         self.assertTrue(api_policy.carries_body(decision.rule_id))
 
-    def test_it_is_the_only_route_that_carries_a_body(self):
-        self.assertEqual(
-            [ENTRIES_LIST_RULE], [r.rule_id for r in API_READ_ROUTES if api_policy.carries_body(r.rule_id)]
-        )
-        self.assertEqual([ENTRIES_LIST_RULE], [r.rule_id for r in API_READ_ROUTES if r.method == "POST"])
+    def test_the_routes_that_carry_a_body_are_the_two_named_ones(self):
+        expected = [ENTRIES_LIST_RULE, api_policy.BILLING_QUERY_RULE]
+        self.assertEqual(expected, [r.rule_id for r in API_READ_ROUTES if api_policy.carries_body(r.rule_id)])
+        self.assertEqual(expected, [r.rule_id for r in API_READ_ROUTES if r.method == "POST"])
 
     def test_every_neighbour_post_on_the_logging_host_is_refused_on_method(self):
         for path in (
@@ -785,6 +784,90 @@ class TableValidatorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             api_policy._validate_routes((self.route(rule_id=""),))
 
+
+
+class BillingExportRoutesTest(unittest.TestCase):
+    """The two BigQuery routes the broker answers itself, and every neighbour refused."""
+
+    HOST = "bigquery.googleapis.com"
+    JOBS = "bigquery/v2/projects/my-project/jobs"
+    JOB_ID = "ka_billing_" + "0" * 40
+    RESULTS = f"bigquery/v2/projects/my-project/queries/{JOB_ID}"
+
+    def test_the_query_route_is_a_post_with_no_query_string(self):
+        decision = api_policy.evaluate("POST", self.HOST, self.JOBS, "")
+        self.assertTrue(decision.allowed)
+        self.assertEqual(api_policy.BILLING_QUERY_RULE, decision.rule_id)
+        refused = api_policy.evaluate("POST", self.HOST, self.JOBS, "location=US")
+        self.assertFalse(refused.allowed)
+        self.assertEqual(api_policy.RULE_BODY, refused.rule_id)
+
+    def test_the_results_route_is_a_get_of_a_job_id_the_broker_makes(self):
+        decision = api_policy.evaluate("GET", self.HOST, self.RESULTS, "maxResults=10")
+        self.assertTrue(decision.allowed)
+        self.assertEqual(api_policy.BILLING_RESULTS_RULE, decision.rule_id)
+
+    def test_both_routes_take_a_job_project_with_a_domain_prefix(self):
+        jobs = "bigquery/v2/projects/example.com:finops-prod/jobs"
+        results = f"bigquery/v2/projects/example.com:finops-prod/queries/{self.JOB_ID}"
+        self.assertEqual(api_policy.BILLING_QUERY_RULE, api_policy.evaluate("POST", self.HOST, jobs, "").rule_id)
+        self.assertEqual(api_policy.BILLING_RESULTS_RULE, api_policy.evaluate("GET", self.HOST, results, "").rule_id)
+
+    def test_both_routes_run_in_the_broker_and_no_other_route_does(self):
+        self.assertEqual(
+            sorted(api_policy.BILLING_RULES),
+            sorted(r.rule_id for r in API_READ_ROUTES if api_policy.runs_in_broker(r.rule_id)),
+        )
+
+    def test_the_query_body_is_a_name_parameters_and_a_request_id(self):
+        body = {"queryName": "cost_by", "parameters": {"group": "service"}, "requestId": "r" * 16}
+        self.assertTrue(api_policy.evaluate_body(api_policy.BILLING_QUERY_RULE, body).allowed)
+        for extra in ({"query": "SELECT 1"}, {"configuration": {}}, {"jobReference": {}}, {"location": "US"}):
+            with self.subTest(extra=sorted(extra)):
+                decision = api_policy.evaluate_body(api_policy.BILLING_QUERY_RULE, {**body, **extra})
+                self.assertFalse(decision.allowed)
+                self.assertEqual(api_policy.RULE_BODY, decision.rule_id)
+                self.assertNotIn("SELECT", decision.message)
+
+    def test_every_other_get_on_the_bigquery_host_is_refused_on_path(self):
+        for path in (
+            "bigquery/v2/projects/my-project/jobs",
+            f"bigquery/v2/projects/my-project/jobs/{self.JOB_ID}",
+            "bigquery/v2/projects/my-project/queries/job_abc",
+            f"bigquery/v2/projects/my-project/queries/{self.JOB_ID}/x",
+            f"bigquery/v2/projects/my-project/queries/{self.JOB_ID}\n",
+            f"bigquery/v2/projects/my-project/queries/{self.JOB_ID.upper()}",
+            "bigquery/v2/projects/my-project/datasets",
+            "bigquery/v2/projects/my-project/datasets/d/tables/t/data",
+            "bigquery/v2/projects/my-project/datasets/d/tables/t",
+            f"bigquery/v2/projects/a/b/queries/{self.JOB_ID}",
+        ):
+            with self.subTest(path=path):
+                decision = api_policy.evaluate("GET", self.HOST, path, "")
+                self.assertFalse(decision.allowed)
+                self.assertEqual(api_policy.RULE_PATH, decision.rule_id)
+
+    def test_every_other_post_on_the_bigquery_host_is_refused_on_method(self):
+        for path in (
+            "bigquery/v2/projects/my-project/queries",
+            f"bigquery/v2/projects/my-project/jobs/{self.JOB_ID}/cancel",
+            "bigquery/v2/projects/my-project/jobs/",
+            "bigquery/v2/projects/my-project/jobs\n",
+            "upload/bigquery/v2/projects/my-project/jobs",
+            "bigquery/v2/projects/my-project/datasets",
+            "bigquery/v2/projects/my-project/datasets/d/tables/t/insertAll",
+        ):
+            with self.subTest(path=path):
+                decision = api_policy.evaluate("POST", self.HOST, path, "")
+                self.assertFalse(decision.allowed)
+                self.assertEqual(api_policy.RULE_METHOD, decision.rule_id)
+
+    def test_writes_are_refused_on_method(self):
+        for method in ("PUT", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                decision = api_policy.evaluate(method, self.HOST, self.JOBS, "")
+                self.assertFalse(decision.allowed)
+                self.assertEqual(api_policy.RULE_METHOD, decision.rule_id)
 
 if __name__ == "__main__":
     unittest.main()

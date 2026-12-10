@@ -256,7 +256,7 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		}
 	}
 	if scopedSAPoolEnabled(agent) {
-		if policyHash, err := getConfigMapHash(buildCredentialProxyPolicyConfigMap(agent)); err == nil && policyHash != "" {
+		if policyHash, err := getConfigMapHash(kubeProxyPolicyView(buildCredentialProxyPolicyConfigMap(agent))); err == nil && policyHash != "" {
 			if podAnnotations == nil {
 				podAnnotations = make(map[string]string)
 			}

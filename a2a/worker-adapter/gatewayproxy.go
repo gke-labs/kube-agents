@@ -97,8 +97,11 @@ var gatewayProxyForwardedHeaders = map[string]bool{
 // (`http://127.0.0.1:<port>`).
 type GatewayProxy struct {
 	URL string
-	srv *http.Server
-	ln  net.Listener
+	// StreamIdle is the idle bound the proxy cuts a silent answer at
+	// (GatewayProxyOptions.StreamIdle, or its default).
+	StreamIdle time.Duration
+	srv        *http.Server
+	ln         net.Listener
 }
 
 // StartGatewayProxy listens on an ephemeral loopback port and forwards the
@@ -216,6 +219,18 @@ func StartGatewayProxyWith(gateway string, log *slog.Logger, opts GatewayProxyOp
 		ctx, cancel := context.WithTimeout(r.Context(), gatewayProxyCallTimeout)
 		defer cancel()
 		ctx = context.WithValue(ctx, cancelKey{}, cancel)
+		if strings.HasSuffix(r.URL.Path, ":countTokens") {
+			rp.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		// Each generation call logs one timing line when it ends
+		// (gatewayproxy_idle.go, callTiming). The path is the model route
+		// gatewayProxyPath admitted, without the query. Deferred, because
+		// ReverseProxy ends a call cut mid-answer by panicking with
+		// http.ErrAbortHandler, and the cut call is the one to measure.
+		tm := &callTiming{start: time.Now()}
+		defer tm.log(log, r.URL.Path)
+		ctx = context.WithValue(ctx, timingKey{}, tm)
 		rp.ServeHTTP(w, r.WithContext(ctx))
 	})
 	srv := &http.Server{
@@ -230,7 +245,7 @@ func StartGatewayProxyWith(gateway string, log *slog.Logger, opts GatewayProxyOp
 			log.Warn("gateway proxy stopped", "err", err)
 		}
 	}()
-	return &GatewayProxy{URL: "http://" + self, srv: srv, ln: ln}, nil
+	return &GatewayProxy{URL: "http://" + self, StreamIdle: idle, srv: srv, ln: ln}, nil
 }
 
 // Close stops the proxy, waiting briefly for calls in flight, then cutting

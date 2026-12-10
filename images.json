@@ -85,7 +85,7 @@
       "repository": "ghcr.io/gke-labs/kube-agents/a2a-worker",
       "tagPolicy": "release",
       "override": "A2A_WORKER_IMAGE",
-      "pulledBy": "The session pods the A2A gateway spawns; the operator passes its resolution to the gateway as A2A_WORKER_IMAGE. The image carries stock `kubectl` (wired to `<name>-kube-proxy` on session pods under their cluster view, on by default on the session route or with A2A_SESSION_CLUSTER_VIEW, and on AgentProfile workers once that proxy admits them; a worker not routed there falls back to the credential broker shim) plus the credential broker's shim as `gcloud`. Under that view, and on a routed worker, its kubectl uses the kubectl memory admission, its guard library, the kubectl cost table and the session fast-path figures the image carries.",
+      "pulledBy": "The session pods the A2A gateway spawns; the operator passes its resolution to the gateway as A2A_WORKER_IMAGE. Also the chart's pre-delete cleanup hook Job, which runs the image's stock `kubectl` under `/bin/sh` (`platformAgent.cleanupHook.image`). The image carries stock `kubectl` (wired to `<name>-kube-proxy` on session pods under their cluster view, on by default on the session route or with A2A_SESSION_CLUSTER_VIEW, and on AgentProfile workers once that proxy admits them; a worker not routed there falls back to the credential broker shim) plus the credential broker's shim as `gcloud`. Under that view, and on a routed worker, its kubectl uses the kubectl memory admission, its guard library, the kubectl cost table and the session fast-path figures the image carries.",
       "description": "The session worker of the A2A next stack (a2a/Dockerfile.worker): the worker adapter and the core-agent harness, the session agent's persona and read-only skills (a2a/cmd/session-persona), stock kubectl wired to kube-proxy for session pods and for AgentProfile workers once kube-proxy admits them (falling back to the credential broker shim for a worker not routed there), the credential broker's shim as gcloud, jq, and a local-only git with no credential helper and the version-control client beside the shim, which the cluster agent's persona requires when the image runs its profile workers."
     },
     {
@@ -119,6 +119,22 @@
       "tagPolicy": "release",
       "pulledBy": "The worker pods of the helpers AgentProfile, when the chart's profiles.helpers.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
       "description": "The helpers AgentProfile's persona (agents/helpers/persona) as a persona image (a2a/Dockerfile.persona-helpers): a manifest that grants no tools and a short instructions file under /files, text only, on Debian for the staging copy."
+    },
+    {
+      "name": "persona-helpers-cluster",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/persona-helpers-cluster",
+      "tagPolicy": "release",
+      "pulledBy": "The worker pods of the helpers-cluster AgentProfile, when the chart's profiles.helpersCluster.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
+      "description": "The helpers-cluster AgentProfile's persona (agents/helpers-cluster/persona) as a persona image (a2a/Dockerfile.persona-helpers-cluster): a manifest that grants no tools and declares the cluster target, and a short instructions file under /files, text only, on Debian for the staging copy."
+    },
+    {
+      "name": "persona-project-planner",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/persona-project-planner",
+      "tagPolicy": "release",
+      "pulledBy": "The worker pods of the project-planner AgentProfile: mounted at /persona, or copied there by a staging init container where image volumes are unavailable, on an install that defines that profile.",
+      "description": "The project-planner AgentProfile's persona (agents/project-planner/persona) as a persona image (a2a/Dockerfile.persona-project-planner): the manifest, instructions and skills (with the version-control skill's vcs.py) under /files, on Debian for the staging copy."
     },
     {
       "name": "a2a-authcallout",
@@ -240,7 +256,7 @@
       "name": "nats-box",
       "origin": "third-party",
       "repository": "docker.io/natsio/nats-box",
-      "tag": "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375",
+      "tag": "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f",
       "override": "A2A_PROVISION_IMAGE",
       "pulledBy": "The provision Job the operator runs against that NATS.",
       "description": "Carries the nats CLI the provisioning script drives to create the streams and buckets. Same pin and override arrangement as nats, from a2aBus.images.natsBox."
@@ -262,14 +278,6 @@
       "override": "A2A_NATS_EXPORTER_IMAGE",
       "pulledBy": "The metrics sidecar in each pod of that NATS StatefulSet.",
       "description": "Reads the NATS server's monitor port over the pod's loopback and serves its JetStream stream and storage figures for Managed Prometheus to scrape. Same override arrangement as nats, from a2aBus.images.prometheusExporter; pinned by digest as well as tag."
-    },
-    {
-      "name": "k8s",
-      "origin": "third-party",
-      "repository": "docker.io/alpine/k8s",
-      "tag": "1.36.7",
-      "pulledBy": "The chart's pre-delete cleanup hook Job.",
-      "description": "alpine/k8s — kubectl plus a shell, for the hook that deletes the PlatformAgent CR before Helm removes the operator. The name is the trailing path segment because the chart renders this one: kube-agents.imageRepository rewrites onto <prefix>/<trailing name>, which has to be the destination mirror_images.sh writes (<prefix>/<name>)."
     },
     {
       "name": "github-token-minter-server",

@@ -416,7 +416,7 @@ for _ in $(seq 1 "$PROXY_START_TIMEOUT_SECONDS"); do
   sleep "$POLL_SECONDS"
 done
 curl -fsS --cacert "$PROXY_CERT" -o /dev/null "$PROXY_HEALTHZ_URL" \
-  || die "$PROXY_BINARY did not answer $PROXY_HEALTHZ_URL within ${PROXY_START_TIMEOUT_SECONDS}s; see $PROXY_LOG"
+  || die "$PROXY_BINARY did not answer $PROXY_HEALTHZ_URL in $(( PROXY_START_TIMEOUT_SECONDS + 1 )) probes, ${POLL_SECONDS}s apart; see $PROXY_LOG"
 
 # Warm the CLI's discovery cache on both paths so the first list does not pay for it.
 read -ra warmup_args <<<"$WARMUP_ARGS"
