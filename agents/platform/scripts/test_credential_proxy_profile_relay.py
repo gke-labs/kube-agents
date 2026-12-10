@@ -1054,7 +1054,7 @@ class ApiRelayAnswerTypeTest(unittest.TestCase):
     on the broker's own account, for a 2xx and for an error status of the
     upstream. An answer with no body passes, and the shell role gets the type
     and the bytes as they came. The handler is called as the route would call
-    it once a role of the set is admitted, with an upstream that stands in.
+    it, with an upstream that stands in.
     """
 
     # A plain page of the stand-in upstream. No answer here carries its text

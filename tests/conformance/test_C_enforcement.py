@@ -2053,7 +2053,7 @@ class C1IsolationIsStructural(unittest.TestCase):
             with self.subTest(role=role, relayed="no body"):
                 sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type="text/html", body=b""))
                 self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
-        # Each other role gets the answer as it came: the shell is the role that the route admits.
+        # Each other role gets the answer as it came: of those roles the route admits the shell.
         for content_type in ("text/plain", ""):
             with self.subTest(role=proxy.CALLER_ROLE_SHELL, content_type=content_type):
                 sent, body = answer_for(
@@ -2078,9 +2078,9 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         The mapping holds the relay's own refusal (`refused`: its status and
         payload) or the relayed status and headers; the bytes are the body.
-        ROUTE_ROLES admits neither role of REDACTED_OUTPUT_ROLES on the relay:
-        the handler is called as the route would call it once a role is
-        admitted.
+        Of REDACTED_OUTPUT_ROLES, ROUTE_ROLES admits the profile role on the
+        relay and not the session role: the handler is called as the route
+        would call it.
         """
         import email.message
         import types
