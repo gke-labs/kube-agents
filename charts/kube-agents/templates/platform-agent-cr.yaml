@@ -1283,7 +1283,7 @@ spec:
   {{- end }}
   {{- end }}
   {{- end }}
-  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled }}
+  {{- if or (and $asAlias (or $aliasOrg $aliasRepo)) $listed $githubSet $integ.googleChat.enabled $integ.slack.enabled $integ.teams.enabled $integ.billingExport }}
   integration:
     {{- if and $asAlias (or $aliasOrg $aliasRepo) }}
     github:
@@ -1466,7 +1466,21 @@ spec:
       {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.enabled" "path" (list "integration" "teams") "field" "inbound") }}
       inbound:
         enabled: true
+        {{- with dig "inbound" "delivery" "" $integ.teams }}
+        {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.delivery" "path" (list "integration" "teams" "inbound") "field" "delivery") }}
+        delivery: {{ . | quote }}
+        {{- end }}
       {{- end }}
+    {{- end }}
+    {{- /* The read-only billing export queries
+           (docs/designs/billing-export-queries.md). The block is the
+           install's own facts, rendered as written; the CRD's schema refuses
+           what it must (a raw export with no acknowledgement, a limit below
+           BigQuery's minimum bill, text that is not a plain identifier). */}}
+    {{- with $integ.billingExport }}
+    {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.billingExport" "path" (list "integration") "field" "billingExport") }}
+    billingExport:
+      {{- toYaml . | nindent 6 }}
     {{- end }}
   {{- end }}
 {{- end }}

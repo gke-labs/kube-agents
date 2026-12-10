@@ -208,11 +208,15 @@ class TaskCredentialError(ValueError):
 class TaskTarget:
     """What a credential confines its task to (taskcred.Target): a cluster
     with its project and location, or a project alone (#6667), whose location
-    and cluster are empty."""
+    and cluster are empty. ``namespace`` is the namespace a cluster target is
+    held to (docs/designs/profile-namespace-bound.md), or None when the target
+    has no ``namespace`` key. This verifier refuses that key, so it fills
+    None; the broker reads the field (credential_proxy.ProfileTaskGate)."""
 
     project: str
     location: str
     cluster: str
+    namespace: str | None = None
 
     @property
     def is_project(self) -> bool:

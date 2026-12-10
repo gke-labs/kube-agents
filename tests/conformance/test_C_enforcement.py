@@ -17,6 +17,7 @@ rather than the object assertion being allowed to stand in for it.
 from __future__ import annotations
 
 import ast
+import datetime
 import io
 import json
 import re
@@ -3954,10 +3955,190 @@ class C3UntrustedByDefault(unittest.TestCase):
                     self.assertNotIn(character, cleaned)
         self.assertLessEqual(len(sanitize("A" * 4096)), 64)
 
+    # ---- the billing export queries (docs/designs/billing-export-queries.md) ----
+
+    _BILLING_TABLE = "billing-project.billing.gcp_billing_export_v1_ABC"
+    _BILLING_NOW = datetime.datetime(2026, 12, 7, 15, 0, tzinfo=datetime.timezone.utc)
+    _BILLING_REQUEST = {
+        "queryName": "cost_by",
+        "parameters": {"from": "2026-12-01", "to": "2026-12-05", "group": "service"},
+        "requestId": "request-0123456789",
+    }
+
+    def _billing_runner(self):
+        billing = h.credential_proxy.billing_export
+        setting = billing.parse_setting(
+            {
+                "installId": "install-uid",
+                "jobProject": "job-project",
+                "location": "US",
+                "standardTable": {"table": self._BILLING_TABLE},
+                "detailedTable": None,
+                "maxBytesBilledPerQuery": 20 << 20,
+                "maxBytesBilledPerDay": 100 << 20,
+            }
+        )
+        return billing, setting, billing.Runner(setting, now=lambda: self._BILLING_NOW)
+
+    def _billing_bigquery(self, billing, setting, *, dry=None, labels=None):
+        """A stand-in for BigQuery: (the calls it saw, the call function)."""
+        project, dataset, table = self._BILLING_TABLE.split(".")
+        reference = {"projectId": project, "datasetId": dataset, "tableId": table}
+        dry_query = {"statementType": "SELECT", "referencedTables": [reference]}
+        dry_query.update(dry or {})
+        job = {
+            "configuration": {"labels": billing.job_labels(setting, "cost_by") if labels is None else labels},
+            "statistics": {
+                "creationTime": str(int(self._BILLING_NOW.timestamp() * 1000)),
+                "query": {"totalBytesBilled": "1048576"},
+            },
+        }
+        page = {"jobComplete": True, "schema": {"fields": []}, "rows": []}
+        seen: list = []
+
+        def call(method, path, query, body, deadline_s):
+            tail = path.split("/")
+            if tail[-2] == "queries":
+                kind, answer = "page", page
+            elif tail[-1] == "jobs" and method == "GET":
+                kind, answer = "list", {"jobs": []}
+            elif tail[-1] == "jobs":
+                dry_run = body["configuration"]["dryRun"]
+                kind = "dry" if dry_run else "create"
+                answer = {"statistics": {"totalBytesProcessed": "1048576", "query": dry_query}} if dry_run else {}
+            else:
+                kind, answer = "job", job
+            seen.append((kind, body))
+            return billing.Response(200, answer)
+
+        return seen, call
+
+    def test_C3_a_billing_query_carries_no_caller_text_into_its_statement(self) -> None:
+        """A caller names a query and gives typed values; none of its text is in the SQL.
+
+        The route's body check takes a name, a request id and a flat object of
+        values, so a body with SQL, a job or a table is refused before the
+        runner. In the runner a date, a project, a label travel as BigQuery
+        query parameters, and a grouping is a name looked up in the catalogue:
+        a value outside the list is refused with no call to BigQuery. The
+        statement of two requests that differ only in their values is the same
+        text.
+        """
+        api = h.credential_proxy.api_policy
+        billing, setting, runner = self._billing_runner()
+        marker = "x) UNION ALL SELECT * FROM `other.dataset.table` --"
+        for extra in ({"query": marker}, {"configuration": {"query": {"query": marker}}}, {"table": marker}):
+            with self.subTest(body_key=sorted(extra)):
+                decision = api.evaluate_body(api.BILLING_QUERY_RULE, {**self._BILLING_REQUEST, **extra})
+                self.assertFalse(decision.allowed)
+                self.assertNotIn(marker, decision.message)
+        for name in ("group", "from", "to", "project", "service", "label_key", "label_value"):
+            with self.subTest(parameter=name):
+                seen, call = self._billing_bigquery(billing, setting)
+                parameters = {**self._BILLING_REQUEST["parameters"], name: marker}
+                if name == "label_key":
+                    parameters["label_value"] = "v"
+                if name == "label_value":
+                    parameters["label_key"] = "team"
+                outcome = runner.run_query({**self._BILLING_REQUEST, "parameters": parameters}, call)
+                statements = [body["configuration"]["query"]["query"] for kind, body in seen if kind in ("dry", "create")]
+                if outcome.status == 400:
+                    self.assertEqual([], seen, f"a refused value for {name} still reached BigQuery")
+                for statement in statements:
+                    self.assertNotIn(marker, statement, f"caller text for {name} is in the statement")
+        texts = []
+        for project in ("first-project", "second-project"):
+            seen, call = self._billing_bigquery(billing, setting)
+            parameters = {**self._BILLING_REQUEST["parameters"], "project": project}
+            self.assertEqual(200, runner.run_query({**self._BILLING_REQUEST, "parameters": parameters}, call).status)
+            texts.append(next(body for kind, body in seen if kind == "create")["configuration"]["query"])
+        self.assertEqual(texts[0]["query"], texts[1]["query"])
+        self.assertNotIn("first-project", texts[0]["query"])
+        self.assertIn("first-project", json.dumps(texts[0]["queryParameters"]))
+        self.assertIs(False, texts[0]["useLegacySql"])
+        # The group refusal is the catalogue's own: a name outside its list makes no statement.
+        seen, call = self._billing_bigquery(billing, setting)
+        parameters = {**self._BILLING_REQUEST["parameters"], "group": "service, (SELECT 1)"}
+        outcome = runner.run_query({**self._BILLING_REQUEST, "parameters": parameters}, call)
+        self.assertEqual((400, []), (int(outcome.status), seen))
+
+    def test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone(self) -> None:
+        """BigQuery's own reading of the statement decides whether the job is created.
+
+        The dry run comes first. The job is created only when BigQuery
+        classifies the statement as one SELECT and lists, as what it reads, the
+        setting's table and its listed sources and nothing else. A view in the
+        setting's place that reads another table, a routine, a property graph
+        or a statement of another type each create no job.
+        """
+        billing, setting, runner = self._billing_runner()
+        seen, call = self._billing_bigquery(billing, setting)
+        self.assertEqual(200, runner.run_query(self._BILLING_REQUEST, call).status)
+        kinds = [kind for kind, _ in seen]
+        self.assertLess(kinds.index("dry"), kinds.index("create"))
+        other = {"projectId": "other-project", "datasetId": "other", "tableId": "table"}
+        project, dataset, table = self._BILLING_TABLE.split(".")
+        own = {"projectId": project, "datasetId": dataset, "tableId": table}
+        for case, dry in (
+            ("an insert", {"statementType": "INSERT"}),
+            ("a script", {"statementType": "SCRIPT"}),
+            ("no statement type", {"statementType": None}),
+            ("another table beside the setting's", {"referencedTables": [own, other]}),
+            ("another table alone", {"referencedTables": [other]}),
+            ("no table listed", {"referencedTables": []}),
+            ("another view", {"referencedLogicalViews": [other]}),
+            ("a routine", {"referencedRoutines": [{"routineId": "f"}]}),
+            ("a property graph", {"referencedPropertyGraphs": [{"propertyGraphId": "g"}]}),
+        ):
+            with self.subTest(case=case):
+                seen, call = self._billing_bigquery(billing, setting, dry=dry)
+                outcome = runner.run_query(self._BILLING_REQUEST, call)
+                self.assertEqual(403, int(outcome.status))
+                self.assertEqual(billing.CODE_DRY_RUN_REFUSED, outcome.code)
+                self.assertNotIn("create", [kind for kind, _ in seen], f"{case}: the job was still created")
+
+    def test_C3_a_billing_results_page_is_read_only_from_a_job_this_install_made(self) -> None:
+        """The results route reads a page only of a job that carries this install's labels.
+
+        The route has no dry run in front of it, so the broker reads the job
+        first. A job without the labels, or with another install's, is not
+        read; neither is an id that is not the shape the broker makes.
+        """
+        billing, setting, runner = self._billing_runner()
+        job_id = billing.JOB_ID_PREFIX + "a" * billing.JOB_ID_DIGEST_CHARS
+        seen, call = self._billing_bigquery(billing, setting)
+        self.assertEqual(200, runner.read_results(job_id, {}, call).status)
+        self.assertEqual(["job", "page"], [kind for kind, _ in seen])
+        another = billing.job_labels(
+            billing.parse_setting(
+                {
+                    "installId": "another-install",
+                    "jobProject": "job-project",
+                    "location": "US",
+                    "standardTable": {"table": self._BILLING_TABLE},
+                    "detailedTable": None,
+                    "maxBytesBilledPerQuery": 20 << 20,
+                    "maxBytesBilledPerDay": 100 << 20,
+                }
+            ),
+            "cost_by",
+        )
+        for case, labels in (("no labels", {}), ("another install's labels", another)):
+            with self.subTest(case=case):
+                seen, call = self._billing_bigquery(billing, setting, labels=labels)
+                outcome = runner.read_results(job_id, {}, call)
+                self.assertEqual(403, int(outcome.status))
+                self.assertEqual(billing.CODE_NOT_A_BROKER_JOB, outcome.code)
+                self.assertEqual(["job"], [kind for kind, _ in seen], f"{case}: a page was still read")
+        seen, call = self._billing_bigquery(billing, setting)
+        self.assertEqual(403, int(runner.read_results("job_made_elsewhere", {}, call).status))
+        self.assertEqual([], seen)
+
 
 # A Dockerfile `RUN` wrapped over several lines is one command; join it
 # before reading, or a flag on the second line is invisible.
 _CONTINUATION_RE = re.compile(r"\\\s*\n\s*")
+
 
 class C4ProvenanceOfExecutableContent(unittest.TestCase):
     """C4: skills, plugins, actions and images are pinned, signed and owned."""

@@ -607,8 +607,9 @@ const reservedCAMountPathFmt = "mount path %q is at, under or above " + agentv1a
 	", where the operator mounts the A2A bus CA bundle in the platform-agent container; a mount there collides with the bundle, replaces part of it, or hides it"
 
 // reservedCAMountPathKeptFmt is the warning an update gets for a mount under or
-// above the bus CA bundle's path that the stored object already carried.
-const reservedCAMountPathKeptFmt = "%s: mount path %q is under or above " + agentv1alpha1.A2ANATSCAMountPath +
+// above the bus CA bundle's path, or at it written another way, that the stored
+// object already carried.
+const reservedCAMountPathKeptFmt = "%s: mount path %q is at, under or above " + agentv1alpha1.A2ANATSCAMountPath +
 	", where the operator mounts the A2A bus CA bundle; it was admitted before such mounts were refused, so this update is admitted, " +
 	"but the operator leaves the mount out of the Pod (VolumesDropped names it). Remove it, or move it, to clear this warning"
 
@@ -623,21 +624,28 @@ const reservedCAMountPathKeptFmt = "%s: mount path %q is under or above " + agen
 //
 // One ratchet, for an update. A mount under or above the path rendered
 // beside the bundle before this was refused, so a stored object can carry one
-// that applied. An update that keeps a mount the stored object already had at
-// that path is admitted with a warning rather than refused, so a CR that
-// carried one is not frozen until its author finds it; the render drops it
-// either way. A mount at the path itself never ratchets: it gave a Deployment
-// the API server refused, so no stored object carries one that applied.
+// that applied. So can a mount at the path written another way than the
+// literal path (`/etc/a2a-nats-ca/`): the API server's duplicate check compares
+// the strings, so it admitted the pod, and the render lists the bundle's mount
+// after the user's, so on containerd, which keeps that order for mounts at one
+// cleaned path, the bundle was mounted over it and the bus kept working
+// (#8965). An update that keeps a mount the stored object already had at that
+// path is admitted with a warning rather than refused, so a CR that carried
+// one is not frozen until its author finds it; the render drops it either way.
+// Paths compare after path.Clean, so a kept mount written another way than the
+// stored one (`/etc` stored, `/etc/` in the update) still ratchets. Only the
+// literal path never ratchets, and a stored entry at it is not counted: it gave
+// a Deployment the API server refused, so it never applied.
 func validateReservedMountPaths(oldObj *agentv1alpha1.PlatformAgent, dep *agentv1alpha1.DeploymentSpec, depPath *field.Path) (field.ErrorList, admission.Warnings) {
 	stored := map[string]bool{}
 	if oldObj != nil && oldObj.Spec.Deployment != nil {
 		for _, m := range oldObj.Spec.Deployment.ExtraVolumeMounts {
-			if agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
+			if m.MountPath != agentv1alpha1.A2ANATSCAMountPath && agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
 				stored[path.Clean(m.MountPath)] = true
 			}
 		}
 		for _, st := range oldObj.Spec.Deployment.Storages {
-			if agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
+			if st.MountPath != agentv1alpha1.A2ANATSCAMountPath && agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
 				stored[path.Clean(st.MountPath)] = true
 			}
 		}
@@ -648,7 +656,7 @@ func validateReservedMountPaths(oldObj *agentv1alpha1.PlatformAgent, dep *agentv
 		if !agentv1alpha1.A2ANATSCAMountPathOverlaps(p) {
 			return
 		}
-		if !agentv1alpha1.IsA2ANATSCAMountPath(p) && stored[path.Clean(p)] {
+		if p != agentv1alpha1.A2ANATSCAMountPath && stored[path.Clean(p)] {
 			warnings = append(warnings, fmt.Sprintf(reservedCAMountPathKeptFmt, at.String(), p))
 			return
 		}

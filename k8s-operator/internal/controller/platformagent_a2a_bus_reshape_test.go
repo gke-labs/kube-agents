@@ -620,7 +620,11 @@ func TestTheProvisionScriptExitsTwoOnlyAtTheConsumerGate(t *testing.T) {
 // a reshape, so a new request starts one (#6598). Not when the Job failed
 // any other way (its backoff spent), when the failed Job is an older
 // render's, or when a stream the Job creates is missing from the bus (a
-// shell error can exit 2 too).
+// shell error can exit 2 too). On an install whose profile supervisor form
+// has latched, or whose readers are all on their templates so the filter
+// renders ahead of the latch, the reconcile names the Job with the relay's
+// third filter, so that Job is this render's and the five-token one is the
+// older render's (#8956).
 func TestAReshapeStartsOnABusRefusedOnlyForWidth(t *testing.T) {
 	narrow := a2aTasksMaxConsumers(a2aTestAgent()) - 20
 	allStreams := func(missing string) func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
@@ -640,19 +644,42 @@ func TestAReshapeStartsOnABusRefusedOnlyForWidth(t *testing.T) {
 		reason  string
 		jobName string // "" for this render's
 		missing string
+		latched bool // the profile supervisor form has latched
+		readers bool // every supervisor reader is on its template
+		jobForm bool // the Job carries the relay's third filter
 		starts  bool
 	}{
-		{"refused at the width gate", batchv1.JobReasonPodFailurePolicy, "", "", true},
-		{"backoff spent", batchv1.JobReasonBackoffLimitExceeded, "", "", false},
-		{"an older render's Job", batchv1.JobReasonPodFailurePolicy, "test-agent-a2a-provision-00000000", "", false},
-		{"a stream missing", batchv1.JobReasonPodFailurePolicy, "", "DIRECTORY", false},
+		{"refused at the width gate", batchv1.JobReasonPodFailurePolicy, "", "", false, false, false, true},
+		{"backoff spent", batchv1.JobReasonBackoffLimitExceeded, "", "", false, false, false, false},
+		{"an older render's Job", batchv1.JobReasonPodFailurePolicy, "test-agent-a2a-provision-00000000", "", false, false, false, false},
+		{"a stream missing", batchv1.JobReasonPodFailurePolicy, "", "DIRECTORY", false, false, false, false},
+		{"refused at the width gate, form latched", batchv1.JobReasonPodFailurePolicy, "", "", true, false, true, true},
+		{"the five-token Job, form latched", batchv1.JobReasonPodFailurePolicy, "", "", true, false, false, false},
+		{"refused at the width gate, filter ahead of the latch", batchv1.JobReasonPodFailurePolicy, "", "", false, true, true, true},
+		{"the five-token Job, filter ahead of the latch", batchv1.JobReasonPodFailurePolicy, "", "", false, true, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			m := reshapeTrigger(t, narrow)
 			m.r.busStreamState = allStreams(c.missing)
 			meta.RemoveStatusCondition(&m.agent.Status.Conditions, busProvisionedConditionType)
 			m.agent.Status.BusMigration = &agentv1alpha1.BusMigrationStatus{Leg: string(busMigrationReshape), RunID: "3" + busReshapeRunSuffix("first"), Phase: string(busMigrationFailed), FailedIn: string(busMigrationHashing), GivenUp: true}
-			job := buildA2AProvisionJob(m.agent)
+			if c.readers {
+				for _, rd := range a2aProfileSupervisorReaders(m.agent) {
+					dep := readerDeployment(m.agent, rd, true)
+					status := dep.Status
+					if err := m.cl.Create(context.Background(), dep); err != nil {
+						t.Fatal(err)
+					}
+					dep.Status = status
+					if err := m.cl.Status().Update(context.Background(), dep); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if c.latched {
+				meta.SetStatusCondition(&m.agent.Status.Conditions, metav1.Condition{Type: a2aProfileSupervisorFormCondition, Status: metav1.ConditionTrue, Reason: "Latched"})
+			}
+			job := a2aProvisionJobForm(m.agent, c.jobForm)
 			if c.jobName != "" {
 				job.Name = c.jobName
 			}

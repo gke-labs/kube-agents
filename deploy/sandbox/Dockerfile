@@ -861,6 +861,10 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          comparison helper (VM families, GKE tiers, Standard
 #                          vs. Autopilot) for gke-cost-analysis,
 #                          gke-cost-optimization and gke-rightsizing-checks (#5735)
+#   billing_export_queries.py  billed spend from the install's Cloud Billing
+#                          export, by named query through the broker; says
+#                          whether the install set it (gke-cost-analysis,
+#                          gke-cost-optimization)
 #
 # agents/platform/scripts/test_sandbox_delivery.py holds this list to the agents'
 # instructions: a skill that starts calling a shared script the sandbox does not
@@ -915,6 +919,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/machine_family_preflight.py \
      agents/platform/scripts/runbook_lookup.py \
      agents/platform/scripts/cloud_billing_pricing.py \
+     agents/platform/scripts/billing_export_queries.py \
      /opt/defaults/scripts/
 # automation_rules.py reads the kinds of fix from the fix-recipe registry, a
 # package with one directory per kind, so it is its own COPY: a directory in the
@@ -926,10 +931,11 @@ COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/eo
 
 # Three things, in one layer.
 #
-# The tests come out. The agent image ships them because its copy of the tree is
-# also what CI and a developer shell read; nothing here runs them, and
-# test_audit_report.py alone is 354 KB. Stripping tests and __pycache__ takes the
-# staged skills tree from 2.3 MB to 0.9 MB.
+# The tests stay out. The root .dockerignore now keeps the tests under agents/
+# out of the build context, so the COPYs above bring none and no layer holds
+# one; nothing here runs them, and test_audit_report.py alone is 354 KB. The
+# two deletes below remain for a test that arrives another way, and for
+# __pycache__.
 #
 # Then the shebang guard. Four scripts in this set used to start
 # `#!/opt/hermes/.venv/bin/python3` — a path that exists in the agent image and not

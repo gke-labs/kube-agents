@@ -274,7 +274,7 @@ alone (the event watcher and drift detector, whose fleet and Pub/Sub calls go th
 broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A gateway's
 audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
-for that receiver, which reaches one route by one method) as a bearer header, and the
+for that receiver, which reaches two routes, both by POST) as a bearer header, and the
 runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`, or, for the profile audience, against the profile identity map's keys.
 That list names the gateway's ServiceAccount and the sandbox's, the A2A gateway's on every
 install (bound to the `kubeagents-credential-proxy-a2a-reports` and `-a2a-chat` audiences), the Teams inbound receiver's while it runs (bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`), and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), the session pods' (bound to the audience `kubeagents-credential-proxy-session`; see
@@ -1244,7 +1244,9 @@ unchanged under a response cap and a deadline (a route with a projection, the GK
 cluster list and get, returns its 2xx body cut down to the fields it names). One read is a
 `POST`, Logging `entries:list`: its JSON body is read under a size cap, held to the
 table's body check (one `projects/<project>`, no other resource), and forwarded as the
-runtime's own serialisation. The shell role alone may call it;
+runtime's own serialisation. Two BigQuery entries are not forwarded: on an install that
+sets `billingExport` the runtime builds and runs a named query over the billing export
+itself ([`designs/billing-export-queries.md`](designs/billing-export-queries.md)). The shell role alone may call the relay;
 token-issuing hosts are refused before the table, redirects are not followed, and
 a refusal is a 403 naming a `gcp.api.*` rule. Widening the table is a pull request.
 [`designs/gcp-api-relay.md`](designs/gcp-api-relay.md) is canonical.

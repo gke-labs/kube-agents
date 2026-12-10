@@ -923,7 +923,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   configured via `allowedUsers` (or `allowAllUsers: true`). Supports Microsoft
   Adaptive Cards v1.5 with markdown fallback. `inbound.enabled: true` (with
   `tenantId`) runs the receiver that accepts the messages Microsoft delivers for
-  the bot; expose its Service with your own Ingress. Custom refs can likewise be
+  the bot; expose its Service with your own Ingress, or set
+  `inbound.delivery: socket` (a preview) to need none. Custom refs can likewise be
   preserved across `upgrade.sh` upgrades via `TF_VAR_extra_helm_values`.
 - **Git forges and repositories** — `platformAgent.integration.forges` lists
   the forges the agent talks to (`name`, `provider`, optional `host`,
@@ -1994,7 +1995,8 @@ helm uninstall kube-agents -n kubeagents-system
   above a threshold that leaves room for an install's own values. This README
   and `examples/` are left out of the packaged chart (`.helmignore`) for the
   same reason, so `helm show readme` on the published chart prints nothing;
-  read them here.
+  read them here. The developer notes for `templates/_helpers.tpl` are kept out of the
+  package the same way, in [docs/helpers.md](docs/helpers.md), one section per define.
 
 - **Admission webhooks are off by default** (`operator.webhooks.enabled=false`)
   and the chart renders the full wiring when you turn them on: the webhook

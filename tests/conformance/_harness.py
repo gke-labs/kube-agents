@@ -536,7 +536,8 @@ SOURCES: dict[str, Source] = {
     "a2a_dispatch_admission": Source(
         "a2a/dispatch/admission.go",
         ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild",
-         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget("),
+         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget(",
+         "func credentialChildScript(", "func (d *Dispatcher) withChildScript("),
     ),
     # The capability verifier's profile.run answer and the scope kinds it
     # reads: under a project's grant, that project's own scope alone (#6667);
@@ -560,6 +561,12 @@ SOURCES: dict[str, Source] = {
     "a2a_capability_entry": Source(
         "a2a/capability/entry.go",
         ("func (s Scope) IsProject() bool", "func (s Scope) HasNamespace() bool", "func (s Scope) Contains("),
+    ),
+    # The dispatcher's holding and credential mint: a task's child script is
+    # the admitted one, and reaches a credential-proxy token only on a Job.
+    "a2a_dispatch_dispatcher": Source(
+        "a2a/dispatch/dispatcher.go",
+        ("func (d *Dispatcher) taskCredentials(", "proxy.ChildScript = h.childScript"),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate

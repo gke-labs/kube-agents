@@ -87,6 +87,7 @@ func (r *PlatformAgentReconciler) busWalkProgressOf(agent *agentv1alpha1.Platfor
 func (r *PlatformAgentReconciler) forgetA2ABusWalk(agent *agentv1alpha1.PlatformAgent) {
 	r.busWalkProgress.Delete(agent.UID)
 	r.busServersSeen.Delete(agent.UID)
+	r.busServersSettled.Delete(agent.UID)
 	prefix := string(agent.UID) + "/"
 	r.busWalkMigrationNoted.Range(func(k, _ any) bool {
 		if key, ok := k.(string); ok && strings.HasPrefix(key, prefix) {
