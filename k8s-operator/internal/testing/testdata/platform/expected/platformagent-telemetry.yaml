@@ -1138,6 +1138,16 @@ spec:
       ports:
         - port: 8444
           protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kubeagents-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kube-agents-operator
+      ports:
+        - port: 8444
+          protocol: TCP
   podSelector:
     matchLabels:
       app: platformagent-kube-proxy

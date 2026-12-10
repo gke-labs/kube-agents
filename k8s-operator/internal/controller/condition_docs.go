@@ -74,6 +74,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "Whether the dispatcher runs profile tasks as Jobs: unattended ones, and permit-carrying ones at any tier. `Reason: InPlace` (`True`), `PolicyMissing`, `NamespaceNotSelected`, `NamespaceNotReady`, `ForeignJobTemplate`, or `GrantFailed`; [What `DispatcherJobMode` reports](#what-dispatcherjobmode-reports) has each.",
 	},
 	{
+		Type:    proxyProfileMapLoadedCondition,
+		Written: "While at least one AgentProfile is bound (the profile identity map names a ServiceAccount), from each pass that reads the profile configuration; removed when none is",
+		Meaning: "Whether every credential-proxy and exec-tier replica, and every kube-proxy replica where it runs the task credential gate, has loaded the profile identity map the operator last wrote. `True` with `Reason: AllReplicas` (each replica reports the map), or `RolloutFallback` (for a proxy that can't confirm, its rollout onto the map decided instead; the message says why). `False` with `ReplicaPending` (a replica, named, reports another map, isn't running yet, or can't be read, within three minutes of the write) or `ReplicaNotConfirmed` (the named proxy fell back to its rollout, because the three minutes passed, a replica reports no gauge, or the write time is unknown, and the rollout hasn't finished; with a Warning event). A newly bound profile is not dispatched, and its card not published, until this has held for its identities; a profile already serving keeps serving. While a binding still rolls both proxies, a roll longer than three minutes reads `ReplicaNotConfirmed` until it finishes.",
+	},
+	{
 		Type:    sessionHarnessCondition,
 		Written: "While spec.harness.sessionWorker.type names a harness this operator doesn't render",
 		Meaning: "`status: False`, `Reason: SessionHarnessNotSupported`, with a Warning event: the CRD admitted a session harness this operator doesn't know (after a rollback, for example), so the operator doesn't pass it to the gateway and session pods run the default harness, `core-agent`. Removed once the value is supported or unset.",

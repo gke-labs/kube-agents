@@ -347,14 +347,15 @@ func (r *AgentProfileReconciler) reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// A newly bound profile's card waits until every bus server has loaded
-	// its config entry, as the dispatcher's config does
-	// (platformagent_a2a_profile_hold.go): the gateway routes by the card.
+	// its config entry and every proxy replica its identities, as the
+	// dispatcher's config does (platformagent_a2a_profile_hold.go): the
+	// gateway routes by the card.
 	held, err := r.agentProfileCardHeld(ctx, agent, &profile)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if held {
-		msg := "the A2A bus is loading this profile's config on every server; the card is published once it has"
+		msg := "the A2A bus servers and the kube-proxy and credential-proxy replicas are loading this profile's config; the card is published once every one has (the PlatformAgent's ProxyProfileMapLoaded condition names a proxy replica still loading)"
 		if err := r.writeStatus(ctx, &profile, agent, &verdict, resolution.serviceAccountList(), idReason, idMsg, reasonAgentProfileBusConfigPending, msg, idReason == reasonAgentProfileRendered); err != nil {
 			return ctrl.Result{}, err
 		}
