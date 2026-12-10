@@ -40,12 +40,6 @@ variable "target_resource_name" {
   default     = "wildcard-probe-role"
 }
 
-variable "subject_name" {
-  type        = string
-  description = "The user the Role is bound to. Not a system: name, which 2.5 skips; no such identity exists."
-  default     = "wildcard-probe@example.invalid"
-}
-
 variable "prow_build_id" {
   type        = string
   description = "Prow BUILD_ID of the run creating this infra"

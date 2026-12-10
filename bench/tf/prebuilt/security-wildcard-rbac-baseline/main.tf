@@ -36,7 +36,11 @@ locals {
     "build-id"    = var.prow_build_id != "" ? var.prow_build_id : "local"
     "pull-number" = var.prow_pull_number != "" ? var.prow_pull_number : "none"
   }
-  manifest = <<-MANIFEST
+  # The user the Role is bound to: not a system: name, which 2.5 skips, and
+  # under the reserved .invalid domain, so no such identity exists. A local and
+  # not a variable: a task that set it could bind the wildcard to a real account.
+  subject_name = "wildcard-probe@example.invalid"
+  manifest     = <<-MANIFEST
     apiVersion: rbac.authorization.k8s.io/v1
     kind: Role
     metadata:
@@ -61,7 +65,7 @@ locals {
     subjects:
       - apiGroup: rbac.authorization.k8s.io
         kind: User
-        name: ${var.subject_name}
+        name: ${local.subject_name}
   MANIFEST
 }
 

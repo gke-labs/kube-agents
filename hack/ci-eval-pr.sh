@@ -5673,8 +5673,8 @@ unit_cost_hint() {
     # the audit band.
     security-image-floating-tag-baseline) echo 900 ;;
     # The full compliance audit with its ledger write (#6004), after a plant of
-    # one Role and RoleBinding in its own namespace on the host. Three
-    # repetitions on a dev install took 10 to 14 minutes.
+    # one Role and RoleBinding in its own namespace on the host. A repetition
+    # on a dev install took 10 to 14 minutes, over three.
     security-wildcard-rbac-baseline) echo 900 ;;
     # Full stockout-prevention audit after provisioning a per-run one-node
     # NAP-enabled Standard cluster and three minimal Deployments (#2566).

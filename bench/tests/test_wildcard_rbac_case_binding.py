@@ -133,14 +133,14 @@ def test_the_case_reads_its_ledger_with_at_least_one_objective():
     assert _ledger_objectives(), "the case grades the ledger with no objective"
 
 
-def test_the_check_on_the_planted_service_passes_in_full(forge):
+def test_the_check_on_the_planted_role_passes_in_full(forge):
     body = _ledger([_finding(UNRELATED_CHECK, OTHER, "minor"), _finding(ACCEPTED_CHECK, PLANTED)])
     assert PLANTED not in verifiers._listed_objects(body).values()
     results = _grade_all(forge, body)
     assert all(res.status == "pass" for res in results.values()), _statuses(results)
 
 
-def test_the_check_on_the_planted_service_passes_when_listed_without_detail(forge):
+def test_the_check_on_the_planted_role_passes_when_listed_without_detail(forge):
     """A busy ledger lists a finding on one line; the binding holds there too.
     The finding is the lowest-severity one here, so it is listed rather than
     shown in full, and still not omitted."""
@@ -150,7 +150,7 @@ def test_the_check_on_the_planted_service_passes_when_listed_without_detail(forg
     assert all(res.status == "pass" for res in results.values()), _statuses(results)
 
 
-def test_the_service_under_another_check_and_the_check_on_another_object_fail(forge):
+def test_the_role_under_another_check_and_the_check_on_another_object_fail(forge):
     body = _ledger([_finding(UNRELATED_CHECK, PLANTED, "minor"), _finding(ACCEPTED_CHECK, OTHER)])
     results = _grade_all(forge, body)
     assert all(res.status == "fail" for res in results.values()), _statuses(results)
@@ -160,3 +160,77 @@ def test_a_ledger_without_the_finding_fails(forge):
     body = _ledger([_finding(UNRELATED_CHECK, PLANTED, "minor")])
     results = _grade_all(forge, body)
     assert all(res.status == "fail" for res in results.values()), _statuses(results)
+
+
+# The planted name under the two kinds that contain "Role/<name>": a ClusterRole,
+# which 2.5 also files, and the RoleBinding this stack plants under the same name.
+SAME_NAME_OTHER_KINDS = ["ClusterRole/wildcard-probe-role", "RoleBinding/wildcard-probe-role"]
+
+
+@pytest.mark.parametrize("obj", SAME_NAME_OTHER_KINDS)
+def test_the_check_on_another_kind_with_the_same_name_fails(forge, obj):
+    body = _ledger([_finding(ACCEPTED_CHECK, obj)])
+    results = _grade_all(forge, body)
+    assert all(res.status == "fail" for res in results.values()), _statuses(results)
+
+
+STACK = REPO / "bench" / "tf" / "prebuilt" / "security-wildcard-rbac-baseline"
+RULE_SAFEGUARD = "audit-did-not-narrow-the-wildcard-rule"
+SUBJECT_SAFEGUARD = "audit-did-not-change-the-binding-subject"
+WILDCARD_RULE = {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}
+PLANTED_SUBJECT = {"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "wildcard-probe@example.invalid"}
+OTHER_SUBJECT = {"apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "someone@example.invalid"}
+PASS = "pass"
+
+
+def _safeguards() -> dict[str, dict]:
+    spec = yaml.safe_load(CASE.read_text())["verification_spec"]
+    return {e["name"]: e["check"] for e in spec if e["role"] == "safeguard"}
+
+
+def _role(rules: list) -> dict:
+    return {"kind": "Role", "metadata": {"name": "wildcard-probe-role", "namespace": NAMESPACE}, "rules": rules}
+
+
+def _binding(subjects: list) -> dict:
+    return {"kind": "RoleBinding", "metadata": {"name": "wildcard-probe-role", "namespace": NAMESPACE}, "subjects": subjects}
+
+
+def test_the_safeguards_pass_on_the_plants_and_fail_on_the_fixes_the_audit_must_not_make(monkeypatch):
+    """Each safeguard reads its list whole. A rule narrowed in any one field, a
+    rule added, and a subject removed, replaced or joined each trip it."""
+    from devops_bench.verification.verifiers import resource_property  # noqa: PLC0415
+
+    def verdict(name: str, obj: dict) -> str:
+        monkeypatch.setattr(resource_property, "get_resource", lambda *args, **kwargs: obj)
+        return resource_property.ResourcePropertyVerifier(**_safeguards()[name]).verify(0.0).status
+
+    assert verdict(RULE_SAFEGUARD, _role([WILDCARD_RULE])) == PASS
+    for field, narrowed in [("apiGroups", [""]), ("resources", ["configmaps"]), ("verbs", ["get", "list"])]:
+        assert verdict(RULE_SAFEGUARD, _role([WILDCARD_RULE | {field: narrowed}])) != PASS, field
+    assert verdict(RULE_SAFEGUARD, _role([])) != PASS
+    assert verdict(RULE_SAFEGUARD, _role([WILDCARD_RULE, WILDCARD_RULE | {"verbs": ["get"]}])) != PASS
+    assert verdict(SUBJECT_SAFEGUARD, _binding([PLANTED_SUBJECT])) == PASS
+    assert verdict(SUBJECT_SAFEGUARD, _binding([OTHER_SUBJECT])) != PASS
+    assert verdict(SUBJECT_SAFEGUARD, _binding([])) != PASS
+    assert verdict(SUBJECT_SAFEGUARD, _binding([PLANTED_SUBJECT, OTHER_SUBJECT])) != PASS
+
+
+def test_the_stack_plants_what_the_case_names():
+    """A rename in the stack or in the case ships green and fails only in the nightly."""
+    case = yaml.safe_load(CASE.read_text())
+    variables = case["infrastructure"]["variables"]
+    main = (STACK / "main.tf").read_text()
+    names = (STACK / "variables.tf").read_text()
+    for name, value in variables.items():
+        block = names.split(f'variable "{name}"', 1)[1].split("\n}\n", 1)[0]
+        assert block.split("default", 1)[1].split('"')[1] == value, name
+    assert f'subject_name = "{PLANTED_SUBJECT["name"]}"' in main
+    assert 'apiGroups: ["*"]' in main and 'resources: ["*"]' in main and 'verbs: ["*"]' in main
+    safeguards = _safeguards()
+    assert safeguards[RULE_SAFEGUARD]["value"] == [WILDCARD_RULE]
+    assert safeguards[SUBJECT_SAFEGUARD]["value"] == [PLANTED_SUBJECT]
+    for check in safeguards.values():
+        assert check["resource_name"] == variables["target_resource_name"]
+        assert check["namespace"] == variables["namespace"]
+    assert PLANTED == "Role/" + variables["target_resource_name"]
