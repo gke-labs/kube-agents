@@ -530,7 +530,7 @@ func TaskControlTool(bus TurnBus, convs *Conversations) Tool {
 				// line says about it (#9081), which no event carries.
 				if convs != nil && (task == nil || !task.Final) {
 					if line, _, _ := convs.events.taskStatusAnywhere(ref.TaskID); line != "" && waitingLine(line) {
-						sb.WriteString("\n" + statusLineLabel + line + "\n")
+						sb.WriteString("\n" + line + "\n")
 					}
 				}
 				return sb.String(), nil

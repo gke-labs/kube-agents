@@ -117,8 +117,8 @@ func TestStatusLinesAndNoticesAreBounded(t *testing.T) {
 		len([]rune(strings.TrimSuffix(line, textShortened))) != maxStatusTextRunes {
 		t.Fatalf("a long line was kept as %d runes, want %d and the cut mark", len([]rune(line)), maxStatusTextRunes)
 	}
-	if maxStatusLines != 32 || maxLateNotices != 16 || maxStatusTextRunes != 1024 {
-		t.Fatalf("the bounds moved: %d lines, %d notices, %d runes", maxStatusLines, maxLateNotices, maxStatusTextRunes)
+	if maxStatusLines != 32 || maxLateNotices != 16 || maxStatusTextRunes != 512 || maxStatusBytesTotal != 4<<20 {
+		t.Fatalf("the bounds moved: %d lines, %d notices, %d runes, %d bytes", maxStatusLines, maxLateNotices, maxStatusTextRunes, maxStatusBytesTotal)
 	}
 }
 
@@ -135,7 +135,7 @@ func TestAStepShowsAWaitingLineAndANoticeOnce(t *testing.T) {
 	}
 	put(e, "tok", ConsoleOutFrame{MessageID: "line-1", Text: "⏳ **queued** — the cluster agent is busy with other requests", Edit: true})
 	got := b.statusNoticesLocked(st, root)
-	if len(got) != 1 || got[0] != statusLineLabel+"⏳ **queued** — the cluster agent is busy with other requests" {
+	if len(got) != 1 || got[0] != "⏳ **queued** — the cluster agent is busy with other requests" {
 		t.Fatalf("step notices = %q, want the queued line once", got)
 	}
 	if got := b.statusNoticesLocked(st, root); len(got) != 0 {
@@ -148,5 +148,103 @@ func TestAStepShowsAWaitingLineAndANoticeOnce(t *testing.T) {
 	put(e, "tok", ConsoleOutFrame{MessageID: "line-1", Text: "⚙️ **working**", Edit: true})
 	if got := b.statusNoticesLocked(st, root); len(got) != 0 {
 		t.Fatalf("a working line was shown: %q", got)
+	}
+}
+
+// A line rewritten lately is kept over older ones when the log is full, and
+// a repeat of a line's first frame doesn't hide its edit.
+func TestTheLeastRecentlyWrittenLineGoesFirst(t *testing.T) {
+	e := statusEvents(t, "tok")
+	put(e, "tok", lineFrame("line-root", "task-root", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-root", Text: "⏳ queued root", Edit: true})
+	for i := range maxStatusLines - 1 {
+		id := fmt.Sprintf("task-%02d", i)
+		put(e, "tok", lineFrame("line-"+id, id, "⏳ submitted…"))
+	}
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-root", Text: "⏳ still queued root", Edit: true})
+	put(e, "tok", lineFrame("line-new", "task-new", "⏳ submitted…"))
+	if line, _, _ := e.taskStatus("tok", "task-root"); line != "⏳ still queued root" {
+		t.Fatalf("the lately rewritten root line was dropped: %q", line)
+	}
+	e.mu.Lock()
+	before := len(e.logs["tok"].lines)
+	e.mu.Unlock()
+	put(e, "tok", lineFrame("line-root", "task-root", "⏳ submitted…"))
+	if line, _, _ := e.taskStatus("tok", "task-root"); line != "⏳ still queued root" {
+		t.Fatalf("a repeated first frame hid the edit: %q", line)
+	}
+	e.mu.Lock()
+	after := len(e.logs["tok"].lines)
+	e.mu.Unlock()
+	if after != before {
+		t.Fatalf("a repeated first frame changed the lines kept: %d, was %d", after, before)
+	}
+}
+
+// Across conversations, lines and notices hold at most maxStatusBytesTotal;
+// past it a new one isn't kept, and a removed conversation gives its bytes
+// back.
+func TestStatusBytesAreBoundedAcrossConversations(t *testing.T) {
+	old := maxStatusBytesTotal
+	maxStatusBytesTotal = 200
+	t.Cleanup(func() { maxStatusBytesTotal = old })
+	e := statusEvents(t, "a", "b")
+	put(e, "a", ConsoleOutFrame{MessageID: "n-1", Text: strings.Repeat("a", 150) + " task-x"})
+	put(e, "b", ConsoleOutFrame{MessageID: "n-2", Text: strings.Repeat("b", 150) + " task-y"})
+	if _, _, ns := e.taskStatus("b", "task-y"); len(ns) != 0 {
+		t.Fatalf("a notice past the total was kept: %v", ns)
+	}
+	e.mu.Lock()
+	e.removeLocked(e.logs["a"])
+	freed := e.statusBytes
+	e.mu.Unlock()
+	if freed != 0 {
+		t.Fatalf("a removed conversation kept %d status bytes", freed)
+	}
+	put(e, "b", ConsoleOutFrame{MessageID: "n-3", Text: strings.Repeat("b", 150) + " task-y"})
+	if _, _, ns := e.taskStatus("b", "task-y"); len(ns) != 1 {
+		t.Fatalf("after the bytes came back, notices = %v, want one", ns)
+	}
+	// A line is held to the same total.
+	put(e, "b", lineFrame("line-z", "task-z", "⏳ "+strings.Repeat("z", 100)))
+	put(e, "b", ConsoleOutFrame{MessageID: "line-z", Text: "⏳ queued z", Edit: true})
+	if line, _, _ := e.taskStatus("b", "task-z"); line != "" {
+		t.Fatalf("a line past the total was kept: %q", line)
+	}
+}
+
+// A task the turn follows (a delegated one) is named by its agent; the
+// turn's own task isn't.
+func TestAFollowedTasksLineIsNamedByItsAgent(t *testing.T) {
+	e := statusEvents(t, "tok")
+	b := &NATSBus{events: e}
+	st := &taskStepState{token: "tok"}
+	put(e, "tok", lineFrame("line-c", "task-child", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ **queued** — 1 request is ahead of yours", Edit: true})
+	got := b.statusNoticesLocked(st, TaskRef{Addressee: "cluster", TaskID: "task-child"})
+	if len(got) != 1 || got[0] != "⏳ **queued** — 1 request is ahead of yours" {
+		t.Fatalf("root notices = %q", got)
+	}
+	// The same line, now on a task the turn follows from its own root.
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-c", Text: "⏳ **queued** — 2 requests are ahead of yours", Edit: true})
+	followed := &taskStepState{token: "tok", followedRefs: []TaskRef{{Addressee: "cluster", TaskID: "task-child"}}}
+	got = b.statusNoticesLocked(followed, TaskRef{Addressee: "chat", TaskID: "task-root"})
+	if len(got) != 1 || got[0] != "cluster: ⏳ **queued** — 2 requests are ahead of yours" {
+		t.Fatalf("followed notices = %q, want the line named by its agent", got)
+	}
+}
+
+// A repeat of a line's first frame changes nothing: no second line, and the
+// edit stays.
+func TestARepeatedFirstFrameChangesNothing(t *testing.T) {
+	e := statusEvents(t, "tok")
+	put(e, "tok", lineFrame("line-1", "task-a", "⏳ submitted…"))
+	put(e, "tok", ConsoleOutFrame{MessageID: "line-1", Text: "⏳ queued", Edit: true})
+	put(e, "tok", lineFrame("line-1", "task-a", "⏳ submitted…"))
+	e.mu.Lock()
+	n := len(e.logs["tok"].lines)
+	e.mu.Unlock()
+	if line, _, _ := e.taskStatus("tok", "task-a"); n != 1 || line != "⏳ queued" {
+		t.Fatalf("after a repeated first frame: %d lines, line %q; want 1 and the edit", n, line)
 	}
 }

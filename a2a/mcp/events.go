@@ -136,6 +136,8 @@ type Events struct {
 	// statusSeq orders status-line writes and plain notices across every
 	// log, apart from cursor, which counts the page's frames alone.
 	statusSeq uint64
+	// statusBytes is what every log's lines and notices hold together.
+	statusBytes int
 }
 
 // eventLog is one conversation's listener and buffer. frames is in arrival
@@ -170,16 +172,22 @@ type eventLog struct {
 	// read by task (taskStatus), and go with the log.
 	lines   []statusLine
 	notices []lateNotice
+	// statusBytes is what lines and notices hold (statusSize).
+	statusBytes int
 }
 
 // The bounds on what a conversation keeps of its status lines and notices
 // (#9081): a line or notice past maxStatusTextRunes is cut, and past the
-// count the oldest goes.
+// count the least recently written goes. Across every conversation they
+// hold at most maxStatusBytesTotal; past it a new one isn't kept.
 const (
 	maxStatusLines     = 32
 	maxLateNotices     = 16
-	maxStatusTextRunes = 1024
+	maxStatusTextRunes = 512
 )
+
+// maxStatusBytesTotal is a var so a test can lower it.
+var maxStatusBytesTotal = 4 << 20
 
 // statusLine is one task's status line in a conversation: the gateway's
 // profile-task line, learned from its first frame (a notice naming the task
@@ -188,9 +196,9 @@ const (
 // edited is a line an edit has rewritten since; seq orders writes across the
 // log (Events.statusSeq).
 type statusLine struct {
-	messageID, taskID, text string
-	edited                  bool
-	seq                     uint64
+	messageID, taskID, addressee, text string
+	edited                             bool
+	seq                                uint64
 }
 
 // lateNotice is one plain notice heard on the conversation, with its seq.
@@ -399,6 +407,7 @@ func (e *Events) sweepLocked() ([]lib.Subscription, error) {
 func (e *Events) removeLocked(l *eventLog) []lib.Subscription {
 	delete(e.logs, l.token)
 	e.bytes -= l.bytes
+	e.statusBytes -= l.statusBytes
 	// A poll waiting on this log wakes and reads afresh, rather than waiting
 	// out its wait on a log no longer listened to.
 	close(l.changed)
@@ -442,43 +451,73 @@ func (e *Events) receive(l *eventLog, data []byte) {
 // its first frame: a notice naming a task and its addressee, as the
 // gateway's console adapter posts a profile task's line. After that, an edit
 // of that message id rewrites it. An edit of a message id no line was
-// learned from is ignored, so no other frame can write a task's line. Any
-// other plain notice is kept as heard, for a reader that asks by task id
-// (taskStatus).
+// learned from is ignored, so no other frame can write a task's line, and a
+// repeat of a line's first frame changes nothing. Any other plain notice is
+// kept as heard, for a reader that asks by task id (taskStatus).
 func (e *Events) noteNoticeLocked(l *eventLog, f ConsoleOutFrame) {
 	text := capRunes(strings.ToValidUTF8(f.Text, "\uFFFD"), maxStatusTextRunes)
 	if f.MessageID == "" || len(f.MessageID) > maxEventIDBytes || !utf8.ValidString(f.MessageID) {
 		return
 	}
-	if f.Edit {
-		for i := range l.lines {
-			if l.lines[i].messageID == f.MessageID {
-				e.statusSeq++
-				l.lines[i].text, l.lines[i].edited, l.lines[i].seq = text, true, e.statusSeq
-				return
-			}
-		}
-		return
-	}
-	if lib.ValidSubjectToken(f.TaskID) && lib.ValidSubjectToken(f.Addressee) {
+	at := slices.IndexFunc(l.lines, func(sl statusLine) bool { return sl.messageID == f.MessageID })
+	switch {
+	case f.Edit && at >= 0:
+		// Rewritten, and moved last: the least recently written line is the
+		// one a full log drops.
+		sl := l.lines[at]
+		e.dropLineLocked(l, at)
 		e.statusSeq++
-		for i := range l.lines {
-			if l.lines[i].messageID == f.MessageID {
-				l.lines[i] = statusLine{messageID: f.MessageID, taskID: f.TaskID, text: text, seq: e.statusSeq}
-				return
-			}
+		sl.text, sl.edited, sl.seq = text, true, e.statusSeq
+		e.keepLineLocked(l, sl)
+	case f.Edit, at >= 0:
+	case lib.ValidSubjectToken(f.TaskID) && lib.ValidSubjectToken(f.Addressee):
+		e.statusSeq++
+		e.keepLineLocked(l, statusLine{messageID: f.MessageID, taskID: f.TaskID, addressee: f.Addressee, text: text, seq: e.statusSeq})
+	default:
+		n := lateNotice{text: text}
+		if e.statusBytes+len(n.text) > maxStatusBytesTotal {
+			return
 		}
-		l.lines = append(l.lines, statusLine{messageID: f.MessageID, taskID: f.TaskID, text: text, seq: e.statusSeq})
-		if len(l.lines) > maxStatusLines {
-			l.lines = slices.Delete(l.lines, 0, len(l.lines)-maxStatusLines)
+		e.statusSeq++
+		n.seq = e.statusSeq
+		l.notices = append(l.notices, n)
+		l.statusBytes += len(n.text)
+		e.statusBytes += len(n.text)
+		for len(l.notices) > maxLateNotices {
+			l.statusBytes -= len(l.notices[0].text)
+			e.statusBytes -= len(l.notices[0].text)
+			l.notices = slices.Delete(l.notices, 0, 1)
 		}
+	}
+}
+
+// keepLineLocked appends sl to l's lines, within the bounds: past
+// maxStatusLines the least recently written goes, and past
+// maxStatusBytesTotal sl isn't kept.
+func (e *Events) keepLineLocked(l *eventLog, sl statusLine) {
+	size := statusSize(sl)
+	if e.statusBytes+size > maxStatusBytesTotal {
 		return
 	}
-	e.statusSeq++
-	l.notices = append(l.notices, lateNotice{text: text, seq: e.statusSeq})
-	if len(l.notices) > maxLateNotices {
-		l.notices = slices.Delete(l.notices, 0, len(l.notices)-maxLateNotices)
+	l.lines = append(l.lines, sl)
+	l.statusBytes += size
+	e.statusBytes += size
+	for len(l.lines) > maxStatusLines {
+		e.dropLineLocked(l, 0)
 	}
+}
+
+// dropLineLocked removes l's line at i.
+func (e *Events) dropLineLocked(l *eventLog, i int) {
+	size := statusSize(l.lines[i])
+	l.statusBytes -= size
+	e.statusBytes -= size
+	l.lines = slices.Delete(l.lines, i, i+1)
+}
+
+// statusSize is what a status line holds.
+func statusSize(sl statusLine) int {
+	return len(sl.messageID) + len(sl.taskID) + len(sl.addressee) + len(sl.text)
 }
 
 // taskStatusAnywhere is taskStatus from whichever log holds taskID's status

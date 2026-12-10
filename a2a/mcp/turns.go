@@ -2047,8 +2047,9 @@ func (b *NATSBus) WaitForTurn(ctx context.Context, w *turnWatch, root TaskRef, w
 // statusNoticesLocked is what the gateway has written about the turn's
 // tasks (its root and the tasks it follows) since the last step showed it
 // (#9081): each task's status line, as an edit last rewrote it, when it
-// says the task is waiting or didn't start, and each plain notice that
-// names the task. The gateway shows those as edits of the line, and posts
+// opens as the gateway's waiting and warning lines do (waitingLine), shown
+// in the gateway's own words (a followed task's prefixed with its agent),
+// and each plain notice that names the task. The gateway shows those as edits of the line, and posts
 // some well after the turn was sent, so the send-time notices never carry
 // them. A line that says working or done repeats what the steps report and
 // is left out. Each is shown once; the caller holds st.mu.
@@ -2071,7 +2072,13 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 		shown := st.statusSeen[ref.TaskID]
 		newest := shown
 		if line != "" && lineSeq > shown && waitingLine(line) {
-			out = append(out, statusLineLabel+line)
+			// The turn's own task speaks for itself; a task it follows
+			// (a delegated one) is named by its agent, since the line's
+			// words may not say which request it is.
+			if ref.TaskID != root.TaskID && ref.Addressee != "" {
+				line = ref.Addressee + ": " + line
+			}
+			out = append(out, line)
 		}
 		newest = max(newest, lineSeq)
 		for _, n := range notices {
@@ -2085,14 +2092,12 @@ func (b *NATSBus) statusNoticesLocked(st *taskStepState, root TaskRef) []string 
 	return out
 }
 
-// statusLineLabel opens a status line shown as a step's notice: the line's
-// text follows as the gateway wrote it.
-const statusLineLabel = "Status line: "
-
-// waitingLine reports whether a status line says its task is waiting or
-// didn't start: the gateway's queue notices open with "⏳" (queued, the
-// dispatcher's hold, waiting) and the grace closes such a line with "⚠️"
-// (spec-chatops-gateway.md, the at-limit notice and the grace rule).
+// waitingLine reports whether a status line is one the steps don't already
+// say: the gateway's queue notices open with "⏳" (queued, the dispatcher's
+// hold, waiting) and the grace closes such a line with "⚠️", as the
+// gateway's other warnings on a line open (spec-chatops-gateway.md, the
+// at-limit notice and the grace rule). Working and done lines open with
+// other marks.
 func waitingLine(text string) bool {
 	return strings.HasPrefix(text, "⏳") || strings.HasPrefix(text, "⚠️")
 }
