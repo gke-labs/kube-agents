@@ -306,3 +306,107 @@ func TestThePluginPartKeepsTheMessageUnderTheConditionCap(t *testing.T) {
 	}
 	t.Logf("%d-character message", len(msg))
 }
+
+// A hostPath and a plugin-volume collision on one spec: both are left out of
+// the render, the message names both, and HostPathVolumeDropped keeps the
+// reason.
+func TestAHostPathAndAPluginCollisionAreBothDropped(t *testing.T) {
+	agent := pluginVolumeTestAgent()
+	agent.Spec.Deployment.ExtraVolumes = append(agent.Spec.Deployment.ExtraVolumes, corev1.Volume{
+		Name: "host", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/x"}},
+	})
+	plugins := pluginVolumeTestPlugins(agent)
+	pv := attachedPluginVolumes(plugins)
+
+	tmpl := buildPodTemplateSpec(agent, "h", "h", "h", "h", plugins, renderOptions{imageVolumeSupported: true})
+	for _, v := range tmpl.Spec.Volumes {
+		if v.Name == "host" {
+			t.Error("the Pod renders the hostPath volume")
+		}
+		if v.Name == "plugin-x" && v.ConfigMap != nil {
+			t.Error("the Pod renders the CR's plugin-x")
+		}
+	}
+	if r := volumesDroppedReason(agent, pv); r != hostPathDroppedReason {
+		t.Errorf("reason = %q, want %q", r, hostPathDroppedReason)
+	}
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, pv)
+	for _, e := range []string{`"host"`, `spec.deployment.extraVolumes[1] "plugin-x" (volume of AgentPlugin "x")`} {
+		if !strings.Contains(msg, e) {
+			t.Errorf("message does not name %s: %q", e, msg)
+		}
+	}
+}
+
+// A plugin the render leaves out (an invalid name, a built-in's name) has no
+// volume in the Pod, so a CR volume under the name it would have had is kept
+// and nothing is reported.
+func TestAPluginTheRenderLeavesOutReportsNothing(t *testing.T) {
+	agent := a2aTestAgent()
+	builtin := strings.ReplaceAll(DefaultBuiltInPlugins[0], "_", "")
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{
+		configMapVolume(buildPluginVolumeName(builtin)),
+		configMapVolume(buildPluginVolumeName(strings.Repeat("a", 57))),
+	}}
+	plugins := []*agentv1alpha1.AgentPlugin{
+		pluginVolumeTestPlugin(builtin, agent.Name),
+		pluginVolumeTestPlugin(strings.Repeat("a", 57), agent.Name),
+	}
+	pv := attachedPluginVolumes(plugins)
+	if got := pluginVolumeDroppedEntries(agent, pv); len(got) != 0 {
+		t.Errorf("entries = %v, want none", got)
+	}
+	if msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, pv); msg != "" {
+		t.Errorf("message = %q, want none", msg)
+	}
+	tmpl := buildPodTemplateSpec(agent, "h", "h", "h", "h", plugins, renderOptions{imageVolumeSupported: true})
+	for _, v := range agent.Spec.Deployment.ExtraVolumes {
+		if !slices.ContainsFunc(tmpl.Spec.Volumes, func(p corev1.Volume) bool { return p.Name == v.Name && p.ConfigMap != nil }) {
+			t.Errorf("the Pod lost the CR's %q", v.Name)
+		}
+	}
+}
+
+// The Degraded writer reads the plugin list off the pass's context, so a
+// Degraded pass that rendered reports the plugin-volume entry the render
+// dropped, and one with no list on its context leaves the condition alone.
+func TestTheDegradedWriterReportsThePluginVolumeEntry(t *testing.T) {
+	agent := sizedAgent("")
+	agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{ExtraVolumes: []corev1.Volume{configMapVolume("plugin-x")}}
+	plugin := pluginVolumeTestPlugin("x", agent.Name)
+	r, _ := sizeFixture(t, agent, plugin)
+
+	if err := r.updateStatusDegraded(context.Background(), agent, reasonShellSandboxKeysMissing, "the sandbox keypair Secret is missing", workloadRendered); err != nil {
+		t.Fatalf("updateStatusDegraded without a list: %v", err)
+	}
+	if c := meta.FindStatusCondition(agent.Status.Conditions, hostPathDroppedConditionType); c != nil {
+		t.Errorf("with no list on the context, the writer wrote %+v", c)
+	}
+
+	ctx := withAttachedPlugins(context.Background(), []*agentv1alpha1.AgentPlugin{plugin})
+	if err := r.updateStatusDegraded(ctx, agent, reasonShellSandboxKeysMissing, "the sandbox keypair Secret is missing", workloadRendered); err != nil {
+		t.Fatalf("updateStatusDegraded: %v", err)
+	}
+	c := meta.FindStatusCondition(agent.Status.Conditions, hostPathDroppedConditionType)
+	if c == nil || c.Reason != pluginVolumeDroppedReason ||
+		!strings.Contains(c.Message, `spec.deployment.extraVolumes[0] "plugin-x" (volume of AgentPlugin "x")`) {
+		t.Errorf("VolumesDropped = %+v, want the plugin-x entry under %s", c, pluginVolumeDroppedReason)
+	}
+}
+
+// StorageEntryDropped ranks above PluginVolumeEntryDropped, and the message
+// names both parts.
+func TestAStorageEntryTakesTheReasonFromAPluginEntry(t *testing.T) {
+	agent := pluginVolumeTestAgent()
+	agent.Spec.Deployment.Storages = []agentv1alpha1.StorageSpec{{Name: "my.cache", MountPath: "/s/dot"}}
+	pv := attachedPluginVolumes(pluginVolumeTestPlugins(agent))
+	if r := volumesDroppedReason(agent, pv); r != storageDroppedReason {
+		t.Errorf("reason = %q, want %q", r, storageDroppedReason)
+	}
+	msg := hostPathDroppedMessage(agent, rolloutNotKnownIncomplete, pv)
+	for _, e := range []string{`spec.deployment.storages[0] "my.cache"`, `spec.deployment.extraVolumes[1] "plugin-x" (volume of AgentPlugin "x")`} {
+		if !strings.Contains(msg, e) {
+			t.Errorf("message does not name %s: %q", e, msg)
+		}
+	}
+}

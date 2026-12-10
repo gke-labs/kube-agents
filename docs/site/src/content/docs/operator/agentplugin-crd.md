@@ -52,7 +52,7 @@ spec:
 
    The indirection is not cosmetic. The kubelet creates a volume's mount point before the container entrypoint runs, so mounting into `profiles/<profile>/` would create that directory on the PVC ahead of the profile's own scaffold. A directory is what every "is this profile built?" check reads. A fresh volume would come up with a profile that was never registered with Hermes and never received its skills, and because the directory persists, no later restart would repair it. Staging outside the PVC and linking in keeps the kubelet out of the profile tree.
 
-   A volume the PlatformAgent itself declares under the plugin's volume name, `plugin-<plugin-name>`, on `spec.deployment.extraVolumes` or `sidecarVolumes`, is left out of the agent Pod along with every mount naming it, and the agent reports it in `VolumesDropped`. The plugin keeps its volume.
+   A volume the PlatformAgent itself declares under the plugin's volume name, `plugin-<plugin-name>`, on `spec.deployment.extraVolumes` or `sidecarVolumes`, is left out of the agent Pod along with every mount naming it, and the agent reports it in `VolumesDropped`. The plugin keeps its volume. So a running agent whose own `plugin-<name>` volume later meets an attached plugin `<name>` restarts without that volume, and `VolumesDropped` names it.
 
 3. **Plugin Auto-Registration**:
    The operator automatically appends `metadata.name` to Hermes `config.yaml` under `plugins.enabled`. Names that collide with a built-in Hermes plugin after separators are stripped (for example `sessionstore` against the built-in `session_store`) are refused, and the plugin is marked `Degraded` with `Reason: DuplicatePluginName`.
