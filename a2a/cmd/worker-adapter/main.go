@@ -25,8 +25,10 @@
 // or Job pod that takes its tasks from the dispatcher (workeradapter.
 // RunProfileWorker). It needs no TASK_ID, and A2A_PROFILE_TIER names its
 // pool. It answers /readyz on lib.ProfileWorkerStatusPort once it's
-// listening. It exits 0 when it stops (at SIGTERM, or after one task with
-// PROFILE_WORKER_ONE_SHOT), and 1 if it can't start.
+// listening. It exits 0 when it stops (at SIGTERM, after one task with
+// PROFILE_WORKER_ONE_SHOT, or after each task that reached its start with
+// A2A_PROFILE_RESTART_AFTER_TASK=true, where the kubelet then starts the
+// container again), and 1 if it can't start.
 // A2A_PERSONA_INTEGRITY=required refuses a persona without a build-time
 // content manifest; any other non-empty value exits 1.
 package main
@@ -294,6 +296,10 @@ func run() int {
 			Relay: workeradapter.ProfileRelay(selfPath(), os.Getenv),
 			// The emptyDirs reset after each task.
 			ResetPaths: resetPaths(os.Getenv(lib.EnvProfileResetPaths)),
+			// The warm pool of a profile with the mark: the worker ends
+			// after each task that reached its start, and the kubelet starts
+			// the container again.
+			RestartAfterTask: workeradapter.ProfileRestartAfterTask(os.Getenv),
 			// What a script-run task's credential is verified against
 			// (#5622): rendered into Job templates only.
 			TaskSigningKeys: os.Getenv("A2A_TASK_SIGNING_PUBLIC_KEYS"),
