@@ -30,8 +30,15 @@ With --repo, the named repository (a bare path, a clone URL, an scp remote:
 anything repo_ref parses, then spelt as the managed list spells it; a GitHub
 browser URL counts as its first two path segments) must be registered and
 must answer a read the broker serves with the install's forge credential
-(`vcs.py proposal list --limit 1`). A name not in the list, or one the broker
-says it does not manage (REPOSITORY_NOT_MANAGED), is NO_REGISTERED_REPO. The
+(`vcs.py proposal list --limit 1`). A bare hostless path (`owner/name` or
+`group/sub/name`, with no host in the input and no dotted first segment on a
+3+ segment path) that does not match a GitHub entry resolves to a host-qualified
+managed entry (such as Gitea, GitLab, or Bitbucket) when exactly one managed
+repository carries that path and no other host in the managed or mounted context
+registries shares it; an explicit host (including `github.com/...`) is never
+rewritten onto another forge. A name not in the list, an ambiguous hostless
+path, or one the broker says it does not manage (REPOSITORY_NOT_MANAGED), is
+NO_REGISTERED_REPO. The
 forge saying the repository is missing or the credential cannot see it
 (FORGE_NOT_FOUND, FORGE_FORBIDDEN, FORGE_UNAUTHENTICATED) is REPO_UNREACHABLE.
 Every other failure -- a forge or broker outage, a rate limit, an untrusted
@@ -96,6 +103,9 @@ OK, REPOSITORY, BROKER, NOT_MANAGED = "ok", "repository", "broker", "not-managed
 URL_SCHEME_SEPARATOR = "://"
 USERINFO_SEPARATOR = "@"
 NONE = "none"
+ENTRY_URL_KEY = "url"
+ENTRY_TYPE_KEY = "type"
+CANDIDATE_SEPARATOR = ", "
 
 REGISTRATION_STEPS = (
     "Register the repository in the PlatformAgent's spec.integration.repositories "
@@ -176,6 +186,62 @@ def _normalised(repo: str, repos: list[str]) -> str:
             )
         repo = str(ref)
     return gitops_workspace.qualify(repo, repos)
+
+
+def _context_hosts_for_path(want_path: str) -> set[str]:
+    """Lowercased hosts of mounted `context_repos` entries whose path equals `want_path` (empty without a mount)."""
+    hosts: set[str] = set()
+    for entry in gitops_workspace.mounted_repo_entries(gitops_workspace.CONTEXT_REPOS_KEY):
+        url = entry.get(ENTRY_URL_KEY, "")
+        ref = repo_ref.try_parse(url)
+        if ref is None:
+            continue
+        if ref.host:
+            host, path = ref.host, ref.path
+        else:
+            host, path = gitops_workspace.split_host(ref.path.lower())
+            if not host and entry.get(ENTRY_TYPE_KEY) == gitops_workspace.GITHUB_REPO_TYPE:
+                host = gitops_workspace.github_host()
+        if host and path.lower() == want_path:
+            hosts.add(host.lower())
+    return hosts
+
+
+def _resolve_hostless(repo: str, repos: list[str]) -> tuple[str | None, list[str]]:
+    """Resolve a hostless `owner/name` (or nested path) to a unique host-qualified managed repo.
+
+    Returns `(registered_name, ambiguous_candidates)`. Only inputs that name no
+    host at all — neither via URL/scp/KNOWN_HOSTS nor via a schemeless
+    `<hostname>/<path>` prefix — are candidates; explicit `github.com/...` or
+    another forge's host is never moved onto a different forge. A match is
+    returned only when exactly one managed entry carries that path and no
+    mounted context repository on another host shares it.
+    """
+    ref = repo_ref.try_parse(repo)
+    if ref is None or ref.host or len(ref.segments) < gitops_workspace.MIN_REPOSITORY_DEPTH:
+        return None, []
+    want = ref.path.lower()
+    explicit_host, _ = gitops_workspace.split_host(want)
+    if explicit_host:
+        return None, []
+    matches = [
+        name
+        for name in repos
+        if gitops_workspace.split_host(name)[0]
+        and gitops_workspace.split_host(name)[1].lower() == want
+    ]
+    if not matches:
+        return None, []
+    if len(matches) > 1:
+        return None, matches
+    candidate = matches[0]
+    candidate_host = gitops_workspace.split_host(candidate)[0].lower()
+    other_context_hosts = sorted(
+        host for host in _context_hosts_for_path(want) if host != candidate_host
+    )
+    if other_context_hosts:
+        return None, [candidate, *(f"{host}/{ref.path}" for host in other_context_hosts)]
+    return candidate, []
 
 
 def _display_name(url: str) -> str:
@@ -271,6 +337,13 @@ def preflight(repo: str | None = None) -> tuple[int, str]:
     asked = _display_name(repo)
     by_lower = {name.lower(): name for name in repos}
     registered = by_lower.get(_normalised(repo, repos).lower())
+    if registered is None:
+        registered, ambiguous = _resolve_hostless(repo, repos)
+        if ambiguous:
+            return EXIT_NO_REGISTERED_REPO, (
+                f"NO_REGISTERED_REPO: {asked} matches repositories on more than one host "
+                f"({CANDIDATE_SEPARATOR.join(ambiguous)}): pass the host-qualified name instead. {STOP}"
+            )
     if registered is None:
         return EXIT_NO_REGISTERED_REPO, (
             f"NO_REGISTERED_REPO: {asked} is not registered on this install "

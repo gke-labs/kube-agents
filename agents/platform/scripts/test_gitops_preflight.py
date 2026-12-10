@@ -307,6 +307,151 @@ class ListingShowsBothRegistries(unittest.TestCase):
         self.assertTrue(text.startswith("STATE_UNREADABLE: "), text)
 
 
+class HostlessPathMatchesSelfManagedForge(unittest.TestCase):
+    """A bare owner/name on an install whose managed entry carries a self-managed
+    host (Gitea, GitLab, Bitbucket) resolves when unique and never crosses hosts."""
+
+    GITEA_HOST = "gitea-http.gitea.svc.cluster.local"
+    GITEA_PATH = "platform-ops/fleet-gitops"
+    GITEA_CANONICAL = f"{GITEA_HOST}/{GITEA_PATH}"
+    GITEA_ENTRY = [{"type": "gitea", "url": f"http://{GITEA_HOST}:3000/{GITEA_PATH}"}]
+
+    def test_bare_path_resolves_unique_gitea_entry_and_probes_canonical_name(self):
+        answered = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        for spelling in (
+            self.GITEA_PATH,
+            "Platform-Ops/Fleet-GitOps",
+            f"{self.GITEA_PATH}.git",
+            f"{self.GITEA_PATH}/",
+        ):
+            with self.subTest(spelling=spelling), _StateDir(entries=self.GITEA_ENTRY), patch(
+                "subprocess.run", return_value=answered
+            ) as run:
+                code, line = gitops_preflight.preflight(spelling)
+            self.assertEqual(gitops_preflight.EXIT_REGISTERED, code, line)
+            self.assertEqual(f"REGISTERED: {self.GITEA_CANONICAL}", line)
+            self.assertIn(self.GITEA_CANONICAL, run.call_args.args[0])
+
+    def test_nested_gitlab_bare_path_resolves_unique_entry(self):
+        gitlab = [{"type": "gitlab", "url": "https://gitlab.example.com/acme/platform/infra"}]
+        answered = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        with _StateDir(entries=gitlab), patch("subprocess.run", return_value=answered) as run:
+            code, line = gitops_preflight.preflight("acme/platform/infra")
+        self.assertEqual(gitops_preflight.EXIT_REGISTERED, code, line)
+        self.assertEqual("REGISTERED: gitlab.example.com/acme/platform/infra", line)
+        self.assertIn("gitlab.example.com/acme/platform/infra", run.call_args.args[0])
+
+    def test_dotted_owner_bare_path_resolves_unique_entry(self):
+        gitea = [{"type": "gitea", "url": f"https://{self.GITEA_HOST}/my.org/fleet"}]
+        answered = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        with _StateDir(entries=gitea), patch("subprocess.run", return_value=answered):
+            code, line = gitops_preflight.preflight("my.org/fleet")
+        self.assertEqual(gitops_preflight.EXIT_REGISTERED, code, line)
+        self.assertEqual(f"REGISTERED: {self.GITEA_HOST}/my.org/fleet", line)
+
+    def test_explicit_host_is_never_rewritten_onto_gitea(self):
+        for other in (
+            f"github.com/{self.GITEA_PATH}",
+            f"https://github.com/{self.GITEA_PATH}",
+            f"https://github.com/{self.GITEA_PATH}.git",
+            f"git@github.com:{self.GITEA_PATH}.git",
+            f"other.gitea.local/{self.GITEA_PATH}",
+            f"https://other.gitea.local/{self.GITEA_PATH}",
+            f"gitlab.com/{self.GITEA_PATH}",
+        ):
+            with self.subTest(other=other), _StateDir(entries=self.GITEA_ENTRY):
+                code, line = gitops_preflight.preflight(other)
+            self.assertEqual(gitops_preflight.EXIT_NO_REGISTERED_REPO, code, line)
+            self.assertIn("is not registered on this install", line)
+            self.assertTrue(line.endswith(gitops_preflight.STOP), line)
+
+    def test_single_segment_and_unknown_bare_path_stay_unregistered(self):
+        for bad in ("fleet-gitops", "platform-ops/other"):
+            with self.subTest(bad=bad), _StateDir(entries=self.GITEA_ENTRY):
+                code, line = gitops_preflight.preflight(bad)
+            self.assertEqual(gitops_preflight.EXIT_NO_REGISTERED_REPO, code, line)
+            self.assertIn("is not registered on this install", line)
+            self.assertTrue(line.endswith(gitops_preflight.STOP), line)
+
+    def test_ambiguous_bare_path_across_two_managed_forges_is_refused(self):
+        both = [
+            *self.GITEA_ENTRY,
+            {"type": "gitlab", "url": f"https://gitlab.example.com/{self.GITEA_PATH}"},
+        ]
+        with _StateDir(entries=both):
+            code, line = gitops_preflight.preflight(self.GITEA_PATH)
+        self.assertEqual(gitops_preflight.EXIT_NO_REGISTERED_REPO, code, line)
+        self.assertTrue(line.startswith("NO_REGISTERED_REPO: "), line)
+        self.assertIn("more than one host", line)
+        self.assertIn(self.GITEA_CANONICAL, line)
+        self.assertIn(f"gitlab.example.com/{self.GITEA_PATH}", line)
+        self.assertTrue(line.endswith(gitops_preflight.STOP), line)
+        self.assertEqual(1, line.count("Stop now:"), line)
+
+    def test_ambiguous_bare_path_with_context_repo_on_another_host_is_refused(self):
+        context = [{"type": "github", "url": f"https://github.com/{self.GITEA_PATH}"}]
+        with _StateDir(entries=self.GITEA_ENTRY) as state_file:
+            (state_file.parent / "context_repos").write_text(json.dumps(context), encoding="utf-8")
+            code, line = gitops_preflight.preflight(self.GITEA_PATH)
+        self.assertEqual(gitops_preflight.EXIT_NO_REGISTERED_REPO, code, line)
+        self.assertIn("more than one host", line)
+        self.assertIn(self.GITEA_CANONICAL, line)
+        self.assertIn(f"github.com/{self.GITEA_PATH}", line)
+        self.assertTrue(line.endswith(gitops_preflight.STOP), line)
+
+    def test_ambiguous_bare_path_with_bare_github_context_repo_is_refused(self):
+        context = [
+            {"type": "github", "url": self.GITEA_PATH},
+            {"type": "github", "url": "not a valid url :: //"},
+        ]
+        with _StateDir(entries=self.GITEA_ENTRY) as state_file:
+            (state_file.parent / "context_repos").write_text(json.dumps(context), encoding="utf-8")
+            code, line = gitops_preflight.preflight(self.GITEA_PATH)
+        self.assertEqual(gitops_preflight.EXIT_NO_REGISTERED_REPO, code, line)
+        self.assertIn("more than one host", line)
+        self.assertIn(self.GITEA_CANONICAL, line)
+        self.assertIn(f"github.com/{self.GITEA_PATH}", line)
+        self.assertTrue(line.endswith(gitops_preflight.STOP), line)
+
+    def test_ambiguous_bare_path_with_uppercase_schemeless_context_host_is_refused(self):
+        context = [{"type": "gitea", "url": f"Other.Forge.Local/{self.GITEA_PATH}"}]
+        with _StateDir(entries=self.GITEA_ENTRY) as state_file:
+            (state_file.parent / "context_repos").write_text(json.dumps(context), encoding="utf-8")
+            code, line = gitops_preflight.preflight(self.GITEA_PATH)
+        self.assertEqual(gitops_preflight.EXIT_NO_REGISTERED_REPO, code, line)
+        self.assertIn("more than one host", line)
+        self.assertIn(self.GITEA_CANONICAL, line)
+        self.assertIn(f"other.forge.local/{self.GITEA_PATH}", line)
+
+    def test_uppercase_schemeless_explicit_host_is_not_redirected(self):
+        with _StateDir(entries=self.GITEA_ENTRY):
+            code, line = gitops_preflight.preflight(f"Other.Gitea.Local/{self.GITEA_PATH}")
+        self.assertEqual(gitops_preflight.EXIT_NO_REGISTERED_REPO, code, line)
+        self.assertIn("is not registered on this install", line)
+
+    def test_same_host_context_repo_does_not_block_unique_match(self):
+        context = [{"type": "gitea", "url": f"http://{self.GITEA_HOST}:3000/{self.GITEA_PATH}"}]
+        answered = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        with _StateDir(entries=self.GITEA_ENTRY) as state_file, patch(
+            "subprocess.run", return_value=answered
+        ):
+            (state_file.parent / "context_repos").write_text(json.dumps(context), encoding="utf-8")
+            code, line = gitops_preflight.preflight(self.GITEA_PATH)
+        self.assertEqual(gitops_preflight.EXIT_REGISTERED, code, line)
+        self.assertEqual(f"REGISTERED: {self.GITEA_CANONICAL}", line)
+
+    def test_mixed_github_and_gitea_keeps_github_collision_on_github(self):
+        collided = [
+            {"type": "github", "url": f"https://github.com/{self.GITEA_PATH}"},
+            *self.GITEA_ENTRY,
+        ]
+        answered = subprocess.CompletedProcess([], 0, stdout="{}", stderr="")
+        with _StateDir(entries=collided), patch("subprocess.run", return_value=answered):
+            code, line = gitops_preflight.preflight(self.GITEA_PATH)
+        self.assertEqual(gitops_preflight.EXIT_REGISTERED, code, line)
+        self.assertEqual(f"REGISTERED: github.com/{self.GITEA_PATH}", line)
+
+
 class PreflightRunsAsAPlainCommand(unittest.TestCase):
     """Workers run it as `python3 <path>`, never `python3 -c`, which the
     sandbox's command scanner refuses. The process prints one line and exits
