@@ -555,6 +555,8 @@ func TestScrubEndsGluedTextAtAMarkerAQueryParameterOrPunctuation(t *testing.T) {
 		"api_key=[REDACTED]" + v + ".":                   "api_key=[redacted].",
 		"Bearer [REDACTED] " + v + ".":                   "Bearer [REDACTED] [redacted].",
 		"Bearer [REDACTED]-- then":                       "Bearer [REDACTED]-- then",
+		"api_key=[REDACTED]" + v + "[" + v:               "api_key=[redacted]",
+		"api_key=[REDACTED]" + v + "&" + v:               "api_key=[redacted]",
 	} {
 		got := Scrub(in, nil)
 		if got != want {

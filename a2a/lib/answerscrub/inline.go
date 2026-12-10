@@ -278,14 +278,14 @@ func markerPrefix(s string) bool {
 
 // markerGluedEnd returns, for s starting with a marker (markerPrefix), the
 // length of the marker and the text glued straight onto it: the run up to a
-// blank, a line end, a quote, a backtick, the "[" of a marker or placeholder
-// after it, the "&" of a query's next parameter or a , ; ) } ] >, less the sentence
+// blank, a line end, a quote, a backtick, a , ; ) } ] >, or where another
+// marker or a query's next parameter starts (markerGlueEndsAt), less the sentence
 // punctuation that ends it (#9090). A run with no letter or digit in it is
 // not glued text, so the marker's own length comes back.
 func markerGluedEnd(s string) int {
 	n := len(Redacted)
 	end := n
-	for end < len(s) && !strings.ContainsRune(markerGlueStops, rune(s[end])) {
+	for end < len(s) && !markerGlueEndsAt(s, end) {
 		end++
 	}
 	run := strings.TrimRight(s[n:end], ".:!?")
@@ -295,8 +295,25 @@ func markerGluedEnd(s string) int {
 	return n + len(run)
 }
 
+// markerGlueEndsAt says whether text glued onto a marker ends at s[i]: a
+// byte of markerGlueStops, a "[" that opens another marker or placeholder,
+// or an "&" that opens a query's next parameter ("&name=").
+func markerGlueEndsAt(s string, i int) bool {
+	switch s[i] {
+	case '[':
+		return markerPrefix(s[i:])
+	case '&':
+		return markerGlueQueryParamPattern.MatchString(s[i+1:])
+	}
+	return strings.IndexByte(markerGlueStops, s[i]) >= 0
+}
+
 // markerGlueStops are the bytes that end text glued onto a marker.
-const markerGlueStops = " \t\r\n\"'`,;)}]>[&"
+const markerGlueStops = " \t\r\n\"'`,;)}]>"
+
+// markerGlueQueryParamPattern is a query parameter's name and "=", as it
+// follows an "&".
+var markerGlueQueryParamPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.\-]*=`)
 
 // markerIsWholeValue says whether rest, the text after a key and its
 // separator, starts with a marker that is the whole value: after it the line
@@ -1070,7 +1087,7 @@ func scrubAuthSchemeMarkerValues(s string) string {
 				continue
 			}
 			n := 0
-			for n < len(word) && !strings.ContainsRune(markerGlueStops, rune(word[n])) {
+			for n < len(word) && !markerGlueEndsAt(word, n) {
 				n++
 			}
 			if !valueTokenShaped(trimValueEdges(word[:n])) {
