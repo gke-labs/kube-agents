@@ -585,7 +585,7 @@ not `blocked`, `triage`, `failed` or `cancelled`) or `raw_report_no_first_run_au
 same parse, and no block line carries a check from the roster of one of the five audits the `oobe`
 stage runs after the scan) or `raw_report_clusters_in_identity_order` (the raw file's Coverage
 rows and findings-block lines list clusters in `(project, location, cluster)` order; fewer than two
-Coverage rows, or a read cut inside the findings block, is an error).
+Coverage rows are in order, and a read cut inside the findings block is an error).
 
 `bootstrap_findings` reads the shell sandbox of the install under test:
 `INVENTORY.items.json`, which the onboarding prioritization stage's `inventory_findings.py
