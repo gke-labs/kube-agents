@@ -204,6 +204,10 @@ REASON_OPTIONS = (
     "Options: wait for the queue to drain, ask for a smaller scope (at most "
     f"{SCOPE_CLUSTERS} clusters), or use the scheduled report."
 )
+#: The cause of a worker stopped at its resident-size cap, ``used`` and ``cap``
+#: in MiB. bench/tests/test_capacity_block_case_checks.py builds the reason an
+#: eval case plants from it.
+RSS_CAP_CAUSE = "the worker used {used:,} MiB against the {cap:,} MiB cap"
 
 #: Events that return a card to the ready lane without closing a run, each
 #: written by the pinned release: a promotion (``recompute_ready``, or by
@@ -1038,9 +1042,7 @@ def enforce_worker_rss_caps(conn, *, signal_fn=None, settings: Optional[Admissio
                     LOG_PREFIX, pid, task_id, outcome,
                 )
                 continue
-            reason = capacity_reason(
-                f"the worker used {rss_kib // KIB_PER_MIB:,} MiB against the {cap_mib:,} MiB cap"
-            )
+            reason = capacity_reason(RSS_CAP_CAUSE.format(used=rss_kib // KIB_PER_MIB, cap=cap_mib))
             try:
                 blocked = engine.block_task(
                     conn, task_id, reason=reason, kind=CAPACITY_KIND, expected_run_id=run_id,
