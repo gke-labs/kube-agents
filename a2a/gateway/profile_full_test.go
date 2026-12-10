@@ -436,12 +436,11 @@ func TestAProfileTurnThatNeverReachedTheBusIsNotCounted(t *testing.T) {
 	turn.Backend, turn.AuthorID = consoleBackend, consoleAuthor
 	r.adapter.inbox <- turn
 	waitFor(t, "the publish failure", loggedContaining(r, "task publish failed"))
-	rec := waitForRecord(t, r, conv, "the failed turn's entry", func(rec *SessionRecord) bool {
-		return len(rec.Tasks) > 0
+	// The turn's last write carries the mark; waiting on the mark itself,
+	// not on the entry's first appearance, doesn't race that write.
+	waitForRecord(t, r, conv, "the failed turn's entry marked ended", func(rec *SessionRecord) bool {
+		return len(rec.Tasks) > 0 && rec.Tasks[len(rec.Tasks)-1].TerminalObserved
 	})
-	if !rec.Tasks[len(rec.Tasks)-1].TerminalObserved {
-		t.Fatalf("the failed turn's entry isn't marked ended: %+v", rec.Tasks[len(rec.Tasks)-1])
-	}
 	if n, err := r.g.profileOutstanding(ctx, "chat", "task-next", false, 1); err != nil || n != 0 {
 		t.Fatalf("outstanding = %d, %v; want 0", n, err)
 	}

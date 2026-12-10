@@ -126,6 +126,10 @@ func (g *Gateway) noticeProfileFull(key, taskID, profile string, child bool, lim
 	if n < limit {
 		return
 	}
+	// The record writes and the edit get a deadline of their own: the
+	// count may have spent most of its own.
+	ctx, wcancel := context.WithTimeout(g.runCtx, busyCountTimeout)
+	defer wcancel()
 	l := g.lockSession(key)
 	l.Lock()
 	defer l.Unlock()
@@ -161,8 +165,12 @@ func (g *Gateway) noticeProfileFull(key, taskID, profile string, child bool, lim
 		// The line still shows what it showed before, so the mark comes off:
 		// left on, it would keep the waiting notice off a line that never
 		// got this one.
+		// On a deadline of its own too: an edit that failed by timing out
+		// may have spent the one above.
+		cctx, ccancel := context.WithTimeout(g.runCtx, busyCountTimeout)
+		defer ccancel()
 		cur.ProfileFullAt = time.Time{}
-		if err := g.reg.Put(ctx, fresh); err != nil {
+		if err := g.reg.Put(cctx, fresh); err != nil {
 			// A conflict here is a newer write, which keeps the mark: the
 			// line is left as it was before this fix, with no notice.
 			g.log.Warn("at-limit notice: record write failed after the edit failed", "conversation", key, "err", err)
