@@ -464,6 +464,69 @@ func (r *PlatformAgentReconciler) noteBusMigrationWaitsForRoll(agent *agentv1alp
 		fmt.Sprintf("spec.harness.tuning.busReplicas asks for %d NATS servers and the bus runs %d; the migration is %s", want, running, msg))
 }
 
+// a2aBusRollInFlight says why a bus migration or reshape waits for the bus
+// StatefulSet's roll, "" when none is under way: the walk counts as done
+// once the record reaches the operator's version, which a server read
+// raises before the roll to it finishes, and an operator that restarted
+// during the walk's last roll has no walk progress to go on (#8986). Only a
+// walked bus is held (a record, not a pin). A roll counts while the
+// controller hasn't observed the spec or some server isn't on its new
+// revision, Ready or not, so a stuck roll holds too; a server that isn't
+// Ready on a settled revision doesn't, since a shrink is how a person brings
+// such a bus down. key names the roll, for an Event once per roll.
+func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (msg, key string) {
+	if pinned, _, _ := a2aBusPinned(a2aNATSImage()); pinned {
+		return "", ""
+	}
+	if rec, err := a2aBusVersionRecordOf(agent); err != nil || rec == nil {
+		return "", ""
+	}
+	sts := &appsv1.StatefulSet{}
+	name := a2aNATSName(agent)
+	switch err := r.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, sts); {
+	case apierrors.IsNotFound(err):
+		return "", ""
+	case err != nil:
+		return fmt.Sprintf("waiting for the bus StatefulSet %s to be read (%v)", name, err), "unread"
+	}
+	want := int32(1)
+	if sts.Spec.Replicas != nil {
+		want = *sts.Spec.Replicas
+	}
+	st := sts.Status
+	if st.ObservedGeneration >= sts.Generation && st.UpdatedReplicas >= want && (st.UpdateRevision == "" || st.CurrentRevision == st.UpdateRevision) {
+		return "", ""
+	}
+	msg = fmt.Sprintf("waiting for the bus StatefulSet %s to finish rolling out: %d of %d updated, %d ready", name, st.UpdatedReplicas, want, st.ReadyReplicas)
+	if st.UpdatedReplicas >= want && st.ObservedGeneration >= sts.Generation {
+		// Every server took the new revision; the StatefulSet controller
+		// completes the roll only once each is Ready.
+		msg += " (it completes once every server on the new revision is Ready)"
+	}
+	return msg, fmt.Sprintf("%d/%s", sts.Generation, st.UpdateRevision)
+}
+
+// a2aBusRollInFlightForStart is a2aBusRollInFlight for a busReplicas change
+// that would start a run: "" when the counts agree or no run would start (a
+// run under way, whose own phases roll the bus, or a Failed one waiting for
+// a person).
+func (r *PlatformAgentReconciler) a2aBusRollInFlightForStart(ctx context.Context, agent *agentv1alpha1.PlatformAgent, running, want int) (msg, key string) {
+	if running == 0 || want == running || !busMigrationWouldStart(agent, want) {
+		return "", ""
+	}
+	return r.a2aBusRollInFlight(ctx, agent)
+}
+
+// noteBusMigrationWaitsForRoll says, once per roll, that a busReplicas
+// change waits for the bus StatefulSet's roll to finish.
+func (r *PlatformAgentReconciler) noteBusMigrationWaitsForRoll(agent *agentv1alpha1.PlatformAgent, want, running int, msg, key string) {
+	if _, seen := r.busWalkMigrationNoted.LoadOrStore(fmt.Sprintf("%s/roll/%s", agent.UID, key), true); seen {
+		return
+	}
+	r.recordEvent(agent, corev1.EventTypeNormal, reasonA2ABusMigrationWaitsForWalk,
+		fmt.Sprintf("spec.harness.tuning.busReplicas asks for %d NATS servers and the bus runs %d; the migration is %s", want, running, msg))
+}
+
 // noteBusMigrationWaitsForWalk says, once per recorded hop, that a
 // busReplicas change waits for the version walk.
 func (r *PlatformAgentReconciler) noteBusMigrationWaitsForWalk(agent *agentv1alpha1.PlatformAgent, want, running int) {
