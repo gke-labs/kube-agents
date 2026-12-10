@@ -28,6 +28,14 @@ TERRAFORM_SKILL = REPO_ROOT / "agents/platform/skills/gcp-terraform/SKILL.md"
 HELM_CHART_SKILL = REPO_ROOT / "agents/platform/skills/gitops-helm-chart/SKILL.md"
 # The shipped gke-compute-classes skill; overlay patch 0013 removed its On-Demand guarantee claims.
 COMPUTE_CLASSES_SKILL_DIR = REPO_ROOT / "agents/platform/skills/gke-compute-classes"
+COMPUTE_CLASSES_SKILL = COMPUTE_CLASSES_SKILL_DIR / "SKILL.md"
+COMPUTE_CLASSES_CRD_FIELDS_REF = (
+    COMPUTE_CLASSES_SKILL_DIR / "references/compute-class-crd-fields.md"
+)
+COMPUTE_CLASSES_PRIORITIZATION_REF = (
+    COMPUTE_CLASSES_SKILL_DIR / "references/compute-class-prioritization.md"
+)
+COMPUTE_CLASSES_DEBUG_REF = COMPUTE_CLASSES_SKILL_DIR / "references/compute-class-debug.md"
 COMPUTE_CLASSES_TEXT_DIRS = ("assets", "references")
 # Claims that On-Demand capacity is guaranteed; bench case capacity-ondemand-floor-not-guaranteed
 # forbids the same literals in the agent's answer.
@@ -977,7 +985,6 @@ class ServiceMeshSkewAndChannelPreflightTest(unittest.TestCase):
             self.assertIn("service-mesh / Envoy NACK symptoms", step3, rel)
 
 
-
 class ComputeClassesClaimNoOnDemandGuaranteeTest(unittest.TestCase):
     def test_assets_and_references_carry_no_on_demand_guarantee_phrase(self):
         # On-Demand can stock out; only a reservation holds capacity. An agent copies these
@@ -993,6 +1000,121 @@ class ComputeClassesClaimNoOnDemandGuaranteeTest(unittest.TestCase):
             content = path.read_text(encoding="utf-8").lower()
             for phrase in ON_DEMAND_GUARANTEE_PHRASES:
                 self.assertFalse(phrase in content, f"{path.relative_to(REPO_ROOT)} says {phrase!r}")
+
+
+class ComputeClassGpuTimeSharingAndZonalSkewSkillTest(unittest.TestCase):
+    """Pins #3007 GPU time-sharing cross-family fallback and gpu-zonal-capacity-skew
+    guidance across gke-compute-classes SKILL.md and references."""
+
+    def test_skill_and_references_document_gpu_timesharing_and_zonal_skew(self):
+        skill_md = COMPUTE_CLASSES_SKILL.read_text(encoding="utf-8")
+        crd_fields = COMPUTE_CLASSES_CRD_FIELDS_REF.read_text(encoding="utf-8")
+        prioritization = COMPUTE_CLASSES_PRIORITIZATION_REF.read_text(encoding="utf-8")
+        debug_md = COMPUTE_CLASSES_DEBUG_REF.read_text(encoding="utf-8")
+
+        for expected in (
+            "gpu-zonal-capacity-skew",
+            "(largest_zone_gpu_nodes - smallest_zone_gpu_nodes) / largest_zone_gpu_nodes",
+            "largest_zone_gpu_nodes - smallest_zone_gpu_nodes < 2",
+            "smallest_zone_gpu_nodes = 0",
+            "whenUnsatisfiable: ScheduleAnyway",
+            "location.locationPolicy: ANY",
+            "1.35.2-gke.1485000",
+            "`g4-standard-48` and larger",
+            "g4-standard-6",
+            "24 GB",
+            "4 GB",
+            "priorities[].gpu.gpuSharing",
+            "sharingStrategy: TIME_SHARING",
+            "maxSharedClientsPerGPU",
+            "gpuSharingConfig.gpuSharingStrategy",
+            "maxSharedClientsPerGpu",
+            "nvidia-rtx-pro-6000",
+            "g4-standard-48",
+            "nvidia-l4",
+            "g2-standard-8",
+            "nvidia-tesla-t4",
+            "n1-standard-8",
+            "cloud.google.com/gke-gpu-sharing-strategy",
+            "cloud.google.com/gke-max-shared-clients-per-gpu",
+            "CapacityBuffer",
+        ):
+            self.assertIn(expected, skill_md, f"gke-compute-classes/SKILL.md missing {expected!r}")
+        self.assertNotIn("g4-standard-*", skill_md)
+
+        for expected in (
+            "gpu.gpuSharing",
+            "1.35.2-gke.1485000",
+            "`g4-standard-48` and larger",
+            "g4-standard-6",
+            "sharingStrategy: TIME_SHARING",
+            "maxSharedClientsPerGPU: 4",
+            "nvidia-rtx-pro-6000",
+            "nvidia-l4",
+            "nvidia-tesla-t4",
+            "gpuSharingConfig.gpuSharingStrategy",
+            "maxSharedClientsPerGpu",
+        ):
+            self.assertIn(expected, crd_fields, f"compute-class-crd-fields.md missing {expected!r}")
+        self.assertNotIn("g4-standard-*", crd_fields)
+
+        # Parse the ComputeClass YAML block in compute-class-prioritization.md to verify
+        # its three priorities align gpu.gpuSharing across G4, L4, and T4.
+        yaml_blocks = [
+            block.split("```", 1)[0]
+            for block in prioritization.split("```yaml\n")[1:]
+        ]
+        shared_cc = next(
+            (doc for raw in yaml_blocks for doc in [yaml.safe_load(raw)] if isinstance(doc, dict) and doc.get("metadata", {}).get("name") == "shared-gpu-inference"),
+            None,
+        )
+        self.assertIsNotNone(shared_cc, "shared-gpu-inference ComputeClass example missing from compute-class-prioritization.md")
+        self.assertEqual(
+            shared_cc["spec"]["priorityDefaults"]["location"]["locationPolicy"],
+            "ANY",
+        )
+        priorities = shared_cc["spec"]["priorities"]
+        self.assertEqual(
+            [(p["machineType"], p["gpu"]["type"]) for p in priorities],
+            [
+                ("g4-standard-48", "nvidia-rtx-pro-6000"),
+                ("g2-standard-8", "nvidia-l4"),
+                ("n1-standard-8", "nvidia-tesla-t4"),
+            ],
+        )
+        for p in priorities:
+            self.assertEqual(
+                p["gpu"]["gpuSharing"],
+                {"sharingStrategy": "TIME_SHARING", "maxSharedClientsPerGPU": 4},
+            )
+            self.assertIs(type(p["gpu"]["gpuSharing"]["maxSharedClientsPerGPU"]), int)
+
+        for expected in (
+            "gpu-zonal-capacity-skew",
+            "(largest_zone_gpu_nodes - smallest_zone_gpu_nodes) / largest_zone_gpu_nodes",
+            "smallest_zone_gpu_nodes = 0",
+            "whenUnsatisfiable: ScheduleAnyway",
+            "location.locationPolicy: ANY",
+            "1.35.2-gke.1485000",
+            "`g4-standard-48` and larger",
+            "24 GB",
+            "4 GB",
+        ):
+            self.assertIn(expected, prioritization, f"compute-class-prioritization.md missing {expected!r}")
+        self.assertNotIn("g4-standard-*", prioritization)
+
+        for expected in (
+            "cloud.google.com/gke-gpu-sharing-strategy: time-sharing",
+            "cloud.google.com/gke-max-shared-clients-per-gpu",
+            "gpu.gpuSharing.sharingStrategy",
+            "gpu.gpuSharing.maxSharedClientsPerGPU",
+            "`g4-standard-48` and larger",
+            "gpuSharingConfig.gpuSharingStrategy: TIME_SHARING",
+            "maxSharedClientsPerGpu: <N>",
+            "`MPS` for `mps`",
+        ):
+            self.assertIn(expected, debug_md, f"compute-class-debug.md missing {expected!r}")
+        self.assertNotIn("g4-standard-*", debug_md)
 
 
 if __name__ == "__main__":

@@ -2865,9 +2865,8 @@ profiles:
   # the design has the worker refuse a task when the profile's list and the
   # persona's differ, and nothing checks a custom profile's list for you.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
-  # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner,
-  # platform or session.
-  # Off unless platformAgent.enabled, like the built-ins.
+  # tse, cluster, fleet-audit, helpers, helpers-cluster, project-planner, platform
+  # or session. Off unless platformAgent.enabled, like the built-ins.
   #
   #   custom:
   #     - name: finops
