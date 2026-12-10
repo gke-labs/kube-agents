@@ -5480,7 +5480,8 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// choose whose task credentials the broker trusts, and so which
 		// cluster a profile task's calls are confined to; one that could set
 		// the lifetime would choose how long a credential lives. The map's
-		// hash rolls the broker on a binding, and is reserved with it.
+		// hash, rendered on a broker in rollout fallback, rolls it on a
+		// binding and pins the file, and is reserved with it.
 		credentialProxyProfileAudienceEnvVar,
 		credentialProxyProfileIdentitiesEnvVar,
 		credentialProxyProfileIdentitiesFileEnvVar,

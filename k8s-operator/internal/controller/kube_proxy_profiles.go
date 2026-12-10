@@ -458,7 +458,7 @@ func (r *PlatformAgentReconciler) profileFenceKubeProxyEgress(ctx context.Contex
 // caller list here. The gate's log read rule also reads the platform namespace,
 // which every kube-proxy render carries (kubeProxyPlatformNamespaceEnv).
 func kubeProxyProfileEnv(gate credentialProxyProfileConfig) []corev1.EnvVar {
-	return credentialProxyProfileEnv(gate)
+	return profileRoleEnv(gate, gate.Rollout[proxyNameKubeProxy])
 }
 
 // kubeProxyProfileGateProblem says why the kube-proxy binary would refuse to

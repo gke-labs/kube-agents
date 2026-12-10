@@ -1579,9 +1579,11 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A failed write is a failed read: kube-proxy keeps the gate it runs
 	// with, and the broker step returns it.
 	if brokerProfiles.err == nil {
-		if err := r.ensureProfileIdentitiesSecret(ctx, renderAgent, brokerProfiles.config); err != nil {
+		rollout, err := r.ensureProfileIdentitiesSecret(ctx, renderAgent, brokerProfiles.config)
+		if err != nil {
 			brokerProfiles.err = err
 		}
+		brokerProfiles.config.Rollout = rollout
 	}
 	// kube-proxy's objects in the profile namespace reconcile with it, here,
 	// so every pass that reconciles kube-proxy keeps them in step: a pass

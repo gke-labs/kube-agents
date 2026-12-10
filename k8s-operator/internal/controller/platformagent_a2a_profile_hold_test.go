@@ -714,6 +714,49 @@ func TestANewlyBoundProfilesCardWaitsForTheBus(t *testing.T) {
 	}
 }
 
+// The card waits for the proxies too: with every bus server on a config that
+// lists the profile, its card is not published while the identities Secret
+// records no proxy pass confirming its identities, and goes out once one does.
+func TestANewlyBoundProfilesCardWaitsForTheProxies(t *testing.T) {
+	withOperatorBusPrincipal(t)
+	agent := a2aTestAgentWithBusReplicas(3)
+	agent.Status.BusReplicas = 3
+	p := testAgentProfile(agent.Namespace, "auditor")
+	b := newHoldBus(agent)
+	b.revision(t, "bus-a", "auditor", true)
+	b.sts.Status.UpdateRevision = "bus-a"
+	b.pod(0, "bus-a")
+	b.configSecret(map[string]string{a2aConfigProfilesAnnotation: "auditor"})
+	identities := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{
+		{ServiceAccount: "system:serviceaccount:profiles:agentprofile-auditor-read", Profile: "auditor", Tier: "read"},
+	}}
+	secret := identitiesSecretFor(agent, identities, "")
+	c := b.client(chartProfileNamespace(agent), &p, secret)
+	dir := newFakeDirectory()
+	h := &profileHarness{t: t, c: c, r: &AgentProfileReconciler{Client: c, Scheme: setupScheme(), Cards: dir}, dir: dir}
+
+	h.reconcile(agent.Namespace, "auditor")
+	if len(dir.publishes) != 0 {
+		t.Fatalf("published %v before any proxy pass confirmed the profile's identities", dir.publishes)
+	}
+	if got := condition(h.profile(agent.Namespace, "auditor"), agentv1alpha1.AgentProfileConditionCardPublished); got.Status != metav1.ConditionFalse || !strings.Contains(got.Message, "ProxyProfileMapLoaded") {
+		t.Errorf("CardPublished = %s/%s %q, want False naming ProxyProfileMapLoaded", got.Status, got.Reason, got.Message)
+	}
+
+	live := &corev1.Secret{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(secret), live); err != nil {
+		t.Fatal(err)
+	}
+	live.Annotations = map[string]string{profileIdentitiesConfirmedAnnotation: encodeProfileIdentityDigests(profileIdentityDigests(identities))}
+	if err := c.Update(context.Background(), live); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile(agent.Namespace, "auditor")
+	if !slices.Equal(dir.publishes, []string{"card:auditor"}) {
+		t.Fatalf("publishes = %v, want the card once a proxy pass has confirmed the profile", dir.publishes)
+	}
+}
+
 // The whole pass: with a bus running whose servers haven't loaded a newly
 // bound profile, the dispatch config and the dispatcher's grant leave it out,
 // the bus config carries it, and the pass asks to look again at the recheck.
