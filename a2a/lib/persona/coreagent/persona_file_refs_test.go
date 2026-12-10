@@ -62,7 +62,9 @@ func assertPersonaFileReferencesResolve(t *testing.T, dir string) {
 			own = skillFiles[strings.SplitN(rest, "/", 2)[0]]
 		}
 		for i, line := range strings.Split(string(f.Data), "\n") {
-			prose := fileRefInlineCode.ReplaceAllString(line, "")
+			// A code span becomes a placeholder, not nothing, so a backticked
+			// link label ([`reporting.md`]: ...) keeps the label a definition needs.
+			prose := fileRefInlineCode.ReplaceAllString(line, "code")
 			var targets []string
 			for _, m := range fileRefMarkdownLink.FindAllStringSubmatch(prose, -1) {
 				targets = append(targets, m[1])
