@@ -1476,6 +1476,10 @@ spec:
       {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.enabled" "path" (list "integration" "teams") "field" "inbound") }}
       inbound:
         enabled: true
+        {{- with dig "inbound" "delivery" "" $integ.teams }}
+        {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.delivery" "path" (list "integration" "teams" "inbound") "field" "delivery") }}
+        delivery: {{ . | quote }}
+        {{- end }}
       {{- end }}
     {{- end }}
   {{- end }}

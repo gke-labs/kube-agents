@@ -3182,6 +3182,10 @@ func buildPodTemplateSpec(agent *agentv1alpha1.PlatformAgent, configHash, fluent
 	sidecars = a2aStripBusTokenMounts(sidecars)
 	sidecarVolumes = a2aStripBusTokenVolume(sidecarVolumes)
 	extraVolumes = a2aStripBusTokenVolume(extraVolumes)
+	// The bus CA bundle's name, which the pod always carries (#3698); see
+	// a2aStripCABundleVolume for why mounts naming it stay.
+	sidecarVolumes = a2aStripCABundleVolume(sidecarVolumes)
+	extraVolumes = a2aStripCABundleVolume(extraVolumes)
 
 	droppedSources := a2aBusCredentialVolumeNames(agent)
 	initContainers = stripContainerMountsNamed(initContainers, droppedSources)
@@ -6131,13 +6135,17 @@ func buildBaseContainers(agent *agentv1alpha1.PlatformAgent, image string, envVa
 	// watcherTokenSourceNames. In either mode.
 	extraVolumeMounts = stripVolumeMountsNamed(extraVolumeMounts, watcherTokenSourceNames(agent))
 	extraVolumeMounts = a2aStripBusTokenVolumeMounts(extraVolumeMounts)
+	extraVolumeMounts = a2aStripCABundleMountPath(extraVolumeMounts)
 	extraVolumeMounts = stripVolumeMountsNamed(extraVolumeMounts, a2aBusCredentialVolumeNames(agent))
 
 	resources := resolveResources(agent.Spec.Deployment)
 
 	var userVolumeMounts []corev1.VolumeMount
 	if len(storages) > 0 {
-		userVolumeMounts = append(userVolumeMounts, buildCustomStorageVolumeMounts(storages)...)
+		// A storage mounted at the bus CA bundle's path collides with the
+		// operator's mount of it in this container (#3698); the claim and its
+		// volume stay, only the mount goes.
+		userVolumeMounts = append(userVolumeMounts, a2aStripCABundleMountPath(buildCustomStorageVolumeMounts(storages))...)
 	}
 	if len(extraVolumeMounts) > 0 {
 		userVolumeMounts = append(userVolumeMounts, extraVolumeMounts...)

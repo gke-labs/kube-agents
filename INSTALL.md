@@ -649,8 +649,7 @@ KUBE_AGENTS_STATE_BUCKET=auto ./lifecycle.sh apply
   `--third-party-registry-prefix`) as well; cert-manager is separate (see the composition README).
 
 - **The A2A stack**: every install runs it. The operator renders the NATS bus, the A2A gateway,
-  the auth callout, the capability verifier, the A2A console (which requires NetworkPolicy
-  enforcement, so an install recorded as `network-policy-enforcement: absent-accepted` runs none), the MCP server, the profile
+  the auth callout, the capability verifier, the MCP server, the profile
   dispatcher and the `hermes-bridge` container in front of the agent, whatever the
   `PlatformAgent`'s deprecated `spec.mode` says
   ([the upgrade guide](docs/site/src/content/docs/install/upgrade.md#moving-to-the-a2a-stack)

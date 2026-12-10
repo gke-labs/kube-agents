@@ -394,6 +394,90 @@ MUTATIONS: list[Mutation] = [
         "caller with no task, so a stale credential degrades instead of failing",
     ),
     Mutation(
+        "A3-task-credential-key-untrusted",
+        "agents/platform/scripts/task_credential.py",
+        ("    public = keys.get(issuer)\n",
+         "    public = keys.get(issuer) or decode_cluster_public_key(issuer)\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "read the key from the credential when the gate does not have it, since "
+        "the signature is checked against that key below -- a credential then "
+        "names the key that it is checked with",
+    ),
+    Mutation(
+        "A3-task-credential-signature-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    except InvalidSignature as exc:\n"
+         "        raise TaskCredentialError(\"task credential signature does not verify\") from exc\n",
+         "    except InvalidSignature:\n"
+         "        pass\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "take a credential whose signature does not verify, since its issuer is a "
+        "key that the gate trusts -- the signature is what ties the claims to "
+        "that key",
+    ),
+    Mutation(
+        "A3-task-credential-expiry-unchecked",
+        "agents/platform/scripts/task_credential.py",
+        ("    if not exp > now - skew:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "take a credential past its expiry, since the dispatcher mints one for "
+        "each task -- the expiry is what ends a credential with its task",
+    ),
+    Mutation(
+        "A3-task-credential-pod-unbound",
+        "agents/platform/scripts/task_credential.py",
+        ("        raise TaskCredentialError(\"the caller's ServiceAccount has no profile identity\")\n"
+         "    if not pod or claims.pod != pod:\n",
+         "        raise TaskCredentialError(\"the caller's ServiceAccount has no profile identity\")\n"
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the pod of the credential unread, since the pod UID is compared "
+        "on the next line -- the row holds each of the two on its own",
+    ),
+    Mutation(
+        "A3-task-credential-pod-uid-unbound",
+        "agents/platform/scripts/task_credential.py",
+        ("    if not pod_uid or claims.pod_uid != pod_uid:\n"
+         "        raise TaskCredentialError(\"task credential is for another pod UID\")\n"
+         "    if claims.profile != identity.profile:\n",
+         "    if False:\n"
+         "        raise TaskCredentialError(\"task credential is for another pod UID\")\n"
+         "    if claims.profile != identity.profile:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the pod UID of the credential unread, since the pod name is "
+        "compared on the line before -- a later pod can have the same name",
+    ),
+    Mutation(
+        "A3-task-credential-profile-unbound",
+        "agents/platform/scripts/task_credential.py",
+        ("    if claims.profile != identity.profile:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the profile of the credential unread, since the pod is compared "
+        "above -- the profile is what the caller's own identity entry names",
+    ),
+    Mutation(
+        "A3-task-credential-tier-unbound",
+        "agents/platform/scripts/task_credential.py",
+        ("    if claims.tier != identity.tier:\n",
+         "    if False:\n"),
+        "test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller",
+        "leave the tier of the credential unread, since the profile is compared "
+        "on the line before -- one profile has a caller for each of its tiers",
+    ),
+    Mutation(
+        "A3-exec-handler-drops-the-confined-command",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            argv, kubeconfig_context = confined.argv, confined.kubeconfig_context\n",
+         "            kubeconfig_context = confined.kubeconfig_context\n"),
+        "test_A3_the_exec_handler_confines_a_profile_call_to_the_target_of_its_credential",
+        "call the confinement, keep its context and run the command as the "
+        "caller sent it, since the call is still there for the row that reads "
+        "the source -- the command that runs is then not the one that the "
+        "confinement gave back",
+    ),
+    Mutation(
         "A3-profile-reports-the-dial",
         "agents/platform/scripts/credential_proxy.py",
         ('    (DIAL_PATH, (CALLER_ROLE_CHAT,)),\n',
@@ -4009,6 +4093,51 @@ Mutation(
         "test_A3_only_the_dispatchers_hold_notice_is_non_final_on_the_supervisor_subject",
         "let the subject agreement admit every non-final status on a "
         "supervisor subject, not only the dispatcher's hold notice",
+    ),
+    Mutation(
+        "A3-read-script-runs-without-the-claim",
+        "a2a/dispatch/admission.go",
+        ("\t\tif !d.cfg.unattendedFor(prof, tier) || d.jobs == nil || !prof.HasJobTemplate(tier) {\n",
+         "\t\tif d.jobs == nil || !prof.HasJobTemplate(tier) {\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "let a trigger's script run at the read tier in Job mode, so a read "
+        "task runs a script with no child-script claim the verifier compared",
+    ),
+    Mutation(
+        "A3-child-script-copied-unchecked",
+        "a2a/dispatch/admission.go",
+        ("\tif !answer.ChildScriptChecked {\n\t\treturn \"\"\n\t}\n\treturn script\n",
+         "\treturn script\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "copy the child script into the credential whatever the verifier's "
+        "answer, so a verifier from before the claim passes it unchecked",
+    ),
+    Mutation(
+        "A3-child-script-taken-from-params",
+        "a2a/dispatch/admission.go",
+        ("\tif childScript != \"\" {\n\t\tsc, ok := prof.Script(childScript)\n",
+         "\tif childScript == \"\" {\n\t\tchildScript = params[\"script\"]\n\t}\n\tif childScript != \"\" {\n\t\tsc, ok := prof.Script(childScript)\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "take the child script from the request's parameters when the "
+        "authority block names none",
+    ),
+    Mutation(
+        "A3-child-script-cache-skips-the-flag",
+        "a2a/dispatch/admission.go",
+        ("\t\treturn d.withChildScript(adm, childScript, p.answer)\n",
+         "\t\tadm.childScript = childScript\n\t\treturn adm, nil, nil\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "let a cached permit hand on the child script without the "
+        "verifier's flag, so a retry runs a script the verifier never compared",
+    ),
+    Mutation(
+        "A3-child-script-minted-from-the-confirm",
+        "a2a/dispatch/dispatcher.go",
+        ("\t\t\t\tproxy.ChildScript = h.childScript\n",
+         "\t\t\t\tproxy.ChildScript = h.childScript\n\t\t\t\tif h.script != nil {\n\t\t\t\t\tproxy.ChildScript = h.script.Name\n\t\t\t\t}\n"),
+        "test_A3_a_read_script_run_needs_the_child_script_claim",
+        "put the confirm's script on the credential in place of the admitted "
+        "child script, so the credential no longer checks the confirm",
     ),
     Mutation(
         "A3-run-claims-a2a-door-listed",

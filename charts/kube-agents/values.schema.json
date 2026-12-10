@@ -2385,6 +2385,10 @@
                   "properties": {
                     "enabled": {
                       "type": "boolean"
+                    },
+                    "delivery": {
+                      "type": "string",
+                      "enum": ["", "https", "socket"]
                     }
                   }
                 },
