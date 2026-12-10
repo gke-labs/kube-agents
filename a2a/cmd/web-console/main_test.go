@@ -1479,6 +1479,61 @@ console.log(JSON.stringify([pills("costs $120/month"), pills("set $pod_name firs
 	}
 }
 
+// A markdown link renders as an anchor, inside bold too (#8867), and only
+// for an http(s) URL. Code spans keep a link written inside them literal, and
+// the neighbours a link rule could break stay as they were: inline code
+// inside bold, bold alone, and pills next to a link.
+func TestPageRendersMarkdownLinksInsideAndOutsideBold(t *testing.T) {
+	script := `const SKILL_BY_NAME = { "gke-cost-analysis": { name: "gke-cost-analysis", cat: "fleet", desc: "" } };
+const skillUsage = new Map();
+` + pageJS(t, "escapeHtml", "skillInfo", "renderInline") + `
+const cases = {
+  boldLink: "**No pods in ` + "`kube-system`" + ` on [seeded-a](https://console.cloud.google.com/k/seeded-a?project=p&x=1) restarted.**",
+  plainLink: "see [seeded-a](https://example.com/a) now",
+  italicLink: "*[seeded-a](https://example.com/a)*",
+  scriptLink: "[click](javascript:alert(1))",
+  linkInCode: "run ` + "`[a](https://example.com/a)`" + ` as text",
+  codeInBold: "**use ` + "`kubectl get pods`" + ` first**",
+  boldOnly: "**bold** text",
+  quoteInUrl: "[x](https://example.com/a\"onmouseover=\"y)",
+  pillsAround: "@alice see [docs](https://example.com/@bob/$gke-cost-analysis) and $gke-cost-analysis",
+};
+const out = {};
+for (const [k, v] of Object.entries(cases)) out[k] = renderInline(v);
+console.log(JSON.stringify(out));`
+	var got map[string]string
+	if err := json.Unmarshal([]byte(runPageJS(t, script)), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	anchor := func(href, label string) string {
+		return `<a href="` + href + `" target="_blank" rel="noopener noreferrer">` + label + `</a>`
+	}
+	for name, want := range map[string][]string{
+		"boldLink":    {"<strong>No pods in <code>kube-system</code> on " + anchor("https://console.cloud.google.com/k/seeded-a?project=p&amp;x=1", "seeded-a") + " restarted.</strong>"},
+		"plainLink":   {"see " + anchor("https://example.com/a", "seeded-a") + " now"},
+		"italicLink":  {"*" + anchor("https://example.com/a", "seeded-a") + "*"},
+		"linkInCode":  {"run <code>[a](https://example.com/a)</code> as text"},
+		"codeInBold":  {"<strong>use <code>kubectl get pods</code> first</strong>"},
+		"boldOnly":    {"<strong>bold</strong> text"},
+		"pillsAround": {`<span class="mention-pill">@alice</span>`, anchor("https://example.com/@bob/$gke-cost-analysis", "docs"), `data-skill="gke-cost-analysis"`},
+	} {
+		for _, w := range want {
+			if !strings.Contains(got[name], w) {
+				t.Errorf("%s: renderInline = %s\nwant it to contain %s", name, got[name], w)
+			}
+		}
+	}
+	if strings.Contains(got["scriptLink"], "<a ") {
+		t.Errorf("a javascript: link became an anchor: %s", got["scriptLink"])
+	}
+	if strings.Contains(got["quoteInUrl"], `onmouseover="`) {
+		t.Errorf("a quote in a link's URL left the href: %s", got["quoteInUrl"])
+	}
+	if strings.Count(got["pillsAround"], "skill-pill") != 1 {
+		t.Errorf("a $name inside a link's URL became a skill pill: %s", got["pillsAround"])
+	}
+}
+
 func TestPageCountsEachSkillAndCardOnce(t *testing.T) {
 	script := `const sessionSkills = {}; const skillUsage = new Map(); const seenSpecialists = new Map();
 const nowSeconds = () => 1;

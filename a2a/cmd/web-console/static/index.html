@@ -4787,9 +4787,22 @@
       }
 
       // Inline formatting for text outside code fences, including @mention pills.
+      // Code spans are set aside first, so a link or a pill written inside
+      // backticks stays literal, and put back last. A markdown link becomes an
+      // anchor only for an http(s) URL, so a javascript: or data: target stays
+      // text; the label and URL are already escaped, so a quote cannot leave
+      // the href. A link inside bold is bold (#8867).
       function renderInline(text) {
         let html = escapeHtml(text);
-        html = html.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+        const codeSpans = [];
+        html = html.replace(/`([^`\n]+)`/g, (m0, code) => {
+          codeSpans.push(code);
+          return `\u0000${codeSpans.length - 1}\u0000`;
+        });
+        html = html.replace(
+          /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
+          '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
+        );
         html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
         html = html.replace(
           /(^|\s)(@[a-zA-Z0-9_.-]+)/g,
@@ -4804,6 +4817,10 @@
             Object.hasOwn(SKILL_BY_NAME, name) || skillUsage.has(name)
               ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
               : m0,
+        );
+        html = html.replace(
+          /\u0000(\d+)\u0000/g,
+          (m0, i) => (i < codeSpans.length ? `<code>${codeSpans[Number(i)]}</code>` : m0),
         );
         return html
           .split(/\n{2,}/)
