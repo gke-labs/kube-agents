@@ -129,6 +129,14 @@
       "description": "The helpers-cluster AgentProfile's persona (agents/helpers-cluster/persona) as a persona image (a2a/Dockerfile.persona-helpers-cluster): a manifest that grants no tools and declares the cluster target, and a short instructions file under /files, text only, on Debian for the staging copy."
     },
     {
+      "name": "persona-project-planner",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/persona-project-planner",
+      "tagPolicy": "release",
+      "pulledBy": "The worker pods of the project-planner AgentProfile: mounted at /persona, or copied there by a staging init container where image volumes are unavailable, on an install that defines that profile.",
+      "description": "The project-planner AgentProfile's persona (agents/project-planner/persona) as a persona image (a2a/Dockerfile.persona-project-planner): the manifest, instructions and skills (with the version-control skill's vcs.py) under /files, on Debian for the staging copy."
+    },
+    {
       "name": "a2a-authcallout",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/a2a-authcallout",

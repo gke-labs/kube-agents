@@ -329,6 +329,7 @@ check_literal_from debian a2a/Dockerfile.persona-tse . /files/
 check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
 check_literal_from debian a2a/Dockerfile.persona-helpers . /files/
 check_literal_from debian a2a/Dockerfile.persona-helpers-cluster . /files/
+check_literal_from debian a2a/Dockerfile.persona-project-planner . /files/
 
 # The calls above name their files, so a third plugin copied from the pair
 # (agentplugins/README.md, "Adding a plugin"), or a second persona image copied

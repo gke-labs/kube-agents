@@ -68,6 +68,8 @@ kube-agents/
 │   │   │                                          gke-* skills (scripts/skill_overlay.py)
 │   │   └── skills/                                SKILL.md bundles + each
 │   │                                              skill's references/ documents
+│   ├── project-planner/                           Read-only project-history persona
+│   │                                              (persona/: image persona-project-planner)
 │   └── tse/                                       Optional GKE Support Agent (tse) template:
 │       ├── AGENTS.md, SOUL.md, CAPABILITIES.md    persona and capability card
 │       ├── persona/                               the same agent in the persona format

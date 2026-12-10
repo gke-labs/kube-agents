@@ -374,6 +374,18 @@ jobs:
           push: true
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-helpers:${{ github.sha }}
+      # The project-planner AgentProfile's persona image (#8280), the same
+      # shape: text plus the version-control skill's vcs.py.
+      - name: Build and Push Project Planner Persona
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-persona-project-planner
+        with:
+          context: agents/project-planner/persona
+          file: a2a/Dockerfile.persona-project-planner
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-project-planner:${{ github.sha }}
 
       # The helpers-cluster profile's persona (#5622): the same, with the
       # cluster target as its parameters.
@@ -485,6 +497,7 @@ jobs:
           PERSONA_FLEET_AUDIT_DIGEST: ${{ steps.build-persona-fleet-audit.outputs.digest }}
           PERSONA_HELPERS_DIGEST: ${{ steps.build-persona-helpers.outputs.digest }}
           PERSONA_HELPERS_CLUSTER_DIGEST: ${{ steps.build-persona-helpers-cluster.outputs.digest }}
+          PERSONA_PROJECT_PLANNER_DIGEST: ${{ steps.build-persona-project-planner.outputs.digest }}
           A2A_AUTHCALLOUT_DIGEST: ${{ steps.build-a2a-authcallout.outputs.digest }}
           A2A_TOOLS_DIGEST: ${{ steps.build-a2a-tools.outputs.digest }}
           A2A_TEAMS_INBOUND_DIGEST: ${{ steps.build-a2a-teams-inbound.outputs.digest }}
@@ -508,6 +521,7 @@ jobs:
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-fleet-audit@$PERSONA_FLEET_AUDIT_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers@$PERSONA_HELPERS_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers-cluster@$PERSONA_HELPERS_CLUSTER_DIGEST"
+          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-project-planner@$PERSONA_PROJECT_PLANNER_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-authcallout@$A2A_AUTHCALLOUT_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-tools@$A2A_TOOLS_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-teams-inbound@$A2A_TEAMS_INBOUND_DIGEST"
