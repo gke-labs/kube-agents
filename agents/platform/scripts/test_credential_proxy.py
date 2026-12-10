@@ -9397,10 +9397,43 @@ class ServeRefusesAnUnauthenticatedTCPListenerTest(unittest.TestCase):
 class ServeTestsPutTheSharesBackTest(unittest.TestCase):
     """Each class that calls `serve` leaves the role shares as it found them."""
 
+    @staticmethod
+    def _calls_serve(case):
+        stack = [
+            member.__code__
+            for member in vars(case).values()
+            if isinstance(member, types.FunctionType)
+        ]
+        while stack:
+            code = stack.pop()
+            if "serve" in code.co_names:
+                return True
+            stack.extend(const for const in code.co_consts if isinstance(const, types.CodeType))
+        return False
+
     def test_each_serve_class_restores_the_shares(self):
+        import test_credential_proxy_metrics
+
         for attribute in _SERVE_SHARES:
             self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
-        for case in (BackendSocketModeTest, ServeArmsTheReadOnlyGateTest, ServeRefusesAnUnauthenticatedTCPListenerTest):
+        cases = (
+            BackendSocketModeTest,
+            ServeArmsTheReadOnlyGateTest,
+            ServeRefusesAnUnauthenticatedTCPListenerTest,
+            ServeStartsNoRelayOnAnExecPodTest,
+            test_credential_proxy_metrics.ServeWiringTest,
+        )
+        discovered = {
+            obj
+            for module in (sys.modules[__name__], test_credential_proxy_metrics)
+            for obj in vars(module).values()
+            if isinstance(obj, type)
+            and issubclass(obj, unittest.TestCase)
+            and obj is not ServeTestsPutTheSharesBackTest
+            and self._calls_serve(obj)
+        }
+        self.assertSetEqual(set(cases), discovered)
+        for case in cases:
             with self.subTest(case=case.__name__):
                 before = {attribute: getattr(CredentialProxyHandler, attribute) for attribute in _SERVE_SHARES}
                 result = unittest.TestResult()
@@ -15478,6 +15511,8 @@ class ServeStartsNoRelayOnAnExecPodTest(unittest.TestCase):
         pass
 
     def setUp(self):
+        for attribute in _SERVE_SHARES:
+            self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.policy_path = Path(self.tmp.name) / "policy.json"
