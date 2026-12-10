@@ -25,9 +25,9 @@ budget, is the only call made with them.
 
 What is published: one document, keyed by App id, of numbers only (each App's
 limit, used and remaining counts, reset and when it was read), written to
---publish (a gs:// object, through gcloud) after every round of reads, and to
-$ARTIFACTS for the job's record. An App that could not be read has no entry,
-and the units on its row do not pause. With
+--publish (a gs:// object, in one upload call with gcloud's access token) after
+every round of reads, and to $ARTIFACTS for the job's record. An App that could
+not be read has no entry, and the units on its row do not pause. With
 --duration it reads every --interval seconds until the duration has passed, so
 a periodic every five minutes with --duration 270 keeps the document about
 a minute fresh.
@@ -44,9 +44,10 @@ import os
 import pathlib
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
+import urllib.parse
+import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import ci_sweep_agent_pulls as sweep  # noqa: E402
@@ -82,6 +83,30 @@ GCLOUD_TIMEOUT_SECONDS = 60
 # The object is read before every eval unit, so it must never be served from
 # a cache older than the reading.
 CACHE_CONTROL = "no-cache"
+# The write is one objects.insert call, not `gcloud storage cp`: cp looks the
+# destination up first, and the publisher's grant is conditioned on this one
+# object's name, so the lookup of an object that does not exist yet is refused
+# for want of storage.objects.list and nothing was ever written. The insert
+# needs storage.objects.create (and storage.objects.delete to replace) on the
+# object alone.
+GS_URL_PREFIX = "gs://"
+UPLOAD_URL = "https://storage.googleapis.com/upload/storage/v1/b/%s/o?uploadType=multipart"
+UPLOAD_METHOD = "POST"
+UPLOAD_BOUNDARY = "kube-agents-minter-budget"
+UPLOAD_CONTENT_TYPE = "multipart/related; boundary=%s" % UPLOAD_BOUNDARY
+# One part of the multipart body (the object's metadata, then the document)
+# and the line that closes it.
+UPLOAD_PART = "--" + UPLOAD_BOUNDARY + "\r\nContent-Type: %s; charset=UTF-8\r\n\r\n%s\r\n"
+UPLOAD_END = "--" + UPLOAD_BOUNDARY + "--\r\n"
+DOCUMENT_CONTENT_TYPE = "application/json"
+# The object's metadata fields, as objects.insert names them.
+OBJECT_NAME = "name"
+OBJECT_CACHE_CONTROL = "cacheControl"
+OBJECT_CONTENT_TYPE = "contentType"
+HEADER_AUTHORIZATION = "Authorization"
+HEADER_CONTENT_TYPE = "Content-Type"
+HEADER_USER_AGENT = "User-Agent"
+ACCESS_TOKEN_ARGV = ("gcloud", "auth", "print-access-token")
 # main's exit when the rows that were read are published but some App never was.
 EXIT_SOME_APPS_UNREAD = 2
 
@@ -155,23 +180,54 @@ def read_budget(token, app_id, installation, now=time.time):
     }
 
 
+def bucket_and_object(target):
+    """(bucket, object name) of a gs://bucket/object target."""
+    bucket, _, name = target[len(GS_URL_PREFIX) :].partition("/") if target.startswith(GS_URL_PREFIX) else ("", "", "")
+    if not bucket or not name:
+        raise BudgetError("%s is not a gs://bucket/object target" % target)
+    return bucket, name
+
+
+def upload(url, headers, body):
+    """One POST to Cloud Storage. Raises urllib.error.HTTPError on a refusal."""
+    request = urllib.request.Request(url, data=body, headers=headers, method=UPLOAD_METHOD)
+    with urllib.request.urlopen(request, timeout=sweep.REQUEST_TIMEOUT_SECONDS) as response:
+        response.read()
+
+
 def publish(document, target, runner=subprocess.run):
-    """Writes the document to the gs:// target. Raises BudgetError on failure."""
-    with tempfile.TemporaryDirectory() as scratch:
-        path = os.path.join(scratch, ARTIFACT_FILE)
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(document, handle, sort_keys=True)
-        try:
-            copied = runner(
-                ["gcloud", "storage", "cp", "--cache-control=%s" % CACHE_CONTROL, path, target],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=GCLOUD_TIMEOUT_SECONDS,
-            )
-        except subprocess.TimeoutExpired:
-            raise BudgetError("gcloud did not finish writing %s in %ds" % (target, GCLOUD_TIMEOUT_SECONDS))
-    if copied.returncode != 0:
-        raise BudgetError("gcloud could not write %s: %s" % (target, copied.stderr.decode()[: sweep.GCLOUD_ERROR_CHARS]))
+    """Writes the document to the gs:// target. Raises BudgetError on failure.
+
+    The access token is gcloud's, for the identity the job runs as. It goes
+    to storage.googleapis.com in the request's header and into no message."""
+    bucket, name = bucket_and_object(target)
+    try:
+        minted = runner(list(ACCESS_TOKEN_ARGV), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=GCLOUD_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise BudgetError("gcloud did not give an access token to write %s in %ds" % (target, GCLOUD_TIMEOUT_SECONDS))
+    if minted.returncode != 0:
+        raise BudgetError("gcloud could not write %s: no access token: %s" % (target, minted.stderr.decode()[: sweep.GCLOUD_ERROR_CHARS]))
+    access = minted.stdout.decode("ascii", "replace").strip()
+    # Anything but one ASCII word would be refused as a header value by
+    # http.client, in an error that quotes it or that nothing here catches.
+    if len(access.split()) != 1 or not access.isascii():
+        raise BudgetError("gcloud could not write %s: its access token output is not one token" % target)
+    metadata = {OBJECT_NAME: name, OBJECT_CACHE_CONTROL: CACHE_CONTROL, OBJECT_CONTENT_TYPE: DOCUMENT_CONTENT_TYPE}
+    parts = [UPLOAD_PART % (DOCUMENT_CONTENT_TYPE, part) for part in (json.dumps(metadata), json.dumps(document, sort_keys=True))]
+    body = ("".join(parts) + UPLOAD_END).encode("utf-8")
+    headers = {
+        HEADER_AUTHORIZATION: "Bearer " + access,
+        HEADER_CONTENT_TYPE: UPLOAD_CONTENT_TYPE,
+        HEADER_USER_AGENT: sweep.USER_AGENT,
+    }
+    try:
+        upload(UPLOAD_URL % urllib.parse.quote(bucket, safe=""), headers, body)
+    except urllib.error.HTTPError as exc:
+        # Cloud Storage's own words for the refusal, which name the missing
+        # permission; the request's headers are not part of them.
+        raise BudgetError("Cloud Storage refused the write of %s: HTTP %d %s" % (target, exc.code, sweep.boskos_pool.error_body(exc)))
+    except (OSError, http.client.HTTPException) as exc:
+        raise BudgetError("Cloud Storage was not reached to write %s: %s" % (target, exc))
 
 
 def describe(document):
