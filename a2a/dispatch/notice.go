@@ -80,13 +80,11 @@ const waitHandOffFailed = "hand-off-failed"
 
 const (
 	// terminalEnvelopePrefix starts every dispatcher terminal's envelope id.
-	// On the five-token form the rest is fixed per task (terminalEnvelopeID),
-	// so a terminal re-published after a redelivery (the first was published
-	// but the ack never landed) is dropped by the stream's duplicate window
-	// rather than stored twice. On the six-token form the rest is random per
-	// retry loop (sixTokenTerminalID), so no other writer can store a message
-	// under it first.
+	// The rest is random per retry loop (drawTerminalID), on both forms.
 	terminalEnvelopePrefix = "env-dispatch-terminal-"
+	// terminalIDBytes is how many random bytes a terminal's id
+	// carries: 128 bits, more than any writer can guess.
+	terminalIDBytes = 16
 	// noticeRole is the A2A role of the terminal's message.
 	noticeRole = "agent"
 	// noticeTextKind is the A2A part kind of its text.
@@ -106,17 +104,6 @@ func noticeText(reason, detail string) string {
 		return noticeReasonPrefix + reason
 	}
 	return noticeReasonPrefix + reason + noticeDetailSeparator + detail
-}
-
-// terminalEnvelopeID is the envelope id of a task's dispatcher terminal on
-// the five-token form.
-// The TASKS stream's duplicate window is keyed on it alone, whatever the
-// subject, and a task id is unique only within its (profile, tier, kind)
-// durable, so it carries all four: a second profile's terminal for the same
-// task id is its own message, not a duplicate of the first's. The parts are
-// subject tokens, so none holds a dot and the dotted id is unambiguous.
-func terminalEnvelopeID(hk holdKey) string {
-	return terminalEnvelopePrefix + hk.profile + "." + hk.tier + "." + hk.kind + "." + hk.taskID
 }
 
 // publishTerminal is the dispatcher's one write to a task: a final status
@@ -143,32 +130,30 @@ func terminalEnvelopeID(hk holdKey) string {
 // long as it lasts.
 //
 // A duplicate ack is the write landing. The stream's duplicate window is
-// keyed on the envelope id alone, whatever the subject, so on the six-token
-// form the id is drawn at random (sixTokenTerminalID), kept in r while
+// keyed on the envelope id alone, whatever the subject, so the id is drawn
+// at random on both forms (drawTerminalID; the five-token form as the
+// six-token one, #6883), kept in r while
 // attempts succeed and drawn again after any that fails: no other writer can
 // store a message under an id it can't predict, or one it saw on a send that
 // wasn't stored, so a duplicate can only be this terminal's own earlier send
 // (#6883). A predictable id would let a message planted under it first, on a
 // subject readers don't take as this task's terminal, swallow the real one.
-// The cost: a dispatcher that restarts between the publish and the settle
-// re-publishes under a new id, so the subject can hold a second identical
-// final status, which readers fold past (the first final ends the fold).
+// The cost: a send stored but whose ack was lost, or a dispatcher that
+// restarts between the publish and the settle, re-publishes under a new id,
+// so the subject can hold a second identical final status, which readers
+// fold past (the first final ends the fold).
 func (d *Dispatcher) publishTerminal(ctx context.Context, r *terminalRefusal, hk holdKey, sub *lib.Envelope, state lib.TaskState, reason, detail string) error {
 	if r == nil {
 		r = &terminalRefusal{}
 	}
 	subject := d.src.Config().SupervisorSubjectFor(hk.profile, sub.TaskID)
-	id := terminalEnvelopeID(hk)
-	if subject != lib.TaskSupervisorSubject(hk.profile, sub.TaskID) {
-		if r.id == "" {
-			var err error
-			if r.id, err = sixTokenTerminalID(); err != nil {
-				return fmt.Errorf("draw the %s terminal's envelope id: %w", reason, err)
-			}
+	if r.id == "" {
+		var err error
+		if r.id, err = drawTerminalID(); err != nil {
+			return fmt.Errorf("draw the %s terminal's envelope id: %w", reason, err)
 		}
-		id = r.id
 	}
-	env, err := terminalEnvelope(sub, state, reason, detail, lib.WithEnvelopeID(id))
+	env, err := terminalEnvelope(sub, state, reason, detail, lib.WithEnvelopeID(r.id))
 	if err != nil {
 		return fmt.Errorf("build the %s terminal: %w", reason, err)
 	}
@@ -191,19 +176,15 @@ func (d *Dispatcher) publishTerminal(ctx context.Context, r *terminalRefusal, hk
 	return err
 }
 
-// sixTokenTerminalID is a six-token terminal's envelope id: the prefix and
+// drawTerminalID is a dispatcher terminal's envelope id: the prefix and
 // 128 bits from crypto/rand, which no other writer can predict.
-func sixTokenTerminalID() (string, error) {
-	var b [sixTokenTerminalIDBytes]byte
+func drawTerminalID() (string, error) {
+	var b [terminalIDBytes]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}
 	return terminalEnvelopePrefix + hex.EncodeToString(b[:]), nil
 }
-
-// sixTokenTerminalIDBytes is how many random bytes a six-token terminal's id
-// carries: 128 bits, more than any writer can guess.
-const sixTokenTerminalIDBytes = 16
 
 // publishAckOn is c.PublishAck, or the test hook publishAck in its place.
 func (d *Dispatcher) publishAckOn(ctx context.Context, c *lib.Client, subject string, env *lib.Envelope) (uint64, bool, error) {

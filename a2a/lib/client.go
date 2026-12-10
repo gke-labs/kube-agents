@@ -746,8 +746,8 @@ func (c *Client) PublishSeq(ctx context.Context, subject string, env *Envelope, 
 // duplicate window, on any subject, so nothing was stored for this publish
 // and the sequence is the earlier message's. A duplicate is the caller's own
 // write landing only when no other writer could have stored a message under
-// that id first: the dispatcher's six-token terminal draws its id at random
-// for that reason (#6883).
+// that id first: the dispatcher's terminal draws its id at random, on both
+// forms, for that reason (#6883).
 //
 // Without options PublishAck is one attempt. With WithResend, a
 // publish whose ack is lost is sent again under the same envelopeId
