@@ -397,8 +397,7 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 # token's prefix and as much of the joiner alphabet as follows it
 # (WRAPPED_TOKEN_HEAD), ending in one of WRAPPED_TOKEN_JOINERS; then any spaces
 # or tabs, a line break, the next line's indent, and the run that starts that
-# line. The head,
-# the break and the run become one REDACTED when:
+# line. The head, the blanks, the break and the run become one REDACTED when:
 # - the run is all its line holds up to the line's end (trailing spaces or
 #   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that blanks
 #   and then a `:` or `=` don't follow. Anything else after the run is the

@@ -273,8 +273,13 @@ func TestScrubTakesBlanksAfterTheHeadAsItsLinesEnd(t *testing.T) {
 			}
 		})
 	}
-	in := "token: xoxb-SYNTHETIC-WRAP- \nnext line of the answer"
-	if got := Scrub(in, nil); !strings.HasSuffix(got, "\nnext line of the answer") {
-		t.Fatalf("Scrub(%q) = %q, want the next line kept", in, got)
+	for _, in := range []string{
+		"token: xoxb-SYNTHETIC-WRAP- \nnext line of the answer",
+		"token: xoxb-SYNTHETIC-WRAP-TAIL0 \nNEXT0",
+	} {
+		next := in[strings.IndexByte(in, '\n'):]
+		if got := Scrub(in, nil); !strings.HasSuffix(got, next) {
+			t.Fatalf("Scrub(%q) = %q, want the next line kept", in, got)
+		}
 	}
 }

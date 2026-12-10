@@ -324,7 +324,10 @@ class AuditRedactor:
         OPENAI_TOKEN_PATTERN,
     )
     # Eight or more characters a part, the credential broker's minimum
-    # (credential_shapes.py), so the two read the same JWTs (#9003).
+    # (credential_shapes.py, #9003). So the glued-key gap above starts at a
+    # key of eight characters: one that fills a whole third part after a
+    # short two-part run (`eyJ<8>.<8>.password=v`) is masked as the JWT's last
+    # part, and the value after the sign stays, as in the broker.
     JWT_PATTERN = re.compile(
         r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"
     )
@@ -333,8 +336,8 @@ class AuditRedactor:
     # too). The head is a token's prefix and as much of the joiner alphabet
     # as follows it (WRAPPED_TOKEN_HEAD_PATTERN), ending in one of
     # WRAPPED_TOKEN_JOINERS; then any spaces or tabs, a line break, the next
-    # line's indent, and the run that starts that line. The head, the break and the run become one
-    # marker when:
+    # line's indent, and the run that starts that line. The head, the blanks,
+    # the break and the run become one marker when:
     # - the run is all its line holds up to the line's end (trailing spaces or
     #   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that
     #   blanks and then a `:` or `=` don't follow. Anything else after the
