@@ -361,10 +361,10 @@ func holdNoticeText(why string) string {
 // `submitted` status from DispatcherSession, the one non-final status a
 // supervisor subject admits (lib.IsDispatcherHoldNotice, #4362), with text
 // as its one part, under an envelope id of the hold notice's own prefix and
-// 128 random bits from crypto/rand (as sixTokenTerminalID, #6883): no other
+// 128 random bits from crypto/rand (as drawTerminalID, #6883): no other
 // writer can plant a message under it first to swallow the notice.
 func holdNoticeEnvelope(sub *lib.Envelope, text string) (*lib.Envelope, error) {
-	var b [sixTokenTerminalIDBytes]byte
+	var b [terminalIDBytes]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return nil, err
 	}
