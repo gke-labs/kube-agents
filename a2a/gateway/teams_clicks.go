@@ -74,6 +74,10 @@ type teamsQuestion struct {
 	conversation string
 	asks         bool
 	choices      []string
+	// gateway is a card whose choices are the gateway's to answer
+	// (chatmsg.Choice.Gateway): a press on it is the gateway's even when its
+	// data lost its mark.
+	gateway bool
 }
 
 // teamsPendingAnswer is a press, or a typed reply to an open question,
@@ -174,7 +178,8 @@ func (a *TeamsAdapter) trackQuestion(id, conversation string, m *chatmsg.Message
 	for i, c := range m.Choices {
 		labels[i] = c.Text
 	}
-	q := teamsQuestion{conversation: conversation, asks: asksQuestion(m.Choices), choices: labels}
+	q := teamsQuestion{conversation: conversation, asks: asksQuestion(m.Choices), choices: labels,
+		gateway: chatmsg.MessageGatewayOwned(m)}
 	ux.questions[id] = q
 	remember(&ux.questionsOrder, id, func(k string) { ux.dropQuestionLocked(k) })
 	switch {
@@ -305,12 +310,17 @@ func (a *TeamsAdapter) choicePress(act *teamsActivity, press teamsPress, convers
 		return InboundMessage{}, "duplicate delivery of " + act.ID
 	}
 	turn := gchatClickID(pressed, act.ID)
-	if press.Gateway {
-		// The gateway's to answer (#8959): the presser's message alone. No
-		// claim, so the next press is a turn too; nothing waits on the
-		// verdict, so the card is never drawn answered here. The data is the
-		// press's, so this is never authority: the gateway decides who may
-		// answer, and edits the message itself.
+	a.mu.Lock()
+	recorded := a.uxLocked().questions[pressed].gateway
+	a.mu.Unlock()
+	if press.Gateway || recorded {
+		// The gateway's to answer (#8959), by the button's mark or by the
+		// adapter's record of the card (so a press whose mark was stripped
+		// is the gateway's too): the presser's message alone. No claim, so
+		// the next press is a turn too; nothing waits on the verdict, so the
+		// card is never drawn answered here. The data is the press's, so
+		// this is never authority: the gateway decides who may answer, and
+		// edits the message itself.
 		return InboundMessage{
 			Conversation: teamsConversationID(conversation),
 			Kind:         kind,

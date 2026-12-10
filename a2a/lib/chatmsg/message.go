@@ -149,6 +149,16 @@ type Choice struct {
 	Gateway bool `json:"gateway,omitempty"`
 }
 
+// MessageGatewayOwned is GatewayOwned for a whole message: false for no
+// message, no choices, or a mix (which no renderer draws).
+func MessageGatewayOwned(m *Message) bool {
+	if m == nil {
+		return false
+	}
+	owned, err := GatewayOwned(m.Choices)
+	return err == nil && owned
+}
+
 // GatewayOwned reports whether choices are the gateway's to answer
 // (Choice.Gateway on each), and refuses a mix: a message has one owner, so
 // the adapter either settles it or leaves it to the gateway.

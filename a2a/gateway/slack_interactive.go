@@ -174,6 +174,13 @@ type slackUX struct {
 	// questions is each conversation's open question, the latest posted.
 	questions      map[string]slackQuestion
 	questionsOrder []string
+	// gatewayOwned holds each message (channel/ts) the adapter laid out with
+	// choices that are the gateway's to answer (chatmsg.Choice.Gateway), so
+	// a press on one is the gateway's even when the payload's action id
+	// lost its mark: who owns a message is the adapter's record, not the
+	// press's word.
+	gatewayOwned      map[string]bool
+	gatewayOwnedOrder []string
 	// credits is each conversation's verified shortcut credit line until the
 	// shortcut's own task starts there (slack_shortcut.go).
 	credits      map[string]slackCredit
@@ -185,7 +192,7 @@ func (s *SlackAdapter) uxLocked() *slackUX {
 	if s.ux == nil {
 		s.ux = &slackUX{pending: map[string]slackPending{}, claims: map[string]bool{},
 			answered: map[string]bool{}, lines: map[string]string{}, questions: map[string]slackQuestion{},
-			credits: map[string]slackCredit{}}
+			credits: map[string]slackCredit{}, gatewayOwned: map[string]bool{}}
 	}
 	return s.ux
 }
@@ -253,6 +260,7 @@ func (s *SlackAdapter) noteQuestion(conversation string, q slackQuestion) {
 // never displaces a question that is open. Called once Slack has the message.
 func (s *SlackAdapter) trackQuestion(conversation, ts string, m OutMessage) {
 	channel, thread, _ := slackChannelThread(conversation)
+	s.noteGatewayOwned(channel+"/"+ts, chatmsg.MessageGatewayOwned(m.Chat))
 	if m.Chat != nil && m.Chat.Plan != nil {
 		// A card moved: the Home tab's running list reads the board again.
 		s.homeChanged(true)
@@ -302,6 +310,27 @@ func (s *SlackAdapter) trackQuestion(conversation, ts string, m OutMessage) {
 	s.noteQuestion(conversation, slackQuestion{channel: channel, thread: thread, ts: ts, text: text, title: title,
 		blocks: blocks, attachments: attachments})
 	s.homeChanged(false)
+}
+
+// noteGatewayOwned records whether the message at key (channel/ts) is laid
+// out with gateway-owned choices. A message becoming one forgets any answer
+// the adapter drew on it before, so no old line rides under the gateway's
+// buttons.
+func (s *SlackAdapter) noteGatewayOwned(key string, owned bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ux := s.uxLocked()
+	if !owned {
+		if ux.gatewayOwned[key] {
+			delete(ux.gatewayOwned, key)
+			forget(&ux.gatewayOwnedOrder, key)
+		}
+		return
+	}
+	ux.gatewayOwned[key] = true
+	remember(&ux.gatewayOwnedOrder, key, func(k string) { delete(ux.gatewayOwned, k) })
+	delete(ux.answered, key)
+	delete(ux.lines, key)
 }
 
 // asksQuestion is whether choices hold one the adapter settles: neither an
@@ -536,6 +565,11 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 	if strings.TrimSpace(text) == "" {
 		return InboundMessage{}, false
 	}
+	if !gatewayOwned {
+		s.mu.Lock()
+		gatewayOwned = s.uxLocked().gatewayOwned[p.Channel.ID+"/"+p.Message.TS]
+		s.mu.Unlock()
+	}
 	turn := InboundMessage{
 		Conversation: conversation,
 		Kind:         kind,
@@ -545,7 +579,9 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		Click:        true,
 	}
 	if gatewayOwned {
-		// The gateway's to answer (#8959): the presser's message alone. No
+		// The gateway's to answer (#8959), by the button's mark or by the
+		// adapter's record of the message (so a press whose mark was
+		// stripped is the gateway's too): the presser's message alone. No
 		// claim, so the next press is a turn too; nothing waits on the
 		// verdict, so the message is never drawn answered here. The action
 		// id and value are the payload's, so this is never authority: the

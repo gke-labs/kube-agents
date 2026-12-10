@@ -840,6 +840,25 @@ func TestGchatGatewayOwnedClickPassesThroughUnclaimed(t *testing.T) {
 	asker := click("sender@example.com")
 	a.InboundVerified(asker.Conversation, asker.MessageID, false)
 	a.InboundVerified(asker.Conversation, asker.MessageID, true)
+	// A click whose parameters lost their mark is still the gateway's: who
+	// owns the message is the adapter's record, not the click's word.
+	stripped := gchatClickEvent(t)
+	stripped.click.User.Email = "third@example.com"
+	msg, reason := a.classify(stripped)
+	if reason != "" || msg.AuthorID != "third@example.com" {
+		t.Fatalf("a stripped click on a gateway-owned message: %+v (%s)", msg, reason)
+	}
+	a.InboundVerified(msg.Conversation, msg.MessageID, true)
+	// A redelivered click is one turn, and a click with no event time, which
+	// the ring cannot dedupe and no claim stands in for, is no turn.
+	if _, reason := a.classify(stripped); !strings.Contains(reason, "duplicate") {
+		t.Errorf("a redelivered gateway-owned click: %q", reason)
+	}
+	timeless := gchatClickEvent(t)
+	timeless.click.EventTime = ""
+	if _, reason := a.classify(timeless); !strings.Contains(reason, "no event time") {
+		t.Errorf("a gateway-owned click with no event time: %q", reason)
+	}
 	f.mu.Lock()
 	calls := len(f.calls)
 	f.mu.Unlock()

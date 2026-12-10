@@ -690,6 +690,13 @@ func TestTeamsGatewayOwnedPressPassesThroughUnclaimed(t *testing.T) {
 	asker := press("f:41", testTeamsUser, "Keep this conversation", 1)
 	a.InboundVerified(asker.Conversation, asker.MessageID, false)
 	a.InboundVerified(asker.Conversation, asker.MessageID, true)
+	// A press whose data lost its mark is still the gateway's: who owns the
+	// card is the adapter's record, not the press's word.
+	stripped, reason := a.classify(decodeTeamsActivity(t, testTeamsPress("f:42", testTeamsPosted, teamsChoice("Start fresh", 0, "Start fresh"))))
+	if reason != "" {
+		t.Fatalf("a stripped press on a gateway-owned card: %s", reason)
+	}
+	a.InboundVerified(stripped.Conversation, stripped.MessageID, true)
 	a.rewrites.Wait()
 	if n := teamsCallCount(relay); n != 1 {
 		t.Errorf("%d calls, want the post alone: the adapter edited a gateway-owned card", n)

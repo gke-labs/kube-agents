@@ -2976,12 +2976,16 @@ three suggested prompts. `agent_session_stopped` is the Stop button, above.
 **A choice the gateway answers (#8959).** A choice marked `gateway` (`chatmsg.Choice.Gateway`)
 is one whose answer the gateway owns, such as a confirm only the asker may give. On every
 adapter its button says so: Slack's action id is `kage.gchoice.<n>`, Google Chat's click carries
-the parameter `gateway=1`, and Teams' press data carries `gateway: true`. A press on it is the
-presser's message and nothing more. The adapter admits and deduplicates it as any press, and
-then claims nothing, so the next press is a turn too. Whatever the verdict, it writes no
-answered line and keeps the buttons. The message is no open question, so a typed reply doesn't
-answer it. The gateway settles the message itself, by its update key, which also leaves Slack
-no redraw to race the gateway's edit. The mark rides in the button, so any press can carry it,
+the parameter `gateway=1`, and Teams' press data carries `gateway: true`. The adapter also
+records the message as the gateway's when it lays it out, so a press on it whose mark was
+stripped is the gateway's too, while the adapter remembers the message. A press on it is the
+presser's message and nothing more. The adapter admits and deduplicates it as any press (a
+Google Chat click with no event time, which the dedupe can't key, is dropped), and then claims
+nothing, so the next press is a turn too. Whatever the verdict, it writes no answered line and
+keeps the buttons. The message is no open question, so a typed reply doesn't answer it, and
+laying a message out as the gateway's forgets any line drawn on it before. The gateway settles
+the message itself, by editing it, which also leaves Slack no redraw to race the gateway's
+edit. The mark rides in the button, so any press can carry it,
 and it is never authority. It only sends the press to the gateway as the presser's text, where
 the gateway's own checks decide: who may answer, a prompt still open, a reply it recognises.
 A message's choices are all the gateway's or none (`chatmsg.GatewayOwned`), so a mixed one

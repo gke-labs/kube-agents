@@ -150,6 +150,10 @@ type gchatQuestion struct {
 	conversation string
 	asks         bool
 	choices      []string
+	// gateway is a message whose choices are the gateway's to answer
+	// (chatmsg.Choice.Gateway): a click on it is the gateway's even when
+	// its parameters lost their mark.
+	gateway bool
 }
 
 // gchatPendingClick is a click handed to the gateway and not yet verified:
@@ -270,7 +274,8 @@ func (a *GoogleChatAdapter) trackQuestion(name, conversation string, m *chatmsg.
 	for i, c := range m.Choices {
 		labels[i] = c.Text
 	}
-	q := gchatQuestion{conversation: conversation, asks: asksQuestion(m.Choices), choices: labels}
+	q := gchatQuestion{conversation: conversation, asks: asksQuestion(m.Choices), choices: labels,
+		gateway: chatmsg.MessageGatewayOwned(m)}
 	ux.questions[name] = q
 	remember(&ux.questionsOrder, name, func(k string) { ux.dropQuestionLocked(k) })
 	switch {
@@ -394,12 +399,20 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		a.mu.Unlock()
 		return InboundMessage{}, "duplicate delivery of click " + id
 	}
-	if click.Parameters[gchatChatParamGateway] == gchatChatParamGatewayValue {
-		// The gateway's to answer (#8959): the clicker's message alone. No
+	if q, ok := ux.questions[ev.Message.Name]; click.Parameters[gchatChatParamGateway] == gchatChatParamGatewayValue || (ok && q.gateway) {
+		// The gateway's to answer (#8959), by the button's mark or by the
+		// adapter's record of the message (so a click whose mark was
+		// stripped is the gateway's too): the clicker's message alone. No
 		// claim, so the next click is a turn too; nothing waits on the
 		// verdict, so the message is never drawn answered here. The
 		// parameters are the event's, so this is never authority: the
 		// gateway decides who may answer, and edits the message itself.
+		if click.EventTime == "" {
+			// No claim stands in for the dedupe ring here, so a click with
+			// no id of its own could be delivered as a turn twice.
+			a.mu.Unlock()
+			return InboundMessage{}, "a click on a gateway-owned choice with no event time"
+		}
 		bound := a.clickConversationLocked(ev)
 		a.rememberUserLocked(click.User)
 		a.mu.Unlock()
