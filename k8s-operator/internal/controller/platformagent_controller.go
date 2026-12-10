@@ -366,6 +366,7 @@ const (
 	hostPathDroppedReason        = "HostPathVolumeDropped"
 	watcherTokenDroppedReason    = "WatcherTokenVolumeDropped" // #nosec G101 -- Condition reason, not a credential
 	caBundleDroppedReason        = "A2ACABundleEntryDropped"
+	gatewayVolumeDroppedReason   = "OperatorVolumeEntryDropped"
 	// hostPathDroppedEntryFormat renders one dropped entry as the author would
 	// find it in the spec: field, index, name, and the host path it asked for.
 	hostPathDroppedEntryFormat = "%s[%d] %q (hostPath %s)"
@@ -432,6 +433,17 @@ const (
 		"name, or a mount at, under or above that path, is refused by the API server or replaces or hides the bundle. " +
 		"A container that mounts " + agentv1alpha1.A2ANATSCAVolumeName + " by name gets the operator's bundle. Remove " +
 		"the entries from the spec to clear this condition."
+	// gatewayVolumeDroppedMessageFormat is the same condition's report of the
+	// entries stripGatewayReservedVolumes and the credential mount strips
+	// take (#8853). The webhook refuses them, so a CR reaches the strip only
+	// when admission did not run, or for a credential mount the stored object
+	// already had (the webhook's ratchet).
+	gatewayVolumeDroppedMessageFormat = "Entries that shadow a volume the operator renders into the agent Pod, or mount " +
+		"one of its credential volumes, are left out of the Pod template the operator renders: %s. A second volume under " +
+		"one of those names is refused by the API server. The credential volumes are mounted only by the operator's " +
+		"own containers, and by the declared bridge sidecar for the two the rendered bridge carries (" +
+		agentCredentialProxyTokenVolume + ", " + shellSandboxClientKeyVolume + "). A container that mounts any other " +
+		"operator volume by name gets the operator's volume. Remove the entries from the spec to clear this condition."
 	hostPathDroppedEntrySeparator = ", "
 	// hostPathDroppedEntryBudget bounds the joined entries, and
 	// hostPathDroppedOverflowFormat counts whatever did not fit. Volume names
@@ -6493,8 +6505,9 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // volumesDroppedReason returns the VolumesDropped condition's Reason for the
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
-// mount is and no hostPath is, and A2ACABundleEntryDropped when only entries
-// shadowing the bus CA bundle are dropped.
+// mount is and no hostPath is, A2ACABundleEntryDropped when entries
+// shadowing the bus CA bundle are among them, and OperatorVolumeEntryDropped
+// when only the entries gatewayVolumeDroppedEntries names are.
 func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	if len(hostPathVolumes(agent)) > 0 {
 		return hostPathDroppedReason
@@ -6502,7 +6515,10 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	if len(watcherTokenDroppedEntries(agent)) > 0 {
 		return watcherTokenDroppedReason
 	}
-	return caBundleDroppedReason
+	if len(caBundleDroppedEntries(agent)) > 0 {
+		return caBundleDroppedReason
+	}
+	return gatewayVolumeDroppedReason
 }
 
 // hostPathDroppedConditionCurrent reports whether the VolumesDropped condition
@@ -6663,6 +6679,9 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
+	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -6698,6 +6717,55 @@ func caBundleDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
 	for i, st := range agent.Spec.Deployment.Storages {
 		if agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
 			entries = append(entries, fmt.Sprintf(caBundleDroppedMountEntryFormat, storagesField, i, st.Name, st.MountPath))
+		}
+	}
+	return entries
+}
+
+// gatewayVolumeDroppedEntries names, field and index, each user entry the
+// render strips under platformagent_gateway_volume_names.go: a volume on either
+// volume list under a reserved operator name, and a mount of one of the
+// operator's credential volumes on extraVolumeMounts, an init container, or a
+// sidecar other than the declared bridge (which keeps the executor volumes).
+// The same predicates as the strips, read back against the spec.
+func gatewayVolumeDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
+	if agent.Spec.Deployment == nil {
+		return nil
+	}
+	var entries []string
+	for _, list := range []struct {
+		field   string
+		volumes []corev1.Volume
+	}{
+		{hostPathExtraVolumesField, agent.Spec.Deployment.ExtraVolumes},
+		{hostPathSidecarVolumesField, agent.Spec.Deployment.SidecarVolumes},
+	} {
+		for i, v := range list.volumes {
+			if GatewayVolumeNameReserved(agent, v.Name) {
+				entries = append(entries, fmt.Sprintf(watcherAudienceDroppedEntryFormat, list.field, i, v.Name))
+			}
+		}
+	}
+	for i, m := range agent.Spec.Deployment.ExtraVolumeMounts {
+		if GatewayVolumeMountRefused(m.Name, false) {
+			entries = append(entries, fmt.Sprintf(watcherAudienceDroppedEntryFormat, extraVolumeMountsField, i, m.Name))
+		}
+	}
+	for _, list := range []struct {
+		field      string
+		containers []corev1.Container
+		sidecars   bool
+	}{
+		{initContainersField, agent.Spec.Deployment.InitContainers, false},
+		{sidecarsField, agent.Spec.Deployment.Sidecars, true},
+	} {
+		for ci, c := range list.containers {
+			onBridge := list.sidecars && a2aIsBridgeSidecar(c)
+			for mi, m := range c.VolumeMounts {
+				if GatewayVolumeMountRefused(m.Name, onBridge) {
+					entries = append(entries, fmt.Sprintf(watcherContainerMountDroppedEntryFormat, list.field, ci, mi, m.Name))
+				}
+			}
 		}
 	}
 	return entries
