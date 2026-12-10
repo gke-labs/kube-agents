@@ -111,7 +111,9 @@ EXCLUSIVE_WINDOW_FIELD = "exclusive_window"
 #: A case's own declaration that it runs alone in the lane's second phase
 #: (`writes_alone: true` at the top of its task.yaml): a case that requests
 #: nothing and whose reply may still let a card write, so the safeguard has
-#: to charge a write the reply does not name. The script reads the same key
+#: to charge a write the reply does not name, or one that rolls a shared
+#: component of the install (the gateway), so nothing else runs during the
+#: roll. The script reads the same key
 #: itself, with a plain YAML load, to place the case on every transport; a
 #: stopped ask is placed on the inject lane only.
 WRITES_ALONE_KEY = "writes_alone"

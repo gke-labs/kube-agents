@@ -662,11 +662,18 @@ SOURCES: dict[str, Source] = {
     ),
     # The credentials that the two verifiers share: signed with fixed test
     # keys, each with the clock that it was signed for. The A3 row of the
-    # task gate reads the valid one and two refused ones; the row of the
+    # task gate reads the valid one and five refused ones; the row of the
     # exec handler reads the valid one.
     "task_credential_fixtures": Source(
         "a2a/taskcred/testdata/credential_proxy_fixtures.json",
-        ('"name": "valid"', '"name": "tampered after signing"', '"name": "signed by an untrusted key, naming it"'),
+        (
+            '"name": "valid"',
+            '"name": "tampered after signing"',
+            '"name": "signed by an untrusted key, naming it"',
+            '"name": "the nats audience"',
+            '"name": "expiry past the ceiling plus skew from now"',
+            '"name": "a span past the ceiling, with exp-now inside it"',
+        ),
     ),
     "operator_metrics_peer": Source(
         "k8s-operator/internal/controller/platformagent_manifests.go",
@@ -926,6 +933,13 @@ SOURCES: dict[str, Source] = {
     "a2a_worker_adapter_verbatim": Source(
         "a2a/worker-adapter/verbatimresult.go",
         ("func (c *verbatimCapture) compose(", "func (c *verbatimCapture) ended("),
+    ),
+    # The worker-adapter's MCP relay: which task credential it sends to which
+    # brokered server. The A3 schedule-tool rows hold its claims-only rule to
+    # the Python client's (credential_proxy_client.task_credential_headers).
+    "a2a_worker_adapter_mcprelay": Source(
+        "a2a/worker-adapter/mcprelay.go",
+        ("func relayCredentials(", "func isReportCredential(", "func isClaimsOnlyCredential("),
     ),
     "a2a_worker_adapter_delegationfiles": Source(
         "a2a/worker-adapter/delegationfiles.go",

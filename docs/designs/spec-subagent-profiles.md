@@ -178,11 +178,16 @@ spec:
 | `delegates`                             | Optional, default `false`. The profile's tasks may delegate; the gateway refuses a delegation from a profile without it (`delegation.profile-not-delegating`, #6789). Rendered onto the card, and onto the worker as `A2A_PROFILE_DELEGATES=true` in place of `A2A_DELEGATE_TOOL=off`, so its worker offers the delegate tool and a task that delegates waits open for its children (`spec-chatops-gateway.md`, "The profile parent's wait").                                                                                                                                                        |
 | `allowedTiers`                          | Optional, default `[read]`. The tiers this profile may run at, `read` and `unattended` (#3660, "Tiers and identity"). A task runs at its requester's tier and the dispatcher refuses one whose tier is not listed; a pinned production profile might allow only `read`. Tier is authority, so it lives on the CR, never in the persona.                                                                                                                                                                                                                                                              |
 | `parameters`                            | Optional. The task parameters the persona declares, `[{name, required}]`, at most 16 (amended 10/28, #3655). The gateway routes cluster work by them and the dispatcher refuses a submission missing a required one, since neither can read the persona image; the worker refuses to run when this list and the persona's differ.                                                                                                                                                                                                                                                                    |
-| `targetShape`                           | Optional, with one value, `namespace`: the mark of a bound profile, as [`profile-namespace-bound.md`](profile-namespace-bound.md) proposes it ("The profile and the binding"). The CRD holds a profile with the mark to the closed list of fields of that proposal. It refuses each other field, the tier name `unattended` (a `Tier` of the mode `unattended` with another name passes the CRD) and a parameter named `project`, `location` or `cluster`, and the profile must declare `namespace` as a required parameter. No component reads the mark yet.                                        |
+| `targetShape`                           | Optional, with one value, `namespace`: the mark of a bound profile, as [`profile-namespace-bound.md`](profile-namespace-bound.md) proposes it ("The profile and the binding"). The CRD holds a profile with the mark to the closed list of fields of that proposal. It refuses each other field, the tier name `unattended` (a `Tier` of the mode `unattended` with another name passes the CRD) and a parameter named `project`, `location` or `cluster`, and the profile must declare `namespace` as a required parameter. The operator reads the mark for the warm pool (below the table).        |
 | `resources`                             | Pod resources. Default is the demo-proven class: 250m/512Mi requests, 1 CPU/2Gi limits.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 Everything here renders on every install; the `spec.mode` switch that once held it dark
 is gone.
+
+The operator reads `targetShape` for the warm pool: the pool worker of a profile with the mark
+ends after each task that reached its start, and the kubelet starts its container again, so
+the restart of the container, with the kubelet's back-off, is added to the time between two
+tasks. No other component reads the mark yet.
 
 As built, the CRD reserves the name `platform`, because the Hermes bridge is that addressee's
 executor, and refuses a new profile named `session`, the gateway's session route (one created
@@ -676,7 +681,10 @@ pod for the wake is expected, so the adapter publishes `completed` with that res
 and exits 0 instead.
 
 **A panic while the adapter handles one task.** It is recovered, and the process keeps
-serving: a session pod or a profile pod takes its next task in the same process. Three places
+serving: a session pod or a profile pod takes its next task in the same process. The
+exception is the worker of the warm pool of a profile with the mark
+(`spec.targetShape: namespace`): it ends after each task that reached its start, the kubelet
+starts its container again, and its next task runs in that new process. Three places
 are guarded: one task's run, from the terminal check to the terminal (the adapter's
 `execute`, which every caller goes through); the harness's start, between the process
 starting and the run loop taking it over; and each harness stdout line's decode, on the

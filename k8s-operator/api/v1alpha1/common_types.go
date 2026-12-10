@@ -2474,8 +2474,8 @@ type IntegrationSpec struct {
 	// Repositories declares the repositories this agent works with, each on
 	// one of Forges, and what the agent does with it. The operator seeds them
 	// into the gitops-state ConfigMap: the GitOps repository and the managed
-	// ones into managed_repos, in that order, and the context ones into
-	// context_repos. Seeding only adds; an entry removed here stays in the
+	// ones into managed_repos, in that order, the context ones into
+	// context_repos, and the project ones into project_repos. Seeding only adds; an entry removed here stays in the
 	// ConfigMap until an administrator removes it there too.
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=64
@@ -2505,6 +2505,12 @@ const (
 	// RepositoryRoleContext is a repository the agent only reads. It is seeded
 	// into context_repos, for which the token minter renders read-only scopes.
 	RepositoryRoleContext = "context"
+	// RepositoryRoleProject is a repository holding one project's planner
+	// records. It is seeded into project_repos, for which the token minter
+	// renders read-only scopes as for context. The credential broker serves it
+	// only to clones by the profile ProjectPlanner names and to the curator's
+	// snapshot, and never writes it; the curator doesn't index it yet.
+	RepositoryRoleProject = "project"
 )
 
 // writeRoles are the roles of the repositories the agent writes to, in the
@@ -2743,7 +2749,7 @@ type ForgeCredentialsRef struct {
 
 // RepositorySpec declares one repository on a declared forge, and what the
 // agent does with it.
-// +kubebuilder:validation:XValidation:rule="!has(self.baseBranch) || size(self.baseBranch) == 0 || self.role != 'context'",message="baseBranch may not be set on a context repository: it is never written, and its branch pin is the ref in the gitops-state ConfigMap"
+// +kubebuilder:validation:XValidation:rule="!has(self.baseBranch) || size(self.baseBranch) == 0 || (self.role != 'context' && self.role != 'project')",message="baseBranch may not be set on a context or project repository: it is never written, and its branch pin is the ref in the gitops-state ConfigMap"
 type RepositorySpec struct {
 	// Forge is the name of the entry in Forges this repository lives on.
 	// +kubebuilder:validation:MinLength=1
@@ -2766,15 +2772,16 @@ type RepositorySpec struct {
 
 	// Role is what the agent does with the repository: "gitops" for the
 	// repository its GitOps work lands in, "managed" for a further repository
-	// it writes to, "context" for one it only reads.
-	// +kubebuilder:validation:Enum=gitops;managed;context
+	// it writes to, "context" for one it only reads, "project" for one holding
+	// a project's planner records, which only the planner profile reads.
+	// +kubebuilder:validation:Enum=gitops;managed;context;project
 	Role string `json:"role"`
 
 	// BaseBranch is the branch every pull request onto this repository must
 	// target. The credential broker enforces it: it refuses a proposal onto
 	// any other branch, and a clone that names no branch checks it out. Empty
 	// means the repository's own default branch. It may be set on a "gitops"
-	// or a "managed" repository, not on a "context" one, which is never
+	// or a "managed" repository, not on a "context" or "project" one, which is never
 	// written and whose branch pin is the ref in the gitops-state ConfigMap.
 	// The deprecated GitHub alias has no place for it: pinning the GitOps
 	// repository's base takes Forges and Repositories.
