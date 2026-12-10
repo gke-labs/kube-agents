@@ -449,10 +449,11 @@ const (
 	// storages StorageDropped leaves out (#9045), each with why. The webhook
 	// refuses them, so a CR reaches this only when admission did not run.
 	storageDroppedMessageFormat = "Storages whose volume the API server would refuse are left out of the Pod template " +
-		"the operator renders, with their mount and claim: %s. Each storage renders a volume named after it with " +
-		"\"" + storageVolumeNameSuffix + "\" appended. That name must not be one the operator renders into the agent Pod, and must " +
-		"be a valid volume name: lowercase letters, digits and '-', at most 63 characters, so a storage name of at most " +
-		"59. Rename or remove the storage to clear this condition."
+		"the operator renders, with their mount: %s. No claim is created for them; one an earlier operator created stays " +
+		"until the PlatformAgent is deleted. Each storage renders a volume named after it with \"" + storageVolumeNameSuffix +
+		"\" appended. That name must not be one the operator renders into the agent Pod, and must be a valid volume name: " +
+		"lowercase letters, digits and '-', starting with a letter or digit, at most 63 characters, so a storage name of " +
+		"at most 59. Rename or remove the storage to clear this condition."
 	// storageDroppedEntryFormat names one dropped storage, its volume name and why.
 	storageDroppedEntryFormat     = "%s[%d] %q (volume %q %s)"
 	storageCollidesWhy            = "is an operator volume"

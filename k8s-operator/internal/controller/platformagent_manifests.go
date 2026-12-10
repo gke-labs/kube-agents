@@ -2836,11 +2836,10 @@ func buildCustomPVCs(agent *agentv1alpha1.PlatformAgent) ([]*corev1.PersistentVo
 	var pvcList []*corev1.PersistentVolumeClaim
 	// A storage StorageDropped leaves out gets no claim either: its volume is
 	// not rendered, and a name that is no valid volume name may be no valid
-	// claim name (a '.' is, an upper-case letter is not).
+	// claim name (a '.' is, an upper-case letter is not). An empty name is
+	// one of those ("-vol" starts with '-'), so it is dropped and reported
+	// under VolumesDropped rather than failing the reconcile here.
 	for _, storage := range renderedStorages(agent) {
-		if storage.Name == "" {
-			return nil, fmt.Errorf("storage name cannot be empty")
-		}
 		if useSts && isRWOStorage(storage) {
 			continue // Handled by VolumeClaimTemplates in StatefulSet
 		}

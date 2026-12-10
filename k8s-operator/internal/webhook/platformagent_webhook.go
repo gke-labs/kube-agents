@@ -714,7 +714,7 @@ const (
 	storageVolumeNameReservedFmt = "this storage renders the volume %q, a name the operator renders into the agent Pod; " +
 		"two volumes of one name are refused, so rename the storage"
 	storageVolumeNameInvalidFmt = "this storage renders the volume %q, which is not a valid volume name: lowercase " +
-		"letters, digits and '-', at most 63 characters, so a storage name of at most 59"
+		"letters, digits and '-', starting with a letter or digit, at most 63 characters, so a storage name of at most 59"
 )
 
 // reservedCAMountPathFmt is the refusal for a user mount at the bus CA
