@@ -131,7 +131,11 @@ const (
 	// a2aScheduleThreadsBucket is lib.ScheduleThreadsBucket: each
 	// schedule's home-channel thread for a UTC day, the gateway's alone.
 	a2aScheduleThreadsBucket = "SCHEDULE_THREADS"
-	a2aKVStreamPrefix        = "KV_"
+	// a2aScheduleProposalsBucket is lib.ScheduleProposalsBucket: each
+	// conversation's open schedule proposal awaiting its requester's
+	// confirm (I-453), the gateway's alone.
+	a2aScheduleProposalsBucket = "SCHEDULE_PROPOSALS"
+	a2aKVStreamPrefix          = "KV_"
 
 	// a2aProfileSubmitStream holds the profiles' submissions, every subject
 	// under a2aProfileSubmitPrefix (lib.ProfileSubmitStream and
@@ -2372,7 +2376,7 @@ var a2aProvisionedStreams = []string{
 	"TASKS", "DIRECTORY", "TOPICS-STATE", "TOPICS-JOURNAL",
 	"KV_runtime-state", "KV_session-state", "KV_cap", "KV_feedback", "KV_people",
 	"KV_PROFILE_LEASES", "PROFILE_SUBMITS", "DISPATCH_STOPS", "KV_SCHEDULED_REPORTS",
-	"KV_SCHEDULE_THREADS",
+	"KV_SCHEDULE_THREADS", "KV_SCHEDULE_PROPOSALS",
 }
 
 // a2aSeedJetStreamGrants is seed's publish allow-list for the JetStream API,
@@ -2656,6 +2660,14 @@ func a2aAgentJetStreamGrants() []string {
 //     the thread's update and a failed claim's delete are publishes on
 //     $KV.SCHEDULE_THREADS.>.
 //
+//   - KV_SCHEDULE_PROPOSALS, each conversation's open schedule proposal
+//     awaiting its requester's confirm (I-453): the same two verbs,
+//     STREAM.INFO to bind it and DIRECT.GET for the conversation's
+//     proposal. Its create, the confirm's or cancel's compare-and-set
+//     update and a superseded proposal's overwrite are publishes on
+//     $KV.SCHEDULE_PROPOSALS.>; expiry is the bucket's max age, so the
+//     gateway lists no keys.
+//
 // Reads go through DIRECT.GET and not STREAM.MSG.GET because every stream the
 // provision script creates has allow_direct set: the script says
 // --allow-direct on each `stream add`, and a KV bucket always has it. nats.go
@@ -2740,6 +2752,7 @@ func a2aGatewayJetStreamGrants() []string {
 	kvPeople := a2aKVStreamPrefix + a2aPeopleBucket
 	kvScheduledReports := a2aKVStreamPrefix + a2aScheduledReportsBucket
 	kvScheduleThreads := a2aKVStreamPrefix + a2aScheduleThreadsBucket
+	kvScheduleProposals := a2aKVStreamPrefix + a2aScheduleProposalsBucket
 	return []string{
 		"$JS.API.STREAM.INFO." + a2aTasksStream,
 		"$JS.API.CONSUMER.CREATE." + a2aTasksStream + ".>",
@@ -2764,6 +2777,8 @@ func a2aGatewayJetStreamGrants() []string {
 		"$JS.API.DIRECT.GET." + kvScheduledReports + ".>",
 		"$JS.API.STREAM.INFO." + kvScheduleThreads,
 		"$JS.API.DIRECT.GET." + kvScheduleThreads + ".>",
+		"$JS.API.STREAM.INFO." + kvScheduleProposals,
+		"$JS.API.DIRECT.GET." + kvScheduleProposals + ".>",
 	}
 }
 
@@ -4594,6 +4609,15 @@ $NATS kv info SCHEDULED_REPORTS >/dev/null 2>&1 || $NATS kv add SCHEDULED_REPORT
 # it. An entry is a few hundred bytes: 8MiB holds tens of thousands, and a
 # value is capped at 4KiB.
 $NATS kv info SCHEDULE_THREADS >/dev/null 2>&1 || $NATS kv add SCHEDULE_THREADS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=4096 --ttl=48h
+
+# SCHEDULE_PROPOSALS: each conversation's open schedule proposal, awaiting
+# its requester's confirm before the gateway writes the schedule (I-453;
+# docs/designs/scheduling-on-profiles.md section 6). Written and read only by
+# the gateway, so a failover still honours a pending confirm. History 1; a
+# proposal lapses in 15 minutes, and the 1h max age drops it after that. A
+# proposal holds the exact schedule, prompt included: a value is capped at
+# 64KiB, and 8MiB holds over a hundred open at once.
+$NATS kv info SCHEDULE_PROPOSALS >/dev/null 2>&1 || $NATS kv add SCHEDULE_PROPOSALS --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=8388608 --max-value-size=65536 --ttl=1h
 
 # PROFILE_SUBMITS: new tasks for AgentProfiles, one subject per task
 # (a2a.submit.<profile>.<tier>.<kind>.<task>), published by the gateway and

@@ -96,6 +96,15 @@ func TestTheScheduleThreadsBucketIsTheGatewaysAlone(t *testing.T) {
 	assertGatewayOnlyBucket(t, lib.ScheduleThreadsBucket, "compliance-audit.2026-11-16")
 }
 
+// TestTheScheduleProposalsBucketIsTheGatewaysAlone is the same measurement
+// for SCHEDULE_PROPOSALS (I-453): a principal that could write a proposal
+// could change the schedule a person is about to confirm, or mark it used
+// so the confirm fails, and one that could read it would see another
+// conversation's pending schedule.
+func TestTheScheduleProposalsBucketIsTheGatewaysAlone(t *testing.T) {
+	assertGatewayOnlyBucket(t, lib.ScheduleProposalsBucket, "schedule.0123456789abcdef0123456789abcdef")
+}
+
 // assertGatewayOnlyBucket holds bucket, at key, to the gateway alone: see
 // TestTheScheduledReportsBucketIsTheGatewaysAlone.
 func assertGatewayOnlyBucket(t *testing.T, bucket, key string) {

@@ -584,6 +584,14 @@ Eight KV buckets ride the same JetStream deployment:
   A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
   seed hold CREATE and INFO on it for the info-then-add guard. The
   [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
+- `SCHEDULE_PROPOSALS` - each conversation's open schedule proposal, keyed
+  `<kind>.<conversation hash>`: the exact schedule a person is asked to confirm, hashed,
+  with its requester and expiry, so a gateway failover still honours a pending confirm
+  (I-453). The gateway is its only reader and writer by grant, with STREAM.INFO and
+  DIRECT.GET on `KV_SCHEDULE_PROPOSALS` and no consumer verb: a confirm's compare-and-set
+  needs the key alone, and expiry is the bucket's age. A 1-hour max age (`--ttl=1h`; a
+  proposal lapses in 15 minutes), a 64KiB value cap and an 8MiB bucket cap. Provision and
+  seed hold CREATE and INFO on it for the info-then-add guard.
 
 ## Accounts and connection-time authorization
 

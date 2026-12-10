@@ -325,6 +325,24 @@ func TestGatewayJetStreamGrantOnARealServer(t *testing.T) {
 	allowed("$KV.SCHEDULE_THREADS update, the day's thread (putScheduleThread)", err)
 	allowed("$KV.SCHEDULE_THREADS delete, a released claim", threads.Delete(ctx, threadKey, jetstream.LastRevision(trev)))
 
+	// A conversation's open schedule proposal (I-453): bound, read
+	// (absent), proposed, superseded by a newer proposal, and consumed by
+	// the confirm's compare-and-set.
+	proposals, err := js.KeyValue(ctx, a2aScheduleProposalsBucket)
+	allowed("STREAM.INFO KV_SCHEDULE_PROPOSALS (proposalStore js.KeyValue)", err)
+	const proposalKey = "schedule.0123456789abcdef0123456789abcdef"
+	_, err = proposals.Get(ctx, proposalKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		err = nil
+	}
+	allowed("DIRECT.GET KV_SCHEDULE_PROPOSALS (getProposal)", err)
+	prev, err := proposals.Create(ctx, proposalKey, []byte(`{"state":"open"}`))
+	allowed("$KV.SCHEDULE_PROPOSALS create, a proposal (Propose)", err)
+	prev, err = proposals.Update(ctx, proposalKey, []byte(`{"state":"open","id":"newer"}`), prev)
+	allowed("$KV.SCHEDULE_PROPOSALS update, a superseding proposal (Propose)", err)
+	_, err = proposals.Update(ctx, proposalKey, []byte(`{"state":"used"}`), prev)
+	allowed("$KV.SCHEDULE_PROPOSALS update, the confirm's compare-and-set (answerProposal)", err)
+
 	if v := log.publishViolations("gateway"); len(v) != 0 {
 		t.Errorf("the gateway's own operations tripped %d publish violations; each is a grant a2aGatewayJetStreamGrants is missing:\n%s",
 			len(v), strings.Join(v, "\n"))
