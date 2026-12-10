@@ -31,7 +31,9 @@ install without the interview.
   [Remote state](#remote-state)), its read-only project roles, optionally
   (`enable_calendar_mode_advice = true`) a project custom role carrying
   `compute.advice.calendarMode` alone for the capacity-obtainability skill's
-  future-window probe, and the Workload
+  future-window probe, optionally (`billing_export`) the two custom roles of the
+  [billing export queries](../../../docs/site/src/content/docs/deploy/billing-queries.md)
+  with the chart's `billingExport` setting, and the Workload
   Identity binding to the agent KSA (`agent_ksa_name`,
   `kubeagents-platform-agent` by default; see
   [IAM roles](#iam-roles-permission_set-and-project_roles) below), and, when
@@ -1098,9 +1100,8 @@ each listed project (`roles/owner` carries them). The installer's front doors
 probe the first in each `SCOPE_PROJECTS` entry the sinks will cover before an apply
 and refuse naming
 the project ([`scripts/installer/README.md`](../../../scripts/installer/README.md));
-a hand-driven apply, and a selector's members on any route, have no probe: a number it cannot read fails the plan, or the apply at
-that read when the plan deferred it (a first install, or any apply that
-enables an API), and an agent or grant it cannot make stops the apply with
+a hand-driven apply, and a selector's members on any route, have no probe: a number it cannot read fails the plan,
+which reads every number outside the module's `depends_on`, and an agent or grant it cannot make stops the apply with
 the host's trio untouched and every source sink held back until the next
 apply, as
 [the module's README](../../modules/drift-pubsub/README.md#exporting-the-scopes-other-projects)

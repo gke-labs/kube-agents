@@ -49,7 +49,9 @@ type TeamBindingSpec struct {
 // TeamBindingMember is one person on one chat backend.
 type TeamBindingMember struct {
 	// Backend is the surface the person writes from: one whose requester is
-	// one verified person, as for a tier member.
+	// one verified person, as for a tier member. The a2a door's eval class
+	// isn't one: its callers name themselves under a shared token; its Google
+	// and Entra sign-in classes are.
 	// +kubebuilder:validation:Enum=gchat;slack;discord;a2a-google;a2a-entra
 	// +required
 	Backend string `json:"backend"`
@@ -59,7 +61,7 @@ type TeamBindingMember struct {
 	// a2a-entra, their user id on Slack or Discord.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[^,=\s]+$`
+	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`
 	// +required
 	User string `json:"user"`
 }

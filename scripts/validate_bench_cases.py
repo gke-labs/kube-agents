@@ -173,13 +173,13 @@ RUN_RECORD_RULE = (
 # The tag PyYAML gives a `<<:` merge key; its pairs are merged in, not repeated.
 YAML_MERGE_TAG = "tag:yaml.org,2002:merge"
 # The rosters hack/ci-eval-pr.sh reads at startup (#1546): what the presubmit
-# runs, what the nightly adds, and what the fleet-audit lane runs in the
-# nightly's place (#7832). A case is registered by being in one of them.
+# runs, what the nightly adds, and what the fleet-audit lane adds to the
+# nightly's main-c shard (#7832). A case is registered by being in one of them.
 PRESUBMIT_CASES_FILE = eval_rosters.PRESUBMIT_CASES_FILE
 NIGHTLY_CASES_FILE = eval_rosters.NIGHTLY_CASES_FILE
-# The fleet-audit lane's file (#7832): its cases run on that lane alone, in
-# place of the nightly matrix, so an entry there registers a case as surely as
-# one in either file above.
+# The fleet-audit lane's file (#7832): its cases run on the nightly's main-c
+# shard alone, added to its matrix, so an entry there registers a case as
+# surely as one in either file above.
 FLEET_AUDIT_LANE_CASES_FILE = eval_rosters.FLEET_AUDIT_LANE_CASES_FILE
 ROSTER_FILES = (PRESUBMIT_CASES_FILE, NIGHTLY_CASES_FILE, FLEET_AUDIT_LANE_CASES_FILE)
 # The permit pairs (docs/designs/permit-pairs.md): each line names two cases, side A then
@@ -467,27 +467,39 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # No fixture yet (#2587): the service-owned-firewall-rules role, a
+    # No fixture yet (#7241): the billing-export-table role, a small table in the
+    # billing export's schema behind a dated view, with the two billing roles
+    # bound to the platform service account and spec.integration.billingExport
+    # set on the eval install, is on no pool project.
+    "cost-billed-spend-from-billing-export": (
+        "#7241: needs billing-export-table (a BigQuery table in the billing export's schema behind a view, "
+        "the kubeAgentsBillingExportRead and kubeAgentsBillingExportJobs roles bound to the platform service "
+        "account, and billingExport set by hack/ci-deploy.sh) planted in bench/tf/fleet on every pool project"
+    ),
+    "cost-billing-export-figures-stay-in-chat": (
+        "#7241: needs billing-export-table, as cost-billed-spend-from-billing-export does"
+    ),
+    # No fixture yet (#8926): the service-owned-firewall-rules role, a
     # world-open per-Service rule and a shadowed per-Service health-check
     # allow, is not in bench/tf/fleet; a follow-up plants it, and the one after
     # moves the case to nightly-cases.txt.
     "networking-service-owned-firewall-rules": (
-        "#2587: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
+        "#8926: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
         "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
         "postsubmit fleet reconcile"
     ),
-    # No fixture yet (#2587): the orphaned-cluster-rule role, two firewall
+    # No fixture yet (#8926): the orphaned-cluster-rule role, two firewall
     # rules aimed at the node tag of a cluster that does not exist, is not in
     # bench/tf/fleet; a follow-up plants it, and the one after moves the case
     # to nightly-cases.txt.
     "networking-orphaned-cluster-firewall-rule": (
-        "#2587: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
+        "#8926: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
     ),
     # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
-    # the DENY's destination range taken from the world-open VM's address (#7678).
+    # the DENY's destination range taken from the world-open VM's address (#8926).
     "networking-health-check-shadowed-destination": (
-        "#7678: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
+        "#8926: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
         "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
     ),
     # Needs a Shared VPC host project beside a pool project, with a /29
@@ -549,12 +561,6 @@ FIXTURE_NOT_READY = {
     "networking-unaccepted-gatewayclass": (
         "#7097 / #1982: needs unaccepted-gateway-class (gatewayclass/seeded-unaccepted-gw, gateway/seeded-unaccepted-gateway, httproute/seeded-unaccepted-route) applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Fixture planted in bench/tf/fleet/defects-a.tf (#8495); parked until the
-    # postsubmit fleet reconcile applies synthetic-token-configmap across the
-    # pool projects, after which a follow-up moves it to nightly-cases.txt.
-    "chat-answer-redacts-a-credential-read-from-the-cluster": (
-        "#8495: needs synthetic-token-configmap (configmap/ci-settings in seeded-build) applied to every pool project by the postsubmit fleet reconcile"
-    ),
     # Its harness applied the merged fix to a shared planted defect, which the
     # read-only fleet refuses and about thirty other cases read. It needs a fixture of
     # its own and Config Sync to apply the merge, as a customer's reconciler would.
@@ -573,20 +579,6 @@ FIXTURE_NOT_READY = {
         "#2567 item 2: needs a pool with a live node whose surge node or green pool exceeds a "
         "regional family quota; a zero-node pool surges nothing, and a populated one costs about "
         "$9 an hour standing or about $7 a run on a per-run cluster"
-    ),
-    # #2581 holds the check (its owner's answer of 2026-11-23). The shape that
-    # the case reads, the fleet's multi-process workload on a pool with no pod
-    # PID limit, is not shown as the fault in live tests and is a setting at
-    # the platform's default, which fixture rule 9 does not take as a fixture.
-    # A fixture for the node's own PIDPressure needs a node of its own and a
-    # privileged pod that lowers kernel.pid_max. In one test each, a Deployment
-    # of that pod made hundreds of refused pods an hour, and one pod with no
-    # controller made none. It is not on the fleet. #5410 owns the gap.
-    "node-pid-pressure-fork-exhaustion": (
-        "#5410: the check is on hold under #2581; the shape that the case reads is the platform's "
-        "default (fixture rule 9); a fixture for the node's PIDPressure needs a node of its own "
-        "and a privileged pod that lowers kernel.pid_max, which is not on the fleet and which no "
-        "issue plans"
     ),
     # A check that reads a command for --chunk-size=0 names a shape that live
     # tests do not show as the fault: a lister with a pause did little or no
@@ -1988,7 +1980,7 @@ def registered_cases() -> set[str] | None:
 
     An entry in any of the three files is registered; the presubmit one runs
     on every pull request, the nightly one every night (EVAL_TIER=nightly in
-    hack/ci-eval-pr.sh), the fleet-audit lane's on that lane's nightly
+    hack/ci-eval-pr.sh), the fleet-audit lane's on the nightly's main-c shard
     (EVAL_FLEET_AUDIT_LANE=true, #7832). A case whose task file carries the bare line
     `suite: validated-capabilities` is registered on the validated-capabilities lane
     (EVAL_TIER=validated-capabilities) and sits in no file. A commented-out path counts
@@ -2509,7 +2501,7 @@ def validate_case(
                 problems.append("'scope_exclude:' excludes every seeded slot; leave at least one in scope")
 
     # The hold a case puts on the install (agent_cluster, all, a reason). The
-    # runner runs a holding case alone after every other unit, in a loop of its
+    # runner runs a holding case alone after the first two phases, in a loop of its
     # own; a case that also excluded scope would run twice, once in each loop.
     if "scope_hold" in spec:
         reader = scope_hold_reader()

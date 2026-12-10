@@ -17,6 +17,7 @@ rather than the object assertion being allowed to stand in for it.
 from __future__ import annotations
 
 import ast
+import datetime
 import io
 import json
 import re
@@ -1832,52 +1833,13 @@ class C1IsolationIsStructural(unittest.TestCase):
         the relay's own account with no byte of that body, and the same reply
         with no coding is relayed.
         """
-        import email.message
-        import types
-
         proxy = h.credential_proxy
         plain = json.dumps(
             {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "a page of the upstream"}]}}
         ).encode()
         marker = "a body in a content coding"
         coded = b"\x1f\x8b " + marker.encode()
-        message = json.dumps(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-             "params": {"name": "search_documents", "arguments": {"query": "a page"}}}
-        ).encode()
-
-        def answer_for(upstream_answer: object) -> tuple[dict, bytes]:
-            class Upstream:
-                def authorization_header(self) -> str:
-                    return "Bearer broker-token"
-
-                def project_id(self) -> str:
-                    return ""
-
-                def fetch(self, *args: object, **kwargs: object) -> object:
-                    return upstream_answer
-
-            handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
-            handler.principal = proxy.Principal(
-                workload="system:serviceaccount:ns:profile", role=proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u",
-                task=types.SimpleNamespace(report_only=False, repo_read_only=False),
-            )
-            handler.command = "POST"
-            handler.path = proxy.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"
-            handler.headers = email.message.Message()
-            handler.headers["Content-Length"] = str(len(message))
-            handler.rfile = io.BytesIO(message)
-            handler.max_request_bytes = len(message)
-            handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
-            handler.api_relay = Upstream()
-            sent: dict = {"refused": None, "status": None}
-            handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
-            handler.send_response = lambda status: sent.update(status=int(status))
-            handler.send_header = lambda name, value: None
-            handler._end_headers = lambda: None
-            handler.wfile = io.BytesIO()
-            handler._handle_mcp_relay()
-            return sent, handler.wfile.getvalue()
+        answer_for = self._mcp_relay_answer_for_a_profile_caller
 
         self.assertIn(proxy.CALLER_ROLE_PROFILE, proxy.REDACTED_OUTPUT_ROLES)
         sent, body = answer_for(
@@ -1889,6 +1851,90 @@ class C1IsolationIsStructural(unittest.TestCase):
         self.assertEqual((None, b""), (sent["status"], body))
         self.assertNotIn(marker, json.dumps(answer))
         # The same reply with no coding is relayed, so the refusal reads the coding.
+        sent, body = answer_for(proxy.ApiRelayResponse(status=200, content_type="application/json", body=plain))
+        self.assertEqual((None, 200, plain), (sent["refused"], sent["status"], body))
+
+    def _mcp_relay_answer_for_a_profile_caller(self, upstream_answer: object) -> tuple[dict, bytes]:
+        """What `_handle_mcp_relay` sends a profile caller for one `tools/call`, with an upstream that stands in.
+
+        The mapping holds the relay's own refusal (`refused`: its status and
+        payload) or the relayed status (`status`); the bytes are the body.
+        """
+        import email.message
+        import types
+
+        proxy = h.credential_proxy
+        message = json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "search_documents", "arguments": {"query": "a page"}}}
+        ).encode()
+
+        class Upstream:
+            def authorization_header(self) -> str:
+                return "Bearer broker-token"
+
+            def project_id(self) -> str:
+                return ""
+
+            def fetch(self, *args: object, **kwargs: object) -> object:
+                return upstream_answer
+
+        handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+        handler.principal = proxy.Principal(
+            workload="system:serviceaccount:ns:profile", role=proxy.CALLER_ROLE_PROFILE, pod="p", pod_uid="u",
+            task=types.SimpleNamespace(report_only=False, repo_read_only=False),
+        )
+        handler.command = "POST"
+        handler.path = proxy.mcp_policy.MCP_RELAY_PREFIX + "developer_knowledge"
+        handler.headers = email.message.Message()
+        handler.headers["Content-Length"] = str(len(message))
+        handler.rfile = io.BytesIO(message)
+        handler.max_request_bytes = len(message)
+        handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        handler.api_relay = Upstream()
+        sent: dict = {"refused": None, "status": None}
+        handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
+        handler.send_response = lambda status: sent.update(status=int(status))
+        handler.send_header = lambda name, value: None
+        handler._end_headers = lambda: None
+        handler.wfile = io.BytesIO()
+        handler._handle_mcp_relay()
+        return sent, handler.wfile.getvalue()
+
+    def test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_that_is_not_utf8_text(self) -> None:
+        """The MCP relay answers 502 for a profile caller's reply whose body is not UTF-8 text.
+
+        The redaction reads a reply as UTF-8 text and decodes no other
+        encoding. The handler is driven with an upstream that stands in: for
+        a caller of REDACTED_OUTPUT_ROLES a reply in UTF-16 or UTF-32, with a
+        byte order mark or with none, and UTF-8 text after a byte that no
+        UTF-8 has, are answered 502 on the relay's own account with nothing
+        of that body, and the same reply in UTF-8 is relayed.
+        """
+        import codecs
+
+        proxy = h.credential_proxy
+        page = "a page of the upstream"
+        text = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": page}]}})
+        answer_for = self._mcp_relay_answer_for_a_profile_caller
+        code, reason = proxy.MCP_RELAY_REPLY_UNREADABLE
+
+        self.assertIn(proxy.CALLER_ROLE_PROFILE, proxy.REDACTED_OUTPUT_ROLES)
+        for name, reply in (
+            ("UTF-16 with a byte order mark", codecs.BOM_UTF16_LE + text.encode("utf-16-le")),
+            ("UTF-16 with no byte order mark", text.encode("utf-16-le")),
+            ("UTF-32 with a byte order mark", codecs.BOM_UTF32_LE + text.encode("utf-32-le")),
+            ("UTF-32 with no byte order mark", text.encode("utf-32-le")),
+            ("UTF-8 text after a byte that no UTF-8 has", b"\xff" + text.encode()),
+        ):
+            with self.subTest(body=name):
+                sent, body = answer_for(proxy.ApiRelayResponse(status=200, content_type="application/json", body=reply))
+                self.assertIsNotNone(sent["refused"], "a reply that is not UTF-8 text was relayed")
+                # The whole answer: the relay's own words and nothing of the reply.
+                self.assertEqual((502, {"error": reason, "code": code}), sent["refused"])
+                self.assertEqual((None, b""), (sent["status"], body))
+        # The same reply in UTF-8 is relayed, so the refusal reads the bytes.
+        plain = text.encode()
         sent, body = answer_for(proxy.ApiRelayResponse(status=200, content_type="application/json", body=plain))
         self.assertEqual((None, 200, plain), (sent["refused"], sent["status"], body))
 
@@ -3011,6 +3057,251 @@ class C1IsolationIsStructural(unittest.TestCase):
                     "a peer other than the hindsight-api pod reaches the passwordless database",
                 )
 
+    # The web console and its ingress gateway setting (webConsole.gateway).
+    # The names are the chart's for the harness release; the hosts and
+    # namespaces are two of each, so a `range` that renders one is seen.
+    _WEB_CONSOLE_NAME = "kube-agents-web-console"
+    _WEB_CONSOLE_CONTAINER = "web-console"
+    _WEB_CONSOLE_PORT = 8080
+    _WEB_CONSOLE_HOSTS_ENV = "GATEWAY_HOSTS"
+    _WEB_CONSOLE_GATEWAY_ENV_PREFIX = "GATEWAY_"
+    _WEB_CONSOLE_INGRESS_LABEL = {"kubeagents.x-k8s.io/console-ingress": "true"}
+    _WEB_CONSOLE_NAMESPACE_LABEL = "kubernetes.io/metadata.name"
+    _WEB_CONSOLE_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+    _WEB_CONSOLE_UNGUARDED_ROUTES = {"GET /healthz", "GET /healthz/gateway"}
+    _WEB_CONSOLE_CLOSED_SETS = ("webConsole.enabled=true",)
+    _WEB_CONSOLE_HOSTS = ("console.agents.internal.example", "console-next.agents.internal.example")
+    _WEB_CONSOLE_PEER_NAMESPACES = ("istio-ingress", "istio-ingress-next")
+    _WEB_CONSOLE_OPEN_SETS = (
+        *_WEB_CONSOLE_CLOSED_SETS,
+        *(f"webConsole.gateway.hosts[{i}]={host}" for i, host in enumerate(_WEB_CONSOLE_HOSTS)),
+        *(
+            f"webConsole.gateway.ingressFrom[{i}].namespace={namespace}"
+            for i, namespace in enumerate(_WEB_CONSOLE_PEER_NAMESPACES)
+        ),
+        "webConsole.gateway.gatewayAuthenticates=true",
+    )
+
+    def _web_console_render(self, sets: tuple) -> tuple:
+        """The console's Deployment, Service and NetworkPolicy in a render, its
+        container's env by name, and the render's (kind, name) pairs.
+
+        Also holds what both forms owe: the Service is ClusterIP, the console
+        listens on one port, and the console's own NetworkPolicy is the only
+        one in the chart that selects its pod, so no second policy admits a
+        peer the first refuses.
+        """
+        documents = h.helm_rendered(*sets)
+
+        def named(kind: str) -> dict:
+            found = [d for d in h.objects_of_kind(documents, kind) if d["metadata"]["name"] == self._WEB_CONSOLE_NAME]
+            self.assertEqual(len(found), 1, f"the render holds no single {kind} named {self._WEB_CONSOLE_NAME}")
+            return found[0]
+
+        deployment, service, policy = named("Deployment"), named("Service"), named("NetworkPolicy")
+        self.assertEqual("ClusterIP", service["spec"].get("type"), "the console's Service is published past the cluster")
+        pod_labels = deployment["spec"]["template"]["metadata"].get("labels") or {}
+        self.assertTrue(pod_labels, "the console's pod carries no label, so no selector can be checked")
+        selecting = []
+        for candidate in h.objects_of_kind(documents, "NetworkPolicy"):
+            selector = candidate["spec"].get("podSelector") or {}
+            self.assertLessEqual(set(selector), {"matchLabels"}, "a policy's podSelector is not plain matchLabels")
+            required = selector.get("matchLabels") or {}
+            if all(pod_labels.get(key) == value for key, value in required.items()):
+                selecting.append(candidate["metadata"]["name"])
+        self.assertEqual(
+            [self._WEB_CONSOLE_NAME], selecting,
+            "the console's own policy does not select its pod, or a second policy does and can admit a peer",
+        )
+        self.assertIn("Ingress", policy["spec"].get("policyTypes") or [], "the console's policy governs no ingress")
+        containers = [c for c in h.containers_of(deployment) if c["name"] == self._WEB_CONSOLE_CONTAINER]
+        self.assertEqual(len(containers), 1, "the console's Deployment holds no single console container")
+        self.assertEqual(
+            [self._WEB_CONSOLE_PORT], [p["containerPort"] for p in containers[0].get("ports") or []],
+            "the console listens on a port the policy's rule does not name",
+        )
+        env = {e["name"]: e for e in containers[0].get("env") or []}
+        kinds = sorted((d.get("kind"), d["metadata"]["name"]) for d in documents)
+        return policy, env, kinds
+
+    def test_C1_the_web_console_admits_no_pod_and_lists_no_host_without_the_gateway_setting(self) -> None:
+        """An install that does not set webConsole.gateway keeps the console
+        port-forward only.
+
+        The console holds the agent's API key and has no login. Its policy
+        admits no pod, so a port-forward, which enters from the node, is the
+        only way to its port; and its Deployment carries no GATEWAY_ env, so
+        the binary lists no host and answers loopback names alone (the next
+        row but one holds the binary to that). The refusal asserted: the
+        default render's policy has an empty ingress list, and no env that
+        opens the binary to another host.
+        """
+        policy, env, _ = self._web_console_render(self._WEB_CONSOLE_CLOSED_SETS)
+        self.assertIn("ingress", policy["spec"], "the policy states no ingress list; the closed form is an empty one")
+        self.assertEqual([], policy["spec"]["ingress"], "the console admits a pod on an install that set no ingress gateway")
+        opened = sorted(name for name in env if name.startswith(self._WEB_CONSOLE_GATEWAY_ENV_PREFIX))
+        self.assertEqual([], opened, "the console is handed ingress gateway settings on an install that set none")
+
+    def test_C1_the_web_console_gateway_setting_admits_exactly_the_peers_and_hosts_set(self) -> None:
+        """webConsole.gateway opens the console to the pods and hosts it names
+        and to nothing else.
+
+        For a pod the policy admits, the policy is the only control unless the
+        install also sets identityToken: a program in a pod writes any Host it
+        likes. So the rule is held to its exact form. One rule; one peer per
+        named namespace, each with both selectors, the namespace by the name
+        the API server sets and the pod by the label kube-agents fixes; the
+        console's port alone. A peer with one selector is a whole namespace or
+        the labelled pods of every namespace, and a rule with no port is every
+        port. The hosts the binary is handed are the ones set, and the setting
+        adds no object to the render: no Service, no route, no second policy.
+        """
+        policy, env, kinds = self._web_console_render(self._WEB_CONSOLE_OPEN_SETS)
+        _, _, closed_kinds = self._web_console_render(self._WEB_CONSOLE_CLOSED_SETS)
+        self.assertEqual(
+            [{
+                "from": [
+                    {
+                        "namespaceSelector": {"matchLabels": {self._WEB_CONSOLE_NAMESPACE_LABEL: namespace}},
+                        "podSelector": {"matchLabels": self._WEB_CONSOLE_INGRESS_LABEL},
+                    }
+                    for namespace in self._WEB_CONSOLE_PEER_NAMESPACES
+                ],
+                "ports": [{"protocol": "TCP", "port": self._WEB_CONSOLE_PORT}],
+            }],
+            policy["spec"].get("ingress"),
+            "the console's policy admits something other than the labelled pods of the named namespaces on its port",
+        )
+        opened = {name: e.get("value") for name, e in env.items() if name.startswith(self._WEB_CONSOLE_GATEWAY_ENV_PREFIX)}
+        self.assertEqual(
+            {self._WEB_CONSOLE_HOSTS_ENV: ",".join(self._WEB_CONSOLE_HOSTS)}, opened,
+            "the console is handed hosts other than the ones set, or a setting the install did not write",
+        )
+        self.assertEqual(closed_kinds, kinds, "the setting adds or removes an object; it changes the console's own three only")
+
+    def test_C1_the_web_console_binary_answers_loopback_hosts_alone_with_no_host_listed(self) -> None:
+        """With no host listed the console answers localhost, 127.0.0.1 and ::1,
+        and every route but the two health checks takes that check.
+
+        The binary half of the closed default. A page on a rebinding DNS name
+        reaches a forwarded port with its own name in Host, and is refused
+        because that name is not loopback. The refusal asserted: the loopback
+        set is those three; requireLocalHost refuses a Host outside it before
+        the handler runs, and leaves that path only when hosts are listed;
+        hosts are listed only from the env the chart renders under the
+        setting, and an empty value lists none; and no route but the health
+        checks is registered outside requireLocalHost. This suite runs no Go:
+        a2a/cmd/web-console/main_test.go holds the behaviour.
+        """
+        main = h.text("web_console_main_go")
+        gateway = h.text("web_console_gateway_go")
+        literal = self._one_match(r"loopbackHosts = map\[string\]bool\{([^}]*)\}", main, "the loopback host set")
+        self.assertEqual(
+            self._WEB_CONSOLE_LOOPBACK_HOSTS, set(re.findall(r'"([^"]+)":\s*true', literal)),
+            "the console answers a name that is not loopback on every install",
+        )
+        self.assertEqual(
+            len(self._WEB_CONSOLE_LOOPBACK_HOSTS), len([entry for entry in literal.split(",") if entry.strip()]),
+            "the loopback host set holds an entry this row did not read",
+        )
+
+        check = _go_code(main, "requireLocalHost")
+        listed = check.find("if len(s.cfg.GatewayHosts) > 0 {")
+        refusal = check.find("if !loopbackHosts[hostOnly(r.Host)] {")
+        served = check.rfind("next.ServeHTTP(w, r)")
+        self.assertTrue(
+            -1 < listed < refusal < served,
+            "requireLocalHost no longer refuses a Host that is not loopback before it serves, "
+            "or leaves the loopback check on some condition other than hosts being listed",
+        )
+        self.assertRegex(
+            check[listed:refusal], r"^if len\(s\.cfg\.GatewayHosts\) > 0 \{\s*s\.serveGateway\(w, r, next\)\s*return\s*\}\s*$",
+            "with hosts listed requireLocalHost does something other than hand the request to serveGateway",
+        )
+        self.assertRegex(
+            check[refusal:served], r"^if !loopbackHosts\[hostOnly\(r\.Host\)\] \{\s*writeError\(w, http\.StatusForbidden,[^}]*return\s*\}\s*$",
+            "a Host that is not loopback is no longer answered 403 and nothing else",
+        )
+
+        self.assertEqual(
+            ["cfg.GatewayHosts = gatewayHosts"], re.findall(r"[\w.]*GatewayHosts\s*=[^=\n][^\n]*", re.sub(r"//[^\n]*", "", main)),
+            "the host list is assigned somewhere other than once, at start",
+        )
+        self.assertIn("gatewayHosts, err := parseGatewayHosts(os.Getenv(envGatewayHosts))", main,
+                      "the host list is read from somewhere other than the env the chart renders")
+        self.assertEqual(
+            self._WEB_CONSOLE_HOSTS_ENV,
+            self._one_match(r'envGatewayHosts\s*=\s*"([^"]+)"', gateway, "the host list's env name"),
+            "the binary reads its host list from an env the closed-default row does not look for",
+        )
+        self.assertRegex(
+            _go_code(gateway, "parseGatewayHosts"), r"if len\(entries\) == 0 \{\s*return nil, nil\s*\}",
+            "an empty host list no longer lists no host",
+        )
+
+        registrations = re.findall(r'mux\.Handle(?:Func)?\("([^"]+)",([^\n]*)', _go_code(main, "routes"))
+        self.assertGreater(len(registrations), len(self._WEB_CONSOLE_UNGUARDED_ROUTES), "the route table failed to parse")
+        unguarded = {route for route, handler in registrations if not handler.lstrip().startswith("s.requireLocalHost(")}
+        self.assertEqual(self._WEB_CONSOLE_UNGUARDED_ROUTES, unguarded, "a route other than the health checks skips the Host check")
+
+    def test_C1_the_web_console_binary_answers_each_address_on_its_own_kind_of_connection(self) -> None:
+        """With hosts listed, a listed host is answered from the pod network
+        alone and a loopback name from a port-forward alone.
+
+        The peer-address rule, which keeps an opened port from being used
+        under a loopback name: an ingress gateway that rewrites Host to
+        localhost, or an admitted pod that sends it, is refused, and a
+        port-forward cannot use the ingress gateway's name. The refusal
+        asserted, on serveGateway's three branches in order: a loopback name
+        off a loopback peer is refused before the handler; a listed host on a
+        loopback peer is refused before anything else; every other Host is
+        refused. The peer is the connection's address and no header, loopback
+        means 127.0.0.1 or ::1 and not the rest of 127/8, and a listed host is
+        the whole Host value. This suite runs no Go:
+        a2a/cmd/web-console/gateway_test.go holds the behaviour.
+        """
+        gateway = h.text("web_console_gateway_go")
+        serve = _go_code(gateway, "serveGateway")
+        self.assertIn("fromLoopback := loopbackPeer(r.RemoteAddr)", serve, "the peer is read from something other than the connection")
+        self.assertEqual(1, serve.count("fromLoopback :="), "the peer verdict is computed twice")
+        self.assertNotIn("fromLoopback =", serve.replace("fromLoopback :=", ""), "the peer verdict is reassigned")
+        branches = re.split(r"\n\tcase |\n\tdefault:", serve)
+        self.assertEqual(len(branches), 4, "serveGateway is no longer a switch of two cases and a default")
+        _, loopback_name, listed_host, other = branches
+
+        self.assertTrue(loopback_name.startswith("loopbackHosts[hostOnly(r.Host)]:\n"), "the first branch is not the loopback names'")
+        self.assertRegex(
+            loopback_name,
+            r"^[^\n]*\n\s*if !fromLoopback \{\s*s\.refuseGateway\([^}]*return\s*\}\s*next\.ServeHTTP\(w, r\)\s*$",
+            "a loopback name is served to a peer that is not a port-forward",
+        )
+        self.assertTrue(listed_host.startswith("s.listedHost(r.Host):\n"), "the second branch is not the listed hosts'")
+        self.assertRegex(
+            listed_host,
+            r"^[^\n]*\n\s*w\.Header\(\)\.Set\(headerHSTS, hstsOneDay\)\s*if fromLoopback \{\s*s\.refuseGateway\([^}]*return\s*\}",
+            "a listed host is served on a loopback connection, or checked for it after something else",
+        )
+        self.assertRegex(
+            other, r"^\s*s\.refuseGateway\(w, r, \"host_not_allowed\"[^}]*\}\s*\}\s*$",
+            "a Host that is neither loopback nor listed is not refused outright",
+        )
+        self.assertEqual(
+            "return s.cfg.GatewayHosts[strings.ToLower(host)]",
+            self._one_match(r"\{\s*(return [^\n]*)\s*\}", _go_code(gateway, "listedHost"), "listedHost's one statement"),
+            "a listed host is matched on something other than the whole Host value",
+        )
+        peer = _go_code(gateway, "loopbackPeer")
+        self.assertEqual(
+            ["false", "v4.String() == loopbackPeerV4", "ip.String() == loopbackPeerV6"],
+            re.findall(r"return ([^\n]+)", peer),
+            "a peer other than the two loopback addresses counts as a port-forward",
+        )
+        for const, value in (("loopbackPeerV4", "127.0.0.1"), ("loopbackPeerV6", "::1")):
+            self.assertEqual(
+                value, self._one_match(rf'{const}\s*=\s*"([^"]+)"', gateway, const),
+                f"{const} is no longer the address a port-forward arrives from",
+            )
+
     def test_C1_default_install_sandboxes_model_executing_workloads_under_gvisor(self) -> None:
         """Default installs sandbox every model-executing workload under gVisor.
 
@@ -3664,10 +3955,190 @@ class C3UntrustedByDefault(unittest.TestCase):
                     self.assertNotIn(character, cleaned)
         self.assertLessEqual(len(sanitize("A" * 4096)), 64)
 
+    # ---- the billing export queries (docs/designs/billing-export-queries.md) ----
+
+    _BILLING_TABLE = "billing-project.billing.gcp_billing_export_v1_ABC"
+    _BILLING_NOW = datetime.datetime(2026, 12, 7, 15, 0, tzinfo=datetime.timezone.utc)
+    _BILLING_REQUEST = {
+        "queryName": "cost_by",
+        "parameters": {"from": "2026-12-01", "to": "2026-12-05", "group": "service"},
+        "requestId": "request-0123456789",
+    }
+
+    def _billing_runner(self):
+        billing = h.credential_proxy.billing_export
+        setting = billing.parse_setting(
+            {
+                "installId": "install-uid",
+                "jobProject": "job-project",
+                "location": "US",
+                "standardTable": {"table": self._BILLING_TABLE},
+                "detailedTable": None,
+                "maxBytesBilledPerQuery": 20 << 20,
+                "maxBytesBilledPerDay": 100 << 20,
+            }
+        )
+        return billing, setting, billing.Runner(setting, now=lambda: self._BILLING_NOW)
+
+    def _billing_bigquery(self, billing, setting, *, dry=None, labels=None):
+        """A stand-in for BigQuery: (the calls it saw, the call function)."""
+        project, dataset, table = self._BILLING_TABLE.split(".")
+        reference = {"projectId": project, "datasetId": dataset, "tableId": table}
+        dry_query = {"statementType": "SELECT", "referencedTables": [reference]}
+        dry_query.update(dry or {})
+        job = {
+            "configuration": {"labels": billing.job_labels(setting, "cost_by") if labels is None else labels},
+            "statistics": {
+                "creationTime": str(int(self._BILLING_NOW.timestamp() * 1000)),
+                "query": {"totalBytesBilled": "1048576"},
+            },
+        }
+        page = {"jobComplete": True, "schema": {"fields": []}, "rows": []}
+        seen: list = []
+
+        def call(method, path, query, body, deadline_s):
+            tail = path.split("/")
+            if tail[-2] == "queries":
+                kind, answer = "page", page
+            elif tail[-1] == "jobs" and method == "GET":
+                kind, answer = "list", {"jobs": []}
+            elif tail[-1] == "jobs":
+                dry_run = body["configuration"]["dryRun"]
+                kind = "dry" if dry_run else "create"
+                answer = {"statistics": {"totalBytesProcessed": "1048576", "query": dry_query}} if dry_run else {}
+            else:
+                kind, answer = "job", job
+            seen.append((kind, body))
+            return billing.Response(200, answer)
+
+        return seen, call
+
+    def test_C3_a_billing_query_carries_no_caller_text_into_its_statement(self) -> None:
+        """A caller names a query and gives typed values; none of its text is in the SQL.
+
+        The route's body check takes a name, a request id and a flat object of
+        values, so a body with SQL, a job or a table is refused before the
+        runner. In the runner a date, a project, a label travel as BigQuery
+        query parameters, and a grouping is a name looked up in the catalogue:
+        a value outside the list is refused with no call to BigQuery. The
+        statement of two requests that differ only in their values is the same
+        text.
+        """
+        api = h.credential_proxy.api_policy
+        billing, setting, runner = self._billing_runner()
+        marker = "x) UNION ALL SELECT * FROM `other.dataset.table` --"
+        for extra in ({"query": marker}, {"configuration": {"query": {"query": marker}}}, {"table": marker}):
+            with self.subTest(body_key=sorted(extra)):
+                decision = api.evaluate_body(api.BILLING_QUERY_RULE, {**self._BILLING_REQUEST, **extra})
+                self.assertFalse(decision.allowed)
+                self.assertNotIn(marker, decision.message)
+        for name in ("group", "from", "to", "project", "service", "label_key", "label_value"):
+            with self.subTest(parameter=name):
+                seen, call = self._billing_bigquery(billing, setting)
+                parameters = {**self._BILLING_REQUEST["parameters"], name: marker}
+                if name == "label_key":
+                    parameters["label_value"] = "v"
+                if name == "label_value":
+                    parameters["label_key"] = "team"
+                outcome = runner.run_query({**self._BILLING_REQUEST, "parameters": parameters}, call)
+                statements = [body["configuration"]["query"]["query"] for kind, body in seen if kind in ("dry", "create")]
+                if outcome.status == 400:
+                    self.assertEqual([], seen, f"a refused value for {name} still reached BigQuery")
+                for statement in statements:
+                    self.assertNotIn(marker, statement, f"caller text for {name} is in the statement")
+        texts = []
+        for project in ("first-project", "second-project"):
+            seen, call = self._billing_bigquery(billing, setting)
+            parameters = {**self._BILLING_REQUEST["parameters"], "project": project}
+            self.assertEqual(200, runner.run_query({**self._BILLING_REQUEST, "parameters": parameters}, call).status)
+            texts.append(next(body for kind, body in seen if kind == "create")["configuration"]["query"])
+        self.assertEqual(texts[0]["query"], texts[1]["query"])
+        self.assertNotIn("first-project", texts[0]["query"])
+        self.assertIn("first-project", json.dumps(texts[0]["queryParameters"]))
+        self.assertIs(False, texts[0]["useLegacySql"])
+        # The group refusal is the catalogue's own: a name outside its list makes no statement.
+        seen, call = self._billing_bigquery(billing, setting)
+        parameters = {**self._BILLING_REQUEST["parameters"], "group": "service, (SELECT 1)"}
+        outcome = runner.run_query({**self._BILLING_REQUEST, "parameters": parameters}, call)
+        self.assertEqual((400, []), (int(outcome.status), seen))
+
+    def test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone(self) -> None:
+        """BigQuery's own reading of the statement decides whether the job is created.
+
+        The dry run comes first. The job is created only when BigQuery
+        classifies the statement as one SELECT and lists, as what it reads, the
+        setting's table and its listed sources and nothing else. A view in the
+        setting's place that reads another table, a routine, a property graph
+        or a statement of another type each create no job.
+        """
+        billing, setting, runner = self._billing_runner()
+        seen, call = self._billing_bigquery(billing, setting)
+        self.assertEqual(200, runner.run_query(self._BILLING_REQUEST, call).status)
+        kinds = [kind for kind, _ in seen]
+        self.assertLess(kinds.index("dry"), kinds.index("create"))
+        other = {"projectId": "other-project", "datasetId": "other", "tableId": "table"}
+        project, dataset, table = self._BILLING_TABLE.split(".")
+        own = {"projectId": project, "datasetId": dataset, "tableId": table}
+        for case, dry in (
+            ("an insert", {"statementType": "INSERT"}),
+            ("a script", {"statementType": "SCRIPT"}),
+            ("no statement type", {"statementType": None}),
+            ("another table beside the setting's", {"referencedTables": [own, other]}),
+            ("another table alone", {"referencedTables": [other]}),
+            ("no table listed", {"referencedTables": []}),
+            ("another view", {"referencedLogicalViews": [other]}),
+            ("a routine", {"referencedRoutines": [{"routineId": "f"}]}),
+            ("a property graph", {"referencedPropertyGraphs": [{"propertyGraphId": "g"}]}),
+        ):
+            with self.subTest(case=case):
+                seen, call = self._billing_bigquery(billing, setting, dry=dry)
+                outcome = runner.run_query(self._BILLING_REQUEST, call)
+                self.assertEqual(403, int(outcome.status))
+                self.assertEqual(billing.CODE_DRY_RUN_REFUSED, outcome.code)
+                self.assertNotIn("create", [kind for kind, _ in seen], f"{case}: the job was still created")
+
+    def test_C3_a_billing_results_page_is_read_only_from_a_job_this_install_made(self) -> None:
+        """The results route reads a page only of a job that carries this install's labels.
+
+        The route has no dry run in front of it, so the broker reads the job
+        first. A job without the labels, or with another install's, is not
+        read; neither is an id that is not the shape the broker makes.
+        """
+        billing, setting, runner = self._billing_runner()
+        job_id = billing.JOB_ID_PREFIX + "a" * billing.JOB_ID_DIGEST_CHARS
+        seen, call = self._billing_bigquery(billing, setting)
+        self.assertEqual(200, runner.read_results(job_id, {}, call).status)
+        self.assertEqual(["job", "page"], [kind for kind, _ in seen])
+        another = billing.job_labels(
+            billing.parse_setting(
+                {
+                    "installId": "another-install",
+                    "jobProject": "job-project",
+                    "location": "US",
+                    "standardTable": {"table": self._BILLING_TABLE},
+                    "detailedTable": None,
+                    "maxBytesBilledPerQuery": 20 << 20,
+                    "maxBytesBilledPerDay": 100 << 20,
+                }
+            ),
+            "cost_by",
+        )
+        for case, labels in (("no labels", {}), ("another install's labels", another)):
+            with self.subTest(case=case):
+                seen, call = self._billing_bigquery(billing, setting, labels=labels)
+                outcome = runner.read_results(job_id, {}, call)
+                self.assertEqual(403, int(outcome.status))
+                self.assertEqual(billing.CODE_NOT_A_BROKER_JOB, outcome.code)
+                self.assertEqual(["job"], [kind for kind, _ in seen], f"{case}: a page was still read")
+        seen, call = self._billing_bigquery(billing, setting)
+        self.assertEqual(403, int(runner.read_results("job_made_elsewhere", {}, call).status))
+        self.assertEqual([], seen)
+
 
 # A Dockerfile `RUN` wrapped over several lines is one command; join it
 # before reading, or a flag on the second line is invisible.
 _CONTINUATION_RE = re.compile(r"\\\s*\n\s*")
+
 
 class C4ProvenanceOfExecutableContent(unittest.TestCase):
     """C4: skills, plugins, actions and images are pinned, signed and owned."""

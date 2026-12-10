@@ -424,29 +424,48 @@ type fakeVerifier struct {
 	// (capability.PermitsProfile) permits it.
 	grantClaims     map[string]capability.RunClaims
 	uncheckedClaims bool
+	// grantScript, for a ref key in it, is the child script that grant
+	// names (#8282): a request naming another, or none, is refused, as the
+	// verifier compares the two both ways. uncheckedScript permits a
+	// child script without saying it compared it, as a verifier from
+	// before the claim does.
+	grantScript     map[string]string
+	uncheckedScript bool
+	childScripts    []string
 	calls           []string
 	triggers        []*capability.Trigger
 	claims          []capability.RunClaims
 }
 
-func (v *fakeVerifier) CheckProfileRun(_ context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (bool, error) {
+func (v *fakeVerifier) CheckProfileRun(_ context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, childScript string, claims capability.RunClaims) (capability.Response, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.calls = append(v.calls, fmt.Sprintf("%s|%s|%s|%s", ref.Key, profile, tier, target))
 	v.triggers = append(v.triggers, trigger)
 	v.claims = append(v.claims, claims)
+	v.childScripts = append(v.childScripts, childScript)
 	if v.refuse[ref.Key] || v.refuseTarget[target] {
-		return false, &capability.Refusal{Rule: "the grant does not reach that target"}
+		return capability.Response{}, &capability.Refusal{Rule: "the grant does not reach that target"}
 	}
 	// Compared field by field here, not with the dispatcher's own
 	// sameRunClaims, so a fault in that is not mirrored in the fake.
 	if want, ok := v.grantClaims[ref.Key]; ok && (!samePtr(want.Requester, claims.Requester) || want.Interactive != claims.Interactive || !samePtr(want.ScheduledRun, claims.ScheduledRun)) {
 		if claims.Requester == nil && !claims.Interactive && claims.ScheduledRun == nil {
-			return false, nil
+			return capability.Response{Allowed: true}, nil
 		}
-		return false, &capability.Refusal{Rule: "the run claims are not the grant's"}
+		return capability.Response{}, &capability.Refusal{Rule: "the run claims are not the grant's"}
 	}
-	return !v.uncheckedClaims, nil
+	if v.grantScript[ref.Key] != childScript && !v.uncheckedScript {
+		return capability.Response{}, &capability.Refusal{Rule: "the child script is not the grant's"}
+	}
+	return capability.Response{Allowed: true, RunClaimsChecked: !v.uncheckedClaims,
+		ChildScriptChecked: childScript != "" && !v.uncheckedScript}, nil
+}
+
+func (v *fakeVerifier) childScriptList() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]string(nil), v.childScripts...)
 }
 
 // samePtr reports whether a and b point at equal values, nil equal only to nil.

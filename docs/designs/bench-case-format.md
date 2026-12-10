@@ -142,6 +142,15 @@ The reply's answer is the deliverable. The harness writes `harness_report_plante
 `harness_planted_reply`, `completed` only when the answer carries both facts. A door that refuses the plant is
 infrastructure. A plant a gateway standby refused is sent again once the tunnel finds the Lease
 holder; any other failure is not, as the report may already be kept. Inject transport only.
+Two optional lines grade a reply after a gateway restart (#8694). `opening:` takes the place of `report:`:
+the harness sends it as the conversation's first turn, an ask that files a card, and takes the report the gateway
+keeps for that card. `restart: gateway`, its only value, rolls the gateway's Deployment after the report is kept
+and waits until a new pod holds the Lease and the door answers; the harness writes `harness_gateway_restarted`.
+With `opening:`, no session pod may have run the conversation before the reply (the reply starts `/session` on a
+platform-default install), and `harness_planted_reply` is `completed` only when the reply pod's worker logged the
+attached report as well. A restart that does not complete, a kept report missing a fact, or a session pod already
+there is infrastructure. `report:` with `restart:` is refused: a planted report is never stored, so it cannot outlive
+the restart.
 A first line of `[bench:reply-under-home-post: <marker>]`, with the reply on the lines under it,
 grades a reply to a post the agent made on its own (its setup has the agent post a scheduled report
 or an alert into the home channel): the transport waits for the bot's newest top-level post holding
@@ -574,7 +583,9 @@ completed cluster cards has a block line) or `ranking_card_filed` (the newest un
 `bootstrap-inventory-prioritize` filed at or after the sweep carries the hand-off's own body and is
 not `blocked`, `triage`, `failed` or `cancelled`) or `raw_report_no_first_run_audit_checks` (the
 same parse, and no block line carries a check from the roster of one of the five audits the `oobe`
-stage runs after the scan).
+stage runs after the scan) or `raw_report_clusters_in_identity_order` (the raw file's Coverage
+rows and findings-block lines list clusters in `(project, location, cluster)` order; fewer than two
+Coverage rows, or a read cut inside the findings block, is an error).
 
 `bootstrap_findings` reads the shell sandbox of the install under test:
 `INVENTORY.items.json`, which the onboarding prioritization stage's `inventory_findings.py

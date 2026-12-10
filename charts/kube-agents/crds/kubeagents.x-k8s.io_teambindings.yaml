@@ -135,7 +135,9 @@ spec:
                       backend:
                         description: |-
                           Backend is the surface the person writes from: one whose requester is
-                          one verified person, as for a tier member.
+                          one verified person, as for a tier member. The a2a door's eval class
+                          isn't one: its callers name themselves under a shared token; its Google
+                          and Entra sign-in classes are.
                         enum:
                           - gchat
                           - slack
@@ -150,7 +152,7 @@ spec:
                           a2a-entra, their user id on Slack or Discord.
                         maxLength: 128
                         minLength: 1
-                        pattern: ^[^,=\s]+$
+                        pattern: ^[^,=\s\v\x85\p{Z}]+$
                         type: string
                     required:
                       - backend

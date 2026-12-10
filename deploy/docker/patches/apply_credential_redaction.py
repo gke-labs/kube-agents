@@ -82,7 +82,10 @@ except Exception:  # noqa: BLE001 - a failed registration must not break import
 # was. Upstream's exact-match vault scrub runs first, so the pass never
 # rewrites part of a registered vault value; then upstream's join of a token
 # split across lines, with the mask upstream picks, so the pass never takes
-# part of a span upstream would mask whole. See agent/credential_redaction.py.
+# part of a span upstream would mask whole. On a line where a ya29. token runs
+# straight into = or :, upstream's assignment pass runs first too, so the
+# token's mask can't take the key's name (#8561). See
+# agent/credential_redaction.py.
 def _kube_agents_mask_split_tokens(text, file_read):
     return _mask_control_split_tokens(text, _mask_token_nonreusable if file_read else _mask_token)
 
@@ -96,7 +99,12 @@ except Exception:  # noqa: BLE001 - the module ships in the image; a missing one
     _kube_agents_install_wrapped_token_pass = None
 if _kube_agents_install_wrapped_token_pass is not None:
     redact_sensitive_text = _kube_agents_install_wrapped_token_pass(
-        redact_sensitive_text, _redact_enabled, redact_registered_vault_values, _kube_agents_mask_split_tokens
+        redact_sensitive_text,
+        _redact_enabled,
+        redact_registered_vault_values,
+        _kube_agents_mask_split_tokens,
+        _redact_assignments,
+        _mask_token,
     )
 
 # kube-agents patch: the operator's redaction rules (KUBE_AGENTS_REDACTION_CONFIG,
@@ -128,8 +136,9 @@ VAULT_SCRUB_FUNCTION = "redact_registered_vault_values"
 WRAPPED_TOKENS_UPSTREAM_NAMES = (
     ("_redact_enabled", "redaction switch the wrapped-token pass follows"),
     ("_mask_control_split_tokens", "line-split token join the wrapped-token pass runs after"),
-    ("_mask_token", "token mask the line-split join uses"),
+    ("_mask_token", "token mask the line-split join and the glued-key step use"),
     ("_mask_token_nonreusable", "file-read token mask the line-split join uses"),
+    ("_redact_assignments", "assignment pass run first on a line where a ya29. token meets its key"),
 )
 
 DISPLAY_ANCHOR = (

@@ -2532,7 +2532,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # The design doc and the site's observability page list these words: a
         # new routed host adds one, and both pages then need it.
         self.assertEqual(
-            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling"},
+            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling", "hypercomputecluster", "bigquery"},
             set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values()),
         )
         self.assertNotIn(credential_proxy.API_RELAY_AUDIT_TOOL, CommandExecutor.ALLOWED_EXECUTABLES)
@@ -2551,6 +2551,27 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         audits = self._audits(logs)
         self.assertEqual(["started", "completed"], [a["status"] for a in audits])
         self.assertEqual(["cloudbilling", "cloudbilling"], [a["subcommand"] for a in audits])
+
+    def test_hypercomputecluster_mldiagnostics_read_is_forwarded_with_hypercomputecluster_audit_subcommand(self):
+        self.reply.update(body=b'{"machineLearningRuns":[{"name":"projects/acme-tpu/locations/us-central1/machineLearningRuns/run-1"}]}')
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, payload = self._json_request(
+                "/v1/gcp/hypercomputecluster.googleapis.com/v1alpha/projects/acme-tpu/locations/us-central1/machineLearningRuns?pageSize=20"
+            )
+        self.assertEqual(200, status)
+        self.assertEqual(
+            {"machineLearningRuns": [{"name": "projects/acme-tpu/locations/us-central1/machineLearningRuns/run-1"}]},
+            payload,
+        )
+        self.assertEqual(1, len(self.upstream_requests))
+        self.assertEqual(
+            "/v1alpha/projects/acme-tpu/locations/us-central1/machineLearningRuns?pageSize=20",
+            self.upstream_requests[0][0],
+        )
+        self.assertEqual(["hypercomputecluster.googleapis.com"], self.relay.hosts)
+        audits = self._audits(logs)
+        self.assertEqual(["started", "completed"], [a["status"] for a in audits])
+        self.assertEqual(["hypercomputecluster", "hypercomputecluster"], [a["subcommand"] for a in audits])
 
     def test_in_a_custom_universe_the_audit_subcommand_is_still_the_service_word(self):
         universe = "apis-tpczero.example"
