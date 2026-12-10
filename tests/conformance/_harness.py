@@ -65,6 +65,7 @@ import fleet_scope_args  # noqa: E402
 import mcp_policy  # noqa: E402
 import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
+import task_credential  # noqa: E402
 import watcher_policy  # noqa: E402
 
 # The name the gateway redactor is registered under in sys.modules when a test
@@ -313,6 +314,40 @@ SOURCES: dict[str, Source] = {
             "POSTGRES_HOST_AUTH_METHOD",
         ),
     ),
+    # C1 holds the web console to its port-forward-only default and, with
+    # webConsole.gateway set, to the peers and hosts that setting names. The
+    # chart half is read rendered (helm_rendered); the template is registered so
+    # the self-check names it when the setting's guard or the label moves. The
+    # binary half is read as text: this suite runs no Go, and
+    # a2a/cmd/web-console/gateway_test.go holds the behaviour.
+    "chart_web_console": Source(
+        "charts/kube-agents/templates/web-console.yaml",
+        (
+            "{{- $gateway := .Values.webConsole.gateway }}",
+            "kubeagents.x-k8s.io/console-ingress",
+            "- name: GATEWAY_HOSTS",
+            "ingress: []",
+        ),
+    ),
+    "web_console_main_go": Source(
+        "a2a/cmd/web-console/main.go",
+        (
+            "func (s *server) requireLocalHost(",
+            "func (s *server) routes() http.Handler",
+            "loopbackHosts = map[string]bool{",
+            "cfg.GatewayHosts = gatewayHosts",
+        ),
+    ),
+    "web_console_gateway_go": Source(
+        "a2a/cmd/web-console/gateway.go",
+        (
+            "func (s *server) serveGateway(",
+            "func (s *server) listedHost(",
+            "func loopbackPeer(",
+            "func parseGatewayHosts(",
+            "envGatewayHosts",
+        ),
+    ),
     # --- rendered output the operator is asserted against -----------------
     "shell_sandbox_manifests_go": Source(
         "k8s-operator/internal/controller/shell_sandbox_manifests.go",
@@ -405,6 +440,20 @@ SOURCES: dict[str, Source] = {
         "k8s-operator/internal/controller/credential_proxy_exec_tier.go",
         ("credentialProxyA2AChatAudienceEnvVar: true,",),
     ),
+    # The rendered nats.conf's cross-account wiring: the exports and imports
+    # that carry each subject between TRUSTED, APP and CONSOLE (#7878's
+    # turn-credential pair among them).
+    "a2a_nats_conf_accounts": Source(
+        "k8s-operator/internal/controller/platformagent_a2a_manifests.go",
+        ('{ stream: "a2a.cap.reply.>", accounts: [ APP ] }',),
+    ),
+    # The gateway's answer to a session pod's turn-credential ask (#7878):
+    # whose turn it mints for, how often, and that the record precedes the
+    # answer.
+    "a2a_gateway_session_credential_ask": Source(
+        "a2a/gateway/session_credential_fetch.go",
+        ("func (g *Gateway) handleSessionCredentialAsk", "func (g *Gateway) startSessionCredentialAsks"),
+    ),
     # The exec tier's Secret-backed volumes: every one is dropped by source
     # except the two it keeps by name.
     "exec_tier_volumes_go": Source(
@@ -488,17 +537,37 @@ SOURCES: dict[str, Source] = {
     "a2a_dispatch_admission": Source(
         "a2a/dispatch/admission.go",
         ("func (d *Dispatcher) admit", "case claims.Interactive && hk.kind == lib.SubmitKindChild",
-         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget("),
+         "func carriesPermit(", "func profileParentRefusal(", "func taskTarget(", "func takesProjectTarget(",
+         "func credentialChildScript(", "func (d *Dispatcher) withChildScript("),
     ),
     # The capability verifier's profile.run answer and the scope kinds it
-    # reads: under a project's grant, that project's own scope alone (#6667).
+    # reads: under a project's grant, that project's own scope alone (#6667);
+    # a scope with a namespace below another resource, under a grant with
+    # exactly that scope alone (#3009).
     "a2a_capability_verb": Source(
         "a2a/capability/verb.go",
         ("func PermitsProfile(", "func PermitsProfileScript(", "func Permits("),
     ),
+    # The one non-final status a task's supervisor subject admits: the
+    # profile dispatcher's hold notice (#4362), recognised in lib and let
+    # through the subject agreement by that recognition alone.
+    "a2a_lib_hold_notice": Source(
+        "a2a/lib/dispatch.go",
+        ("func IsDispatcherHoldNotice(",),
+    ),
+    "a2a_lib_agreement": Source(
+        "a2a/lib/agreement.go",
+        ("func checkTaskAgreement(", "case TaskClassSupervisor:"),
+    ),
     "a2a_capability_entry": Source(
         "a2a/capability/entry.go",
-        ("func (s Scope) IsProject() bool", "func (s Scope) Contains("),
+        ("func (s Scope) IsProject() bool", "func (s Scope) HasNamespace() bool", "func (s Scope) Contains("),
+    ),
+    # The dispatcher's holding and credential mint: a task's child script is
+    # the admitted one, and reaches a credential-proxy token only on a Job.
+    "a2a_dispatch_dispatcher": Source(
+        "a2a/dispatch/dispatcher.go",
+        ("func (d *Dispatcher) taskCredentials(", "proxy.ChildScript = h.childScript"),
     ),
     # The operator-rendered Hermes bridge: built from the agent container, so
     # what it drops from that copy is the whole of what keeps it a separate
@@ -584,12 +653,20 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/audit_report_store.py",
         ("ALLOWED_SUBJECT_ENV", "DEFAULT_API_SERVER", "DEFAULT_REPORTS_DIR"),
     ),
-    # The task-credential verifier, read as text for the same reason
-    # (cryptography). The A3 permit row spells this permit as a literal; a
-    # rename in the verifier turns the anchor check red.
+    # The task-credential verifier, read as text. The A3 permit row spells
+    # this permit as a literal; a rename in the verifier turns the anchor
+    # check red.
     "task_credential_verifier": Source(
         "agents/platform/scripts/task_credential.py",
         ('PERMIT_VCS_UNATTENDED_WRITE = "vcs:unattended-write"',),
+    ),
+    # The credentials that the two verifiers share: signed with fixed test
+    # keys, each with the clock that it was signed for. The A3 row of the
+    # task gate reads the valid one and two refused ones; the row of the
+    # exec handler reads the valid one.
+    "task_credential_fixtures": Source(
+        "a2a/taskcred/testdata/credential_proxy_fixtures.json",
+        ('"name": "valid"', '"name": "tampered after signing"', '"name": "signed by an untrusted key, naming it"'),
     ),
     "operator_metrics_peer": Source(
         "k8s-operator/internal/controller/platformagent_manifests.go",
@@ -735,9 +812,25 @@ SOURCES: dict[str, Source] = {
     # The other narrowing that starts from executorTaskGrants: an
     # AgentProfile's pods (the A2A profile resource, not a Hermes profile
     # directory), on the task connection a task credential opens (#3889).
+    # The pod's own connection (profileWorkerGrants) derives no task subject.
     "a2a_profile_grants": Source(
         "a2a/authcallout/profile_narrowing.go",
-        ("func profileGrants", "func profileTaskGrants", "executorTaskGrants(profile, task, stem)"),
+        (
+            "func profileGrants",
+            "func profileWorkerGrants",
+            "func profileTaskGrants",
+            "executorTaskGrants(profile, task, stem)",
+        ),
+    ),
+    # Where the callout picks the grant set of a profile pod's connection: the
+    # pod connection gets what profileGrants derived, and nothing is added.
+    "a2a_callout_service": Source(
+        "a2a/authcallout/service.go",
+        (
+            ") authorize(",
+            'if taskToken == "" {',
+            "profileGrants(id.Profile, id.Tier, att.PodName, topics)",
+        ),
     ),
     # What the server actually loads, as opposed to what the Go builders say.
     # The writer-set tests read both and assert they agree: the Go map is what
@@ -824,7 +917,18 @@ SOURCES: dict[str, Source] = {
     # ask becomes the reserved artifact on the bus.
     "a2a_worker_adapter": Source(
         "a2a/worker-adapter/adapter.go",
-        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart("),
+        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts("),
+    ),
+    # A delegated child's verbatim collector record (#5620) and the parent's
+    # saved copy of a child's end (#8359): C1's "a child's verbatim record
+    # reaches its parent only through the scrub".
+    "a2a_worker_adapter_verbatim": Source(
+        "a2a/worker-adapter/verbatimresult.go",
+        ("func (c *verbatimCapture) compose(", "func (c *verbatimCapture) ended("),
+    ),
+    "a2a_worker_adapter_delegationfiles": Source(
+        "a2a/worker-adapter/delegationfiles.go",
+        ("func (w *childWait) saveResults(", "func writeDelegationFile("),
     ),
     # The worker-adapter's own share of the delegate-request check: the
     # length cap, read through the shared constant rather than a hand-copied

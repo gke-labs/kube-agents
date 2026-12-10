@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -850,4 +851,27 @@ func TestTheBridgeIsToldTheChannelsAnIncidentMayName(t *testing.T) {
 			t.Errorf("%s inherited from the agent container would reach the bridge", name)
 		}
 	}
+}
+
+// autopilotRequestsBandCheck says whether the requests pair sits in the band
+// GKE Autopilot admits unchanged (autopilotMinMemoryBytesPerVCPU to
+// autopilotMaxMemoryBytesPerVCPU per vCPU), and whether each request is at
+// or under its limit, so a no-burst clamp of the limits onto the requests
+// leaves a pod the manifest describes.
+func autopilotRequestsBandCheck(r corev1.ResourceRequirements) error {
+	cpu, mem := r.Requests.Cpu(), r.Requests.Memory()
+	if cpu.IsZero() || mem.IsZero() {
+		return fmt.Errorf("requests = %+v, want both cpu and memory set", r.Requests)
+	}
+	perVCPU := mem.Value() * 1000 / cpu.MilliValue()
+	if perVCPU < autopilotMinMemoryBytesPerVCPU || perVCPU > autopilotMaxMemoryBytesPerVCPU {
+		return fmt.Errorf("requests %s CPU and %s memory are %.2f GiB per vCPU, outside the %d to %.1f GiB per vCPU GKE Autopilot admits unchanged",
+			cpu, mem, float64(perVCPU)/float64(bytesPerGiB), autopilotMinMemoryBytesPerVCPU/bytesPerGiB, float64(autopilotMaxMemoryBytesPerVCPU)/float64(bytesPerGiB))
+	}
+	for name, req := range r.Requests {
+		if lim, ok := r.Limits[name]; ok && req.Cmp(lim) > 0 {
+			return fmt.Errorf("the %s request %s is above its limit %s", name, req.String(), lim.String())
+		}
+	}
+	return nil
 }

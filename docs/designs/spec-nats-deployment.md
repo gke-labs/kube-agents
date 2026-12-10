@@ -64,7 +64,9 @@ is a rolling restart, recorded before it starts as the guard records any newer v
 next is rendered only once the bus is current on the last: the StatefulSet settled, no
 provision Job running, every server's `/varz` reporting the hop, the meta group led by an
 agreed leader that lists every server as current, and every stream's replicas current by its
-own leader's report. A one-server bus needs its server at the hop and `BusStreamsPresent`. It
+own leader's report, with at least one stream seen. A one-server bus is judged by its server alone and needs
+`BusStreamsPresent` True; a larger one is held by it only when it is False, not while it is
+Unknown (as without the exporter image). It
 has to hold for 4 reads at least 15 seconds apart, and the reconcile requeues every 15 seconds
 while walking. The gate reads servers only, never a client operation: an ephemeral consumer
 create can hang with a server down before 2.14.8 (#7104), which says nothing about the hop.
@@ -81,9 +83,21 @@ rolls back, and takes the next step itself once the hop passes. An image set in
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
 or adds a version, or whose image tag says another version, isn't used. A record naming a
-version no hop or running image has, over a bus running any other image, holds the bus. A record
-below the version the bus runs is raised to it when the running image is the operator's or a
-hop's own, and holds the bus otherwise, so the walk never renders below what runs. The
+version no hop or running image has holds the bus unless every server runs it, when the walk
+takes the next step. A
+StatefulSet image newer than the record doesn't decide where the walk starts; the servers do.
+The hold rule: a server that answers with a version above the record raises the record, which the
+operator never lowers. Any change of the bus image waits for every server to answer, except a roll
+back to the recorded version, a repair that goes ahead unless an unanswering server started on an
+image above the record (or one with no version tag), its pod is missing or can't be read, or no
+server can be listed. The image must be no older than the newest of the record and every server
+that answers, and at most one released minor line above every server (2.13 was
+never released, so 2.12 to 2.14 is one line). Otherwise the bus is held, decided again on every
+reconcile. A hold offers a safe image when there is one. When servers are more than a line apart it says no image
+is safe and names the ways out, removing the annotation (which loses the bus's data) among them.
+A steady bus on the operator's own image is read again only when a bus pod changes; a pinned bus
+is read on every reconcile. So the walk never renders below what has
+run. The
 last step is gated before `Current`, except after an operator restart during its roll. The walk's
 progress is in the operator's memory; after a restart it resumes on the recorded hop and counts
 its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
@@ -283,14 +297,14 @@ window, not the delivery lifecycle. Concretely:
 
 Streams bind to the payload spec's subjects and topic classes:
 
-| Stream            | Subjects             | Retention                                                        | Consumers                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| :---------------- | :------------------- | :--------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TASKS`           | `a2a.tasks.>`        | Age window W (72h dev default), `max_msgs_per_subject: 4096`, R3 | One durable per profile, held by the dispatcher, on `a2a.tasks.{profile}.*.in`, `MaxAckPending` ~50 per profile - per-profile consumers so one capped or crash-looping profile's unacked backlog cannot head-of-line block another profile's dispatch. `tasks/get` is an ephemeral replay of `…events` and `…supervisor` together, in stream order, never a consume; the supervisor's terminal has its own subject token since 9/9, and both match this stream's filter. |
-| `PROFILE_SUBMITS` | `a2a.submit.>`       | 72h, `max_msgs_per_subject: 1`, 1GiB (amended 10/28, #4121)      | The AgentProfile submissions. One durable per (profile, tier, kind), made only by the operator and read only by the dispatcher, which holds each submission for its task's life. A bus migration deletes and recreates them with the stream, and its restore reads them; the console holds direct get by subject, to show a profile task's prompt. `max_consumers` is the durables' allowance (64).                                                                      |
-| `DISPATCH_STOPS`  | `a2a.stop.>`         | 24h, `max_msgs_per_subject: 1`, 64MiB (amended 10/30, #3655)     | The gateway's stop records for AgentProfile tasks, one per task, written only by the gateway and read by the dispatcher by subject, per profile it dispatches for. Outside `a2a.dispatch.`, because the dispatcher publishes there. No consumers. The browser credentials are denied it, and the dispatch subjects.                                                                                                                                                      |
-| `DIRECTORY`       | `a2a.agents.>`       | `max_msgs_per_subject: 1`, R3                                    | Last-value; the tombstone replaces the card                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `TOPICS-STATE`    | state-class topics   | `max_msgs_per_subject: 8`, no age limit, R3                      | Read latest-per-subject                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `TOPICS-JOURNAL`  | journal-class topics | `max_age: 30d`, R3                                               |                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Stream            | Subjects             | Retention                                                        | Consumers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| :---------------- | :------------------- | :--------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TASKS`           | `a2a.tasks.>`        | Age window W (72h dev default), `max_msgs_per_subject: 4096`, R3 | One durable per profile, held by the dispatcher, on `a2a.tasks.{profile}.*.in`, `MaxAckPending` ~50 per profile - per-profile consumers so one capped or crash-looping profile's unacked backlog cannot head-of-line block another profile's dispatch. `tasks/get` is an ephemeral replay of `…events` and `…supervisor` together, in stream order, never a consume; the supervisor's terminal has its own subject token since 9/9, and both match this stream's filter.                               |
+| `PROFILE_SUBMITS` | `a2a.submit.>`       | 72h, `max_msgs_per_subject: 1`, 1GiB (amended 10/28, #4121)      | The AgentProfile submissions. One durable per (profile, tier, kind), made only by the operator and read only by the dispatcher, which holds each submission for its task's life. A bus migration deletes and recreates them with the stream, and its restore reads them; the console holds direct get by subject, to show a profile task's prompt. `max_consumers` is the durables' allowance (64).                                                                                                    |
+| `DISPATCH_STOPS`  | `a2a.stop.>`         | 24h, `max_msgs_per_subject: 1`, 64MiB (amended 10/30, #3655)     | The gateway's stop records for AgentProfile tasks, one per task, written only by the gateway and read by the dispatcher by subject, per profile it dispatches for. Outside `a2a.dispatch.`, because the dispatcher publishes there. No consumers. Each record carries a message id drawn per publish and is sent again under it when its ack is lost (#8493), so the stream's duplicate window (2m, the default) must stay non-zero. The browser credentials are denied it, and the dispatch subjects. |
+| `DIRECTORY`       | `a2a.agents.>`       | `max_msgs_per_subject: 1`, R3                                    | Last-value; the tombstone replaces the card                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `TOPICS-STATE`    | state-class topics   | `max_msgs_per_subject: 8`, no age limit, R3                      | Read latest-per-subject                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `TOPICS-JOURNAL`  | journal-class topics | `max_age: 30d`, R3                                               |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 State and journal topics both live under `a2a.topics.>`, so the two topic streams' subject
 lists are rendered per topic from the provisioned registry - which topics exist is already
@@ -692,10 +706,10 @@ Layout:
   The addressee token in the task subjects (payload spec 0.4) is what makes these grants
   expressible - executor-granularity at connect time, with per-task scoping still the parked
   tightening (9/9): the authority work landed the capability envelope, which scopes the
-  task's AUTHORITY per task without narrowing the subject grants. Narrowing those is staged
-  under #3889: its first PR adds a profile worker's task connection, granted one task's
-  subjects on a dispatcher-signed task credential, and the worker PR removes the pod
-  connection's profile-wide task reach. **Amended 10/1:** "deny by default" holds per side,
+  task's AUTHORITY per task without narrowing the subject grants. For a profile worker
+  those are narrowed under #3889: its task connection is granted one task's
+  subjects on a dispatcher-signed task credential, and its pod
+  connection holds no grant on a task subject. **Amended 10/1:** "deny by default" holds per side,
   and only while that side has entries in it. An empty allow list is nats-server's spelling
   of _unrestricted_, not of _nothing_ (`buildPermissionsFromJwt` builds a side's permission
   object only when that side's allow or deny list is non-empty, and the two sides are
@@ -1000,7 +1014,7 @@ Layout:
 
   **Amended 10/21 (#3653):** a second console client, the MCP server (`a2a/cmd/mcp`), under
   the operator flag `A2A_MCP_DOOR=true` and only then. It runs in its own Deployment
-  (`<agent>-a2a-mcp`, from the console image) holding the `console` password, one key of the
+  (`<agent>-a2a-mcp`, from the console image then, the `a2a-tools` image since #8701) holding the `console` password, one key of the
   creds Secret like the console's, and dials 4222 over TLS as `console`; the NATS fence
   admits it on 4222 by label and never on 9222. It adds no principal and no grant: what an
   MCP caller can do on the bus is what the console can. Callers authenticate to the server
@@ -1096,7 +1110,10 @@ operator has one for itself, keyed on the manager's own ServiceAccount: publish 
 profile gets one narrowed entry, `narrowing: "profile"`, carrying the profile's name and topic
 grants and no subjects. The callout derives that profile pod's task subjects from the
 profile, and its consumer names and inbox from the attested pod name (see the subagent
-profiles spec for why a static entry cannot work there). **Amended 11/2:** the map is cut
+profiles spec for why a static entry cannot work there). **Amended 12/7 (#3889):** the pod's
+own connection derives no task subject. The callout derives the task subjects on a task
+connection only, for the one task that its credential names, with consumer names and an inbox
+from the pod name and the task. **Amended 11/2:** the map is cut
 into numbered ConfigMaps, `<agent>-a2a-authmap-0` through `-<n-1>`, each under a byte budget
 that keeps it below the API server's 1 MiB object limit (the single object crossed it near
 640 bound profiles); every shard carries the whole map's version and `shard`/`shards`
@@ -1454,7 +1471,8 @@ Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP:
 health and stats, not payloads or tokens. The operator reads it by pod IP where it needs one
 particular server: `/varz` for a server's `start`, `config_load_time` and running `version`;
 `/jsz` for the meta group; and `/jsz?streams=true` for the streams each server hosts when the
-meta-group repair judges quorum. The stream and config listing,
+meta-group repair judges quorum. The version walk's gate reads both of those `/jsz` forms before
+it lets the walk advance: the meta group, and every stream's replicas current. The stream and config listing,
 `/jsz?streams=true&config=true`, which the bus migration, a reshape and the session cap read,
 goes by the NATS Service name: every server holds a copy of each stream and its config.
 
@@ -1557,6 +1575,8 @@ check reads the controller ownerReference, which anyone able to create the Secre
 write, so it does not stop a caller with Secret write access in the namespace, who can
 already read the callout's issuer seed there. Anchoring the CA to something only the
 operator writes, such as a fingerprint in the status, is not done yet.
+
+**Update (#8701):** the A2A console is removed. The bus renders no websocket listener, its Service and fence drop 9222, and nats.conf renders no `console` login; the name stays reserved, so no narrowed pod can take its inbox prefix. What follows describes the listener as it was.
 
 **The websocket listener and the console (#3651).** The `websocket { }` block has its own
 `tls { }` on the same serving pair, since nats-server does not apply the top-level block
@@ -1723,8 +1743,10 @@ and the property is what conformance tests.
   randomized exponential backoff with full jitter to connection and reconnection
   attempts. A NATS or callout restart otherwise turns every client into one synchronized
   thundering herd against the callout service and the API server behind its TokenReviews.
-  Test: force a reconnect storm across N clients; assert attempt timestamps spread rather
-  than align.
+  Each dial the server refuses is a callout request too. So once a rebuild's dials have
+  been refused for 25 seconds in a row, the cap rises from 5 to 30 seconds; a shorter refusal is
+  redialed as before (#8752). Test: force a reconnect storm across N clients; assert
+  attempt timestamps spread rather than align.
 
 ## Conformance
 

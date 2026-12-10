@@ -649,6 +649,76 @@ class CloudBillingCatalogRoutesTest(unittest.TestCase):
                     self.assertFalse(evaluate("GET", host, path, "").allowed)
 
 
+HYPERCOMPUTE = "hypercomputecluster.googleapis.com"
+
+
+class HypercomputeClusterMlDiagnosticsRoutesTest(unittest.TestCase):
+    """#6971: read-only ML Diagnostics routes on hypercomputecluster, and nothing beside them."""
+
+    CASES = (
+        ("v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns", "gcp.api.hypercomputecluster.mlruns-list"),
+        ("v1alpha/projects/kagents-dev/locations/-/machineLearningRuns", "gcp.api.hypercomputecluster.mlruns-list"),
+        ("v1alpha/projects/kagents-dev/locations/global/machineLearningRuns", "gcp.api.hypercomputecluster.mlruns-list"),
+        ("v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-01_a.b", "gcp.api.hypercomputecluster.mlruns-get"),
+        ("v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-01/monitoredEvents", "gcp.api.hypercomputecluster.monitored-events-list"),
+        ("v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-01/monitoredEvents/evt-9", "gcp.api.hypercomputecluster.monitored-events-get"),
+        ("v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-01/profilerTargets", "gcp.api.hypercomputecluster.profiler-targets-list"),
+        ("v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-01/profilerTargets/tgt-0", "gcp.api.hypercomputecluster.profiler-targets-get"),
+        ("v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-01/profilerSessions", "gcp.api.hypercomputecluster.profiler-sessions-list"),
+        ("v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-01/profilerSessions/sess-1", "gcp.api.hypercomputecluster.profiler-sessions-get"),
+    )
+
+    def test_each_mldiagnostics_route_is_allowed_with_its_rule_id(self):
+        for path, rule_id in self.CASES:
+            with self.subTest(path=path):
+                decision = evaluate("GET", HYPERCOMPUTE, path, "pageSize=20")
+                self.assertTrue(decision.allowed, decision.message)
+                self.assertEqual(rule_id, decision.rule_id)
+                self.assertIsNone(api_policy.response_projection(rule_id))
+                self.assertFalse(api_policy.carries_body(rule_id))
+
+    def test_writes_including_profiler_capture_are_refused_on_method(self):
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            for path, _ in self.CASES:
+                with self.subTest(method=method, path=path):
+                    decision = evaluate(method, HYPERCOMPUTE, path, "")
+                    self.assertFalse(decision.allowed)
+                    self.assertEqual("gcp.api.method", decision.rule_id)
+
+    def test_every_other_hypercomputecluster_path_is_refused(self):
+        for path in (
+            "v1alpha/projects/kagents-dev/locations/us-central1/clusters",
+            "v1alpha/projects/kagents-dev/locations/us-central1/operations",
+            "v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/",
+            "v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/..",
+            "v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/.hidden",
+            "v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-1:cancel",
+            "v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-1/monitoredEvents/evt-1/extra",
+            "v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-1/profilerSessions:capture",
+            "v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns/run-1/profileSessions",
+            "v1/projects/kagents-dev/locations/us-central1/machineLearningRuns",
+            "v1alpha/projects/BAD_PROJ/locations/us-central1/machineLearningRuns",
+            "v1alpha/projects/kagents-dev/locations/bad_loc/machineLearningRuns",
+            "v1alpha/projects/kagents-dev/locations/us-central1/machineLearningRuns\n",
+            "",
+        ):
+            with self.subTest(path=path):
+                decision = evaluate("GET", HYPERCOMPUTE, path, "")
+                self.assertFalse(decision.allowed)
+                self.assertEqual("gcp.api.path", decision.rule_id)
+
+    def test_the_mldiagnostics_refusal_names_only_hypercomputecluster_rules(self):
+        decision = evaluate("GET", HYPERCOMPUTE, "v1alpha/projects/kagents-dev/locations/us-central1/clusters", "")
+        self.assertIn("gcp.api.hypercomputecluster.mlruns-list", decision.message)
+        self.assertNotIn("gcp.api.monitoring", decision.message)
+
+    def test_mldiagnostics_paths_are_not_reachable_on_another_host(self):
+        for host in (MONITORING, CLOUDTRACE, CONTAINER, LOGGING, CLOUDBILLING):
+            for path, _ in self.CASES:
+                with self.subTest(host=host, path=path):
+                    self.assertFalse(evaluate("GET", host, path, "").allowed)
+
+
 class TableValidatorTest(unittest.TestCase):
     """The import-time check refuses a table that cannot enforce what it says."""
 
