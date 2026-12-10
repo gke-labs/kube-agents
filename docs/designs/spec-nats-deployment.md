@@ -64,7 +64,9 @@ is a rolling restart, recorded before it starts as the guard records any newer v
 next is rendered only once the bus is current on the last: the StatefulSet settled, no
 provision Job running, every server's `/varz` reporting the hop, the meta group led by an
 agreed leader that lists every server as current, and every stream's replicas current by its
-own leader's report. A one-server bus needs its server at the hop and `BusStreamsPresent`. It
+own leader's report, with at least one stream seen. A one-server bus is judged by its server alone and needs
+`BusStreamsPresent` True; a larger one is held by it only when it is False, not while it is
+Unknown (as without the exporter image). It
 has to hold for 4 reads at least 15 seconds apart, and the reconcile requeues every 15 seconds
 while walking. The gate reads servers only, never a client operation: an ephemeral consumer
 create can hang with a server down before 2.14.8 (#7104), which says nothing about the hop.
@@ -81,9 +83,21 @@ rolls back, and takes the next step itself once the hop passes. An image set in
 pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
 guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
 or adds a version, or whose image tag says another version, isn't used. A record naming a
-version no hop or running image has, over a bus running any other image, holds the bus. A record
-below the version the bus runs is raised to it when the running image is the operator's or a
-hop's own, and holds the bus otherwise, so the walk never renders below what runs. The
+version no hop or running image has holds the bus unless every server runs it, when the walk
+takes the next step. A
+StatefulSet image newer than the record doesn't decide where the walk starts; the servers do.
+The hold rule: a server that answers with a version above the record raises the record, which the
+operator never lowers. Any change of the bus image waits for every server to answer, except a roll
+back to the recorded version, a repair that goes ahead unless an unanswering server started on an
+image above the record (or one with no version tag), its pod is missing or can't be read, or no
+server can be listed. The image must be no older than the newest of the record and every server
+that answers, and at most one released minor line above every server (2.13 was
+never released, so 2.12 to 2.14 is one line). Otherwise the bus is held, decided again on every
+reconcile. A hold offers a safe image when there is one. When servers are more than a line apart it says no image
+is safe and names the ways out, removing the annotation (which loses the bus's data) among them.
+A steady bus on the operator's own image is read again only when a bus pod changes; a pinned bus
+is read on every reconcile. So the walk never renders below what has
+run. The
 last step is gated before `Current`, except after an operator restart during its roll. The walk's
 progress is in the operator's memory; after a restart it resumes on the recorded hop and counts
 its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
@@ -1569,6 +1583,8 @@ write, so it does not stop a caller with Secret write access in the namespace, w
 already read the callout's issuer seed there. Anchoring the CA to something only the
 operator writes, such as a fingerprint in the status, is not done yet.
 
+**Update (#8701):** the A2A console is removed. The bus renders no websocket listener, its Service and fence drop 9222, and nats.conf renders no `console` login; the name stays reserved, so no narrowed pod can take its inbox prefix. What follows describes the listener as it was.
+
 **The websocket listener and the console (#3651).** The `websocket { }` block has its own
 `tls { }` on the same serving pair, since nats-server does not apply the top-level block
 to it. Its one in-cluster client is the console server, which dials it as `https` to the
@@ -1734,8 +1750,10 @@ and the property is what conformance tests.
   randomized exponential backoff with full jitter to connection and reconnection
   attempts. A NATS or callout restart otherwise turns every client into one synchronized
   thundering herd against the callout service and the API server behind its TokenReviews.
-  Test: force a reconnect storm across N clients; assert attempt timestamps spread rather
-  than align.
+  Each dial the server refuses is a callout request too. So once a rebuild's dials have
+  been refused for 25 seconds in a row, the cap rises from 5 to 30 seconds; a shorter refusal is
+  redialed as before (#8752). Test: force a reconnect storm across N clients; assert
+  attempt timestamps spread rather than align.
 
 ## Conformance
 

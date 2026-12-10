@@ -16,7 +16,8 @@
 #   tests/scale/kwok/baseline.sh NAME PROFILE
 #
 #   NAME     the kwok cluster; kwok-cluster.sh kubeconfig NAME must resolve
-#   PROFILE  a name under profiles/ (smoke, large-cluster) or the path of a profile JSON
+#   PROFILE  a name under profiles/ (smoke, smoke-heavy, large-cluster) or the path of a
+#            profile JSON
 #
 # Environment:
 #   BASELINE_OUT_DIR               default: tests/scale/kwok/results (gitignored)

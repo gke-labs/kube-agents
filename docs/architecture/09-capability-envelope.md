@@ -275,8 +275,9 @@ the grant lacks, or a grant trigger the request omits, is refused). A target wit
 `namespace/<n>` pair after its first pair, such as `project/P/location/L/cluster/C/namespace/N`,
 must also be the grant's scope exactly, so that a cluster's grant gives a task no namespace that
 the grant itself does not name. The verifier also reads an
-optional `childScript` request field, which no dispatcher sends yet. It must equal the grant's
-the same way, with no downgrade, so for now a grant binding a child script is refused. A permit that compared a named child script says so
+optional `childScript` request field, which the dispatcher sends only from a child submission's
+authority block. It must equal the grant's the same way, with no downgrade, so a grant binding a
+child script is refused until something writes that block key. A permit that compared a named child script says so
 (`childScriptChecked`), and a caller puts the script on a credential only then, since a verifier
 from before the claim permits without comparing it. It answers
 yes or no, and on a
