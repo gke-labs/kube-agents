@@ -78,10 +78,12 @@ func TestTheOperatorsRenderedMapParses(t *testing.T) {
 	//
 	// `kv-compact`, the hourly session-state compact Job: the one principal
 	// holding a purge, on that one bucket.
-	// `session-revocations` is the credential broker's revocation process,
-	// keyed on the broker's ServiceAccount: one subscription to session
-	// turn ends and no publish at all
-	// (TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal).
+	// `session-revocations` is the credential broker's one bus identity,
+	// keyed on the broker's ServiceAccount: its revocation process
+	// subscribes to session turn ends, and the schedule relay publishes on
+	// credential.schedule.ask.* and reads credential.schedule.reply.>
+	// (TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal,
+	// TestTheBrokerAsksTheGatewayOnTheScheduleSubjectAlone).
 	want := map[string]bool{"provision": true, "kv-compact": true, "session": true, "agent": true, "verifier": true, "dispatcher": true, "gateway": true, "session-revocations": true}
 	for _, id := range m.Identities {
 		if !want[id.User] {

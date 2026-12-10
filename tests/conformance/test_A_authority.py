@@ -5048,9 +5048,6 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             exports = re.findall(r'\{ stream: "' + re.escape(subject) + r'", accounts: \[([^\]]*)\] \}', render)
             self.assertEqual([" " + accounts + " "], exports, f"the render's exports of {subject}")
 
-    SCHEDULE_ASK_PROBE = "credential.schedule.ask.chat-otter-0001"
-    SCHEDULE_REPLY_PROBE = "credential.schedule.reply.r1"
-
     def test_A3_the_broker_identity_publishes_the_schedule_asks_alone(self) -> None:
         """The broker's one bus identity, widened for the schedule relay (cron epic #4685, piece 4).
 
