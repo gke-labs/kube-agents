@@ -1995,7 +1995,8 @@ helm uninstall kube-agents -n kubeagents-system
   above a threshold that leaves room for an install's own values. This README
   and `examples/` are left out of the packaged chart (`.helmignore`) for the
   same reason, so `helm show readme` on the published chart prints nothing;
-  read them here.
+  read them here. The developer notes for `templates/_helpers.tpl` are kept out of the
+  package the same way, in [docs/helpers.md](docs/helpers.md), one section per define.
 
 - **Admission webhooks are off by default** (`operator.webhooks.enabled=false`)
   and the chart renders the full wiring when you turn them on: the webhook
