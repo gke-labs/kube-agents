@@ -153,7 +153,9 @@ REPORT_DIR = "report"
 # line and stored request: a pod or file listing, or a copy out of a pod. Each
 # run's replay counts are then written absent, as they are after any failed
 # write of a line or stored request into the kept copy, in any pass
-# (Collector.keep_failures): that file is uploaded and emptied all the same.
+# (Collector.keep_failures): once its batch uploads, that file is emptied in
+# the pod and not fetched again. A keep that failed in a pass whose upload also
+# failed is retried, so the counts can read absent when nothing was lost.
 COPY_ERROR_PREFIXES = ("list_pods", "list_files", "fetch")
 
 # The chart closes a segment 30 s after its first line
