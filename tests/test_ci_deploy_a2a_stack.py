@@ -1991,7 +1991,7 @@ class BridgeImageBuildTest(unittest.TestCase):
         # The helper scripts' leeway tools image (#5622), its Debian base
         # from the mirror too.
         uri = f"{_AR_REPO}/tools-leeway:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.tools-leeway --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers/tools/leeway")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.tools-leeway --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers/tools/leeway")
         expected.append(f"docker push {uri}")
         self.assertEqual(result.stdout.splitlines(), expected)
 
