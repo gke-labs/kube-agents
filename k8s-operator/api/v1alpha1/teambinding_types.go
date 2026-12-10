@@ -61,7 +61,7 @@ type TeamBindingMember struct {
 	// a2a-entra, their user id on Slack or Discord.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=128
-	// +kubebuilder:validation:Pattern=`^[^,=\s]+$`
+	// +kubebuilder:validation:Pattern=`^[^,=\s\v\x85\p{Z}]+$`
 	// +required
 	User string `json:"user"`
 }

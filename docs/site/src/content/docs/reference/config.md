@@ -84,6 +84,7 @@ mcp_servers:
         - list_k8s_events
         - list_node_pools
         - list_operations
+        - run_preflight_check
 
 platform_toolsets:
   cli:

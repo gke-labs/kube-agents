@@ -2532,7 +2532,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # The design doc and the site's observability page list these words: a
         # new routed host adds one, and both pages then need it.
         self.assertEqual(
-            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling", "hypercomputecluster"},
+            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling", "hypercomputecluster", "bigquery"},
             set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values()),
         )
         self.assertNotIn(credential_proxy.API_RELAY_AUDIT_TOOL, CommandExecutor.ALLOWED_EXECUTABLES)

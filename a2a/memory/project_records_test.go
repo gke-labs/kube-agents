@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -945,4 +946,83 @@ func TestIndexRepoRefusesACallerAssertedProjectRole(t *testing.T) {
 	if !strings.Contains(resp.Error, "invalid role") {
 		t.Fatalf("IndexRepo with role project: %+v, want the role refused", resp)
 	}
+}
+
+// A repository the install lists under project_repos resolves as project, ahead
+// of managed and context, and IndexRepo refuses to index it whatever role the
+// caller asserts, so its records never reach shared memory.
+func TestAConfiguredProjectRepositoryIsNeverIndexed(t *testing.T) {
+	newCurator := func(t *testing.T) *Curator {
+		cur, err := NewCurator(CuratorConfig{RepoDir: t.TempDir(), RepoID: "acme/gitops"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cur
+	}
+	write := func(t *testing.T, dir string, lists map[string]string) {
+		for name, body := range lists {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	plans := `[{"type":"github","url":"https://github.com/acme/plans"}]`
+
+	// As the operator mounts it: project_repos alone. The project refusal
+	// holds whatever the caller asserts, and every other repository resolves
+	// as it did with no list mounted: on the caller's role.
+	t.Run("project list alone", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, map[string]string{"project_repos": plans})
+		t.Setenv("GITOPS_STATE_PATH", dir)
+		if _, configured := resolveConfiguredRepoRole("acme/other"); configured {
+			t.Fatalf("project_repos alone configured the managed and context role checks")
+		}
+		cur := newCurator(t)
+		for _, asserted := range []string{"", RoleManaged, RoleContext} {
+			resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: "acme/plans", Role: asserted})
+			if !strings.Contains(resp.Error, "is a project repository") {
+				t.Errorf("IndexRepo asserting %q: %+v, want the project refusal", asserted, resp)
+			}
+		}
+		resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: "acme/other"})
+		if !strings.Contains(resp.Error, "role is required") {
+			t.Errorf("an unlisted repository with no role: %+v, want the unconfigured answer", resp)
+		}
+		dream := cur.HandleDream(context.Background(), MemoryQueryRequest{Action: "dream", Repo: "acme/plans"})
+		if !strings.Contains(dream.Error, "is a project repository") {
+			t.Errorf("HandleDream on a project repository: %+v, want the project refusal", dream)
+		}
+	})
+
+	// All three lists, hand-mounted: project still wins over managed and context.
+	t.Run("all three lists", func(t *testing.T) {
+		dir := t.TempDir()
+		write(t, dir, map[string]string{
+			"managed_repos": `[{"type":"github","url":"https://github.com/acme/gitops"},{"type":"github","url":"https://github.com/acme/plans"}]`,
+			"context_repos": plans,
+			"project_repos": plans,
+		})
+		t.Setenv("GITOPS_STATE_PATH", dir)
+		cur := newCurator(t)
+		for _, asserted := range []string{"", RoleManaged, RoleContext} {
+			resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: "acme/plans", Role: asserted})
+			if !strings.Contains(resp.Error, "is a project repository") {
+				t.Errorf("IndexRepo asserting %q: %+v, want the project refusal", asserted, resp)
+			}
+		}
+	})
+
+	// A project_repos that exists but can't be read refuses every index.
+	t.Run("unreadable project list", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "project_repos"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GITOPS_STATE_PATH", dir)
+		resp := newCurator(t).IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: "acme/other", Role: RoleManaged})
+		if !strings.Contains(resp.Error, "is a project repository") {
+			t.Errorf("IndexRepo with an unreadable project_repos: %+v, want the project refusal", resp)
+		}
+	})
 }

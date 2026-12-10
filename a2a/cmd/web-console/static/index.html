@@ -2760,6 +2760,7 @@
                     <option value="gitops">gitops (PR target)</option>
                     <option value="managed">managed</option>
                     <option value="context">context</option>
+                    <option value="project">project</option>
                   </select>
                   <button
                     type="button"
@@ -7833,7 +7834,7 @@
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;border-top:1px solid var(--border-color);padding-top:8px;margin-top:6px;">
             <span style="font-size:11px;color:var(--text-sub);">
-              ${isGitOps ? "Primary remediation &amp; upgrade target" : r.role === "managed" ? "Read-write workload / policy target" : "Reference context"}
+              ${isGitOps ? "Primary remediation &amp; upgrade target" : r.role === "managed" ? "Read-write workload / policy target" : r.role === "project" ? "Project records, read by the project planner alone" : "Reference context"}
             </span>
             <div style="display:flex;gap:6px;">
               <button type="button" class="btn-msg-act btn-side-repo-pr" data-repo="${escapeHtml(r.repository)}" data-branch="${escapeHtml(r.base_branch || "main")}" title="Open PR on this repository" style="font-size:11px;padding:2px 8px;display:inline-flex;align-items:center;gap:4px;background:var(--gcp-blue);color:#fff;">
@@ -8248,7 +8249,7 @@
                 repository: path,
                 role: role,
                 base_branch:
-                  role === "context"
+                  role === "context" || role === "project"
                     ? ""
                     : (
                         r.querySelector(".custom-repo-branch")?.value || ""
@@ -8282,7 +8283,7 @@
         } else {
           repos.forEach((r) => {
             yaml += `      - forge: ${r.forge || r.provider || "github"}\n        repository: ${r.repository}\n        role: ${r.role || "gitops"}\n`;
-            if (r.base_branch && r.role !== "context") {
+            if (r.base_branch && r.role !== "context" && r.role !== "project") {
               yaml += `        baseBranch: ${r.base_branch}\n`;
             }
           });
@@ -8308,7 +8309,8 @@
         row.id = `custom-repo-row-${id}`;
         row.dataset.forge = data.forge || "";
         row.dataset.forgeProvider = data.provider || "";
-        const isContext = data.role === "context";
+        // Read-only roles: a context or project repository takes no base branch.
+        const isContext = data.role === "context" || data.role === "project";
         row.innerHTML = `
         <div style="display:grid;grid-template-columns:110px 100px 90px 1fr 100px 28px;gap:6px;align-items:center;">
           <select class="input-box custom-repo-cat" style="padding:4px 6px;font-size:11.5px;">
@@ -8321,7 +8323,8 @@
           <select class="input-box custom-repo-role" style="padding:4px 6px;font-size:11.5px;">
             <option value="gitops" ${data.role === "gitops" ? "selected" : ""}>gitops</option>
             <option value="managed" ${!data.role || data.role === "managed" ? "selected" : ""}>managed</option>
-            <option value="context" ${isContext ? "selected" : ""}>context</option>
+            <option value="context" ${data.role === "context" ? "selected" : ""}>context</option>
+            <option value="project" ${data.role === "project" ? "selected" : ""}>project</option>
           </select>
           <select class="input-box custom-repo-provider" style="padding:4px 6px;font-size:11.5px;">
             <option value="github" ${!data.provider || data.provider === "github" ? "selected" : ""}>GitHub</option>
@@ -8331,7 +8334,7 @@
             <option value="bitbucket-datacenter" ${data.provider === "bitbucket-datacenter" ? "selected" : ""}>Bitbucket Data Center</option>
           </select>
           <input type="text" class="input-box custom-repo-path" value="${escapeHtml(data.repository || "")}" placeholder="org/repo or URL" style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" />
-          <input type="text" class="input-box custom-repo-branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? "n/a (context)" : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
+          <input type="text" class="input-box custom-repo-branch" value="${escapeHtml(isContext ? "" : data.base_branch || "main")}" placeholder="${isContext ? `n/a (${data.role})` : "main"}" ${isContext ? "disabled" : ""} style="padding:4px 6px;font-size:11.5px;font-family:var(--font-mono);" title="Base branch" />
           <button type="button" class="btn-close" style="font-size:15px;line-height:1;width:24px;height:24px;" title="Remove repository">&times;</button>
         </div>
       `;
@@ -8339,9 +8342,12 @@
         const branchInput = row.querySelector(".custom-repo-branch");
         if (roleSelect && branchInput) {
           roleSelect.addEventListener("change", () => {
-            if (roleSelect.value === "context") {
+            if (
+              roleSelect.value === "context" ||
+              roleSelect.value === "project"
+            ) {
               branchInput.value = "";
-              branchInput.placeholder = "n/a (context)";
+              branchInput.placeholder = `n/a (${roleSelect.value})`;
               branchInput.disabled = true;
             } else {
               branchInput.disabled = false;
@@ -8398,7 +8404,11 @@
         const usedSplit = new Set();
         const pickSplitRepo = (pred) => {
           const found = repos.find(
-            (r) => r.role !== "context" && !usedSplit.has(r) && pred(r),
+            (r) =>
+              r.role !== "context" &&
+              r.role !== "project" &&
+              !usedSplit.has(r) &&
+              pred(r),
           );
           if (found) usedSplit.add(found);
           return found || null;
@@ -8531,7 +8541,7 @@
             alertEl.style.color = "#c5221f";
             alertEl.style.border = "1px solid #fad2cf";
             alertEl.textContent =
-              "At most one repository may have role 'gitops'. Secondary repositories must be 'managed' or 'context'.";
+              "At most one repository may have role 'gitops'. Secondary repositories must be 'managed', 'context', or 'project'.";
           }
           return;
         }

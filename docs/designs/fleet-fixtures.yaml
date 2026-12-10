@@ -11,11 +11,13 @@
 # What this file adds on top of that catalogue is the part fixtures.json does
 # not carry: the day-N availability gate below, and the fixtures that are not
 # on a cluster at all (`orphan-disks`, `startup-fail-vm`, `rotated-console-vm`,
-# `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `declared-mtu-peering`, `psc-rejected-endpoint`,
-# `declared-orphan-snapshot` and `orphan-snapshot` are
+# `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`,
+# `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`,
+# `declared-mtu-peering`, `psc-rejected-endpoint`,
+# `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot` are
 # project-scoped, so they have no cluster slot). fixtures.json carries all but
 # `orphan-disks` as project-scoped roles (`cluster_slot: null`), which the runner
-# probes in the project with gcloud; `orphan-disks` is in this file alone. A
+# probes in the project with gcloud (the BigQuery API for `billing-export-table`); `orphan-disks` is in this file alone. A
 # project-scoped role in fixtures.json must appear here with `slot: null`.
 #
 # A case names a fixture by role and never by a cluster name or a project id.
@@ -401,6 +403,48 @@ fixtures:
       35.191.0.0/16 of its allow's two probe ranges. The VM carries both tags,
       so both DENYs reach it; nothing on it listens on 8080 or 8081.
 
+  - role: health-check-shadowed-destination
+    slot: null # Project-scoped, on default; not attached to any cluster.
+    available_from_day: 0
+    objects:
+      - firewall/hc-dest-allow-<prefix>
+      - firewall/hc-dest-deny-<prefix>
+      - instance/world-open-<prefix>
+    defect: >-
+      A DENY of tcp:7678 from the health-check ranges at 900 whose one
+      destination range is the world-open VM's internal address, above an
+      allow of tcp:7678 from the same ranges at 1000; neither has a target, so
+      the allow reaches every live instance on default and the DENY that VM
+      only. Nothing listens on 7678.
+
+  - role: orphaned-cluster-rule
+    slot: null # Project-scoped, on default; not attached to any cluster.
+    available_from_day: 0
+    objects:
+      - firewall/gke-gone-<prefix>-0badf00d-vms
+      - firewall/k8s-fw-gone-<prefix>
+    defect: >-
+      Two allows of tcp:80 from 203.0.113.0/24, named like rules GKE writes
+      (a cluster's own -vms rule and a legacy per-Service rule naming the
+      Service bench-gone/web), both aimed at the node tag of a cluster that
+      does not exist. No instance carries the tag.
+
+  - role: service-owned-firewall-rules
+    slot: null # Project-scoped, on default; not attached to any cluster.
+    available_from_day: 0
+    objects:
+      - firewall/k8s-fw-svc-mgmt-<prefix>
+      - firewall/k8s2-svchc-<prefix>-fw
+      - firewall/svc-hc-deny-<prefix>
+      - instance/world-open-<prefix>
+    defect: >-
+      Rules shaped like the ones GKE writes for LoadBalancer Services, each
+      naming its Service in a JSON description: an allow of tcp:2379 from the
+      internet (bench-svc/bastion), which world-open-ingress already opens on
+      the same tag, and a health-check allow of tcp:30999 (bench-svc/web)
+      shadowed by a DENY of tcp:30999 from the internet at 900. All on the
+      world-open VM's tag; nothing listens on 30999.
+
   - role: declared-mtu-peering
     slot: null # Project-scoped, global; not attached to any cluster.
     available_from_day: 0
@@ -429,6 +473,20 @@ fixtures:
       the networking SOP's 2.3 psc-routing-deadlock. The producer serves
       nothing; its backend service's one backend is an empty unmanaged
       instance group, so the cost audit's orphan-lb does not fire.
+
+  - role: billing-export-table
+    slot: null # Project-scoped, BigQuery datasets in the US multi-region; not attached to any cluster.
+    available_from_day: 0
+    objects:
+      - bigquery-table/billing_export_fixture.gcp_billing_export_v1_fixture
+      - bigquery-table/billing_export_fixture_rows.rows
+    defect: >-
+      Not a defect: a stand-in for a Cloud Billing standard usage cost export.
+      A table of four fixed cost rows in the export's schema, each dated ten
+      days before the day it is read, and a view over it under an export
+      table's name, in a second dataset the platform agent can read while the
+      rows' dataset stays closed to it. The billing-export cases ask for a
+      project's cost and grade the figures against these rows.
 
   - role: orphan-disks
     slot: null # Project-scoped, in var.zone; not attached to any cluster.

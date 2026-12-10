@@ -295,6 +295,20 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # the programs and the browser directory again, since a later `apt-get install`
 # in that stage could bring one back.
 #
+# The first purge also takes python3-venv. That package brings the standard
+# library's ensurepip and, under /usr/share/python-wheels, the pip and
+# setuptools wheels that `python3 -m venv` copies into a new environment
+# (python3-pip-whl and python3-setuptools-whl). A scanner reports the pip in
+# that wheel, and Debian has no fixed package for trixie: its tracker marks the
+# finding a minor issue. Nothing here runs it: uv made Hermes'
+# venv and does every install of the agent image's stages, no environment has a pip, and
+# nothing in the image calls `python3 -m venv` or ensurepip. uv and uvx make an
+# environment without either. After the purge `python3 -m venv` stops with
+# Debian's "ensurepip is not available" message, and `--without-pip` still
+# makes one. The checks fail the build if one of the three packages survives or
+# a pip or setuptools wheel is left under /usr, and the last RUN of `platform`
+# looks again.
+#
 # Last, four bumps for fixes that Hermes' pins do not have yet. uv is a tool
 # the image keeps (the build below uses it, and a configured MCP server may
 # start through uvx). npm is build-only: the mcp-remote-builder stage builds
@@ -341,12 +355,15 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # The Python packages are the ones in python-security-overrides.txt; that file
 # says how it is read and which of them Hermes pins, and
 # patches/apply_python_overrides.py holds the rules, each with its tests. A line
-# names a package Hermes' venv holds and is only ever an upgrade: a name the
-# venv does not hold fails the build, and so does a line Hermes has reached or
-# passed, so a Hermes bump cannot be moved back to an older package by a line
-# nobody dropped. Versions are compared as Python versions, not as text. The
-# install may move the file's packages and no other; a dependency it would pull
-# forward needs a line of its own. No line at all installs nothing.
+# raises a package Hermes' venv holds, or names a dependency that a raised
+# package adds: a line Hermes
+# has reached or passed fails the build, so a Hermes bump cannot be moved back
+# to an older package by a line nobody dropped. Versions are compared as Python
+# versions, not as text. The install may move the file's packages and no other;
+# a dependency it would pull forward needs a line of its own, and so does one
+# it would add. The build installs no line by name for a package the venv does
+# not hold, and fails if no raised package brought it. No line at all installs
+# nothing.
 #
 # Hermes sets a release-age filter for uv (`exclude-newer` in its
 # pyproject.toml), and uv obeys it in this build. `overrides unfiltered` takes
@@ -367,7 +384,10 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # and fails on a pin of a raised package anywhere else in Hermes' Python. The
 # imports after it are every module the raised packages install, read from
 # their metadata, and Hermes' own entry modules, so a bump that breaks one
-# fails here. agent-base runs the last checks on the finished environment,
+# fails here. The opentelemetry modules are named there too: the packages share
+# one namespace with no code of its own, so the import of the top-level name
+# loads nothing, and Hermes and its plugin load these modules only when they
+# export. agent-base runs the last checks on the finished environment,
 # after its own install.
 #
 # The copy then leaves out what only Hermes' build used: uv's cache under
@@ -439,7 +459,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     printf 'Types: deb\nURIs: %s/debian/%s\nSuites: trixie trixie-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: %s/debian-security/%s\nSuites: trixie-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" "${DEBIAN_SNAPSHOT_URL}" "${DEBIAN_SNAPSHOT}" > /tmp/snapshot.sources; \
     printf 'Dir::Etc::sourcelist "/tmp/snapshot.sources";\nDir::Etc::sourceparts "/dev/null";\nAcquire::Check-Valid-Until "false";\nAcquire::Retries "8";\n' > "${apt_config}"; \
     apt-mark manual libolm3 >/dev/null; \
-    apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev libffi-dev libolm-dev; \
+    apt-get purge -y --auto-remove ffmpeg gcc g++ make cmake python3-dev python3-venv libffi-dev libolm-dev; \
     apt-get purge -y --auto-remove docker-cli xvfb xfonts-scalable \
       fonts-freefont-ttf fonts-ipafont-gothic fonts-liberation fonts-noto-color-emoji fonts-tlwg-loma-otf fonts-unifont fonts-wqy-zenhei \
       libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libfontconfig1 libfreetype6 libgbm1 \
@@ -450,7 +470,7 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     test -z "$(apt-mark showhold)"; \
     simulated="$(apt-get -s dist-upgrade)"; \
     if printf '%s\n' "${simulated}" | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi; \
-    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64; do \
+    for package in ffmpeg linux-libc-dev libc6-dev binutils cpp gcc g++ make cmake docker-cli xvfb libnss3 libgbm1 libllvm19 libx11-6 libcups2t64 python3-venv python3-pip-whl python3-setuptools-whl; do \
       if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then \
         echo "still installed after the purge: ${package}" >&2; exit 1; \
       fi; \
@@ -460,7 +480,10 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
         echo "still on PATH after the purge: ${program}" >&2; exit 1; \
       fi; \
     done; \
-    for package in python3 python3-venv python-is-python3 ca-certificates curl iputils-ping ripgrep libatomic1 libolm3 procps openssh-client xz-utils; do \
+    test ! -e /usr/share/python-wheels; \
+    test -z "$(find /usr \( -iname 'pip-*.whl' -o -iname 'setuptools-*.whl' \) -print -quit)"; \
+    if python3 -m ensurepip --version >/dev/null 2>&1; then echo "ensurepip still runs after the purge" >&2; exit 1; fi; \
+    for package in python3 python-is-python3 ca-certificates curl iputils-ping ripgrep libatomic1 libolm3 procps openssh-client xz-utils; do \
       dpkg-query -W -f='${db:Status-Abbrev}' "${package}" | grep -q '^ii' \
         || { echo "the purge took a package the image needs: ${package}" >&2; exit 1; }; \
     done; \
@@ -522,7 +545,9 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-after.txt; \
     overrides closed /tmp/python-security-overrides.txt /tmp/python-before.txt /tmp/python-after.txt; \
     overrides pins /tmp/python-security-overrides.txt /opt/hermes; \
-    overrides imports /tmp/python-security-overrides.txt /opt/hermes run_agent model_tools gateway.run hermes_cli.main tools.mcp_tool; \
+    overrides imports /tmp/python-security-overrides.txt /opt/hermes run_agent model_tools gateway.run hermes_cli.main tools.mcp_tool \
+      opentelemetry.trace opentelemetry.sdk.trace.export opentelemetry.sdk._logs.export \
+      opentelemetry.exporter.otlp.proto.http.trace_exporter opentelemetry.exporter.otlp.proto.http._log_exporter opentelemetry.exporter.otlp.proto.http.metric_exporter; \
     rm -f /tmp/python-before.txt /tmp/python-after.txt /tmp/python-present.txt; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"; \
     rm -rf /tmp/node-compile-cache; \
@@ -3299,6 +3324,10 @@ RUN set -eu; \
 # tree is back anywhere: hermes-pruned leaves them out of the copy agent-base
 # starts from, and a later install could bring them back.
 #
+# It fails the build if python3-venv or one of the two wheel packages it brings
+# is installed again, or /usr/share/python-wheels is there: hermes-cleaned
+# purges them, and a later `apt-get install` could bring them back.
+#
 # It fails the build on a lockfile anywhere in the image, and on a test under
 # /opt outside the venv, mcp-remote's packages and the document skills' suites,
 # which stay. The comment above hermes-cleaned says why neither ships and where
@@ -3324,6 +3353,10 @@ RUN set -eu; \
       if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then echo "a package brought ${package} back; it came only with dnsutils" >&2; exit 1; fi; \
     done; \
     test ! -e /opt/hermes/.playwright; \
+    for package in python3-venv python3-pip-whl python3-setuptools-whl; do \
+      if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^.i'; then echo "purged in hermes-cleaned and back in the image: ${package}" >&2; exit 1; fi; \
+    done; \
+    test ! -e /usr/share/python-wheels; \
     test ! -e /root/.cache; test ! -e /root/.npm; \
     for program in npm npx corepack; do \
       if command -v "${program}" >/dev/null 2>&1; then echo "left out of agent-base and back in the image: ${program}" >&2; exit 1; fi; \
@@ -3473,9 +3506,9 @@ ARG GCLOUD_VERSION=595.0.0
 ARG KUBECTL_VERSION=1.36.8
 ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
 ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
-ARG GH_VERSION=2.106.0
-ARG GH_SHA256_AMD64=d76d387b8fe7619b9b7bfdf40883fa2b38f6e80cf773a3f4b1fcd5e8070ab346
-ARG GH_SHA256_ARM64=8951c515bd53f48b5b98803441d88673651beac96cebbc07a04c3311867148e5
+ARG GH_VERSION=2.106.1
+ARG GH_SHA256_AMD64=a59bff59fb9652db1047e4574d0cdfb8be907fbc46921edea60555b3a43abcf8
+ARG GH_SHA256_ARM64=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e839a
 # `apt-get upgrade` because `install` leaves a package the python base already
 # holds at the base's version, even when Debian has published a security
 # update for it (openssl, for one). It runs on the same `apt-get update` as the

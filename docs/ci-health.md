@@ -1661,9 +1661,11 @@ describes and the `gcloud compute instances list`, `gcloud compute
 firewall-rules list`, `gcloud compute networks list`, `gcloud compute snapshots list`,
 `gcloud compute forwarding-rules list`, `gcloud compute disks list` and `gcloud compute instances get-serial-port-output`
 reads of the project-scoped roles (`startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`,
+`health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`,
 `declared-mtu-peering`, `psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot`, which have no cluster slot; the account holds
 `roles/compute.viewer` for them, which includes
-`compute.instances.getSerialPortOutput`), and the `gcloud compute reservations list` read of the
+`compute.instances.getSerialPortOutput`), the BigQuery `tables.get` reads of `billing-export-table`
+(a token gcloud mints as the same account; it holds `roles/bigquery.metadataViewer` on the fixture's two datasets and no read of their rows), and the `gcloud compute reservations list` read of the
 cluster roles `missing-reservation-pool` and `missing-reservation-autoscaled` (`compute.reservations.list`, in the same role), and `FLEET_READONLY_SA` makes the runner
 rewrite each kubeconfig so `kubectl`'s token is minted as it too. The bot,
 `eval-dashboard-publisher@kube-agents-prow`, therefore needs exactly one grant

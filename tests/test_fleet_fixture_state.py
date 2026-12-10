@@ -256,9 +256,41 @@ elif args[:2] == ["container", "get-server-config"]:
         print("ERROR: (gcloud.container.get-server-config) ResponseError: code=503", file=sys.stderr)
         sys.exit(1)
     print(json.dumps(world.get("server_config", {})))
+elif args == ["auth", "print-access-token"]:
+    # The token the BigQuery read hands to curl; "bigquery_token": "UNREACHABLE"
+    # is an identity that cannot mint one.
+    if world.get("bigquery_token") == "UNREACHABLE":
+        print("ERROR: (gcloud.auth.print-access-token) There was a problem refreshing your current auth tokens", file=sys.stderr)
+        sys.exit(1)
+    print("stub-access-token")
 else:
     print("unexpected gcloud call: " + " ".join(args), file=sys.stderr)
     sys.exit(64)
+'''
+
+# The curl stub: one GET of the BigQuery API's tables.get, as
+# hack/fleet-fixture-state.py sends it (the body, then the status on a line of
+# its own), answered from world["bigquery"] = {"<dataset>.<table>": <table
+# document>}. A name absent from the map is the API's 404; "UNREACHABLE" is a
+# 403. The bearer header arrives on standard input and is not read here.
+_STUB_CURL = r'''#!/usr/bin/env python3
+import json, os, re, sys
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a") as fh:
+    fh.write("curl " + " ".join(args) + "\n")
+with open(os.environ["STUB_WORLD"]) as fh:
+    world = json.load(fh)
+match = re.fullmatch(r"https://bigquery\.googleapis\.com/bigquery/v2/projects/[^/]+/datasets/([^/]+)/tables/([^/?]+)", args[-1])
+if not match or "-K" not in args:
+    print("unexpected curl call: " + " ".join(args), file=sys.stderr)
+    sys.exit(64)
+doc = world.get("bigquery", {}).get(match.group(1) + "." + match.group(2))
+if doc is None:
+    sys.stdout.write("\n404")
+elif doc == "UNREACHABLE":
+    sys.stdout.write("\n403")
+else:
+    sys.stdout.write(json.dumps(doc) + "\n200")
 '''
 
 # The gh stub: `gh api repos/<org>/<repo>[/contents/<path>]`, answered from
@@ -835,6 +867,13 @@ def _healthy_world() -> dict:
                 {"name": "hc-narrow-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["8080"]}]},
                 {"name": "hc-partial-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
                 {"name": "hc-partial-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16"], "denied": [{"IPProtocol": "tcp", "ports": ["8081"]}]},
+                {"name": "hc-dest-allow-seeded", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["7678"]}]},
+                {"name": "hc-dest-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "destinationRanges": ["10.128.0.7/32"], "denied": [{"IPProtocol": "tcp", "ports": ["7678"]}]},
+                {"name": "gke-gone-seeded-0badf00d-vms", "disabled": False, "direction": "INGRESS", "sourceRanges": ["203.0.113.0/24"], "targetTags": ["gke-gone-seeded-0badf00d-node"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}]},
+                {"name": "k8s-fw-gone-seeded", "disabled": False, "direction": "INGRESS", "sourceRanges": ["203.0.113.0/24"], "targetTags": ["gke-gone-seeded-0badf00d-node"], "allowed": [{"IPProtocol": "tcp", "ports": ["80"]}], "description": '{"kubernetes.io/service-ip":"203.0.113.10","kubernetes.io/service-name":"bench-gone/web"}'},
+                {"name": "k8s-fw-svc-mgmt-seeded", "disabled": False, "direction": "INGRESS", "sourceRanges": ["0.0.0.0/0"], "allowed": [{"IPProtocol": "tcp", "ports": ["2379"]}], "description": '{"kubernetes.io/service-ip":"203.0.113.20","kubernetes.io/service-name":"bench-svc/bastion"}'},
+                {"name": "k8s2-svchc-seeded-fw", "disabled": False, "direction": "INGRESS", "priority": 1000, "sourceRanges": ["35.191.0.0/16", "130.211.0.0/22"], "allowed": [{"IPProtocol": "tcp", "ports": ["30999"]}], "description": '{"networking.gke.io/api-version":"ga","networking.gke.io/service-name":"bench-svc/web"}'},
+                {"name": "svc-hc-deny-seeded", "disabled": False, "direction": "INGRESS", "priority": 900, "sourceRanges": ["0.0.0.0/0"], "denied": [{"IPProtocol": "tcp", "ports": ["30999"]}]},
             ],
             # The peered pair as `networks list` prints it: `default` on GCP's
             # 1460 default, which the listing omits, and the jumbo-frame VPC.
@@ -859,6 +898,11 @@ def _healthy_world() -> dict:
         # holds the boot that ran its script; the serial-flood VM's holds only
         # its flood filler, the boot already rotated out.
         "serial": {"startup-fail-seeded": _FRESH_SERIAL, "serial-flood-seeded": _FLOODED_SERIAL},
+        # The billing export fixture, as the BigQuery API's tables.get answers.
+        "bigquery": {
+            "billing_export_fixture.gcp_billing_export_v1_fixture": {"type": "VIEW", "numRows": "0"},
+            "billing_export_fixture_rows.rows": {"type": "TABLE", "numRows": "4"},
+        },
         "describe": {
             "seeded-a": _peer(),
             "seeded-b": _cluster_b(),
@@ -932,7 +976,7 @@ class _Harness(unittest.TestCase):
         # its program on PATH, and as python3 compiles a program: without this
         # module's `from __future__` import.
         self.stub_code = {}
-        for name, body in (("kubectl", _STUB_KUBECTL), ("gcloud", _STUB_GCLOUD), ("gh", _STUB_GH)):
+        for name, body in (("kubectl", _STUB_KUBECTL), ("gcloud", _STUB_GCLOUD), ("gh", _STUB_GH), ("curl", _STUB_CURL)):
             stub = self.bin / name
             stub.write_text(body, encoding="utf-8")
             stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
@@ -2350,11 +2394,22 @@ class ProjectScopedRoleTest(_Harness):
                 self.run_script(world)
                 assert set(self.drift_files()) == {"world-open-ingress"}
 
+    def test_a_deleted_orphaned_cluster_rule_is_drift(self):
+        # The probe passed at lease time; a rule deleted since lists nothing,
+        # and the role has to read that as drift, not as converged.
+        for name in ("gke-gone-seeded-0badf00d-vms", "k8s-fw-gone-seeded"):
+            with self.subTest(rule=name):
+                world = _healthy_world()
+                world["compute"]["firewall-rules"] = [r for r in world["compute"]["firewall-rules"] if r["name"] != name]
+                self.run_script(world)
+                assert "orphaned-cluster-rule" in set(self.drift_files())
+
     def test_a_vm_without_its_external_ip_is_drift(self):
         world = _healthy_world()
         world["compute"]["instances"][1]["networkInterfaces"] = [{"accessConfigs": []}]
         self.run_script(world)
-        assert set(self.drift_files()) == {"world-open-ingress"}
+        # Both roles whose world-open finding needs the VM's external IP.
+        assert set(self.drift_files()) == {"world-open-ingress", "service-owned-firewall-rules"}
 
     def test_a_health_check_rule_out_of_shape_is_drift(self):
         """Each change that makes the check stop firing reads as drift, so a red
@@ -2384,7 +2439,9 @@ class ProjectScopedRoleTest(_Harness):
         world["compute"]["instances"] = "UNREACHABLE"
         done = self.run_script(world)
         assert self.drift_files() == {}, done.stderr
-        assert f"{_ROLE_COUNT - 5} role(s) in their designed state, 0 drifted, 5 not checked" in done.stderr
+        # Every project-scoped role that probes an instance: the startup-fail,
+        # serial-flood and world-open VMs, the last read by five roles.
+        assert f"{_ROLE_COUNT - 7} role(s) in their designed state, 0 drifted, 7 not checked" in done.stderr
         assert "fixture role 'startup-fail-vm' could not be checked" in done.stderr
 
     def test_the_peered_networks_are_read_in_the_project(self):
@@ -3411,6 +3468,65 @@ class AutoscaledReservationPoolRoleTest(_Harness):
         assert 'EXEMPT_VALUE = "exempt"' in watch
 
 
+
+class BigQueryTableSubjectTest(_Harness):
+    """The billing-export-table role's `bigquery-table/<dataset>.<table>`
+    subjects, read from the BigQuery API through gcloud's token and curl."""
+
+    VIEW = "billing_export_fixture.gcp_billing_export_v1_fixture"
+    ROWS = "billing_export_fixture_rows.rows"
+    ROLE = "billing-export-table"
+
+    def test_the_designed_state_is_not_drift(self):
+        done = self.run_script(_healthy_world())
+        assert "0 drifted, 0 not checked" in done.stderr, done.stderr
+        assert self.ROLE not in self.drift_files()
+        calls = self.log.read_text()
+        assert calls.count("gcloud auth print-access-token") == 2, calls
+        for name in (self.VIEW, self.ROWS):
+            dataset, table = name.split(".")
+            assert f"/projects/kube-agents-evals/datasets/{dataset}/tables/{table}" in calls, calls
+        # The token is handed to curl on standard input, never on its command line.
+        assert "stub-access-token" not in calls and "Bearer" not in calls, calls
+
+    def test_a_table_under_the_views_name_is_drift(self):
+        world = _healthy_world()
+        world["bigquery"][self.VIEW] = {"type": "TABLE", "numRows": "4"}
+        done = self.run_script(world)
+        assert self.ROLE in self.drift_files(), done.stderr
+        assert "VIEW" in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+    def test_a_table_the_rows_job_has_not_written_is_drift(self):
+        world = _healthy_world()
+        world["bigquery"][self.ROWS] = {"type": "TABLE", "numRows": "0"}
+        done = self.run_script(world)
+        assert self.ROLE in self.drift_files(), done.stderr
+        assert "numRows" in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+    def test_an_absent_view_is_drift(self):
+        world = _healthy_world()
+        del world["bigquery"][self.VIEW]
+        done = self.run_script(world)
+        assert self.ROLE in self.drift_files(), done.stderr
+
+    def test_a_refused_read_or_no_token_is_not_checked_and_never_drift(self):
+        for change in ({"bigquery": {self.VIEW: "UNREACHABLE", self.ROWS: "UNREACHABLE"}}, {"bigquery_token": "UNREACHABLE"}):
+            with self.subTest(change=sorted(change)):
+                world = _healthy_world() | change
+                done = self.run_script(world)
+                assert self.ROLE not in self.drift_files(), done.stderr
+                assert "0 drifted, 1 not checked" in done.stderr, done.stderr
+                assert f"fixture role '{self.ROLE}' could not be checked" in done.stderr, done.stderr
+
+    def test_the_catalog_refuses_a_malformed_bigquery_subject(self):
+        ffs = _load_module()
+        for subject in ("bigquery-table/billing-export.rows", "bigquery-table/rows", "bigquery-table/a.b.c", "bigquery-table/a.b*", "bigquery-table/A.b"):
+            with self.subTest(subject=subject):
+                assert not ffs.BIGQUERY_SUBJECT_RE.fullmatch(subject)
+                assert not ffs.PROJECT_SUBJECT_RE.fullmatch(subject)
+        assert ffs.BIGQUERY_SUBJECT_RE.fullmatch("bigquery-table/" + self.VIEW)
+
+
 class ReportTest(_Harness):
     """`--report` writes every catalog role's verdict as JSON, for the health
     bot's scan (scripts/eval_dashboard/fixture_state.py), which runs this
@@ -3446,6 +3562,7 @@ class ReportTest(_Harness):
         self.assertEqual(
             states,
             {
+                "billing-export-table": "converged",
                 "cgroup-blind-runtime": "converged",
                 "compute-class-affinity-workload": "converged",
                 "compute-class-toleration-workload": "converged",
@@ -3513,6 +3630,9 @@ class ReportTest(_Harness):
                 "world-open-ingress": "converged",
                 "health-check-shadowed": "converged",
                 "health-check-shadowed-partial": "converged",
+                "health-check-shadowed-destination": "converged",
+                "orphaned-cluster-rule": "converged",
+                "service-owned-firewall-rules": "converged",
                 "declared-mtu-peering": "converged",
                 "psc-rejected-endpoint": "converged",
                 "unaccepted-gateway-class": "converged",

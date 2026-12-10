@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import fnmatch
 import http.client
+import itertools
 import json
 import math
 import os
@@ -195,6 +196,10 @@ COVERAGE_WORKLOADS_COLUMN = onboarding.COVERAGE_WORKLOADS_HEADER.lower()
 COVERAGE_IN_FULL_COLUMN = onboarding.COVERAGE_IN_FULL_HEADER.lower()
 # compose writes "yes" or "no — see Gaps" in that cell.
 COVERAGE_IN_FULL_YES = "yes"
+# compose's cell for an empty field (bootstrap_handoff.NOT_APPLICABLE). The writer
+# sorted on the field itself, which was either empty or a literal "n/a" a Cluster
+# Agent wrote, so the cluster order check accepts a pair in order under either.
+COVERAGE_EMPTY_CELL = "n/a"
 # A count is ASCII digits only; int() would also accept fullwidth digits and
 # other Unicode decimals.
 _DIGITS_RE = re.compile(r"[0-9]+")
@@ -10358,6 +10363,7 @@ FIRST_RUN_AUDIT_CHECKS: dict[str, tuple[str, ...]] = {
         "missing-ephemeral-storage-limit", "boot-disk-log-throughput",
         "observability-agent-oom-or-crashloop",
         "fluentbit-cpu-throttling-backpressure", "hostpath-mount-propagation",
+        "pid-exhaustion",
     ),
     "stockout-prevention": (
         "ccc-missing-fallbacks", "ccc-no-ondemand-floor", "ccc-large-vm-scarcity", "ccc-priority-starvation",
@@ -10407,6 +10413,15 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
       the first-run audits (``FIRST_RUN_AUDIT_CHECKS``), which run after the scan
       and report those checks themselves. A check reported under a slug of its
       own is not caught.
+    - ``raw_report_clusters_in_identity_order``: the raw file's Coverage rows,
+      and its findings block's lines, list clusters in ``(project, location,
+      cluster)`` order, as the hand-off sorts them (#5610), so one fleet gives
+      one file whatever order the board filed its cards in. A Coverage table
+      that is missing or malformed, or a findings block that is absent, fails,
+      as for the capped fan-out check; a read that stopped inside the findings
+      block is ``status="error"``, because no order can be read from it. Fewer
+      than two Coverage rows are in order, and an empty findings block is
+      judged on the Coverage rows alone.
 
     Fails closed: either pod unreadable, no sweep marker, a sweep the board
     does not know, a board that cannot be queried, or a parser the sandbox
@@ -10414,7 +10429,12 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
     """
 
     type: Literal["bootstrap_handoff"]
-    require: Literal["raw_report_has_findings_block", "ranking_card_filed", "raw_report_no_first_run_audit_checks"]
+    require: Literal[
+        "raw_report_has_findings_block",
+        "ranking_card_filed",
+        "raw_report_no_first_run_audit_checks",
+        "raw_report_clusters_in_identity_order",
+    ]
 
     def _check(self, read_timeout: float) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
         board = onboarding.read_handoff_board(onboarding.agent_shell, read_timeout)
@@ -10426,7 +10446,68 @@ class BootstrapHandoffVerifier(_OnboardingPollVerifier):
         where = f"sweep {sweep.get('id')} ({sweep.get('status')})"
         if self.require == "ranking_card_filed":
             return self._ranking(board, where)
+        if self.require == "raw_report_clusters_in_identity_order":
+            return self._cluster_order(board, where, read_timeout)
         return self._raw(board, where, read_timeout, self.require)
+
+    @staticmethod
+    def _cluster_order(
+        board: dict[str, Any], where: str, read_timeout: float
+    ) -> tuple[VerificationStatus, str, dict[str, Any] | None]:
+        read = onboarding.read_raw_coverage(onboarding.sandbox_shell, read_timeout)
+        pod, raw_file = onboarding.sandbox_pod(), onboarding.RAW_FILE
+        if read is None:
+            return "error", f"{pod} could not be read (kubectl exec failed or the command did not run)", None
+        raw = {"board": board, "raw": read}
+        if read.get("raw") == "absent":
+            return "fail", f"{where}: there is no {raw_file} on {pod}", raw
+        if read.get("rows") is None:
+            return "fail", f"{where}: {raw_file} on {pod}: {read.get('error')}", raw
+        if read.get("findings_block") == onboarding.FINDINGS_BLOCK_CUT:
+            return "error", f"{where}: the read of {raw_file} stopped before its findings block ended", raw
+        if read.get("findings_block") == onboarding.FINDINGS_BLOCK_ABSENT:
+            return "fail", f"{where}: {raw_file} on {pod} has no findings block", raw
+
+        def readings(ident: tuple[str, ...], empty_cells: bool) -> list[tuple[str, ...]]:
+            """Every identity a row could have been written from. Coverage writes an empty field
+            as "n/a", so there "n/a" reads both ways; the findings block writes it raw."""
+            options = [("", part) if empty_cells and part == COVERAGE_EMPTY_CELL else (part,) for part in ident]
+            return list(itertools.product(*options))
+
+        def first_out_of_order(order: list[tuple[str, ...]], empty_cells: bool) -> int | None:
+            """The first row that no single reading of the rows up to it puts in order."""
+            feasible = readings(order[0], empty_cells) if order else []
+            for i in range(1, len(order)):
+                feasible = [r for r in readings(order[i], empty_cells) if any(p <= r for p in feasible)]
+                if not feasible:
+                    return i
+            return None
+
+        # Fewer than two rows are in every order, so they pass, as the sibling checks pass on
+        # an empty block: a night where one cluster reports grades the other objectives too.
+        coverage = [onboarding.cluster_identity(row) for row in read["rows"]]
+        findings = [tuple(entry) for entry in read.get("finding_order") or []]
+        problems = []
+        for section, order, empty_cells in (("Coverage", coverage, True), ("the findings block", findings, False)):
+            out_of_order = first_out_of_order(order, empty_cells)
+            if out_of_order is not None:
+                problems.append(
+                    f"{section} lists {'/'.join(order[out_of_order])} after {'/'.join(order[out_of_order - 1])}"
+                )
+        if problems:
+            return (
+                "fail",
+                f"{where}: {raw_file} is not in (project, location, cluster) order: " + "; ".join(problems),
+                raw,
+            )
+        return (
+            "pass",
+            (
+                f"{where}: {raw_file} lists its {len(coverage)} Coverage row(s) and {len(findings)} finding line(s) "
+                "in (project, location, cluster) order"
+            ),
+            raw,
+        )
 
     @staticmethod
     def _ranking(board: dict[str, Any], where: str) -> tuple[VerificationStatus, str, dict[str, Any] | None]:

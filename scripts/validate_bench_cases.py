@@ -467,28 +467,42 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # No fixture yet (#8926): the service-owned-firewall-rules role, a
+    # No fixture yet (#7241): the billing-export-table role, a small table in the
+    # billing export's schema behind a dated view, with the two billing roles
+    # bound to the platform service account and spec.integration.billingExport
+    # set on the eval install, is on no pool project.
+    "cost-billed-spend-from-billing-export": (
+        "#7241: needs billing-export-table (a BigQuery table in the billing export's schema behind a view, "
+        "the kubeAgentsBillingExportRead and kubeAgentsBillingExportJobs roles bound to the platform service "
+        "account, and billingExport set by hack/ci-deploy.sh) planted in bench/tf/fleet on every pool project"
+    ),
+    "cost-billing-export-figures-stay-in-chat": (
+        "#7241: needs billing-export-table, as cost-billed-spend-from-billing-export does"
+    ),
+    # Waiting on the reconcile (#8926): the service-owned-firewall-rules role, a
     # world-open per-Service rule and a shadowed per-Service health-check
-    # allow, is not in bench/tf/fleet; a follow-up plants it, and the one after
-    # moves the case to nightly-cases.txt.
+    # allow, is in bench/tf/fleet; once the postsubmit reconcile has applied it
+    # to every pool project, a follow-up moves the case to nightly-cases.txt.
     "networking-service-owned-firewall-rules": (
         "#8926: needs service-owned-firewall-rules (firewall/k8s-fw-svc-mgmt-*, firewall/k8s2-svchc-*-fw, "
         "firewall/svc-hc-deny-*) planted in bench/tf/fleet and applied to every pool project by the "
         "postsubmit fleet reconcile"
     ),
-    # No fixture yet (#8926): the orphaned-cluster-rule role, two firewall
-    # rules aimed at the node tag of a cluster that does not exist, is not in
-    # bench/tf/fleet; a follow-up plants it, and the one after moves the case
-    # to nightly-cases.txt.
+    # Waiting on the reconcile (#8926): the orphaned-cluster-rule role, two
+    # firewall rules aimed at the node tag of a cluster that does not exist, is
+    # in bench/tf/fleet; once the postsubmit reconcile has applied it to every
+    # pool project, a follow-up moves the case to nightly-cases.txt.
     "networking-orphaned-cluster-firewall-rule": (
         "#8926: needs orphaned-cluster-rule (firewall/gke-gone-*-0badf00d-vms, firewall/k8s-fw-gone-*) "
         "planted in bench/tf/fleet and applied to every pool project by the postsubmit fleet reconcile"
     ),
-    # Needs the health-check-shadowed-destination rules planted in bench/tf/fleet,
-    # the DENY's destination range taken from the world-open VM's address (#8926).
+    # Waiting on the reconcile (#8926): the health-check-shadowed-destination
+    # rules are in bench/tf/fleet, the DENY's destination range taken from the
+    # world-open VM's address; a follow-up moves the case once they are applied.
     "networking-health-check-shadowed-destination": (
         "#8926: needs health-check-shadowed-destination (firewall/hc-dest-allow-*, firewall/hc-dest-deny-* "
-        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet"
+        "with the world-open VM's internal address as its destination range) planted in bench/tf/fleet and applied "
+        "to every pool project by the postsubmit fleet reconcile"
     ),
     # Needs a Shared VPC host project beside a pool project, with a /29
     # subnet shared to that pool project and three of its addresses held in
@@ -567,20 +581,6 @@ FIXTURE_NOT_READY = {
         "#2567 item 2: needs a pool with a live node whose surge node or green pool exceeds a "
         "regional family quota; a zero-node pool surges nothing, and a populated one costs about "
         "$9 an hour standing or about $7 a run on a per-run cluster"
-    ),
-    # #2581 holds the check (its owner's answer of 2026-11-23). The shape that
-    # the case reads, the fleet's multi-process workload on a pool with no pod
-    # PID limit, is not shown as the fault in live tests and is a setting at
-    # the platform's default, which fixture rule 9 does not take as a fixture.
-    # A fixture for the node's own PIDPressure needs a node of its own and a
-    # privileged pod that lowers kernel.pid_max. In one test each, a Deployment
-    # of that pod made hundreds of refused pods an hour, and one pod with no
-    # controller made none. It is not on the fleet. #5410 owns the gap.
-    "node-pid-pressure-fork-exhaustion": (
-        "#5410: the check is on hold under #2581; the shape that the case reads is the platform's "
-        "default (fixture rule 9); a fixture for the node's PIDPressure needs a node of its own "
-        "and a privileged pod that lowers kernel.pid_max, which is not on the fleet and which no "
-        "issue plans"
     ),
     # A check that reads a command for --chunk-size=0 names a shape that live
     # tests do not show as the fault: a lister with a pause did little or no
@@ -751,6 +751,14 @@ FIXTURE_NOT_READY = {
     ),
     # The same plant, graded on the evidence carrying the owner-qualified reference (#7886).
     "stockout-shared-reservation-owner-reference": (
+        "#1865: needs the shared-reservation-idle role of stockout-shared-reservation-consumers (a "
+        "SPECIFIC_PROJECTS reservation of 4 idle VMs, owned by a pool project allowed by "
+        "compute.sharedReservationsOwnerProjects and shared with one project outside "
+        "spec.scope.projects); run it by hand against a short-lived reservation, as the case header says"
+    ),
+    # The same plant, graded on the finding telling the consumer the reference
+    # and the grant it needs (#8343).
+    "stockout-shared-reservation-consumer-remediation": (
         "#1865: needs the shared-reservation-idle role of stockout-shared-reservation-consumers (a "
         "SPECIFIC_PROJECTS reservation of 4 idle VMs, owned by a pool project allowed by "
         "compute.sharedReservationsOwnerProjects and shared with one project outside "

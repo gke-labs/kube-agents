@@ -715,7 +715,11 @@ principal that is usually not running, so usually nothing presents it. That is a
 topology rather than a property of the design, and it stops being true the moment a delegate
 outlives the request. Do not read it as expiry. **Amended 10/9:** that moment has come. A session
 pod serves every turn of its conversation (#2825), so an earlier turn's root names a principal that
-stays live for the rest of the conversation, up to `A2A_SESSION_MAX_LIFETIME`.
+stays live for the rest of the conversation, up to `A2A_SESSION_MAX_LIFETIME`. **Amended 12/9
+(#8910):** a newly created bucket has a max age, so it no longer keeps every entry. The age is the
+longest an entry can still be used, at least 7 days. It bounds the bucket's size, not a
+capability's life: a root stays a valid parent for that whole window. Do not read it as expiry
+either.
 
 **And "nothing can present it" is the wrong strength** (10/2). The entry's `delegate` is the pod
 name alone. The API server attests the pod UID too, and `a2a/authcallout` requires it to be

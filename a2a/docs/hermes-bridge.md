@@ -183,6 +183,18 @@ operator ignores the flag, tries to create the durable, and is refused. That hol
 rendered bridge too, whose image follows the agent's tag, and for a gateway image pinned
 older than the operator: roll the agent, bridge and gateway images with the operator.
 
+**Two operator volumes a declared bridge may mount.** The rendered bridge carries the agent
+container's mounts except the bus token, and two of them are credentials a task-executing
+bridge uses: `agent-credential-proxy-token` (the agent's token for the credential proxy,
+mounted at `/var/run/secrets/kubeagents/credential-proxy`) and `sandbox-ssh` (the staged key for
+the shell sandbox, at `/etc/sandbox-ssh`). A declared bridge mounts them by name, at the same
+paths, to do the same work. The operator renders both volumes into the pod; the bridge's entry
+names them and declares no volume of its own. The webhook refuses a mount of either on any
+other CR container, and on an init container or `extraVolumeMounts`, and the render leaves such
+a mount out of the Pod (`VolumesDropped` names it). The operator's other credential volumes
+(`event-watcher-ksa-token`, `event-watcher-kubeconfig`, `sandbox-ssh-secret`) are refused on
+every CR container, the declared bridge included.
+
 The bridge starts no Hermes process: each task is a request to the agent container's API
 server, which runs turns in one session one at a time. The bridge binary's own default is 2
 workers, matching the platform profile's `concurrency` in the profiles spec; the rendered
@@ -528,6 +540,15 @@ the hook by its test). No relayed part and no row, a store that errors, or a bri
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
+When the opening reply under an alert's report is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
+`_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option button's
+`<label> — apply Option B` whose label is one of the report's options), the bridge also records it, as the hook does
+on the Hermes gateway: `POST /v1/incidents/apply` with the thread the key names (only a Slack, Google Chat or
+Teams thread; a session-keyed row is no alert's incident) and the address a card filed in this session carries,
+`card_chat_id` the session and `card_thread_id` the key, so the recurrence hold can find the fix card
+(`agents/platform/docs/session_management.md`, the workload fold). Best effort, with the lookup's timeout: a
+refused or failed record is logged and the turn goes on.
+
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 
 What the `api` executor does not do. A turn the bridge stops waiting
@@ -653,7 +674,8 @@ The bridge does not steer a turn that is running: a follow-up waits for that tur
 
 ### Upgrade order for the card wait
 
-A console, MCP or A2A-door turn that files kanban cards holds its task open while they run,
+A console, MCP or A2A-door turn, or a session's single delegated child (`via.waitCards`, #8909),
+that files kanban cards holds its task open while they run,
 and the bridge polls the board for them once a second. It asks the agent container's
 session-kv server, `POST /v1/kanban/session-cards` under the session-kv bearer; it used to
 read `kanban.db` itself with the agent image's Python. So the bridge depends on the agent
@@ -879,7 +901,9 @@ a status message is the bridge's own text. There are two passes:
      and a key naming a Secret object (`existingSecret`, `imagePullSecret`) do not, so a Secret's
      name is never tracked. Neither is a value with a space in it (`14 bytes` in
      `kubectl describe secret`, a phrase after a label), nor what the auth-scheme, password-file
-     and YAML-block rules catch, so an image digest is not.
+     and YAML-block rules catch on one line, so an image digest is not. A credential after an auth
+     scheme word wrapped past its line is tracked joined when it is token-shaped, and so is each
+     prefixed token in it.
 
    A value under 8 bytes is not tracked. Each pool has a fixed reserve: Secret data 384 entries
    and 768 KiB, shape-caught values 128 entries and 256 KiB. Each tool result has an allowance in
@@ -902,7 +926,11 @@ a status message is the bridge's own text. There are two passes:
    base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
    joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
    token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,
-   are read as more of the value, and so is the lone word after them.
+   are read as more of the value, and so is the lone word after them. A credential after an auth
+   scheme word (`Bearer`, `Basic` and the others the scheme-word rule names) is joined the same
+   way (`scrubWrappedAuthSchemeCredentials`): after an authorization key, whatever its shape, as the
+   key's own rule takes it; elsewhere judged joined as the scheme-word rule judges one, with plain
+   words after `Bearer` or `Basic` read as prose.
 
 The bridge sees a tool's result only through the activity door. Hermes's `post_tool_call`
 delivery carries the tool's whole result (`extra.result`). Under `cli` that comes from the
