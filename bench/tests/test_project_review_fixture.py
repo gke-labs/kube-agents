@@ -223,7 +223,7 @@ def test_the_constants_are_the_stores():
         assert re.search(rf'^{name} = "{re.escape(value)}"$', source, re.M), name
     builtins = REPO / "k8s-operator" / "internal" / "controller" / "platformagent_builtin_schedules.go"
     if builtins.is_file() and "projectReviewCanaryName" in builtins.read_text(encoding="utf-8"):
-        assert '"project-review"+builtinCanarySuffix' in builtins.read_text(encoding="utf-8")
+        assert re.search(r'projectReviewCanaryName\s*=\s*"project-review"\s*\+\s*builtinCanarySuffix', builtins.read_text(encoding="utf-8"))
 
 
 @needs_planner_state
