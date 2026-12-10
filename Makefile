@@ -118,7 +118,7 @@ dev-rebuild-agent: ## Fast local iteration: rebuild and redeploy an agent image 
 mirror-images: ## Mirror the images in images.json into MIRROR_PREFIX (e.g. make mirror-images MIRROR_PREFIX=registry.example.com/kube-agents).
 	@./scripts/mirror_images.sh $(ARGS)
 
-chart-release-size: ## Fail when the Helm release record of the chart with its two largest default-off renders on, computed offline as Helm stores it, is over the threshold scripts/chart_release_size.py states (the Secret Helm keeps it in is capped at 1 MiB, #8800; CI runs this).
+chart-release-size: ## Fail when the Helm release record of the chart with its two largest default-off renders on, computed offline as Helm stores it (needs helm and go), is over the threshold scripts/chart_release_size.py states (the Secret Helm keeps it in is capped at 1 MiB, #8800; CI runs this).
 	@python3 -I scripts/chart_release_size.py --check
 
 images-check: ## Verify images.json still matches every pin it mirrors, that the Go builder pin matches k8s-operator/go.mod, that the chart renders nothing off a public registry when mirrored, that cert_manager_version matches the cert-manager pins, and that each Dockerfile takes its base images from images.json and checks each curl -o or wget -O download with sha256sum, but for the lines and files that the script names (CI runs this).
@@ -433,6 +433,16 @@ PYTHON_TEST_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 # a single quote. It also must not contain a comma: $(call) splits arguments on
 # commas before the body ever sees them, so `python3 -c "import os, sys"` would
 # arrive silently truncated at the comma. Both callers avoid each.
+#
+# The whole macro reaches the shell as one `sh -c` argument, and Linux refuses
+# any single argument over 128 KiB (MAX_ARG_STRLEN) with "Argument list too
+# long" before the shell starts. Every file name in the sweep costs its length
+# once for each time the file list is written out here, so the output loop
+# asks shard.list whether a file is in the shard instead of matching it
+# against a third copy of the list: at 984 files the third copy put the macro
+# over the limit and `make test-python` stopped starting at all.
+# tests/test_python_test_sweep.py fails before the remaining two copies get
+# there.
 
 # How many recorded gcloud calls a file's block shows: REPORTED_CALLS of
 # tests/testing/no_live_gcloud.py, on purpose the same number.
@@ -488,7 +498,7 @@ xargs -P $(PYTHON_TEST_JOBS) -I{} sh -c ' \
 echo; \
 failed=""; \
 for file in $(PYTHON_TEST_FILES) $(filter $(PYTHON_TEST_SHARD_BAD),$(PYTHON_TEST_SHARD_ORDER)); do \
-	case " $(PYTHON_TEST_SHARD_ORDER) " in *" $$file "*) ;; *) continue ;; esac; \
+	grep -qxF -- "$$file" "$$work/shard.list" || continue; \
 	echo "==> $$file"; \
 	stem="$$work/$$(printf "%s" "$$file" | tr "/" "_")"; \
 	if [ -f "$$stem.log" ]; then \
@@ -577,7 +587,7 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 GOSEC_PIN_MODULE := k8s-operator
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
 GOSEC_OPERATOR_EXCLUDE := G703,G706
-GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy k8s-api-proxy kube-proxy
+GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy
 
 gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
 	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec
@@ -610,6 +620,8 @@ verify: ## Run everything a PR must pass offline: go build, go vet, go test, pyt
 	@echo "==> go test (kube-proxy)";  cd kube-proxy && go test ./...
 	@echo "==> go vet (ghes-proxy)";  cd hack/ghes-proxy && go vet ./...
 	@echo "==> go test (ghes-proxy)"; cd hack/ghes-proxy && go test ./...
+	@echo "==> go vet (chart-release-size)";  cd hack/chart-release-size && go vet ./...
+	@echo "==> go test (chart-release-size)"; cd hack/chart-release-size && go test ./...
 	@echo "==> python (k8s-operator)"; $(MAKE) --no-print-directory -C k8s-operator test-python
 	@echo "==> python (everything else)"; $(MAKE) --no-print-directory test-python
 	@echo "==> conformance"; $(MAKE) --no-print-directory conformance

@@ -827,7 +827,26 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
 ### Results and stop
 
 - A top-level task's results and progress go back through the gateway relay to the asking
-  conversation, whichever door it came in on. A child's terminal goes to its parent task.
+  conversation, whichever door it came in on. A child's terminal goes to its parent task: a
+  child that completes while its profile parent waits open on it posts nothing to the
+  conversation, and the parent's answer, built from the child's result, is the one post. A child
+  that fails still posts its notice. A stop or a withdrawn batch cancels the children still
+  running, and a canceled child posts nothing, as before. A child that completes after its
+  parent's end was read but before that end canceled it posts its answer, since no parent will
+  read it. A parent that is ending, but whose end the gateway hasn't read yet, still counts as
+  waiting, so a child completing in that window is handed to a parent that won't answer with it.
+  The same holds for a parent that fails, is stopped or times out after its child completed:
+  the conversation sees the parent's notice, not the child's answer. A child whose result
+  couldn't be handed to its parent (the publish failed) posts its answer instead, except a batch
+  child, whose end the gateway sends the parent again later (the heal). The parent's executor
+  says when it stops waiting on a round (its children's results were delivered, or its
+  deadline reserve delivered without some), and from then a child of that round that completes
+  posts its answer, since the parent would drop it. A refused request minted no child, so its
+  wait closes without saying so. A result already on its way to the parent
+  when the wait closes is still dropped: a narrow window the gateway can't see. Only the
+  child's result is left to the parent; a turn answer the child posts before its result still
+  posts. While a profile task waits on its children, its waiting note isn't posted: the child's status
+  line, "(delegated to <profile>)", shows the wait (#7904).
 - Stop on a conversation cancels its task tree through the supervisor path: the dispatcher
   tells warm workers to abandon the task (and resets them) or deletes the Job. It learns of the
   stop from a stop record the gateway writes beside each profile task's cancel

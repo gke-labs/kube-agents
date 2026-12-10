@@ -1452,6 +1452,19 @@ const (
 	// the provision Job reports it with the edit (a2aProvisionCapLowerBlock).
 	a2aTasksMaxBytes         int64 = 8 << 30
 	a2aTopicsJournalMaxBytes int64 = 1 << 30
+
+	// reasonA2ACredsSecretUnowned parks the CR Degraded on an
+	// a2aCredsSecretUnownedError.
+	reasonA2ACredsSecretUnowned = "A2ACredsSecretUnowned" // #nosec G101 -- Condition reason, not a credential
+	// a2aCredsSecretUnownedRequeue is how soon a pass parked on it looks
+	// again. Deleting a Secret the PlatformAgent does not control raises no
+	// event it watches, so the timer is what picks up the remedy.
+	a2aCredsSecretUnownedRequeue = 30 * time.Second
+	// a2aCredsSecretUnownedMessageFormat is that condition's text: namespace,
+	// name.
+	a2aCredsSecretUnownedMessageFormat = "refusing to adopt unowned Secret %s/%s as the A2A bus credentials: it is not controlled by this PlatformAgent, " +
+		"so its passwords are of unknown origin. The agent workload and its bus are not reconciled until it is gone; " +
+		"delete it and the operator creates a fresh one (a controller reference is not a remedy: it would adopt those passwords as they are)"
 )
 
 // The nats CLI reads a stream's --max-bytes at 32 bits: the digits must fit,
@@ -2787,12 +2800,25 @@ func (r *PlatformAgentReconciler) a2aReader() client.Reader {
 	return r.Client
 }
 
+// a2aCredsSecretUnownedError is a Secret at the bus credentials' name that this
+// PlatformAgent does not control. It is neither adopted nor repaired, so the
+// pass stops here and Reconcile parks Degraded with reasonA2ACredsSecretUnowned
+// and this message. It names the Secret and the remedy and nothing from the
+// Secret's data.
+type a2aCredsSecretUnownedError struct {
+	name types.NamespacedName
+}
+
+func (e *a2aCredsSecretUnownedError) Error() string {
+	return fmt.Sprintf(a2aCredsSecretUnownedMessageFormat, e.name.Namespace, e.name.Name)
+}
+
 // ensureA2ACredsSecret creates the per-user credential Secret once and then
 // leaves it alone: regenerating on reconcile would invalidate every connected
 // client every few seconds. The one thing it
 // changes on an existing Secret is a missing or empty key, which it fills.
 // An existing Secret at the name that this PlatformAgent doesn't control is
-// refused rather than adopted or repaired.
+// refused with an a2aCredsSecretUnownedError rather than adopted or repaired.
 func (r *PlatformAgentReconciler) ensureA2ACredsSecret(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*corev1.Secret, error) {
 	name := types.NamespacedName{Name: a2aCredsSecretName(agent), Namespace: agent.Namespace}
 	existing := &corev1.Secret{}
@@ -2802,7 +2828,7 @@ func (r *PlatformAgentReconciler) ensureA2ACredsSecret(ctx context.Context, agen
 		// for the callout keys and the door's token: one created by anything
 		// else is neither trusted for its passwords nor overwritten.
 		if !metav1.IsControlledBy(existing, agent) {
-			return nil, fmt.Errorf("refusing to adopt unowned Secret %s/%s as the A2A NATS credentials; delete it and the operator creates a fresh one (a controller reference is not a remedy: it would adopt passwords of unknown origin as they are)", name.Namespace, name.Name)
+			return nil, &a2aCredsSecretUnownedError{name: name}
 		}
 		repaired := false
 		if existing.Data == nil {
@@ -6040,6 +6066,10 @@ func (r *PlatformAgentReconciler) resolveA2ABusReplicas(ctx context.Context, age
 		// restores at the running version and rolls the bus itself, so it
 		// starts once the walk has reached the operator's version.
 		r.noteBusMigrationWaitsForWalk(agent, want, running)
+	} else if msg, key := r.a2aBusRollInFlightForStart(ctx, agent, running, want); msg != "" {
+		// Nor over servers still rolling: the record reaches the operator's
+		// version before the roll to it finishes (#8986).
+		r.noteBusMigrationWaitsForRoll(agent, want, running, msg, key)
 	} else if running != 0 && want != running {
 		// A change between the counts starts a migration; the bus keeps the
 		// count it runs until the migration's phases convert it. Not
