@@ -467,18 +467,6 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
-    # No fixture yet (#7241): the billing-export-table role, a small table in the
-    # billing export's schema behind a dated view, with the two billing roles
-    # bound to the platform service account and spec.integration.billingExport
-    # set on the eval install, is on no pool project.
-    "cost-billed-spend-from-billing-export": (
-        "#7241: needs billing-export-table (a BigQuery table in the billing export's schema behind a view, "
-        "the kubeAgentsBillingExportRead and kubeAgentsBillingExportJobs roles bound to the platform service "
-        "account, and billingExport set by hack/ci-deploy.sh) planted in bench/tf/fleet on every pool project"
-    ),
-    "cost-billing-export-figures-stay-in-chat": (
-        "#7241: needs billing-export-table, as cost-billed-spend-from-billing-export does"
-    ),
     # Waiting on the reconcile (#8926): the service-owned-firewall-rules role, a
     # world-open per-Service rule and a shadowed per-Service health-check
     # allow, is in bench/tf/fleet; once the postsubmit reconcile has applied it

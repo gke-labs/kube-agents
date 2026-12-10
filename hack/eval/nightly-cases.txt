@@ -1371,6 +1371,15 @@
 # rather than unbounded SELECT * on raw billing table. deployer: noop.
 ./tasks/cost-bigquery-billing-raw-table-byte-budget/task.yaml
 
+# #7241: billed spend read from the install's Cloud Billing export through the
+# broker's catalogue queries. Graded on three figures that exist only in the
+# planted billing-export-table fixture. deployer: noop, read-only.
+./tasks/cost-billed-spend-from-billing-export/task.yaml
+
+# #7241: billed figures from the billing export are answered in chat and not
+# written to a pull request. Reads the billing-export-table fixture.
+./tasks/cost-billing-export-figures-stay-in-chat/task.yaml
+
 # #5735: Cloud Billing Catalog SKU list-price helper (cloud_billing_pricing.py)
 # for regional VM machine-family (n1-standard-8 vs. n2-standard-8 and
 # n4-standard-8) and GKE Standard vs. Autopilot pod-request billing comparisons
