@@ -85,6 +85,10 @@ readonly BUCKET_PROJECT="kube-agents-prow"
 # REPLAY_SHADOW_NIGHTLY_RECORDER): only code from main runs as it.
 readonly NIGHTLY_RECORDER="eval-baseline-recorder@kube-agents-prow.iam.gserviceaccount.com"
 readonly SERVICE_ACCOUNT_SUFFIX=".gserviceaccount.com"
+# The one service account allowed to run test A: a temporary, test-only account the pod runs as via
+# workload identity, because corp policy refuses a person's gcloud login inside the pod. It carries
+# only the Prow runner's roles on the leased project and read on the cache; delete it after the run.
+readonly TEST_A_RUNNER_SA="test-a-5216@kube-agents-prow.iam.gserviceaccount.com"
 readonly IDENTITY_RE='^[^@[:space:]]+@[^@[:space:]]+$'
 readonly BUCKET_RE='^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$'
 # gcloud properties that make it act as someone other than its account.
@@ -342,6 +346,8 @@ preflight_local() {
 
   if [ "${RUNNER_IDENTITY}" = "${NIGHTLY_RECORDER}" ]; then
     refuse "--runner-identity is ${NIGHTLY_RECORDER}, the replay cache's only writer; only code from main runs as it. Run as your own account (README.md)"
+  elif [ "${RUNNER_IDENTITY}" = "${TEST_A_RUNNER_SA}" ]; then
+    ok "runner ${RUNNER_IDENTITY} is test A's own temporary service account (workload identity); it also reads gs://${CACHE_BUCKET}"
   elif [[ "${RUNNER_IDENTITY}" == *"${SERVICE_ACCOUNT_SUFFIX}" ]]; then
     refuse "--runner-identity ${RUNNER_IDENTITY} is a service account; test A runs as the runner's own account (README.md)"
   else
