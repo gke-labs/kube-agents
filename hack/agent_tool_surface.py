@@ -1,15 +1,20 @@
-"""Print the tools the platform agent's Hermes offers the model, by name only (#9065).
+"""Print the tools a Hermes profile in the gateway pod offers the model, by name only (#9065).
 
 Run inside the platform-agent container with the image's Hermes interpreter, from
-/opt/hermes, with HERMES_HOME set to the profile to read:
+/opt/hermes, with HERMES_HOME set to the profile's home:
 
-    cd /opt/hermes && HERMES_HOME=/opt/data/profiles/platform \
+    cd /opt/hermes && HERMES_HOME=/opt/data \
         /opt/hermes/.venv/bin/python3 - < hack/agent_tool_surface.py
+
+The gateway's own home, /opt/data (the default profile on a stock install), is
+the one the bridge's API turn runs under, so the inject door's turn reads it
+(a2a/hermes-bridge/api.go). A named profile's home (/opt/data/profiles/<name>)
+is what that profile's kanban workers read. The report names the home it read.
 
 It asks Hermes's own functions, the ones its api_server uses to build a request
 (gateway/platforms/api_server.py: _get_platform_tools(..., "api_server"), then
-model_tools.get_tool_definitions), for the tool list of the api_server route, the
-one the inject door reaches, and of the cli route. It also reports whether the
+model_tools.get_tool_definitions), for the tool list of the api_server route and
+of the cli route. It also reports whether the
 terminal tool's requirement check passes, and which TERMINAL_* keys are set.
 
 What it prints is a diagnostic for the deploy's artifacts, so it carries names
@@ -84,6 +89,7 @@ def backend_type(value: object) -> str:
 def main() -> int:
     report: dict = {"routes": {}}
     home = os.environ.get("HERMES_HOME", "")
+    report["home"] = os.path.basename(home.rstrip("/")) or "-"
     report["terminal_keys"] = {
         "process": sorted(k for k in os.environ if k.startswith(TERMINAL_KEY_PREFIX)),
         "home_env": sorted(k for k in env_file_keys(os.path.join(home, ".env")) if k.startswith(TERMINAL_KEY_PREFIX)) if home else [],
@@ -112,7 +118,9 @@ def main() -> int:
     except Exception as exc:  # a diagnostic: report the failure's type, never its text
         report["error"] = type(exc).__name__
     print(REPORT_MARKER + json.dumps(report, sort_keys=True), flush=True)
-    return 0
+    # Exit at once: a thread or exit handler Hermes's import started must not
+    # hold the process (and the deploy step's timeout) after the report.
+    os._exit(0)
 
 
 if __name__ == "__main__":
