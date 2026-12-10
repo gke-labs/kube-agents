@@ -819,7 +819,12 @@ naming a route rather than a handle. A bare `/session` marks the conversation se
 and the next message opens the pod; `/session <text>` marks it and runs the text as the first
 turn; `/session off` releases the incarnation (refused while a session task runs; stop it
 first) and re-homes to the default addressee. The conversation's `contextId` is unchanged by
-either. Without a spawner the on-forms answer with a note and change nothing, and the way back
+either. On the session route, a bare `/new` (alias `/reset`, or `/hermes new`) ends the
+conversation's session instead (#8880). It asks first, as the platform front door does: a
+prompt (`SessionRecord.FreshPrompt`) only its asker can answer, lapsing after five minutes, and set aside by a message that starts a task. It is plain text with no buttons, answered by a typed yes or no: a chat adapter settles a message with buttons as its own question on any press (#8959). A yes
+retires the incarnation and the record, so the next message mints a fresh record with a new
+`contextId` and no history; a conversation opted in by `/session` where the default is not the session route gets that fresh record at once, still marked, so the opt-in survives. It is refused while a session task runs. Off the session route the text reaches the platform front door as typed, whose own
+command it is. Without a spawner the on-forms answer with a note and change nothing, and the way back
 still works; on an install whose default is already the session route the bare forms answer
 with a note and `/session <text>` is `<text>`, the ordinary turn; `/session <text>` while a task is still running turns the route on and holds the text, unless the running task is the session's own, in which case the text steers it as a plain message would. On Slack a leading slash belongs to the Slack client, which
 refuses a command it has not registered, so there the form is `@<bot> /session`: the mention is

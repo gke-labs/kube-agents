@@ -81,6 +81,9 @@ func (g *Gateway) reapOnce(ctx context.Context) {
 }
 
 func (g *Gateway) reapSession(ctx context.Context, rec *SessionRecord) {
+	if p := rec.FreshPrompt; p != nil && time.Since(p.At) >= freshPromptTTL {
+		g.expireFreshPrompt(ctx, rec.Key)
+	}
 	g.boundAskCopy(ctx, rec)
 	g.noticeChildWaiting(ctx, rec)
 	g.noticeNoFirstEvent(ctx, rec)

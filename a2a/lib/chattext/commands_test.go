@@ -192,3 +192,19 @@ func TestIsFeedbackSummaryCommand(t *testing.T) {
 		t.Error("IsCommand(\"/feedback summary please\") = true; with more text it is the agent's turn")
 	}
 }
+
+func TestIsNewCommand(t *testing.T) {
+	for _, s := range []string{"/new", "  /NEW  ", "/reset", "/Reset", "/hermes new", "/hermes  RESET"} {
+		if !IsNewCommand(s) {
+			t.Errorf("IsNewCommand(%q) = false, want true", s)
+		}
+		if !IsCommand(s) {
+			t.Errorf("IsCommand(%q) = false: a choice must never send it", s)
+		}
+	}
+	for _, s := range []string{"/new please", "/newer", "new", "reset", "/reset all", "/hermes", "/hermes newx", "/hermes new now", "please /new"} {
+		if IsNewCommand(s) {
+			t.Errorf("IsNewCommand(%q) = true, want false", s)
+		}
+	}
+}
