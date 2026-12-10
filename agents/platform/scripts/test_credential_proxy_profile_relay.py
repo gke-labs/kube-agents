@@ -14,21 +14,24 @@ and of the platform namespace, and a filter that can't take it is refused.
 That step also refuses the read, with a scope rule, when the broker can't
 read the scope file.
 The last tests hold the answer: for a caller of REDACTED_OUTPUT_ROLES the
-handler passes it through redact_reply_body, and the shell role gets the
-upstream's bytes.
+handler relays a body of the JSON type alone and passes it through
+redact_reply_body, and the shell role gets the upstream's type and bytes.
 The route table still refuses the profile role on the relay; a test here
 widens it for its own server.
 """
 
 from __future__ import annotations
 
+import email.message
 import gzip
 import http.client
+import io
 import json
 import logging
 import os
 import tempfile
 import threading
+import types
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest import mock
@@ -635,7 +638,7 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
             status, answer = self.get("gcp.api.monitoring.timeseries-list")
         self.assertEqual(502, status, answer)
         self.assertEqual(
-            {"error": credential_proxy.API_RELAY_REPLY_CODED_MESSAGE, "code": credential_proxy.API_RELAY_REPLY_CODED_CODE},
+            {"error": credential_proxy.API_RELAY_REPLY_CODED_MESSAGE, "code": credential_proxy.API_RELAY_UPSTREAM_UNEXPECTED_CODE},
             answer,
         )
         messages = [record.getMessage() for record in logs.records]
@@ -960,26 +963,64 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assertFalse(any("api reply redacted" in line for line in logs.output), logs.output)
 
     def test_an_error_answer_of_the_upstream_is_redacted_for_a_profile_caller(self):
-        # The body of each upstream status goes back, so the step reads each one.
+        # The JSON body of an error status goes back too, so the step reads it.
         self.widen()
         self.answer(json.dumps({"error": {"code": 403, "message": f"denied for {self.TOKEN}"}}).encode(), status=403)
         status, _, raw = self.raw_logging_read()
         self.assertEqual(403, status, raw)
         self.assertEqual("denied for [REDACTED]", json.loads(raw)["error"]["message"])
 
-    def test_an_answer_that_is_not_json_is_redacted_as_text_for_a_profile_caller(self):
+    def test_an_answer_with_a_body_of_another_type_is_a_502_and_is_not_relayed_for_a_profile_caller(self):
+        # A caller of REDACTED_OUTPUT_ROLES gets a body of the JSON type alone.
+        # For a body of another type the handler answers on its own account:
+        # its own two fields and no byte of the upstream body.
         self.widen()
-        self.answer(f"upstream said é {self.TOKEN}\n".encode(), content_type="text/plain")
+        page = "a page of the upstream in plain text"
+        self.answer(f"{page}\n".encode(), content_type="text/plain")
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, headers, raw = self.raw_get()
+        self.assertEqual(
+            (
+                502,
+                {
+                    "error": credential_proxy.API_RELAY_REPLY_NOT_JSON_MESSAGE,
+                    "code": credential_proxy.API_RELAY_UPSTREAM_UNEXPECTED_CODE,
+                },
+            ),
+            (status, json.loads(raw)),
+        )
+        # The type and the length are those of the broker's own answer.
+        self.assertEqual(("application/json", str(len(raw))), (headers["Content-Type"], headers["Content-Length"]))
+        self.assertNotIn(page.encode(), raw)
+        messages = [record.getMessage() for record in logs.records]
+        self.assertFalse(any(page in message for message in messages), messages)
+        self.assertFalse(any("api forwarded" in message for message in messages), messages)
+        self.assertEqual(
+            [("api", credential_proxy.AUDIT_STATUS_STARTED), ("api reply not json", credential_proxy.AUDIT_STATUS_FAILED)],
+            [
+                (record.getMessage().split(" request_id=", 1)[0], getattr(record, credential_proxy.AUDIT_EXTRA_KEY)["status"])
+                for record in logs.records
+                if hasattr(record, credential_proxy.AUDIT_EXTRA_KEY)
+            ],
+            messages,
+        )
+
+    def test_an_answer_of_the_json_type_that_does_not_parse_as_json_is_redacted_as_text_for_a_profile_caller(self):
+        # The type decides what the relay passes on; the redaction reads a
+        # body that does not parse as JSON as text.
+        self.widen()
+        self.answer(f"upstream said é {self.TOKEN}\n".encode())
         status, headers, raw = self.raw_get()
         self.assertEqual((200, "upstream said é [REDACTED]\n".encode()), (status, raw))
-        self.assertEqual("text/plain", headers["Content-Type"])
+        self.assertEqual("application/json", headers["Content-Type"])
         self.assertEqual(len(raw), int(headers["Content-Length"]))
 
     def test_an_answer_that_is_not_utf8_text_is_a_502_and_is_not_relayed_for_a_profile_caller(self):
         # `redact_reply_body` reads a body as UTF-8 text for a role of its set;
-        # for another body the handler answers on its own account.
+        # for another body the handler answers on its own account. The answer
+        # has the JSON type, so the step that reads the body is the one asked.
         self.widen()
-        self.answer(b"\xff\xfe upstream said hello\n", content_type="text/plain")
+        self.answer(b"\xff\xfe upstream said hello\n")
         status, _, raw = self.raw_get()
         self.assertEqual(
             (
@@ -1045,6 +1086,219 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
             with self.subTest(role=role):
                 body, count = credential_proxy.redact_reply_body(page, role)
                 self.assertEqual((redacted, int(redacted)), (self.TOKEN.encode() not in body, count))
+
+
+class ApiRelayAnswerTypeTest(unittest.TestCase):
+    """The type of the answer that the Cloud API relay passes on, for each role.
+
+    For a caller of REDACTED_OUTPUT_ROLES the handler relays a body of the JSON
+    type alone: an answer with a body of another type, or of no type, is a 502
+    on the broker's own account, for a 2xx and for an error status of the
+    upstream. An answer with no body passes, and the shell role gets the type
+    and the bytes as they came. The handler is called as the route would call
+    it once a role of the set is admitted, with an upstream that stands in.
+    """
+
+    # A plain page of the stand-in upstream. No answer here carries its text
+    # unless the handler relays the body.
+    PAGE = b"a page of the stand-in upstream\n"
+    JSON_PAGE = b'{"timeSeries": [{"metric": {"type": "a-metric-of-the-upstream"}}]}'
+    # A `Content-Type` that names a media type other than application/json, and
+    # the header of an answer that names none.
+    OTHER_TYPES = (
+        "text/plain",
+        "text/plain; charset=UTF-8",
+        "text/html",
+        "text/event-stream",
+        "application/octet-stream",
+        "application/x-protobuf",
+        "application/xml",
+        "application/x-ndjson",
+        "application/json-seq",
+        "application/jsonl",
+        "application/problem+json",
+        "application/vnd.api+json; charset=UTF-8",
+        "multipart/mixed; boundary=part",
+        "text/json",
+        "json",
+        "application/json2",
+        "x-application/json",
+        "text/plain; note=application/json",
+        # A value with a comma is read as more than one type: two `Content-Type`
+        # headers of one answer arrive joined that way.
+        "application/json, text/html",
+        "application/json; charset=UTF-8, text/html",
+        "text/html, application/json",
+        "application/json,application/json",
+        # A space and a tab are the white space of a header value, and no other character is.
+        "application/json\xa0",
+        "\x0capplication/json",
+        "application/json\x1f; charset=UTF-8",
+        "",
+    )
+    # A `Content-Type` that names application/json: a parameter and the letter
+    # case are not read.
+    JSON_TYPES = (
+        "application/json",
+        "application/json; charset=UTF-8",
+        "application/json;charset=utf-8",
+        "Application/JSON",
+        "APPLICATION/JSON; CHARSET=UTF-8",
+        " application/json ",
+        "\tapplication/json\t; charset=UTF-8",
+        "application/json ; charset=UTF-8",
+        "application/json;",
+    )
+    SET_ROLES = (credential_proxy.CALLER_ROLE_PROFILE, credential_proxy.CALLER_ROLE_SESSION)
+
+    def answer_for(self, role, upstream_answer):
+        """What `_handle_api_relay` sends a caller of `role` for one Monitoring read.
+
+        The mapping holds the broker's own answer (`refused`: its status and
+        payload) or the relayed status and headers; then the bytes that were
+        written and the records that were logged.
+        """
+
+        class Upstream:
+            def authorization_header(self):
+                return "Bearer broker-token"
+
+            def fetch(self, *args, **kwargs):
+                return upstream_answer
+
+        host, path = get_paths(TARGET.project)["gcp.api.monitoring.timeseries-list"]
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.principal = credential_proxy.Principal(
+            workload="system:serviceaccount:ns:caller", role=role, pod=POD, pod_uid=POD_UID,
+            task=types.SimpleNamespace(report_only=False), task_target=TARGET,
+        )
+        handler.command = "GET"
+        handler.path = f"{credential_proxy.API_RELAY_PREFIX}{host}/{path}?pageSize=5"
+        handler.headers = email.message.Message()
+        handler.universe_domain = credential_proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        handler.api_relay, handler.exclusions = Upstream(), exclusions_for(self)
+        sent = {"refused": None, "status": None, "headers": {}}
+        handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
+        handler.send_response = lambda status: sent.update(status=int(status))
+        handler.send_header = lambda name, value: sent["headers"].update({name: value})
+        handler._end_headers = lambda: None
+        handler.wfile = io.BytesIO()
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            handler._handle_api_relay()
+        return sent, handler.wfile.getvalue(), logs.records
+
+    def upstream(self, content_type, body=PAGE, status=200):
+        return credential_proxy.ApiRelayResponse(status=status, content_type=content_type, body=body)
+
+    def verdicts(self, records):
+        return [
+            (record.getMessage().split(" request_id=", 1)[0], getattr(record, credential_proxy.AUDIT_EXTRA_KEY)["status"])
+            for record in records
+            if hasattr(record, credential_proxy.AUDIT_EXTRA_KEY)
+        ]
+
+    def assert_the_502_of_the_relay(self, sent, written, records, upstream_status):
+        """The whole answer, no byte of the upstream body, the line with the upstream's status, the verdict."""
+        self.assertEqual(
+            (
+                502,
+                {
+                    "error": credential_proxy.API_RELAY_REPLY_NOT_JSON_MESSAGE,
+                    "code": credential_proxy.API_RELAY_UPSTREAM_UNEXPECTED_CODE,
+                },
+            ),
+            sent["refused"],
+        )
+        self.assertEqual((None, {}, b""), (sent["status"], sent["headers"], written))
+        messages = [record.getMessage() for record in records]
+        self.assertFalse(any(self.PAGE.decode().strip() in message for message in messages), messages)
+        self.assertFalse(any("api forwarded" in message for message in messages), messages)
+        self.assertEqual(
+            [("api", credential_proxy.AUDIT_STATUS_STARTED), ("api reply not json", credential_proxy.AUDIT_STATUS_FAILED)],
+            self.verdicts(records),
+            messages,
+        )
+        verdict = next(record for record in records if record.getMessage().startswith("api reply not json "))
+        self.assertRegex(
+            verdict.getMessage(),
+            rf"^api reply not json request_id=[0-9a-f-]{{36}} host={MONITORING_HOST} "
+            rf"rule=gcp\.api\.monitoring\.timeseries-list status={upstream_status}$",
+        )
+        # A warning, as each other answer that the relay does not pass on, and
+        # the audit record has the time that the upstream took.
+        self.assertEqual(logging.WARNING, verdict.levelno)
+        self.assertIn("duration_ms", getattr(verdict, credential_proxy.AUDIT_EXTRA_KEY))
+
+    def assert_relayed_as_it_came(self, sent, written, records, upstream_answer):
+        """The upstream's status, its `Content-Type` as it came (none when it sent none) and its bytes."""
+        self.assertIsNone(sent["refused"])
+        self.assertEqual((upstream_answer.status, upstream_answer.body), (sent["status"], written))
+        self.assertEqual(upstream_answer.content_type or None, sent["headers"].get("Content-Type"))
+        self.assertEqual(str(len(upstream_answer.body)), sent["headers"]["Content-Length"])
+        self.assertEqual(
+            [("api", credential_proxy.AUDIT_STATUS_STARTED), ("api forwarded", credential_proxy.AUDIT_STATUS_COMPLETED)],
+            self.verdicts(records),
+        )
+
+    def test_the_two_roles_of_the_set_are_the_roles_of_these_tests(self):
+        self.assertEqual(frozenset(self.SET_ROLES), credential_proxy.REDACTED_OUTPUT_ROLES)
+
+    def test_a_body_of_another_type_or_of_no_type_is_a_502_for_each_role_of_the_set(self):
+        for role in self.SET_ROLES:
+            for content_type in self.OTHER_TYPES:
+                with self.subTest(role=role, content_type=content_type):
+                    sent, written, records = self.answer_for(role, self.upstream(content_type))
+                    self.assert_the_502_of_the_relay(sent, written, records, 200)
+
+    def test_an_error_answer_with_a_body_of_another_type_is_a_502_and_the_line_keeps_its_status(self):
+        for role in self.SET_ROLES:
+            for status in (400, 403, 404, 429, 500, 503):
+                with self.subTest(role=role, status=status):
+                    sent, written, records = self.answer_for(role, self.upstream("text/html", status=status))
+                    self.assert_the_502_of_the_relay(sent, written, records, status)
+
+    def test_a_body_of_the_json_type_is_relayed_to_each_role_of_the_set(self):
+        # The header goes on to the caller as it came, with its parameter and its letter case.
+        for role in self.SET_ROLES:
+            for content_type in self.JSON_TYPES:
+                with self.subTest(role=role, content_type=content_type):
+                    upstream_answer = self.upstream(content_type, body=self.JSON_PAGE)
+                    sent, written, records = self.answer_for(role, upstream_answer)
+                    self.assert_relayed_as_it_came(sent, written, records, upstream_answer)
+
+    def test_an_error_answer_of_the_json_type_is_relayed_to_each_role_of_the_set(self):
+        error = b'{"error": {"code": 403, "message": "the caller has no permission"}}'
+        for role in self.SET_ROLES:
+            with self.subTest(role=role):
+                upstream_answer = self.upstream("application/json; charset=UTF-8", body=error, status=403)
+                sent, written, records = self.answer_for(role, upstream_answer)
+                self.assert_relayed_as_it_came(sent, written, records, upstream_answer)
+
+    def test_an_answer_with_no_body_is_relayed_to_each_role_of_the_set_for_each_type(self):
+        for role in self.SET_ROLES:
+            for content_type in ("text/html", "text/plain; charset=UTF-8", "application/octet-stream", ""):
+                for status in (200, 204, 404):
+                    with self.subTest(role=role, content_type=content_type, status=status):
+                        upstream_answer = self.upstream(content_type, body=b"", status=status)
+                        sent, written, records = self.answer_for(role, upstream_answer)
+                        self.assert_relayed_as_it_came(sent, written, records, upstream_answer)
+
+    def test_the_shell_role_gets_each_answer_as_it_came(self):
+        # The type, the status and the bytes of the upstream, for each type of the two lists.
+        for content_type in self.OTHER_TYPES + self.JSON_TYPES:
+            for status in (200, 403):
+                with self.subTest(content_type=content_type, status=status):
+                    upstream_answer = self.upstream(content_type, status=status)
+                    sent, written, records = self.answer_for(credential_proxy.CALLER_ROLE_SHELL, upstream_answer)
+                    self.assert_relayed_as_it_came(sent, written, records, upstream_answer)
+
+    def test_the_media_type_is_read_with_no_parameter_and_in_each_letter_case(self):
+        for content_type in self.JSON_TYPES:
+            with self.subTest(content_type=content_type):
+                self.assertTrue(credential_proxy.is_json_content_type(content_type))
+        for content_type in self.OTHER_TYPES:
+            with self.subTest(content_type=content_type):
+                self.assertFalse(credential_proxy.is_json_content_type(content_type))
 
 
 if __name__ == "__main__":

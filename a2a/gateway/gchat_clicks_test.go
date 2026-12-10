@@ -794,3 +794,89 @@ func TestGchatReAskKeepsTheAnswerUnlessTheLayoutIsRefused(t *testing.T) {
 		t.Fatalf("after a refused re-ask answered=%v line=%q; want the answer forgotten", ok, line)
 	}
 }
+
+// A gateway-owned choice (chatmsg.Choice.Gateway, #8959) is the gateway's
+// to answer: its button says so, and a click on it is the clicker's message
+// and nothing more. The adapter claims nothing, so a bystander's click and
+// the asker's both reach the gateway. It never draws the message answered,
+// whatever the verdict, and a typed reply is not read as its answer. The
+// parameter rides in the click, so it is no authority: whoever clicks, the
+// gateway decides, and the message is left for the gateway to edit.
+func TestGchatGatewayOwnedClickPassesThroughUnclaimed(t *testing.T) {
+	f := newFakeChatRelay(t)
+	f.responses["spaces.messages/create"] = map[string]any{"name": "spaces/_c2fixtureAA/messages/BOT1.BOT1"}
+	f.responses["spaces.messages/patch"] = map[string]any{"name": "spaces/_c2fixtureAA/messages/BOT1.BOT1"}
+	a := newTestGchatAdapterWithRelay(t, f)
+	a.syncRewrites = true
+	prompt := &chatmsg.Message{Schema: chatmsg.Schema, Headline: "Start a fresh conversation?",
+		Choices: []chatmsg.Choice{{Text: "Start fresh", Reply: "Start fresh", Primary: true, Gateway: true},
+			{Text: "Keep this conversation", Gateway: true}}}
+	if _, err := a.PostMessage("gchat:dm/spaces/_c2fixtureAA", OutMessage{Text: "fallback", Chat: prompt}); err != nil {
+		t.Fatal(err)
+	}
+	posted, _ := json.Marshal(f.call(0).arguments["body"])
+	if strings.Count(string(posted), `"key":"`+gchatChatParamGateway+`","value":"`+gchatChatParamGatewayValue+`"`) != 2 {
+		t.Errorf("each gateway-owned button carries the gateway parameter: %s", posted)
+	}
+
+	click := func(email string) InboundMessage {
+		t.Helper()
+		ev := gchatClickEvent(t)
+		ev.click.Parameters[gchatChatParamGateway] = gchatChatParamGatewayValue
+		ev.click.User.Email = email
+		msg, reason := a.classify(ev)
+		if reason != "" {
+			t.Fatalf("click by %s dropped: %s", email, reason)
+		}
+		return msg
+	}
+	bystander := click("bystander@example.com")
+	if bystander.AuthorID != "bystander@example.com" || bystander.Text != "Look at the first one: prod-eu" || !bystander.Click ||
+		bystander.Conversation != "gchat:dm/spaces/_c2fixtureAA" {
+		t.Errorf("bystander's click turn = %+v", bystander)
+	}
+	// The gateway refuses the bystander, or a verdict refuses the sender:
+	// either way the adapter writes nothing on the message.
+	a.InboundVerified(bystander.Conversation, bystander.MessageID, true)
+	asker := click("sender@example.com")
+	a.InboundVerified(asker.Conversation, asker.MessageID, false)
+	a.InboundVerified(asker.Conversation, asker.MessageID, true)
+	// A click whose parameters lost their mark is still the gateway's: who
+	// owns the message is the adapter's record, not the click's word.
+	stripped := gchatClickEvent(t)
+	stripped.click.User.Email = "third@example.com"
+	msg, reason := a.classify(stripped)
+	if reason != "" || msg.AuthorID != "third@example.com" {
+		t.Fatalf("a stripped click on a gateway-owned message: %+v (%s)", msg, reason)
+	}
+	a.InboundVerified(msg.Conversation, msg.MessageID, true)
+	// A redelivered click is one turn, and a click with no event time, which
+	// the ring cannot dedupe and no claim stands in for, is no turn.
+	if _, reason := a.classify(stripped); !strings.Contains(reason, "duplicate") {
+		t.Errorf("a redelivered gateway-owned click: %q", reason)
+	}
+	timeless := gchatClickEvent(t)
+	timeless.click.EventTime = ""
+	if _, reason := a.classify(timeless); !strings.Contains(reason, "no event time") {
+		t.Errorf("a gateway-owned click with no event time: %q", reason)
+	}
+	f.mu.Lock()
+	calls := len(f.calls)
+	f.mu.Unlock()
+	if calls != 1 {
+		t.Errorf("the adapter edited a gateway-owned message: %d relay calls, want the post alone", calls)
+	}
+	a.mu.Lock()
+	open := a.uxLocked().open["gchat:dm/spaces/_c2fixtureAA"]
+	a.mu.Unlock()
+	if open != "" {
+		t.Errorf("a gateway-owned message is the conversation's open question %q: a typed reply would answer it", open)
+	}
+
+	// A message whose choices are partly the gateway's has two owners: not drawn.
+	mixed := &chatmsg.Message{Schema: chatmsg.Schema, Headline: "h",
+		Choices: []chatmsg.Choice{{Text: "Yes", Gateway: true}, {Text: "No"}}}
+	if _, err := renderGchatChat(mixed); err == nil {
+		t.Error("mixed gateway-owned and adapter-settled choices must not render")
+	}
+}

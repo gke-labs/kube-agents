@@ -301,6 +301,11 @@ func validateChoices(choices []Choice) error {
 		if chattext.IsCommand(ch.Text) {
 			return broke(field+".text", "%q is a gateway command", ch.Text)
 		}
+		if ch.Gateway {
+			// Only the gateway's own messages hand a press to it unclaimed;
+			// a carried one's question is the adapter's to settle.
+			return broke(field+".gateway", "is set by the gateway alone")
+		}
 		if ch.Reply == "" {
 			continue
 		}

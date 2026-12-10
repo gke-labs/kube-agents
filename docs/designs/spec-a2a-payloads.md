@@ -790,7 +790,7 @@ table in markdown is text, never a table (use `fold.table`).
 
 A fixed option reply is exactly `apply` or `apply Option <letter>`, with one capital letter. It is the one `reply` that may leave `text` out, and the validator takes it on any choice: it names an option by its letter and holds no other text. Its one emitter is the triage of an alert, where the option's title stays display only (`<title>` on the button, `apply Option B` as its reply). An incident option button that an earlier release drew carries `<title> — apply Option B` as its reply and keeps working: where the adapter has the button's label, a click whose text is exactly `<label> — <fixed option reply>` arrives as the fixed option reply alone.
 
-A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer.
+A choice may also carry `next: true`, which marks a finished answer's optional next step: a click arrives as the `choices` rule says, but nothing waits on it, so a renderer never reads a typed reply as its answer. A choice's `gateway` mark, which hands its press to the gateway unclaimed (#8959), is set by the gateway alone: a message that carries it is refused.
 
 Block order is fixed so every renderer agrees: headline and note, detail, rows, after, fold,
 then the buttons, choices before links. In `progress` the `plan` follows the headline and

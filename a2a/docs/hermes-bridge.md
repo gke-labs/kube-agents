@@ -544,6 +544,15 @@ the hook by its test). No relayed part and no row, a store that errors, or a bri
 prompt as typed; a steer queued during the task is not looked up, since its session has read the
 report, and a later message on the conversation is a new task and is.
 
+When the opening reply under an alert's report is an `apply` of its proposed fix (`lib.IsIncidentApply`: the hook's
+`_is_apply`, typed `apply`, `apply Option B` or `apply B: <option text>`, plus an option button's
+`<label> — apply Option B` whose label is one of the report's options), the bridge also records it, as the hook does
+on the Hermes gateway: `POST /v1/incidents/apply` with the thread the key names (only a Slack, Google Chat or
+Teams thread; a session-keyed row is no alert's incident) and the address a card filed in this session carries,
+`card_chat_id` the session and `card_thread_id` the key, so the recurrence hold can find the fix card
+(`agents/platform/docs/session_management.md`, the workload fold). Best effort, with the lookup's timeout: a
+refused or failed record is logged and the turn goes on.
+
 Hermes can also run a wake turn in the session that filed a card: a synthetic message saying how the card ended, with the worker's result. On a conversation with no notify route, Slack included, a finished card (or one sent for review) wakes the session. On Google Chat only a card that failed, timed out or blocked does, because #2734 posts the finished card's report itself. The wake turn's reply isn't delivered anywhere, since the bridge only reads answers to its own task turns, but it stays in the session's history for the next turn. The wake turn can't file a card: in an `a2a-ctx-*` session, or one descended from it such as its compressed continuation, `kanban_create` refuses on a wake turn and says to wait for the person to ask (#2610, `deploy/docker/patches/kanban_wake_guard.py`). So does `kanban_unblock`: a blocked card's question is for the person, and their reply, a turn of its own, can unblock it.
 
 What the `api` executor does not do. A turn the bridge stops waiting
