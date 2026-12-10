@@ -4187,7 +4187,7 @@ Mutation(
         ('if len(data) > lib.DelegateTextCap {',
          'if false {'),
         'test_A4_a_delegate_calls_text_file_reads_only_the_task_directory',
-        'send a file that grew past the cap after the stat',
+        'send a file past the delegation cap cut short instead of refusing it',
     ),
     Mutation(
         'A4-text-file-both-accepted',

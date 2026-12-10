@@ -182,15 +182,13 @@ func readDelegateTaskFile(dir, path string) (string, error) {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid() {
 		return "", fmt.Errorf(refuseTaskFileKind, name)
 	}
-	if st.Size > lib.DelegateTextCap {
-		return "", fmt.Errorf(refuseTaskFileSize, name, lib.DelegateTextCap)
-	}
+	// The cap holds on what is read, not on the stat's size, which the
+	// file could outgrow before the read.
 	data, err := io.ReadAll(io.LimitReader(f, lib.DelegateTextCap+1))
 	if err != nil {
 		return "", fmt.Errorf(refuseTaskFileOpen, name, err)
 	}
 	if len(data) > lib.DelegateTextCap {
-		// Grown since the stat: the cap holds on what was read.
 		return "", fmt.Errorf(refuseTaskFileSize, name, lib.DelegateTextCap)
 	}
 	if !utf8.Valid(data) || strings.ContainsRune(string(data), 0) {

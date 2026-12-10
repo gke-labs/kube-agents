@@ -5299,7 +5299,7 @@ class A4DelegationAttenuates(unittest.TestCase):
             ("st.Mode&unix.S_IFMT != unix.S_IFREG", "a file that isn't regular is read"),
             ("int(st.Uid) != os.Geteuid()", "a file the worker doesn't own is read"),
             ("io.LimitReader(f, lib.DelegateTextCap+1)", "the read is no longer bounded by the delegation cap"),
-            ("len(data) > lib.DelegateTextCap", "a file grown past the cap is sent cut, not refused"),
+            ("len(data) > lib.DelegateTextCap", "a file past the cap is sent cut, not refused"),
         ):
             self.assertIn(part, read, why)
         opened = re.sub(r"//[^\n]*", "", h.go_function_body(h.text("a2a_worker_adapter_delegationfiles"), "openPrivateDir"))
