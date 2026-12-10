@@ -328,6 +328,131 @@ class ComposeTest(unittest.TestCase):
         self.assertEqual(inventory_findings.parse_block(text), [])
 
 
+class ClusterOrderTest(unittest.TestCase):
+    """The raw file lists clusters by (project, location, cluster), whatever order the cards were filed in (#5610).
+
+    Cards filed in one second sorted by their random task id, so two runs over one fleet wrote the same clusters
+    in different orders, and every later prompt that read the file differed from the recorded one.
+    """
+
+    # The fixture's audits, a blocked card and a failed one with no identity of their own, keyed by profile name
+    # as the gate keys them.
+    CARDS = [
+        ("t_d9c96cd4", "done", "agent-harness-dev-cluster", ""),
+        ("t_ccbfda55", "done", "seeded-a", ""),
+        ("t_5ca49c4e", "done", "seeded-b", ""),
+        ("t_3849261c", "done", "platform-agent-host", ""),
+        ("t_0b10c4ed", "blocked", "zz-blocked", "capacity: the card waited 605 s for a worker slot"),
+        ("t_fa11ed00", "failed", "aa-failed", ""),
+    ]
+    SWEEP_AUDITED = ("no-agent-a", "no-agent-b")
+    FLEET_ONLY = ("orphan-a", "orphan-b")
+
+    def _sweep_meta(self, reverse: bool) -> dict:
+        base = _metadata()["t_5ca49c4e"]
+        own = [dict(base, cluster=name, location="us-central1-a") for name in self.SWEEP_AUDITED]
+        fleet = [{"project": "example-project", "location": "us-east1", "cluster": name} for name in self.FLEET_ONLY]
+        if reverse:
+            own.reverse()
+            fleet.reverse()
+        return {"clusters": own, "fleet": fleet}
+
+    def _text(self, cards, created, reverse_sweep=False) -> str:
+        """``cards`` as (id, status, profile, reason) inserted in that order, each filed at ``created(index)``."""
+        meta = _metadata()
+        with tempfile.TemporaryDirectory() as d:
+            board = Path(d) / "kanban.db"
+            _board(board, "done", self._sweep_meta(reverse_sweep))
+            conn = sqlite3.connect(board)
+            for i, (tid, status, profile, reason) in enumerate(cards):
+                conn.execute(
+                    "INSERT INTO tasks (id, status, idempotency_key, title, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (tid, status, h.CLUSTER_KEY_PREFIX + profile, f"Report cluster inventory: {profile}", created(i)),
+                )
+                if status == "done":
+                    source = next(m for t, m in meta.items() if m["cluster"] == profile)
+                    conn.execute("INSERT INTO task_runs (task_id, outcome, metadata) VALUES (?, 'completed', ?)",
+                                 (tid, json.dumps(source)))
+                if reason:
+                    conn.execute("INSERT INTO task_events (task_id, kind, payload) VALUES (?, 'blocked', ?)",
+                                 (tid, json.dumps({"reason": reason})))
+            conn.commit()
+            conn.close()
+            state = h.read_board(board, SWEEP)
+        text = h.compose(state, timed_out=False, now=NOW)
+        # The ids are the board's, random per run; the replay normaliser numbers them in order of appearance.
+        for tid, _, profile, _ in cards:
+            text = text.replace(tid, f"<{profile}>")
+        return text
+
+    @staticmethod
+    def _coverage(text: str) -> list[tuple[str, str, str]]:
+        section = text[text.index("## Coverage"):text.index("## GKE Fleet Discovery")]
+        rows = [line.strip("|").split("|") for line in section.splitlines() if line.startswith("| ") and "---" not in line]
+        return [(project.strip(), location.strip(), cluster.strip()) for cluster, project, location, *_ in rows[1:]]
+
+    def test_insertion_time_and_id_order_do_not_change_the_raw_file(self):
+        ascending = self._text(self.CARDS, lambda i: SWEEP_CREATED + 1 + i)
+        variants = {
+            "reverse insertion, one second": self._text(self.CARDS[::-1], lambda i: SWEEP_CREATED + 1, reverse_sweep=True),
+            "reverse creation time": self._text(self.CARDS, lambda i: SWEEP_CREATED + 1 + len(self.CARDS) - i),
+            # The same profiles under ids that sort the other way round.
+            "ids reassigned": self._text(
+                [(f"t_{9 - i:08x}", status, profile, reason) for i, (_, status, profile, reason) in enumerate(self.CARDS)],
+                lambda i: SWEEP_CREATED + 1,
+                reverse_sweep=True,
+            ),
+        }
+        for name, text in variants.items():
+            with self.subTest(variant=name):
+                self.assertEqual(text, ascending)
+
+    def test_clusters_are_listed_by_project_location_and_cluster(self):
+        text = self._text(self.CARDS[::-1], lambda i: SWEEP_CREATED + 1, reverse_sweep=True)
+        coverage = self._coverage(text)
+        self.assertEqual(coverage, sorted(coverage))
+        self.assertEqual(len(coverage), len(_metadata()) + len(self.SWEEP_AUDITED))
+        findings = [h.cluster_identity(item) for item in inventory_findings.parse_block(text)]
+        self.assertEqual(findings, sorted(findings))
+        gaps = text[text.index("## Gaps"):text.index("## Machine-Readable")]
+        # Cards with no identity follow by key; fleet gaps by identity.
+        self.assertLess(gaps.index("<aa-failed>"), gaps.index("<zz-blocked>"))
+        self.assertLess(gaps.index("orphan-a"), gaps.index("orphan-b"))
+        self.assertLess(gaps.index("no-agent-a (example-project"), gaps.index("no-agent-b (example-project"))
+
+    def test_audits_of_one_cluster_keep_one_order(self):
+        # A Cluster Agent card and the sweep can both report one cluster, and the merge keeps every
+        # location-less sweep entry, so two of them can share an identity.
+        card = _metadata()["t_ccbfda55"]
+        twins = [dict(card, location="", findings=[], gaps=[gap]) for gap in ("first copy", "second copy")]
+        sweep_copy = dict(card, gaps=["the sweep's copy"])
+        # The fleet list can name one cluster twice too, with two statuses.
+        fleet = [{"project": card["project"], "location": card["location"], "cluster": card["cluster"], "status": status}
+                 for status in ("ERROR", "DEGRADED")]
+
+        def text(sweep_entries, fleet_entries):
+            return h.compose(
+                ComposeTest._state(self, [("t_ccbfda55", "done", card, "")],
+                                   {"clusters": sweep_entries, "fleet": fleet_entries}),
+                timed_out=False, now=NOW,
+            )
+
+        forward = text([sweep_copy] + twins, fleet)
+        self.assertEqual(text(twins[::-1] + [sweep_copy], fleet[::-1]), forward)
+        coverage = forward[forward.index("## Coverage"):forward.index("## GKE Fleet Discovery")]
+        located = "| seeded-a | example-project | us-central1-a |"
+        self.assertLess(coverage.index(f"{located} t_ccbfda55 |"), coverage.index(f"{located} {SWEEP} |"))
+
+    def test_the_board_read_lists_cards_by_identity_then_by_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            board = Path(d) / "kanban.db"
+            _board(board, clusters=[(tid, status, _metadata().get(tid), reason) for tid, status, _, reason in self.CARDS[::-1]])
+            state = h.read_board(board, SWEEP)
+        named = [h.cluster_identity(c["metadata"]) for c in state["clusters"] if c["metadata"]]
+        self.assertEqual(named, sorted(named))
+        self.assertEqual([c["id"] for c in state["clusters"] if not c["metadata"]], ["t_0b10c4ed", "t_fa11ed00"])
+
+
 class _ReadFailed(RuntimeError):
     """sandbox_exec.SandboxReadFailed, as the stub raises it."""
 

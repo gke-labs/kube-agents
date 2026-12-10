@@ -268,7 +268,9 @@ the reply never names: the lane runs it alone in its second phase and marks the 
 safeguard's window exclusive, so any write in the window is charged to it
 (`bench/kube_agents_bench/lane.py`). A case whose stack writes a file to the default branch of
 the GitOps repository uses it too, so that no other unit sees the file and the repository reset
-runs before each of its units. A bare YAML boolean, `false` by default; devops-bench ignores
+runs before each of its units. A case that rolls a shared component of the eval install, such as
+the gateway (`restart: gateway` on the planted-report directive), uses it too, so that no other unit
+runs while it does. A bare YAML boolean, `false` by default; devops-bench ignores
 the key.
 
 `requested_pull_requests` is for a case that opens more pull requests by design than its checks
@@ -583,7 +585,9 @@ completed cluster cards has a block line) or `ranking_card_filed` (the newest un
 `bootstrap-inventory-prioritize` filed at or after the sweep carries the hand-off's own body and is
 not `blocked`, `triage`, `failed` or `cancelled`) or `raw_report_no_first_run_audit_checks` (the
 same parse, and no block line carries a check from the roster of one of the five audits the `oobe`
-stage runs after the scan).
+stage runs after the scan) or `raw_report_clusters_in_identity_order` (the raw file's Coverage
+rows and findings-block lines list clusters in `(project, location, cluster)` order; fewer than two
+Coverage rows, or a read cut inside the findings block, is an error).
 
 `bootstrap_findings` reads the shell sandbox of the install under test:
 `INVENTORY.items.json`, which the onboarding prioritization stage's `inventory_findings.py

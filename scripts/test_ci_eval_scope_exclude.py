@@ -1,6 +1,6 @@
 """The per-case scope exclusion in hack/ci-eval-pr.sh (#3213), against its real text.
 
-A case that declares `scope_exclude:` runs alone, after every other unit,
+A case that declares `scope_exclude:` runs alone, after the first two phases,
 between a patch of the PlatformAgent's spec.scope and its restore. The shell
 functions are lifted out of the script and run with kubectl stubbed, as
 test_ci_eval_fanout.py does; bench/tests/test_scope_exclude.py covers the

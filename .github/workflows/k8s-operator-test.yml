@@ -70,6 +70,9 @@ on:
       # task credential gate to this fixture, which the kube-proxy binary's
       # startup test reads too (kube-proxy-test.yml runs on kube-proxy/**).
       - "kube-proxy/testdata/**"
+      # kwok-seed's payload_test.go holds the scale lane's profile files to
+      # the shapes the seeder documents (smoke-heavy is smoke plus a payload).
+      - "tests/scale/kwok/profiles/**"
       - ".github/workflows/k8s-operator-test.yml"
   workflow_dispatch:
 
@@ -132,6 +135,7 @@ jobs:
               - "a2a/lib/testdata/**"
               - "a2a/dispatch/testdata/**"
               - "kube-proxy/testdata/**"
+              - "tests/scale/kwok/profiles/**"
               - ".github/workflows/k8s-operator-test.yml"
 
       - name: Set up Go

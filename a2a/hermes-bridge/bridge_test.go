@@ -26,14 +26,23 @@ import (
 	"github.com/nats-io/nuid"
 
 	"github.com/gke-labs/kube-agents/a2a/capability"
+	"github.com/gke-labs/kube-agents/a2a/internal/bustest"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
 // ---- harness -------------------------------------------------------------
 
-var testPort atomic.Int32
+// anyPort asks the server to bind a port the kernel picks, so a test server never collides with one
+// another package's test process holds (#8793). A test reads the address back (s.ClientURL()).
+const anyPort = -1
 
-func init() { testPort.Store(24222) }
+// startRestartableServer is startServer for a test that stops the server and starts it again on the
+// same port: the port comes from bustest.FreePorts, below the kernel's ephemeral range, so no other
+// process's bind to port 0 can be handed it while the bus is down.
+func startRestartableServer(t *testing.T) (*natsserver.Server, string) {
+	t.Helper()
+	return startServerOpt(t, true, func(o *natsserver.Options) { o.Port = bustest.FreePorts(t, 1)[0] })
+}
 
 func startServer(t *testing.T) (*natsserver.Server, string) {
 	t.Helper()
@@ -53,7 +62,7 @@ func startServerOpt(t *testing.T, withVerifier bool, mutate ...func(*natsserver.
 	t.Helper()
 	opts := &natsserver.Options{
 		Host:      "127.0.0.1",
-		Port:      int(testPort.Add(1)),
+		Port:      anyPort,
 		JetStream: true,
 		StoreDir:  t.TempDir(),
 		NoLog:     true,
@@ -71,7 +80,7 @@ func startServerOpt(t *testing.T, withVerifier bool, mutate ...func(*natsserver.
 		t.Fatal("server not ready")
 	}
 	t.Cleanup(s.Shutdown)
-	url := fmt.Sprintf("nats://127.0.0.1:%d", opts.Port)
+	url := s.ClientURL()
 
 	nc, err := nats.Connect(url)
 	if err != nil {
@@ -741,7 +750,7 @@ func TestSteer_TurnsClosedRefusesTaskEnding(t *testing.T) {
 // dropped, so the test asserts no notice follows the terminal, not that the
 // queued one landed.
 func TestSteer_StalledNoticeDoesNotHoldRunLock(t *testing.T) {
-	s, url := startServer(t)
+	s, url := startRestartableServer(t)
 	stub, in, _ := holdingStub(t)
 	b := startAPIBridge(t, url, stub, nil)
 	c := gatewayClient(t, url)
@@ -829,7 +838,7 @@ func TestSteer_StalledNoticeDoesNotHoldRunLock(t *testing.T) {
 // on cue; the look-ahead seam holds the worker until finalize is in it.
 // Follow-ups queue on the API executor only, so that is where the gap is.
 func TestSteer_WorkerInFinalizeGapPublishesNoWorking(t *testing.T) {
-	s, url := startServer(t)
+	s, url := startRestartableServer(t)
 	marker := filepath.Join(t.TempDir(), "spawned")
 	stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, _ apiCall) {
 		_ = os.WriteFile(marker, nil, 0o600)

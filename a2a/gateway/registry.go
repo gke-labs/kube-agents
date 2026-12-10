@@ -97,6 +97,11 @@ type ActiveTask struct {
 	// count it last showed, so the line is edited only when that changes.
 	WaitingNoticeAt     time.Time `json:"waitingNoticeAt,omitzero"`
 	WaitingNoticeOthers int       `json:"waitingNoticeOthers,omitempty"`
+	// ProfileFullAt is when the at-limit notice was put on this profile
+	// task's line (noticeProfileFull, #8830). While it is set the waiting
+	// notice leaves the line alone, so a task gets one notice; the grace
+	// still closes the line (closeWaitingLine).
+	ProfileFullAt time.Time `json:"profileFullAt,omitzero"`
 	// LineNote suffixes every render of the rolling line (taskStart.LineNote);
 	// on the record so a gateway restart keeps rendering it.
 	LineNote string `json:"lineNote,omitempty"`
@@ -441,6 +446,14 @@ type TaskRef struct {
 	// other task.
 	TriggerStream string `json:"triggerStream,omitempty"`
 	TriggerOrigin string `json:"triggerOrigin,omitempty"`
+	// TriggerScript is a script run's script (#8282): the Script of the
+	// trigger its grant binds, recorded at submit (publishTriggerRun). It is
+	// what makes the task a script run, the one parent whose delegation may
+	// ask for a script child (delegateEntryCheck) and whose delegate targets
+	// list scripts (profileDelegateTargets). Empty on every other task, and
+	// on a run recorded by a gateway from before the field, which then asks
+	// for no script child.
+	TriggerScript string `json:"triggerScript,omitempty"`
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with
@@ -738,6 +751,24 @@ type TaskRef struct {
 	// loses nothing.
 	DelegationRound int      `json:"delegationRound,omitempty"`
 	EarlierChildren []string `json:"earlierChildren,omitempty"`
+	// WaitClosedRound is, on a profile parent, the latest delegation round
+	// whose wait its executor said it closed (lib.ChildWait.Closed): its
+	// children's results were delivered, or its deadline reserve delivered
+	// without some. A child of that round or an earlier one ending later is
+	// one the parent drops, so its answer posts to the room
+	// (profileParentWaitsOn, #7904). 0 while no wait has closed, and on a
+	// worker too old to say.
+	WaitClosedRound int `json:"waitClosedRound,omitempty"`
+}
+
+// markWaitClosed records that a profile parent's executor closed its wait
+// on round (lib.ChildWait.Closed). It never moves the mark back.
+func (rec *SessionRecord) markWaitClosed(taskID string, round int) {
+	for i := range rec.Tasks {
+		if rec.Tasks[i].ID == taskID && round > rec.Tasks[i].WaitClosedRound {
+			rec.Tasks[i].WaitClosedRound = round
+		}
+	}
 }
 
 // roundOf is a round as the record holds it: 0 (unset) is round one.

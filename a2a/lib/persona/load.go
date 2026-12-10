@@ -305,7 +305,7 @@ func (l *loader) skill(rel, name string) (Skill, bool) {
 		l.add(file, "frontmatter", "%v", err)
 		return s, false
 	}
-	// The file ships verbatim, and Claude Code reads keys such as
+	// The file ships verbatim, and a harness can read keys such as
 	// allowed-tools and hooks from it: a skill could grant what the persona
 	// withholds. Only inert keys pass.
 	for _, key := range sortedKeys(meta) {
@@ -486,6 +486,53 @@ func (l *loader) validateManifest(m *Manifest, mcp MCP) {
 		if !harnessRE.MatchString(h) {
 			l.add(ManifestFile, "harness."+h, "is not a harness name")
 		}
+	}
+	if m.Answer != nil {
+		l.validateAnswer(*m.Answer)
+	}
+}
+
+// The answer contract's bounds: enough for a persona's verdict lines, few
+// and short enough that each is a line a person wrote, not a pattern.
+const (
+	maxAnswerOpenings     = 8
+	maxAnswerOpeningBytes = 80
+)
+
+// validateAnswer checks an answer contract. Each opening is compared as the
+// worker compares it (OpensAsDeclared), so one it could never match is
+// refused here rather than refusing every answer at run time: empty, with
+// surrounding space, an invisible character anywhere or a line break, holding
+// emphasis, or starting with a quote mark.
+func (l *loader) validateAnswer(a Answer) {
+	switch {
+	case len(a.OpensWith) == 0:
+		l.add(ManifestFile, "answer.opensWith", "is required in answer and needs at least one opening")
+	case len(a.OpensWith) > maxAnswerOpenings:
+		l.add(ManifestFile, "answer.opensWith", "has %d openings; the limit is %d", len(a.OpensWith), maxAnswerOpenings)
+	}
+	seen := map[string]bool{}
+	for i, o := range a.OpensWith {
+		field := fmt.Sprintf("answer.opensWith[%d]", i)
+		switch {
+		case o == "":
+			l.add(ManifestFile, field, "is empty")
+		case len(o) > maxAnswerOpeningBytes:
+			l.add(ManifestFile, field, "is %d bytes; the limit is %d", len(o), maxAnswerOpeningBytes)
+		case strings.ContainsAny(o, "\r\n"):
+			l.add(ManifestFile, field, "%q holds a line break; an opening is the start of one line", o)
+		case strings.TrimSpace(o) != o:
+			l.add(ManifestFile, field, "%q starts or ends with space, which the worker trims from the answer's line", o)
+		case strings.ContainsAny(o, answerInvisibles):
+			l.add(ManifestFile, field, "%q holds an invisible character (a byte-order mark or zero-width character), which an answer the model writes won't carry where the opening does", o)
+		case strings.ContainsAny(o, "*_"):
+			l.add(ManifestFile, field, "%q holds '*' or '_', which the worker drops from the answer's line", o)
+		case strings.ContainsAny(o[:1], AnswerOpeningMarks) || strings.HasPrefix(o, "\u201c"):
+			l.add(ManifestFile, field, "%q starts with a mark the worker drops from the answer's line (%s)", o, AnswerOpeningMarks)
+		case seen[o]:
+			l.add(ManifestFile, field, "%q repeats", o)
+		}
+		seen[o] = true
 	}
 }
 

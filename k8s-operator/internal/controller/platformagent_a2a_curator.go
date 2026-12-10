@@ -210,8 +210,8 @@ func buildA2ACuratorDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deplo
 					DNSConfig:                    brokerCallerPodDNSConfig(),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
-						RunAsUser:      ptr.To(a2aConsoleRunAsUser),
-						FSGroup:        ptr.To(a2aConsoleFSGroup),
+						RunAsUser:      ptr.To(a2aToolsRunAsUser),
+						FSGroup:        ptr.To(a2aToolsFSGroup),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Volumes: []corev1.Volume{

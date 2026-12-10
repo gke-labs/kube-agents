@@ -11,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/nats-io/nuid"
 )
 
 // Protocol is the wire protocol this library speaks.
@@ -233,7 +231,7 @@ func (e *Envelope) ValidateEmit() error {
 func newEnvelope(kind Kind, from Party, taskID, contextID, correlationID string, payload json.RawMessage, opts []EnvelopeOption) (*Envelope, error) {
 	env := &Envelope{
 		Protocol:      Protocol,
-		EnvelopeID:    "env-" + nuid.Next(),
+		EnvelopeID:    "env-" + randomHex(idBytes),
 		CorrelationID: correlationID,
 		TaskID:        taskID,
 		ContextID:     contextID,
