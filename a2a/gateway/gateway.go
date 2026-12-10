@@ -4020,6 +4020,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// into its grant and onto its submission's authority block, which the
 	// verifier holds equal both ways. Whatever block the caller handed in
 	// is overwritten, so none is ever carried from another task.
+	// A script child's script (#8282) goes the same way, from the route
+	// alone: the block gets the value the grant is minted with, and a block
+	// handed in with another (a batch's shared one) is overwritten per task.
+	ts.Authority.ChildScript = routeChildScript(ts.Route)
 	claims := g.runClaimsFor(ts)
 	ts.Authority.RunClaims = authorityRunClaims(claims)
 	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)

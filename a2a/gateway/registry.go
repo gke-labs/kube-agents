@@ -446,6 +446,14 @@ type TaskRef struct {
 	// other task.
 	TriggerStream string `json:"triggerStream,omitempty"`
 	TriggerOrigin string `json:"triggerOrigin,omitempty"`
+	// TriggerScript is a script run's script (#8282): the Script of the
+	// trigger its grant binds, recorded at submit (publishTriggerRun). It is
+	// what makes the task a script run, the one parent whose delegation may
+	// ask for a script child (delegateEntryCheck) and whose delegate targets
+	// list scripts (profileDelegateTargets). Empty on every other task, and
+	// on a run recorded by a gateway from before the field, which then asks
+	// for no script child.
+	TriggerScript string `json:"triggerScript,omitempty"`
 	// SubmissionKey is the door's hash of the caller, the messageId and the
 	// text of the turn that started this task (InboundMessage.SubmissionKey),
 	// on a chain's root only. A repeat of it on the conversation is answered with
