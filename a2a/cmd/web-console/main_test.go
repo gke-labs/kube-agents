@@ -1497,6 +1497,12 @@ const cases = {
   boldOnly: "**bold** text",
   quoteInUrl: "[x](https://example.com/a\"onmouseover=\"y)",
   pillsAround: "@alice see [docs](https://example.com/@bob/$gke-cost-analysis) and $gke-cost-analysis",
+  starsInUrl: "**a [b](https://example.com/**y)**",
+  starsInLabel: "**a [b**](https://example.com/c)**",
+  codeInUrl: "[a](https://example.com/` + "`q`" + `)",
+  codeInLabel: "[` + "`x`" + `](https://example.com/x)",
+  pillInLabel: "[ask $gke-cost-analysis](https://example.com/x)",
+  forgedPlaceholder: "\u00000\u0000 and \u00010\u0001 and ` + "`c`" + ` and [d](https://example.com/d)",
 };
 const out = {};
 for (const [k, v] of Object.entries(cases)) out[k] = renderInline(v);
@@ -1509,13 +1515,18 @@ console.log(JSON.stringify(out));`
 		return `<a href="` + href + `" target="_blank" rel="noopener noreferrer">` + label + `</a>`
 	}
 	for name, want := range map[string][]string{
-		"boldLink":    {"<strong>No pods in <code>kube-system</code> on " + anchor("https://console.cloud.google.com/k/seeded-a?project=p&amp;x=1", "seeded-a") + " restarted.</strong>"},
-		"plainLink":   {"see " + anchor("https://example.com/a", "seeded-a") + " now"},
-		"italicLink":  {"*" + anchor("https://example.com/a", "seeded-a") + "*"},
-		"linkInCode":  {"run <code>[a](https://example.com/a)</code> as text"},
-		"codeInBold":  {"<strong>use <code>kubectl get pods</code> first</strong>"},
-		"boldOnly":    {"<strong>bold</strong> text"},
-		"pillsAround": {`<span class="mention-pill">@alice</span>`, anchor("https://example.com/@bob/$gke-cost-analysis", "docs"), `data-skill="gke-cost-analysis"`},
+		"boldLink":          {"<strong>No pods in <code>kube-system</code> on " + anchor("https://console.cloud.google.com/k/seeded-a?project=p&amp;x=1", "seeded-a") + " restarted.</strong>"},
+		"plainLink":         {"see " + anchor("https://example.com/a", "seeded-a") + " now"},
+		"italicLink":        {"*" + anchor("https://example.com/a", "seeded-a") + "*"},
+		"linkInCode":        {"run <code>[a](https://example.com/a)</code> as text"},
+		"codeInBold":        {"<strong>use <code>kubectl get pods</code> first</strong>"},
+		"boldOnly":          {"<strong>bold</strong> text"},
+		"pillsAround":       {`<span class="mention-pill">@alice</span>`, anchor("https://example.com/@bob/$gke-cost-analysis", "docs"), `data-skill="gke-cost-analysis"`},
+		"starsInUrl":        {"<strong>a " + anchor("https://example.com/**y", "b") + "</strong>"},
+		"starsInLabel":      {"<strong>a " + anchor("https://example.com/c", "b**") + "</strong>"},
+		"codeInLabel":       {anchor("https://example.com/x", "<code>x</code>")},
+		"pillInLabel":       {anchor("https://example.com/x", "ask $gke-cost-analysis")},
+		"forgedPlaceholder": {"<p>0 and 0 and <code>c</code> and " + anchor("https://example.com/d", "d") + "</p>"},
 	} {
 		for _, w := range want {
 			if !strings.Contains(got[name], w) {
@@ -1528,6 +1539,9 @@ console.log(JSON.stringify(out));`
 	}
 	if strings.Contains(got["quoteInUrl"], `onmouseover="`) {
 		t.Errorf("a quote in a link's URL left the href: %s", got["quoteInUrl"])
+	}
+	if strings.Contains(got["codeInUrl"], "<a ") {
+		t.Errorf("a link whose URL holds a code span became an anchor: %s", got["codeInUrl"])
 	}
 	if strings.Count(got["pillsAround"], "skill-pill") != 1 {
 		t.Errorf("a $name inside a link's URL became a skill pill: %s", got["pillsAround"])

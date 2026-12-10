@@ -4791,17 +4791,25 @@
       // backticks stays literal, and put back last. A markdown link becomes an
       // anchor only for an http(s) URL, so a javascript: or data: target stays
       // text; the label and URL are already escaped, so a quote cannot leave
-      // the href. A link inside bold is bold (#8867).
+      // the href. Each anchor is set aside too, so a link inside bold is bold
+      // (#8867) while a ** or a pill rule cannot reach into its URL or label.
+      // The two placeholder characters are dropped from the input first.
       function renderInline(text) {
-        let html = escapeHtml(text);
+        let html = escapeHtml(String(text).replace(/[\u0000\u0001]/g, ""));
         const codeSpans = [];
         html = html.replace(/`([^`\n]+)`/g, (m0, code) => {
           codeSpans.push(code);
           return `\u0000${codeSpans.length - 1}\u0000`;
         });
+        const anchors = [];
         html = html.replace(
-          /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g,
-          '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
+          /\[([^\]\n]+)\]\((https?:\/\/[^\s)\u0000]+)\)/g,
+          (m0, label, href) => {
+            anchors.push(
+              `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`,
+            );
+            return `\u0001${anchors.length - 1}\u0001`;
+          },
         );
         html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
         html = html.replace(
@@ -4818,9 +4826,10 @@
               ? `${pre}<button type="button" class="skill-pill cat-${escapeHtml(skillInfo(name).cat)}" data-skill="${escapeHtml(name)}">&#9889; ${escapeHtml(name)}</button>`
               : m0,
         );
+        html = html.replace(/\u0001(\d+)\u0001/g, (m0, i) => anchors[Number(i)]);
         html = html.replace(
           /\u0000(\d+)\u0000/g,
-          (m0, i) => (i < codeSpans.length ? `<code>${codeSpans[Number(i)]}</code>` : m0),
+          (m0, i) => `<code>${codeSpans[Number(i)]}</code>`,
         );
         return html
           .split(/\n{2,}/)
