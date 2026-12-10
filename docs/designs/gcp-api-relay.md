@@ -145,7 +145,10 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    type, is a 502 `UPSTREAM_UNEXPECTED` rather than relayed, for a 2xx and for an error
    status of the upstream. The body
    then goes through `redact_reply_body`, as an MCP relay reply does, and a body that the
-   function cannot process is a 502 `UPSTREAM_UNEXPECTED` rather than relayed. What the
+   function cannot process is a 502 `UPSTREAM_UNEXPECTED` rather than relayed. With
+   the body that it relays the broker sends such a caller its own
+   `Content-Type: application/json` in the place of the upstream's value, and an answer with
+   no body goes to such a caller with no `Content-Type`. What the
    broker answers on its own account, each with a `code` the caller can branch on:
 
    | Condition                                                                         | Status | `code`                         |
