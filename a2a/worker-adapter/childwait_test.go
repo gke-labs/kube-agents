@@ -204,12 +204,45 @@ func waitWorkingNote(t *testing.T, url, addressee, taskID, want string) {
 				t.Fatalf("a final status (%s) went out while the task waited on its children", s.Status.State)
 			}
 			if s.Status.State == lib.StateWorking && s.Status.Message != nil && joinParts(s.Status.Message.Parts) == want {
+				// The note carries the childWait part beside its text, so a
+				// gateway that knows it doesn't post it: the delegated child's
+				// line shows the wait (#7904).
+				if w, ok := lib.ChildWaitOf(s.Status.Message.Parts); !ok || w.Outstanding < 1 {
+					t.Fatalf("the working note %q carries no childWait part", want)
+				}
 				return
 			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("no working note %q", want)
+}
+
+// waitClosedParts is every closed childWait part on the task's statuses, in
+// order. Each must ride a working status with no text, so a gateway that
+// doesn't know the part has nothing to post.
+func waitClosedParts(t *testing.T, url, addressee, taskID string) []lib.ChildWait {
+	t.Helper()
+	var out []lib.ChildWait
+	for _, env := range replayEvents(t, url, addressee, taskID) {
+		if env.Kind != lib.KindStatusUpdate {
+			continue
+		}
+		s := statusOf(t, env)
+		if s.Status.Message == nil {
+			continue
+		}
+		w, ok := lib.ChildWaitOf(s.Status.Message.Parts)
+		if !ok || !w.Closed {
+			continue
+		}
+		if s.Final || s.Status.State != lib.StateWorking || joinParts(s.Status.Message.Parts) != "" {
+			t.Errorf("the wait-closed part rode a %s status (final %v) with text %q, want working with none",
+				s.Status.State, s.Final, joinParts(s.Status.Message.Parts))
+		}
+		out = append(out, w)
+	}
+	return out
 }
 
 // finalStatuses is every final status on the task, in order.
@@ -306,6 +339,10 @@ func TestAProfileTaskThatDelegatesStaysOpenAndGetsItsResultAsOneTurn(t *testing.
 	if f := finalStatuses(t, url, addressee, taskID); len(f) != 1 || f[0].Status.State != lib.StateCompleted {
 		t.Errorf("finals = %+v, want one completed", f)
 	}
+	// The delivery closed the wait, and the gateway was told (#7904).
+	if w := waitClosedParts(t, url, addressee, taskID); len(w) != 1 || w[0].Round != 0 {
+		t.Errorf("wait-closed parts = %+v, want one for round one", w)
+	}
 }
 
 // A batch's ends are deduped on entry: a repeated end is not counted, so
@@ -387,6 +424,11 @@ func TestARefusalEndsTheWholeWait(t *testing.T) {
 	got := p.delivery(t)
 	if !strings.Contains(got, childRefusalHeader+"\n> ⚠️ delegation refused: auditor-refused isn't set up to hand tasks on") || strings.Contains(got, "No report arrived") {
 		t.Errorf("the delivery for a refusal:\n%s", got)
+	}
+	// A refused request minted no child, so its wait closes without telling
+	// the gateway: there is no child answer to post (#7904).
+	if w := waitClosedParts(t, url, addressee, taskID); len(w) != 0 {
+		t.Errorf("wait-closed parts = %+v, want none for a refusal", w)
 	}
 }
 
@@ -476,6 +518,11 @@ func TestTheDeadlineReserveDeliversWhatArrivedAndNamesTheRest(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("the reserve's delivery lacks %q:\n%s", want, got)
 		}
+	}
+	// The reserve closed the wait with entry 2 still out, and the gateway
+	// was told, so entry 2's late answer posts to the room (#7904).
+	if w := waitClosedParts(t, url, addressee, taskID); len(w) != 1 || w[0].Round != 0 {
+		t.Errorf("wait-closed parts = %+v, want one for round one", w)
 	}
 }
 

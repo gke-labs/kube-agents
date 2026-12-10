@@ -305,7 +305,7 @@ func (l *loader) skill(rel, name string) (Skill, bool) {
 		l.add(file, "frontmatter", "%v", err)
 		return s, false
 	}
-	// The file ships verbatim, and Claude Code reads keys such as
+	// The file ships verbatim, and a harness can read keys such as
 	// allowed-tools and hooks from it: a skill could grant what the persona
 	// withholds. Only inert keys pass.
 	for _, key := range sortedKeys(meta) {

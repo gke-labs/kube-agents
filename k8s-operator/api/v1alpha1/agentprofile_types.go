@@ -225,9 +225,12 @@ type AgentProfileSpec struct {
 	// and resources, with these limits: allowedTiers may not list the tier
 	// name unattended (a Tier resource of the unattended mode with another
 	// name is not refused here), and parameters must declare namespace as
-	// required and may not declare project, location or cluster. No
-	// component reads the mark yet: a task of such a profile takes no
-	// target. Absent, none of this applies.
+	// required and may not declare project, location or cluster. The
+	// operator reads the mark for one thing: the worker of the profile's
+	// warm pool ends after each task that reached its start, and the
+	// kubelet starts its container again. No other component reads the
+	// mark yet: a task of such a profile takes no target. Absent, none of
+	// this applies.
 	// +kubebuilder:validation:Enum=namespace
 	// +optional
 	TargetShape string `json:"targetShape,omitempty"`

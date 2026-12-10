@@ -1054,7 +1054,13 @@ Consequences:
   or a JWT whose first part ends in `-`, `_` or `.`, when the next line holds
   only the rest, up to its end or closing brackets that a `:` or `=` doesn't
   follow, and the two parts joined are the token's shape, from where the
-  token starts (a prefix glued to it by a joiner stays). The output cap is applied while the command runs,
+  token starts (a prefix glued to it by a joiner stays). A token wrapped
+  across more lines goes on while each line ends in a joiner and the next
+  holds only one run by the same rule, with no cap on the lines; a lone word
+  ending in a joiner after a wrapped token goes with it, and so does the lone
+  run on the line after that, failing closed. Whether it is a token is read
+  from its first two lines, so one wrapped so narrowly that they fall short
+  of its shape isn't taken. The output cap is applied while the command runs,
   so the bytes past a cut are never held; the redaction is carried across the
   cut instead: the characters just before it also get the shapes' leading
   literals matched, with their leading boundary and at least four characters
@@ -1076,10 +1082,9 @@ Consequences:
   split over lines, the shared module's wrapped-token pass runs
   (`AuditRedactor._redact_wrapped_tokens`, applied by
   `deploy/docker/patches/credential_redaction.py` whenever Hermes masks). So a
-  token wrapped once past a line break goes whole there too; one wrapped
-  across three or more lines can still keep its last line (#8321). On a line
-  where a `ya29.` token runs straight into `=` or `:`, Hermes's assignment
-  pass runs before its masking too, so the token's mask can't take the
+  token wrapped past line breaks goes whole there too, across any number of
+  lines. On a line where a `ya29.` token runs straight into `=` or `:`,
+  Hermes's assignment pass runs before its masking too, so the token's mask can't take the
   credential key and leave its value (#8561). There each glued token is
   first masked up to its key with Hermes's own token mask, and the pass runs
   on the text from each key on, so the value is masked whatever the token's
@@ -1244,7 +1249,9 @@ unchanged under a response cap and a deadline (a route with a projection, the GK
 cluster list and get, returns its 2xx body cut down to the fields it names). One read is a
 `POST`, Logging `entries:list`: its JSON body is read under a size cap, held to the
 table's body check (one `projects/<project>`, no other resource), and forwarded as the
-runtime's own serialisation. The shell role alone may call it;
+runtime's own serialisation. Two BigQuery entries are not forwarded: on an install that
+sets `billingExport` the runtime builds and runs a named query over the billing export
+itself ([`designs/billing-export-queries.md`](designs/billing-export-queries.md)). The shell role alone may call the relay;
 token-issuing hosts are refused before the table, redirects are not followed, and
 a refusal is a 403 naming a `gcp.api.*` rule. Widening the table is a pull request.
 [`designs/gcp-api-relay.md`](designs/gcp-api-relay.md) is canonical.

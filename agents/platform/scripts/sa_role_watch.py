@@ -100,6 +100,14 @@ READ_ONLY_ROLES = (
     "roles/serviceusage.serviceUsageConsumer",
 )
 
+# The billing export queries' job role (terraform/modules/kube-agents-iam,
+# billing_export.tf): bigquery.jobs.create alone, under a fixed id owned by the
+# job project or by the organisation. Expected, and so not reported, on the job
+# project of an install whose PlatformAgent sets spec.integration.billingExport,
+# and nowhere else. The match is on the name: what the role contains is not read.
+BILLING_JOBS_ROLE_ID = "kubeAgentsBillingExportJobs"
+BILLING_JOBS_ORGANISATION_ROLE = re.compile(rf"^organizations/[0-9]+/roles/{BILLING_JOBS_ROLE_ID}\Z")
+
 PROFILES_DIR = "profiles"
 PLATFORM_PROFILE = "platform"
 CRON_DIR = "cron"
@@ -274,6 +282,28 @@ def read_identities(ns: str) -> tuple[dict[str, list[str]], str, str | None]:
     return identities, f"{ns}/{account}", annotated
 
 
+def read_billing_job_project(ns: str) -> str | None:
+    """The job project of the install's billing setting, or None when it sets none."""
+    listed = read_json(
+        ["kubectl", "get", PLATFORM_AGENT_RESOURCE, "-n", ns, "-o", "json"], timeout=KUBECTL_TIMEOUT_SECONDS
+    )
+    items = (listed or {}).get("items") or []
+    if not items:
+        return None
+    integration = (items[0].get("spec") or {}).get("integration") or {}
+    job_project = (integration.get("billingExport") or {}).get("jobProject")
+    return job_project if isinstance(job_project, str) and job_project else None
+
+
+def billing_jobs_role_expected(role: str, project: str, job_project: str | None) -> bool:
+    """Whether `role`, bound on `project`, is the billing setting's job role where it belongs."""
+    if not job_project or project != job_project:
+        return False
+    return role == f"projects/{job_project}/roles/{BILLING_JOBS_ROLE_ID}" or bool(
+        BILLING_JOBS_ORGANISATION_ROLE.match(role)
+    )
+
+
 def projects_to_check(management: str) -> tuple[list[str], str | None, bool]:
     """The management project and the declared scope's projects, and a note
     naming what the scope leaves unchecked (the management project is always
@@ -317,7 +347,9 @@ def projects_to_check(management: str) -> tuple[list[str], str | None, bool]:
     return list(dict.fromkeys(checked)), "; ".join(notes) or None, complete
 
 
-def roles_beyond_read_only(policy: dict, emails: set[str]) -> dict[str, set[str]]:
+def roles_beyond_read_only(
+    policy: dict, emails: set[str], *, project: str = "", billing_job_project: str | None = None
+) -> dict[str, set[str]]:
     """Per account, each role bound to it that the read-only set lacks. A
     conditional binding is marked as one, since the grant then holds only
     where the condition does; its title is free text whoever sets the policy
@@ -331,6 +363,13 @@ def roles_beyond_read_only(policy: dict, emails: set[str]) -> dict[str, set[str]
         role = binding.get("role") or ""
         if not role or role in allowed:
             continue
+        # A conditional or public binding of the job role is still reported.
+        if (
+            not binding.get("condition")
+            and billing_jobs_role_expected(role, project, billing_job_project)
+            and not any(str(member).lower() in PUBLIC_MEMBERS for member in binding.get("members") or [])
+        ):
+            continue
         label = f"{role}{CONDITIONAL_SUFFIX}" if binding.get("condition") else role
         for member in binding.get("members") or []:
             if str(member).lower() in PUBLIC_MEMBERS:
@@ -343,11 +382,11 @@ def roles_beyond_read_only(policy: dict, emails: set[str]) -> dict[str, set[str]
     return found
 
 
-def read_project(project: str, emails: set[str]) -> dict[str, set[str]]:
+def read_project(project: str, emails: set[str], billing_job_project: str | None = None) -> dict[str, set[str]]:
     policy = read_json(
         ["gcloud", "projects", "get-iam-policy", project, "--format=json"], timeout=POLICY_TIMEOUT_SECONDS
     )
-    return roles_beyond_read_only(policy, emails)
+    return roles_beyond_read_only(policy, emails, project=project, billing_job_project=billing_job_project)
 
 
 # --------------------------------------------------------------------------
@@ -427,13 +466,16 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
         if not management:
             raise RuntimeError(f"no GCP project: set {PROJECT_ENVS[0]} or configure gcloud in the sandbox")
         identities, account, annotated = read_identities(namespace())
+        billing_job_project = read_billing_job_project(namespace())
         projects, scope_note, scope_complete = projects_to_check(management)
     except Exception as exc:  # noqa: BLE001 - a failed check is reported once, not raised every tick
         return check_failed(exc)
 
     emails = set(identities)
     with ThreadPoolExecutor(max_workers=POLICY_WORKERS) as pool:
-        futures = {project: pool.submit(read_project, project, emails) for project in projects}
+        futures = {
+            project: pool.submit(read_project, project, emails, billing_job_project) for project in projects
+        }
     # With the sandbox gone no project can be read, and one cause is one line,
     # not one per project (stall_watch.py's READ_FAILURES makes the same call).
     for future in futures.values():
@@ -475,6 +517,9 @@ def tick(state_path: Path, *, dry_run: bool) -> list[str]:
             now_held = sorted(found.get(email, ()))
             before = set(held.get(key) or ())
             added, gone = set(now_held) - before, before - set(now_held)
+            # A role that left the ledger because the billing setting now
+            # expects it is still held: it goes without a "no longer holds".
+            gone = {role for role in gone if not billing_jobs_role_expected(role, project, billing_job_project)}
             via = " and ".join(identities[email])
             if added:
                 lines.append(

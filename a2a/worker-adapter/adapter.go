@@ -1599,6 +1599,15 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			reserve.Stop()
 			reserveC = nil
 		}
+		// From here a child's result is dropped (no open wait), so the
+		// gateway is told: it posts a later child's answer to the room
+		// instead of leaving it to this task (#7904). A refused request
+		// minted no child, so there is nothing to post; and a busy refusal
+		// gives its round back, which the next request reuses, so closing
+		// that round would post the retried round's answers too.
+		if wait.refusal == nil {
+			a.publishWaitClosed(wait.round)
+		}
 		log.Info("delegated tasks' wait settled", "task", a.taskID, "why", why,
 			"results", len(wait.got), "asked", len(wait.asked), "refused", wait.refusal != nil)
 		// A steer already taken for the next process (respawn mode) runs
@@ -1819,7 +1828,7 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 								"task", a.taskID, "outstanding", wait.outstanding())
 							// Not after a stop: the task isn't waiting any more.
 							if !canceled && !deadlineHit {
-								a.publishWorkingNote(waitingText(wait.outstanding()))
+								a.publishWaitingNote(wait.outstanding())
 							}
 							continue
 						} else if pendingTurns <= 0 && heldWhy != "" && !canceled && !deadlineHit {
@@ -2583,15 +2592,44 @@ func (a *adapter) publishSteerRefusal(steer, reason string) {
 	a.log.Info("steer refusal published", "task", a.taskID)
 }
 
-// publishWorkingNote publishes text as a non-final working status-update,
-// best-effort like publishSteerRefusal: a dispatched task's word, mid-wait,
-// of what it is waiting on.
-func (a *adapter) publishWorkingNote(text string) {
+// publishWaitingNote publishes the waiting note for n delegated tasks still
+// out, with the childWait part beside its text, so a gateway that knows the
+// part doesn't post it: the delegated child's line shows the wait (#7904).
+func (a *adapter) publishWaitingNote(n int) {
 	ctx, cancel := context.WithTimeout(context.Background(), steerRefusalPublishTimeout)
 	defer cancel()
-	if err := a.publishWorking(ctx, text); err != nil {
-		a.log.Warn("working note publish failed", "task", a.taskID, "err", err)
+	parts := []lib.Part{{Kind: "text", Text: waitingText(n)}}
+	if p, err := lib.ChildWaitPart(lib.ChildWait{Outstanding: n}); err == nil {
+		parts = append(parts, p)
 	}
+	if err := a.publishWorkingParts(ctx, parts); err != nil {
+		a.log.Warn("waiting note publish failed", "task", a.taskID, "err", err)
+	}
+}
+
+// publishWaitClosed tells the gateway the task has stopped waiting on its
+// delegated tasks' round: the childWait part, closed, on a working status
+// with no text, so a gateway that doesn't know the part posts nothing.
+func (a *adapter) publishWaitClosed(round int) {
+	p, err := lib.ChildWaitPart(lib.ChildWait{Closed: true, Round: wireWaitRound(round)})
+	if err != nil {
+		a.log.Warn("wait-closed part not built", "task", a.taskID, "err", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), steerRefusalPublishTimeout)
+	defer cancel()
+	if err := a.publishWorkingParts(ctx, []lib.Part{p}); err != nil {
+		a.log.Warn("wait-closed publish failed; a later child answer is left to this task", "task", a.taskID, "err", err)
+	}
+}
+
+// wireWaitRound is a wait's round as the closed part carries it: omitted
+// for round one, as a child result's is.
+func wireWaitRound(r int) int {
+	if r <= 1 {
+		return 0
+	}
+	return r
 }
 
 // publishStatusAcked builds a non-final status-update envelope once and
@@ -2608,6 +2646,11 @@ func (a *adapter) publishStatusAcked(ctx context.Context, state lib.TaskState) e
 // publishWorking publishes one non-final status-update in state working
 // carrying text: never the thing that moves the task, and never final.
 func (a *adapter) publishWorking(ctx context.Context, text string) error {
+	return a.publishWorkingParts(ctx, []lib.Part{{Kind: "text", Text: text}})
+}
+
+// publishWorkingParts is publishWorking with the message's parts given.
+func (a *adapter) publishWorkingParts(ctx context.Context, parts []lib.Part) error {
 	update := lib.StatusUpdate{
 		TaskID:    a.taskID,
 		ContextID: a.contextID,
@@ -2616,7 +2659,7 @@ func (a *adapter) publishWorking(ctx context.Context, text string) error {
 			Message: &lib.Message{
 				Role:      "agent",
 				MessageID: "msg-" + nuid.Next(),
-				Parts:     []lib.Part{{Kind: "text", Text: text}},
+				Parts:     parts,
 			},
 		},
 		Final: false,

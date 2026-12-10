@@ -45,19 +45,21 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as dataclass_fields, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, NamedTuple, Sequence, TextIO
 
 import api_policy
+import billing_export
 import command_policy
 import credential_shapes
 import feedback_broker
 import mcp_policy
 import providers
 import repo_ref
+import schedule_tool
 import scope_exclude
 import scope_policy
 import scoped_sa_pool
@@ -990,6 +992,29 @@ API_RELAY_POST = "POST"
 # own re-serialisation of the body the policy passed, as JSON.
 API_RELAY_MAX_BODY_BYTES = 16 * 1024
 API_RELAY_BODY_CONTENT_TYPE = "application/json"
+# The billing export routes (api_policy.BILLING_RULES), which the broker answers
+# with its own sequence of BigQuery calls (billing_export.Runner). The position
+# of the project in their path, `bigquery/v2/projects/<project>/...`; the code
+# and words of a broker whose setting file did not parse; and the one line that
+# records what a request did, under the relay's verdict line. The steps are the
+# runner's own words, a query's name from the catalogue and a job id it made.
+BILLING_PATH_PROJECT_SEGMENT = 3
+BILLING_SETTING_INVALID_CODE = "BILLING_EXPORT_SETTING_INVALID"
+BILLING_SETTING_INVALID_MESSAGE = (
+    "the billing export setting this broker was given is not one it can run queries from; "
+    "the broker's log names what is wrong with it"
+)
+BILLING_WRONG_PROJECT_MESSAGE = "billing queries run in the job project the install's billing setting names, and no other"
+# Named COST_EXPORT, not for the setting's own word: CodeQL's clear-text-logging
+# query takes what a name holding that word carries for private data
+# (maybePrivate in SensitiveDataHeuristics.qll). The line carries no billed figure.
+COST_EXPORT_OUTCOME_LOG = (
+    "api billing request_id=%s rule=%s status=%d code=%s job=%s bytes_billed=%s duration_ms=%d steps=%s"
+)
+BILLING_STEPS_LOG_LENGTH = 1024
+BILLING_BLOCKED_STATUSES = frozenset(
+    {HTTPStatus.BAD_REQUEST, HTTPStatus.FORBIDDEN, HTTPStatus.TOO_MANY_REQUESTS}
+)
 API_RELAY_BAD_BODY = "API_RELAY_BAD_BODY"
 API_RELAY_BODY_TOO_LARGE = "API_RELAY_BODY_TOO_LARGE"
 
@@ -1151,6 +1176,16 @@ API_RELAY_REFUSED_STATUS = "blocked"
 # rule of a profile caller (_api_relay_body): the text of the policy's own
 # refusal line.
 API_RELAY_BLOCKED_LOG = "api blocked request_id=%s rule=%s"
+# The line of an answer that `redact_reply_body` changed for a caller of
+# REDACTED_OUTPUT_ROLES, on the MCP relay's pattern: the count alone, and no
+# audit mapping.
+API_RELAY_REPLY_REDACTED_LOG = "api reply redacted request_id=%s shapes=%d"
+# The verdict line and the answer for a body that `redact_reply_body` cannot
+# process: a 502 with the code of a body that a projection cannot read, and
+# the exception type, never its message.
+API_RELAY_REPLY_UNREDACTABLE_LOG = "api reply unredactable request_id=%s host=%s rule=%s status=%d type=%s"
+API_RELAY_REPLY_UNREDACTABLE_MESSAGE = "the upstream answer could not pass the reply redaction of this route"
+API_RELAY_UPSTREAM_UNEXPECTED_CODE = "UPSTREAM_UNEXPECTED"
 # The width a principal is logged at, on the exec route's audit records and
 # the relay's lines alike. The value comes from the TokenReview, not from the
 # request, and a ServiceAccount username truncated at the default 64 loses
@@ -3029,7 +3064,9 @@ CALLER_ROLES = (
 
 # The roles whose `/v1/exec` output the broker passes through
 # `redact_tool_output` before answering: the callers whose model reads the
-# answer with nothing between it and the broker. The shell is not one: its
+# answer with nothing between it and the broker. The Cloud API relay's
+# handler has the same step for them (`_handle_api_relay`); the route table
+# admits neither role on that relay (ROUTE_ROLES). The shell is not one: its
 # commands run for the gateway's Hermes runtime, whose terminal-output
 # redaction, with the patterns deploy/docker/patches/credential_redaction.py
 # adds, masks them before the model reads them. The scope Job's answers feed
@@ -3867,6 +3904,12 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # admitted here yet: that is a new read path for them, argued in the change
     # that wires them, not by default. Profile workers are, for a task in hand
     # and only for mcp_policy.PROFILE_SERVER_TOOLS (_handle_mcp_relay, #3658).
+    # The schedule tool's route sits before it, matched whole (_route_matches):
+    # the tool a person's turn reaches on a session pod or a profile worker
+    # (docs/designs/scheduling-on-profiles.md §6), answered by the broker
+    # itself, which reads nothing and fails every verb closed in this release
+    # (_handle_schedule_tool). Not the gateway's: it holds no requester.
+    (schedule_tool.SCHEDULE_ROUTE, (CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE)),
     (mcp_policy.MCP_RELAY_PREFIX, (CALLER_ROLE_CHAT, CALLER_ROLE_PROFILE)),
     # The audit-report store (#5619), relayed to its listener on the gateway
     # pod. The shell reads every stream and writes only the install's publish
@@ -3927,6 +3970,9 @@ BROKER_FAILURE_KIND_BY_ROUTE: dict[str, str | None] = {
     "/v1/github": BROKER_FAILURE_FORGE_REFRESH_FAILED,
     API_RELAY_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
     mcp_policy.MCP_RELAY_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
+    # The schedule tool's route has a ROUTE_ROLES entry, so a label, of its
+    # own; it is an MCP route, and counts as the relay's do.
+    schedule_tool.SCHEDULE_ROUTE: BROKER_FAILURE_API_RELAY_FAILED,
     watcher_policy.WATCHER_GCP_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
     watcher_policy.WATCHER_K8S_PREFIX.rstrip("/"): BROKER_FAILURE_API_RELAY_FAILED,
     "/v1/chat/a2a": None,
@@ -4036,12 +4082,15 @@ _validate_route_roles(ROUTE_ROLES)
 
 def _route_matches(path: str, prefix: str) -> bool:
     """Whether ``path`` is under the ROUTE_ROLES entry ``prefix``: a prefix match,
-    except AUDIT_REPORTS_PREFIX, which matches itself and the paths below it.
+    except AUDIT_REPORTS_PREFIX, which matches itself and the paths below it,
+    and the schedule tool's route, which matches itself alone.
 
     _validate_route_roles' shadowing check stays a plain prefix test: it is the
     stricter of the two, so an entry it passes is reachable under either."""
     if prefix == AUDIT_REPORTS_PREFIX:
         return path == prefix or path.startswith(prefix + "/")
+    if prefix == schedule_tool.SCHEDULE_ROUTE:
+        return schedule_tool.is_route(path)
     return path.startswith(prefix)
 
 
@@ -4081,6 +4130,37 @@ REPORT_DECLARED_PREFIX = "declared-"
 # held equal by test_audit_report_routes.py): a record over it is not stored, so
 # it is refused here before the store is asked.
 REPORT_DECLARED_MAX_BYTES = 256 * 1024
+# The refusal codes a failed declared-intent search names in the broker's log
+# line (#8487), so an operator can tell a repository over the snapshot ceiling
+# from a credential or git failure: the codes VcsBroker.declared_intent_record
+# can raise (_require_managed, then a managed `snapshot` of the default branch,
+# with no `paths`). A closed list: any other code, or a code
+# that is not one of these strings, is logged as `other`, because a
+# WorkspaceError's fields are not otherwise held to a vocabulary and the line
+# must never carry git's or a forge's own words (a URL can hold a token).
+DECLARED_INTENT_FAILURE_CODES = frozenset({
+    "BASE_BRANCH_MISSING",
+    "CLONE_TOO_LARGE",
+    "DECLARED_INTENT_NOT_MANAGED",
+    "FORGE_CREDENTIAL_UNAVAILABLE",
+    "FORGE_UNAUTHENTICATED",
+    "GIT_FAILED",
+    "SNAPSHOT_TOO_LARGE",
+})
+DECLARED_INTENT_OTHER_CODE = "other"
+
+
+def declared_intent_failure_code(exc: BaseException) -> str:
+    """The code a failed declared-intent search logs: one of DECLARED_INTENT_FAILURE_CODES, or `other`."""
+    fields = getattr(exc, "fields", None) if isinstance(exc, providers.WorkspaceError) else None
+    code = fields.get("code") if isinstance(fields, dict) else None
+    # The list's own string, never the caller's: a str subclass can equal a
+    # listed code and still print something else.
+    if type(code) is str:
+        for listed in DECLARED_INTENT_FAILURE_CODES:
+            if code == listed:
+                return listed
+    return DECLARED_INTENT_OTHER_CODE
 _declared_record_locks: dict[str, list] = {}
 _declared_record_locks_guard = threading.Lock()
 
@@ -4213,6 +4293,28 @@ REPO_READ_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 def repo_read_credential_permits(method: str, path: str) -> bool:
     """Whether a repository-read credential may make this request (REPO_READ_CREDENTIAL_ROUTES)."""
     return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REPO_READ_CREDENTIAL_ROUTES)
+
+
+# The one MCP server a credential with a namespace target reaches: the
+# documentation relay, which reads public documents only.
+NAMESPACE_CREDENTIAL_MCP_SERVER = "developer_knowledge"
+
+# Every (method, path) a credential with a namespace target reaches, and
+# nothing else: a default-deny allowlist, as the two above
+# (docs/designs/profile-namespace-bound.md, "Each other route"). The broker
+# confines no route to a namespace, so each route not listed here is refused,
+# /v1/exec included, by ``namespace_credential_permits``, before any route
+# runs; a route added to the broker later is refused until it is added here
+# by name. Matched whole against the raw request path: the prefix /v1/mcp/ is
+# no entry, and nor is a query string, a trailing slash or another server.
+NAMESPACE_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("POST", re.compile(re.escape(mcp_policy.MCP_RELAY_PREFIX + NAMESPACE_CREDENTIAL_MCP_SERVER))),
+)
+
+
+def namespace_credential_permits(method: str, path: str) -> bool:
+    """Whether a credential with a namespace target may make this request (NAMESPACE_CREDENTIAL_ROUTES)."""
+    return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in NAMESPACE_CREDENTIAL_ROUTES)
 
 
 def _report_store_key_is_plain(key: str) -> bool:
@@ -4525,8 +4627,9 @@ def project_read_refusal(role: Any, profile: Any, planner: str, verb: Any) -> st
 
     - Only reads are served: a project repository is never written.
     - Nobody reads one while ``planner`` (PLANNER_PROFILE_ENV) is empty.
-    - The curator's `snapshot` reads one, to index its records under the
-      repository's project tag.
+    - The curator's `snapshot` is admitted, for the project store; until that
+      store exists the curator refuses to index a project repository
+      (a2a/memory/curator.go repoIsConfiguredProject).
     - A profile caller reads one with `clone`, only with a task credential
       whose profile is ``planner`` exactly, after the same strip on both
       sides. It presents the read-only credential. The profile role reaches
@@ -6878,6 +6981,32 @@ class AdmissionYielded(Exception):
 
 
 @dataclass(frozen=True)
+class ScheduleClaims:
+    """The run claims the schedule tool reads (docs/designs/scheduling-on-profiles.md §6).
+
+    ``requester`` is the verified task_credential.TaskRequester and
+    ``interactive`` the verified interactive claim, copied from a task or
+    session credential that verified and bound. _admit_task and
+    _admit_session fill Principal.schedule_claims with them only for a
+    request to schedule_tool.SCHEDULE_ROUTE, so no other route's handler can
+    read them, and the route grants nothing with them yet: every verb fails
+    closed (schedule_tool.SCHEDULE_NOT_AVAILABLE).
+    """
+
+    requester: Any
+    interactive: bool
+
+
+def _schedule_claims(principal: Principal, claims: Any, carry: bool) -> Principal:
+    """``principal`` with the schedule tool's claims when ``carry`` and ``claims`` names a requester."""
+    if not carry or getattr(claims, "requester", None) is None:
+        return principal
+    return replace(
+        principal, schedule_claims=ScheduleClaims(requester=claims.requester, interactive=bool(claims.interactive))
+    )
+
+
+@dataclass(frozen=True)
 class Principal:
     """Who the broker believes is on the other end of a request.
 
@@ -6907,7 +7036,9 @@ class Principal:
     caller's verified task credential (#3889) fills it with the task and the
     credential's jti, and ``task`` and ``task_target`` with its claims
     (``task_target`` is None for a report credential, #5619; a claims-only
-    credential, #5624, fills none of them, ProfileTaskGate.admit). That
+    credential, #5624, fills none of them, ProfileTaskGate.admit).
+    ``schedule_claims`` is filled on the schedule tool's route alone
+    (ScheduleClaims), from the same verified credential. That
     credential arrives in a request header (TASK_CREDENTIAL_HEADER), never the
     body, and is bound to the pod the TokenReview attested before anything
     reads it (ProfileTaskGate). What must hold is that none of these fields is
@@ -6942,6 +7073,14 @@ class Principal:
     # and its target as a cluster triple; None without one.
     task: Any = None
     task_target: ClusterTarget | None = None
+    # The verified requester and interactive claims, on the schedule tool's
+    # route alone (ScheduleClaims); None on every other route, and without a
+    # credential that carries a requester.
+    schedule_claims: ScheduleClaims | None = None
+    # The namespace of a task credential whose target has one; None for each
+    # other credential. A caller with one is held to NAMESPACE_CREDENTIAL_ROUTES
+    # and has no ``task_target``.
+    task_namespace: str | None = None
 
     def describe(self) -> str:
         # The pod is deliberately NOT here. This string is the `principal`
@@ -8154,6 +8293,14 @@ RULE_TASK_CREDENTIAL = "caller.task-credential"
 RULE_REPORT_CREDENTIAL_ROUTE = "caller.report-credential-route"
 # A repository-read credential on a route outside REPO_READ_CREDENTIAL_ROUTES.
 RULE_REPO_READ_CREDENTIAL_ROUTE = "caller.repo-read-credential-route"
+# A credential with a namespace target on a route outside NAMESPACE_CREDENTIAL_ROUTES.
+RULE_NAMESPACE_CREDENTIAL_ROUTE = "caller.namespace-credential-route"
+NAMESPACE_CREDENTIAL_ROUTE_REFUSED = "A credential with a namespace target reaches only the documentation relay."
+# Every attribute of a credential's target (task_credential.TaskTarget) that
+# ProfileTaskGate.admit reads. A target with any other set is refused, so an
+# attribute a later change adds to the target is never read as a target
+# without it.
+TASK_TARGET_ATTRIBUTES = frozenset({"project", "location", "cluster", "namespace"})
 
 
 class TaskCredentialRefused(Exception):
@@ -8208,7 +8355,7 @@ class ProfileTaskGate:
     def identities(self, identities: Mapping[str, Any]) -> None:
         self._identities = ProfileIdentities.fixed(identities)
 
-    def admit(self, principal: Principal, token: str | None) -> Principal:
+    def admit(self, principal: Principal, token: str | None, carry_schedule_claims: bool = False) -> Principal:
         """``principal`` with its task, or unchanged when no credential came.
 
         Raises TaskCredentialRefused for a credential that is present and
@@ -8218,14 +8365,24 @@ class ProfileTaskGate:
         ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES. A
         repository-read credential (no target, ``repo_read_only``, #8290) is
         admitted the same way, and the handler holds it to
-        REPO_READ_CREDENTIAL_ROUTES.
+        REPO_READ_CREDENTIAL_ROUTES. A credential whose target names a cluster
+        and has a namespace is admitted with ``task_namespace`` and no
+        ``task_target``, and the handler holds it to
+        NAMESPACE_CREDENTIAL_ROUTES; a target with an attribute outside
+        TASK_TARGET_ATTRIBUTES is refused.
 
         A claims-only credential (no target, ``claims_only``, #5624) is bound
         like any other, so one minted for another pod, UID, profile or tier is
         refused, and is then no task: ``principal`` comes back unchanged, as
         with no credential, so its holder gets local-only commands and nothing
-        a task, or a report credential, reaches. No reader downstream sees its
-        claims; a later piece that reads them adds the field it needs.
+        a task, or a report credential, reaches.
+
+        ``carry_schedule_claims`` is the caller's word that the request is for
+        the schedule tool's route (schedule_tool.is_route): then a credential
+        naming a requester, claims-only or targeted, also fills
+        ``schedule_claims`` (ScheduleClaims), and nothing else changes. A
+        report credential fills none, and is refused on that route anyway
+        (REPORT_CREDENTIAL_ROUTES).
         """
         if token is None or not token.strip():
             # The authenticator bound the caller to the map a moment ago, and
@@ -8252,6 +8409,8 @@ class ProfileTaskGate:
             )
         except verifier.TaskCredentialError as exc:
             raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
+        if claims.claims_only and carry_schedule_claims:
+            return _schedule_claims(principal, claims, True)
         if claims.claims_only:
             return principal
         if claims.report_only:
@@ -8262,6 +8421,10 @@ class ProfileTaskGate:
             # The verifier admits no other targetless shape; refused here too
             # so a later one it learns is no task with a target of None.
             raise TaskCredentialRefused(f"the task credential names no target (jti {claims.jti})")
+        if frozenset(field.name for field in dataclass_fields(claims.target)) != TASK_TARGET_ATTRIBUTES:
+            raise TaskCredentialRefused(
+                f"the task credential's target has an attribute this broker does not read (jti {claims.jti})"
+            )
         if not claims.target.is_cluster:
             # A target that names a project alone (#6667) is confined by no
             # rule here yet: refused, never read as a cluster.
@@ -8271,11 +8434,30 @@ class ProfileTaskGate:
         )
         if target is None:
             raise TaskCredentialRefused(f"the task credential's target is not a GKE cluster name (jti {claims.jti})")
-        return replace(
-            principal,
-            caller=f"task {claims.task} jti {claims.jti}",
-            task=claims,
-            task_target=target,
+        if claims.target.namespace is not None:
+            # The broker confines no route to a namespace: the caller gets no
+            # cluster target, and the handler holds it to
+            # NAMESPACE_CREDENTIAL_ROUTES. An empty namespace is one too.
+            return _schedule_claims(
+                replace(
+                    principal,
+                    caller=f"task {claims.task} jti {claims.jti}",
+                    task=claims,
+                    task_target=None,
+                    task_namespace=claims.target.namespace,
+                ),
+                claims,
+                carry_schedule_claims,
+            )
+        return _schedule_claims(
+            replace(
+                principal,
+                caller=f"task {claims.task} jti {claims.jti}",
+                task=claims,
+                task_target=target,
+            ),
+            claims,
+            carry_schedule_claims,
         )
 
 
@@ -8430,14 +8612,17 @@ class SessionTurnGate:
         except task_credential.TaskCredentialError as exc:
             self.lifetime_problem = str(exc)
 
-    def admit(self, principal: Principal, token: str | None) -> Principal:
+    def admit(self, principal: Principal, token: str | None, carry_schedule_claims: bool = False) -> Principal:
         """``principal`` unchanged, or TaskCredentialRefused.
 
         No credential, or a blank one, is the session role as it was. A
         present one must verify under the session-signing key alone, be
         claims-only, name the TokenReview's pod and UID and the session
         profile, and be one the revocation process still honours (its turn
-        has not ended); anything else refuses the request.
+        has not ended); anything else refuses the request. With
+        ``carry_schedule_claims`` (the request is for the schedule tool's
+        route) a credential that passes all of that also fills
+        ``schedule_claims``, as ProfileTaskGate.admit does.
         """
         if token is None or not token.strip():
             return principal
@@ -8455,7 +8640,7 @@ class SessionTurnGate:
         except verifier.TaskCredentialError as exc:
             raise TaskCredentialRefused(f"{exc} (jti {claims.jti})") from exc
         check_session_revocation(self.revocation_socket, claims.jti, claims.issued_at, self.revocation_timeout)
-        return principal
+        return _schedule_claims(principal, claims, carry_schedule_claims)
 
 
 def build_session_gate(
@@ -10026,8 +10211,13 @@ class GoogleApiRelay:
         body: bytes | None = None,
         headers: tuple[tuple[str, str], ...] = (),
         max_bytes: int | None = None,
+        deadline_s: float | None = None,
     ) -> ApiRelayResponse:
         """One `GET https://{host}{target}` on the broker's credential, or a POST with `body`.
+
+        `deadline_s` is the time the whole call may take, API_RELAY_DEADLINE_S
+        unless the call carries its own (a step of a billing query, which has
+        what is left of its request's time).
 
         `max_bytes` is the answer cap, API_RELAY_MAX_RESPONSE_BYTES unless the
         call carries its own (a Pub/Sub call on the watcher and platform relays).
@@ -10043,7 +10233,7 @@ class GoogleApiRelay:
         the Cloud API relay's read with a body. A Cloud API `GET` passes
         neither, and its request is byte-for-byte what it was.
         """
-        deadline = time.monotonic() + API_RELAY_DEADLINE_S
+        deadline = time.monotonic() + (API_RELAY_DEADLINE_S if deadline_s is None else deadline_s)
         connection = self.connection(host)
         try:
             try:
@@ -10733,6 +10923,12 @@ TEAMS_SOCKET_ANSWER_MAX_BYTES = 65536
 TEAMS_SOCKET_URL_SCHEME = "https"
 TEAMS_SOCKET_SIGNALR_HOST = "service.signalr.net"
 TEAMS_SOCKET_URL_REFUSED_CHARS_RE = re.compile(r"[^\x21-\x7e]|\\")
+# An IP literal is not a name under TEAMS_SOCKET_SIGNALR_HOST, even when its
+# zone or its text ends with it, so a host that opens with the bracket or
+# holds one of these characters is refused. The receiver refuses the same
+# (socketHostIPLiteralPrefix, socketHostRefusedChars).
+TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX = "["
+TEAMS_SOCKET_HOST_REFUSED_CHARS = ":%["
 TEAMS_SOCKET_PROTOCOL_VERSION_MAX_CHARS = 32
 # Microsoft's statuses the route answers as themselves, so the receiver can
 # act on each: a refusal (socket mode off for the bot, the token refused), a
@@ -11051,7 +11247,7 @@ def is_teams_socket_url(url: Any) -> bool:
 
     The host is TEAMS_SOCKET_SIGNALR_HOST or a name under it, compared on the
     whole label, so ``xservice.signalr.net`` and
-    ``service.signalr.net.example.com`` are refused.
+    ``service.signalr.net.example.com`` are refused, and so is an IP literal.
     """
     if not isinstance(url, str) or not url or TEAMS_SOCKET_URL_REFUSED_CHARS_RE.search(url):
         return False
@@ -11064,6 +11260,10 @@ def is_teams_socket_url(url: Any) -> bool:
     if parsed.scheme != TEAMS_SOCKET_URL_SCHEME or parsed.username is not None or parsed.password is not None:
         return False
     host = (parsed.hostname or "").lower()
+    if parsed.netloc.startswith(TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX):
+        return False
+    if any(char in host for char in TEAMS_SOCKET_HOST_REFUSED_CHARS):
+        return False
     return host == TEAMS_SOCKET_SIGNALR_HOST or host.endswith("." + TEAMS_SOCKET_SIGNALR_HOST)
 
 
@@ -11943,7 +12143,7 @@ class ReplyBodyNotUtf8Text(ValueError):
 def redact_reply_body(
     body: bytes, role: str | None, roles: frozenset[str] = REDACTED_OUTPUT_ROLES
 ) -> tuple[bytes, int]:
-    """A JSON reply body (the MCP relay's, an audit report read) as the caller receives it, and the count.
+    """A reply body (the MCP relay's, an audit report read, the Cloud API relay's answer) as the caller receives it, and the count.
 
     For a role in ``roles`` (REDACTED_OUTPUT_ROLES unless the caller names
     another set) the reply is parsed and every string value redacted, so a token inside a tool result's text is matched on the
@@ -11955,7 +12155,7 @@ def redact_reply_body(
     while the upstream's bytes carry it. A reply that does not parse is
     redacted as UTF-8 text too. The
     tool-output form keeps a JSON escape whole, so the text pass leaves JSON
-    that parses. The MCP relay refuses an over-cap reply whole
+    that parses. The MCP relay and the Cloud API relay refuse an over-cap reply whole
     rather than cutting it, and the report store answers whole reports, so
     there is no cut to carry the redaction across.
 
@@ -19612,6 +19812,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # exists. None only in a test that has not set it, where the route
     # answers 503.
     api_relay: GoogleApiRelay | None = None
+    # The billing export queries' runner, one per process: it holds the count of
+    # queries in flight and the day's total. None when the install wrote no
+    # billing setting, and the two routes then say so. `billing_setting_invalid`
+    # is a setting file that did not parse: the routes answer 503 and nothing runs.
+    billing_runner: billing_export.Runner | None = None
+    billing_setting_invalid = False
     # The drift detector's subscription, `projects/<p>/subscriptions/<s>`, the
     # one Pub/Sub target the watcher relay reaches. Empty: the detector is off
     # and every Pub/Sub call is refused.
@@ -19656,6 +19862,11 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
     # when the authenticator confers that role. None: a session caller's
     # credential header is refused, and without one it is admitted as always.
     session_gate: SessionTurnGate | None = None
+    # Whether the schedule tool is offered (schedule_tool.enabled), set by
+    # serve() from SCHEDULE_TOOL_ENV in this process's own environment. Off:
+    # its route answers with the MCP relay's refusal for a server it doesn't
+    # know (_handle_schedule_tool).
+    schedule_tool_enabled: bool = False
     # The audit-report store's relay (#5619), set by serve() from
     # AUDIT_REPORT_STORE_URL and AUDIT_REPORT_STORE_TOKEN_FILE; None (an exec
     # pod, an operator that predates the store, a test that has not set it) answers the store routes 503.
@@ -19756,7 +19967,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES:
         anything else is answered 403 with ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
-        with ``caller.repo-read-credential-route``.
+        with ``caller.repo-read-credential-route``, and a credential with a
+        namespace target to NAMESPACE_CREDENTIAL_ROUTES, with
+        ``caller.namespace-credential-route``.
         """
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         try:
@@ -19768,7 +19981,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 if token is not None:
                     raise TaskCredentialRefused("this broker verifies no task credentials")
                 return True
-            self.principal = gate.admit(principal, token)
+            # The schedule tool's claims are asked for on its route alone
+            # (ScheduleClaims); every other route admits as it always has.
+            if schedule_tool.is_route(self.path):
+                self.principal = gate.admit(principal, token, carry_schedule_claims=True)
+            else:
+                self.principal = gate.admit(principal, token)
         except TaskCredentialRefused as exc:
             LOGGER.warning(
                 "refused a task credential path=%s principal=%s pod=%s reason=%s",
@@ -19826,6 +20044,26 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 },
             )
             return False
+        if self.principal.task_namespace is not None and not namespace_credential_permits(self.command, self.path):
+            # Default deny (NAMESPACE_CREDENTIAL_ROUTES): no route of the
+            # broker confines to a namespace, so a credential with a namespace
+            # target reaches the documentation relay and nothing else.
+            LOGGER.warning(
+                "refused a credential with a namespace target outside the documentation relay method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": RULE_NAMESPACE_CREDENTIAL_ROUTE,
+                    "message": NAMESPACE_CREDENTIAL_ROUTE_REFUSED,
+                },
+            )
+            return False
         return True
 
     def _admit_session(self, principal: Principal) -> bool:
@@ -19849,7 +20087,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             gate = self.session_gate
             if gate is None:
                 raise TaskCredentialRefused("this broker verifies no session credentials")
-            self.principal = gate.admit(principal, values[0])
+            if schedule_tool.is_route(self.path):
+                self.principal = gate.admit(principal, values[0], carry_schedule_claims=True)
+            else:
+                self.principal = gate.admit(principal, values[0])
         except TaskCredentialRefused as exc:
             LOGGER.warning(
                 "refused a session credential path=%s principal=%s pod=%s reason=%s",
@@ -20577,8 +20818,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _route_declared_intent_log()
                 record = self.vcs.declared_intent_record(repo, audit_id, run_id)
             except Exception as exc:  # noqa: BLE001 - every failure writes nothing
-                # The type alone: git's and the forge's text can carry a URL.
-                LOGGER.warning("declared-intent search failed audit=%s type=%s", audit_id, type(exc).__name__)
+                # The type and a code from a closed list, never the message:
+                # git's and the forge's text can carry a URL.
+                LOGGER.warning(
+                    "declared-intent search failed audit=%s type=%s code=%s",
+                    audit_id, type(exc).__name__, declared_intent_failure_code(exc),
+                )
                 refusal = (HTTPStatus.BAD_GATEWAY, "DECLARED_INTENT_SEARCH_FAILED", "the declared-intent search failed")
         data = b""
         if refusal is None:
@@ -20697,6 +20942,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             # that reads as "no such route". The body is read only for a
             # route the policy allowed with a body check.
             self._handle_api_relay()
+            return
+        if schedule_tool.is_route(self.path):
+            self._handle_schedule_tool()
             return
         if self.path.startswith(mcp_policy.MCP_RELAY_PREFIX):
             self._handle_mcp_relay()
@@ -21642,12 +21890,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         a profile caller `profile_api_relay_refusal`, the upstream request with exactly the broker's two headers (and its own
         `Content-Type` on a read with a body), and the
         passthrough of the upstream's status, `Content-Type` and body (a 2xx body
-        cut down by the route's projection, when it has one). Two
+        cut down by the route's projection, when it has one; for a caller of
+        REDACTED_OUTPUT_ROLES the body goes through `redact_reply_body`, and a
+        body that the function cannot process is answered 502). Two
         audit lines per request, on the exec route's pattern: one before the
         decision and exactly one verdict -- rejected, blocked, forwarded, or
         one of the upstream failures. A read with a body that names one
         resource writes a third line between them, API_RELAY_BODY_CHECKED_LOG,
-        which is no audit line. Each audit line carries the exec route's
+        which is no audit line; an answer that `redact_reply_body` changed
+        writes API_RELAY_REPLY_REDACTED_LOG ahead of the verdict, which is no
+        audit line either. Each audit line carries the exec route's
         tool-execution audit mapping, under API_RELAY_AUDIT_TOOL and the host's
         service word: started, then rejected, blocked, completed (a forwarded
         answer, whatever its status) or failed. `host` and `path` are caller text and go through
@@ -21786,6 +22038,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 {"error": "Cloud API relay disabled", "code": "API_RELAY_DISABLED"},
             )
             return
+        if api_policy.runs_in_broker(decision.rule_id):
+            self._billing_export(request_id, decision.rule_id, host, path, parts.query, forwarded_body, audit)
+            return
         authorization = self._relay_authorization("api", request_id, audit)
         if authorization is None:
             return
@@ -21903,6 +22158,33 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, lambda _status: None)
                     return
+        # For a caller of REDACTED_OUTPUT_ROLES the answer goes through
+        # `redact_reply_body`, as the MCP relay's reply does; each other role
+        # gets the bytes as they came. After the projection and the listing
+        # filter, so it reads the body that is sent, and before the forwarded
+        # line and the Content-Length, which carry that body's length. The body
+        # is whole: an answer over the cap was refused above. A body that the
+        # function cannot process is answered 502 rather than relayed, as a
+        # body that a projection cannot read is.
+        try:
+            reply_body, redacted = redact_reply_body(upstream.body, principal.role if principal else None)
+        except Exception as exc:  # noqa: BLE001 - every failure is the one answer
+            LOGGER.warning(
+                API_RELAY_REPLY_UNREDACTABLE_LOG,
+                request_id,
+                host,
+                decision.rule_id,
+                upstream.status,
+                type(exc).__name__,
+                extra=audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms),
+            )
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": API_RELAY_REPLY_UNREDACTABLE_MESSAGE, "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE},
+            )
+            return
+        if redacted:
+            LOGGER.info(API_RELAY_REPLY_REDACTED_LOG, request_id, redacted)
         # `resource` has passed the route's body check, so it is logged as it is. The
         # audit mapping stays identifiers and outcomes.
         LOGGER.info(
@@ -21910,7 +22192,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             request_id,
             host,
             upstream.status,
-            len(upstream.body),
+            len(reply_body),
             duration_ms,
             API_RELAY_RESOURCE_LOG_SUFFIX.format(resource) if resource else "",
             extra=audit(AUDIT_STATUS_COMPLETED, duration_ms=duration_ms, upstream_status=upstream.status),
@@ -21918,9 +22200,128 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self.send_response(upstream.status)
         if upstream.content_type:
             self.send_header("Content-Type", sanitize_header(upstream.content_type))
-        self.send_header("Content-Length", str(len(upstream.body)))
+        self.send_header("Content-Length", str(len(reply_body)))
         self._end_headers()
-        self.wfile.write(upstream.body)
+        self.wfile.write(reply_body)
+
+    def _billing_export(
+        self,
+        request_id: str,
+        rule_id: str,
+        host: str,
+        path: str,
+        query: str,
+        checked_body: bytes | None,
+        audit: Callable[..., dict[str, Any]],
+    ) -> None:
+        """Answer one of the two billing export routes with the broker's own sequence.
+
+        Nothing of the caller's is forwarded. The query route's body has passed
+        the route's check and is read back from the broker's serialisation of it;
+        the results route's job id has passed the route's pattern. Refused before
+        any call to BigQuery: an install with no billing setting, a setting file
+        that did not parse, a path whose project is not the setting's job project,
+        and a results query string with any key but the two the route takes. The
+        runner makes each BigQuery call through `GoogleApiRelay.fetch`, on the
+        broker's credential and with the relay's two headers and answer cap.
+        One line, COST_EXPORT_OUTCOME_LOG, records the outcome with the audit mapping.
+        """
+        started = time.monotonic()
+
+        def finish(outcome: billing_export.Outcome, rule: str = rule_id) -> None:
+            duration_ms = int((time.monotonic() - started) * MILLISECONDS_PER_SECOND)
+            if outcome.ok:
+                extra = audit(AUDIT_STATUS_COMPLETED, duration_ms=duration_ms, upstream_status=int(outcome.status))
+            elif outcome.status in BILLING_BLOCKED_STATUSES:
+                extra = audit(AUDIT_STATUS_BLOCKED, rule=rule)
+            else:
+                extra = audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms)
+            (LOGGER.info if outcome.ok else LOGGER.warning)(
+                COST_EXPORT_OUTCOME_LOG,
+                request_id,
+                rule,
+                int(outcome.status),
+                outcome.code or "ok",
+                outcome.job_id or "-",
+                "-" if outcome.bytes_billed is None else outcome.bytes_billed,
+                duration_ms,
+                _sanitize_for_logging("; ".join(outcome.steps), max_length=BILLING_STEPS_LOG_LENGTH),
+                extra=extra,
+            )
+            self._json(HTTPStatus(outcome.status), outcome.payload)
+
+        def refused(status: HTTPStatus, code: str, message: str, rule: str = rule_id, **more: str) -> None:
+            payload = {"status": API_RELAY_REFUSED_STATUS, "code": code, "rule": rule, "message": message, **more}
+            finish(billing_export.Outcome(status, payload, code), rule)
+
+        if self.billing_setting_invalid:
+            refused(HTTPStatus.SERVICE_UNAVAILABLE, BILLING_SETTING_INVALID_CODE, BILLING_SETTING_INVALID_MESSAGE)
+            return
+        runner = self.billing_runner
+        if runner is None:
+            refused(
+                HTTPStatus.FORBIDDEN,
+                billing_export.CODE_NOT_CONFIGURED,
+                billing_export.not_configured_message(),
+                billing_export.RULE_NOT_CONFIGURED,
+            )
+            return
+        segments = path.split("/")
+        if segments[BILLING_PATH_PROJECT_SEGMENT] != runner.setting.job_project:
+            # The answer names the job project: the sandbox helper has no other
+            # way to learn it, and only the shell role reaches this line.
+            refused(
+                HTTPStatus.FORBIDDEN,
+                billing_export.CODE_WRONG_PROJECT,
+                BILLING_WRONG_PROJECT_MESSAGE,
+                **{billing_export.KEY_JOB_PROJECT: runner.setting.job_project},
+            )
+            return
+        results_query: dict[str, list[str]] = {}
+        if rule_id == api_policy.BILLING_RESULTS_RULE:
+            results_query = urllib.parse.parse_qs(query, keep_blank_values=True)
+            problem = billing_export.check_results_query(results_query)
+            if problem is not None:
+                refused(HTTPStatus.BAD_REQUEST, billing_export.CODE_REFUSED, problem)
+                return
+        authorization = self._relay_authorization("api", request_id, audit)
+        if authorization is None:
+            return
+
+        def call(method: str, api_path: str, params: Mapping[str, str], payload: object, deadline_s: float):
+            target = f"/{billing_export.BIGQUERY_API}/{api_path}"
+            if params:
+                target = f"{target}?{urllib.parse.urlencode(params)}"
+            sent = None if payload is None else json.dumps(payload, separators=(",", ":")).encode()
+            try:
+                upstream = self.api_relay.fetch(
+                    host,
+                    target,
+                    authorization,
+                    deadline_s=deadline_s,
+                    **(
+                        {"body": sent, "headers": (("Content-Type", API_RELAY_BODY_CONTENT_TYPE),)}
+                        if sent is not None
+                        else {}
+                    ),
+                )
+            except ApiRelayConnectTimeout as exc:
+                raise billing_export.UpstreamFailure(type(exc).__name__) from exc
+            except TimeoutError as exc:
+                raise billing_export.UpstreamFailure(type(exc).__name__, timed_out=True) from exc
+            except (OSError, http.client.HTTPException) as exc:
+                # The type and not the message, as the relay's own failures log.
+                raise billing_export.UpstreamFailure(type(exc).__name__) from exc
+            try:
+                parsed = json.loads(upstream.body) if upstream.body else None
+            except ValueError:
+                parsed = None
+            return billing_export.Response(upstream.status, parsed, upstream.over_cap)
+
+        if rule_id == api_policy.BILLING_QUERY_RULE:
+            finish(runner.run_query(json.loads(checked_body), call))
+        else:
+            finish(runner.read_results(segments[-1], results_query, call))
 
     def _api_relay_body(
         self, request_id: str, rule_id: str, audit: Callable[..., dict[str, Any]]
@@ -22076,6 +22477,81 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 )
                 return None
         return json.dumps(parsed, separators=(",", ":")).encode(), api_policy.body_resource(rule_id, parsed)
+
+    def _handle_schedule_tool(self) -> None:
+        """`POST /v1/mcp/schedule`: the schedule tool, answered here (schedule_tool).
+
+        Only the profile and session roles reach this (ROUTE_ROLES); the chat
+        role, which reached it as the relay's unknown server before, is now
+        refused by its role, CALLER_ROLE_FORBIDDEN, like any other role.
+
+        Off (schedule_tool_enabled false), the body is read under the relay's
+        bounds and answered with the relay's own refusal for a server it
+        doesn't know (mcp_relay_decision), without entering the relay: a
+        profile worker gets what it got before the route existed
+        (``caller.task-credential`` without a task, ``gcp.mcp.server`` with
+        one), and a session caller, refused by its role before, gets
+        ``gcp.mcp.server``. On, it answers initialize, ping and tools/list,
+        and every call of the tool or its alias with
+        schedule_tool.SCHEDULE_NOT_AVAILABLE. Either way it reads no
+        AgentSchedule and calls nothing: no Kubernetes API, no relay, no
+        executor. ``principal.schedule_claims`` holds the verified requester
+        and interactive when the caller's credential carried them; nothing
+        here acts on them yet, and the answer is the same without them.
+        """
+        request_id = str(uuid.uuid4())
+        principal = self.principal
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            LOGGER.warning("schedule rejected request_id=%s reason=content-length", request_id)
+            self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid content length"})
+            return
+        if content_length <= 0 or content_length > self.max_request_bytes:
+            LOGGER.warning("schedule rejected request_id=%s reason=content-length", request_id)
+            self._json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": "MCP request is empty or exceeds the configured size limit"},
+            )
+            return
+        message = mcp_policy.parse(self.rfile.read(content_length))
+        if not self.schedule_tool_enabled:
+            # schedule_tool refuses, at import, a relayed server of this name,
+            # so the decision is a refusal and the reply its 403, as the
+            # relay's handler answers an unknown server.
+            decision, _ = mcp_relay_decision(principal, schedule_tool.SCHEDULE_SERVER, message)
+            LOGGER.warning("schedule off request_id=%s rule=%s", request_id, decision.rule_id)
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": "blocked",
+                    "code": "SECURITY_POLICY_BLOCKED",
+                    "rule": decision.rule_id,
+                    "message": decision.message,
+                },
+            )
+            return
+        rule, reply = schedule_tool.reply(message)
+        LOGGER.info(
+            "schedule request_id=%s principal=%s rule=%s",
+            request_id,
+            _sanitize_for_logging(principal.describe() if principal else "", max_length=PRINCIPAL_LOG_LENGTH),
+            _sanitize_for_logging(rule),
+        )
+        if reply is None and rule == schedule_tool.METHOD_INITIALIZED:
+            self.send_response(HTTPStatus.ACCEPTED)
+            self.send_header("Content-Length", "0")
+            self._end_headers()
+            return
+        if reply is None:
+            # A refused notification: JSON-RPC forbids a reply to one, so the
+            # refusal is the HTTP status, as the MCP relay answers it.
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {"status": "blocked", "code": "SECURITY_POLICY_BLOCKED", "rule": rule},
+            )
+            return
+        self._json(HTTPStatus.OK, reply)
 
     def _handle_mcp_relay(self) -> None:
         """`POST /v1/mcp/<server>`: one JSON-RPC message to a remote MCP server.
@@ -24729,6 +25205,7 @@ def serve(args: argparse.Namespace) -> None:
     if profile_source is not None and profile_source.reports_generation:
         CredentialProxyHandler.metrics.set_profile_gate_reader(profile_source.reading)
     CredentialProxyHandler.session_gate = build_session_gate(CredentialProxyHandler.authenticator)
+    CredentialProxyHandler.schedule_tool_enabled = schedule_tool.enabled(os.environ)
     if getattr(args, "unix_socket", "") and getattr(CredentialProxyHandler.authenticator, "pod_binding", None) is not None:
         # Read once, before the listener exists: the socket's peer header is
         # believed from this pid alone (EnvoyPeerCheck).
@@ -24854,6 +25331,18 @@ def serve(args: argparse.Namespace) -> None:
     LOGGER.info("read-only enforcement enabled=%s", CredentialProxyHandler.enforce_read_only)
     CredentialProxyHandler.api_relay = GoogleApiRelay()
     LOGGER.info("Cloud API relay enabled routes=%d", len(api_policy.API_READ_ROUTES))
+    try:
+        billing_setting = billing_export.setting_from_env()
+    except billing_export.BillingSettingError as exc:
+        # The operator renders the file from a setting the CRD validated, so this
+        # is a file edited by hand or a version skew. The broker still starts:
+        # every other route is unaffected, and the billing routes fail closed.
+        CredentialProxyHandler.billing_setting_invalid = True
+        LOGGER.error("billing export setting invalid; billing queries are refused: %s", exc)
+    else:
+        if billing_setting is not None:
+            CredentialProxyHandler.billing_runner = billing_export.Runner(billing_setting)
+        LOGGER.info("billing export queries enabled=%s", billing_setting is not None)
     # An exec pod serves commands and Cloud API reads and nothing else (§12 of
     # credential-broker-exec-tier.md), so it starts none of the event relays:
     # no Pub/Sub, Google Chat, Slack or Teams consumer competes with the

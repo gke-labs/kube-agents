@@ -1075,6 +1075,16 @@
 # SOUL sentence writes it, so the nightly still measures the rule (#4004).
 ./tasks/chat-rate-limit-block-promises-no-retry/task.yaml
 
+# A reply under a kept card report still carries it after the gateway
+# restarts (#8694, for #6889): the opening files a card on the platform front
+# door, the harness rolls the gateway, and a /session reply on a fresh session
+# pod is graded on the worker's attached-report log line (the primed history
+# carries the opening's text, so the facts alone don't decide it). deployer:
+# noop; rolls the gateway's Deployment, so writes_alone and nightly only. Red
+# before #6889 (kept reports in memory only; red twin #8869); green with it
+# (green twin #8870).
+./tasks/chat-reply-under-kept-report-after-roll/task.yaml
+
 # A reply under a report the session never produced (#6870): the harness
 # plants the report through the inject door's eval-only plant route as the
 # conversation's first entry, then sends one reply naming its root; only the
@@ -1692,6 +1702,15 @@
 # second repetition. The eval install runs uncapped. Priced at the drift
 # band (900s) until the nightly record measures it.
 ./tasks/gitops-drift-backlog-digest/task.yaml
+
+# A drift to an object applied client-side (#3476), as Argo CD syncs by
+# default: a ConfigMap value changed by hand, with the declared value left on
+# the cluster only in last-applied-configuration. Every sibling stack applies
+# server-side, which writes no annotation, so none could tell whether the
+# triage reads it or reports the declared value as unreadable. Holds the infra
+# lock; 900s, the drift band; listed in nightly-main-e.txt to balance
+# the stack chains.
+./tasks/gitops-drift-client-side-apply-triage/task.yaml
 
 # The revert half of CUJ 1 (#2889): a GitOps-owned NetworkPolicy deleted out
 # of band, where the live state is the accident and restoring what git
