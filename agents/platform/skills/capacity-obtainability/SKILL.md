@@ -602,8 +602,9 @@ gcloud compute regions describe <dr-region> --project=<project> --format="json(q
   preemptible quota limit is configured. Also check combined regional demand
   across all production pools sharing an active metric on the primary cluster.
 - N4, C4 and the other families `regions describe` lists no metric for have a
-  limit (read as in "A. Quota Verification") and no usage. Name such a pool's
-  DR quota headroom as unmeasured rather than clearing it.
+  limit (read as in "A. Quota Verification") and no usage. The collector names
+  such a pool in the report's `notes`; report its DR quota headroom as
+  unmeasured rather than clearing it.
 - `machine-types list` checks machine family and exact shape availability
   (including fixed-GPU machine families such as `g2`, `a2`, and `a3`). Attached
   accelerators on general-purpose shapes (such as `n1-*`) are checked through

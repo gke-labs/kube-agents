@@ -288,12 +288,11 @@ const (
 	a2aGatewayImageEnvVar = "A2A_GATEWAY_IMAGE"
 	// The first-party next-stack images the operator renders — this one, the
 	// worker below, the auth callout (platformagent_a2a_callout.go), the
-	// capability verifier (platformagent_a2a_verifier.go), the console
-	// server (platformagent_a2a_console.go) and the tools image the MCP
-	// server and curator run (platformagent_a2a_mcp.go) — are release surface:
-	// .github/workflows/docker-publish-ghcr.yml builds them beside the other
-	// first-party images, images.json carries them (as a2a-gateway,
-	// a2a-worker, a2a-authcallout, a2a-verifier, a2a-console and a2a-tools), and
+	// capability verifier (platformagent_a2a_verifier.go) and the tools image
+	// the MCP server and curator run (platformagent_a2a_mcp.go) — are release
+	// surface: .github/workflows/docker-publish-ghcr.yml builds them beside
+	// the other first-party images, images.json carries them (as a2a-gateway,
+	// a2a-worker, a2a-authcallout, a2a-verifier and a2a-tools), and
 	// hack/check-image-inventory.sh holds these names to the inventory's
 	// entries (the name, and the repository as that name under the agent
 	// image's registry). Bare names, like shellSandboxRepositoryName: the
@@ -494,8 +493,7 @@ const (
 	// changes nothing, and a backend taken away (the discord-bot Secret
 	// deleted, its key removed, Chat or Slack disabled) leaves a
 	// console-only gateway rather than a crash loop. So every next install
-	// runs a gateway, and the console's chat pane and the MCP server always
-	// have one behind them.
+	// runs a gateway, and the MCP server always has one behind it.
 	a2aConsoleDoorEnvVar = "A2A_CONSOLE_DOOR"
 
 	// The one caller the door admits and the principal it stands for. The
@@ -622,11 +620,10 @@ const (
 	// port wants an int32.
 	a2aNATSClientPort = 4222
 
-	// The other two listeners, named for the same reason: each is written in
-	// the config, the container port and the Service, and the ingress fence
+	// The monitor listener, named for the same reason: it is written in the
+	// config, the container port and the Service, and the ingress fence
 	// argues about all three by number.
-	a2aNATSMonitorPort   = 8222
-	a2aNATSWebSocketPort = 9222
+	a2aNATSMonitorPort = 8222
 
 	// The cluster route listener: server to server only, on a multi-server
 	// bus (a2aNATSReplicas above 1). Written in the config's cluster block,
@@ -2947,44 +2944,6 @@ tls {
 # reads as the bus refusing a workload rather than as a size limit.
 max_control_line: 65536
 
-# Websocket listener for the console page and the read-only web user.
-#
-# TLS, from the same serving pair as the client listener (the tls block
-# above): the CONNECT frame carries a password, so the pod-network leg from
-# the console server is encrypted and verified against the bus CA. The
-# Service is ClusterIP, so nothing OUTSIDE the cluster reaches this listener.
-# An ingress NetworkPolicy fences the pod network too: 4222 from the
-# enumerated bus clients, 9222 from the console server alone, and 8222 from
-# the operator's pod alone. The console server is admitted because it is the
-# page's proxy. A browser reaches it through a kubectl port-forward and it
-# forwards the websocket here over wss, with the browser's headers intact. It
-# is not an in-cluster door for anything else. A port-forward straight to
-# 9222 still enters from the node, which NetworkPolicy does not govern, but it
-# now needs a TLS client that trusts the bus CA and names the Service as its
-# server name: a browser cannot, so the page always goes through the console.
-#
-# The origin allow-list is the console server's origin as the browser sees it
-# through the documented port-forward. The proxy forwards Origin unchanged,
-# so the list still applies. WebSockets are exempt from CORS, and for as long
-# as a port-forward runs, every page the operator's browser visits can try to
-# open a socket through it.
-#
-# allowed_origins, NOT same_origin: same_origin compares the browser's Origin
-# against the Host this listener sees, and behind the proxy that is the bus's
-# own service name, which no browser page is served from. A CLI or Node client
-# sends no Origin header at all, which both settings permit.
-#
-# Origin is browser-asserted, so this stops a browser page and nothing else.
-# The boundary is the grant lists below.
-websocket {
-  port: ` + strconv.Itoa(a2aNATSWebSocketPort) + `
-  tls {
-    cert_file: "` + a2aNATSTLSMountDir + `/` + a2aNATSTLSCertKey + `"
-    key_file: "` + a2aNATSTLSMountDir + `/` + a2aNATSTLSKeyKey + `"
-  }
-  allowed_origins: [` + a2aConsoleOriginList() + `]
-}
-
 jetstream {
   store_dir: ` + a2aNATSStoreDir + `
   # Under the 40Gi PV. Every stream's and bucket's max_bytes is reserved
@@ -3671,11 +3630,6 @@ func buildA2ANATSService(agent *agentv1alpha1.PlatformAgent) *corev1.Service {
 			Ports: []corev1.ServicePort{
 				{Name: "client", Port: a2aNATSClientPort},
 				{Name: "monitor", Port: a2aNATSMonitorPort},
-				// The console server's transport to the bus, wss under the
-				// bus CA. ClusterIP on purpose: nothing outside the cluster
-				// is meant to reach it, and a browser reaches the console
-				// server, not this port.
-				{Name: "websocket", Port: a2aNATSWebSocketPort},
 			},
 		},
 	}
@@ -3887,11 +3841,11 @@ func buildA2ASessionNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluster
 }
 
 // buildA2ANATSNetworkPolicy governs ingress to the NATS pod. Without it every
-// pod in the cluster reaches 4222/8222/9222 while the deny-by-default bus
+// pod in the cluster reaches 4222/8222 while the deny-by-default bus
 // grants do the real refusing; with it the network layer agrees with the
 // grants: 4222 from exactly the enumerated bus clients (and every pod in the
-// AgentProfile namespace, once that namespace's own fence is in place), 9222 from exactly the
-// console server, the exporter sidecar's a2aNATSMetricsPort from the
+// AgentProfile namespace, once that namespace's own fence is in place), the
+// exporter sidecar's a2aNATSMetricsPort from the
 // managed-Prometheus collector's namespace and the operator's own pod (the
 // bus-stream check), nothing else.
 //
@@ -3918,16 +3872,7 @@ func buildA2ASessionNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluster
 // operator peer (a2aOperatorNATSPeers) there is no 8222 rule, and none of
 // those reads can reach the port; for a reload, that means the operator
 // restarts the bus pod instead of confirming it.
-//
-// 9222 (ws) gets one peer, the console server. The browser reaches the console
-// server through a port-forward and the server proxies the page's websocket to
-// here, so it is the one in-cluster ws client that exists. It is admitted by
-// its own pods' app label and nothing wider. It is not an in-cluster door for
-// anything else, and a new ws client is a peer to decide on here, not a reason
-// to widen this one. A port-forward straight to 9222 still enters from the
-// node, for tooling that trusts the bus CA and names the Service as its TLS
-// server name; a browser cannot, so the page and the live web tests go
-// through the console server.
+
 func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1.NetworkPolicy {
 	tcp := corev1.ProtocolTCP
 
@@ -4042,17 +3987,6 @@ func buildA2ANATSNetworkPolicy(agent *agentv1alpha1.PlatformAgent) *networkingv1
 					profileNamespacePeer(agent),
 					// The MCP server and OKF curator, under their flags.
 				}, append(append(a2aOperatorNATSPeers(), a2aMCPNATSPeers(agent)...), a2aCuratorNATSPeers(agent)...)...),
-			}, {
-				// 9222 from the console server alone. See the doc comment
-				// for why it is the only one.
-				Ports: []networkingv1.NetworkPolicyPort{
-					{Protocol: &tcp, Port: ptr.To(intstr.FromInt32(a2aNATSWebSocketPort))},
-				},
-				From: []networkingv1.NetworkPolicyPeer{
-					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
-						"app": a2aConsoleName(agent),
-					}}},
-				},
 			}, {
 				// The exporter sidecar's port from the managed-Prometheus
 				// collector's namespace, the shape of the A2A gateway's
@@ -4941,6 +4875,10 @@ fi
 // safe (a2aProvisionCapLowerBlock, #4476). Migrating an
 // existing install is a manual `nats stream edit` — stage 1 accepts that and
 // says it here rather than implying the digest-rename re-provisions.
+//
+// This is the five-token form. reconcileA2A creates a2aProvisionJobForm with
+// the third filter a2aProfileSupervisorFormAndHold gives, so code that looks
+// up the current Job by name derives the form the same way (#8956).
 func buildA2AProvisionJob(agent *agentv1alpha1.PlatformAgent) *batchv1.Job {
 	return a2aProvisionJobForm(agent, false)
 }
@@ -5729,7 +5667,6 @@ func a2aStandingPods(agent *agentv1alpha1.PlatformAgent) int64 {
 		buildKubeProxyDeployment(agent, "", false, ""),
 		buildA2ACalloutDeployment(agent, "", 1), // the shard count changes nothing about the replicas
 		buildA2AVerifierDeployment(agent),
-		buildA2AConsoleDeployment(agent),
 		buildA2AGatewayDeployment(agent),
 	} {
 		n += int64(ptr.Deref(dep.Spec.Replicas, 1))
@@ -6508,7 +6445,6 @@ func a2aNATSContainerPorts(replicas int) []corev1.ContainerPort {
 	ports := []corev1.ContainerPort{
 		{Name: "client", ContainerPort: a2aNATSClientPort},
 		{Name: "monitor", ContainerPort: a2aNATSMonitorPort},
-		{Name: "websocket", ContainerPort: a2aNATSWebSocketPort},
 	}
 	if replicas > 1 {
 		ports = append(ports, corev1.ContainerPort{Name: "cluster", ContainerPort: a2aNATSRoutePort})
@@ -7541,7 +7477,7 @@ func a2aInjectNetworkPolicyWithOperatorPeer(agent *agentv1alpha1.PlatformAgent, 
 // does not govern the door's own caller: the eval runner reaches the Service
 // through `kubectl port-forward`, which the kubelet serves from inside the
 // pod's network namespace and is exempt from NetworkPolicy under Dataplane
-// V2 (the same path the NATS monitor and websocket ports rely on;
+// V2 (the same path the NATS monitor port relies on;
 // buildA2ANATSNetworkPolicy says so at length). What answers that caller is
 // the bearer token (ensureA2AInjectTokenSecret).
 //
@@ -8512,7 +8448,6 @@ func (r *PlatformAgentReconciler) reconcileA2ANetworkFences(ctx context.Context,
 		nats,
 		buildA2ASessionNetworkPolicy(agent, dnsClusterIPs),
 		buildA2AVerifierNetworkPolicy(agent, dnsClusterIPs),
-		buildA2AConsoleNetworkPolicy(agent),
 	}
 	// The gateway fence rides here with the others, for the reason this
 	// function exists: it is what withholds a task-submission endpoint from
@@ -8882,10 +8817,9 @@ func (r *PlatformAgentReconciler) reconcileA2AStack(ctx context.Context, agent *
 		return state, err
 	}
 
-	// The console server: the page, its credential, and its websocket proxy.
-	// After the fences, so its pod never runs unfenced, and ahead of the
-	// gateway's hold, because serving the page doesn't need the gateway.
-	if err := r.reconcileA2AConsole(ctx, agent); err != nil {
+	// The retired A2A console (#8701): an older release's server, Service
+	// and fence, removed where this PlatformAgent controls them.
+	if err := r.removeRetiredA2AConsole(ctx, agent); err != nil {
 		return state, err
 	}
 	if err := r.reconcileTeamsInbound(ctx, agent); err != nil {

@@ -433,7 +433,8 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	}()
 	// Recorded before the first turn, so a card any turn files finds it;
 	// every turn of the task is the same session and conversation. Best
-	// effort: the task runs either way, and a failure is said in the answer.
+	// effort: the task runs either way, and a failure is said in the answer
+	// of a task that filed a card.
 	routeLost := false
 	routeErr := b.recordRoute(recordCtx, sessionID, run.origin)
 	<-originDone
@@ -516,11 +517,15 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			text = restated
 		}
 		if waitKanbanInTurn {
-			text, ok = b.waitForKanbanCards(run, taskCtx, act, sessionID, taskStartUnix, turn, text)
+			var settled bool
+			text, settled, ok = b.waitForKanbanCards(run, taskCtx, act, sessionID, taskStartUnix, turn, text)
 			if !ok {
 				return
 			}
-			carriedCards = act.cardsFiled.Load()
+			// A card an earlier turn left running stays carried until a
+			// wait settles the session's cards: a wait that gave up on the
+			// board (unreadable, gone) leaves it running, as it was.
+			carriedCards = act.cardsFiled.Load() || (carriedCards && !settled)
 			if !carriedCards {
 				taskStartUnix = time.Now().Unix() - kanbanStartGraceSeconds
 			}
@@ -530,7 +535,16 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			// A canceled task whose turn finished anyway won the race:
 			// completed wins, per the payload spec's cancel mapping, as on
 			// the subprocess path.
-			if routeLost {
+			// The note speaks of work still running, so it needs a card. A
+			// chat turn never clears cardsFiled, so it holds for a card any
+			// turn of this task filed. A console or A2A door turn clears it
+			// when the turn starts and when the wait settles its cards, so
+			// here it says this turn's wait left a card running;
+			// carriedCards adds one an earlier turn left running that no
+			// wait since has settled. An untraced bridge never hears a card
+			// filed (apiTraced), so it keeps the note rather than drop it
+			// where a result is lost.
+			if routeLost && (act.cardsFiled.Load() || carriedCards || !act.traced) {
 				// Above a declared step's line, which has to stay last.
 				text = chatanswer.WithNote(text, routeLostNote)
 			}
