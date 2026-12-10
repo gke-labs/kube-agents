@@ -1,0 +1,104 @@
+"""Print the tools the platform agent's Hermes offers the model, by name only (#9065).
+
+Run inside the platform-agent container with the image's Hermes interpreter, from
+/opt/hermes, with HERMES_HOME set to the profile to read:
+
+    cd /opt/hermes && HERMES_HOME=/opt/data/profiles/platform \
+        /opt/hermes/.venv/bin/python3 - < hack/agent_tool_surface.py
+
+It asks Hermes's own functions, the ones its api_server uses to build a request
+(gateway/platforms/api_server.py: _get_platform_tools(..., "api_server"), then
+model_tools.get_tool_definitions), for the tool list of the api_server route, the
+one the inject door reaches, and of the cli route. It also reports whether the
+terminal tool's requirement check passes, and which TERMINAL_* keys are set.
+
+What it prints is a diagnostic for the deploy's artifacts, so it carries names
+only: tool names, toolset names, TERMINAL_* key names with set/unset, and the
+terminal backend's type (local, ssh, ...). No tool schema, no environment
+value, no file content. Hermes's own startup output (plugins, telemetry) is
+kept off stdout, so the last line is the report, one JSON object.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+
+ROUTES = ("api_server", "cli")
+TERMINAL_KEY_PREFIX = "TERMINAL_"
+# The terminal backend types Hermes knows (tools/terminal_tool_backends.py);
+# anything else is reported as "other", so no free-form value leaves the pod.
+BACKEND_TYPES = frozenset({"local", "docker", "singularity", "ssh", "modal", "vercel_sandbox", "daytona"})
+
+
+def tool_names(definitions: list) -> list[str]:
+    """Sorted function names of an OpenAI-shaped tool definition list."""
+    names = set()
+    for item in definitions or []:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = fn.get("name")
+        if isinstance(name, str) and name:
+            names.add(name)
+    return sorted(names)
+
+
+def env_file_keys(path: str) -> list[str]:
+    """The keys an env file assigns, without their values."""
+    keys = []
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key = line.split("=", 1)[0].strip()
+                if key.startswith("export "):
+                    key = key[len("export "):].strip()
+                keys.append(key)
+    except OSError:
+        return []
+    return keys
+
+
+def backend_type(value: object) -> str:
+    return value if isinstance(value, str) and value in BACKEND_TYPES else "other"
+
+
+def main() -> int:
+    report: dict = {"routes": {}}
+    home = os.environ.get("HERMES_HOME", "")
+    report["terminal_keys"] = {
+        "process": sorted(k for k in os.environ if k.startswith(TERMINAL_KEY_PREFIX)),
+        "home_env": sorted(k for k in env_file_keys(os.path.join(home, ".env")) if k.startswith(TERMINAL_KEY_PREFIX)) if home else [],
+    }
+    noise = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(noise):
+            from gateway.run import _load_gateway_config
+            from hermes_cli.tools_config import _get_platform_tools
+            from model_tools import get_tool_definitions
+            from tools.terminal_tool import _get_env_config, check_terminal_requirements
+
+            config = _load_gateway_config()
+            for route in ROUTES:
+                toolsets = sorted(_get_platform_tools(config, route))
+                names = tool_names(get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True))
+                report["routes"][route] = {"toolsets": toolsets, "tools": names, "terminal": "terminal" in names}
+            env_config = _get_env_config()
+            report["terminal_backend"] = backend_type(env_config.get("env_type"))
+            report["terminal_ssh_host_set"] = bool(env_config.get("ssh_host"))
+            report["terminal_ssh_user_set"] = bool(env_config.get("ssh_user"))
+            report["terminal_requirements"] = bool(check_terminal_requirements())
+    except Exception as exc:  # a diagnostic: report the failure's type, never its text
+        report["error"] = type(exc).__name__
+    print(json.dumps(report, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

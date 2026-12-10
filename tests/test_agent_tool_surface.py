@@ -1,0 +1,153 @@
+"""hack/agent_tool_surface.py and ci-deploy.sh's step 7e: the platform agent's tool list, by name only (#9065).
+
+The script runs inside the platform-agent container against the image's Hermes.
+Here Hermes is stubbed, so the tests check what the report carries (names, set or
+unset, a backend type from a fixed set) and what it must never carry (a value, a
+schema, an exception's text), and that the deploy step is advisory.
+"""
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "hack" / "agent_tool_surface.py"
+CI_DEPLOY = ROOT / "hack" / "ci-deploy.sh"
+_spec = importlib.util.spec_from_file_location("agent_tool_surface", SCRIPT)
+surface = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(surface)
+
+# Synthetic values only; none may appear in the report.
+SECRET_LIKE = "synthetic-terminal-value-0001"
+
+
+def _fn(name):
+    return {"type": "function", "function": {"name": name, "description": "d", "parameters": {"x": SECRET_LIKE}}}
+
+
+def _stub_hermes(route_tools, env_config, requirements=True, raise_in=None):
+    """sys.modules entries standing in for the four Hermes modules the script imports."""
+    mods = {}
+    run = types.ModuleType("gateway.run")
+    run._load_gateway_config = lambda: {"secret": SECRET_LIKE}
+    tools_config = types.ModuleType("hermes_cli.tools_config")
+    tools_config._get_platform_tools = lambda cfg, route: {f"set-{route}"}
+    model_tools = types.ModuleType("model_tools")
+
+    def get_tool_definitions(enabled_toolsets=None, quiet_mode=False):
+        print("noise from hermes startup " + SECRET_LIKE)  # must be kept off stdout
+        if raise_in == "definitions":
+            raise RuntimeError("boom " + SECRET_LIKE)
+        route = enabled_toolsets[0].split("-", 1)[1]
+        return [_fn(n) for n in route_tools[route]]
+
+    model_tools.get_tool_definitions = get_tool_definitions
+    terminal = types.ModuleType("tools.terminal_tool")
+    terminal._get_env_config = lambda: env_config
+    terminal.check_terminal_requirements = lambda: requirements
+    for name, mod in (("gateway", types.ModuleType("gateway")), ("gateway.run", run),
+                      ("hermes_cli", types.ModuleType("hermes_cli")), ("hermes_cli.tools_config", tools_config),
+                      ("model_tools", model_tools), ("tools", types.ModuleType("tools")),
+                      ("tools.terminal_tool", terminal)):
+        mods[name] = mod
+    return mods
+
+
+def _run(mods, env, home_env_text=None):
+    with tempfile.TemporaryDirectory() as home:
+        if home_env_text is not None:
+            pathlib.Path(home, ".env").write_text(home_env_text)
+        out = io.StringIO()
+        with mock.patch.dict(sys.modules, mods), mock.patch.dict(os.environ, {**env, "HERMES_HOME": home}, clear=True), \
+                contextlib.redirect_stdout(out):
+            rc = surface.main()
+    lines = out.getvalue().strip().splitlines()
+    return rc, lines
+
+
+class ToolNamesTest(unittest.TestCase):
+    def test_names_come_from_function_entries_and_bare_entries(self):
+        defs = [_fn("terminal"), {"name": "read_file"}, {"function": {"name": ""}}, "x", {"function": "y"}]
+        self.assertEqual(["read_file", "terminal"], surface.tool_names(defs))
+
+    def test_env_file_keys_carry_no_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d, ".env")
+            p.write_text(f"# c\nTERMINAL_ENV=ssh\nexport TERMINAL_SSH_KEY={SECRET_LIKE}\nnot a line\n\n")
+            self.assertEqual(["TERMINAL_ENV", "TERMINAL_SSH_KEY"], surface.env_file_keys(str(p)))
+        self.assertEqual([], surface.env_file_keys("/nonexistent/.env"))
+
+    def test_a_backend_type_outside_the_known_set_is_other(self):
+        self.assertEqual("ssh", surface.backend_type("ssh"))
+        self.assertEqual("other", surface.backend_type(SECRET_LIKE))
+        self.assertEqual("other", surface.backend_type(None))
+
+
+class ReportTest(unittest.TestCase):
+    ENV = {"TERMINAL_CWD": "/opt/data", "OTHER": SECRET_LIKE}
+    HOME_ENV = f"TERMINAL_ENV=ssh\nTERMINAL_SSH_HOST=h\nTERMINAL_SSH_KEY={SECRET_LIKE}\nAPI_KEY={SECRET_LIKE}\n"
+
+    def test_the_report_is_one_json_line_of_names(self):
+        mods = _stub_hermes({"api_server": ["terminal", "read_file"], "cli": ["clarify", "terminal"]},
+                            {"env_type": "ssh", "ssh_host": SECRET_LIKE, "ssh_user": "agent"})
+        rc, lines = _run(mods, self.ENV, self.HOME_ENV)
+        self.assertEqual(0, rc)
+        self.assertEqual(1, len(lines), lines)  # Hermes's own output is kept off stdout
+        report = json.loads(lines[0])
+        self.assertEqual({"toolsets": ["set-api_server"], "tools": ["read_file", "terminal"], "terminal": True},
+                         report["routes"]["api_server"])
+        self.assertTrue(report["routes"]["cli"]["terminal"])
+        self.assertEqual("ssh", report["terminal_backend"])
+        self.assertTrue(report["terminal_ssh_host_set"])
+        self.assertTrue(report["terminal_requirements"])
+        self.assertEqual(["TERMINAL_CWD"], report["terminal_keys"]["process"])
+        self.assertEqual(["TERMINAL_ENV", "TERMINAL_SSH_HOST", "TERMINAL_SSH_KEY"], report["terminal_keys"]["home_env"])
+        self.assertNotIn(SECRET_LIKE, lines[0])
+        self.assertNotIn("parameters", lines[0])
+
+    def test_a_route_without_terminal_says_so(self):
+        mods = _stub_hermes({"api_server": ["read_file"], "cli": ["terminal"]}, {"env_type": "ssh"}, requirements=False)
+        _, lines = _run(mods, self.ENV)
+        report = json.loads(lines[-1])
+        self.assertFalse(report["routes"]["api_server"]["terminal"])
+        self.assertFalse(report["terminal_requirements"])
+        self.assertFalse(report["terminal_ssh_host_set"])
+
+    def test_a_failure_reports_its_type_only(self):
+        mods = _stub_hermes({"api_server": [], "cli": []}, {}, raise_in="definitions")
+        rc, lines = _run(mods, self.ENV)
+        self.assertEqual(0, rc)
+        report = json.loads(lines[-1])
+        self.assertEqual("RuntimeError", report["error"])
+        self.assertNotIn(SECRET_LIKE, lines[-1])
+        self.assertNotIn("boom", lines[-1])
+
+
+class DeployStepTest(unittest.TestCase):
+    def setUp(self):
+        text = CI_DEPLOY.read_text()
+        start = text.index("# ─── 7e. The tools the platform agent offers the model (advisory)")
+        self.step = text[start : text.index("TOTAL_DURATION=$((SECONDS - START_TIME))", start)]
+
+    def test_the_step_is_advisory(self):
+        # Every command that can fail sits in an if, or ends in || echo, so the
+        # step never stops the deploy under set -e.
+        self.assertIn('if kubectl exec -i -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}"', self.step)
+        self.assertIn('|| echo "note: the platform agent\'s tool report did not parse', self.step)
+        self.assertNotIn("exit 1", self.step)
+
+    def test_the_step_writes_its_report_to_the_artifacts(self):
+        self.assertIn('> "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json"', self.step)
+        self.assertIn('< "${SCRIPT_DIR}/agent_tool_surface.py"', self.step)
+
+
+if __name__ == "__main__":
+    unittest.main()

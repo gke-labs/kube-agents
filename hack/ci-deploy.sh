@@ -594,6 +594,11 @@ readonly PUBSUB_RELAY_DIAG_LOG_LINES=200
 readonly SHIPPED_PLUGINS_IMAGE_DIR="/opt/defaults/plugins"
 readonly SHIPPED_PLUGINS_HOME_DIR="/opt/data/plugins"
 readonly SHIPPED_PLUGINS_CONTAINER="${PUBSUB_RELAY_GATEWAY_CONTAINER}"
+# Where step 7e runs agent_tool_surface.py: the image's Hermes checkout and
+# interpreter, and the platform profile's home (#9065).
+readonly AGENT_TOOL_SURFACE_HERMES_DIR="/opt/hermes"
+readonly AGENT_TOOL_SURFACE_PYTHON="/opt/hermes/.venv/bin/python3"
+readonly AGENT_TOOL_SURFACE_HOME="/opt/data/profiles/platform"
 readonly SHIPPED_PLUGINS_READ_ATTEMPTS=3
 readonly SHIPPED_PLUGINS_READ_INTERVAL_SECONDS=5
 # The maxSessions section 2b sizes for the rendered bridge's workers goes
@@ -3936,6 +3941,31 @@ STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Dry-running the rendered templates against this cluster's admission (advisory) ==="
 python3 "${SCRIPT_DIR}/autopilot_dry_run.py" --namespace "${NAMESPACE}" --profiles-namespace "${NAMESPACE}${PROFILES_NAMESPACE_SUFFIX}" --out "${DEPLOY_ARTIFACT_DIR}/autopilot-dry-run.json" || echo "note: the template dry-run did not complete; see above"
 echo "✓ Template dry-run finished in $((SECONDS - STEP_START))s"
+
+# ─── 7e. The tools the platform agent offers the model (advisory) ──────────────
+# A model turn's tool list is built at request time, so a tool that drops out
+# (the terminal on an eval install, #9065) shows in no log and in no check
+# above. agent_tool_surface.py asks the image's own Hermes, in the gateway's
+# platform-agent container with the platform profile, for the api_server and
+# cli routes' tool lists, the terminal requirement check, and which TERMINAL_*
+# keys are set: names only, no tool schema and no value. Advisory: it never
+# stops the deploy; the report is platform-agent-tools.json in the artifacts.
+STEP_START=$SECONDS
+echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Reading the tools the platform agent offers the model (advisory) ==="
+# shellcheck disable=SC2016 # the script is for the pod's shell, not this one
+if kubectl exec -i -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${SHIPPED_PLUGINS_CONTAINER}" -- \
+  sh -c 'cd "$1" && HERMES_HOME="$2" "$3" -' sh "${AGENT_TOOL_SURFACE_HERMES_DIR}" "${AGENT_TOOL_SURFACE_HOME}" "${AGENT_TOOL_SURFACE_PYTHON}" \
+  < "${SCRIPT_DIR}/agent_tool_surface.py" 2>/dev/null | tail -n 1 > "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json"; then
+  python3 -c 'import json, sys
+r = json.load(open(sys.argv[1]))
+routes = r.get("routes", {})
+print("Platform agent tools: " + "; ".join("%s terminal=%s (%d tools)" % (k, v.get("terminal"), len(v.get("tools", []))) for k, v in sorted(routes.items()))
+      + "; terminal requirements=%s, backend=%s" % (r.get("terminal_requirements"), r.get("terminal_backend"))
+      + ("; error=%s" % r["error"] if "error" in r else ""))' "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json" || echo "note: the platform agent's tool report did not parse; see platform-agent-tools.json"
+else
+  echo "note: the platform agent's tool list could not be read; see above"
+fi
+echo "✓ Platform agent tool read finished in $((SECONDS - STEP_START))s"
 
 TOTAL_DURATION=$((SECONDS - START_TIME))
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Deployment Ready in Namespace: ${NAMESPACE} (Total Duration: ${TOTAL_DURATION}s) ==="
