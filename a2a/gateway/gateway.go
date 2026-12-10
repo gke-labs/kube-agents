@@ -2278,7 +2278,20 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// A console client is told the task handed work to cards, as the
 		// relay tells it (relayTerminal): the fold read here carries the
 		// handoff too, so a heal-found end is not the one path without it.
-		if g.marksHandOffs(rec.Key) && handedOff(task.State, foldHandedOff(task)) {
+		// The terminal's mark, or the default, as relayTerminal draws it.
+		var terminal chatmsg.Reading
+		if task.FinalMessage != nil {
+			terminal = g.readChat(rec.Key, active.TaskID, chatmsg.Terminal, task.FinalMessage.Parts)
+		}
+		if isConsoleConversation(rec.Key) && handedOff(task.State, foldHandedOff(task)) {
+			root, _ := rec.observedAs(active.TaskID)
+			rec.markCardsPending(root)
+		}
+		// A HandOffObserver (the inject door) takes the mark for either sign
+		// of cards, the hand-off artifact or a terminal mark that leaves
+		// them running, as the relay does.
+		if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) &&
+			(cardsPending(task.State, terminal) || handedOff(task.State, foldHandedOff(task))) {
 			root, _ := rec.observedAs(active.TaskID)
 			rec.markCardsPending(root)
 		}
@@ -2288,11 +2301,6 @@ func (g *Gateway) healActiveTask(ctx context.Context, rec *SessionRecord) {
 		// observeChildEnd.
 		g.observeEnded(rec, active.TaskID, task.State, source, finalMessageText(task))
 		rec.MarkTerminalObserved(active.TaskID)
-		// The terminal's mark, or the default, as relayTerminal draws it.
-		var terminal chatmsg.Reading
-		if task.FinalMessage != nil {
-			terminal = g.readChat(rec.Key, active.TaskID, chatmsg.Terminal, task.FinalMessage.Parts)
-		}
 		g.terminalMark(rec, active.TaskID, task.State, terminal)
 		healed, healedSource, healedTask, healedTerminal = true, source, task, terminal
 	case noFirstEventPastGrace(active, isTaskNotFound(err), g.cfg.FirstEventGrace, time.Now()):
@@ -3349,13 +3357,6 @@ func (g *Gateway) observeTaskTerminal(rec *SessionRecord, taskID string, state l
 		observer.TaskTerminal(rec.Key, taskID, state, source, reason)
 	}
 	g.consoleFrame(rec, taskID, state, source, reason)
-}
-
-// marksHandOffs is whether a chain's hand-off to cards is marked on its root
-// (markCardsPending) for conversation: a console conversation's, read by its
-// terminal frame, or one whose backend is a HandOffObserver that takes it.
-func (g *Gateway) marksHandOffs(conversation string) bool {
-	return isConsoleConversation(conversation) || g.observesHandOffs(conversation)
 }
 
 // observesHandOffs is whether conversation's backend is a HandOffObserver
