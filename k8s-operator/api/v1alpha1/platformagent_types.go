@@ -118,7 +118,7 @@ type PlatformAgentSpec struct {
 }
 
 // ProjectPlannerSpec names the install's project planner profile. The operator
-// renders the name into the credential broker and the A2A gateway. Only a
+// renders the name into the credential broker. Only a
 // profile task whose verified credential names this profile, compared exactly,
 // reads a project repository; with no name, nobody does, the curator included.
 type ProjectPlannerSpec struct {

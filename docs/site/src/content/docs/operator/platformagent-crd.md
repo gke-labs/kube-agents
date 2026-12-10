@@ -1737,7 +1737,7 @@ The same holds for any host a client checks against that host's own CA. `kubectl
 
 ## `spec.projectPlanner`
 
-- `profile` — the AgentProfile that plans a project: the only profile the credential broker lets clone or snapshot a repository in `project_repos` ([What the operator writes](#specintegrationrepositories)). A DNS label of up to 63 characters. The operator renders it into the broker as `CREDENTIAL_PROXY_PLANNER_PROFILE`, which `spec.deployment.env` can't set.
+- `profile` — the AgentProfile that plans a project: the only profile the credential broker lets clone a repository in `project_repos` (the profile role has no `snapshot`) ([What the operator writes](#specintegrationrepositories)). A DNS label of up to 63 characters. The operator renders it into the broker as `CREDENTIAL_PROXY_PLANNER_PROFILE`, which `spec.deployment.env` can't set.
 
 Optional. Absent or empty, the variable is not rendered, the broker serves `project_repos` to no profile, the memory curator included, and nothing rolls.
 
