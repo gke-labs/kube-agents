@@ -896,9 +896,10 @@ func TestOnlyAConsoleOrA2ADoorTurnWaitsForItsCardsInTurn(t *testing.T) {
 	}
 }
 
-// A task the gateway minted on a delegation waits for its cards in turn on
-// every route (#8909): its answer is the delegating session's wake. A via
-// missing either name is not one the gateway writes, and does not.
+// A session's single child, which the gateway marks waitCards, waits for its
+// cards in turn on every route (#8909): its answer is the delegating
+// session's wake. A batch's child carries no waitCards and does not, nor
+// does a via missing either name, which the gateway never writes.
 func TestADelegatedChildWaitsForItsCardsInTurn(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -906,12 +907,12 @@ func TestADelegatedChildWaitsForItsCardsInTurn(t *testing.T) {
 		via          map[string]any
 		want         bool
 	}{
-		{"a session's child on slack", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "session": "session-abc"}, true},
-		{"a session's child on inject", "inject:eval-1", map[string]any{"taskId": "task-p", "session": "session-abc"}, true},
-		{"a profile parent's child", "gchat:spaces/A/threads/B", map[string]any{"taskId": "task-p", "session": "cluster", "profileChain": []string{"fleet-audit"}}, true},
-		{"a via with no task", "slack:C0HOME/1712.0001", map[string]any{"session": "session-abc"}, false},
-		{"a via with no session", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p"}, false},
-		{"a via of blanks", "slack:C0HOME/1712.0001", map[string]any{"taskId": " ", "session": " "}, false},
+		{"a session's child on slack", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "session": "session-abc", "waitCards": true}, true},
+		{"a session's child on inject", "inject:eval-1", map[string]any{"taskId": "task-p", "session": "session-abc", "waitCards": true}, true},
+		{"a batch's child, or an older gateway's: no waitCards", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "session": "session-abc"}, false},
+		{"a via with no task", "slack:C0HOME/1712.0001", map[string]any{"session": "session-abc", "waitCards": true}, false},
+		{"a via with no session", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "waitCards": true}, false},
+		{"a via of blanks", "slack:C0HOME/1712.0001", map[string]any{"taskId": " ", "session": " ", "waitCards": true}, false},
 		{"no via, a chat turn", "slack:C0HOME/1712.0001", nil, false},
 	} {
 		block := map[string]any{"audience": map[string]any{"conversation": tc.conversation}}

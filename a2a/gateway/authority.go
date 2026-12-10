@@ -70,6 +70,12 @@ type AuthorityAudience struct {
 type AuthorityVia struct {
 	TaskID  string `json:"taskId"`
 	Session string `json:"session"`
+	// WaitCards is set on a session's single child on platform (#8909): the
+	// executor holds its turn while the kanban cards it files run and ends it
+	// with their answer, as it does a console turn, so the session's wake
+	// carries the cards' answer. Additive: an executor that does not read it
+	// ends the child at its acknowledgement, as before.
+	WaitCards bool `json:"waitCards,omitempty"`
 	// ProfileChain and Scope are set on a child whose parent is an
 	// AgentProfile task (#5686): the parent's carried chain (the waiting
 	// profile tasks above the parent, nearest last) and the parent's own
