@@ -63,8 +63,9 @@ type okStore struct{}
 func (okStore) GetRevision(context.Context, string, uint64) ([]byte, error) { return []byte("{}"), nil }
 
 // TestTheConfigCheckRefusesWhileTheBucketHasDrifted drives the check against a
-// real server: a source added to the bucket makes every read refused and
-// readiness false, and taking it away brings both back.
+// real server: a subject transform added to the bucket makes every read
+// refused and readiness false; taking it away brings both back, except for the
+// entries written while it was there.
 func TestTheConfigCheckRefusesWhileTheBucketHasDrifted(t *testing.T) {
 	srv := startVerifierTestServer(t, &natsserver.Options{
 		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
@@ -80,27 +81,16 @@ func TestTheConfigCheckRefusesWhileTheBucketHasDrifted(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if _, err := js.CreateStream(ctx, jetstream.StreamConfig{Name: "TASKS", Subjects: []string{"a2a.tasks.>"}}); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: capability.Bucket, History: 1, MaxBytes: capBucketMinBytes}); err != nil {
 		t.Fatal(err)
 	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	guard := &driftGuard{}
-	store := guardedStore{Store: okStore{}, guard: guard}
-	var serving atomic.Bool
-	serving.Store(true)
-	mux := readyMux(nc, &serving, guard)
-
-	guard.check(ctx, log, js)
-	if _, err := store.GetRevision(ctx, "root.k", 1); err != nil {
-		t.Fatalf("a provisioned bucket refused a read: %v", err)
+	write := func(key string) uint64 {
+		ack, err := js.Publish(ctx, capability.Subject(key), []byte("{}"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ack.Sequence
 	}
-	if code := probe(mux, "/readyz"); code != http.StatusOK {
-		t.Fatalf("/readyz = %d on a provisioned bucket", code)
-	}
-
 	edit := func(f func(*jetstream.StreamConfig)) {
 		s, err := js.Stream(ctx, capability.Stream)
 		if err != nil {
@@ -112,29 +102,75 @@ func TestTheConfigCheckRefusesWhileTheBucketHasDrifted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	edit(func(c *jetstream.StreamConfig) { c.Sources = []*jetstream.StreamSource{{Name: "TASKS"}} })
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	guard := &driftGuard{}
+	store := guardedStore{Store: okStore{}, guard: guard}
+	var serving atomic.Bool
+	serving.Store(true)
+	mux := readyMux(nc, &serving, guard)
+	read := func(rev uint64) error { _, err := store.GetRevision(ctx, "root.k", rev); return err }
+
+	before := write("root.before")
 	guard.check(ctx, log, js)
-	if _, err := store.GetRevision(ctx, "root.k", 1); !errors.Is(err, capability.ErrBucketDrifted) {
+	if err := read(before); err != nil {
+		t.Fatalf("a provisioned bucket refused a read: %v", err)
+	}
+	if code := probe(mux, "/readyz"); code != http.StatusOK {
+		t.Fatalf("/readyz = %d on a provisioned bucket", code)
+	}
+
+	// Written between the last clean check and the one that finds drift.
+	edit(func(c *jetstream.StreamConfig) {
+		c.SubjectTransform = &jetstream.SubjectTransformConfig{Source: "$KV.cap.hop.*.*", Destination: "$KV.cap.root.{{wildcard(2)}}"}
+	})
+	early := write("hop.p.early")
+	guard.check(ctx, log, js)
+	late := write("hop.p.late")
+	if err := read(before); !errors.Is(err, capability.ErrBucketDrifted) {
 		t.Fatalf("a drifted bucket's read returned %v, want ErrBucketDrifted", err)
 	}
 	if code := probe(mux, "/readyz"); code != http.StatusServiceUnavailable {
 		t.Fatalf("/readyz = %d on a drifted bucket, want 503", code)
 	}
 
-	edit(func(c *jetstream.StreamConfig) { c.Sources = nil })
+	edit(func(c *jetstream.StreamConfig) { c.SubjectTransform = nil })
 	guard.check(ctx, log, js)
-	if _, err := store.GetRevision(ctx, "root.k", 1); err != nil {
-		t.Fatalf("the bucket put back still refused a read: %v", err)
-	}
+	after := write("root.after")
 	if code := probe(mux, "/readyz"); code != http.StatusOK {
 		t.Fatalf("/readyz = %d once the bucket was put back", code)
 	}
+	for name, rev := range map[string]uint64{"before the drift": before, "after it": after} {
+		if err := read(rev); err != nil {
+			t.Errorf("an entry written %s was refused: %v", name, err)
+		}
+	}
+	for name, rev := range map[string]uint64{"before the check found the drift": early, "while it held": late} {
+		if err := read(rev); !errors.Is(err, capability.ErrBucketDrifted) {
+			t.Errorf("an entry written %s read back with %v, want ErrBucketDrifted", name, err)
+		}
+	}
 
 	// A check that cannot read the config keeps the verdict it had.
-	guard.drifted.Store(true)
+	guard.observe(true, 0)
 	nc.Close()
 	guard.check(ctx, log, js)
-	if !guard.drifted.Load() {
+	if !guard.isDrifted() {
 		t.Fatal("a failed read cleared the drift verdict")
+	}
+}
+
+// Drift seen at the first check has no clean sequence before it, so every
+// revision up to the recovery is refused afterwards.
+func TestDriftAtTheFirstCheckCoversEveryEarlierRevision(t *testing.T) {
+	g := &driftGuard{}
+	g.observe(true, 40)
+	g.observe(false, 50)
+	for _, rev := range []uint64{1, 40, 50} {
+		if !g.refuses(rev) {
+			t.Errorf("revision %d was not refused", rev)
+		}
+	}
+	if g.refuses(51) {
+		t.Error("revision 51, written after the recovery, was refused")
 	}
 }

@@ -136,7 +136,8 @@ func run() int {
 
 	// The bucket's config is checked once before the first answer and then
 	// every capBucketCheckInterval; while it has drifted every read is
-	// refused and readiness is false (capbucket.go).
+	// refused and readiness is false, and afterwards so is every entry
+	// written meanwhile (capbucket.go).
 	guard.check(ctx, log, js)
 	go guard.watch(ctx, log, js, capBucketCheckInterval)
 
@@ -266,7 +267,7 @@ func readyMux(nc *nats.Conn, serving *atomic.Bool, guard *driftGuard) *http.Serv
 			http.Error(w, "the capability bucket is not bound yet", http.StatusServiceUnavailable)
 			return
 		}
-		if guard.drifted.Load() {
+		if guard.isDrifted() {
 			http.Error(w, "the capability bucket lost a provisioned setting", http.StatusServiceUnavailable)
 			return
 		}

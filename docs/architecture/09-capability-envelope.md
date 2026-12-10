@@ -469,10 +469,12 @@ So the verifier accepts only a minter's write, and reports any such route:
   stamps a sourced message with `Nats-Stream-Source`, and a republished one with `Nats-Stream`,
   `Nats-Subject`, `Nats-Sequence` and `Nats-Last-Sequence`, so neither passes. A refused entry is a
   refusal, as a missing one is.
-- **Per config.** Every 30 seconds it reads the bucket's config, and while a setting the
+- **Per config.** Every 5 seconds it reads the bucket's config, and while a setting the
   provisioning Job gives it is gone (deletes denied, new entries refused when full, its one subject,
   one value per key, the byte floor, no subject transform, source, mirror or republish, not sealed) it refuses every
-  capability and reports unready. Both clear when the setting is back.
+  capability and reports unready. Both clear when the setting is back. Entries written from the last
+  clean check to the one that finds the settings back stay refused, since a subject transform
+  leaves no mark on them. That record is in memory, so a verifier that restarts loses it.
 - **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
   report shows the bucket sourcing, mirroring, rewriting subjects or republishing, or another stream republishing onto
   its subjects.

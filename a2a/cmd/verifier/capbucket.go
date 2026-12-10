@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"log/slog"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -17,15 +17,13 @@ const (
 	capBucketMinBytes = 256 << 20
 
 	// capBucketCheckInterval paces the config check. The per-read check
-	// (capability.ErrNotMinted) already refuses every entry a source or a
-	// republish put in the bucket, at the read, so this check is not what
-	// stands between a forged entry and a verdict. It is what notices a
-	// setting that changes the bucket's other guarantees (deletes allowed,
-	// old entries dropped when full, more than one value per key, a
-	// republish or source left in place) and says so, ten times sooner than
-	// the operator's five-minute bus poll. A STREAM.INFO every 30 seconds
-	// from each of two replicas is four small reads a minute.
-	capBucketCheckInterval = 30 * time.Second
+	// (capability.ErrNotMinted) refuses an entry a source or a republish put
+	// in the bucket at the read; a subject transform on the bucket leaves no
+	// such mark, so this check is what sees one, and it bounds how long an
+	// entry written under one can be read before the check refuses it. A
+	// STREAM.INFO every 5 seconds from each of two replicas is 24 small reads
+	// a minute.
+	capBucketCheckInterval = 5 * time.Second
 )
 
 // capBucketDrift names each provisioned setting cfg no longer holds, in a
@@ -71,20 +69,80 @@ func capBucketDrift(cfg jetstream.StreamConfig) []string {
 	return drift
 }
 
-// driftGuard holds the latest config check's verdict. While the bucket has
-// drifted, the store it wraps refuses every read and readiness is false; both
-// clear on the first check that finds the settings back. A check that cannot
-// read the config leaves the verdict as it stands.
-type driftGuard struct{ drifted atomic.Bool }
+// driftGuard holds the config check's verdict. While the bucket has drifted,
+// the store it wraps refuses every read and readiness is false; both clear on
+// the first check that finds the settings back.
+//
+// It also remembers what was written meanwhile. Each clean check records the
+// bucket's last sequence; when a check finds drift, every revision after the
+// last clean one may have been written under it (a subject transform leaves
+// no mark on the entry), so once the settings are back the store goes on
+// refusing those revisions, up to the bucket's last sequence at the clean
+// check that ended it. Drift found at the first check has no clean sequence
+// before it, so it covers every revision from 1. The record is in memory: a
+// verifier that restarts, or was not running across the drift, does not
+// have it.
+//
+// A check that cannot read the config leaves everything as it stands.
+type driftGuard struct {
+	mu        sync.Mutex
+	drifted   bool
+	lastClean uint64
+	openFrom  uint64
+	windows   [][2]uint64
+}
 
-// guardedStore refuses every read while its guard reports drift.
+// isDrifted reports whether the last check found drift.
+func (g *driftGuard) isDrifted() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.drifted
+}
+
+// refuses reports whether a read at revision is refused: every read while
+// drifted, and afterwards each revision inside a window drift covered.
+func (g *driftGuard) refuses(revision uint64) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.drifted {
+		return true
+	}
+	for _, w := range g.windows {
+		if revision >= w[0] && revision <= w[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// observe records one check's verdict over a bucket whose last sequence is
+// lastSeq, and reports whether the verdict changed.
+func (g *driftGuard) observe(drifted bool, lastSeq uint64) (changed bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	switch {
+	case drifted && !g.drifted:
+		g.drifted, g.openFrom = true, g.lastClean+1
+		return true
+	case !drifted && g.drifted:
+		g.drifted = false
+		g.windows = append(g.windows, [2]uint64{g.openFrom, lastSeq})
+		g.lastClean = lastSeq
+		return true
+	case !drifted:
+		g.lastClean = lastSeq
+	}
+	return false
+}
+
+// guardedStore refuses a read its guard refuses.
 type guardedStore struct {
 	capability.Store
 	guard *driftGuard
 }
 
 func (s guardedStore) GetRevision(ctx context.Context, key string, revision uint64) ([]byte, error) {
-	if s.guard.drifted.Load() {
+	if s.guard.refuses(revision) {
 		return nil, capability.ErrBucketDrifted
 	}
 	return s.Store.GetRevision(ctx, key, revision)
@@ -97,20 +155,24 @@ func (g *driftGuard) check(ctx context.Context, log *slog.Logger, js jetstream.J
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Warn("cannot read the cap bucket's config; keeping the last check's verdict",
-				"stream", capability.Stream, "drifted", g.drifted.Load(), "err", err)
+				"stream", capability.Stream, "drifted", g.isDrifted(), "err", err)
 		}
 		return
 	}
-	drift := capBucketDrift(s.CachedInfo().Config)
-	was := g.drifted.Swap(len(drift) != 0)
-	switch {
-	case len(drift) != 0 && !was:
+	info := s.CachedInfo()
+	drift := capBucketDrift(info.Config)
+	if !g.observe(len(drift) != 0, info.State.LastSeq) {
+		return
+	}
+	if len(drift) != 0 {
 		log.Error("ALERT verifier_cap_bucket_drift: the cap bucket lost a provisioned setting; "+
 			"refusing every capability until it is back",
 			"stream", capability.Stream, "drift", drift)
-	case len(drift) == 0 && was:
-		log.Info("the cap bucket's provisioned settings are back; verifying again", "stream", capability.Stream)
+		return
 	}
+	log.Info("the cap bucket's provisioned settings are back; verifying again, "+
+		"except entries written while they were not",
+		"stream", capability.Stream, "last_sequence", info.State.LastSeq)
 }
 
 // watch runs check every interval until ctx ends.
