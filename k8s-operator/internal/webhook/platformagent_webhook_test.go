@@ -615,8 +615,12 @@ func TestPlatformAgentValidation(t *testing.T) {
 		// An update ratchets a mount under or above the path that the stored
 		// object already carried: such a mount rendered before it was
 		// refused, so a CR can carry one that applied, and refusing every
-		// later update would freeze that CR. A mount at the path itself gave
-		// a Deployment the API server refused, so it never ratchets.
+		// later update would freeze that CR. So did a mount at the path
+		// written another way (a trailing slash): the render mounts the bundle
+		// over it, so the bus kept working (#8965). Paths compare after
+		// path.Clean, so a kept mount written another way than the stored one
+		// still ratchets. Only the literal path never ratchets: it gave a
+		// Deployment the API server refused, so it never applied.
 		t.Run("an update keeps a mount under or above the path that the stored object had, with a warning", func(t *testing.T) {
 			withMounts := func(mounts []corev1.VolumeMount, storages []agentv1alpha1.StorageSpec) *agentv1alpha1.PlatformAgent {
 				return &agentv1alpha1.PlatformAgent{
@@ -633,6 +637,10 @@ func TestPlatformAgentValidation(t *testing.T) {
 			above := []corev1.VolumeMount{{Name: "my-etc", MountPath: "/etc"}}
 			under := []agentv1alpha1.StorageSpec{{Name: "ca-extra", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/extra"}}
 			exact := []corev1.VolumeMount{{Name: "my-etc", MountPath: agentv1alpha1.A2ANATSCAMountPath}}
+			aboveSlash := []corev1.VolumeMount{{Name: "my-etc", MountPath: "/etc/"}}
+			exactSlash := []corev1.VolumeMount{{Name: "my-etc", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/"}}
+			exactStorage := []agentv1alpha1.StorageSpec{{Name: "ca-extra", MountPath: agentv1alpha1.A2ANATSCAMountPath}}
+			exactSlashStorage := []agentv1alpha1.StorageSpec{{Name: "ca-extra", MountPath: agentv1alpha1.A2ANATSCAMountPath + "/"}}
 
 			for _, tc := range []struct {
 				name     string
@@ -643,6 +651,14 @@ func TestPlatformAgentValidation(t *testing.T) {
 				{"kept storage under the path", withMounts(nil, under), withMounts(nil, under), ""},
 				{"a mount above the path added by the update", withMounts(nil, nil), withMounts(above, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
 				{"a kept mount at the path itself", withMounts(exact, nil), withMounts(exact, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+				{"a kept mount above the path, written with a trailing slash in the update", withMounts(above, nil), withMounts(aboveSlash, nil), ""},
+				{"a kept mount above the path, written with a trailing slash when stored", withMounts(aboveSlash, nil), withMounts(above, nil), ""},
+				{"a kept mount at the path written with a trailing slash", withMounts(exactSlash, nil), withMounts(exactSlash, nil), ""},
+				{"a mount at the path written with a trailing slash added by the update", withMounts(nil, nil), withMounts(exactSlash, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+				{"a stored literal path rewritten with a trailing slash", withMounts(exact, nil), withMounts(exactSlash, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+				{"a stored trailing slash rewritten as the literal path", withMounts(exactSlash, nil), withMounts(exact, nil), "spec.deployment.extraVolumeMounts[0].mountPath"},
+				{"a stored literal storage rewritten with a trailing slash", withMounts(nil, exactStorage), withMounts(nil, exactSlashStorage), "spec.deployment.storages[0].mountPath"},
+				{"a kept storage at the path written with a trailing slash", withMounts(nil, exactSlashStorage), withMounts(nil, exactSlashStorage), ""},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					tc.new.Labels = map[string]string{"touched": "yes"}

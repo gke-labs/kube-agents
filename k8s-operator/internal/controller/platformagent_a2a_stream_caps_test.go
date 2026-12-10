@@ -180,7 +180,7 @@ func TestStreamCapFindingsBecomeEvents(t *testing.T) {
 	if typ != corev1.EventTypeWarning || reason != reasonStreamCapAboveRender {
 		t.Errorf("safe: %s/%s", typ, reason)
 	}
-	for _, want := range []string{"job-a", "TASKS", fmt.Sprint(old), "1024", "evicts nothing", fmt.Sprintf("nats stream edit TASKS --max-bytes=%d", a2aTasksMaxBytes)} {
+	for _, want := range []string{"job-a", "TASKS", fmt.Sprint(old), "1024", "evicts nothing", "nats stream edit TASKS --max-bytes=8388608K"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("safe message lacks %q: %s", want, msg)
 		}
@@ -194,7 +194,7 @@ func TestStreamCapFindingsBecomeEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _, msg = f.tasksMaxBytes.event("job-a")
-	if !strings.Contains(msg, "once it holds less") || !strings.Contains(msg, fmt.Sprintf("nats stream edit TASKS --max-bytes=%d", a2aTasksMaxBytes)) {
+	if !strings.Contains(msg, "once it holds less") || !strings.Contains(msg, "nats stream edit TASKS --max-bytes=8388608K") {
 		t.Errorf("unsafe message: %s", msg)
 	}
 	if strings.Contains(msg, "123456789") {

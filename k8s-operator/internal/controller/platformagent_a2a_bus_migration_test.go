@@ -1434,6 +1434,13 @@ func TestTheStreamPoliciesAreTheProvisionScripts(t *testing.T) {
 		}
 		return n
 	}
+	streamBytes := func(s string) int64 {
+		n, err := natsCLIStreamBytes(s)
+		if err != nil {
+			t.Fatalf("max-bytes: %v", err)
+		}
+		return n
+	}
 	for _, p := range policies {
 		f, ok := lines[p.Name]
 		if !ok {
@@ -1454,7 +1461,7 @@ func TestTheStreamPoliciesAreTheProvisionScripts(t *testing.T) {
 			}
 			_, direct := f["allow-direct"]
 			want = busmigrate.StreamPolicy{Name: p.Name, Subjects: strings.Split(f["subjects"], ","), Retention: nats.LimitsPolicy, Storage: nats.FileStorage,
-				MaxBytes: num(f["max-bytes"], -1), MaxAge: dur(f["max-age"]), Discard: nats.DiscardOld, MaxMsgsPerSubject: num(f["max-msgs-per-subject"], -1),
+				MaxBytes: streamBytes(f["max-bytes"]), MaxAge: dur(f["max-age"]), Discard: nats.DiscardOld, MaxMsgsPerSubject: num(f["max-msgs-per-subject"], -1),
 				AllowDirect: direct, Replicas: 1, MaxConsumers: int(num(f["max-consumers"], 0))}
 		case "kv":
 			bucket := strings.TrimPrefix(p.Name, "KV_")

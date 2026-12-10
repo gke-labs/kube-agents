@@ -946,9 +946,9 @@ func provisionIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentit
 			"$JS.API.STREAM.INFO.DISPATCH_STOPS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULED_REPORTS",
 			"$JS.API.STREAM.INFO.KV_SCHEDULE_THREADS",
-			// The two TASKS durables it makes (#4173), as natscli 0.1.5's
-			// consumer add asks for them: INFO, then CREATE with the filter
-			// token for one filter and without it for two. CREATE is
+			// The two TASKS durables it makes (#4173), as natscli's consumer
+			// add asks for them, 0.1.5 and 0.5.1 alike: INFO, then CREATE with
+			// the filter token for one filter and without it for two. CREATE is
 			// create-or-update, which is how the Job brings a durable an older
 			// reader made to its settings. No delete, and no listing.
 			"$JS.API.CONSUMER.INFO." + a2aTasksStream + "." + a2aGatewayRelayDurable,
