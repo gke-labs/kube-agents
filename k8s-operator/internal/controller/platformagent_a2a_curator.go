@@ -43,6 +43,12 @@ import (
 const (
 	// a2aCuratorEnvVar enables the curator pod under mode next when set to "true".
 	a2aCuratorEnvVar = "A2A_CURATOR"
+	// a2aCuratorAgentEnvVar is set to a2aCuratorAgentEnvValue on the agent container only when the
+	// curator is rendered, the same condition under which the agent's bus identity holds the curator
+	// subjects (a2aAgentIdentity). The scan gate's curator calls key on it, so without the curator
+	// they make no bus call the authmap would refuse (#9190).
+	a2aCuratorAgentEnvVar   = "A2A_CURATOR_ENABLED"
+	a2aCuratorAgentEnvValue = "true"
 
 	a2aCuratorComponent       = "curator"
 	a2aCuratorContainer       = "curator"
@@ -146,6 +152,15 @@ func a2aCuratorBrokerPeers(agent *agentv1alpha1.PlatformAgent) []networkingv1.Ne
 	return []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{
 		MatchLabels: a2aCuratorPodSelector(agent),
 	}}}
+}
+
+// a2aCuratorAgentEnv returns the agent container's curator signal when A2A_CURATOR is enabled, and
+// nothing otherwise.
+func a2aCuratorAgentEnv() []corev1.EnvVar {
+	if !a2aCuratorEnabled() {
+		return nil
+	}
+	return []corev1.EnvVar{{Name: a2aCuratorAgentEnvVar, Value: a2aCuratorAgentEnvValue}}
 }
 
 // a2aCuratorBrokerEnv returns the credential-proxy environment variables conferring the curator role when A2A_CURATOR is enabled.
