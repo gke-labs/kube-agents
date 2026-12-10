@@ -22,6 +22,13 @@
 
 set -euo pipefail
 
+# --- twin only (DO NOT MERGE): the in-cluster scripted model: begin
+# hack/ci-deploy.sh on this branch installs against hack/scripted-model/
+# server.py; the records name that provider. Forced: the job env sets it.
+export MODEL_PROVIDER="openai_compatible"
+export EVAL_OPENAI_COMPATIBLE_API_BASE="http://scripted-model.kubeagents-system.svc.cluster.local:8080/v1"
+# --- twin only (DO NOT MERGE): the in-cluster scripted model: end
+
 # The eval rosters, four files beside this script under hack/eval/ (#1546):
 # what every pull request runs, what can red one on a graded failure, what
 # the nightly adds, and what the GitLab lane runs on a pull request (#2394).

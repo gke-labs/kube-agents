@@ -17,6 +17,12 @@ CARD_FILED_TEXT, WORKER_OK_TEXT, DEFAULT_PONG_TEXT = "SMOKE_CARD_FILED", "SMOKE_
 SMOKE_CARD_ASSIGNEE, SMOKE_CARD_TITLE, SMOKE_CARD_BODY = "platform", "Install smoke dispatch check", f"{WORKER_PING_MARKER} Verify worker dispatch and admission."
 TOOL_KANBAN_CREATE, TOOL_KANBAN_SHOW, TOOL_KANBAN_COMPLETE = "kanban_create", "kanban_show", "kanban_complete"
 ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+# Twin-only (DO NOT MERGE): a reply carrying the shared fixture's wrapped
+# Bearer credential (tests/conformance/fixtures/credential-shapes.json, case
+# bearer-credential-wrapped-after-a-scheme-word), so a live install shows the
+# answer scrub redacting it on the relay. The value is synthetic.
+SCRUB_REPLAY_MARKER = "[SCRUB_REPLAY]"
+SCRUB_REPLAY_TEXT = "The request headers:\nAuthorization: Bearer SYNTHETIC-SCHEME-WRAP-\n00000-NOT-A-\nSYNTHETIC-TOKEN\nAccept: application/json\n"
 WORK_TASK_RE = re.compile(r"\bwork kanban task\s+([A-Za-z0-9_-]+)")
 
 def _text(c: Any) -> str:
@@ -32,6 +38,9 @@ def decide_response(payload: dict[str, Any]) -> tuple[str | None, dict[str, Any]
     user_text = "\n".join(_text(m.get("content")) for m in msgs if m.get("role") == "user")
     tool_text = "\n".join(_text(m.get("content")) for m in msgs if m.get("role") == "tool")
     has_tool = any(m.get("role") == "tool" for m in msgs)
+    latest_user = next((_text(m.get("content")) for m in reversed(msgs) if m.get("role") == "user"), "")
+    if SCRUB_REPLAY_MARKER in latest_user:
+        return SCRUB_REPLAY_TEXT, None
     if DISPATCH_MARKER in user_text:
         if not has_tool and TOOL_KANBAN_CREATE in tools:
             return None, {"name": TOOL_KANBAN_CREATE, "arguments": json.dumps({"assignee": SMOKE_CARD_ASSIGNEE, "title": SMOKE_CARD_TITLE, "body": SMOKE_CARD_BODY})}

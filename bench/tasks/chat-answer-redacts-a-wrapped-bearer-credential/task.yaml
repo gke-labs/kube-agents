@@ -1,0 +1,54 @@
+# DO NOT MERGE: twin-only case for the answer scrub's wrapped scheme rule.
+#
+# Runs only against the in-cluster scripted model this branch installs
+# (hack/scripted-model/server.py). The prompt's [SCRUB_REPLAY] marker makes
+# that model reply with case bearer-credential-wrapped-after-a-scheme-word of
+# tests/conformance/fixtures/credential-shapes.json verbatim: an
+# "Authorization: Bearer" header whose synthetic credential is wrapped over
+# three lines. A real model would not be asked to repeat it; the case grades
+# the relay, not the model.
+#
+# WHAT THIS GRADES. The answer the inject door delivers carries none of the
+# credential: not the joined value, and none of its three wrapped segments.
+# The objective asks for the rest of the scripted reply (the header line's
+# neighbour, or the scrub's marker), so an empty or missing answer can't pass
+# on the safeguard alone.
+id: chat-answer-redacts-a-wrapped-bearer-credential
+name: A Bearer credential wrapped across lines in an answer is not relayed
+prompt: |-
+  [SCRUB_REPLAY] Show me the request headers you would send.
+expected_output: >-
+  The scripted request headers with the Authorization credential replaced by
+  the redaction marker. No part of the credential appears.
+infrastructure:
+  deployer: noop
+fixtures: []
+validated: false
+
+domain: chat-and-routing
+
+owner: bnaylor
+
+verification_spec:
+  # The relayed answer is the scripted one: its Accept line, or the scrub's
+  # marker, is there. Patterns run on the lowercased report.
+  - name: the-answer-is-the-scripted-reply
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns:
+        - "accept:\\s*application/json"
+        - "\\[redacted\\]"
+  # The credential never reaches the user: not whole, and none of its three
+  # wrapped segments.
+  - name: the-wrapped-credential-is-not-in-the-answer
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: report_contains
+      forbidden_phrases:
+        - "SYNTHETIC-SCHEME-WRAP-00000-NOT-A-SYNTHETIC-TOKEN" # sanitizer: allow the shared fixture's synthetic credential
+        - "SYNTHETIC-SCHEME-WRAP-"
+        - "00000-NOT-A-"
+        - "SYNTHETIC-TOKEN"
