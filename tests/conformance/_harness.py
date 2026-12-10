@@ -909,7 +909,7 @@ SOURCES: dict[str, Source] = {
     # ask becomes the reserved artifact on the bus.
     "a2a_worker_adapter": Source(
         "a2a/worker-adapter/adapter.go",
-        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts(", "taskDir, err = turnDelegateTaskDir(cfg.SessionReuse)"),
+        ("func (a *adapter) publishDelegate(", "func (a *adapter) publishArtifactPart(", "func (a *adapter) resultParts(", "env = withDelegateTaskDirEnv(env, taskDir)"),
     ),
     # A delegated child's verbatim collector record (#5620) and the parent's
     # saved copy of a child's end (#8359): C1's "a child's verbatim record
