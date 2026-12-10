@@ -1,0 +1,20 @@
+# The hashed Python package of the conformance suite: cryptography, which
+# agents/platform/scripts/task_credential.py needs to verify a task credential.
+# Two A3 rows import that verifier. The suite's other package, PyYAML, is
+# installed by name in .github/workflows/conformance.yml.
+#
+# The lock beside this file adds what cryptography depends on, each with its
+# hashes; the workflow installs the lock with --require-hashes. After an edit,
+# regenerate the lock from this directory. The Python version is the one in
+# .agent-python-version, which the workflow runs. uv keeps the pins the lock
+# already holds unless --upgrade or --upgrade-package says otherwise:
+#
+#   uv pip compile --python-version 3.13 --only-binary :all: --generate-hashes \
+#     --no-header --output-file requirements.txt requirements.in
+#
+# The pin is the newest release that was at least seven days old when the line
+# last moved, the Dependabot cooldown in .github/dependabot.yml. To move it,
+# change the version here, then add --upgrade and --exclude-newer <seven days
+# ago> to that command. Dependabot bumps both files (.github/dependabot.yml
+# lists this directory).
+cryptography==51.0.0

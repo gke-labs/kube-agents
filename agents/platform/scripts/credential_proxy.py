@@ -1119,7 +1119,7 @@ API_RELAY_REPLY_CODED_LOG = "api reply coded request_id=%s host=%s rule=%s statu
 API_RELAY_REPLY_CODED_MESSAGE = "the upstream answered with a content coding, which the relay does not ask for"
 API_RELAY_REPLY_CODED_CODE = "UPSTREAM_UNEXPECTED"
 # The MCP relay's refusal for a reply with a body in a content coding, for a
-# caller of REDACTED_OUTPUT_ROLES.
+# caller of REDACTED_MCP_RELAY_ROLES.
 MCP_RELAY_REPLY_CODED = (
     "UPSTREAM_CONTENT_CODING",
     "the upstream answered in a content coding, which the relay does not ask for",
@@ -1138,6 +1138,10 @@ AUDIT_REPORT_UNREADABLE_LOG = "audit-report answer unreadable type=%s"
 AUDIT_REPORT_UNREADABLE_OUTCOME = "unreadable"
 AUDIT_REPORT_UNREADABLE_CODE = "AUDIT_REPORT_UNREADABLE"
 AUDIT_REPORT_UNREADABLE_MESSAGE = "the report could not be read for this caller"
+# A body with this byte is not UTF-8 text for `redact_reply_body`, for a role
+# of its set. UTF-8 JSON has none; text in UTF-16 or UTF-32 has at least one
+# for each ASCII character.
+REPLY_BODY_ZERO_BYTE = b"\x00"
 # The line of a read that the profile check refused (profile_api_relay_refusal),
 # and the status word of its answer. The audit mapping carries `blocked` and
 # the rule, as on the policy's own refusal.
@@ -3012,12 +3016,13 @@ CALLER_ROLES = (
     CALLER_ROLE_TEAMS_INBOUND,
 )
 
-# The roles whose `/v1/exec` output and MCP relay replies the broker passes
-# through `redact_tool_output` before answering: the callers whose model reads
-# the answer with nothing between it and the broker. The shell is not one: the
-# Hermes runtime behind it redacts tool results on its own side
-# (deploy/docker/patches/credential_redaction.py), and its answers reach the
-# model through that. The scope Job's answers feed scope_policy, not a model.
+# The roles whose `/v1/exec` output the broker passes through
+# `redact_tool_output` before answering: the callers whose model reads the
+# answer with nothing between it and the broker. The shell is not one: its
+# commands run for the gateway's Hermes runtime, whose terminal-output
+# redaction, with the patterns deploy/docker/patches/credential_redaction.py
+# adds, masks them before the model reads them. The scope Job's answers feed
+# scope_policy, not a model.
 REDACTED_OUTPUT_ROLES: frozenset[str] = frozenset({CALLER_ROLE_PROFILE, CALLER_ROLE_SESSION})
 # The version-control verbs whose answers those roles get redacted: the reads
 # whose answer is a forge's text. Left out: `clone`, whose answer is a git
@@ -3041,8 +3046,15 @@ REDACTED_VCS_READ_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_M
 # store PUT does not go through `finish`, so the read is redacted here too. The
 # listener checks the writer stamp's sha256 against the stored bytes before it
 # answers, so the redaction comes after that check, and the X-Report-Writer
-# header is passed on unchanged. A body with nothing to redact passes as it came.
+# header is passed on unchanged. A UTF-8 body with nothing to redact passes as
+# it came; a body that is not UTF-8 text is the routes' 502 (`_redacted_report`).
 REDACTED_REPORT_READ_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_A2A_REPORTS}
+# The roles whose MCP relay replies are redacted: REDACTED_OUTPUT_ROLES's
+# two, and the gateway's chat role, the token mcp-remote presents for the
+# gateway's Hermes runtime. Hermes's terminal-output redaction doesn't see an
+# MCP tool's result, so the relay redacts the reply for both roles the route
+# admits.
+REDACTED_MCP_RELAY_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_CHAT}
 
 # Which executables a role may hand to /v1/exec. A role absent here keeps
 # whatever the route carries (`EXEC_ROUTE_EXECUTABLES`); the profile role keeps
@@ -11572,6 +11584,10 @@ def _redact_json_strings(value: Any) -> tuple[Any, int]:
     return value, 0
 
 
+class ReplyBodyNotUtf8Text(ValueError):
+    """A reply body that `redact_reply_body` does not take: its bytes are not UTF-8 text."""
+
+
 def redact_reply_body(
     body: bytes, role: str | None, roles: frozenset[str] = REDACTED_OUTPUT_ROLES
 ) -> tuple[bytes, int]:
@@ -11585,14 +11601,23 @@ def redact_reply_body(
     redacted as text before they pass: a parser keeps the last of two equal
     keys in an object, so a token in the first never reaches the parsed pass
     while the upstream's bytes carry it. A reply that does not parse is
-    redacted as UTF-8 text too, undecodable bytes kept as they were. The
+    redacted as UTF-8 text too. The
     tool-output form keeps a JSON escape whole, so the text pass leaves JSON
     that parses. The MCP relay refuses an over-cap reply whole
     rather than cutting it, and the report store answers whole reports, so
     there is no cut to carry the redaction across.
+
+    Both passes read the body as UTF-8 text, and nothing here decodes
+    another encoding. For a role in ``roles`` a body that is not valid UTF-8,
+    or that has a zero byte (REPLY_BODY_ZERO_BYTE), raises
+    ReplyBodyNotUtf8Text, and the call site answers its route's 502. A UTF-8
+    byte order mark is UTF-8 text.
     """
     if role not in roles or not body:
         return body, 0
+    if not _is_utf8_text(body):
+        # No message and no cause: neither holds a byte of the body.
+        raise ReplyBodyNotUtf8Text
     try:
         document = json.loads(body)
     except ValueError:
@@ -11603,10 +11628,21 @@ def redact_reply_body(
     return json.dumps(redacted, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), count
 
 
+def _is_utf8_text(body: bytes) -> bool:
+    """Whether `body` is valid UTF-8 with no zero byte (REPLY_BODY_ZERO_BYTE)."""
+    if REPLY_BODY_ZERO_BYTE in body:
+        return False
+    try:
+        body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
 def _redact_body_as_text(body: bytes) -> tuple[bytes, int]:
-    """A reply body redacted as UTF-8 text, and the count; the bytes as they came when nothing went."""
-    text, count = redact_tool_output(body.decode("utf-8", errors="surrogateescape"))
-    return (text.encode("utf-8", errors="surrogateescape"), count) if count else (body, 0)
+    """A UTF-8 reply body redacted as text, and the count; the bytes as they came when nothing went."""
+    text, count = redact_tool_output(body.decode("utf-8"))
+    return (text.encode("utf-8"), count) if count else (body, 0)
 
 
 # A kubeconfig is not passive data. `users[].user.exec.command` runs a program
@@ -21819,7 +21855,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             upstream.body
             and upstream.content_coding
             and principal is not None
-            and principal.role in REDACTED_OUTPUT_ROLES
+            and principal.role in REDACTED_MCP_RELAY_ROLES
         ):
             # The relay asks the upstream for no content coding and decodes
             # none. For the callers whose model reads the reply, a reply with
@@ -21862,11 +21898,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 refused = ("UPSTREAM_UNREADABLE", "the install's scope file can't be read, so the listing isn't relayed")
         redacted = 0
         if refused is None:
-            # A profile caller's reply loses its credential shapes here
-            # (REDACTED_OUTPUT_ROLES); the log carries the count alone. A reply
-            # that the function cannot process is refused, not relayed.
+            # A chat or profile caller's reply loses its credential shapes
+            # here (REDACTED_MCP_RELAY_ROLES); the log carries the count alone.
+            # A reply that the function cannot process is refused, not relayed.
             try:
-                reply_body, redacted = redact_reply_body(reply_body, principal.role if principal else None)
+                reply_body, redacted = redact_reply_body(
+                    reply_body, principal.role if principal else None, REDACTED_MCP_RELAY_ROLES
+                )
             except Exception as exc:  # noqa: BLE001 - every failure is the one answer
                 # The type alone: the message can carry text of the reply.
                 LOGGER.warning(MCP_RELAY_REPLY_UNREADABLE_LOG, request_id, type(exc).__name__)

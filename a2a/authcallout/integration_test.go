@@ -296,7 +296,7 @@ func startHarness(t *testing.T, identityMap string, tokens map[string]Attested, 
 	opts.PidFile = t.TempDir() + "/nats.pid"
 	serverConnectBudget(opts)
 	// Ports, paths and the connect budget are the only things a test may
-	// move: the render pins 4222, 8222 and 9222 and a JetStream store at
+	// move: the render pins 4222 and 8222 and a JetStream store at
 	// /data, none of which a test process can have. -1 asks the server for a
 	// free port on each listener, the monitor included, so the server keeps
 	// the shipped shape while nothing fixed is bound. Everything the test is
@@ -305,7 +305,6 @@ func startHarness(t *testing.T, identityMap string, tokens map[string]Attested, 
 	// value serverConnectBudget lifts, and why. The callout's own two budgets
 	// are not the server's: serveCallout lifts those.
 	opts.Port = -1
-	opts.Websocket.Port = -1
 	opts.HTTPPort = -1
 	// The render binds every interface; the test's serving certificate names
 	// the loopback address, so the server is bound there instead.

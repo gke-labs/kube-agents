@@ -4,7 +4,7 @@ Canonical GKE-oriented Helm chart for deploying the Kube-Agents Kubernetes Opera
 
 ## Prerequisites
 
-- NetworkPolicy enforcement on the cluster (Dataplane V2 or Calico): the chart's NetworkPolicies need it, and the A2A console requires it. On a cluster without it, set `platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement": absent-accepted` so the operator holds the A2A console back
+- NetworkPolicy enforcement on the cluster (Dataplane V2 or Calico): the chart's NetworkPolicies need it. On a cluster without it, set `platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement": absent-accepted` to record that the install proceeded without it
 - Kubernetes 1.29+ (GKE Autopilot or Standard) — the credential proxy is a native sidecar, and `SidecarContainers` is beta and on by default from 1.29 (alpha and off in 1.28, GA in 1.33)
 - A Google Service Account (GSA) with a Workload Identity binding to the credential
   broker's Kubernetes ServiceAccount — `kubeagents-platform-agent` in the release
@@ -1324,10 +1324,9 @@ reads, such as `prevent-deletion`, `enable-litellm-network-policy`, and
 [PlatformAgent CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/)).
 The Terraform composition uses the same route for
 `network-policy-enforcement: absent-accepted`, the record of an install that
-chose to proceed onto a cluster enforcing no NetworkPolicy. The operator reads
-it: the A2A console requires NetworkPolicy enforcement, so with this annotation
-the operator runs no A2A console. A direct Helm install onto a cluster without
-enforcement should set it here.
+chose to proceed onto a cluster enforcing no NetworkPolicy; the operator doesn't
+act on it. A direct Helm install onto a cluster without enforcement should set
+it here.
 Four of those the chart also stamps from values: `litellm.networkPolicy=false`
 stamps `enable-litellm-network-policy: "false"`, a non-empty
 `telemetry.collectorNamespace` stamps `otlp-collector-namespace`, and
@@ -1412,8 +1411,9 @@ These knobs need context beyond the chart:
   without the composition applies the module itself. The chart does not check,
   and neither does
   the detector: enabled without a subscription to read, it comes up and retries
-  a pull that cannot succeed for the life of the pod, never exits, and leaves
-  the pod Ready. That is why it defaults to off.
+  a pull that cannot succeed for ten minutes, then exits and is restarted, with
+  an ALERT in the container log after the third exit, and the pod stays Ready
+  throughout. That is why it defaults to off.
 - `harness.stallWatch` tunes the controller stall watch with
   `excludeNamespaces`, `minStallAgeMinutes` and `kinds`. The default `{}`
   renders no block, and the watch keeps its own defaults. The operator delivers
@@ -1881,8 +1881,13 @@ set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 `management_project`, `min_age_minutes` and leeway-watch's thresholds), all
 optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
-at. Nothing yet holds it to script runs: a prompt task sent to it gets a model
-turn with no tools.
+at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
+prompt task on it (a chat turn, a delegation, a schedule's prompt run).
+Enabling it needs this chart's `AgentProfile` CRD. `helm upgrade` doesn't apply
+`crds/`, so on an install whose CRD predates `scriptsOnly`, `helm upgrade` and
+`helm install` fail at render until you apply them (`upgrade.sh` does).
+`helm template` can't read the installed CRD, so a tool that renders with it
+gets no such check: apply `crds/` first there too.
 
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
@@ -1980,6 +1985,16 @@ helm uninstall kube-agents -n kubeagents-system
 ```
 
 ## Notes
+
+- **The release record has a size budget.** Helm stores each revision of the
+  release in a Secret, and Kubernetes refuses one over 1 MiB, so an upgrade
+  whose record passes that fails and leaves the release on its previous
+  revision. `make chart-release-size` computes the record offline, as
+  Helm stores it, with the two default-off settings that render the most turned on, and CI fails it
+  above a threshold that leaves room for an install's own values. This README
+  and `examples/` are left out of the packaged chart (`.helmignore`) for the
+  same reason, so `helm show readme` on the published chart prints nothing;
+  read them here.
 
 - **Admission webhooks are off by default** (`operator.webhooks.enabled=false`)
   and the chart renders the full wiring when you turn them on: the webhook

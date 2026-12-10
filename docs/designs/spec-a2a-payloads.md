@@ -286,7 +286,7 @@ empty or malformed name is refused, never read as none. The dispatcher's admissi
 that reader yet. It is a claim: the verifier permits `profile.run` only when the request's
 `childScript` equals the grant's, both ways, so while no dispatcher sends one, a grant binding a
 child script is refused. The credential-proxy credential's readers accept it as `child_script`, at
-the `read` tier only and never beside a trigger, `interactive` or a report run. Nothing writes the
+the `read` tier only and never beside a trigger or `interactive`. Nothing writes the
 block key, the grant field or the claim yet; a delegation's child, a fresh root, never inherits
 one.
 
@@ -992,7 +992,7 @@ unchanged, and a worker that predates the part ignores it.
 `{"sessionTurnCredential": {"token"}}` (#5624, Track 7): a credential-proxy credential for that
 task, on the submission rather than the pod, because one session pod can serve several people in a
 thread. The gateway mints it behind `A2A_MINT_RUN_CLAIMS` (off by default): a claims-only
-credential (`requester` and `interactive`, no target, permit, trigger, scheduled run or report run) signed with
+credential (`requester` and `interactive`, no target, permit, trigger or scheduled run) signed with
 the session-signing seed it alone mounts (`A2A_SESSION_SIGNING_SEED_FILE`, read afresh on every
 mint so a rotated key is used at the next turn). It names the turn's task, the `chat` profile, the
 requester's tier when it is minted (at submission, or at the pod's ask below), and the session pod and the UID the API server gives it at that
@@ -1502,8 +1502,8 @@ Lifecycle:
     terminal on `…events`. A genuine race produces exactly one counted post-final drop, and
     the counter does not distinguish it from a forged one. A second expected case: the
     dispatcher's terminal on a profile task's `…supervisor` written twice, identical (a
-    dispatcher restart between its publish and its settle, or, on the six-token form, a
-    send whose ack was lost: its envelope id is drawn again after a failed send, #6883);
+    dispatcher restart between its publish and its settle, or a send whose ack was
+    lost: its envelope id is drawn again after a failed send, on both forms, #6883);
     readers take the first, and the second is one counted post-final drop on every read
     of the task. The one exception to "exactly
     one" is a profile task on a latched install settled with the reason

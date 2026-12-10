@@ -1,6 +1,6 @@
 # MCP server
 
-A [Model Context Protocol](https://modelcontextprotocol.io) endpoint for one install, so an external coding agent or IDE host can talk to it. It is a console client of the install's A2A bus: it holds its own bus credential, `console-mcp`, and nothing else. On the bus it reads what the console page reads and sends messages the way the page does, but it can't publish on the console's confirmation subject.
+A [Model Context Protocol](https://modelcontextprotocol.io) endpoint for one install, so an external coding agent or IDE host can talk to it. It is a console client of the install's A2A bus: it holds its own bus credential, `console-mcp`, and nothing else. On the bus it reads the task, directory and topic streams and sends messages through the A2A gateway's console door, but it can't publish on the door's confirmation subject.
 
 It answers `connection_status`, `read_topics` and `inspect_pr`, the turn tools `send_message` and `task_control`, `manage_session`, and `poll_events`, and serves the workstation bridge's swarm view. Further tools come in later changes.
 
@@ -92,7 +92,7 @@ The original client's `switch`, `debug_on`, `debug_off`, `transcript` and `clear
 
 ## Sending a turn to an AgentProfile
 
-`send_message` takes two optional fields that send the turn straight to an AgentProfile instead of the conversation's agent, as the A2A console can:
+`send_message` takes two optional fields that send the turn straight to an AgentProfile instead of the conversation's agent:
 
 - `addressee`: the profile's name, for example `cluster`. It must be one subject token: no spaces, dots or wildcards.
 - `parameters`: the profile's task parameters, an object of string values, for `cluster` its `project`, `location` and `cluster`. They are refused without an `addressee`.

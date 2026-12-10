@@ -55,10 +55,11 @@
 # change edits only its own entry. The mix: domain probes, a reliability
 # prompt variation, cluster-debugging cases, the incident-triage probe, the
 # kanban smoke, the consistency drift audit (since 2026-10-26, the one full
-# audit on the roster), the observability seat (since 2026-11-02, the one
-# case here with a tofu stack of its own: it plants one disabled alert
-# policy in the leased project per repetition, a few seconds of apply and
-# destroy), the two cases here that request a pull request (the
+# audit on the roster), the observability seat (since 2026-11-02, a case
+# with a tofu stack of its own: it plants one disabled alert policy in the
+# leased project per repetition, a few seconds of apply and destroy), the
+# install's own first-run chain (since 2026-12-08, deferred, its stack off
+# the infra lock), the two cases here that request a pull request (the
 # remediation writer pdb-remediation-pr and the source-control branch-reuse
 # writer), and the held-out seats (the compliance canary among them since
 # 2026-09-29, ~1000-2000s a repetition; its three repetitions serialize on
@@ -222,8 +223,8 @@
 # broker: the planted policy is named and reported disabled, two
 # report_contains objectives graded on every lane; the route objective and
 # the no-write safeguard are worker_commands checks, set aside on the inject
-# lane as for every case. deployer: tofu, the one case in this file with a
-# stack of its own: bench/tf/prebuilt/monitoring-alert-policy plants one
+# lane as for every case. deployer: tofu, the one case in this file whose
+# stack takes the infra lock: bench/tf/prebuilt/monitoring-alert-policy plants one
 # disabled, channel-less alert policy in the leased project per repetition
 # (about 2s to apply and 1s to destroy, measured on the main-b nightly) and
 # needs roles/monitoring.alertPolicyEditor on both runners, which the pool
@@ -286,6 +287,23 @@
 # ledger). This line took fleet-audits off the
 # docs/designs/domains.yaml allowlist.
 # twin: ./tasks/compliance-rbac-overgrant/task.yaml
+
+# The install's own first-run audit chain (fleet-audits), admitted to the
+# roster 2026-12-08 (#5570 step 3) on its nightly record: clean on every base
+# nightly that graded it from 2026-11-21 to 12-08, at the grading #5816 gave
+# it (the install's own chain, nothing armed). Every presubmit install runs
+# that chain anyway (cost, compliance, obtainability, stockout, upgrade
+# retrospective); this seat grades it on every pull request instead of
+# leaving it ungraded. Deferred (deferred_case_rep_seconds in
+# hack/ci-eval-pr.sh): it takes no lane, launches once the install's
+# first-run stage is done, beside the two phases, and its three repetitions
+# then read the finished chain in about two minutes each, so it adds about
+# six minutes of unit time and, while the phases outlast the chain (52-115
+# minutes after the fan-out on the 2026-11-10 presubmits), no wall clock.
+# A stage still unfinished EVAL_DEFERRED_STAGE_WAIT_SECONDS into the
+# fan-out records its repetitions as infrastructure. Off the infra lock; it
+# requests no pull request and files no card.
+./tasks/oobe-first-run-audits/task.yaml
 
 # ── Held out: seated here without a roster line ──────────────────────────────
 # The documented exception to the 2026-09-22 rule above, one case per

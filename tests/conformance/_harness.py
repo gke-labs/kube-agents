@@ -64,6 +64,7 @@ import fleet_scope_args  # noqa: E402
 import mcp_policy  # noqa: E402
 import scope_exclude  # noqa: E402
 import task_confinement  # noqa: E402
+import task_credential  # noqa: E402
 import watcher_policy  # noqa: E402
 
 # The name the gateway redactor is registered under in sys.modules when a test
@@ -644,12 +645,20 @@ SOURCES: dict[str, Source] = {
         "agents/platform/scripts/audit_report_store.py",
         ("ALLOWED_SUBJECT_ENV", "DEFAULT_API_SERVER", "DEFAULT_REPORTS_DIR"),
     ),
-    # The task-credential verifier, read as text for the same reason
-    # (cryptography). The A3 permit row spells this permit as a literal; a
-    # rename in the verifier turns the anchor check red.
+    # The task-credential verifier, read as text. The A3 permit row spells
+    # this permit as a literal; a rename in the verifier turns the anchor
+    # check red.
     "task_credential_verifier": Source(
         "agents/platform/scripts/task_credential.py",
         ('PERMIT_VCS_UNATTENDED_WRITE = "vcs:unattended-write"',),
+    ),
+    # The credentials that the two verifiers share: signed with fixed test
+    # keys, each with the clock that it was signed for. The A3 row of the
+    # task gate reads the valid one and two refused ones; the row of the
+    # exec handler reads the valid one.
+    "task_credential_fixtures": Source(
+        "a2a/taskcred/testdata/credential_proxy_fixtures.json",
+        ('"name": "valid"', '"name": "tampered after signing"', '"name": "signed by an untrusted key, naming it"'),
     ),
     "operator_metrics_peer": Source(
         "k8s-operator/internal/controller/platformagent_manifests.go",
