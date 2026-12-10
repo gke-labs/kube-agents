@@ -99,10 +99,10 @@ class PlanTest(unittest.TestCase):
     def test_no_line_plans_nothing(self):
         self.assertEqual([], overrides.plan({}, {"aiohttp": "3.14.3"}))
 
-    def test_a_package_hermes_does_not_ship_is_refused(self):
-        with self.assertRaises(SystemExit) as raised:
-            overrides.plan({"kubernetes": "40.0.0"}, {"aiohttp": "3.14.3"})
-        self.assertIn("does not hold", str(raised.exception))
+    def test_a_package_hermes_does_not_ship_is_not_installed_by_name(self):
+        lines = {"aiohttp": "3.14.4", "propcache": "0.5.0"}
+        self.assertEqual(["aiohttp==3.14.4"], overrides.plan(lines, {"aiohttp": "3.14.3"}))
+        self.assertEqual([], overrides.plan({"kubernetes": "40.0.0"}, {"aiohttp": "3.14.3"}))
 
     def test_a_line_hermes_reached_or_passed_says_drop_the_line(self):
         for shipped in ("3.14.4", "3.14.5", "3.14.4.post1", "1!1.0"):
@@ -174,6 +174,23 @@ class ClosedTest(unittest.TestCase):
         ):
             with self.subTest(after=after), self.assertRaises(SystemExit):
                 overrides.closed({"aiohttp": "3.14.4"}, self.BEFORE, after)
+
+    def test_a_dependency_a_raised_package_adds_passes_with_a_line(self):
+        after = {"aiohttp": "3.14.4", "yarl": "1.22.0", "idna": "3.11", "propcache": "0.5.0"}
+        overrides.closed({"aiohttp": "3.14.4", "propcache": "0.5.0"}, self.BEFORE, after)
+
+    def test_an_added_dependency_at_another_version_is_refused(self):
+        after = {"aiohttp": "3.14.4", "yarl": "1.22.0", "idna": "3.11", "propcache": "0.5.1"}
+        with self.assertRaises(SystemExit) as raised:
+            overrides.closed({"aiohttp": "3.14.4", "propcache": "0.5.0"}, self.BEFORE, after)
+        self.assertIn("not at its override: propcache==0.5.0 (installed: 0.5.1)", str(raised.exception))
+
+    def test_a_line_for_a_package_nothing_brought_is_refused(self):
+        after = {"aiohttp": "3.14.4", "yarl": "1.22.0", "idna": "3.11"}
+        for lines in ({"aiohttp": "3.14.4", "kubernetes": "40.0.0"}, {"aiohttp": "3.14.4", "aiohtpp": "3.14.4"}):
+            with self.subTest(lines=lines), self.assertRaises(SystemExit) as raised:
+                overrides.closed(lines, self.BEFORE, after)
+            self.assertIn("does not hold, and no raised package brought it", str(raised.exception))
 
     def test_a_line_that_did_not_take_is_refused(self):
         with self.assertRaises(SystemExit) as raised:

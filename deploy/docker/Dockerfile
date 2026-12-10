@@ -355,12 +355,14 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # The Python packages are the ones in python-security-overrides.txt; that file
 # says how it is read and which of them Hermes pins, and
 # patches/apply_python_overrides.py holds the rules, each with its tests. A line
-# names a package Hermes' venv holds and is only ever an upgrade: a name the
-# venv does not hold fails the build, and so does a line Hermes has reached or
-# passed, so a Hermes bump cannot be moved back to an older package by a line
-# nobody dropped. Versions are compared as Python versions, not as text. The
-# install may move the file's packages and no other; a dependency it would pull
-# forward needs a line of its own. No line at all installs nothing.
+# names a package Hermes' venv holds and is only ever an upgrade: a line Hermes
+# has reached or passed fails the build, so a Hermes bump cannot be moved back
+# to an older package by a line nobody dropped. Versions are compared as Python
+# versions, not as text. The install may move the file's packages and no other;
+# a dependency it would pull forward needs a line of its own, and so does one
+# it would add. The build installs no line by name for a package the venv does
+# not hold, and fails if no raised package brought it. No line at all installs
+# nothing.
 #
 # Hermes sets a release-age filter for uv (`exclude-newer` in its
 # pyproject.toml), and uv obeys it in this build. `overrides unfiltered` takes
