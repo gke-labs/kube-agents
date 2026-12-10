@@ -5672,7 +5672,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn('tmp, err := os.MkdirTemp(stagingParent, "curator-project-")', project)
         self.assertIn("defer func() { _ = os.RemoveAll(stagingParent) }()", project)
         # Staged beside RepoDir, never in it (readers walk all of RepoDir),
-        # and an answer with no archive (so no label) never syncs the bank.
+        # and an answer with no archive, labelled or not, never syncs the bank.
         self.assertIn("return filepath.Join(filepath.Dir(clean), filepath.Base(clean)+projectStagingSuffix)",
                       body(curator, "func (c *Curator) projectStagingDir("))
         self.assertIn('if len(tarBytes) == 0 {\n\t\t\treturn "", errNotProjectSnapshot', project)
@@ -5687,6 +5687,7 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # fetch passes false, and every request passes false or the fetch's
         # own expectProject through.
         fetches = re.findall(r"\bc\.fetchBrokerSnapshotLocked\(ctx, [^,]+, (\w+), ", curator)
+        self.assertEqual(len(fetches), curator.count("c.fetchBrokerSnapshotLocked("))
         self.assertEqual(sorted(fetches), ["false", "true"])
         self.assertEqual(1, curator.count("c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, "))
         requests = re.findall(r"\bc\.postBrokerSnapshotRequest\((.*?)\n\t*\}, (\w+)\)", curator, re.S)
