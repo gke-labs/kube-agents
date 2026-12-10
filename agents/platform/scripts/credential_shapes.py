@@ -395,8 +395,9 @@ CUT_PREFIX_SHAPES: tuple[re.Pattern[str], ...] = tuple(
 # A token a tool wrapped across a line break (#8296, the tool-output side of
 # #8092, under the same rule the answer scrubber takes). The head is a
 # token's prefix and as much of the joiner alphabet as follows it
-# (WRAPPED_TOKEN_HEAD), ending in one of WRAPPED_TOKEN_JOINERS; then a line
-# break, the next line's indent, and the run that starts that line. The head,
+# (WRAPPED_TOKEN_HEAD), ending in one of WRAPPED_TOKEN_JOINERS; then any spaces
+# or tabs, a line break, the next line's indent, and the run that starts that
+# line. The head,
 # the break and the run become one REDACTED when:
 # - the run is all its line holds up to the line's end (trailing spaces or
 #   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that blanks
@@ -538,7 +539,12 @@ def _wrapped_token_span(text: str, head: re.Match[str]) -> tuple[int, int] | Non
     """
     if head.end() == head.start() or text[head.end() - 1] not in WRAPPED_TOKEN_JOINERS:
         return None
-    rest = WRAPPED_TOKEN_REST.match(text, head.end())
+    # Blanks between the joiner and the break are still the line's end, as
+    # `_wrapped_chain_end` reads them on every later line (#9003).
+    at = head.end()
+    while at < len(text) and text[at] in _BLANKS:
+        at += 1
+    rest = WRAPPED_TOKEN_REST.match(text, at)
     if rest is None or not _wrapped_rest_ends_its_line(text, rest.end()):
         return None
     joined = head.group(0) + rest.group(1)

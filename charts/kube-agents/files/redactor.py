@@ -323,15 +323,17 @@ class AuditRedactor:
         PREFIXED_SK_TOKEN_PATTERN,
         OPENAI_TOKEN_PATTERN,
     )
+    # Eight or more characters a part, the credential broker's minimum
+    # (credential_shapes.py), so the two read the same JWTs (#9003).
     JWT_PATTERN = re.compile(
-        r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}"
+        r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"
     )
     # A token wrapped past a line break (#8296; the answer scrubber's rule
     # from #8092, which the credential broker's tool-output redactor follows
     # too). The head is a token's prefix and as much of the joiner alphabet
     # as follows it (WRAPPED_TOKEN_HEAD_PATTERN), ending in one of
-    # WRAPPED_TOKEN_JOINERS; then a line break, the next line's indent, and the
-    # run that starts that line. The head, the break and the run become one
+    # WRAPPED_TOKEN_JOINERS; then any spaces or tabs, a line break, the next
+    # line's indent, and the run that starts that line. The head, the break and the run become one
     # marker when:
     # - the run is all its line holds up to the line's end (trailing spaces or
     #   tabs allowed), or up to closing brackets (WRAPPED_TOKEN_ENDS) that
@@ -1021,7 +1023,12 @@ class AuditRedactor:
         """
         if head.end() == head.start() or text[head.end() - 1] not in cls.WRAPPED_TOKEN_JOINERS:
             return None
-        rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, head.end())
+        # Blanks between the joiner and the break are still the line's end,
+        # as `_wrapped_chain_end` reads them on every later line (#9003).
+        at = head.end()
+        while at < len(text) and text[at] in " \t":
+            at += 1
+        rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, at)
         if rest is None or not cls._wrapped_rest_ends_its_line(text, rest.end()):
             return None
         joined = head.group(0) + rest.group(1)

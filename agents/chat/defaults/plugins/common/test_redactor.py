@@ -756,6 +756,33 @@ class TestWrappedToken(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(expected, AuditRedactor.redact_text(text))
 
+    def test_blanks_after_a_wrapped_tokens_first_line_are_its_lines_end(self):
+        # Spaces or tabs between the first line's joiner and its break are
+        # read as the later lines' are (#9003), as the broker reads them.
+        for blanks in (" ", "\t", " \t "):
+            with self.subTest(blanks=repr(blanks)):
+                text = f"v {self.HEAD}{blanks}\nMID-\n{self.REST}\nnext\n"
+                self.assertEqual(f"v {self.MARK}\nnext\n", AuditRedactor.redact_text(text))
+        # Blanks don't make a wrap of what isn't one: a head ending in a letter
+        # or digit, or a next line that holds more than one run.
+        for text, kept in (
+            (f"v {self.HEAD}TAIL0 \nNEXT0\n", "\nNEXT0\n"),
+            (f"v {self.HEAD} \nnext line of the log\n", "\nnext line of the log\n"),
+        ):
+            with self.subTest(text=text):
+                out = AuditRedactor.redact_text(text)
+                self.assertTrue(out.endswith(kept), out)
+
+    def test_a_jwt_wrapped_inside_its_last_part_goes_at_eight_characters(self):
+        # The broker's minimum (credential_shapes.py, #9003): eight or more
+        # characters a part. Seven on the first rest isn't a JWT to either.
+        head = "eyJ" + "A" * 20 + "." + "B" * 20 + "."
+        for n, taken in ((7, False), (8, True), (9, True)):
+            with self.subTest(n=n):
+                text = f"t {head}\n{'C' * (n - 1)}-\n{'D' * 20}\nnext\n"
+                out = AuditRedactor.redact_text(text)
+                self.assertEqual(taken, out == f"t {self.MARK}\nnext\n", out)
+
     def test_a_wrapped_token_stops_at_a_line_that_is_not_one_run_alone(self):
         for text, expected in (
             (f"v {self.HEAD}\nMID-\nnext line of the log\n", f"v {self.MARK}\nnext line of the log\n"),

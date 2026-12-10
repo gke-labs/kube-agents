@@ -553,6 +553,33 @@ class WrappedTokenTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual((expected, 1), cs.redact_tool_output_counted(text))
 
+    def test_blanks_after_a_wrapped_tokens_first_line_are_its_lines_end(self) -> None:
+        # Spaces or tabs between the first line's joiner and its break are
+        # read as the later lines' are (#9003).
+        for blanks in (" ", "\t", " \t "):
+            with self.subTest(blanks=repr(blanks)):
+                text = f"v: {WRAPPED_HEAD}{blanks}\nMID-\n{WRAPPED_REST}\nnext\n"
+                self.assertEqual((f"v: {cs.REDACTED}\nnext\n", 1), cs.redact_tool_output_counted(text))
+        # Blanks don't make a wrap of what isn't one: a head ending in a letter
+        # or digit, or a next line that holds more than one run.
+        for text, kept in (
+            (f"v: {WRAPPED_HEAD}TAIL0 \nNEXT0\n", "\nNEXT0\n"),
+            (f"v: {WRAPPED_HEAD} \nnext line of the log\n", "\nnext line of the log\n"),
+        ):
+            with self.subTest(text=text):
+                out, _ = cs.redact_tool_output_counted(text)
+                self.assertTrue(out.endswith(kept), out)
+
+    def test_a_jwt_wrapped_inside_its_last_part_goes_at_eight_characters(self) -> None:
+        # The gateway's redactor reads the same minimum (#9003): eight or more
+        # characters a part. Seven on the first rest isn't a JWT to either.
+        head = "eyJ" + "A" * 20 + "." + "B" * 20 + "."
+        for n, taken in ((7, False), (8, True), (9, True)):
+            with self.subTest(n=n):
+                text = f"t: {head}\n{'C' * (n - 1)}-\n{'D' * 20}\nnext\n"
+                out, _ = cs.redact_tool_output_counted(text)
+                self.assertEqual(taken, out == f"t: {cs.REDACTED}\nnext\n", out)
+
     def test_a_wrapped_token_stops_at_a_line_that_is_not_one_run_alone(self) -> None:
         # The line after the last run taken is the output's own: a key and its
         # separator, a sentence, a quoted value, a run after a bracket on the
