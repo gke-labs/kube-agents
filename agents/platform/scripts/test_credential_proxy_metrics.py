@@ -58,6 +58,11 @@ _STUB_FAILING_EXIT = 3
 # loopback address, so an assertion that the listener bound on it cannot be
 # satisfied by a hard-coded loopback bind.
 _PROBE_HOST = "10.96.0.9"
+# The role shares `serve` installs on CredentialProxyHandler, whose class
+# default is None (unbounded). A test that calls `serve` puts them back: a later
+# class left with serve's bounded shares (session 2, scope 1 by default) gets
+# 503 busy when its next request beats the previous release.
+_SERVE_SHARES = ("session_slots", "profile_slots", "scope_slots", "lifecycle", "readings_sweep")
 
 
 def _parse(exposition):
@@ -2070,6 +2075,10 @@ class ServeWiringTest(unittest.TestCase):
 
     class _Stop(Exception):
         pass
+
+    def setUp(self):
+        for attribute in _SERVE_SHARES:
+            self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
 
     def _serve(self, metrics_port, env_value=None, started=None, unix_server=None, health_port=0, health_started=None, host="127.0.0.1"):
         tmp = tempfile.TemporaryDirectory()

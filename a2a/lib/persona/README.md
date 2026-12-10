@@ -189,7 +189,7 @@ persona adapter yet.
   - A profile worker's core-agent tool grant is read from this rendering
     (`workeradapter.PersonaToolPolicy`). It grants
     `read_file` the read tools, `shell` any command
-    (compound ones included, as Claude Code's Bash), `web_search` Gemini's
+    (compound ones included), `web_search` Gemini's
     server-side Google Search, and each MCP server's listed tools; no
     file-write tool. A turn whose persona grants the shell runs in
     core-agent's mode that doesn't refuse an unmatched call, since its allow
@@ -204,9 +204,9 @@ persona adapter yet.
     `python3 -c`) passes unseen; and its search gate refuses a search-shaped
     command such as `grep -rn` or `find .` while the native `grep` and
     `glob` tools are registered. The shell's boundary is the pod's sandbox
-    and the broker, as on Claude Code. Without the shell, the read
+    and the broker. Without the shell, the read
     tools stay inside the workspace. Search is server-side and not gated
-    per call, as WebSearch is on Claude Code, and works only where the
+    per call, and works only where the
     model endpoint offers it beside function calls (Gemini 3 or later, by
     model name). A side call, such as the summary that compacts a long
     history, goes out with no server-side tool on any model name.
@@ -221,7 +221,8 @@ persona adapter yet.
     `-` and `/`, and a script when the persona doesn't grant `shell`.
   - The server name `a2a` is reserved, for every harness, for the worker's
     own delegate server, which the worker adds per turn (core-agent: on a
-    session turn that may delegate; a profile turn's waits on #6789).
+    session turn that may delegate, and on a turn of a profile that
+    delegates when its task may delegate).
 
 ## An example
 

@@ -234,12 +234,16 @@ type Dispatcher struct {
 	taskKeys        []string
 	taskMaxLifetime time.Duration
 
-	mu        sync.Mutex
-	started   time.Time
-	active    map[holdKey]*holding
-	offers    map[offerKey]chan lib.DispatchAccept
-	waiting   map[holdKey]waiting
-	lastAdmit map[string]time.Time
+	mu      sync.Mutex
+	started time.Time
+	active  map[holdKey]*holding
+	offers  map[offerKey]chan lib.DispatchAccept
+	waiting map[holdKey]waiting
+	// heldNoticed is the held submissions whose hold notice is on their
+	// task (sayHeld): one per hold, kept in memory, so a restart may say it
+	// once more. Health prunes it of tasks neither waiting nor held.
+	heldNoticed map[holdKey]bool
+	lastAdmit   map[string]time.Time
 	// released is the lease keys of tasks whose final renewal came while no
 	// hold here had them, by when: settled, not failed, when the
 	// submission comes back.
@@ -404,18 +408,19 @@ func New(cfg Config, bus *lib.Client, src Source, pool Pool, verifier Verifier, 
 	return &Dispatcher{
 		cfg: cfg, bus: bus, src: src, pool: pool, verifier: verifier, log: log, now: time.Now,
 		mint: mint, taskKeys: taskKeys, taskMaxLifetime: maxLifetime,
-		active:     map[holdKey]*holding{},
-		offers:     map[offerKey]chan lib.DispatchAccept{},
-		waiting:    map[holdKey]waiting{},
-		lastAdmit:  map[string]time.Time{},
-		released:   map[string]time.Time{},
-		verified:   map[holdKey]permit{},
-		answers:    map[string]*answerBudget{},
-		orphanBusy: map[string]bool{},
-		orphanSem:  make(chan struct{}, orphanLookups),
-		subs:       map[string]lib.HeldSubscription{},
-		binding:    map[string]bool{},
-		granted:    map[string]bool{},
+		active:      map[holdKey]*holding{},
+		offers:      map[offerKey]chan lib.DispatchAccept{},
+		waiting:     map[holdKey]waiting{},
+		heldNoticed: map[holdKey]bool{},
+		lastAdmit:   map[string]time.Time{},
+		released:    map[string]time.Time{},
+		verified:    map[holdKey]permit{},
+		answers:     map[string]*answerBudget{},
+		orphanBusy:  map[string]bool{},
+		orphanSem:   make(chan struct{}, orphanLookups),
+		subs:        map[string]lib.HeldSubscription{},
+		binding:     map[string]bool{},
+		granted:     map[string]bool{},
 
 		grantedProfiles: map[string]bool{},
 		regrants:        []*regrantSlot{{}},
@@ -856,6 +861,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	if errors.Is(err, errHeldBack) {
 		d.noteWaiting(hk, del.Received(), waitBreaker)
 		log.Debug("held back at admission; the submission stays queued", "reason", waitBreaker)
+		d.sayHeld(ctx, log, del, hk, waitBreaker)
 		_ = del.Nak(d.cfg.RetryDelay)
 		return
 	}
@@ -898,6 +904,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 		}
 		d.noteWaiting(hk, del.Received(), why)
 		log.Debug("over a cap; the submission stays queued", "cap", why)
+		d.sayHeld(ctx, log, del, hk, why)
 		_ = del.Nak(d.cfg.RetryDelay)
 		return
 	}
@@ -961,6 +968,9 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 			d.noteWaiting(hk, del.Received(), ReasonNoWorker)
 			log.Info("no worker took the task; the submission stays queued")
 		}
+		// Said while the holding is still this delivery's, so a redelivery
+		// can't dispatch or end the task between the release and the notice.
+		d.sayHeld(ctx, log, del, hk, handOffWait(err))
 		d.release(h, false)
 		if ctx.Err() == nil {
 			_ = del.Nak(d.cfg.RetryDelay)

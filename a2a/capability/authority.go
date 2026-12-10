@@ -58,8 +58,11 @@ func RequesterBackendFromAuthority(raw json.RawMessage) (string, error) {
 // parent's carried profile chain and its scope (#5686). The gateway alone
 // writes it; the dispatcher reads it to re-check a profile parent's child.
 type Via struct {
-	TaskID       string   `json:"taskId"`
-	Session      string   `json:"session"`
+	TaskID  string `json:"taskId"`
+	Session string `json:"session"`
+	// WaitCards: the gateway's word that the executor holds this child's
+	// turn while its cards run (#8909, gateway AuthorityVia.WaitCards).
+	WaitCards    bool     `json:"waitCards,omitempty"`
 	ProfileChain []string `json:"profileChain,omitempty"`
 	Scope        Scope    `json:"scope,omitempty"`
 }

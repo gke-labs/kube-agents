@@ -121,6 +121,14 @@
       "description": "The helpers AgentProfile's persona (agents/helpers/persona) as a persona image (a2a/Dockerfile.persona-helpers): a manifest that grants no tools and a short instructions file under /files, text only, on Debian for the staging copy."
     },
     {
+      "name": "persona-helpers-cluster",
+      "origin": "first-party",
+      "repository": "ghcr.io/gke-labs/kube-agents/persona-helpers-cluster",
+      "tagPolicy": "release",
+      "pulledBy": "The worker pods of the helpers-cluster AgentProfile, when the chart's profiles.helpersCluster.enabled renders it: mounted at /persona, or copied there by a staging init container where image volumes are unavailable.",
+      "description": "The helpers-cluster AgentProfile's persona (agents/helpers-cluster/persona) as a persona image (a2a/Dockerfile.persona-helpers-cluster): a manifest that grants no tools and declares the cluster target, and a short instructions file under /files, text only, on Debian for the staging copy."
+    },
+    {
       "name": "persona-project-planner",
       "origin": "first-party",
       "repository": "ghcr.io/gke-labs/kube-agents/persona-project-planner",
