@@ -1,5 +1,5 @@
 {
-  "version": "fa4c7a29df6c6dbf",
+  "version": "3133845e4db9a77b",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -137,7 +137,8 @@
       "account": "TRUSTED",
       "grants": {
         "publish": [
-          "credential.schedule.ask.*"
+          "credential.schedule.ask.*",
+          "_INBOX.session-revocations.>"
         ],
         "subscribe": [
           "credential.session.turnend",

@@ -4398,9 +4398,9 @@ type a2aGrantRow struct {
 	// accountLevel is the $JS.API discovery the principal may make with no
 	// stream in the subject.
 	accountLevel []string
-	// noReplies is a principal that publishes nothing and so waits on no
-	// reply: its subscribe list holds no inbox. The broker's revocation
-	// process, whose publish allow is held off whole by a deny of `>`.
+	// noReplies is a principal that waits on no reply in its inbox: its
+	// subscribe list holds no inbox. The broker's one identity, which reads
+	// the schedule answers in a namespace of their own.
 	noReplies bool
 	// wholesale records a principal that holds $JS.API.>. No row sets it
 	// any more -- seed came off the wildcard in #1306, worker in #1393 and
@@ -4779,8 +4779,8 @@ func TestEveryNATSUserGrantIsEnumeratedAndStreamScoped(t *testing.T) {
 		a2aSessionRevocationsUser: {
 			// The broker's one identity: core subscriptions (the turn-end
 			// subject, the schedule answers) and one core publish (the
-			// schedule asks), no inbox, no stream verb and no account-level
-			// JetStream subject.
+			// schedule asks) beside its own inbox, no inbox subscription, no
+			// stream verb and no account-level JetStream subject.
 			callout:   true,
 			noReplies: true,
 		},

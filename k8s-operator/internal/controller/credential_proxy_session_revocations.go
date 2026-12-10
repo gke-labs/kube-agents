@@ -81,9 +81,10 @@ const (
 //     schedule tool call on credential.schedule.ask.<pod> and reads the
 //     gateway's answer under credential.schedule.reply.>.
 //
-// So it publishes exactly the schedule asks, and subscribes to exactly the
-// turn-end subject and the schedule answers. No other identity reads the
-// answers, and it names no inbox, so it waits on no reply in one. Core NATS
+// So it publishes exactly the schedule asks and its own inbox, which nothing
+// reads, and subscribes to exactly the turn-end subject and the schedule
+// answers. No other identity reads the answers, and it subscribes to no inbox,
+// so it waits on no reply in one. Core NATS
 // only: no JetStream subject on either side. The user name now understates
 // the identity; #9149 tracks renaming it.
 //
@@ -102,6 +103,10 @@ func sessionRevocationsIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a
 		serviceAccount: a2aServiceAccountName(ns, agentServiceAccountName(agent)),
 		publish: []string{
 			a2aScheduleAskWildcard,
+			// Its own inbox, the one every principal's publish list names
+			// (TestEveryNATSUserGrantIsEnumeratedAndStreamScoped, rule 4).
+			// Nothing reads it: the identity subscribes to no inbox.
+			"_INBOX.session-revocations.>",
 		},
 		subscribe: []string{
 			a2aSessionTurnEndSubject,

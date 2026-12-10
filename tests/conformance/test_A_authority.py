@@ -5062,9 +5062,14 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         needs, and it holds no inbox and no JetStream at all.
         """
         grants = self._rendered_publish_grants()
-        self.assertEqual(["credential.schedule.ask.*"], grants.get("session-revocations"), "the broker identity's publish grants")
+        self.assertEqual(
+            ["credential.schedule.ask.*", "_INBOX.session-revocations.>"],
+            grants.get("session-revocations"),
+            "the broker identity's publish grants: the asks and its own inbox, which nothing reads",
+        )
         body = h.go_function_body(h.text("a2a_session_revocations"), "sessionRevocationsIdentity")
-        self.assertNotRegex(body, r"denyPublish|denySubscribe|\$JS|_INBOX", "the broker identity grows a deny, an inbox or a JetStream subject")
+        self.assertNotRegex(body, r"denyPublish|denySubscribe|\$JS", "the broker identity grows a deny or a JetStream subject")
+        self.assertEqual(1, body.count("_INBOX."), "the broker identity names an inbox beyond its own publish one")
         consts = self._go_string_consts(h.text("a2a_session_revocations"), h.text("a2a_identities"))
         self.assertEqual("credential.schedule.ask.*", consts.get("a2aScheduleAskWildcard"), "the schedule-ask subject")
         self.assertEqual("credential.schedule.reply.>", consts.get("a2aScheduleReplyWildcard"), "the schedule-answer namespace")

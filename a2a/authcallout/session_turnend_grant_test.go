@@ -16,8 +16,8 @@ import (
 // other principal, narrowed ones with their attested pods included, publishes
 // the subject and is refused, or (sys, in its own account) is heard by no
 // one; and the revocation principal publishes only the schedule asks (cron
-// epic #4685, piece 4), and subscribes to nothing beyond the turn-end subject
-// and the schedule answers.
+// epic #4685, piece 4) and its own inbox, and subscribes to nothing beyond the
+// turn-end subject and the schedule answers.
 func TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal(t *testing.T) {
 	h, others := connectEveryRenderedPrincipal(t)
 
@@ -44,15 +44,15 @@ func TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal(t *testing.T) {
 	}
 
 	// The revocation principal's own surface: it publishes the schedule asks
-	// and nothing else, its own inbox, the answers and the turn-end subject
-	// included, and subscribes to nothing beyond the turn-end subject and the
-	// schedule answers.
+	// and its own inbox (which nothing reads) and nothing else, the answers
+	// and the turn-end subject included, and subscribes to nothing beyond the
+	// turn-end subject and the schedule answers.
 	t.Run("session-revocations", func(t *testing.T) {
 		checkPublish(t, reader.nc, reader.v, map[string]bool{
 			lib.SessionTurnEndSubject:              true,
 			lib.ScheduleAskPrefix + "pod-a":        false,
 			lib.ScheduleReplyPrefix + "r1":         true,
-			"_INBOX.session-revocations.x":         true,
+			"_INBOX.session-revocations.x":         false,
 			"credential.schedule.other":            true,
 			"a2a.tasks.chat-otter-0001.task-1.in":  true,
 			"$JS.API.STREAM.INFO.TASKS":            true,

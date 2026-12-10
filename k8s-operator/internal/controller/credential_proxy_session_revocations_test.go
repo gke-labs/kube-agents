@@ -81,7 +81,7 @@ func publishReaches(allow, deny []string) bool {
 
 // The broker identity's grants, exactly (cron epic #4685, piece 4 widened
 // them): it subscribes to the turn-end subject and the schedule answers, and
-// publishes the schedule asks, nothing else, on the broker's own
+// publishes the schedule asks and its own inbox, nothing else, on the broker's own
 // ServiceAccount, through the callout, in the gateway's account.
 func TestTheBrokerIdentityHoldsTurnEndsAndScheduleAsksAlone(t *testing.T) {
 	agent := identityTestAgent()
@@ -98,8 +98,8 @@ func TestTheBrokerIdentityHoldsTurnEndsAndScheduleAsksAlone(t *testing.T) {
 	switch {
 	case !slices.Equal(id.subscribe, []string{a2aSessionTurnEndSubject, "credential.schedule.reply.>"}):
 		t.Errorf("subscribe %q, want only %q and the schedule answers", id.subscribe, a2aSessionTurnEndSubject)
-	case !slices.Equal(id.publish, []string{"credential.schedule.ask.*"}):
-		t.Errorf("publish %q, want only the schedule asks", id.publish)
+	case !slices.Equal(id.publish, []string{"credential.schedule.ask.*", "_INBOX.session-revocations.>"}):
+		t.Errorf("publish %q, want only the schedule asks and its own inbox", id.publish)
 	case len(id.denyPublish) != 0:
 		t.Errorf("publish deny %q, want none: the allow is the whole surface", id.denyPublish)
 	case len(id.denySubscribe) != 0 || id.narrowing != "" || id.credsKey != "":
