@@ -5283,7 +5283,7 @@ Mutation(
     Mutation(
         "C1-delegate-adapter-skips-batch-entries",
         "a2a/worker-adapter/delegate.go",
-        ('if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Parameters: e.Parameters}); why != "" {',
+        ('if why := validateDelegate(lib.DelegateRequest{Addressee: e.Addressee, Text: e.Text, Script: e.Script, Parameters: e.Parameters}); why != "" {',
          'if why := ""; why != "" {'),
         "test_C1_the_delegate_text_cap_is_spelled_once",
         "stop validating each batch entry in the worker-adapter's "
@@ -5293,7 +5293,7 @@ Mutation(
     Mutation(
         "C1-delegate-adapter-checks-the-wrong-batch-text",
         "a2a/worker-adapter/delegate.go",
-        ("Text: e.Text, Parameters: e.Parameters}); why", 'Text: "ok", Parameters: e.Parameters}); why'),
+        ("Text: e.Text, Script: e.Script, Parameters: e.Parameters}); why", 'Text: "ok", Script: e.Script, Parameters: e.Parameters}); why'),
         "test_C1_the_delegate_text_cap_is_spelled_once",
         "validate each batch entry with a fixed text instead of its own: the "
         "per-entry call still runs, but no entry's real text is capped",
