@@ -283,7 +283,7 @@ const (
 	// scheduled reports have no store of their own.
 	noChatPlatformMessageFormat = "Neither Google Chat nor Slack is enabled, so the agent's proactive posts -- " +
 		"alerts, drift reports, scheduled reports -- have no chat to go to. Its audit findings %s; alerts are still triaged " +
-		"on the board, and other scheduled reports are not delivered. Ask the agent for the audits in the console's chat pane, " +
+		"on the board, and other scheduled reports are not delivered. Ask the agent for the audits in the web console, if it is enabled, " +
 		"or read the volume with kubectl exec. Enable spec.integration.slack or spec.integration.googleChat " +
 		"(SLACK_* or GOOGLE_CHAT_* in install.env) to deliver them in chat."
 	noChatPlatformWithRepo = "stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests)"
@@ -342,18 +342,20 @@ const (
 	//
 	// Both status writers carry it, updateStatusReady and
 	// updateStatusDegraded, because the strip happens at render and the render
-	// is above both of them: three refusals park the CR on Degraded after the
-	// Pod has already been written (A2AProvisionFailed,
-	// ShellSandboxKeysMissing), and ShellSandboxKeysMissing is where a bare
+	// is above both of them: some refusals park the CR on Degraded after the
+	// Pod has already been written (A2AProvisionFailed, A2ATLSSecretHeld,
+	// ShellSandboxKeysMissing, and A2ACredsSecretUnowned when the A2A stack's
+	// own ensure meets it), and ShellSandboxKeysMissing is where a bare
 	// `helm install` sits indefinitely -- the chart renders the sandbox's
 	// authorized-keys Secret only when a public key is supplied. That is the
 	// same chart-default install the webhook is off on, so the one park most
 	// likely to hold a dropped hostPath was the one saying nothing about it.
 	//
-	// The Degraded writer carries it on those three only. The other four
+	// The Degraded writer carries it on those only. The other
 	// refusals return before the render (ForbiddenVolumeMount,
 	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound,
-	// EgressAllowlistRefused), so the Pod left running on such a pass is
+	// EgressAllowlistRefused, and A2ACredsSecretUnowned where the ensure
+	// before the workload meets it), so the Pod left running on such a pass is
 	// whatever the previous pass rendered -- and on an operator rolled out
 	// over a CR whose Deployment a pre-fix render gave real hostPath mounts,
 	// writing the condition there would report the mounts gone while they are
@@ -363,6 +365,7 @@ const (
 	hostPathDroppedConditionType = "VolumesDropped"
 	hostPathDroppedReason        = "HostPathVolumeDropped"
 	watcherTokenDroppedReason    = "WatcherTokenVolumeDropped" // #nosec G101 -- Condition reason, not a credential
+	caBundleDroppedReason        = "A2ACABundleEntryDropped"
 	// hostPathDroppedEntryFormat renders one dropped entry as the author would
 	// find it in the spec: field, index, name, and the host path it asked for.
 	hostPathDroppedEntryFormat = "%s[%d] %q (hostPath %s)"
@@ -416,6 +419,19 @@ const (
 		"of the Pod template the operator renders, along with every volumeMount naming them: %s. That token belongs " +
 		"to the gateway's agent-api-auth container alone; any other container holding it would hold the broker's " +
 		"watcher role on every fleet cluster. Remove the entries from the spec to clear this condition."
+	// caBundleDroppedMessageFormat is the same condition's report of the
+	// entries the render strips for shadowing the bus CA bundle (#3698):
+	// a2aStripCABundleVolume and a2aStripCABundleMountPath. The webhook
+	// refuses them, so a CR reaches the strip only when admission did not
+	// run, or was admitted before the reservation existed.
+	caBundleDroppedMountEntryFormat = "%s[%d] %q (mountPath %s)"
+	storagesField                   = "spec.deployment.storages"
+	caBundleDroppedMessageFormat    = "Entries that would shadow the A2A bus CA bundle are left out of the Pod template " +
+		"the operator renders: %s. The agent Pod carries the operator's bundle as volume " + agentv1alpha1.A2ANATSCAVolumeName +
+		", mounted at " + agentv1alpha1.A2ANATSCAMountPath + " in the platform-agent container; a second volume of that " +
+		"name, or a mount at, under or above that path, is refused by the API server or replaces or hides the bundle. " +
+		"A container that mounts " + agentv1alpha1.A2ANATSCAVolumeName + " by name gets the operator's bundle. Remove " +
+		"the entries from the spec to clear this condition."
 	hostPathDroppedEntrySeparator = ", "
 	// hostPathDroppedEntryBudget bounds the joined entries, and
 	// hostPathDroppedOverflowFormat counts whatever did not fit. Volume names
@@ -558,6 +574,14 @@ type PlatformAgentReconciler struct {
 	// busWalkProgress is the bus version walk's memory per PlatformAgent UID
 	// (*a2aBusWalkProgress): the hop it is on and its passing reads.
 	busWalkProgress sync.Map
+	// busServersSeen is each PlatformAgent's bus pods (UID, start time,
+	// image, phase, restart count) at the last read of their /varz, so a
+	// steady bus is read again only when a pod changes (a2aBusPodsChanged).
+	busServersSeen sync.Map
+	// busServersSettled is, per PlatformAgent UID, whether the last read of
+	// the bus servers found every server that answered at the record; a bus counts
+	// as steady only when it did (a2aBusServersSettled).
+	busServersSettled sync.Map
 	// busWalkMigrationNoted records, per CR and recorded hop, that the Event
 	// saying a busReplicas change waits for the walk has gone.
 	busWalkMigrationNoted sync.Map
@@ -1170,6 +1194,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	// The pass's profile-namespace failures, for the ProfileNamespaceReady
+	// condition the status writers set (profile_namespace_condition.go).
+	ctx = withProfileNamespaceFailures(ctx)
 	// A bus migration's Jobs and pods are not watched, so while one runs
 	// every return polls it (busMigrationRequeue), whichever branch it takes;
 	// a clean requeue and an error keep their own retry.
@@ -1309,7 +1336,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
 		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
-		exitWrite(a2aConsoleCondition, r.syncA2AConsole(ctx, instance))
+		exitWrite(a2aConsoleCondition, r.clearRetiredA2AConsoleCondition(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
 		// Last, so it outlives every status writer of its pass
 		// (TestDispatcherJobModeOutlivesTheStatusWritersOfItsPass).
@@ -1665,6 +1692,25 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// not whether; the ensure is idempotent and returns the Secret when it is
 	// there.
 	if _, err := r.ensureA2ACredsSecret(ctx, renderAgent); err != nil {
+		// A Secret at its name that this PlatformAgent does not control is
+		// refused, not adopted (its passwords are of unknown origin). That
+		// waits on a person deleting it, so the pass parks Degraded naming the
+		// Secret and the remedy rather than failing with nothing in status,
+		// and looks again on a timer: the delete raises no event this
+		// controller watches. It parks before the workload renders, so it
+		// takes step 11e's rescue and reconciles the network guardrails first.
+		var unowned *a2aCredsSecretUnownedError
+		if goerrors.As(err, &unowned) {
+			log.Info(unowned.Error())
+			guardrailErr := r.reconcileAgentNetworkGuardrails(ctx, renderAgent)
+			if statusErr := r.updateStatusDegraded(ctx, instance, reasonA2ACredsSecretUnowned, unowned.Error(), workloadNotRendered); statusErr != nil {
+				return ctrl.Result{}, statusErr
+			}
+			if guardrailErr != nil {
+				return ctrl.Result{}, guardrailErr
+			}
+			return ctrl.Result{RequeueAfter: earlyRequeue(a2aCredsSecretUnownedRequeue)}, nil
+		}
 		return ctrl.Result{}, fmt.Errorf("failed to ensure A2A NATS creds: %w", err)
 	}
 	// 12a. The inference gateway's caller keys and their map, and whether
@@ -1744,6 +1790,28 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// the dispatcher's failing doesn't undo what it did to Job mode.
 	dispatcherJobMode = a2aState.dispatcherJobMode
 	dispatcherCeiling = a2aState.dispatcherCeiling
+	// A bus TLS Secret the operator deleted to replace, held by another
+	// controller's finalizers: nothing this pass can do clears it, and as a
+	// bare error it would retry with nothing in status saying why. Park it
+	// Degraded with the Secret and its finalizers named, and come back on a
+	// timer, since a foreign Secret's finalizer going raises no watched event.
+	var tlsHeld *a2aTLSSecretHeldError
+	if goerrors.As(err, &tlsHeld) {
+		if statusErr := r.updateStatusDegraded(ctx, instance, reasonA2ATLSSecretHeld, tlsHeld.Error(), workloadRendered); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{RequeueAfter: earlyRequeue(a2aTLSSecretHeldRequeue)}, nil
+	}
+	// The A2A stack ensures the bus creds Secret again; one planted between
+	// the ensure before the workload and this one parks the same way.
+	var credsUnowned *a2aCredsSecretUnownedError
+	if goerrors.As(err, &credsUnowned) {
+		log.Info(credsUnowned.Error())
+		if statusErr := r.updateStatusDegraded(ctx, instance, reasonA2ACredsSecretUnowned, credsUnowned.Error(), workloadRendered); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{RequeueAfter: earlyRequeue(a2aCredsSecretUnownedRequeue)}, nil
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -4318,14 +4386,10 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	if err := r.reconcileLiteLLMNetworkPolicy(ctx, guardrailAgent, netpolProf); err != nil {
 		errs = append(errs, err)
 	}
-	// The A2A console requires NetworkPolicy enforcement. A refused pass never
-	// reaches reconcileA2A, so a console left running on an install recorded
-	// as enforcing none is removed here too, before the A2AConsole condition
-	// says it isn't run. Its bus login goes on the next full pass.
-	if a2aConsoleRefused(agent) {
-		if err := r.removeA2AConsole(ctx, agent); err != nil {
-			errs = append(errs, err)
-		}
+	// A refused pass never reaches reconcileA2A, so the retired A2A console
+	// an older release ran is removed here too (removeRetiredA2AConsole).
+	if err := r.removeRetiredA2AConsole(ctx, agent); err != nil {
+		errs = append(errs, err)
 	}
 	return goerrors.Join(errs...)
 }
@@ -5229,7 +5293,10 @@ func setBusProvisionedCondition(agent *agentv1alpha1.PlatformAgent, want bool, j
 // syncA2AConditions keeps the render-derived conditions true of this
 // pass on the paths that rendered the stack and then park Degraded
 // (A2AProvisionFailed, ShellSandboxKeysMissing), where updateStatusDegraded
-// is handed the CR and the refusal and nothing else. Without it an install
+// is handed the CR and the refusal and nothing else. Not A2ATLSSecretHeld,
+// nor A2ACredsSecretUnowned from the A2A stack's own ensure: those parks
+// return from inside reconcileA2A, before the bus is reconciled, so the
+// conditions this keeps are left as the last full pass wrote them. Without it an install
 // upgraded from an operator that darkened its gateway, parked on a failing
 // Job re-run, would keep the legacy NoChatBackend condition with the gateway
 // running, and an install parked on missing sandbox keys for a day would never record
@@ -5782,6 +5849,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// one status write, not a write per pass (#1392).
 	hostPathDroppedMsg := hostPathDroppedMessage(agent, workloadRollIncomplete)
 	hostPathDroppedUnchanged := hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg)
+	// A full pass: no failure means a clean one, so the condition goes.
+	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
+	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
 
 	// The replica cap, the same class: present while the spec asks for more
 	// gateway replicas than the render runs, absent otherwise, and compared on
@@ -5923,6 +5993,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		noChatPlatformUnchanged &&
 		sandboxPinnedUnchanged &&
 		hostPathDroppedUnchanged &&
+		profileNamespaceUnchanged &&
 		replicasLimitedUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
@@ -6010,6 +6081,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setNoChatPlatformCondition(agent, noChatPlatformMsgNow, now)
 	setShellSandboxImagePinnedCondition(agent, sandboxPinnedMsg, now)
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now)
+	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
@@ -6420,13 +6492,17 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 
 // volumesDroppedReason returns the VolumesDropped condition's Reason for the
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
-// is among them, and WatcherTokenVolumeDropped when only watcher-token volumes
-// or mounts are dropped.
+// is among them, WatcherTokenVolumeDropped when a watcher-token volume or
+// mount is and no hostPath is, and A2ACABundleEntryDropped when only entries
+// shadowing the bus CA bundle are dropped.
 func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	if len(hostPathVolumes(agent)) > 0 {
 		return hostPathDroppedReason
 	}
-	return watcherTokenDroppedReason
+	if len(watcherTokenDroppedEntries(agent)) > 0 {
+		return watcherTokenDroppedReason
+	}
+	return caBundleDroppedReason
 }
 
 // hostPathDroppedConditionCurrent reports whether the VolumesDropped condition
@@ -6584,7 +6660,47 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	if entries := watcherTokenDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(watcherAudienceDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
+	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
 	return strings.Join(parts, " ")
+}
+
+// caBundleDroppedEntries names, field and index, each user entry the render
+// strips for shadowing the bus CA bundle: a volume on either volume list under
+// the bundle's name, and an extraVolumeMounts entry or a storage whose mount
+// path is at, under or above the bundle's. The same predicates as
+// a2aStripCABundleVolume and a2aStripCABundleMountPath, read back against the
+// spec.
+func caBundleDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
+	if agent.Spec.Deployment == nil {
+		return nil
+	}
+	var entries []string
+	for _, list := range []struct {
+		field   string
+		volumes []corev1.Volume
+	}{
+		{hostPathExtraVolumesField, agent.Spec.Deployment.ExtraVolumes},
+		{hostPathSidecarVolumesField, agent.Spec.Deployment.SidecarVolumes},
+	} {
+		for i, v := range list.volumes {
+			if v.Name == a2aNATSCABundleVolumeName {
+				entries = append(entries, fmt.Sprintf(watcherAudienceDroppedEntryFormat, list.field, i, v.Name))
+			}
+		}
+	}
+	for i, m := range agent.Spec.Deployment.ExtraVolumeMounts {
+		if agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
+			entries = append(entries, fmt.Sprintf(caBundleDroppedMountEntryFormat, extraVolumeMountsField, i, m.Name, m.MountPath))
+		}
+	}
+	for i, st := range agent.Spec.Deployment.Storages {
+		if agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
+			entries = append(entries, fmt.Sprintf(caBundleDroppedMountEntryFormat, storagesField, i, st.Name, st.MountPath))
+		}
+	}
+	return entries
 }
 
 // watcherTokenDroppedEntries names, field and index, each user volume and bare
@@ -7114,12 +7230,14 @@ const (
 	// ReservedServiceAccountName, ForbiddenVolumeMount,
 	// ShellSandboxCannotBeDisabled, RuntimeClassNotFound.
 	brokerNotReconciled workloadRenderState = iota
-	// workloadNotRendered is the refusal between the broker's reconcile and the
-	// render, which returns with the workload untouched:
-	// EgressAllowlistRefused.
+	// workloadNotRendered is the refusals between the broker's reconcile and
+	// the render, which return with the workload untouched:
+	// EgressAllowlistRefused, and A2ACredsSecretUnowned from the ensure
+	// before the workload.
 	workloadNotRendered
-	// workloadRendered is the two refusals below the render:
-	// A2AProvisionFailed, ShellSandboxKeysMissing.
+	// workloadRendered is the refusals below the render: A2AProvisionFailed,
+	// A2ATLSSecretHeld, ShellSandboxKeysMissing, and A2ACredsSecretUnowned
+	// when the A2A stack's own ensure meets a Secret planted mid-pass.
 	workloadRendered
 )
 
@@ -7245,14 +7363,19 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	if rendered != brokerNotReconciled {
 		execReady = r.readCredentialProxyExecReady(ctx, agent)
 	}
-	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) {
+	// A park reached few of the profile-namespace sites, so it writes a
+	// failure it hit and never clears one.
+	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
+	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) {
 		return nil
 	}
 
 	// If the cached agent missed the status condition due to watch event lag,
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
-		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady)
+		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false)
 	}) {
 		return nil
 	}
@@ -7277,6 +7400,7 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
+	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
 	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
 	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /

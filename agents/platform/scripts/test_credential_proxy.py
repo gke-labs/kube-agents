@@ -11,6 +11,7 @@ import queue
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http import HTTPStatus
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -7726,6 +7727,21 @@ class RequiredRoleTest(unittest.TestCase):
             credential_proxy.required_roles(credential_proxy.TEAMS_INBOUND_ROUTE),
         )
 
+    def test_the_teams_socket_route_admits_the_inbound_receiver_alone(self):
+        self.assertEqual(
+            (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,),
+            credential_proxy.required_roles(credential_proxy.TEAMS_SOCKET_ROUTE),
+        )
+        # The exact entries sit ahead of the Teams prefix, which would otherwise
+        # take the path and leave the receiver out.
+        prefixes = [prefix for prefix, _ in credential_proxy.ROUTE_ROLES]
+        self.assertLess(prefixes.index(credential_proxy.TEAMS_SOCKET_ROUTE), prefixes.index("/v1/chat/teams/"))
+        self.assertLess(prefixes.index(credential_proxy.TEAMS_INBOUND_ROUTE), prefixes.index("/v1/chat/teams/"))
+        # The outbound API, under the prefix, stays closed to the receiver.
+        self.assertNotIn(
+            credential_proxy.CALLER_ROLE_TEAMS_INBOUND, credential_proxy.required_roles("/v1/chat/teams/api")
+        )
+
     def test_the_a2a_event_route_stays_its_own(self):
         self.assertEqual(
             (credential_proxy.CALLER_ROLE_A2A_CHAT,),
@@ -7745,7 +7761,9 @@ class RequiredRoleTest(unittest.TestCase):
             "/v1/chat/teams/events/ack",
             "/v1/chat/teams/events/nack",
             "/v1/chat/teams/api",
+            "/v1/chat/teams/socket",
         )
+        receiver_alone = (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,)
         self.assertEqual((credential_proxy.CALLER_ROLE_CHAT,), credential_proxy._teams_route_roles(False))
         self.assertEqual(
             (credential_proxy.CALLER_ROLE_CHAT, credential_proxy.CALLER_ROLE_A2A_CHAT),
@@ -7754,9 +7772,10 @@ class RequiredRoleTest(unittest.TestCase):
         for armed in (False, True):
             consumer = credential_proxy._teams_route_roles(armed)
             # The intake's exact entry carries the consumer roles plus the
-            # inbound receiver's; the prefix entry carries the consumer roles.
+            # inbound receiver's; the prefix entry carries the consumer roles;
+            # the socket connect's entry is the receiver's alone either way.
             table = tuple(
-                (prefix, consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,))
+                (prefix, consumer + receiver_alone)
                 if prefix == credential_proxy.TEAMS_INBOUND_ROUTE
                 else (prefix, consumer) if prefix == "/v1/chat/teams/" else (prefix, roles)
                 for prefix, roles in credential_proxy.ROUTE_ROLES
@@ -7769,7 +7788,9 @@ class RequiredRoleTest(unittest.TestCase):
                     # not this table, holds the receiver to POST on the exact path.
                     want = consumer
                     if path.startswith(credential_proxy.TEAMS_INBOUND_ROUTE):
-                        want = consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,)
+                        want = consumer + receiver_alone
+                    if path.startswith(credential_proxy.TEAMS_SOCKET_ROUTE):
+                        want = receiver_alone
                     self.assertEqual(want, credential_proxy.required_roles(path), (armed, path))
                 self.assertEqual(
                     (credential_proxy.CALLER_ROLE_CHAT,),
@@ -7943,6 +7964,100 @@ class RolePermitsTest(unittest.TestCase):
         for command in ("GET", "POST"):
             handler, principal = self._handler(intake, credential_proxy.CALLER_ROLE_CHAT)
             handler.command = command
+            self.assertTrue(handler._role_permits(principal))
+
+    def test_the_teams_inbound_receiver_reaches_the_socket_connect_by_post_alone(self):
+        """The receiver's second route: POST on the exact socket-connect path.
+        The pull, the receipts, the outbound API, a GET of the new path and any
+        longer path that starts with it all stay refused."""
+        intake = credential_proxy.TEAMS_INBOUND_ROUTE
+        connect = credential_proxy.TEAMS_SOCKET_ROUTE
+        role = credential_proxy.CALLER_ROLE_TEAMS_INBOUND
+        self.assertEqual(frozenset({intake, connect}), credential_proxy.TEAMS_INBOUND_ROLE_ROUTES)
+        for path in (intake, connect):
+            handler, principal = self._handler(path, role)
+            handler.command = "POST"
+            self.assertTrue(handler._role_permits(principal), path)
+            self.assertEqual([], handler.replies)
+        for command, path in (
+            ("GET", connect),
+            ("PUT", connect),
+            ("DELETE", connect),
+            ("POST", connect + "/"),
+            ("POST", connect + "/amer"),
+            ("POST", connect + "s"),
+            ("POST", connect + "?geo=amer"),
+            ("GET", intake),
+            ("POST", intake + "/ack"),
+            ("POST", intake + "/nack"),
+            ("POST", "/v1/chat/teams/api"),
+            ("POST", "/v1/chat/teams/"),
+            ("POST", "/v1/chat/api"),
+            ("POST", "/v1/chat/slack/api"),
+            ("POST", "/v1/exec"),
+        ):
+            with self.subTest(command=command, path=path):
+                handler, principal = self._handler(path, role)
+                handler.command = command
+                with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                    self.assertFalse(handler._role_permits(principal))
+                status, payload = handler.replies[0]
+                self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_the_socket_connect_admits_the_inbound_receiver_alone(self):
+        """Only the receiver opens sockets: every other role is refused the
+        connect call, the Teams consumer's roles included, which the intake,
+        the pull and the outbound API admit."""
+        connect = credential_proxy.TEAMS_SOCKET_ROUTE
+        receiver = credential_proxy.CALLER_ROLE_TEAMS_INBOUND
+        handler, principal = self._handler(connect, receiver)
+        handler.command = "POST"
+        self.assertTrue(handler._role_permits(principal))
+        self.assertEqual([], handler.replies)
+        refused = [role for role in credential_proxy.CALLER_ROLES if role != receiver]
+        for role in (
+            credential_proxy.CALLER_ROLE_CHAT,
+            credential_proxy.CALLER_ROLE_A2A_CHAT,
+            credential_proxy.CALLER_ROLE_SHELL,
+            credential_proxy.CALLER_ROLE_PROFILE,
+        ):
+            self.assertIn(role, refused)
+        for role in refused:
+            for path in (connect, connect + "/amer"):
+                with self.subTest(refused=role, path=path):
+                    handler, principal = self._handler(path, role)
+                    handler.command = "POST"
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    status, payload = handler.replies[0]
+                    self.assertEqual((HTTPStatus.FORBIDDEN, "CALLER_ROLE_FORBIDDEN"), (status, payload["code"]))
+
+    def test_the_socket_connect_stays_the_receivers_alone_where_the_a2a_gateway_serves_teams(self):
+        """With the A2A gateway armed as the Teams consumer the other Teams
+        routes admit the a2a-chat role as well; the connect call still admits
+        neither consumer."""
+        connect = credential_proxy.TEAMS_SOCKET_ROUTE
+        consumer = credential_proxy._teams_route_roles(True)
+        table = tuple(
+            (prefix, consumer + (credential_proxy.CALLER_ROLE_TEAMS_INBOUND,))
+            if prefix == credential_proxy.TEAMS_INBOUND_ROUTE
+            else (prefix, consumer) if prefix == "/v1/chat/teams/" else (prefix, roles)
+            for prefix, roles in credential_proxy.ROUTE_ROLES
+        )
+        with mock.patch.object(credential_proxy, "ROUTE_ROLES", table):
+            for role in consumer:
+                with self.subTest(refused=role):
+                    # The consumer reaches its own routes and not this one.
+                    handler, principal = self._handler("/v1/chat/teams/api", role)
+                    handler.command = "POST"
+                    self.assertTrue(handler._role_permits(principal))
+                    handler, principal = self._handler(connect, role)
+                    handler.command = "POST"
+                    with self.assertLogs(credential_proxy.LOGGER, level="WARNING"):
+                        self.assertFalse(handler._role_permits(principal))
+                    self.assertEqual(HTTPStatus.FORBIDDEN, handler.replies[0][0])
+            handler, principal = self._handler(connect, credential_proxy.CALLER_ROLE_TEAMS_INBOUND)
+            handler.command = "POST"
             self.assertTrue(handler._role_permits(principal))
 
     def test_the_shell_cannot_reach_a_chat_route(self):
@@ -9282,10 +9397,43 @@ class ServeRefusesAnUnauthenticatedTCPListenerTest(unittest.TestCase):
 class ServeTestsPutTheSharesBackTest(unittest.TestCase):
     """Each class that calls `serve` leaves the role shares as it found them."""
 
+    @staticmethod
+    def _calls_serve(case):
+        stack = [
+            member.__code__
+            for member in vars(case).values()
+            if isinstance(member, types.FunctionType)
+        ]
+        while stack:
+            code = stack.pop()
+            if "serve" in code.co_names:
+                return True
+            stack.extend(const for const in code.co_consts if isinstance(const, types.CodeType))
+        return False
+
     def test_each_serve_class_restores_the_shares(self):
+        import test_credential_proxy_metrics
+
         for attribute in _SERVE_SHARES:
             self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
-        for case in (BackendSocketModeTest, ServeArmsTheReadOnlyGateTest, ServeRefusesAnUnauthenticatedTCPListenerTest):
+        cases = (
+            BackendSocketModeTest,
+            ServeArmsTheReadOnlyGateTest,
+            ServeRefusesAnUnauthenticatedTCPListenerTest,
+            ServeStartsNoRelayOnAnExecPodTest,
+            test_credential_proxy_metrics.ServeWiringTest,
+        )
+        discovered = {
+            obj
+            for module in (sys.modules[__name__], test_credential_proxy_metrics)
+            for obj in vars(module).values()
+            if isinstance(obj, type)
+            and issubclass(obj, unittest.TestCase)
+            and obj is not ServeTestsPutTheSharesBackTest
+            and self._calls_serve(obj)
+        }
+        self.assertSetEqual(set(cases), discovered)
+        for case in cases:
             with self.subTest(case=case.__name__):
                 before = {attribute: getattr(CredentialProxyHandler, attribute) for attribute in _SERVE_SHARES}
                 result = unittest.TestResult()
@@ -13484,6 +13632,559 @@ class ScopeExecRouteTest(unittest.TestCase):
         self.assertFalse(self.calls.exists())
 
 
+class TeamsSocketConnectTest(unittest.TestCase):
+    """POST /v1/chat/teams/socket: the socket-mode connect call the broker makes
+    under the bot's token, and the four fields it hands back."""
+
+    BOT_TOKEN = "bot-framework-token-0123456789"
+    SOCKET_TOKEN = "one-socket-access-token-abcdef"
+    SOCKET_QUERY = "hub=teams&asrs_request_id=req-query-marker"
+    SOCKET_URL = "https://kube-amer.service.signalr.net/client/?" + SOCKET_QUERY
+    CONNECTION_ID = "h5Kq_3x-AbCdEfGhIjKlMn"
+
+    def _relay(self):
+        relay = TeamsRelay(app_id="app-id-123", app_password="app-password-zyx", tenant_id="tenant-1")
+        relay._token = self.BOT_TOKEN
+        relay._token_expires_at = time.time() + 3600
+        return relay
+
+    def _answer(self, **changes):
+        answer = {
+            "url": self.SOCKET_URL,
+            "accessToken": self.SOCKET_TOKEN,
+            "expiresIn": 600,
+            "protocolVersion": 1,
+        }
+        answer.update(changes)
+        return answer
+
+    @staticmethod
+    def _response(answer):
+        raw = answer if isinstance(answer, bytes) else json.dumps(answer).encode("utf-8")
+        resp = mock.MagicMock()
+        resp.read.return_value = raw
+        resp.__enter__.return_value = resp
+        return resp
+
+    def _http_error(self, status, body=b"", headers=None):
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        return urllib.error.HTTPError(
+            "https://amer.botapi.skype.com/v3/websockets/connect", status, "x", headers or {}, io.BytesIO(raw)
+        )
+
+    def _post(self, body, *, relay="default", opener=None, raw=None):
+        """Serve one request through the Teams POST handler with the opener
+        stubbed; returns (status, payload, headers, log lines, opener mock)."""
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.path = credential_proxy.TEAMS_SOCKET_ROUTE
+        handler.command = "POST"
+        data = raw if raw is not None else json.dumps(body).encode("utf-8")
+        handler.headers = {"Content-Length": str(len(data))}
+        handler.rfile = io.BytesIO(data)
+        handler.max_request_bytes = 65536
+        handler.teams_relay = self._relay() if relay == "default" else relay
+        captured = {}
+        handler._json = lambda status, payload, headers=None: captured.update(
+            status=status, payload=payload, headers=headers
+        )
+        if opener is None:
+            opener = {"return_value": self._response(self._answer())}
+        with (
+            mock.patch.object(credential_proxy._TEAMS_OPENER, "open", **opener) as opened,
+            self.assertLogs("credential-proxy", level="INFO") as logs,
+        ):
+            # A line of the test's own, so a path that logs nothing still leaves the block.
+            credential_proxy.LOGGER.info("socket test request")
+            handler._handle_teams_post()
+        lines = [line for line in logs.output if "socket test request" not in line]
+        return captured["status"], captured["payload"], captured["headers"], lines, opened
+
+    def _assert_nothing_leaks(self, payload, headers, lines):
+        """No response body, response header or log line carries the bot's
+        token, the socket's access token or the socket URL's query."""
+        for text in (json.dumps(payload), json.dumps(headers), "\n".join(lines)):
+            self.assertNotIn(self.BOT_TOKEN, text)
+            self.assertNotIn("app-password-zyx", text)
+            self.assertNotIn(self.SOCKET_QUERY, text)
+            self.assertNotIn("req-query-marker", text)
+        for text in (json.dumps(headers), "\n".join(lines)):
+            self.assertNotIn(self.SOCKET_TOKEN, text)
+
+    def test_teams_socket_success_answers_the_four_fields_and_nothing_else(self):
+        extra = self._answer(negotiateVersion=1, botKey="app-id-123", debug={"accessToken": "second-token"})
+        status, payload, headers, lines, _ = self._post(
+            {"geo": "amer"}, opener={"return_value": self._response(extra)}
+        )
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(
+            {"url": self.SOCKET_URL, "accessToken": self.SOCKET_TOKEN, "expiresIn": 600, "protocolVersion": 1},
+            payload,
+        )
+        self.assertIsNone(headers)
+        self.assertEqual(1, len(lines), lines)
+        self.assertIn("geo=amer", lines[0])
+        self.assertIn("outcome=connected", lines[0])
+        self._assert_nothing_leaks({}, headers, lines)
+
+    def test_teams_socket_protocol_version_reads_null_when_microsoft_sends_none(self):
+        answer = self._answer()
+        del answer["protocolVersion"]
+        for upstream in (answer, self._answer(protocolVersion=None)):
+            status, payload, _, _, _ = self._post({"geo": "emea"}, opener={"return_value": self._response(upstream)})
+            self.assertEqual(HTTPStatus.OK, status)
+            self.assertEqual({"url", "accessToken", "expiresIn", "protocolVersion"}, set(payload))
+            self.assertIsNone(payload["protocolVersion"])
+        status, payload, _, _, _ = self._post(
+            {"geo": "emea"}, opener={"return_value": self._response(self._answer(protocolVersion="1.0", expiresIn=599.5))}
+        )
+        self.assertEqual((HTTPStatus.OK, "1.0", 599.5), (status, payload["protocolVersion"], payload["expiresIn"]))
+
+    def test_teams_socket_upstream_request_is_a_bodyless_post_with_the_bot_token(self):
+        for geo in credential_proxy.TEAMS_SOCKET_GEOS:
+            with self.subTest(geo=geo):
+                status, _, _, _, opened = self._post({"geo": geo})
+                self.assertEqual(HTTPStatus.OK, status)
+                opened.assert_called_once()
+                request = opened.call_args.args[0]
+                self.assertEqual(f"https://{geo}.botapi.skype.com/v3/websockets/connect", request.full_url)
+                self.assertEqual("POST", request.get_method())
+                self.assertIsNone(request.data)
+                self.assertEqual(
+                    {"Authorization": f"Bearer {self.BOT_TOKEN}", "Content-length": "0"},
+                    dict(request.header_items()),
+                )
+                self.assertEqual(
+                    credential_proxy.TEAMS_SOCKET_CONNECT_TIMEOUT_SECONDS, opened.call_args.kwargs["timeout"]
+                )
+        self.assertEqual(("amer", "emea", "apac"), credential_proxy.TEAMS_SOCKET_GEOS)
+        # The connect host is not a service URL the relay accepts for activities.
+        self.assertEqual(
+            ("smba.trafficmanager.net", "api.botframework.com"), credential_proxy.TEAMS_TRUSTED_SERVICE_HOSTS
+        )
+        self.assertFalse(credential_proxy.is_trusted_teams_service_url("https://amer.botapi.skype.com/"))
+
+    def test_teams_socket_replaces_goes_upstream_as_its_header(self):
+        status, _, _, lines, opened = self._post({"geo": "apac", "replaces": self.CONNECTION_ID})
+        self.assertEqual(HTTPStatus.OK, status)
+        request = opened.call_args.args[0]
+        self.assertEqual(
+            {
+                "Authorization": f"Bearer {self.BOT_TOKEN}",
+                "Content-length": "0",
+                "X-ms-socket-replaces-connection-id": self.CONNECTION_ID,
+            },
+            dict(request.header_items()),
+        )
+        self.assertEqual("x-ms-socket-replaces-connection-id", credential_proxy.TEAMS_SOCKET_REPLACES_HEADER)
+        self.assertIn("replacing=True", lines[0])
+        longest = "a" * credential_proxy.TEAMS_SOCKET_REPLACES_MAX_CHARS
+        status, _, _, _, opened = self._post({"geo": "apac", "replaces": longest})
+        self.assertEqual(HTTPStatus.OK, status)
+        self.assertEqual(longest, opened.call_args.args[0].get_header("X-ms-socket-replaces-connection-id"))
+
+    def test_teams_socket_refuses_a_bad_request_before_any_upstream_call(self):
+        too_long = "a" * (credential_proxy.TEAMS_SOCKET_REPLACES_MAX_CHARS + 1)
+        bodies = (
+            # geo
+            {},
+            {"geo": ""},
+            {"geo": "AMER"},
+            {"geo": "amer "},
+            {"geo": "us"},
+            {"geo": "amer.evil.example/x?"},
+            {"geo": "amer\n"},
+            {"geo": None},
+            {"geo": 1},
+            {"geo": ["amer"]},
+            {"geo": {"name": "amer"}},
+            # replaces
+            {"geo": "amer", "replaces": ""},
+            {"geo": "amer", "replaces": None},
+            {"geo": "amer", "replaces": 7},
+            {"geo": "amer", "replaces": ["abc"]},
+            {"geo": "amer", "replaces": too_long},
+            {"geo": "amer", "replaces": "abc def"},
+            {"geo": "amer", "replaces": "abc\r\nx-injected: 1"},
+            {"geo": "amer", "replaces": "abc\n"},
+            {"geo": "amer", "replaces": "abc=="},
+            {"geo": "amer", "replaces": "abc/def"},
+            {"geo": "amer", "replaces": "abc.def"},
+            {"geo": "amer", "replaces": "abé"},
+            # any other key
+            {"geo": "amer", "url": "https://example.com/"},
+            {"geo": "amer", "serviceUrl": "https://smba.trafficmanager.net/teams/"},
+            {"geo": "amer", "replaces": self.CONNECTION_ID, "extra": True},
+        )
+        for body in bodies:
+            with self.subTest(body=body):
+                status, payload, headers, lines, opened = self._post(body)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+                self.assertEqual({"error"}, set(payload))
+                opened.assert_not_called()
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=bad_request", lines[0])
+                self.assertNotIn("evil.example", lines[0])
+                self.assertNotIn("x-injected", lines[0])
+                self._assert_nothing_leaks(payload, headers, lines)
+        # A body that is not a JSON object, or not JSON, or absent.
+        for raw in (b'["amer"]', b'"amer"', b"null", b"geo=amer", b""):
+            with self.subTest(raw=raw):
+                status, payload, _, lines, opened = self._post(None, raw=raw)
+                self.assertEqual(HTTPStatus.BAD_REQUEST, status)
+                self.assertEqual({"error"}, set(payload))
+                opened.assert_not_called()
+                self.assertIn("outcome=bad_request", lines[0])
+
+    def test_teams_socket_malformed_upstream_answer_is_a_502_that_echoes_nothing(self):
+        token = self.SOCKET_TOKEN
+        no_url = self._answer()
+        del no_url["url"]
+        no_token = self._answer()
+        del no_token["accessToken"]
+        no_expiry = self._answer()
+        del no_expiry["expiresIn"]
+        answers = (
+            # not an object
+            b"not json",
+            b"",
+            b"\xff\xfe",
+            json.dumps([self._answer()]).encode(),
+            json.dumps(token).encode(),
+            b"null",
+            # url
+            no_url,
+            self._answer(url=None),
+            self._answer(url=""),
+            self._answer(url=["https://kube.service.signalr.net/"]),
+            self._answer(url="http://kube.service.signalr.net/client/?t=req-query-marker"),
+            self._answer(url="wss://kube.service.signalr.net/client/"),
+            self._answer(url="//kube.service.signalr.net/client/"),
+            self._answer(url="kube.service.signalr.net/client/"),
+            self._answer(url="https://user@kube.service.signalr.net/client/"),
+            self._answer(url="https://user:pass@kube.service.signalr.net/client/"),
+            self._answer(url="https://@kube.service.signalr.net/client/"),
+            self._answer(url="https://evilservice.signalr.net.example.com/client/"),
+            self._answer(url="https://kube.service.signalr.net.example.com/client/"),
+            self._answer(url="https://xservice.signalr.net/client/"),
+            self._answer(url="https://signalr.net/client/"),
+            self._answer(url="https://example.com/service.signalr.net/"),
+            self._answer(url="https://example.com/?h=.service.signalr.net"),
+            self._answer(url="https://example.com/#.service.signalr.net"),
+            self._answer(url="https://example.com\\@kube.service.signalr.net/"),
+            self._answer(url="https://kube.service.signalr.net\\@example.com/"),
+            self._answer(url="https://kube.service.signalr.net:port/client/"),
+            self._answer(url="https://kube.service.signalr.net./client/"),
+            self._answer(url="https://kube.service.signalr.net/client/ x"),
+            self._answer(url="https://kube.service.signalr.net/\nclient/"),
+            self._answer(url=" https://kube.service.signalr.net/client/"),
+            # accessToken
+            no_token,
+            self._answer(accessToken=""),
+            self._answer(accessToken=None),
+            self._answer(accessToken=12345),
+            self._answer(accessToken=[token]),
+            # expiresIn
+            no_expiry,
+            self._answer(expiresIn=0),
+            self._answer(expiresIn=-1),
+            self._answer(expiresIn=-0.5),
+            self._answer(expiresIn="600"),
+            self._answer(expiresIn=None),
+            self._answer(expiresIn=True),
+            self._answer(expiresIn=[600]),
+            json.dumps(self._answer()).replace("600", "NaN").encode(),
+            json.dumps(self._answer()).replace("600", "Infinity").encode(),
+            # protocolVersion
+            self._answer(protocolVersion={"major": 1}),
+            self._answer(protocolVersion=[1]),
+            self._answer(protocolVersion=True),
+            self._answer(protocolVersion=1.5),
+            self._answer(protocolVersion="v" * (credential_proxy.TEAMS_SOCKET_PROTOCOL_VERSION_MAX_CHARS + 1)),
+            # over the read bound
+            json.dumps(self._answer(padding="p" * credential_proxy.TEAMS_SOCKET_ANSWER_MAX_BYTES)).encode(),
+        )
+        for answer in answers:
+            with self.subTest(answer=answer):
+                status, payload, headers, lines, _ = self._post(
+                    {"geo": "amer"}, opener={"return_value": self._response(answer)}
+                )
+                self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+                self.assertEqual({"error": "Teams socket connect answer is malformed"}, payload)
+                self.assertIsNone(headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("geo=amer", lines[0])
+                self.assertIn("outcome=malformed_answer", lines[0])
+                self.assertNotIn("signalr", "\n".join(lines))
+                self.assertNotIn(token, json.dumps(payload))
+                self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_url_host_is_azure_signalr_or_a_name_under_it(self):
+        for url in (
+            "https://service.signalr.net/",
+            "https://kube-amer.service.signalr.net/client/?hub=x",
+            "https://a.b.service.signalr.net:443/client/",
+            "https://KUBE.Service.SignalR.Net/client/",
+        ):
+            with self.subTest(url=url):
+                self.assertTrue(credential_proxy.is_teams_socket_url(url))
+                status, payload, _, _, _ = self._post(
+                    {"geo": "amer"}, opener={"return_value": self._response(self._answer(url=url))}
+                )
+                self.assertEqual((HTTPStatus.OK, url), (status, payload["url"]))
+
+    def test_the_broker_and_the_receiver_agree_on_the_geos_and_the_socket_host(self):
+        signalr_go = (_REPO_ROOT / "a2a" / "teamsinbound" / "signalr.go").read_text(encoding="utf-8")
+        socket_go = (_REPO_ROOT / "a2a" / "teamsinbound" / "socket.go").read_text(encoding="utf-8")
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostSuffix\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_SIGNALR_HOST)}"',
+        )
+        geos = re.search(r"\bsocketGeos\s*=\s*\[\]string\{([^}]*)\}", socket_go)
+        self.assertIsNotNone(geos, "socket.go no longer declares socketGeos as a string slice literal")
+        self.assertEqual(credential_proxy.TEAMS_SOCKET_GEOS, tuple(re.findall(r'"([^"]*)"', geos.group(1))))
+
+    def test_teams_socket_refusal_carries_microsofts_message(self):
+        said = "Socket mode is not enabled for this bot."
+        for upstream_status in (401, 403):
+            for body in (
+                {"error": {"code": "Forbidden", "message": said}},
+                {"message": said},
+                {"error": said},
+                said,
+            ):
+                with self.subTest(status=upstream_status, body=body):
+                    status, payload, headers, lines, _ = self._post(
+                        {"geo": "emea"}, opener={"side_effect": self._http_error(upstream_status, body)}
+                    )
+                    self.assertEqual(upstream_status, int(status))
+                    self.assertEqual(
+                        {
+                            "error": "Teams socket connect refused",
+                            "teams": {"status": upstream_status, "message": said},
+                        },
+                        payload,
+                    )
+                    self.assertIsNone(headers)
+                    self.assertEqual(1, len(lines), lines)
+                    self.assertIn("geo=emea", lines[0])
+                    self.assertIn("outcome=refused", lines[0])
+                    self.assertIn(said, lines[0])
+                    self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_refusal_message_is_plain_bounded_and_redacted(self):
+        # Not a plain string, or no body: the status alone.
+        for body in (b"", b"<html>no</html>", {"error": {"message": {"nested": "x"}}}, {"error": {"message": 5}}, [1], {"message": "  "}):
+            with self.subTest(body=body):
+                status, payload, _, _, _ = self._post(
+                    {"geo": "amer"}, opener={"side_effect": self._http_error(403, body)}
+                )
+                self.assertEqual(HTTPStatus.FORBIDDEN, status)
+                self.assertEqual({"error": "Teams socket connect refused", "teams": {"status": 403}}, payload)
+        # Bounded, and stripped of control characters.
+        long_text = "refused\r\nforged line " + "m" * 1000
+        status, payload, _, lines, _ = self._post(
+            {"geo": "amer"}, opener={"side_effect": self._http_error(403, {"error": {"message": long_text}})}
+        )
+        message = payload["teams"]["message"]
+        self.assertEqual(credential_proxy.TEAMS_UPSTREAM_MESSAGE_MAX_CHARS, len(message))
+        self.assertTrue(message.startswith("refusedforged line mmm"), message)
+        self.assertEqual(1, len(lines), lines)
+        # Redacted before it is cut, so no part of a credential's shape survives.
+        github_token = "ghp_" + "a" * 36
+        status, payload, _, _, _ = self._post(
+            {"geo": "amer"},
+            opener={"side_effect": self._http_error(401, {"error": {"message": f"token {github_token} rejected"}})},
+        )
+        self.assertEqual("token [REDACTED] rejected", payload["teams"]["message"])
+        for said in (f"token {github_token} rejected", "x" * 240 + " " + github_token):
+            status, payload, headers, lines, _ = self._post(
+                {"geo": "amer"}, opener={"side_effect": self._http_error(401, {"error": {"message": said}})}
+            )
+            self.assertEqual(HTTPStatus.UNAUTHORIZED, status)
+            self.assertNotIn("ghp_", payload["teams"]["message"])
+            for text in (json.dumps(payload), "\n".join(lines)):
+                self.assertNotIn(github_token, text)
+                self.assertNotIn("ghp_aaaa", text)
+
+    def test_teams_socket_rate_limit_passes_a_numeric_retry_after_through(self):
+        for sent, want in (
+            ("17", {"Retry-After": "17"}),
+            (" 5 ", {"Retry-After": "5"}),
+            ("0", {"Retry-After": "0"}),
+            (None, None),
+            ("", None),
+            ("Wed, 21 Oct 2026 07:28:00 GMT", None),
+            ("1.5", None),
+            ("-3", None),
+            ("17\r\nx-injected: 1", None),
+            ("9" * 7, None),
+        ):
+            with self.subTest(sent=sent):
+                upstream_headers = {} if sent is None else {"Retry-After": sent}
+                status, payload, headers, lines, _ = self._post(
+                    {"geo": "apac"},
+                    opener={"side_effect": self._http_error(429, {"error": {"message": "slow down"}}, upstream_headers)},
+                )
+                self.assertEqual(HTTPStatus.TOO_MANY_REQUESTS, status)
+                self.assertEqual({"error": "Teams socket connect rate limited", "teams": {"status": 429}}, payload)
+                self.assertEqual(want, headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=rate_limited", lines[0])
+        # A real header object, as urllib hands one over.
+        message = http.client.HTTPMessage()
+        message["Retry-After"] = "30"
+        status, _, headers, _, _ = self._post({"geo": "apac"}, opener={"side_effect": self._http_error(429, b"", message)})
+        self.assertEqual((HTTPStatus.TOO_MANY_REQUESTS, {"Retry-After": "30"}), (status, headers))
+
+    def test_teams_socket_upstream_503_and_transport_errors_answer_503(self):
+        status, payload, headers, lines, _ = self._post(
+            {"geo": "amer"}, opener={"side_effect": self._http_error(503, {"error": {"message": "busy"}}, {"Retry-After": "9"})}
+        )
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual({"error": "Teams socket connect unavailable", "teams": {"status": 503}}, payload)
+        self.assertIsNone(headers)
+        self.assertIn("outcome=unavailable", lines[0])
+        for fault in (
+            urllib.error.URLError("name or service not known"),
+            TimeoutError("timed out"),
+            socket.timeout("timed out"),
+            ConnectionResetError("reset"),
+            ConnectionRefusedError("refused"),
+            ssl.SSLError("handshake"),
+            http.client.RemoteDisconnected("closed"),
+            http.client.IncompleteRead(b""),
+        ):
+            with self.subTest(fault=type(fault).__name__):
+                status, payload, headers, lines, _ = self._post({"geo": "amer"}, opener={"side_effect": fault})
+                self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+                self.assertEqual({"error": "Teams socket connect unavailable"}, payload)
+                self.assertIsNone(headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("geo=amer", lines[0])
+                self.assertIn("outcome=unavailable", lines[0])
+                self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_any_other_upstream_failure_answers_502(self):
+        leaky = {"error": {"message": f"echo {self.BOT_TOKEN} {self.SOCKET_QUERY}"}, "accessToken": self.SOCKET_TOKEN}
+        for upstream_status in (400, 404, 405, 409, 500, 502, 504):
+            with self.subTest(status=upstream_status):
+                status, payload, headers, lines, _ = self._post(
+                    {"geo": "amer"}, opener={"side_effect": self._http_error(upstream_status, leaky, {"Retry-After": "9"})}
+                )
+                self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+                self.assertEqual({"error": "Teams socket connect failed", "teams": {"status": upstream_status}}, payload)
+                self.assertIsNone(headers)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=upstream_failed", lines[0])
+                self.assertNotIn(self.SOCKET_TOKEN, json.dumps(payload))
+                self._assert_nothing_leaks(payload, headers, lines)
+        # A redirect the opener refuses, and an error nothing foresaw.
+        for fault in (
+            credential_proxy.TeamsUpstreamError("Teams API redirect refused (HTTP 302)"),
+            RuntimeError(f"unexpected {self.BOT_TOKEN} {self.SOCKET_TOKEN} {self.SOCKET_QUERY}"),
+        ):
+            with self.subTest(fault=type(fault).__name__):
+                status, payload, headers, lines, _ = self._post({"geo": "amer"}, opener={"side_effect": fault})
+                self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+                self.assertEqual({"error": "Teams socket connect failed"}, payload)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("outcome=upstream_failed", lines[0])
+                self.assertNotIn(self.SOCKET_TOKEN, json.dumps(payload))
+                self._assert_nothing_leaks(payload, headers, lines)
+
+    def test_teams_socket_refuses_a_redirect_over_a_real_socket(self):
+        """The connect call goes through the opener that refuses redirects, so
+        the bot's token is never sent to where a 3xx points."""
+        seen = []
+
+        class Redirecting(BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.append(self.path)
+                self.send_response(307)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                self.end_headers()
+
+            def log_message(self, format, *args):
+                del format, args
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Redirecting)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        template = f"http://127.0.0.1:{server.server_port}/{{geo}}/v3/websockets/connect"
+        with mock.patch.object(credential_proxy, "TEAMS_SOCKET_CONNECT_URL_TEMPLATE", template):
+            with self.assertRaises(credential_proxy.TeamsSocketConnectError) as caught:
+                self._relay().socket_connect("amer")
+        self.assertEqual(HTTPStatus.BAD_GATEWAY, caught.exception.status)
+        self.assertEqual(["/amer/v3/websockets/connect"], seen)
+
+    def test_teams_socket_token_failure_is_told_apart_and_echoes_nothing(self):
+        """No cached token: the identity provider's refusal is a 502 of its own
+        outcome, and the identity provider out of reach a 503; the connect
+        endpoint is never called without a token."""
+        relay = TeamsRelay(app_id="app-id-123", app_password="app-password-zyx", tenant_id="tenant-1")
+        refused = urllib.error.HTTPError(
+            "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token", 401, "Unauthorized", {},
+            io.BytesIO(json.dumps({"error": "invalid_client", "error_description": "app-password-zyx is wrong"}).encode()),
+        )
+        status, payload, headers, lines, opened = self._post({"geo": "amer"}, relay=relay, opener={"side_effect": refused})
+        self.assertEqual(HTTPStatus.BAD_GATEWAY, status)
+        self.assertEqual({"error": "Teams bot token request failed", "teams": {"status": 401}}, payload)
+        self.assertEqual(1, opened.call_count)
+        self.assertIn("login.microsoftonline.com", opened.call_args.args[0].full_url)
+        self.assertEqual(1, len(lines), lines)
+        self.assertIn("outcome=token_failed", lines[0])
+        self._assert_nothing_leaks(payload, headers, lines)
+        status, payload, headers, lines, _ = self._post(
+            {"geo": "amer"}, relay=relay, opener={"side_effect": urllib.error.URLError("unreachable")}
+        )
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual({"error": "Teams socket connect unavailable"}, payload)
+        self.assertIn("outcome=unavailable", lines[0])
+
+    def test_teams_socket_answers_503_when_the_relay_is_disabled(self):
+        status, payload, _, _, opened = self._post({"geo": "amer"}, relay=None)
+        self.assertEqual(HTTPStatus.SERVICE_UNAVAILABLE, status)
+        self.assertEqual({"error": "Teams relay disabled"}, payload)
+        opened.assert_not_called()
+
+    def test_teams_socket_relay_method_validates_on_its_own(self):
+        """``socket_connect`` builds the URL from a validated geo whoever calls it."""
+        relay = self._relay()
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as opened:
+            for geo, replaces in (("amer.evil.example/x?", None), ("", None), (None, None), ("amer", "a b"), ("amer", "")):
+                with self.subTest(geo=geo, replaces=replaces), self.assertRaises(ValueError):
+                    relay.socket_connect(geo, replaces)
+            opened.assert_not_called()
+
+    def test_teams_socket_path_is_served_by_post_alone_and_exactly(self):
+        """A GET of the path and a longer path under it reach no connect call."""
+        handler = CredentialProxyHandler.__new__(CredentialProxyHandler)
+        handler.path = credential_proxy.TEAMS_SOCKET_ROUTE + "/amer"
+        handler.command = "POST"
+        handler.headers = {"Content-Length": "14"}
+        handler.rfile = io.BytesIO(b'{"geo":"amer"}')
+        handler.max_request_bytes = 65536
+        handler.teams_relay = self._relay()
+        captured = {}
+        handler._json = lambda status, payload, headers=None: captured.update(status=status, payload=payload)
+        with mock.patch.object(credential_proxy._TEAMS_OPENER, "open") as opened:
+            handler._handle_teams_post()
+        self.assertEqual((HTTPStatus.NOT_FOUND, {"status": "not_found"}), (captured["status"], captured["payload"]))
+        opened.assert_not_called()
+
+    def test_teams_socket_counts_under_its_own_endpoint_label(self):
+        """The path's label is the route's own, one fixed series; a 5xx on it
+        is Microsoft's answer and is not counted as the broker's failure."""
+        label = credential_proxy._endpoint_label(credential_proxy.TEAMS_SOCKET_ROUTE)
+        self.assertEqual("/v1/chat/teams/socket", label)
+        self.assertEqual("/v1/chat/teams/events", credential_proxy._endpoint_label("/v1/chat/teams/events"))
+        self.assertEqual("/v1/chat/teams", credential_proxy._endpoint_label("/v1/chat/teams/api"))
+        self.assertIn(label, credential_proxy.BROKER_FAILURE_KIND_BY_ROUTE)
+        for status in ("502", "503", "500"):
+            self.assertIsNone(credential_proxy._broker_failure_kind(label, status))
+
+
 class TeamsRelayTest(unittest.TestCase):
     def test_teams_relay_requires_app_id_and_password(self):
         with self.assertRaises(ValueError):
@@ -14646,6 +15347,7 @@ class ExecPodRouteGateTest(unittest.TestCase):
         ("POST", "/v1/chat/api"),
         ("POST", "/v1/chat/slack/api"),
         ("POST", "/v1/chat/teams/api"),
+        ("POST", "/v1/chat/teams/socket"),
         ("POST", "/v1/forge/refresh"),
         ("POST", "/v1/github/refresh"),
         ("POST", "/v1/vcs/probe"),
@@ -14809,6 +15511,8 @@ class ServeStartsNoRelayOnAnExecPodTest(unittest.TestCase):
         pass
 
     def setUp(self):
+        for attribute in _SERVE_SHARES:
+            self.addCleanup(setattr, CredentialProxyHandler, attribute, getattr(CredentialProxyHandler, attribute))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.policy_path = Path(self.tmp.name) / "policy.json"
@@ -15941,8 +16645,9 @@ class DecisionMemoryChecksMetricTest(unittest.TestCase):
 class TeamsInboundCallerBindingTest(unittest.TestCase):
     """The teams-inbound role is bound to the inbound receiver's ServiceAccount in
     both directions, with the mcp binding's meaning: no callers named means the
-    audience confers nothing. The receiver is the one component the internet
-    reaches, so it holds no other audience and nobody else holds its role.
+    audience confers nothing. Under https delivery the receiver is the one
+    component the internet reaches, so it holds no other audience and nobody
+    else holds its role.
     """
 
     SHELL = "kubeagents-credential-proxy"

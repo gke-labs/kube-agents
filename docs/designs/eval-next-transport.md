@@ -69,7 +69,11 @@ own. A card keeps its rows while it runs, or while a card in the fan-out it made
 other than a follow-up linked to its creator. What a purge keeps, or all of it when the board step
 fails, is written down in the agent pod, and every later purge retries it, the next repetition's
 before its agent is invoked included, each purge under its own start time, so a card an earlier purge owes goes even when a later
-run's create returned it; anything owed for over a day is given up. A card still running when the wait ran out is archived
+run's create returned it; anything owed for over a day is given up. When that retry, before the agent is invoked, leaves
+cards on the board or fails, the repetition is marked `KUBE_AGENTS_NOT_INDEPENDENT` on its errors
+([#4658](https://github.com/gke-labs/kube-agents/issues/4658)): their summaries could reach its
+role-history digest. The scorer sets a marked repetition aside as `infra` under a reason that leads
+with the marker, and the dashboard counts it as its own kind, apart from quota-storm repetitions. A card still running when the wait ran out is archived
 first, which stops its worker, and so are the cards its worker fanned out. A
 customer sees the card result relayed to their thread; they never see the files, the
 store reads, or the collecting turn, which is a model call the customer never made.
@@ -651,8 +655,8 @@ and polls `kanban.db` for their statuses until every card is terminal or the del
 passes; a card the board has no row for on three reads in a row is dropped from the wait with a
 line on the record's errors, and nothing is graded for it. A card created before the run started
 was not filed by this run, so the repetition is not independent: the wait logs a warning for it,
-and its dropped line, if it is dropped, says so; marking a settled one in the record would change
-grading. Then it reads `tasks.result` and the
+marks the record `KUBE_AGENTS_NOT_INDEPENDENT` on its errors, which the scorer sets aside as
+above, and its dropped line, if it is dropped, says so. Then it reads `tasks.result` and the
 newest `task_runs.summary` of the cards the board shows terminal, and for a blocked card the
 newest block's kind and reason. No status turn is sent, because
 none could carry a result back through the door. Only a terminal card reaches the settle step,

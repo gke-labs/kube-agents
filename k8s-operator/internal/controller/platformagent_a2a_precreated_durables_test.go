@@ -85,9 +85,9 @@ func a2aFixedDurableConfigs() []jetstream.ConsumerConfig {
 // a2aPreCreateLikeTheProvisionJob makes the two durables as the provision
 // stand-in, the way the script does: natscli's consumer add, which reads the
 // durable and then creates it or updates it to the script's settings. nats.go
-// sends the same API subjects natscli 0.1.5 does for these shapes (CREATE
-// with the filter token for one filter, without it for two), so a grant this
-// misses is the grant the Job would miss.
+// sends the same API subjects natscli 0.1.5 and 0.5.1 do for these shapes
+// (CREATE with the filter token for one filter, without it for two), so a
+// grant this misses is the grant the Job would miss.
 func a2aPreCreateLikeTheProvisionJob(t *testing.T, url string, log *a2aServerLog) {
 	t.Helper()
 	_, js := a2aConnectAs(t, url, "provision", a2aProvisionStandInPW)
@@ -396,13 +396,11 @@ func TestTheFixedTasksDurablesOnARealServer(t *testing.T) {
 	// on TASKS. The body is what a reconfiguring caller would send: a push
 	// consumer delivering into the caller's own inbox.
 	webNC, _ := a2aConnectAs(t, s.ClientURL(), "web", pw("web-password"))
-	consoleNC, _ := a2aConnectAs(t, s.ClientURL(), "console", pw("console-password"))
 	mcpNC, _ := a2aConnectAs(t, s.ClientURL(), a2aConsoleMCPUser, pw("console-mcp-password"))
 	callers := map[string]requester{
 		"gateway":         gateway,
 		"bridge":          bridge,
 		"web":             webNC,
-		"console":         consoleNC,
 		a2aConsoleMCPUser: mcpNC,
 	}
 	users := make([]string, 0, len(callers))

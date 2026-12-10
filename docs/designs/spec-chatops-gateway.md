@@ -398,6 +398,30 @@ start a new request" instead of the grace's separate post, so no
 no notice and the grace's post as before. The grace itself, its marker and its release are
 unchanged, and nothing is published.
 
+**The at-limit notice.** A task addressed to an AgentProfile that is already running as many
+tasks of its kind as the profile takes at once (`spec.concurrency`, carried on the profile's
+card as `concurrency`) has its line edited, at submit, to "⏳ **queued** — the cluster agent already has as many requests as it takes at once (2)" (#8830). The limit is per kind, top-level tasks and delegated children each, across
+tiers: each (tier, kind) has its own durable whose `MaxAckPending` is the concurrency, and the
+dispatcher's reserve counts the profile's holdings of one kind against it. Past that many,
+JetStream holds the submission on its durable, or the reserve holds it, and a submission
+JetStream holds never reaches the dispatcher, so its hold notice can't say it. The count is the
+gateway's own: it is the only writer of profile submissions (turns, delegated children,
+triggers and the schedules it republishes), and only the elected replica runs. It counts the
+profile's tasks of the same kind on session records that are submitted and not ended, newest
+first, reading each from the stream as the busy count does (a terminal is ended, an empty stream
+past the grace never started), and stops at the limit. No NATS permission is added. The count
+runs after the submit has returned, under a timeout and a cap of 32 stream reads; a count that
+fails, runs past the cap, or finds no concurrency on the card (an older operator) shows nothing.
+Two tasks submitted at the same moment may each count the other and both show it; the first
+start replaces it. It covers the tasks the waiting notice and the busy notice cover: a console
+turn to a profile, and a delegated child whose turn came from a chat backend or the console,
+never a door conversation or a batch's child. The line leaves out the "(delegated to …)" note,
+as the waiting notice does. One notice per task: the record is marked (`profileFullAt`) before
+the edit, the waiting notice leaves a marked line alone, and the grace closes it in place as it
+closes a waiting line. A dispatcher hold notice already on the line keeps this one off, and one
+that arrives after it replaces it. The task's first event past submitted moves the line on
+from either.
+
 ## The Delegate flow (added 8/31)
 
 A turn starting with the word "delegate" plus a separator routes that one task to a
@@ -939,7 +963,12 @@ from before the field fails closed). A parent that runs at `unattended`
 parent's scope by the checks above, and carry no trigger, so only the parent writes under the schedule's
 trigger. A child below a scheduled run, at any depth, goes only to a profile whose card lists `unattended`
 (`delegation.unattended-child`): its owner has agreed to scheduled work. The check reads a `scheduled` mark the
-child's record entry carries down the chain, not the parent's tier, since every child below the run runs at `read`. A child's
+child's record entry carries down the chain, not the parent's tier, since every child below the run runs at `read`. A script
+run (a scheduled run whose bound trigger names a script, which its record entry notes at submit) may ask for a script child
+(#8282): an entry naming a script, with no text. The gateway refuses one from any other task (`delegation.script-parent`)
+and one whose script the child profile's card doesn't list (`delegation.unknown-script`). Every rule above applies to it
+as to a model child, and it mints the script into that child's grant and authority block alone. A scriptsOnly profile
+takes a script child and refuses a model child. A child's
 end reaches a profile parent as a `childResult` message on the parent's `.in`, and a refusal as a
 `delegationRefused` one (#4860), which the parent reads while it waits open. Every request the gateway handles
 for a profile task uses one of its delegation rounds, minted or refused, except a busy refusal: with rounds left, a
@@ -3353,11 +3382,20 @@ nack route has no caller here), and posts through the passthrough. The gateway o
 for Teams. The public endpoint is its own pod, the Teams inbound receiver (`a2a/teamsinbound`,
 rendered by the operator under `spec.integration.teams.inbound`, behind an Ingress the admin
 owns): it verifies Bot Framework's JWT against Microsoft's published keys, pins the tenant, and
-posts the activity to the broker's intake under a role that reaches that one route by POST
-(`teams-inbound`). It answers each activity the broker queues "accepted", except a message
+posts the activity to the broker's intake under a role (`teams-inbound`) that reaches two routes
+by POST: that intake and the socket-mode connect call. It answers each activity the broker queues "accepted", except a message
 action's click, which it answers with the dialog Teams waits for ("The message shortcut"). The authority block still names what the gateway itself checked
-(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver. A second delivery
-method for the receiver, Microsoft's socket mode, is proposed in [teams-socket-mode.md](teams-socket-mode.md).
+(`teams-relay+allowlist`); the JWT was verified a pod earlier, by the receiver.
+
+The receiver has a second delivery method, Microsoft's socket mode, a preview
+(`spec.integration.teams.inbound.delivery: socket`; `https` is the default;
+[teams-socket-mode.md](teams-socket-mode.md) has the design). The receiver then
+opens no public listener and the operator renders no Service for it. For each of Microsoft's three
+geos it asks the broker for a ticket (`POST /v1/chat/teams/socket`, admitted to the `teams-inbound`
+role alone), the broker makes Microsoft's connect call with the bot's token, and the receiver opens
+a SignalR connection to the URL the ticket names. No activity on a socket is signed: the receiver
+checks the envelope's `botKey` against the app id where the HTTPS path verifies the JWT, and the
+channel and tenant checks, the broker's intake and everything after it are unchanged.
 
 Identity is Chat's rule with one allowance: the Entra object id Bot Framework asserts
 (`from.aadObjectId`, immutable; never the display name or UPN) is the principal, gated by
