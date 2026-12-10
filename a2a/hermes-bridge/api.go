@@ -961,7 +961,7 @@ func (b *Bridge) readRefusal(resp *http.Response) bool {
 		return false
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(b.responseCap)+1))
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if err != nil {
 		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), failedRead{err}))
 		return false
