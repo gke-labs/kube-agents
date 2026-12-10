@@ -1140,8 +1140,8 @@ spec:
     {{- toYaml . | nindent 4 }}
   {{- end }}
   {{- /*
-    The project planner is the one profile the broker and the gateway let
-    reach a project repository. Named only while that profile is enabled, so
+    The project planner is the one profile the credential broker lets clone
+    a project repository. Named only while that profile is enabled, so
     an install without it renders no field and its pods don't roll.
   */}}
   {{- if and .Values.profiles .Values.profiles.projectPlanner .Values.profiles.projectPlanner.enabled }}
@@ -1476,6 +1476,10 @@ spec:
       {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.enabled" "path" (list "integration" "teams") "field" "inbound") }}
       inbound:
         enabled: true
+        {{- with dig "inbound" "delivery" "" $integ.teams }}
+        {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.delivery" "path" (list "integration" "teams" "inbound") "field" "delivery") }}
+        delivery: {{ . | quote }}
+        {{- end }}
       {{- end }}
     {{- end }}
   {{- end }}

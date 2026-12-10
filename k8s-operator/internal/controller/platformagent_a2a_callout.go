@@ -336,6 +336,29 @@ func a2aStripBusTokenVolume(volumes []corev1.Volume) []corev1.Volume {
 	return stripMatching(volumes, func(v corev1.Volume) bool { return v.Name == a2aBusTokenVolume })
 }
 
+// a2aStripCABundleVolume removes a user-supplied volume that shadows the bus CA
+// bundle's name. The agent pod always carries the operator's bundle volume, so
+// a second one under the name is a Deployment the API server refuses, wedging
+// every reconcile of the CR with nothing in status (#3698). Only the volume:
+// the bundle is public, and a container mounting it by name keeps that mount
+// and gets the operator's bundle (agentv1alpha1.A2ANATSCAVolumeName says why
+// this is reserved differently from the bus token).
+func a2aStripCABundleVolume(volumes []corev1.Volume) []corev1.Volume {
+	return stripMatching(volumes, func(v corev1.Volume) bool { return v.Name == a2aNATSCABundleVolumeName })
+}
+
+// a2aStripCABundleMountPath removes a user-authored mount at the bundle's mount
+// path: a spec.deployment.extraVolumeMounts entry, or the mount a
+// spec.deployment.storages entry renders. Both reach the platform-agent
+// container, which already mounts the bundle there, and two mounts at one path
+// in one container is a Deployment the API server refuses (#3698).
+//
+// At, under or above the path: agentv1alpha1.A2ANATSCAMountPathOverlaps says
+// why a nested or parent mount is as bad as a duplicate one.
+func a2aStripCABundleMountPath(mounts []corev1.VolumeMount) []corev1.VolumeMount {
+	return stripMatching(mounts, func(m corev1.VolumeMount) bool { return agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) })
+}
+
 // a2aBusCredentialVolumeNames is the set of user-authored volumes, on both of
 // the CR's volume lists, whose SOURCE would deliver the bus credential to
 // whichever container mounts them: a projected serviceAccountToken for the
@@ -487,7 +510,7 @@ func a2aExecutorSidecarEnv(containers []corev1.Container) []corev1.Container {
 		c.Env = mergeEnvVars(mergeEnvVars(namespaceDefault, c.Env), switchOverride)
 		mount := a2aNATSCABundleMount()
 		if !slices.ContainsFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool {
-			return m.Name == mount.Name || m.MountPath == mount.MountPath
+			return m.Name == mount.Name || agentv1alpha1.IsA2ANATSCAMountPath(m.MountPath)
 		}) {
 			c.VolumeMounts = append(slices.Clone(c.VolumeMounts), mount)
 		}

@@ -190,6 +190,10 @@ type Config struct {
 	// them in-process (core-agent): each turn's are built from these, with
 	// DelegateMCP's server after them on a session turn that may delegate.
 	PersonaMCP []persona.MCPServer
+	// AnswerOpensWith is the persona's answer contract (persona.Answer): a
+	// final answer whose first line opens with none of these is withheld and
+	// the task fails (answerWithheld). Nil checks nothing.
+	AnswerOpensWith []string
 	// DelegateMCP is the delegate server for a harness that takes its MCP
 	// servers in the stdin envelope (core-agent): a turn that may delegate
 	// gets it with that turn's socket and delegateTargets part in its env
@@ -724,6 +728,11 @@ type busConns struct {
 	js jetstream.JetStream
 }
 
+// rawConnTestOptions go on the raw connection after its own. Only tests set
+// them, to shorten nats.go's reconnect wait so that an outage longer than
+// its default budget takes a second rather than two minutes.
+var rawConnTestOptions []nats.Option
+
 // dialBus opens the pod's two bus connections with its credential.
 func dialBus(ctx context.Context, cfg Config) (*busConns, func(), error) {
 	return dialBusWith(ctx, cfg, nil)
@@ -807,7 +816,43 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 	// own authorization.timeout still caps the callout's share of the
 	// handshake (spec-nats-deployment.md); what the longer value buys is
 	// the dial, TLS and scheduling share of an attempt on a loaded host.
-	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1))
+	// closing is set when the pod closes the connection itself, so its own
+	// shutdown isn't logged as a loss: LastError keeps the last transient
+	// error, a permission violation for one, until a reconnect clears it.
+	var closing atomic.Bool
+	rawOpts := append(natsOpts, nats.Timeout(lib.DialTimeout), lib.ReconnectDelay, nats.MaxReconnects(-1),
+		// nats.go also closes a connection for good when a server refuses it
+		// twice in a row with the same authentication error, whatever
+		// MaxReconnects says. A bus that restarts ahead of the auth callout
+		// that admits its clients does exactly that for a while, so a full
+		// bus restart would still end the pod (gke-labs#7090). The library
+		// connection rebuilds itself after such a close (lib.Client's
+		// rebuild); this one keeps trying instead. A pod the bus keeps
+		// refusing while it is up is the gateway's idle reap's to remove, as
+		// any idle pod is.
+		nats.IgnoreAuthErrorAbort(),
+		// The library connection logs its own drops; these say the same for
+		// this one, which carries the session's JetStream work.
+		nats.DisconnectErrHandler(func(_ *nats.Conn, err error) {
+			if err != nil {
+				log.Warn("the bus connection dropped; reconnecting", "conn", "raw", "err", err)
+			}
+		}),
+		nats.ReconnectHandler(func(nc *nats.Conn) {
+			log.Info("the bus connection is back", "conn", "raw", "url", nc.ConnectedUrlRedacted())
+		}),
+		// A close that isn't the pod's own ends the task watcher
+		// (errBusClosed), and the pod exits.
+		nats.ClosedHandler(func(nc *nats.Conn) {
+			if closing.Load() {
+				return
+			}
+			if err := nc.LastError(); err != nil {
+				log.Error("the bus connection closed and will not reconnect", "conn", "raw", "err", err)
+			}
+		}),
+	)
+	rawOpts = append(rawOpts, rawConnTestOptions...)
 	nc, err := nats.Connect(cfg.NATSURL, append(rawOpts, lib.TLSOptions()...)...)
 	if err != nil {
 		c.Close()
@@ -820,6 +865,7 @@ func dialBusWith(ctx context.Context, cfg Config, auth []nats.Option) (*busConns
 		return nil, nil, fmt.Errorf("jetstream: %w", err)
 	}
 	return &busConns{c: c, nc: nc, js: js}, func() {
+		closing.Store(true)
 		nc.Close()
 		c.Close()
 	}, nil
@@ -2133,6 +2179,17 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 			"reason", answerscrub.UnstructuredReasoningToken)
 		state := lib.StateFailed
 		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
+	case sawResult && resultErr == "" && !delegated && a.cfg.AnswerOpensWith != nil && !persona.OpensAsDeclared(resultText, a.cfg.AnswerOpensWith):
+		// Not an answer the persona declares (#8767): most often the model's
+		// working ahead of it, which no word list can catch, so the persona
+		// says how an answer opens and anything else is withheld whole, never
+		// trimmed. The same token and notice as the arm above, which every
+		// gateway and the bench already know.
+		a.log.Warn("answer withheld: it doesn't open as the persona's answer contract declares",
+			"task", a.taskID, "harnessSession", a.harnessSession, "bytes", len(resultText),
+			"opensWith", a.cfg.AnswerOpensWith, "reason", answerscrub.UnstructuredReasoningToken)
+		state := lib.StateFailed
+		return Result{State: state}, a.finalize(state, unstructuredReasoningReason(a.harnessSession), "")
 	case sawResult && resultErr == "":
 		// A child that ran an allowlisted collector command returns the
 		// record that command printed, at the head of its result.
@@ -2643,6 +2700,12 @@ func (a *adapter) terminalEnvelope(state lib.TaskState, reason, evidence string)
 	text := reason
 	if answerscrub.OpensWithUnstructuredReasoning(evidence) {
 		// The same rule as the result: withheld, not attached.
+		evidence = ""
+	}
+	if a.cfg.AnswerOpensWith != nil && !persona.OpensAsDeclared(evidence, a.cfg.AnswerOpensWith) {
+		// The persona's answer contract, likewise (#8767): a failed turn's
+		// text that doesn't open as an answer is the model's working, and
+		// it isn't attached as partial output either.
 		evidence = ""
 	}
 	if evidence = a.scrub(evidence); evidence != "" {

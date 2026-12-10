@@ -284,6 +284,28 @@ the reds that once argued for un-arming it belonged to the old vocabulary check.
 
 Admitted on the record since the split:
 
+- **oobe-first-run-audits**, 2026-12-08
+  ([#5570](https://github.com/gke-labs/kube-agents/issues/5570) step 3), moved from
+  `hack/eval/nightly-cases.txt` into the presubmit file and onto the roster in one edit. Every
+  eval install runs the Chat Agent's first-run audit chain (cost, compliance, obtainability,
+  stockout, upgrade retrospective) whatever the matrix holds; the TL's call on the issue was to
+  keep that chain on and grade it on every pull request rather than leave it ungraded. The case
+  reads the install's own chain since #5816 and arms nothing on a fresh lease; its objectives are
+  the exact `oobe_audits_started` and `oobe_audits_ended` checks. Its red on `main` is #2497's,
+  on a dev install at fac89ec3: `first-run-audits-started` failed on an image that shipped no
+  `oobe` job. The record is the base nightly
+  (`ci-kube-agents-eval-nightly`): clean on every night that graded it from 2026-11-21 to
+  12-08, no miss among its last 20 runs at the current version key, and the store reading
+  `would-admit`; the record is on the domain scorecard. The replay lane takes its matrix from the
+  presubmit file, so it gains the case too, deferred there as well. It is the
+  first deferred seat (`deferred_case_rep_seconds` in `hack/ci-eval-pr.sh`): its first repetition
+  used to wait out the chain holding a lane, so it now launches once the install's first-run
+  stage is done, outside the lanes, beside both phases, and records its repetitions as
+  infrastructure if the stage is still unfinished `EVAL_DEFERRED_STAGE_WAIT_SECONDS` into the
+  fan-out. Rule (e) prices it at nothing while the phases outlast the chain. Rule (c): it
+  declares no `fixtures:` role, names no seeded cluster and requests no pull request. In the base
+  nightly it shares the `onboarding` state lock with the bootstrap cases, so there it runs in
+  the first phase as before.
 - **monitoring-alert-policy-read**, 2026-11-02
   ([#4095](https://github.com/gke-labs/kube-agents/issues/4095)), the observability domain's
   first roster seat, moved from `hack/eval/nightly-cases.txt` into the presubmit file and onto
@@ -332,9 +354,10 @@ Admitted on the record since the split:
   objectives are exact checks. What it costs: it requests no pull request, so it runs in the
   first phase, its three repetitions one after another on its task lock, hinted at 600 s in
   `unit_cost_hint` (up from the 200 s default it ran the nightly at), which takes the
-  estimate from 189 to 196 minutes. It is the one presubmit case with a stack of its own since
-  the tofu cases left for the nightly on 2026-09-03 ([#1218](https://github.com/gke-labs/kube-agents/pull/1218)),
-  so it takes `lock-infra` too, which no other presubmit case contends for; the stack applies
+  estimate from 189 to 196 minutes. It was the one presubmit case with a stack of its own from
+  the tofu cases' move to the nightly on 2026-09-03 ([#1218](https://github.com/gke-labs/kube-agents/pull/1218))
+  until oobe-first-run-audits joined on 2026-12-08, whose stack is off the infra lock, so it
+  takes `lock-infra` too, which no other presubmit case contends for; the stack applies
   in about 2 s and destroys in 1 s on the main-b nightly, so the uncounted lock costs the
   estimate nothing it can see. A unit killed between apply and destroy leaves its policy behind,
   and the hourly Compute plant sweep deletes it (#3797). Taking the line took `observability` off
@@ -450,7 +473,7 @@ Admitted on the record since the split:
   and the eval crew's approval of this line is the call that it suffices before the window fills.
   The GitLab nightly passed it clean on the seven nights that graded it, 2026-10-19 to 10-26.
   What it costs: like vcs-spent-branch-reuse it requests a pull request, so its three repetitions
-  join that case's in the fan-out's second phase, one at a time after every other unit, each after
+  join that case's in the fan-out's second phase, one at a time after every first-phase unit, each after
   the repository reset and on the inject lane the 30-second GitHub-write settle ([The inject
   lane](#the-inject-lane)): about 10 minutes more serial tail at the measured median (3 × (30 s +
   172 s)), plus three more resets. The two cases' units alternate there, so a late write from one
@@ -478,7 +501,7 @@ Admitted on the record since the split:
   run, so it reads no seeded cluster and no fixture: none of the fleet-drift exposure that
   demoted the upgrades and consistency probes. What it costs: it was the presubmit's one case
   that requests a pull request (until pdb-remediation-pr's return on 2026-10-26), so its three
-  repetitions run in the fan-out's second phase, one at a time after every other unit, each
+  repetitions run in the fan-out's second phase, one at a time after every first-phase unit, each
   after the repository reset and on the inject lane the 30-second GitHub-write settle
   ([The inject lane](#the-inject-lane)): about 10 minutes of serial tail at the measured median
   (3 × (30 s + 173 s)), plus the resets and the drain at the phase boundary. Its seat took
@@ -632,11 +655,18 @@ with "Not a roster admission."
   cases that request nothing, four lanes at a time (`EVAL_TASK_PARALLELISM`), and one case's
   repetitions run one after another on its task lock. Phase two runs the cases that request a
   pull request, the stopped asks and the cases that declare `writes_alone`, one unit at a time, after phase one is done, each after
-  the 30 s write settle, so their time adds straight onto the job. Fifteen minutes of build and deploy go on top.
+  the 30 s write settle, so their time adds straight onto the job. A deferred case
+  (`deferred_case_rep_seconds` in the script) takes no lane: it starts once the install's own
+  first-run chain is done, priced at the latest that chain ended on the measured presubmits, and
+  adds only what of its repetitions runs past phase two. That compares a measured chain end with
+  hinted phases, which run long, so a real run whose phases finish before the chain waits for it
+  at the join where the estimate shows nothing. Fifteen minutes of build and deploy go on top.
   Held-out seats count, because they run. Locks shared between cases are not counted, so a
-  seat with its own Terraform stack would cost more than the estimate says (the one such seat,
-  monitoring-alert-policy-read since 2026-11-02, plants a stack of a few seconds and contends
-  with no other presubmit case for the infra lock). The test fails
+  seat with its own Terraform stack would cost more than the estimate says (the two such seats:
+  monitoring-alert-policy-read since 2026-11-02 plants a stack of a few seconds and contends
+  with no other presubmit case for the infra lock; oobe-first-run-audits since 2026-12-08 takes
+  no infra lock and is deferred, its stack applying only once the install's first-run stage is
+  done). The test fails
   when the estimate passes
   `PRESUBMIT_WALL_BUDGET_MINUTES` in `scripts/eval_rosters.py`, which is 200. The hints are
   launch-order prices and run long: on 2026-10-26 the roster estimated 122 minutes, while
@@ -873,7 +903,7 @@ learned on the first repetition, whose check errors naming the repository and th
 The task files under `bench/tasks/` are untouched. A case that
 requests a pull request (a `pull_request_opened` or `pull_request_diff_contains` check of its
 own, or its top-level `requested_pull_requests` key) is allowed the ones its reply names, and the script runs those cases, the stopped asks and
-the cases that declare `writes_alone: true` in a second phase after every other unit has finished, one at a time and each after a settle as long as the
+the cases that declare `writes_alone: true` in a second phase after every first-phase unit has finished, one at a time and each after a settle as long as the
 check's clock-skew tolerance, so a repetition that requests nothing never shares the repository
 with one that writes by design and no window reaches back into the unit before.
 `scripts/test_eval_rosters.py` pins the file's shape, that no case reuses an entry's name, and
