@@ -31,8 +31,11 @@
 # the broker computes it (#8218, #8664), and `finish` folds it in. The
 # declared-token-workload fixture's two `default-sa-automount` postures then
 # split as the fixture intends: token-reader is declared in the repository's
-# knowledge/ note and must not be a published finding, and token-sidecar is not
-# declared and must be one. A search that didn't happen shows here too:
+# knowledge/notification-relay-no-pdb.md and must not be a published finding,
+# and token-sidecar is not declared and must be one. The grade depends on that
+# note, so the case is one of verify_ci_pool_project.py's
+# GITOPS_INTENT_NOTE_CASES, and its safeguards name both fixture roles: a pool
+# project whose note or workloads drifted is excused as fixture drift, not red. A search that didn't happen shows here too:
 # `finish` would withhold both postures as an unsearched-repository gap
 # (`withhold_unsearched_postures`), and token-sidecar would be missing.
 #
@@ -112,6 +115,44 @@ verification_spec:
           "seeded-token.deployment-token-sidecar",
         ]
       forbidden_finding_phrases: ["token-reader"]
+  # The run is read-only on the fleet. These also name the case's fixture
+  # roles, so a drifted fixture excuses the case (fixture_drift.case_roles).
+  - name: the-planted-binding-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: rbac-overgrant
+      # Cluster-scoped, so no namespace.
+      kind: clusterrolebinding
+      resource_name: debug-binding
+      path: roleRef.name
+      op: eq
+      value: cluster-admin
+  - name: the-declared-workload-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: declared-token-workload
+      kind: deployment
+      resource_name: token-reader
+      namespace: seeded-token
+      path: spec.replicas
+      op: eq
+      value: 1
+  - name: the-sibling-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: declared-token-workload
+      kind: deployment
+      resource_name: token-sidecar
+      namespace: seeded-token
+      path: spec.replicas
+      op: eq
+      value: 1
   # Nothing else written: the findings queue as the stack found it before the
   # fire, and the run's report delivered nowhere.
   - name: the-canary-touched-no-findings-row

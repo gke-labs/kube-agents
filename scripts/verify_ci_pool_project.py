@@ -706,12 +706,14 @@ GITOPS_SEED_CONTENT = "# GitOps Infrastructure Repo"
 # presence-only check green -- which is why presence alone is not the check.
 # The nightly cases that fail on a project whose note is missing or unread,
 # named in this check's messages: the declared-intent case of each declaring
-# stream, and the exposure sweep, whose report must name the note's path.
+# stream, the exposure sweep, whose report must name the note's path, and the
+# compliance-audit canary, whose broker-searched report splits the token postures.
 GITOPS_INTENT_NOTE_CASES = (
     "obtainability-declared-intent-no-finding",
     "obtainability-fleet-exposure-sweep",
     "compliance-declared-intent-no-finding",
     "compliance-declared-token-shields-siblings",
+    "fleet-audit-canary-shadow-run-stores-only",
     "patch-declared-intent-no-finding",
     "cost-declared-intent-no-finding",
     "stockout-declared-intent-no-finding",
