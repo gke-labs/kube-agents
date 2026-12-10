@@ -4,16 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
 // The at-limit notice (#8830): a task addressed to an AgentProfile that is
-// already running as many tasks as it takes at once (its spec.concurrency,
-// lib.AgentCard.Concurrency) has its status line edited, at submit, to say
-// so. Past that many, JetStream holds the submission on the profile's
-// durable (MaxAckPending is the profile's concurrency), or the dispatcher's
-// profile-wide reserve holds it, so the dispatcher's own hold notice can't
-// say it: the task waits with its line at "submitted" until a slot frees.
+// already running as many tasks of its kind as the profile takes at once
+// (its spec.concurrency, lib.AgentCard.Concurrency) has its status line
+// edited, at submit, to say so. The limit is per kind, top-level tasks and
+// delegated children each, across tiers: the operator gives each (tier,
+// kind) its own durable capped at the concurrency, and the dispatcher's
+// reserve counts the profile's holdings of one kind against it. Past that
+// many, JetStream holds the submission on its durable, or the reserve holds
+// it, and a submission JetStream holds never reaches the dispatcher, so its
+// own hold notice can't say it: the task waits with its line at "submitted"
+// until a slot frees.
 //
 // The count is this gateway's, and complete: the gateway is the one writer
 // of profile submissions (chat and console turns, delegated children,
@@ -63,8 +68,8 @@ func (g *Gateway) queueProfileFullCheck(rec *SessionRecord, taskID string) {
 	if !ok || card.Concurrency < 1 {
 		return
 	}
-	key, profile, limit := rec.Key, ref.Addressee, card.Concurrency
-	go g.noticeProfileFull(key, taskID, profile, limit)
+	key, profile, limit, child := rec.Key, ref.Addressee, card.Concurrency, ref.Role == taskRoleChild
+	go g.noticeProfileFull(key, taskID, profile, child, limit)
 }
 
 // profileFullCandidate is taskID's ref when the at-limit notice may go on
@@ -96,8 +101,8 @@ func profileFullCandidate(rec *SessionRecord, taskID string) (TaskRef, bool) {
 	return ref, true
 }
 
-// noticeProfileFull counts profile's other outstanding tasks and, when they
-// are at limit, puts the at-limit notice on taskID's line. The count runs
+// noticeProfileFull counts profile's other outstanding tasks of the same
+// kind (child, or top-level) and, when they are at limit, puts the at-limit notice on taskID's line. The count runs
 // without the conversation's lock; the edit takes it, rereads the record,
 // and is made only while the task still holds the line and the line is
 // still at submitted, so it never lands over a working or terminal edit.
@@ -106,16 +111,16 @@ func profileFullCandidate(rec *SessionRecord, taskID string) (TaskRef, bool) {
 // it as it replaces the placeholder. The mark on the record (ProfileFullAt)
 // is what keeps the waiting notice off the line (noticeChildWaiting): one
 // notice per task. A count that fails, or runs out of reads, shows nothing.
-func (g *Gateway) noticeProfileFull(key, taskID, profile string, limit int) {
+func (g *Gateway) noticeProfileFull(key, taskID, profile string, child bool, limit int) {
 	if g.profileFullDone != nil {
 		defer g.profileFullDone(taskID)
 	}
 	if g.beforeProfileFullCount != nil {
 		g.beforeProfileFullCount(taskID)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), busyCountTimeout)
+	ctx, cancel := context.WithTimeout(g.runCtx, busyCountTimeout)
 	defer cancel()
-	n, err := g.profileOutstanding(ctx, profile, taskID, limit)
+	n, err := g.profileOutstanding(ctx, profile, taskID, child, limit)
 	if err != nil {
 		g.log.Info("at-limit count gave no answer; no notice for this task",
 			"conversation", key, "taskId", taskID, "profile", profile, "err", err)
@@ -144,7 +149,10 @@ func (g *Gateway) noticeProfileFull(key, taskID, profile string, limit int) {
 		// notice that arrives after this one replaces it (applyHoldNotice).
 		return
 	}
-	line := withLineNote(profileFullNotice(profile, limit), cur.LineNote)
+	// The line names the agent, so the delegation note the relay appends
+	// ("(delegated to …)") would only repeat it, as the waiting notice
+	// leaves it out; the relay's next render past submitted puts it back.
+	line := profileFullNotice(profile, limit)
 	// The record first, as the waiting notice writes it: a line edited with
 	// no record of it would be overwritten by the waiting notice.
 	cur.ProfileFullAt = time.Now().UTC()
@@ -161,53 +169,52 @@ func (g *Gateway) noticeProfileFull(key, taskID, profile string, limit int) {
 		"conversation", key, "taskId", taskID, "profile", profile, "limit", limit)
 }
 
-// profileOutstanding counts profile's tasks that are submitted and not
-// ended, leaving out exclude (the task just submitted), and stops counting
-// at limit: the check only asks whether the profile is full. A task is read
-// from the stream (busyTasksStream.readTask) to tell: one whose newest event
-// is a terminal has ended, and one with nothing on it past FirstEventGrace
-// never started (or its events aged out); inside the grace an empty stream
-// is a task waiting ahead, and counts. Entries the record already marks
-// ended (canceled, terminal observed, a batch end) are skipped unread.
-// More than profileFullReadCap reads is errProfileFullReadCap.
-func (g *Gateway) profileOutstanding(ctx context.Context, profile, exclude string, limit int) (int, error) {
-	now := time.Now()
-	tasks := &busyTasksStream{g: g}
-	n, reads := 0, 0
-	var readErr error
+// profileOutstanding counts profile's tasks of one kind (child, or
+// top-level) that are submitted and not ended, leaving out exclude (the task
+// just submitted), and stops counting at limit: the check only asks whether
+// that kind is full. Entries the record already marks ended (canceled,
+// terminal observed, a batch end) are skipped unread. The rest are read
+// newest first, since an outstanding task is among a profile's latest and a
+// week of history behind them has mostly ended, from the stream
+// (busyTasksStream.readTask): one whose newest event is a terminal has
+// ended, and one with nothing on it past FirstEventGrace never started (or
+// its events aged out); inside the grace an empty stream is a task waiting
+// ahead, and counts. More than profileFullReadCap reads before the answer is
+// errProfileFullReadCap.
+func (g *Gateway) profileOutstanding(ctx context.Context, profile, exclude string, child bool, limit int) (int, error) {
+	var cands []TaskRef
 	err := g.reg.eachSessionRecord(ctx, func(rec *SessionRecord) {
 		for _, ref := range rec.Tasks {
-			if n >= limit || readErr != nil {
-				return
-			}
 			if ref.ID == exclude || ref.Addressee != profile || ref.Tier == "" ||
+				(ref.Role == taskRoleChild) != child ||
 				ref.Canceled || ref.TerminalObserved || ref.BatchEnd != nil {
 				continue
 			}
-			if reads >= profileFullReadCap {
-				readErr = errProfileFullReadCap
-				return
-			}
-			reads++
-			empty, final, err := tasks.readTask(ctx, profile, ref.ID)
-			if err != nil {
-				readErr = err
-				return
-			}
-			if final {
-				continue
-			}
-			if empty && (ref.StartedAt.IsZero() || now.Sub(ref.StartedAt) > g.cfg.FirstEventGrace) {
-				continue
-			}
-			n++
+			cands = append(cands, ref)
 		}
 	})
 	if err != nil {
 		return 0, err
 	}
-	if readErr != nil && n < limit {
-		return 0, readErr
+	slices.SortFunc(cands, func(a, b TaskRef) int { return b.StartedAt.Compare(a.StartedAt) })
+	now := time.Now()
+	tasks := &busyTasksStream{g: g}
+	n := 0
+	for i, ref := range cands {
+		if n >= limit {
+			break
+		}
+		if i >= profileFullReadCap {
+			return 0, errProfileFullReadCap
+		}
+		empty, final, err := tasks.readTask(ctx, profile, ref.ID)
+		if err != nil {
+			return 0, err
+		}
+		if final || (empty && (ref.StartedAt.IsZero() || now.Sub(ref.StartedAt) > g.cfg.FirstEventGrace)) {
+			continue
+		}
+		n++
 	}
 	return n, nil
 }

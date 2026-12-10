@@ -71,7 +71,7 @@ func TestAProfileAtItsLimitSaysSoOnTheNewTasksLine(t *testing.T) {
 	publishProfileStatus(t, r, running, "task-running", lib.StateWorking, false)
 	seedProfileTask(t, r, "console:full/new", "task-new", "msg-new", consoleBackend, 0)
 
-	r.g.noticeProfileFull("console:full/new", "task-new", "cluster", 1)
+	r.g.noticeProfileFull("console:full/new", "task-new", "cluster", false, 1)
 	got := queuedEdits(r.adapter, "msg-new")
 	if len(got) != 1 || got[0] != profileFullNotice("cluster", 1) {
 		t.Fatalf("edits = %q, want the one-request at-limit notice", got)
@@ -110,13 +110,40 @@ func TestTheAtLimitCountLeavesOutEndedAndNeverStartedTasks(t *testing.T) {
 	_ = waiting // inside the grace with nothing on it: a task waiting ahead, counted
 	seedProfileTask(t, r, "console:count/new", "task-new", "msg-new", consoleBackend, 0)
 
-	n, err := r.g.profileOutstanding(context.Background(), "cluster", "task-new", 2)
+	n, err := r.g.profileOutstanding(context.Background(), "cluster", "task-new", false, 2)
 	if err != nil || n != 1 {
 		t.Fatalf("outstanding = %d, %v; want 1 (the waiting one)", n, err)
 	}
-	r.g.noticeProfileFull("console:count/new", "task-new", "cluster", 2)
+	r.g.noticeProfileFull("console:count/new", "task-new", "cluster", false, 2)
 	if got := queuedEdits(r.adapter, "msg-new"); len(got) != 0 {
 		t.Fatalf("a profile below its limit got the notice: %q", got)
+	}
+}
+
+// The limit is per kind: a delegated child has its own durable and its own
+// share of the dispatcher's reserve, so a running top-level task doesn't
+// fill a child's slot, and a running child does.
+func TestTheAtLimitCountIsPerKind(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	top := seedProfileTask(t, r, "console:kind/top", "task-top", "msg-top", consoleBackend, time.Minute)
+	publishProfileStatus(t, r, top, "task-top", lib.StateWorking, false)
+	seedWaitingChild(t, r, "discord:kind/new-child", "task-new-child", "msg-new-child", "read", "discord", 0)
+
+	r.g.noticeProfileFull("discord:kind/new-child", "task-new-child", "cluster", true, 1)
+	if got := queuedEdits(r.adapter, "msg-new-child"); len(got) != 0 {
+		t.Fatalf("a running top-level task filled a child's slot: %q", got)
+	}
+	if n, err := r.g.profileOutstanding(ctx, "cluster", "task-new-child", true, 1); err != nil || n != 0 {
+		t.Fatalf("children outstanding = %d, %v; want 0", n, err)
+	}
+
+	seedWaitingChild(t, r, "discord:kind/old-child", "task-old-child", "msg-old-child", "read", "discord", time.Second)
+	r.g.noticeProfileFull("discord:kind/new-child", "task-new-child", "cluster", true, 1)
+	got := queuedEdits(r.adapter, "msg-new-child")
+	if len(got) != 1 || got[0] != profileFullNotice("cluster", 1) {
+		t.Fatalf("edits = %q, want the at-limit notice with no delegation note, a child already waiting", got)
 	}
 }
 
@@ -157,10 +184,10 @@ func TestAnAtLimitCheckThatCantAnswerShowsNothing(t *testing.T) {
 		seedProfileTask(t, r, fmt.Sprintf("console:cap/%d", i), fmt.Sprintf("task-cap-%d", i), "", consoleBackend, time.Second)
 	}
 	seedProfileTask(t, r, "console:cap/new", "task-new", "msg-new", consoleBackend, 0)
-	if _, err := r.g.profileOutstanding(ctx, "cluster", "task-new", profileFullReadCap+5); err != errProfileFullReadCap {
+	if _, err := r.g.profileOutstanding(ctx, "cluster", "task-new", false, profileFullReadCap+5); err != errProfileFullReadCap {
 		t.Fatalf("err = %v, want the read cap", err)
 	}
-	r.g.noticeProfileFull("console:cap/new", "task-new", "cluster", profileFullReadCap+5)
+	r.g.noticeProfileFull("console:cap/new", "task-new", "cluster", false, profileFullReadCap+5)
 	if got := queuedEdits(r.adapter, "msg-new"); len(got) != 0 {
 		t.Fatalf("a check past its read cap showed the notice: %q", got)
 	}
@@ -169,10 +196,10 @@ func TestAnAtLimitCheckThatCantAnswerShowsNothing(t *testing.T) {
 	if err := r.client.JetStream().DeleteStream(ctx, lib.TasksStream); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.g.profileOutstanding(ctx, "cluster", "task-new", 1); err == nil {
+	if _, err := r.g.profileOutstanding(ctx, "cluster", "task-new", false, 1); err == nil {
 		t.Fatal("a count with no stream to read answered")
 	}
-	r.g.noticeProfileFull("console:cap/new", "task-new", "cluster", 1)
+	r.g.noticeProfileFull("console:cap/new", "task-new", "cluster", false, 1)
 	if got := queuedEdits(r.adapter, "msg-new"); len(got) != 0 {
 		t.Fatalf("a check whose reads failed showed the notice: %q", got)
 	}
@@ -302,12 +329,12 @@ func TestTheHoldNoticeAndTheAtLimitNoticeDontFlap(t *testing.T) {
 		if holdFirst {
 			relayOne(r, conv, supervisor, holdNotice(t, cutoffProfileTask), 901)
 			waitFor(t, "the hold notice on the line", func() bool { return last() == "⏳ "+holdNoticeText })
-			r.g.noticeProfileFull(conv, cutoffProfileTask, cutoffProfileAddressee, 1)
+			r.g.noticeProfileFull(conv, cutoffProfileTask, cutoffProfileAddressee, false, 1)
 			if got := last(); got != "⏳ "+holdNoticeText {
 				t.Fatalf("hold first: the at-limit notice replaced the hold notice: %q", got)
 			}
 		} else {
-			r.g.noticeProfileFull(conv, cutoffProfileTask, cutoffProfileAddressee, 1)
+			r.g.noticeProfileFull(conv, cutoffProfileTask, cutoffProfileAddressee, false, 1)
 			if got := last(); got != profileFullNotice(cutoffProfileAddressee, 1) {
 				t.Fatalf("at-limit first: line = %q, want the at-limit notice", got)
 			}

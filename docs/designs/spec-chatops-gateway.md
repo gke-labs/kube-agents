@@ -399,25 +399,30 @@ no notice and the grace's post as before. The grace itself, its marker and its r
 unchanged, and nothing is published.
 
 **The at-limit notice.** A task addressed to an AgentProfile that is already running as many
-tasks as it takes at once (`spec.concurrency`, carried on the profile's card as `concurrency`)
-has its line edited, at submit, to "⏳ **queued** — the cluster agent is already working on 2
-requests, the most it takes at once; this one starts when one of them finishes" (#8830). Past
-that many, JetStream holds the submission on the profile's durable, whose `MaxAckPending` is
-the concurrency, or the dispatcher's profile-wide reserve holds it, so the dispatcher's hold
-notice can't say it. The count is the gateway's own: it is the only writer of profile
-submissions (turns, delegated children, triggers and the schedules it republishes), and only
-the elected replica runs. It counts the profile's tasks on session records that are submitted
-and not ended, reading each from the stream as the busy count does (a terminal is ended, an
-empty stream past the grace never started), and stops at the limit. No NATS permission is added.
-The count runs after the submit has returned, under a timeout and a cap of 32 stream reads; a
-count that fails, runs past the cap, or finds no concurrency on the card (an older operator)
-shows nothing. It covers the tasks the waiting notice and the busy notice cover: a console turn
-to a profile, and a delegated child whose turn came from a chat backend or the console, never
-a door conversation or a batch's child. One notice per task: the record is marked
-(`profileFullAt`) before the edit, the waiting notice leaves a marked line alone, and the grace
-closes it in place as it closes a waiting line. A dispatcher hold notice already on the line
-keeps this one off, and one that arrives after it replaces it. The task's first event past
-submitted moves the line on from either.
+tasks of its kind as the profile takes at once (`spec.concurrency`, carried on the profile's
+card as `concurrency`) has its line edited, at submit, to "⏳ **queued** — the cluster agent is
+already working on 2 requests, the most it takes at once; this one starts when one of them
+finishes" (#8830). The limit is per kind, top-level tasks and delegated children each, across
+tiers: each (tier, kind) has its own durable whose `MaxAckPending` is the concurrency, and the
+dispatcher's reserve counts the profile's holdings of one kind against it. Past that many,
+JetStream holds the submission on its durable, or the reserve holds it, and a submission
+JetStream holds never reaches the dispatcher, so its hold notice can't say it. The count is the
+gateway's own: it is the only writer of profile submissions (turns, delegated children,
+triggers and the schedules it republishes), and only the elected replica runs. It counts the
+profile's tasks of the same kind on session records that are submitted and not ended, newest
+first, reading each from the stream as the busy count does (a terminal is ended, an empty stream
+past the grace never started), and stops at the limit. No NATS permission is added. The count
+runs after the submit has returned, under a timeout and a cap of 32 stream reads; a count that
+fails, runs past the cap, or finds no concurrency on the card (an older operator) shows nothing.
+Two tasks submitted at the same moment may each count the other and both show it; the first
+start replaces it. It covers the tasks the waiting notice and the busy notice cover: a console
+turn to a profile, and a delegated child whose turn came from a chat backend or the console,
+never a door conversation or a batch's child. The line leaves out the "(delegated to …)" note,
+as the waiting notice does. One notice per task: the record is marked (`profileFullAt`) before
+the edit, the waiting notice leaves a marked line alone, and the grace closes it in place as it
+closes a waiting line. A dispatcher hold notice already on the line keeps this one off, and one
+that arrives after it replaces it. The task's first event past submitted moves the line on
+from either.
 
 ## The Delegate flow (added 8/31)
 
