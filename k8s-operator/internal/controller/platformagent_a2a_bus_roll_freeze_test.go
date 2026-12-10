@@ -459,3 +459,31 @@ func TestAStandingFreezeWithNoServerAnsweringIsReported(t *testing.T) {
 		t.Fatalf("guard = %+v; want the standing freeze reported, not Current", g)
 	}
 }
+
+// Planner: a freeze that takes over a partition a person set restores their
+// value on release, not 0: they were holding pods on purpose.
+func TestAReleaseRestoresAPartitionAPersonHadSet(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", "nats:2.15.0-alpine", recJSON("2.12.15"))
+	rig.version["test-agent-a2a-nats-2"] = "2.15.0"
+	sts := rig.sts()
+	one := int32(1)
+	sts.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{Partition: &one}
+	if err := rig.cl.Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
+	rig.reconcile()
+	if p := busRollPartition(t, rig); p != 2 {
+		t.Fatalf("setup: partition %d after the freeze took over the person's 1, want 2", p)
+	}
+	// The freeze moves (the partition re-derived) and the prior value survives it.
+	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-1")
+	rig.reconcile()
+	rig.rolled("2.15.0")
+	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
+	rig.reconcile()
+	got := rig.sts()
+	if p := a2aBusRollPartition(got); p != 1 || a2aBusRollFrozen(got) || got.Annotations[a2aBusRollPriorPartitionAnnotation] != "" {
+		t.Fatalf("after the release: partition %d, frozen %v, prior annotation %q; want the person's 1 back and both marks dropped", p, a2aBusRollFrozen(got), got.Annotations[a2aBusRollPriorPartitionAnnotation])
+	}
+}

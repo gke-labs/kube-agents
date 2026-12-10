@@ -66,6 +66,12 @@ func a2aBusSpecImageMovesUnsafely(spec string, floor a2aBusServerVersion, hasFlo
 // person set for their own reasons is never undone.
 const a2aBusRollFrozenAnnotation = "kubeagents.x-k8s.io/a2a-bus-roll-frozen"
 
+// a2aBusRollPriorPartitionAnnotation records, when a freeze takes over a
+// partition a person had set (above 0), that value, written under the same
+// field manager; the release restores it rather than 0, since the person was
+// holding pods on purpose.
+const a2aBusRollPriorPartitionAnnotation = "kubeagents.x-k8s.io/a2a-bus-roll-prior-partition"
+
 // The notes the hold carries about the freeze: the StatefulSet's name, then
 // the partition.
 const (
@@ -185,8 +191,9 @@ const (
 // setA2ABusRollFreeze applies action to the bus StatefulSet with
 // a2aBusRollFreezeOwner. A freeze sets partition and the mark unless both
 // already stand. A release, only on a marked StatefulSet, sets the partition
-// to 0 and drops the mark, taking the field back from a person who edited it
-// (ForceOwnership); under an OnDelete strategy a person set meanwhile it only
+// back to the partition a person had set before the freeze took it over (0
+// if none) and drops the marks, taking the field back from a person who
+// edited it meanwhile (ForceOwnership); under an OnDelete strategy a person set meanwhile it only
 // drops the mark and its own fields, leaving the strategy as it is.
 func (r *PlatformAgentReconciler) setA2ABusRollFreeze(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, action a2aBusRollFreezeAction, partition int32) error {
 	metadata := map[string]any{"name": sts.Name, "namespace": sts.Namespace}
@@ -200,15 +207,27 @@ func (r *PlatformAgentReconciler) setA2ABusRollFreeze(ctx context.Context, agent
 		if a2aBusRollFrozen(sts) && a2aBusRollPartition(sts) == partition {
 			return nil
 		}
-		metadata["annotations"] = map[string]any{a2aBusRollFrozenAnnotation: "true"}
+		annotations := map[string]any{a2aBusRollFrozenAnnotation: "true"}
+		// Every write of the freeze carries the prior partition it recorded
+		// (a field this manager owns and omits is dropped); the first records
+		// a partition a person had set.
+		if prior, ok := sts.Annotations[a2aBusRollPriorPartitionAnnotation]; ok {
+			annotations[a2aBusRollPriorPartitionAnnotation] = prior
+		} else if p := a2aBusRollPartition(sts); !a2aBusRollFrozen(sts) && p > 0 {
+			annotations[a2aBusRollPriorPartitionAnnotation] = strconv.Itoa(int(p))
+		}
+		metadata["annotations"] = annotations
 		obj["spec"] = map[string]any{"updateStrategy": strategy}
 	case a2aBusRollRelease:
 		if !a2aBusRollFrozen(sts) {
 			return nil
 		}
 		partition = 0
+		if prior, err := strconv.Atoi(sts.Annotations[a2aBusRollPriorPartitionAnnotation]); err == nil && prior > 0 {
+			partition = int32(prior) // #nosec G115 -- a partition the StatefulSet held
+		}
 		if sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
-			strategy["rollingUpdate"] = map[string]any{"partition": int64(0)}
+			strategy["rollingUpdate"] = map[string]any{"partition": int64(partition)}
 			obj["spec"] = map[string]any{"updateStrategy": strategy}
 		}
 	default:
