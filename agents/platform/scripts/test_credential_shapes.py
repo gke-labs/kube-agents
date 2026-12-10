@@ -546,6 +546,9 @@ class WrappedTokenTest(unittest.TestCase):
             (f"v: {WRAPPED_HEAD}\r\n  MID-  \r\n    {WRAPPED_REST}\r\n", f"v: {cs.REDACTED}\r\n"),
             (f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST})\n", f"v: {cs.REDACTED})\n"),
             (f"v: {WRAPPED_HEAD}\nMID-\n{WRAPPED_REST}", f"v: {cs.REDACTED}"),
+            # A tab, alone or after spaces, before a later line break.
+            (f"v: {WRAPPED_HEAD}\nMID-\t\n{WRAPPED_REST}\nnext\n", f"v: {cs.REDACTED}\nnext\n"),
+            (f"v: {WRAPPED_HEAD}\nMID- \t\nTWO_\t\n{WRAPPED_REST}\nnext\n", f"v: {cs.REDACTED}\nnext\n"),
         ):
             with self.subTest(text=text):
                 self.assertEqual((expected, 1), cs.redact_tool_output_counted(text))

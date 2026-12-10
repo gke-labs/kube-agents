@@ -749,6 +749,9 @@ class TestWrappedToken(unittest.TestCase):
             (f"v {self.HEAD}\r\n  MID-  \r\n    {self.REST}\r\n", f"v {self.MARK}\r\n"),
             (f"v {self.HEAD}\nMID-\n{self.REST})\n", f"v {self.MARK})\n"),
             (f"v {self.HEAD}\nMID-\n{self.REST}", f"v {self.MARK}"),
+            # A tab, alone or after spaces, before a later line break.
+            (f"v {self.HEAD}\nMID-\t\n{self.REST}\nnext\n", f"v {self.MARK}\nnext\n"),
+            (f"v {self.HEAD}\nMID- \t\nTWO_\t\n{self.REST}\nnext\n", f"v {self.MARK}\nnext\n"),
         ):
             with self.subTest(text=text):
                 self.assertEqual(expected, AuditRedactor.redact_text(text))
