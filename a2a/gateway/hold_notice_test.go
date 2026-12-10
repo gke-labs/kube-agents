@@ -379,4 +379,15 @@ func TestTheGraceClosesADirectTurnsHoldNoticeLineInPlace(t *testing.T) {
 	if posts := noticePosts(r.adapter, cutoffProfileTask); len(posts) != 0 {
 		t.Fatalf("the grace posted the never-started notice beside the closed line: %q", posts)
 	}
+	// The separate post named the task id and the closed line doesn't, so
+	// support finds the task from the gateway's log at the grace instead.
+	found := false
+	for _, rec := range logRecords(t, r.logs, "no first event inside the grace; told the conversation") {
+		if rec["taskId"] == cutoffProfileTask && rec["conversation"] == conv {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the grace closed the line without logging the task id, so nothing left names the task that never started")
+	}
 }
