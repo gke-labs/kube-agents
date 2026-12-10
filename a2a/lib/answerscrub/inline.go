@@ -267,6 +267,15 @@ func trimValueEdges(v string) string {
 	return strings.Trim(v, "`\"'")
 }
 
+// markerPrefix says whether s starts with a redaction marker in any letter
+// case: this package's Redacted, or the "[REDACTED]" the credential broker
+// writes into a tool result an answer may quote. A value rule's character
+// class stops before "]", so without this check it would read "[REDACTED" as
+// a value and leave the marker's "]" behind (#8920).
+func markerPrefix(s string) bool {
+	return len(s) >= len(Redacted) && strings.EqualFold(s[:len(Redacted)], Redacted)
+}
+
 // valueNotASecret says a value after an explicit credential word is plainly
 // not a value: no letter or digit in it (a line continuation, "{",
 // markdown), a marker already placed, a placeholder, a state word, a plain
@@ -860,7 +869,7 @@ func authSchemeCredentialRedacted(s string, m []int) bool {
 	}
 	// A rule that ran first (a wrapped token) left its placeholder here;
 	// the value stops before its "]", so taking it would leave a stray one.
-	if s[m[4]:m[5]] == Redacted[:len(Redacted)-1] && strings.HasPrefix(s[m[5]:], "]") {
+	if markerPrefix(s[m[4]:]) {
 		return false
 	}
 	cred := trimValueEdges(s[m[4]:m[5]])
@@ -1039,9 +1048,10 @@ func scrubProseSecrets(s string, sink secretSink) string {
 	return scrubNormalized(s, sink, func(n string, code [][2]int, rec func(lo, hi int, named bool)) {
 		for _, m := range proseSecretPattern.FindAllStringSubmatchIndex(n, -1) {
 			lo, hi := m[4], m[5]
-			if strings.HasPrefix(n[lo:], Redacted) {
-				// An earlier rule's marker: the value class stops before
-				// "]", so it would read "[redacted" as a value (#8092).
+			if markerPrefix(n[lo:]) {
+				// An earlier rule's marker, or the broker's: the value class
+				// stops before "]", so it would read "[redacted" as a value
+				// (#8092, #8920).
 				continue
 			}
 			if end, ok := codeSpanEnd(code, lo); ok && n[lo:end] != Redacted && proseValueRedacted(n[lo:end]) {
@@ -1184,7 +1194,7 @@ func kvSecretSpans(s string, code [][2]int, rec func(lo, hi int, named bool)) {
 			if closeIdx >= 0 {
 				pos++
 			}
-		case strings.HasPrefix(rest, Redacted):
+		case markerPrefix(rest):
 			pos = matchEnd + len(Redacted)
 		default:
 			if sep == ':' && openQuote == "" && closeQuote == "" && lineLeading {
