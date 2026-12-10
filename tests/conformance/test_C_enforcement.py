@@ -1152,7 +1152,9 @@ class C1IsolationIsStructural(unittest.TestCase):
 
         The operator reads each kube-proxy replica's loaded profile map
         generation from its pod IP on the metrics port (#8155), as it reads the
-        broker's. That rule must not widen kube-proxy's ingress past it: one
+        broker's. The policy selects kube-proxy's pods and governs their
+        ingress, and each peer of the proxy port's rule names the pods it
+        admits by plain labels. That rule must not widen kube-proxy's ingress past it: one
         peer, the operator's pods in the operator's namespace (both selectors in
         that one peer, so the namespace and the pod label must both match), on
         the metrics port alone. The proxy port's rule admits only its callers
@@ -1192,7 +1194,22 @@ class C1IsolationIsStructural(unittest.TestCase):
                 self.assertIn("kube-metrics", ports, "kube-proxy declares no metrics port")
                 self.assertIn("https", ports, "kube-proxy declares no proxy port")
                 metrics = [{"port": ports["kube-metrics"], "protocol": "TCP"}]
-                rules = policies[0]["spec"].get("ingress") or []
+                # The policy selects kube-proxy's pods, by labels they carry,
+                # and governs their ingress: one that selects no pod admits
+                # everything, and the API server reports that as success.
+                spec = policies[0]["spec"]
+                selector = spec.get("podSelector") or {}
+                required = selector.get("matchLabels") or {}
+                pod_labels = ((deployments[0]["spec"].get("template") or {}).get("metadata") or {}).get("labels") or {}
+                self.assertEqual(set(selector), {"matchLabels"}, "kube-proxy's policy selector is not plain matchLabels")
+                self.assertTrue(required, "kube-proxy's policy selects every pod in the namespace")
+                self.assertEqual(
+                    required, {key: pod_labels.get(key) for key in required},
+                    "kube-proxy's policy selects labels its pods do not carry: requires %r, pod carries %r"
+                    % (required, pod_labels),
+                )
+                self.assertIn("Ingress", spec.get("policyTypes") or [], "kube-proxy's policy governs no ingress")
+                rules = spec.get("ingress") or []
                 self.assertEqual(
                     len(rules), 3,
                     "kube-proxy's policy admits more than its callers, the collector and the operator",
@@ -1206,8 +1223,20 @@ class C1IsolationIsStructural(unittest.TestCase):
                         set(peer), {"podSelector"},
                         "the proxy port admits a peer that is not a pod in the agent's namespace: %r" % peer,
                     )
+                    # Plain, non-empty matchLabels: an empty selector admits
+                    # every pod in the namespace (the operator's own, on a
+                    # single-namespace install), and matchExpressions can name
+                    # the operator where this check doesn't look.
+                    self.assertEqual(
+                        set(peer["podSelector"]), {"matchLabels"},
+                        "a peer of the proxy port's rule is not plain matchLabels: %r" % peer,
+                    )
+                    self.assertTrue(
+                        peer["podSelector"]["matchLabels"],
+                        "a peer of the proxy port's rule selects every pod in the namespace",
+                    )
                     self.assertNotIn(
-                        go_const("operatorPodNameLabel"), (peer["podSelector"].get("matchLabels") or {}),
+                        go_const("operatorPodNameLabel"), peer["podSelector"]["matchLabels"],
                         "the proxy port admits the operator",
                     )
                 self.assertEqual(rules[1], {"from": collector, "ports": metrics}, "the collector's rule changed")

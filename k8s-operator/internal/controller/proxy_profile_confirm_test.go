@@ -26,6 +26,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -571,5 +572,37 @@ func TestASettledMapRestoresItsCondition(t *testing.T) {
 	pass, err := r.reconcileProxyProfileMap(context.Background(), agent, credentialProxyProfileRead{config: config}, kubeProxyProfileState{gate: config}, time.Now())
 	if err != nil || pass.verdict == nil || pass.verdict.Status != metav1.ConditionTrue {
 		t.Errorf("got %+v, %v; want True back", pass, err)
+	}
+}
+
+// The exec tier is a target only where it renders: with replicas and a name
+// it fits. A tier refused (here, a name too long for it) has no pods to read
+// and no Deployment to roll, so counting it would hold every new profile.
+func TestTheExecTierIsATargetOnlyWhereItRenders(t *testing.T) {
+	withExec := func(name string) *agentv1alpha1.PlatformAgent {
+		agent := a2aTestAgent()
+		agent.Name = name
+		if agent.Spec.Deployment == nil {
+			agent.Spec.Deployment = &agentv1alpha1.DeploymentSpec{}
+		}
+		agent.Spec.Deployment.CredentialProxy = &agentv1alpha1.CredentialProxySpec{Exec: &agentv1alpha1.CredentialProxyExecSpec{Replicas: ptr.To(int32(2))}}
+		return agent
+	}
+	names := func(agent *agentv1alpha1.PlatformAgent) []string {
+		var out []string
+		for _, target := range proxyProfileTargets(agent) {
+			out = append(out, target.name)
+		}
+		return out
+	}
+	if got := names(withExec("agent")); !slices.Equal(got, []string{proxyNameKubeProxy, proxyNameCredentialProxy, proxyNameExecTier}) {
+		t.Errorf("a rendered tier: targets %v, want the exec tier among them", got)
+	}
+	refused := withExec(strings.Repeat("a", 40))
+	if credentialProxyExecTierEnabled(refused) {
+		t.Fatal("the case needs a tier the operator refuses")
+	}
+	if got := names(refused); !slices.Equal(got, []string{proxyNameKubeProxy, proxyNameCredentialProxy}) {
+		t.Errorf("a refused tier: targets %v, want kube-proxy and the broker alone", got)
 	}
 }

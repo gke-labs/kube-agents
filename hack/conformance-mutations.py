@@ -5081,6 +5081,45 @@ Mutation(
         "namespace to kube-proxy's metrics port",
     ),
     Mutation(
+        "C1-kube-proxy-proxy-port-admits-every-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",
+         "              app: platformagent-shell\n        - podSelector: {}\n      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "add an empty pod selector to the callers' rule, which admits every pod "
+        "in the agent's namespace to the proxy port, the operator's own on a "
+        "single-namespace install",
+    ),
+    Mutation(
+        "C1-kube-proxy-proxy-port-peer-by-expression",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("              app: platformagent-shell\n      ports:\n        - port: 8443\n",
+         "              app: platformagent-shell\n        - podSelector:\n            matchExpressions:\n"
+         "              - key: app.kubernetes.io/name\n                operator: In\n"
+         "                values: [kube-agents-operator]\n      ports:\n        - port: 8443\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "admit the operator to the proxy port through a matchExpressions "
+        "selector, where a check of matchLabels keys doesn't look",
+    ),
+    Mutation(
+        "C1-kube-proxy-policy-selects-no-pod",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("  podSelector:\n    matchLabels:\n      app: platformagent-kube-proxy\n",
+         "  podSelector:\n    matchLabels:\n      app: platformagent-kube-proxy-old\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "point kube-proxy's policy at a label its pods don't carry: it fences "
+        "no pod, and the API server reports that as success",
+    ),
+    Mutation(
+        "C1-kube-proxy-policy-governs-no-ingress",
+        "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
+        ("      app: platformagent-kube-proxy\n      kubeagents.x-k8s.io/component: kube-proxy\n  policyTypes:\n    - Ingress\n",
+         "      app: platformagent-kube-proxy\n      kubeagents.x-k8s.io/component: kube-proxy\n  policyTypes:\n    - Egress\n"),
+        "test_C1_kube_proxy_admits_the_collector_and_the_operator_to_its_metrics_port_and_nobody_else",
+        "make kube-proxy's policy govern egress only, so its ingress rules "
+        "restrict nothing",
+    ),
+    Mutation(
         "C1-report-store-admits-every-pod",
         "k8s-operator/internal/testing/testdata/platform/expected/platformagent.yaml",
         ("    - from:\n        - podSelector:\n            matchLabels:\n"

@@ -147,7 +147,7 @@ func proxyProfileTargets(agent *agentv1alpha1.PlatformAgent) []proxyProfileTarge
 		{proxyNameKubeProxy, kubeProxyName(agent), kubeProxySelector(agent), kubeProxyMetricsPort, kubeProxyProfileGateInfoMetric},
 		{proxyNameCredentialProxy, credentialProxyName(agent), credentialProxySelector(agent), credentialProxyMetricsPort, credentialProxyProfileGateInfoMetric},
 	}
-	if credentialProxyExecTierReplicas(agent) > 0 {
+	if credentialProxyExecTierEnabled(agent) {
 		targets = append(targets, proxyProfileTarget{proxyNameExecTier, credentialProxyExecTierName(agent), credentialProxyExecTierSelector(agent), credentialProxyMetricsPort, credentialProxyProfileGateInfoMetric})
 	}
 	return targets
