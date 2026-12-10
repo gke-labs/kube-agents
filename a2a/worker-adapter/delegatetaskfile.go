@@ -25,6 +25,8 @@ package workeradapter
 // refused call forwards nothing, so nothing is published.
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -80,9 +82,8 @@ const (
 // A pod with no place for the directory (no scratch mount: only a profile
 // worker has one) is told nothing, so its collectors print inline rather
 // than fail to write.
-func withDelegateTaskDirEnv(env []string) []string {
+func withDelegateTaskDirEnv(env []string, dir string) []string {
 	env = withoutDelegateTaskDirEnv(env)
-	dir := delegateTaskDir()
 	if fi, err := os.Stat(filepath.Dir(dir)); err != nil || !fi.IsDir() {
 		return env
 	}
@@ -98,6 +99,25 @@ func withoutDelegateTaskDirEnv(env []string) []string {
 	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
 		return strings.HasPrefix(kv, EnvDelegateTaskDir+"=")
 	})
+}
+
+// turnDelegateTaskDir is the task directory for one delegating turn. A pod
+// that runs one task gets delegateTaskDir(), emptied with the scratch mount
+// after the task. A reused pod runs every turn of its conversation, and two
+// turns can have different requesters, so each turn gets a directory of its
+// own beside that one, its name with a random suffix, the way its delegate
+// socket does (taskDelegateSocket): a task file an earlier turn's collector
+// wrote is not in the directory this turn's tool reads.
+func turnDelegateTaskDir(reused bool) (string, error) {
+	base := delegateTaskDir()
+	if !reused {
+		return base, nil
+	}
+	suffix := make([]byte, taskSocketSuffixBytes)
+	if _, err := rand.Read(suffix); err != nil {
+		return "", fmt.Errorf("delegate task directory name: %w", err)
+	}
+	return base + "-" + hex.EncodeToString(suffix), nil
 }
 
 // delegateTaskDir is the directory a text_file may name.
@@ -152,6 +172,11 @@ func expandDelegateCall(call delegateCall, dir string) (lib.DelegateRequest, []e
 		read = append(read, expandedFile{Name: filepath.Base(file), Bytes: len(t)})
 		return t, nil
 	}
+	// A batch longer than any reader takes is refused downstream; read none
+	// of its files, nor the single shape's, first.
+	if len(call.Tasks) > lib.DelegateBatchMax {
+		return lib.DelegateRequest{}, nil, fmt.Errorf(refuseBatchTooLong, len(call.Tasks), lib.DelegateBatchMax)
+	}
 	req := lib.DelegateRequest{Addressee: call.Addressee, Parameters: call.Parameters}
 	t, err := text(call.Text, call.TextFile)
 	if err != nil {
@@ -159,11 +184,6 @@ func expandDelegateCall(call delegateCall, dir string) (lib.DelegateRequest, []e
 	}
 	req.Text = t
 	if call.Tasks != nil {
-		// A batch longer than any reader takes is refused downstream; read
-		// none of its files first.
-		if len(call.Tasks) > lib.DelegateBatchMax {
-			return lib.DelegateRequest{}, nil, fmt.Errorf(refuseBatchTooLong, len(call.Tasks), lib.DelegateBatchMax)
-		}
 		req.Tasks = make([]lib.DelegateTask, 0, len(call.Tasks))
 		for i, e := range call.Tasks {
 			t, err := text(e.Text, e.TextFile)
@@ -202,7 +222,10 @@ func readDelegateTaskFile(dir, path string) (string, error) {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return "", fmt.Errorf(refuseTaskFileOpen, name, err)
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid() {
+	// One link: a hard link the turn made to some other file of the
+	// worker's, a child's result or a credential on the same mount, is
+	// refused rather than forwarded as a task.
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != os.Geteuid() || st.Nlink != 1 {
 		return "", fmt.Errorf(refuseTaskFileKind, name)
 	}
 	data, over, err := readTaskText(f)

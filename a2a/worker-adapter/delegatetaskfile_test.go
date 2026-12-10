@@ -334,7 +334,8 @@ func TestABatchOverTheMaximumReadsNoFile(t *testing.T) {
 		entries[i] = `{"addressee":"cluster","text_file":"` + path + `"}`
 	}
 	var buf bytes.Buffer
-	res, got := callTool(t, `{"tasks":[`+strings.Join(entries, ",")+`]}`, slog.New(slog.NewTextHandler(&buf, nil)))
+	// The single shape's text_file beside the batch is not read either.
+	res, got := callTool(t, `{"text_file":"`+path+`","tasks":[`+strings.Join(entries, ",")+`]}`, slog.New(slog.NewTextHandler(&buf, nil)))
 	if res["isError"] != true || !strings.Contains(resultText(res), "over the most a delegation takes") || len(got) != 0 {
 		t.Fatalf("want the batch refused before any read, got %v and %d", res, len(got))
 	}
@@ -343,20 +344,77 @@ func TestABatchOverTheMaximumReadsNoFile(t *testing.T) {
 	}
 }
 
-// The reader and the writer get the directory from one call: the delegate
+// The reader and the writer get the directory from one value: the delegate
 // server's env names what a delegating turn's tool children are told, and a
 // pod with no place for the directory tells its tool children nothing.
 func TestTheDelegateServerAndTheToolChildrenAgreeOnTheTaskDirectory(t *testing.T) {
 	base := t.TempDir()
-	t.Setenv(EnvDelegateTaskDir, filepath.Join(base, "delegate-tasks"))
+	conf := filepath.Join(base, "delegate-tasks")
+	t.Setenv(EnvDelegateTaskDir, conf)
 	tmpl := &persona.MCPServer{Name: "a2a", Command: "x"}
-	s := turnDelegateServer(tmpl, true, "/run/t.sock", &lib.Envelope{})
-	env := withDelegateTaskDirEnv([]string{"PATH=/bin"})
-	if want := EnvDelegateTaskDir + "=" + s.Env[EnvDelegateTaskDir]; s.Env[EnvDelegateTaskDir] == "" || env[len(env)-1] != want {
-		t.Fatalf("the server reads %q, the tool children are told %v", s.Env[EnvDelegateTaskDir], env)
+	for _, reused := range []bool{false, true} {
+		dir, err := turnDelegateTaskDir(reused)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := turnDelegateServer(tmpl, true, "/run/t.sock", dir, &lib.Envelope{})
+		env := withDelegateTaskDirEnv([]string{"PATH=/bin"}, dir)
+		if want := EnvDelegateTaskDir + "=" + dir; s.Env[EnvDelegateTaskDir] != dir || env[len(env)-1] != want {
+			t.Fatalf("reused=%v: the server reads %q, the tool children are told %v", reused, s.Env[EnvDelegateTaskDir], env)
+		}
 	}
 	t.Setenv(EnvDelegateTaskDir, filepath.Join(base, "absent", "delegate-tasks"))
-	if env := withDelegateTaskDirEnv([]string{"PATH=/bin"}); len(env) != 1 {
+	if env := withDelegateTaskDirEnv([]string{"PATH=/bin"}, delegateTaskDir()); len(env) != 1 {
 		t.Errorf("a directory with no parent was named to the tool children: %v", env)
+	}
+}
+
+// A pod that runs one task reads the configured directory. A reused pod's
+// turns, which can have different requesters, each get a fresh directory
+// beside it, so no turn's tool reads a task file an earlier turn wrote.
+func TestEachTurnOfAReusedPodGetsATaskDirectoryOfItsOwn(t *testing.T) {
+	conf := filepath.Join(t.TempDir(), "delegate-tasks")
+	t.Setenv(EnvDelegateTaskDir, conf)
+	if dir, err := turnDelegateTaskDir(false); err != nil || dir != conf {
+		t.Fatalf("one task: %q %v, want %q", dir, err, conf)
+	}
+	a, errA := turnDelegateTaskDir(true)
+	b, errB := turnDelegateTaskDir(true)
+	if errA != nil || errB != nil || a == b || a == conf {
+		t.Fatalf("two reused turns got %q and %q (%v %v), want two fresh directories", a, b, errA, errB)
+	}
+	for _, d := range []string{a, b} {
+		if filepath.Dir(d) != filepath.Dir(conf) || !strings.HasPrefix(filepath.Base(d), filepath.Base(conf)+"-") {
+			t.Errorf("%q is not beside %q", d, conf)
+		}
+	}
+	// A file the first turn's collector wrote is not the second turn's to send.
+	for _, d := range []string{a, b} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := writeTask(t, a, "left.task", "an earlier turn's task")
+	t.Setenv(EnvDelegateTaskDir, b)
+	res, got := callTool(t, `{"addressee":"cluster","text_file":"`+path+`"}`, nil)
+	if res["isError"] != true || len(got) != 0 {
+		t.Errorf("an earlier turn's file was sent: %v, %d forwarded", res, len(got))
+	}
+}
+
+// A hard link to some other file of the worker's is refused, not forwarded.
+func TestAHardLinkedTaskFileIsRefused(t *testing.T) {
+	dir := taskDir(t)
+	other := filepath.Join(t.TempDir(), "result.txt")
+	if err := os.WriteFile(other, []byte("a child's result"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "linked.task")
+	if err := os.Link(other, link); err != nil {
+		t.Skipf("no hard link here: %v", err)
+	}
+	res, got := callTool(t, `{"addressee":"cluster","text_file":"`+link+`"}`, nil)
+	if res["isError"] != true || !strings.Contains(resultText(res), "not a regular file") || len(got) != 0 {
+		t.Errorf("want a refusal and nothing forwarded, got %v and %d", res, len(got))
 	}
 }

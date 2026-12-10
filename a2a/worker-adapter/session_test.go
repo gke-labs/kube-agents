@@ -406,10 +406,18 @@ func TestTheDelegateToolIsDecidedPerTaskInAReusedPod(t *testing.T) {
 		if got := strings.TrimSpace(readRun(t, dir, "sock", n)); got != want[1] {
 			t.Errorf("run %d saw the delegate socket %s, want %s", n, got, want[1])
 		}
-		wantDir := map[string]string{"WITH": taskDir, "WITHOUT": "unnamed"}[want[0]]
-		if got := strings.TrimSpace(readRun(t, dir, "taskdir", n)); got != wantDir {
-			t.Errorf("run %d was told the task directory %s, want %s", n, got, wantDir)
+		got := strings.TrimSpace(readRun(t, dir, "taskdir", n))
+		if want[0] == "WITHOUT" && got != "unnamed" {
+			t.Errorf("run %d was told the task directory %s, want none", n, got)
 		}
+		// Each turn with the tool gets a directory of its own beside the
+		// configured one (turnDelegateTaskDir).
+		if want[0] == "WITH" && (filepath.Dir(got) != filepath.Dir(taskDir) || !strings.HasPrefix(filepath.Base(got), filepath.Base(taskDir)+"-")) {
+			t.Errorf("run %d was told the task directory %s, want one beside %s", n, got, taskDir)
+		}
+	}
+	if a, b := readRun(t, dir, "taskdir", 1), readRun(t, dir, "taskdir", 3); a == b {
+		t.Errorf("two turns of the reused pod shared the task directory %s", a)
 	}
 	cancel()
 	waitOutcome(t, done, 30*time.Second)

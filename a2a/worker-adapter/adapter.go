@@ -1101,8 +1101,17 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	// collector writes task files only when told it (delegatetaskfile.go):
 	// a turn without the tool gets no name, even one the pod's own env
 	// carries, so its collectors print their task text inline.
+	// A reused pod's turn gets a directory of its own (turnDelegateTaskDir),
+	// and the delegate server reads the one its tool children are told.
+	taskDir := ""
 	if delegate {
-		env = withDelegateTaskDirEnv(env)
+		taskDir, err = turnDelegateTaskDir(cfg.SessionReuse)
+		if err != nil {
+			state := lib.StateFailed
+			ferr := a.finalize(state, "reason: delegate-socket-failed - "+err.Error(), "")
+			return broken(Result{State: state}, ferr)
+		}
+		env = withDelegateTaskDirEnv(env, taskDir)
 	} else {
 		env = withoutDelegateTaskDirEnv(env)
 	}
@@ -1115,7 +1124,7 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	// (a wake, or a pod with the tool off, gets none). The turn's driver
 	// stays local: a reused pod's next turn, or a wake, starts again from the
 	// pod's.
-	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, origin)
+	ds := turnDelegateServer(cfg.DelegateMCP, delegate, socket, taskDir, origin)
 	drv = turnDriver(drv, cfg.PersonaMCP, ds)
 	if ds != nil {
 		if drv, err = withDelegateGrant(drv, ds); err != nil {
