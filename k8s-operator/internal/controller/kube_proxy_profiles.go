@@ -146,13 +146,15 @@ var kubeProxyWorkerUser = regexp.MustCompile(`\Asystem:serviceaccount:[a-z0-9]([
 // applied kube-proxy's objects in the profile namespace, the CA copy a worker
 // mounts among them (reconcileKubeProxyProfileObjects), and rolledOut that
 // kube-proxy's Deployment runs the gate on every replica
-// (kubeProxyGateRolledOut).
+// (kubeProxyGateRolledOut) and every replica holds the map the pass wrote
+// (kubeProxyHoldsProfileMap), whose answer is mapHeld when it was asked.
 type kubeProxyProfileState struct {
 	gate      credentialProxyProfileConfig
 	read      bool
 	fenced    bool
 	objects   bool
 	rolledOut bool
+	mapHeld   *proxyProfileMapHeld
 }
 
 // profileKubeProxyRoute is one answer to "is this routed through kube-proxy":
