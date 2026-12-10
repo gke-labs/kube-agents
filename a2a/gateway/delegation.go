@@ -442,6 +442,16 @@ func (g *Gateway) handleDelegateRequest(ctx context.Context, rec *SessionRecord,
 	}
 	route := routes[0]
 	addressee := strings.TrimSpace(req.Addressee)
+	// A session's one child on platform waits for the cards it files and
+	// answers with theirs (#8909): its answer is the session's wake. Only
+	// the one child: a batch's children share the conversation's executor
+	// session, which runs one turn at a time, so each holding its turn
+	// through its cards would run the batch one child at a time and hold
+	// every platform worker. Not below a profile parent, which never
+	// delegates to platform.
+	if route == nil && !profileParent {
+		authority.Via.WaitCards = true
+	}
 
 	// The child is a fixed-route task: addressed to platform so steers and a
 	// stop reach it, with BusSession left in place for the wake turn.

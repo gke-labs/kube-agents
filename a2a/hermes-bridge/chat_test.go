@@ -471,7 +471,8 @@ func TestAPI_OnlyAConsoleDoorOrDelegatedTurnHoldsItsTaskWhileItsCardRuns(t *test
 		{"a2a-door", "a2a:caller-1:ctx-hold", http.StatusOK, nil, true},
 		// A session's delegated child holds on a chat route too (#8909):
 		// its answer is the session's wake.
-		{"delegated-child", "gchat:spaces/A/threads/B", http.StatusOK, map[string]any{"taskId": "task-parent", "session": "session-abc"}, true},
+		{"delegated-child", "gchat:spaces/A/threads/B", http.StatusOK, map[string]any{"taskId": "task-parent", "session": "session-abc", "waitCards": true}, true},
+		{"batch-child", "gchat:spaces/A/threads/D", http.StatusOK, map[string]any{"taskId": "task-parent", "session": "session-abc"}, false},
 		{"chat-turn", "gchat:spaces/A/threads/C", http.StatusOK, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

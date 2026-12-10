@@ -126,19 +126,22 @@ func waitsForCardsInTurn(env *lib.Envelope) bool {
 	return isConsoleOrigin(env) || hasConversationPrefix(env, a2aDoorRoutePrefix) || isDelegatedChild(env)
 }
 
-// isDelegatedChild reports whether env is a task the gateway minted on
-// another task's delegation: its authority's via names the parent task and
-// session (capability.Via). The gateway alone writes the via, on a child it
-// publishes to this bridge's submit subject, which no other principal may
-// publish to; a task runs only after its capability is verified
-// (capabilityRefusal), so the via read here came with a grant the verifier
-// accepted. A via missing either name is not one the gateway writes.
+// isDelegatedChild reports whether env is a task the gateway minted on a
+// session's delegation and asked to wait for its cards: its authority's via
+// names the parent task and session and says waitCards (capability.Via),
+// which the gateway sets on a session's single child alone, not on a
+// batch's (whose children share this executor's session, one turn at a
+// time). The gateway alone writes the via: only it may publish to this
+// bridge's task subjects (the subject is the identity, the operator's
+// identities), so a via read here is the gateway's. A via missing either
+// name is not one the gateway writes.
 func isDelegatedChild(env *lib.Envelope) bool {
 	if env == nil {
 		return false
 	}
 	via, err := capability.ViaFromAuthority(env.Authority)
-	return err == nil && via != nil && strings.TrimSpace(via.TaskID) != "" && strings.TrimSpace(via.Session) != ""
+	return err == nil && via != nil && via.WaitCards &&
+		strings.TrimSpace(via.TaskID) != "" && strings.TrimSpace(via.Session) != ""
 }
 
 // hasConversationPrefix reports whether env's authority names a
