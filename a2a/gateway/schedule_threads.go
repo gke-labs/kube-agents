@@ -81,8 +81,9 @@ var errThreadClaimBusy = errors.New("the day's first post is still opening its t
 // canWait says whether the run's terminal can come back for another try. A
 // run that finds another's live claim on the day waits for it only then;
 // one that can't come back posts as a new message past the claim.
-func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter, home string, report ScheduledReport, canWait bool) (homePost, error) {
-	key := scheduleThreadKey(report.JobKey, report.FinishedAt)
+func (g *Gateway) postScheduledReport(ctx context.Context, route reportRoute, report ScheduledReport, canWait bool) (homePost, error) {
+	home := route.channel
+	key := route.threadKey(report.JobKey, report.FinishedAt)
 	logArgs := []any{"jobKey", report.JobKey, "taskId", report.TaskID, "threadKey", key}
 
 	lookupCtx, cancel := context.WithTimeout(ctx, threadLookupBudget(ctx))
@@ -93,7 +94,7 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 			return homePost{}, fmt.Errorf("%s: %w", key, err)
 		}
 		g.log.Warn("schedule thread still opening and this try can't come back; posting as a new message", logArgs...)
-		post, err := reporter.postHomeReport(ctx, home, "", report.Text, report.Chat)
+		post, err := route.post(ctx, "", report.Text, report.Chat)
 		if err != nil {
 			return post, err
 		}
@@ -118,22 +119,22 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 	switch {
 	case err != nil:
 		g.log.Warn("schedule thread unavailable; posting as a new message", append(logArgs, "err", err)...)
-		post, err = reporter.postHomeReport(ctx, home, "", report.Text, report.Chat)
+		post, err = route.post(ctx, "", report.Text, report.Chat)
 	case thread != nil && thread.ThreadID != "" && thread.ChatID == home:
-		post, err = reporter.postHomeReport(ctx, home, thread.ThreadID, report.Text, report.Chat)
+		post, err = route.post(ctx, thread.ThreadID, report.Text, report.Chat)
 		if err != nil && !errors.Is(err, errPostOutcomeUnknown) && ctx.Err() == nil {
 			// The thread refused (no longer a thread of the channel, or
 			// the platform turned the reply down): once as a new message,
 			// which becomes the day's thread.
 			g.log.Warn("schedule thread refused the reply; opening a new one", append(logArgs, "thread", thread.ThreadID, "err", err)...)
-			if post, err = reporter.postHomeReport(ctx, home, "", report.Text, report.Chat); err == nil {
+			if post, err = route.post(ctx, "", report.Text, report.Chat); err == nil {
 				threads, done := afterPost()
 				g.keepDayThread(threads, key, post, rev, logArgs)
 				done()
 			}
 		}
 	case owned:
-		post, err = reporter.postHomeReport(ctx, home, "", report.Text, report.Chat)
+		post, err = route.post(ctx, "", report.Text, report.Chat)
 		switch {
 		case errors.Is(err, errPostOutcomeUnknown):
 			// It may yet land: the claim stays, and goes stale.
@@ -155,7 +156,7 @@ func (g *Gateway) postScheduledReport(ctx context.Context, reporter homeReporter
 		// A thread in another channel: the home channel changed today. A
 		// new message, kept nowhere, so the day's thread stays as it was.
 		g.log.Info("schedule thread is in another channel; posting as a new message", append(logArgs, "threadChat", thread.ChatID)...)
-		post, err = reporter.postHomeReport(ctx, home, "", report.Text, report.Chat)
+		post, err = route.post(ctx, "", report.Text, report.Chat)
 	}
 	if err != nil {
 		return post, err

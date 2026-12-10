@@ -452,6 +452,10 @@ type Gateway struct {
 	// (SetHomeReporters); guarded by homeReportersMu.
 	homeReportersMu sync.Mutex
 	homeReporters   []homeReporter
+	// scheduleDestinationsFile is the operator's table of schedule
+	// destinations (schedule_destinations.go): ScheduleDestinationsFile
+	// when empty, unless a test points it at its own.
+	scheduleDestinationsFile string
 	// scheduledRetry is how long a terminal whose scheduled report failed
 	// to post waits before it is redelivered: scheduledPostRetryDelay, per
 	// gateway so a test can shorten it on its own.

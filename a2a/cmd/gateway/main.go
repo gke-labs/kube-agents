@@ -522,6 +522,9 @@ func chatNotifier(cfg *gateway.Config, backend gateway.Adapter, conversations fu
 			return nil
 		}
 		n.SetConversations(conversations(slack))
+		// A built-in schedule's destination passes Slack's check before each
+		// post to it (gateway/schedule_destinations.go).
+		n.SetDestinationVerifier(slack.CheckDestination)
 		return n
 	}
 	if teams, ok := backend.(*gateway.TeamsAdapter); ok {
@@ -553,6 +556,7 @@ func chatNotifier(cfg *gateway.Config, backend gateway.Adapter, conversations fu
 		return nil
 	}
 	n.SetConversations(conversations(gchat))
+	n.SetDestinationVerifier(gchat.CheckDestination)
 	return n
 }
 
