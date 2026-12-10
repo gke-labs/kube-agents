@@ -2508,8 +2508,8 @@ const (
 	// RepositoryRoleProject is a repository holding one project's planner
 	// records. It is seeded into project_repos, for which the token minter
 	// renders read-only scopes as for context. The credential broker serves it
-	// only to reads by the profile ProjectPlanner names and to the curator's
-	// indexing, and never writes it.
+	// only to clones by the profile ProjectPlanner names and to the curator's
+	// snapshot, and never writes it; the curator doesn't index it yet.
 	RepositoryRoleProject = "project"
 )
 

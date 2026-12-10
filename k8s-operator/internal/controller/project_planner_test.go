@@ -328,6 +328,45 @@ func TestAProfileWorkerNeverSeesAProjectRepositoryUnderAnotherList(t *testing.T)
 	}
 }
 
+// gitops_repo is left out of the worker copy when it names a project
+// repository (the source keeps an old value while the declaration doesn't
+// resolve) or when project_repos can't be read; otherwise it is copied.
+func TestAProfileWorkerNeverSeesAProjectRepositoryAsItsGitOpsRepo(t *testing.T) {
+	project := `[{"type":"github","url":"https://github.com/10x/plans"}]`
+	for _, gitops := range []string{"git@github.com:10x/plans.git", `{"type":"github","url":"https://github.com/10x/Plans"}`} {
+		out := profileWorkerGitopsStateData(map[string]string{
+			gitopsStateGitOpsRepoKey:   gitops,
+			gitopsStateProjectReposKey: project,
+		})
+		if v, ok := out[gitopsStateGitOpsRepoKey]; ok {
+			t.Errorf("gitops_repo %s naming a project repository was copied as %q", gitops, v)
+		}
+	}
+	out := profileWorkerGitopsStateData(map[string]string{
+		gitopsStateGitOpsRepoKey:   "https://github.com/10x/infra",
+		gitopsStateProjectReposKey: `not a list`,
+	})
+	if v, ok := out[gitopsStateGitOpsRepoKey]; ok {
+		t.Errorf("gitops_repo copied as %q with an unreadable project_repos", v)
+	}
+	out = profileWorkerGitopsStateData(map[string]string{
+		gitopsStateGitOpsRepoKey:   "https://github.com/10x/infra",
+		gitopsStateProjectReposKey: project,
+	})
+	if got := out[gitopsStateGitOpsRepoKey]; got != "https://github.com/10x/infra" {
+		t.Errorf("gitops_repo copy = %q, want it copied", got)
+	}
+	// And an scp spelling of a project repository in managed_repos is hidden
+	// by an https one in project_repos.
+	out = profileWorkerGitopsStateData(map[string]string{
+		gitopsStateManagedReposKey: `[{"type":"github","url":"git@github.com:10x/plans.git"}]`,
+		gitopsStateProjectReposKey: project,
+	})
+	if got := out[gitopsStateManagedReposKey]; got != `[]` {
+		t.Errorf("managed_repos copy = %s, want the scp spelling hidden", got)
+	}
+}
+
 // The worker filter compares repositories, not url strings.
 func TestProfileWorkerRepoKeyComparesRepositories(t *testing.T) {
 	want := "github.com/gke-labs/plans"
@@ -345,8 +384,18 @@ func TestProfileWorkerRepoKeyComparesRepositories(t *testing.T) {
 			t.Errorf("profileWorkerRepoKey(%q) = %q, want %q", url, got, want)
 		}
 	}
-	if got := profileWorkerRepoKey("https://ghe.example.com:8443/acme/plans"); got != "ghe.example.com:8443/acme/plans" {
-		t.Errorf("a port was lost: %q", got)
+	// A port after a scheme is dropped: the same repository on another
+	// port is the same one to hide.
+	for _, url := range []string{"https://ghe.example.com:8443/acme/plans", "ssh://git@ghe.example.com:22/acme/plans.git", "https://ghe.example.com/acme/plans"} {
+		if got := profileWorkerRepoKey(url); got != "ghe.example.com/acme/plans" {
+			t.Errorf("profileWorkerRepoKey(%q) = %q, want ghe.example.com/acme/plans", url, got)
+		}
+	}
+	// An owner that starts with a digit: an scp remote stays an scp remote.
+	for _, url := range []string{"git@github.com:10x/plans.git", "https://github.com/10x/plans", "github.com:10x/plans"} {
+		if got := profileWorkerRepoKey(url); got != "github.com/10x/plans" {
+			t.Errorf("profileWorkerRepoKey(%q) = %q, want github.com/10x/plans", url, got)
+		}
 	}
 	if profileWorkerRepoKey("https://github.com/gke-labs/plans-2") == want {
 		t.Errorf("another repository compared equal")
