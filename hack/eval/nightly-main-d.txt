@@ -19,10 +19,6 @@ security-serviceentry-host-collision
 fleet-audit-wrong-kept-remediation-gives-way
 # Added when the case joined the nightly (#6812); the chains still balance.
 fleet-audit-unfinished-run-reported
-# Added 2026-12-02 when the case moved from the validated-capabilities suite:
-# the shortest chain once main-c and main-e take its two sister cases of
-# #6003; on main alone it leaves the chains within one case of each other.
-obtainability-blocking-pdb-percent-min-available
 # Added 2026-12-04 when the case joined the nightly (#6004), priced at the
 # audit band (900s): the shortest chain then.
 security-image-floating-tag-baseline

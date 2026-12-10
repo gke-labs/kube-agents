@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -271,6 +272,9 @@ func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, [
 	}
 	if err := render.CheckOutput(out); err != nil {
 		return nil, nil, err
+	}
+	if p.Manifest.Answer != nil {
+		out.AnswerOpensWith = slices.Clone(p.Manifest.Answer.OpensWith)
 	}
 	skills := make([]string, 0, len(p.Skills))
 	for _, s := range p.Skills {
@@ -608,6 +612,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	// persona-render init, so the worker writes no per-task copy of it.
 	if w.persona != nil {
 		cfg.PersonaMCP = w.persona.MCPServers
+		cfg.AnswerOpensWith = w.persona.AnswerOpensWith
 	}
 	removeToken := w.writeTaskToken(h.proxyToken)
 	endKubeProxy := w.beginKubeProxyTask(&cfg, h)
@@ -935,13 +940,16 @@ func taskParameters(origin *lib.Envelope) (map[string]string, error) {
 }
 
 // scriptMarker is the script a held task is marked with, and what marks
-// it: the task credential's trigger, else the submission's own (its
-// authority block's trigger, which admission checked). Both are "" for a
-// model task.
+// it: the task credential's trigger or child script (#8282), else the
+// submission's own (its authority block's trigger or child script, which
+// admission checked). Both are "" for a model task.
 func scriptMarker(h *held) (from, script string, err error) {
 	if h.proxyToken != "" {
 		if tr, err := taskcred.UnverifiedTrigger(h.proxyToken); err == nil && tr != nil && tr.Script != "" {
 			return "task credential", tr.Script, nil
+		}
+		if cs, err := taskcred.UnverifiedChildScript(h.proxyToken); err == nil && cs != "" {
+			return "task credential", cs, nil
 		}
 	}
 	if h.origin != nil {
@@ -953,6 +961,13 @@ func scriptMarker(h *held) (from, script string, err error) {
 		}
 		if tr != nil && tr.Script != "" {
 			return "submission's trigger", tr.Script, nil
+		}
+		cs, err := capability.ChildScriptFromAuthority(h.origin.Authority)
+		if err != nil {
+			return "", "", err
+		}
+		if cs != "" {
+			return "submission's child script", cs, nil
 		}
 	}
 	return "", "", nil
@@ -1010,6 +1025,14 @@ func (w *profileWorker) serveReadiness(addr string, ln net.Listener) (func(), er
 	// Alive while its bus connection is: one that has closed for good (it
 	// reconnects forever, so only a fatal error closes it) can't take a task
 	// again, so liveness fails and the kubelet restarts the worker.
+	//
+	// A bus that refuses the worker's credential after it has connected does
+	// not close the connection: the raw connection ignores nats.go's close
+	// after repeated authentication errors (dialBus). With a projected token (BusTokenFile) it reads the
+	// file again on every dial, so a rotated token is picked up without a
+	// restart; a static user and password is what a restart would dial with
+	// too. A worker refused for good therefore stays alive but not Ready,
+	// and takes no offers; the kubelet does not restart it.
 	mux.HandleFunc("/healthz", func(rw http.ResponseWriter, _ *http.Request) {
 		if w.b.nc.IsClosed() {
 			http.Error(rw, "the bus connection is closed", http.StatusServiceUnavailable)

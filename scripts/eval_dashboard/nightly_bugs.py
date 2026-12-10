@@ -56,7 +56,8 @@ are skipped -- they neither break a streak nor extend one:
   fan-out was starved by the deadline, and #3440 rules these nights out;
 - a case with no graded repetition that night -- not run, or every
   repetition classified as infrastructure (``classify.rep_kind``: an
-  ``infra`` verdict, a never-ran phrasing, a delegation ceiling). A
+  ``infra`` verdict, a never-ran phrasing, a delegation ceiling, a
+  repetition not independent of an earlier one). A
   repetition the classifier calls infrastructure is never a failure;
 - a run-level event (``classify.is_run_event``: nearly every graded case
   failed), which the pages and ``classify.nightly_failed_recent`` also skip.
@@ -569,7 +570,7 @@ def graded_nights(data: dict) -> dict[str, list[dict]]:
                     "outcome": outcome,
                     "passed": counts["pass"],
                     "graded": counts["pass"] + counts["fail"],
-                    "infra": counts["infra"] + counts["ceiling"] + counts["fixture"] + counts["forge"],
+                    "infra": counts["infra"] + counts["ceiling"] + counts["fixture"] + counts["forge"] + counts["dependent"],
                     "run_url": nightly.build_url(run),
                     "transcript_url": nightly.transcript_url(run, name),
                     "checks": night_checks(task),

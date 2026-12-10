@@ -10,7 +10,9 @@ and every session pod the gateway spawned, and writes
 a2a-<component>-<pod>.log plus a2a-<component>-<pod>-previous.log for one
 with a restarted container. For each bus server it also reads the server's
 /jsz, /routez and /varz from inside the pod, each under a `timeout` bound, and
-records the bus pods' images (a2a-nats-images.txt).
+records the bus pods' images (a2a-nats-images.txt). In the profiles namespace
+it reads every AgentProfile worker pod still there, pool pod or a Job's pod
+inside its TTL, as a2a-profile-<profile>-<pod>.log (#8622).
 
 ci-env.sh is sourced whole and the real collector runs, with `kubectl` on PATH
 replaced by a stub that answers the pod listings from fixtures and the log
@@ -39,12 +41,20 @@ _CRASHING = "platform-agent-a2a-callout-75b57d6cc9-ckj2k"
 _READY = "platform-agent-a2a-callout-75b57d6cc9-qhr2l"
 _NATS = "platform-agent-a2a-nats-0"
 _SESSION = "a2a-session-7f3k2"
+_PROFILES_NS = f"{_NS}-profiles"
+_PROFILE_SELECTOR = "kubeagents.x-k8s.io/agentprofile"
+_PARENT = "fleet-audit-unattended-run-8k2x1-q7z4p"
+_CHILD = "cluster-read-pool-0"
 
 # The listings, in the shape A2A_DIAG_PODS_JSONPATH prints: name, component
 # label, each container's restart count. The session pod has no component
 # label and two containers, the second restarted.
 _COMPONENT_LISTING = f"{_CRASHING}\tcallout\t6\n{_READY}\tcallout\t0\n{_NATS}\tnats\t0\n"
 _SESSION_LISTING = f"{_SESSION}\t\t0 2\n"
+# The profiles namespace, in the shape A2A_DIAG_PROFILE_PODS_JSONPATH prints:
+# name, profile label, restarts. A finished Job's pod, and a pool pod whose
+# container restarted once.
+_PROFILE_LISTING = f"{_PARENT}\tfleet-audit\t0\n{_CHILD}\tcluster\t1\n"
 
 _KUBECTL_STUB = textwrap.dedent(
     """\
@@ -62,6 +72,7 @@ _KUBECTL_STUB = textwrap.dedent(
           *" -l kubeagents.x-k8s.io/a2a-component "*) cat "${KUBECTL_COMPONENT_LISTING}" ;;
           *" -l kubeagents.x-k8s.io/a2a-component=nats "*) printf '%s\tnats=docker.io/library/nats@sha256:aaa reloader=docker.io/natsio/r@sha256:bbb \n' platform-agent-a2a-nats-0 ;;
           *" -l app.kubernetes.io/component=a2a-session "*) cat "${KUBECTL_SESSION_LISTING}" ;;
+          *" -l kubeagents.x-k8s.io/agentprofile "*) cat "${KUBECTL_PROFILE_LISTING}" ;;
           # The agent diagnostics' own namespace-wide pod status read.
           *) : ;;
         esac
@@ -107,7 +118,7 @@ _TIMEOUT_STUB = textwrap.dedent(
 
 
 class A2AComponentLogsTest(unittest.TestCase):
-    def collect(self, *, component_listing=_COMPONENT_LISTING, session_listing=_SESSION_LISTING, list_fails=False, prefix="", exec_fails=False, head_text=""):
+    def collect(self, *, component_listing=_COMPONENT_LISTING, session_listing=_SESSION_LISTING, profile_listing=_PROFILE_LISTING, list_fails=False, prefix="", exec_fails=False, head_text=""):
         """Runs collect_agent_pod_diagnostics under `set -euo pipefail`, as the
         eval's trap does. Returns the result, the artifacts dir and the calls."""
         tmp = tempfile.TemporaryDirectory()
@@ -126,12 +137,14 @@ class A2AComponentLogsTest(unittest.TestCase):
         calls.touch()
         (root / "component.txt").write_text(component_listing)
         (root / "session.txt").write_text(session_listing)
+        (root / "profile.txt").write_text(profile_listing)
         env = get_isolated_test_env(
             overrides={
                 "ARTIFACTS": str(artifacts),
                 "KUBECTL_CALL_LOG": str(calls),
                 "KUBECTL_COMPONENT_LISTING": str(root / "component.txt"),
                 "KUBECTL_SESSION_LISTING": str(root / "session.txt"),
+                "KUBECTL_PROFILE_LISTING": str(root / "profile.txt"),
                 "AGENT_CLUSTER_CONTEXT": _CONTEXT,
                 "KUBECTL_LIST_FAILS": "1" if list_fails else "",
                 "KUBECTL_EXEC_FAILS": "1" if exec_fails else "",
@@ -201,7 +214,7 @@ class A2AComponentLogsTest(unittest.TestCase):
         self.assertFalse((artifacts / f"a2a-callout-{_CRASHING}.log").exists())
 
     def test_an_install_with_no_a2a_pods_gains_no_log_files(self) -> None:
-        result, artifacts, calls = self.collect(component_listing="", session_listing="")
+        result, artifacts, calls = self.collect(component_listing="", session_listing="", profile_listing="")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sorted(p.name for p in artifacts.glob("a2a-*.log")), [])
         self.assertEqual([c for c in calls if " logs pod/" in f" {c}"], [])
@@ -293,6 +306,52 @@ class A2AComponentLogsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("collector returned=0", result.stdout)
         self.assertIn("unable to upgrade connection", (artifacts / f"a2a-nats-{_NATS}-jsz.json").read_text())
+
+    def test_a_profile_worker_pod_gets_its_log_from_the_profiles_namespace(self) -> None:
+        # A profile task's worker runs in <release namespace>-profiles; a Job's
+        # pod is gone a few minutes after its task, so the dump keeps what is
+        # still there (#8622).
+        result, artifacts, calls = self.collect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((artifacts / f"a2a-profile-fleet-audit-{_PARENT}.log").read_text(), f"CURRENT {_PARENT}\n")
+        self.assertFalse((artifacts / f"a2a-profile-fleet-audit-{_PARENT}-previous.log").exists())
+        self.assertTrue((artifacts / f"a2a-profile-cluster-{_CHILD}-previous.log").exists())
+        listings = [c for c in calls if f"-l {_PROFILE_SELECTOR} " in f"{c} "]
+        self.assertEqual(len(listings), 1, calls)
+        self.assertIn(f"-n {_PROFILES_NS} ", f"{listings[0]} ")
+        self.assertIn(f"--context {_CONTEXT}", listings[0])
+        for pod in (_PARENT, _CHILD):
+            for read in self.logs_calls(calls, pod):
+                with self.subTest(pod=pod, read=read):
+                    self.assertIn(f"-n {_PROFILES_NS} ", f"{read} ")
+                    self.assertIn(f"--context {_CONTEXT}", read)
+                    self.assertIn("--all-containers", read)
+                    self.assertIn("--ignore-errors", read)
+                    self.assertIn("--tail=", read)
+        self.assertIn(_PARENT, (artifacts / "a2a-profile-pods.txt").read_text())
+
+    def test_a_prefix_reaches_the_profile_files(self) -> None:
+        result, artifacts, _ = self.collect(prefix="rearmed-")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((artifacts / f"rearmed-a2a-profile-fleet-audit-{_PARENT}.log").exists())
+        self.assertTrue((artifacts / "rearmed-a2a-profile-pods.txt").exists())
+        self.assertFalse((artifacts / f"a2a-profile-fleet-audit-{_PARENT}.log").exists())
+
+    def test_a_failed_profile_listing_is_on_record(self) -> None:
+        result, artifacts, _ = self.collect(list_fails=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Unable to connect to the server", (artifacts / "a2a-profile-pods.txt").read_text())
+
+    def test_the_profile_pod_count_has_its_own_bound(self) -> None:
+        many = "".join(f"cluster-read-pool-{i:03d}\tcluster\t0\n" for i in range(60))
+        result, artifacts, _ = self.collect(profile_listing=many)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bound = int(lift_constant("A2A_DIAG_MAX_PROFILE_PODS", _CI_ENV.read_text(), _CI_ENV).split("=", 1)[1])
+        self.assertLess(bound, 60)
+        self.assertEqual(len(list(artifacts.glob("a2a-profile-cluster-*.log"))), bound)
+        self.assertIn(f"truncated: read the first {bound} pods", (artifacts / "a2a-profile-pods.txt").read_text())
+        # The component pods are read in full beside it.
+        self.assertTrue((artifacts / f"a2a-callout-{_CRASHING}.log").exists())
 
     def test_no_bus_server_means_no_image_listing(self) -> None:
         result, artifacts, calls = self.collect(component_listing=f"{_READY}\tcallout\t0\n", session_listing="")
