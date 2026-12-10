@@ -1653,16 +1653,16 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         'A3-metadata-mig-unread',
         'agents/platform/scripts/instance_metadata.py',
-        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)\n',
-         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, TEMPLATE_LIST)\n'),
+        ('    MIG_DESCRIBE,\n    MIG_LIST,\n    MIG_LIST_INSTANCES,\n',
+         ''),
         'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
         "leave a managed instance group's instance properties, which carry metadata, unread",
     ),
     Mutation(
         'A3-metadata-template-unread',
         'agents/platform/scripts/instance_metadata.py',
-        ('METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST, TEMPLATE_LIST)\n',
-         'METADATA_READS = (INSTANCE_DESCRIBE, INSTANCE_LIST, PROJECT_INFO_DESCRIBE, MIG_DESCRIBE, MIG_LIST)\n'),
+        ('    TEMPLATE_LIST,\n)\n',
+         ')\n'),
         'test_A3_a_planted_value_never_comes_back_when_gcloud_ignores_the_projection',
         "leave an instance template's properties, which carry metadata, unread",
     ),
@@ -3325,6 +3325,16 @@ Mutation(
         "test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_in_a_content_coding",
         "answer a profile caller's reply with a body in a content coding as a "
         "reply with no coding, where the relay asks for none and decodes none",
+    ),
+    Mutation(
+        "C1-broker-api-answer-of-another-type-relayed",
+        "agents/platform/scripts/credential_proxy.py",
+        ("            and not is_json_content_type(upstream.content_type)\n",
+         "            and False\n"),
+        "test_C1_the_api_relay_sends_a_profile_or_session_caller_no_body_of_a_type_other_than_json",
+        "relay a profile or session caller's answer with a body of another "
+        "type as an answer of the JSON type, where the Cloud API relay passes "
+        "on a body of the JSON type alone to these callers",
     ),
     Mutation(
         "C1-broker-reply-not-utf8-text-read-as-utf8",
