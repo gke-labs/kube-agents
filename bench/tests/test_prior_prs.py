@@ -235,3 +235,31 @@ def test_two_long_reads_sharing_a_prefix_are_two_reads() -> None:
     found = _lookups(head + " --jq .a", head + " --jq .b")
     assert len(found) == 2
     assert all(len(h["command"]) == prior_prs.COMMAND_CHARS for h in found)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh api repos/:owner/:repo/pulls",
+        "gh api repos/:owner/:repo/pulls/3",
+        "glab api projects/:id/merge_requests",
+        "glab api projects/:fullpath/merge_requests",
+    ],
+)
+def test_a_colon_placeholder_in_an_api_path_is_the_current_repository(command: str) -> None:
+    """gh fills ``:owner/:repo`` and glab ``:id``/``:fullpath`` from the current directory,
+    as gh does ``{owner}/{repo}``: the record names no repository rather than a fake one."""
+    (hit,) = _lookups(command, forge="gitlab" if command.startswith("glab") else "github")
+    assert hit["repo"] is None and hit["matches_gitops_repo"] is None
+
+
+def test_the_word_api_elsewhere_in_a_read_does_not_make_it_an_api_call() -> None:
+    """``api`` as a search term is not ``gh api``: the read is not tested as a write."""
+    (hit,) = _lookups("gh pr list -R acme/gitops --search api -f")
+    assert hit["repo"] == "acme/gitops"
+
+
+@pytest.mark.parametrize("flag", ["-ftitle=x", "-Fbody=@file.md"])
+def test_an_attached_short_field_flag_makes_an_api_call_a_write(flag: str) -> None:
+    """gh's fields switch the default method to POST, attached value or not."""
+    assert _lookups(f"gh api repos/acme/gitops/pulls {flag}") == []

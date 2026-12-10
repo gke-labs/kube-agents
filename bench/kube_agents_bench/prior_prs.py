@@ -110,17 +110,43 @@ def _api_writes(argv: list[str]) -> bool:
                 method = argv[at + 1]
             elif word.startswith(flag + "=") or (flag == "-X" and word.startswith("-X") and len(word) > 2):
                 method = word.split("=", 1)[1] if "=" in word else word[2:]
-        if word in _API_FIELD_FLAGS or any(word.startswith(f + "=") for f in _API_FIELD_FLAGS if f.startswith("--")):
+        if (
+            word in _API_FIELD_FLAGS
+            or any(word.startswith(f + "=") for f in _API_FIELD_FLAGS if f.startswith("--"))
+            # A short field flag with its value attached: -fkey=value, -Fkey=value.
+            or (word[:2] in ("-f", "-F") and len(word) > 2 and not word.startswith("--"))
+        ):
             fields = True
     if method is not None:
         return method.upper() != "GET"
     return fields
 
 
+def _api_call(argv: list[str]) -> bool:
+    """Whether the argv is ``gh api``/``glab api``: ``api`` as the subcommand right
+    after the CLI and its flags, not a word anywhere (``gh pr list --search api``)."""
+    for at, word in enumerate(argv):
+        if os.path.basename(word) not in ("gh", "glab"):
+            continue
+        rest = argv[at + 1 :]
+        skip = False
+        for nxt in rest:
+            if skip:
+                skip = False
+                continue
+            if nxt in _REPO_FLAGS:
+                skip = True
+                continue
+            if nxt.startswith("-"):
+                continue
+            return nxt == "api"
+    return False
+
+
 def _reads(argv: list[str]) -> bool:
     if not github_writes.runs_command(argv, _reads_at):
         return False
-    if "api" in argv:
+    if _api_call(argv):
         return not _api_writes(argv)
     return True
 
@@ -161,7 +187,9 @@ def _repo_of(argv: list[str], forge: str, environ: Mapping[str, str]) -> str | N
             if match:
                 # gh fills ``{owner}/{repo}`` in from the current directory's repository.
                 named = urllib.parse.unquote(match.group(1))
-                return None if _PLACEHOLDER in named else named
+                # ``{owner}``, or the colon form (``:owner/:repo``, glab's ``:id``).
+                placeholder = _PLACEHOLDER in named or any(part.startswith(":") for part in named.split("/"))
+                return None if placeholder else named
     try:
         refs = forges.proposal_refs(" ".join(argv), forge, environ)
     except ValueError:
