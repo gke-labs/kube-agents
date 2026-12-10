@@ -653,7 +653,8 @@ The bridge does not steer a turn that is running: a follow-up waits for that tur
 
 ### Upgrade order for the card wait
 
-A console, MCP or A2A-door turn that files kanban cards holds its task open while they run,
+A console, MCP or A2A-door turn, or a session's single delegated child (`via.waitCards`, #8909),
+that files kanban cards holds its task open while they run,
 and the bridge polls the board for them once a second. It asks the agent container's
 session-kv server, `POST /v1/kanban/session-cards` under the session-kv bearer; it used to
 read `kanban.db` itself with the agent image's Python. So the bridge depends on the agent
