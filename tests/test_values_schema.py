@@ -62,7 +62,7 @@ _REQUIRED_SET_FLAGS = (
 _HELM_TIMEOUT_SECONDS = 120
 
 _DRAFT_07 = "http://json-schema.org/draft-07/schema#"
-_DEFINITIONS_REF_PREFIX = "#/definitions/"
+_LOCAL_REF_PREFIX = "#/"
 # The marker a list index becomes in a dotted path, so `--set a[0].b` and a
 # `for` expression in HCL resolve through the schema's `items` the same way.
 _ITEM = "[]"
@@ -102,14 +102,16 @@ def _load_schema() -> dict:
 
 
 def _deref(schema: dict, node: dict) -> dict:
-    """Resolve a local `#/definitions/<name>` `$ref` against `schema`."""
+    """Resolve a local `#/<path>` `$ref` against `schema`."""
     ref = node.get("$ref")
     if ref is None:
         return node
-    if not ref.startswith(_DEFINITIONS_REF_PREFIX):
+    if not ref.startswith(_LOCAL_REF_PREFIX):
         raise KeyError(f"unsupported $ref {ref!r}")
-    name = ref[len(_DEFINITIONS_REF_PREFIX) :]
-    return schema["definitions"][name]
+    target = schema
+    for part in ref[len(_LOCAL_REF_PREFIX) :].split("/"):
+        target = target[part]
+    return target
 
 
 def _resolve(schema: dict, path: tuple[str, ...]) -> dict | None:
@@ -149,12 +151,14 @@ def _prune_deref(schema: dict, node):
     if not isinstance(node, dict) or "$ref" not in node:
         return node
     ref = node.get("$ref")
-    if not isinstance(ref, str) or not ref.startswith(_DEFINITIONS_REF_PREFIX):
+    if not isinstance(ref, str) or not ref.startswith(_LOCAL_REF_PREFIX):
         return None
-    definitions = schema.get("definitions")
-    if not isinstance(definitions, dict):
-        return None
-    return definitions.get(ref[len(_DEFINITIONS_REF_PREFIX) :])
+    target = schema
+    for part in ref[len(_LOCAL_REF_PREFIX) :].split("/"):
+        if not isinstance(target, dict):
+            return None
+        target = target.get(part)
+    return target if isinstance(target, dict) else None
 
 
 def _prune_stops_at(node, unmodelled: tuple[str, ...]) -> bool:
@@ -178,7 +182,7 @@ def _maps_keyed_into_a_closed_object(
     """Values paths of the maps whose keys `prune` would carry into a refused key's path.
 
     Follows the schema the way `prune` does, through `properties`, `items`, local
-    `#/definitions/` `$ref` entries and an `additionalProperties` schema, stopping at
+    `#/...` `$ref` entries and an `additionalProperties` schema, stopping at
     the keywords it leaves to Helm.
     """
     schema = node if root_schema is None and isinstance(node, dict) else (root_schema or {})

@@ -716,7 +716,7 @@ harness_retag_keys() {
 #
 # A key is dropped only where Helm would refuse it: under an object the schema
 # closes with `additionalProperties: false` (including through a local
-# `#/definitions/` `$ref`). An open object keeps everything,
+# `#/...` `$ref`). An open object keeps everything,
 # and a node using a keyword the walk does not model (`allOf`, `anyOf`, ...) is
 # left for Helm to judge. A chart without a schema drops nothing. Names are
 # printed, never values: the recorded values carry the install's credentials.
@@ -768,7 +768,7 @@ import re
 import sys
 
 UNMODELLED_KEYWORDS = ("allOf", "anyOf", "oneOf", "not", "if", "patternProperties", "dependencies")
-DEFINITIONS_REF_PREFIX = "#/definitions/"
+LOCAL_REF_PREFIX = "#/"
 BELOW_ASTRAL = re.compile("[\u007f-\uffff]")
 PLATFORM_AGENT_KEY = "platformAgent"
 DEPLOYMENT_KEY = "deployment"
@@ -812,12 +812,14 @@ def deref(node_schema):
     if not isinstance(node_schema, dict) or "$ref" not in node_schema:
         return node_schema
     ref = node_schema.get("$ref")
-    if not isinstance(ref, str) or not ref.startswith(DEFINITIONS_REF_PREFIX):
+    if not isinstance(ref, str) or not ref.startswith(LOCAL_REF_PREFIX):
         return None
-    definitions = schema.get("definitions")
-    if not isinstance(definitions, dict):
-        return None
-    return definitions.get(ref[len(DEFINITIONS_REF_PREFIX) :])
+    target = schema
+    for part in ref[len(LOCAL_REF_PREFIX) :].split("/"):
+        if not isinstance(target, dict):
+            return None
+        target = target.get(part)
+    return target if isinstance(target, dict) else None
 
 
 def prune(node, node_schema, path):
