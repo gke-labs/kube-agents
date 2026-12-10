@@ -28,6 +28,10 @@
 #   - templates/teambinding-admission-policy.yaml is config/admission/teambinding-policy.yaml
 #     under the admission values gate, with the install's list of principals
 #     (admissionPolicy.teamBindingPrincipals) in place of the source's empty list.
+#   - templates/bound-profile-admission-policy.yaml is config/admission/bound-profile-policy.yaml
+#     likewise, with the same list, with the release's operator in place of the operator that
+#     the source names for a release, and with the release's pre-delete hook where the chart
+#     renders that hook.
 #   - templates/operator-webhooks.yaml is hand-maintained (the chart adds values gates and
 #     the cert-manager objects), so it is compared rather than rewritten:
 #     hack/check_chart_webhooks.py renders it and diffs the webhooks and Service
@@ -71,6 +75,17 @@ readonly TEAMBINDING_VAP_GATE='{{- if and .Values.admissionPolicy.enabled (semve
 # has in its place: the install's list, as a JSON list of strings in a quoted YAML scalar.
 readonly TEAMBINDING_PRINCIPALS_SRC='      expression: "[]"'
 readonly TEAMBINDING_PRINCIPALS_TPL='      expression: {{ .Values.admissionPolicy.teamBindingPrincipals | default list | toJson | quote }}'
+readonly BOUND_PROFILE_VAP_SRC=k8s-operator/config/admission/bound-profile-policy.yaml
+readonly BOUND_PROFILE_VAP_TPL=charts/kube-agents/templates/bound-profile-admission-policy.yaml
+# The operator of a chart release that the source names, and the name the chart's copy has in
+# its place: the release's operator.
+readonly BOUND_PROFILE_OPERATOR_SRC="'system:serviceaccount:kubeagents-system:kube-agents-operator-sa'"
+readonly BOUND_PROFILE_OPERATOR_TPL="'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa'"
+# The line of the source that names the pre-delete hook of a chart release, and the line the
+# chart's copy has in its place: the release's hook under the gate of
+# templates/platform-agent-cr-cleanup.yaml, so an empty list where the chart renders no hook.
+readonly BOUND_PROFILE_HOOK_SRC="      expression: \"['system:serviceaccount:kubeagents-system:kube-agents-cr-cleanup']\""
+readonly BOUND_PROFILE_HOOK_TPL="      expression: \"[{{ if and .Values.platformAgent.enabled .Values.platformAgent.cleanupHook.enabled }}'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-cr-cleanup'{{ end }}]\""
 readonly WEBHOOK_SRC_DIR=k8s-operator/config/webhook
 readonly WEBHOOK_TPL=charts/kube-agents/templates/operator-webhooks.yaml
 readonly WEBHOOK_CHECK=hack/check_chart_webhooks.py
@@ -313,6 +328,54 @@ if $check; then
   rm -f "$tmp"
 else
   mv "$tmp" "$TEAMBINDING_VAP_TPL"
+fi
+
+# The bound profile policy: the TeamBinding policy's gate and its list of principals, and two
+# more substitutions, since it admits two ServiceAccounts of the release by name: the operator
+# and the pre-delete hook. The awk pass fails unless it makes each of the three substitutions on
+# exactly one line and leaves no operator name of the source behind, so a reworded source can't
+# leave the chart with a name of another release.
+[[ -f "$BOUND_PROFILE_VAP_SRC" ]] || fail "admission policy source missing: $BOUND_PROFILE_VAP_SRC"
+body=$(mktemp)
+awk -v list_src="$TEAMBINDING_PRINCIPALS_SRC" -v list_tpl="$TEAMBINDING_PRINCIPALS_TPL" \
+  -v operator_src="$BOUND_PROFILE_OPERATOR_SRC" -v operator_tpl="$BOUND_PROFILE_OPERATOR_TPL" \
+  -v hook_src="$BOUND_PROFILE_HOOK_SRC" -v hook_tpl="$BOUND_PROFILE_HOOK_TPL" '
+  # swap(src, tpl) puts tpl in the place of the one src of the line, as plain text.
+  function swap(src, tpl,    at) {
+    at = index($0, src)
+    if (at == 0) return 0
+    $0 = substr($0, 1, at - 1) tpl substr($0, at + length(src))
+    return 1
+  }
+  $0 == list_src { print list_tpl; lists++; next }
+  $0 == hook_src { print hook_tpl; hooks++; next }
+  { operators += swap(operator_src, operator_tpl); if (index($0, operator_src) > 0) stale = 1; print }
+  END { if (lists != 1 || operators != 1 || hooks != 1 || stale) exit 1 }
+' "$BOUND_PROFILE_VAP_SRC" >"$body" || {
+  rm -f "$body"
+  echo "ERROR: $BOUND_PROFILE_VAP_SRC does not have each of these exactly one time: the line of the" >&2
+  echo "       empty list of principals, the release's operator, and the line of the pre-delete hook." >&2
+  echo "       Keep them as TEAMBINDING_PRINCIPALS_SRC, BOUND_PROFILE_OPERATOR_SRC and" >&2
+  echo "       BOUND_PROFILE_HOOK_SRC in $0 have them, or change both." >&2
+  exit 1
+}
+tmp=$(mktemp)
+{
+  echo "$TEAMBINDING_VAP_GATE"
+  echo "# GENERATED from $BOUND_PROFILE_VAP_SRC — do not edit by hand; run \`make chart-sync\`."
+  echo '# See values.yaml (admissionPolicy) for the gate and for the list of principals. The'
+  echo '# semverCompare half keeps a 1.29 cluster, where ValidatingAdmissionPolicy is not v1 yet,'
+  echo '# installable.'
+  cat "$body"
+  echo '{{- end }}'
+} >"$tmp"
+rm -f "$body"
+
+if $check; then
+  diff -u "$BOUND_PROFILE_VAP_TPL" "$tmp" >&2 || { rm -f "$tmp"; fail "chart admission policy out of date vs $BOUND_PROFILE_VAP_SRC"; }
+  rm -f "$tmp"
+else
+  mv "$tmp" "$BOUND_PROFILE_VAP_TPL"
 fi
 
 # The gateway's pod policy: the same shape, under the helper rather than an inline gate,

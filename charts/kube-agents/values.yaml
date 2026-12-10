@@ -32,6 +32,10 @@
 # are held to the names and labels it renders, bindings to its own roles.
 # And templates/teambinding-admission-policy.yaml: only a principal that
 # teamBindingPrincipals names may create or change a TeamBinding.
+# And templates/bound-profile-admission-policy.yaml: only such a principal may
+# write an AgentProfile with spec.targetShape, but for the operator's writes of
+# the status, of its own finalizer and of the end-tier-drain annotation, and
+# the pre-delete hook's delete.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -51,6 +55,14 @@ admissionPolicy:
   # writes under that name. A delete is not held, but a delete with foreground
   # or orphan propagation finishes only when a named principal removes the
   # finalizer. templates/teambinding-admission-policy.yaml has the details.
+  #
+  # The same names may write an AgentProfile with spec.targetShape, the mark:
+  # create it, change it, set or take off the mark, and delete it. Each other
+  # identity is refused, also the principal that applies the chart when the
+  # list does not name it. The chart's operator still writes the status, its
+  # own finalizer and the end-tier-drain annotation, and the chart's
+  # pre-delete hook still deletes the profile; neither is on the list.
+  # templates/bound-profile-admission-policy.yaml has the details.
   teamBindingPrincipals: []
 
 # Preflight ResourceQuota validation at chart render time (#749).

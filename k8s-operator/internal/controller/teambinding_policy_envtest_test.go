@@ -124,26 +124,33 @@ func teamBindingPolicyUserClient(t *testing.T, cfg *rest.Config, scheme *runtime
 	return c
 }
 
-// applyTeamBindingPolicy applies the source file. With principals it first
-// puts them in place of the file's empty list, in the form of the chart's
-// copy: a JSON list of strings in a quoted YAML scalar (toJson, then quote).
+// applyTeamBindingPolicy applies the source file of the TeamBinding policy.
 func applyTeamBindingPolicy(ctx context.Context, t *testing.T, admin client.Client, principals []string) {
 	t.Helper()
-	path := teamBindingPolicyFile
+	applyPolicyWithPrincipals(ctx, t, admin, teamBindingPolicyFile, principals)
+}
+
+// applyPolicyWithPrincipals applies a policy source file that has a list of
+// principals. With principals it first puts them in place of the file's empty
+// list, in the form of the chart's copy: a JSON list of strings in a quoted
+// YAML scalar (toJson, then quote).
+func applyPolicyWithPrincipals(ctx context.Context, t *testing.T, admin client.Client, file string, principals []string) {
+	t.Helper()
+	path := file
 	if principals != nil {
-		raw, err := os.ReadFile(teamBindingPolicyFile)
+		raw, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if n := strings.Count(string(raw), teamBindingPolicyEmptyList+"\n"); n != 1 {
-			t.Fatalf("%s has the empty list of principals on %d lines, want 1", teamBindingPolicyFile, n)
+			t.Fatalf("%s has the empty list of principals on %d lines, want 1", file, n)
 		}
 		list, err := json.Marshal(principals)
 		if err != nil {
 			t.Fatal(err)
 		}
 		line := teamBindingPolicyListPrefix + strconv.Quote(string(list))
-		path = filepath.Join(t.TempDir(), "teambinding-policy.yaml")
+		path = filepath.Join(t.TempDir(), filepath.Base(file))
 		if err := os.WriteFile(path, []byte(strings.Replace(string(raw), teamBindingPolicyEmptyList, line, 1)), 0o600); err != nil {
 			t.Fatal(err)
 		}

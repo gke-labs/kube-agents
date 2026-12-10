@@ -276,6 +276,30 @@ The operator's ClusterRole lets it create, update, patch and delete ClusterRoles
 
 It doesn't limit what a role grants (the escalation check does) or which ServiceAccount a binding names. The operator holds no write access to admission policies, so it can't change this one. The source is [`k8s-operator/config/admission/operator-rbac-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/admission/operator-rbac-policy.yaml). The chart installs it on Kubernetes 1.30 and later with `admissionPolicy.enabled`, and the manual install path applies it by hand ([INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md)).
 
+### The admission policies on a team's binding and on a profile with the mark
+
+A [`TeamBinding`](/kube-agents/operator/teambinding-crd/) lists the people of a team and the team's namespaces on its clusters. `spec.targetShape` on an [`AgentProfile`](/kube-agents/operator/agentprofile-crd/) is the mark of a profile for tasks whose target is one namespace. The two guide pages say what reads a binding and the mark. RBAC lets each principal with a role for a kind write each object of it. Two more `ValidatingAdmissionPolicy` objects hold these writes to the principals that the chart value `admissionPolicy.teamBindingPrincipals` names:
+
+- `kube-agents-teambinding` refuses each create and each change of a `TeamBinding` by a principal that the list does not name. It has no exception. It does not hold a delete: each principal with a role for the kind can delete a binding.
+- `kube-agents-bound-profile` refuses each create, each change and each delete of a profile with the mark by such a principal, also a change that sets the mark on a profile or takes it off. It has exceptions for two ServiceAccounts of the install.
+
+The operator's ServiceAccount can update the status of a profile with the mark. It can also update the profile when nothing changes but two things: its own finalizer, and the `kubeagents.x-k8s.io/end-tier-drain` annotation that the profile has. The spec, the labels, the owner references, each other finalizer and each other annotation stay as they are, and no annotation is new. The ServiceAccount of the chart's pre-delete hook can delete a profile with the mark. The policy refuses each other write of the two, also a write of the operator that takes the mark off.
+
+The list is empty by default. With an empty list, the two policies refuse each create and each change of a binding and of a profile with the mark, and each delete of such a profile, but those writes of the two ServiceAccounts. A cluster admin and the principal that applies the chart are refused too. A name is a user name as the API server sees it, and it must match exactly.
+
+With the two policies in place, these principals can still change a team's people, its namespaces or the mark of a profile:
+
+- A named principal. One list holds both kinds, so each name on it can write a binding and can take the mark off a profile.
+- A principal with `delete` on `TeamBinding`: it can delete a binding.
+- An identity that can act as a named principal or as a ServiceAccount that the second policy names. Those are the release's operator, the release's pre-delete hook where the chart renders it, and `kubeagents-controller` in `kubeagents-system`, the operator of the manual install path. Such an identity has the `impersonate` verb on the name, or it can get a token of the ServiceAccount, run a pod as it, or create a ServiceAccount with that name where none exists. So a ServiceAccount of the install's namespace or of a profile namespace is a poor name for the list.
+- A principal that can write the two policies, their bindings, the chart value, or the CRDs of the two kinds.
+
+The two policies hold these two kinds only. They do not hold another object of the install, such as the `PlatformAgent`, the operator's Deployment or a Deployment that the operator renders. They also do not hold a profile with no mark: a principal with a role for the kind can create a profile with no mark that has the name of a deleted profile with the mark.
+
+List in a binding only the namespaces of that one team. A binding names each namespace as a whole, also the objects that another team has in it.
+
+The sources are [`k8s-operator/config/admission/teambinding-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/admission/teambinding-policy.yaml) and [`k8s-operator/config/admission/bound-profile-policy.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/admission/bound-profile-policy.yaml). The chart installs both on Kubernetes 1.30 and later with `admissionPolicy.enabled`, and the manual install path applies them by hand ([INSTALL.md](https://github.com/gke-labs/kube-agents/blob/main/INSTALL.md)). Where they do not render, each principal with a role for a kind can write it.
+
 ### The operator controller is a separate identity
 
 Everything above describes the _agent_. The controller-manager that reconciles `PlatformAgent` CRs runs under its own KSA: `kubeagents-controller` on a kustomize install, `<release>-operator-sa` on a Helm install. Its permissions are the `+kubebuilder:rbac` markers in the controller. `make manifests` renders them into [`k8s-operator/config/rbac/role.yaml`](https://github.com/gke-labs/kube-agents/blob/main/k8s-operator/config/rbac/role.yaml) as two objects, which the chart copies: a ClusterRole, and a Role (`kubeagents-manager-role` under kustomize, `<release>-operator-namespaced-role` under Helm) bound in the install namespace and in the profile namespace (`<install namespace>-profiles`). Each marker carries the reason its rule exists; this section gives the same reasons in prose.

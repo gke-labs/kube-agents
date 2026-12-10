@@ -568,7 +568,7 @@ The rollback rule:
 | The binding                                                                   | The people of a team, its clusters and its namespaces                                                                                                                    | New kind                                                                                                         | The rules of the CRD, and the policy of the next lines, where it renders                                                                                                                                    |
 | The admission policy of the kind, its binding and the `admissionPolicy` value | Who can create or change a binding, and who can write a bound profile                                                                                                    | A cluster admin, and Helm                                                                                        | None                                                                                                                                                                                                        |
 | The CRD of the kind                                                           | The rules of each field. A delete of it deletes each binding                                                                                                             | A cluster admin, and the install and upgrade scripts                                                             | None                                                                                                                                                                                                        |
-| A bound profile                                                               | A change that removes the mark and adds a cluster parameter, or a delete and a create, makes a plain profile with the same name, which has a cluster target and no bound | For AgentProfiles today: the operator's ServiceAccount has `patch`, and the chart's pre-delete hook has `delete` | The rules of the CRD of B, which hold only a profile that has the mark, and the policy of the next lines for each write to a bound profile, where it renders. No admission policy names AgentProfiles today |
+| A bound profile                                                               | A change that removes the mark and adds a cluster parameter, or a delete and a create, makes a plain profile with the same name, which has a cluster target and no bound | For AgentProfiles today: the operator's ServiceAccount has `patch`, and the chart's pre-delete hook has `delete` | The rules of the CRD of B, which hold only a profile that has the mark, and the policy of the next lines for each write to a bound profile, where it renders. The chart has it: `kube-agents-bound-profile` |
 | The file of the bindings                                                      | The list that the gateway reads                                                                                                                                          | The operator's ServiceAccount, and a principal with write on ConfigMaps of the install's namespace               | None. The operator renders it again                                                                                                                                                                         |
 | The dispatcher's Deployment and the task-signing key                          | The minter of each credential                                                                                                                                            | The operator's ServiceAccount                                                                                    | None                                                                                                                                                                                                        |
 | The gateway's Deployment                                                      | The component that checks a task against the bindings and grants it                                                                                                      | The operator's ServiceAccount                                                                                    | None                                                                                                                                                                                                        |
@@ -609,6 +609,19 @@ The rollback rule:
 - The text's own notes on that point, not a part of the decision: the policy then refuses a
   write of the two that removes the mark, and the build states how the policy tells those
   writes from each other write.
+- Proposed, and not a part of a decision: the form of the build. The rule for a bound profile
+  is a second policy object, `kube-agents-bound-profile`, with the list and the gate of the
+  binding's policy. The two ServiceAccounts are in variables of their own, not on the list.
+  The status write is an update of the status subresource. The operator writes two parts of
+  the profile itself: its finalizer, and the annotation `kubeagents.x-k8s.io/end-tier-drain`,
+  which it changes or removes. The policy admits an update of the operator in which nothing
+  changes but its own finalizer and that annotation of a profile that has it: the spec, the
+  labels, the owner references, each other finalizer and each other annotation are equal
+  before and after. The policy does not compare the new value of that annotation.
+- Proposed, and not a part of a decision: the policy refuses these writes of a controller of
+  Kubernetes to a bound profile, and each then needs a named principal by hand. The garbage
+  collector removes the finalizer of a delete with foreground or orphan propagation. The
+  namespace controller deletes the profile when its namespace is deleted.
 - Decided on 2026-11-30
   ([the second decision of that day](https://github.com/gke-labs/kube-agents/pull/7354#issuecomment-7288138986)),
   for the decision of 2026-11-28 on an empty list: the chart's render check reads only the
@@ -684,7 +697,9 @@ The first three items are the three checks of "Done when" 9.
   between two tasks (row 8). An operator renders the gate and gives a worker no route, so that
   the worker's `kubectl` goes to the broker (row 5). Named so far, as proposals: the rows of the
   table of [The request rule](#the-request-rule) that start with "Proposed" (row 4); the bullet
-  of [What the teams share](#what-the-teams-share) that starts with "Proposed" (row 8).
+  of [What the teams share](#what-the-teams-share) that starts with "Proposed" (row 8); the two
+  bullets of [Who can change the bound](#who-can-change-the-bound) that start with "Proposed,
+  and not a part of a decision" (row 7).
 
 ## Options for the task bound
 

@@ -1218,6 +1218,12 @@ kubectl apply -f config/admission/operator-rbac-policy.yaml
 # the quoted YAML value: expression: "['ana@example.com']". A later apply of the unchanged file
 # puts the empty list back.
 kubectl apply -f config/admission/teambinding-policy.yaml
+# Names no principal as shipped too. It then refuses each write to an AgentProfile with
+# `spec.targetShape` but the operator's writes of the status, of its own finalizer and of the
+# end-tier-drain annotation. Put the same user names into its `principals` variable first, in
+# the same form. The file also names the operator and the pre-delete hook of a chart release
+# `kube-agents` in `kubeagents-system`; this path has neither.
+kubectl apply -f config/admission/bound-profile-policy.yaml
 ```
 
 The operator admits no user `AgentSchedule` until the creator policy is in place and its Deployment sets `A2A_AGENTSCHEDULE_CREATOR_POLICY=true`. On this path nothing sets that variable: add it to the operator Deployment yourself, or every user schedule reads `Accepted=False` (`CreatorPolicyMissing`). The chart sets it for you.

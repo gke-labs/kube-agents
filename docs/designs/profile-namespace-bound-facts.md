@@ -333,9 +333,10 @@ checked in the code and what was not. Nothing here is a proposal.
 
 ## Who can write the objects
 
-- No admission policy names AgentProfiles or Tiers. The chart has such a policy for another
-  kind (a built-in AgentSchedule), behind the `admissionPolicy` values gate and on Kubernetes
-  1.30 or later.
+- One admission policy names AgentProfiles: `kube-agents-bound-profile` holds each write to a
+  profile with `spec.targetShape`, behind the `admissionPolicy` values gate and on Kubernetes
+  1.30 or later. No admission policy names Tiers. The chart has a policy behind the same gate
+  for another kind (a built-in AgentSchedule).
 - The PlatformAgent has a validating webhook. It is off by default in the chart, and the full
   install turns it on.
 - The ServiceAccount of the chart's web console has `patch` on the PlatformAgent. A policy holds

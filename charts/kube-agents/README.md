@@ -1599,6 +1599,37 @@ for both. On Kubernetes 1.29, or with `admissionPolicy.enabled=false`, the chart
 renders no policy, and each principal with a role for the kind can write a
 binding.
 
+Another, `kube-agents-bound-profile`, is generated from
+`k8s-operator/config/admission/bound-profile-policy.yaml`. It holds each write
+to an `AgentProfile` with `spec.targetShape`, the mark, to the same list,
+`admissionPolicy.teamBindingPrincipals`: a create, a change and a delete, also a
+change that sets the mark on a profile or takes it off. A write to a profile
+with no mark before and after is not held. The policy has exceptions for two
+ServiceAccounts of the release, which it tells by the requester's name and by
+what the write changes. The release's operator may update the status of a
+profile with the mark. It may also update the profile when nothing changes but
+its own finalizer and the `kubeagents.x-k8s.io/end-tier-drain` annotation that
+the profile has: the spec, the labels, the owner references, each other
+finalizer and each other annotation stay as they are, and no annotation is new.
+The release's pre-delete hook may delete a profile with the mark. Neither is a
+principal: each other write of the two is refused, also a write of the operator
+that takes the mark off. With an empty list, only those writes of the two pass.
+
+So a principal must be on the list before it creates, changes or deletes a
+profile with the mark. The chart itself renders no such profile. A delete with
+foreground or orphan propagation finishes only when a named principal removes
+the finalizer, as for a binding. A delete of a namespace that holds a profile
+with the mark does not finish until a named principal deletes the profile,
+because the namespace controller's delete is refused like each other.
+
+The policy names three ServiceAccounts: the operator of the release that
+installs it, the pre-delete hook of that release where the chart renders the
+hook, and `kubeagents-controller` in `kubeagents-system`, the operator of the
+manual install path. An identity that can act as one of them writes under that
+name. In a cluster with a second release, which sets
+`admissionPolicy.enabled=false`, the operator and the hook of the second release
+are refused on a profile with the mark.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
