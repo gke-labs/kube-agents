@@ -1306,7 +1306,9 @@ func TestReconcileRoutesTheWarmPoolAndKeepsItThroughAFault(t *testing.T) {
 		WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
 		WithInterceptorFuncs(assigningUIDsOnCreate(funcs)).
 		Build()
-	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+	// OperatorNamespace, so the proxies' map can be read: the fake runs no
+	// proxy pod, so every replica holds it (proxyProfileMapHolds).
+	r := &PlatformAgentReconciler{Client: cl, Scheme: scheme, OperatorNamespace: "kubeagents-system"}
 	r.inferenceKeyProbe = &fakeInferenceKeyProber{answer: func(string, string) (int, error) { return http.StatusUnauthorized, nil }}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: agent.Name, Namespace: agent.Namespace}}
 	ctx := context.Background()

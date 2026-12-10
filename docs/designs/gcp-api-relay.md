@@ -141,7 +141,12 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    that carries a projection (the two GKE cluster reads below): its 2xx body is cut down to
    the fields the route names, and a 2xx body the projection cannot read is a 502
    `UPSTREAM_UNEXPECTED` rather than relayed. For a caller of `REDACTED_OUTPUT_ROLES` (the
-   profile role, and the session role, which the route table does not admit on this route) the body
+   profile role, and the session role, which the route table does not admit on this route) an answer
+   with a body is relayed only when its `Content-Type` names the media type
+   `application/json` (a parameter such as `charset=UTF-8` and the letter case are not
+   read; a value with a `,` is read as more than one type): a body of another type, or of no
+   type, is a 502 `UPSTREAM_UNEXPECTED` rather than relayed, for a 2xx and for an error
+   status of the upstream. The body
    then goes through `redact_reply_body`, as an MCP relay reply does, and a body that the
    function cannot process is a 502 `UPSTREAM_UNEXPECTED` rather than relayed. What the
    broker answers on its own account, each with a `code` the caller can branch on:
@@ -151,6 +156,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    | Upstream body over `API_RELAY_MAX_RESPONSE_BYTES`                                 | 502    | `UPSTREAM_RESPONSE_TOO_LARGE`  |
    | Upstream answered 3xx (redirects are never followed)                              | 502    | `UPSTREAM_REDIRECTED`          |
    | A body in a content coding, for a caller of `REDACTED_OUTPUT_ROLES`               | 502    | `UPSTREAM_UNEXPECTED`          |
+   | A body of a type other than JSON, for a caller of `REDACTED_OUTPUT_ROLES`         | 502    | `UPSTREAM_UNEXPECTED`          |
    | Upstream unreachable, the connect or TLS handshake failed, or the exchange failed | 502    | `UPSTREAM_UNAVAILABLE`         |
    | Upstream closed before delivering the bytes its `Content-Length` announced        | 502    | `UPSTREAM_TRUNCATED`           |
    | `API_RELAY_DEADLINE_S` passed after the connect                                   | 504    | `UPSTREAM_TIMEOUT`             |
@@ -185,7 +191,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    of a read with a body ends with ` resource=projects/<project>`, the one resource name its
    body check passed: the path of such a read names no project. The `api body checked` line
    names the same resource before the upstream call, so a verdict that is not `forwarded`
-   (over the cap, a redirect, a body in a content coding, an upstream or credential failure, a disabled relay) also
+   (over the cap, a redirect, a body in a content coding, a body of a type other than JSON, a body that `redact_reply_body` cannot process, an upstream or credential failure, a disabled relay) also
    follows a line that says which project the read asked for. A refused body returns before
    that line: its resource is in no line. The `audit` mapping does not carry the resource,
    and the `api body checked` line carries no `audit` mapping. The upstream
@@ -203,7 +209,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    `duration_ms` and `upstream_status` for a forwarded answer whatever its status, and
    `failed` for the disabled relay, a credential the broker cannot obtain and each upstream
    failure. A `failed` record carries `duration_ms` only when the upstream answered (an
-   answer over the cap, a redirect, a body in a content coding, a body the projection cannot read). The mapping never carries the host, the path or the query.
+   answer over the cap, a redirect, a body in a content coding, a body of a type other than JSON, a body the projection cannot read, a body that `redact_reply_body` cannot process). The mapping never carries the host, the path or the query.
 
 Named constants, declared at the top of `credential_proxy.py` per the engineering rules:
 
