@@ -6845,10 +6845,6 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     projects, failed_reads, listing_note = discovery if discovery is not None else discover_fleet(project_override(args) or None, run=run, forced=forced)
     failed_reads = list(failed_reads)
     projects = sorted(set(projects))
-    # A child record the parent refused for a project this run does not
-    # sweep: no listing of that project carries its gap, so it is a failed
-    # read of its own, and the run is not complete.
-    failed_reads += [CHILD_RECORD_MISSING_TEXT.format(cluster=key, reason=reason) for key, reason in sorted(reads.refused.items()) if key.split(CLUSTER_KEY_SEPARATOR)[0] not in projects]
     # The declared projects the install could not read: not swept, their
     # known clusters this run's gap, held unchanged in the ledger and the
     # guards, and the unread note the manifest's top-level limitation.
@@ -6861,6 +6857,10 @@ def collect_fleet(args: argparse.Namespace, *, run: RunFn | None = None, now: da
     scope_note = declared_scope.note() or listing_note
     if forced:
         projects = sorted(set(projects) | {c.split(CLUSTER_KEY_SEPARATOR)[0] for c in forced})
+    # A child record the parent refused for a project this run does not
+    # sweep: no listing of that project carries its gap, so it is a failed
+    # read of its own, and the run is not complete.
+    failed_reads += [CHILD_RECORD_MISSING_TEXT.format(cluster=key, reason=reason) for key, reason in sorted(reads.refused.items()) if key.split(CLUSTER_KEY_SEPARATOR)[0] not in projects]
 
     clusters: list[dict] = []
     operations: list[dict] = []
@@ -8005,6 +8005,10 @@ def _replay_reads(results: list[tuple[str, str]], ledger: dict, guards: dict, fl
             refused[target] = "the parent holds two results for this cluster"
             continue
         seen.add(target)
+        if tuple(target.split(CLUSTER_KEY_SEPARATOR)) in declared_scope.excluded_clusters:
+            # Excluded by the declared scope: a run that reads leaves it out
+            # of the listing (`drop_excluded`), so its record is not used.
+            continue
         if projects is not None and target.split(CLUSTER_KEY_SEPARATOR)[0] not in projects:
             refused[target] = OUTSIDE_MERGE_SCOPE_TEXT
             continue

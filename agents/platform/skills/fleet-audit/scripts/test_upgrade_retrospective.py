@@ -7595,6 +7595,29 @@ class ClusterReviewMergeTest(unittest.TestCase):
         entries = {e["name"]: e for e in merged["manifest"]["clusters"]}
         self.assertEqual({entries[t]["outcome"] for t in (SEEDED, GEMMA)}, {ur.MANIFEST_OUTCOME_GATE_FAILED})
 
+    def test_a_cluster_the_declared_scope_excludes_is_left_out_of_the_merge(self):
+        # As a run that reads leaves it out of the listing, whether or not a
+        # child's record for it reached the parent.
+        results = self.results(FakeFleet, NOW)
+        direct = ur.collect_fleet(args(dry_run=True, scope_exclude_clusters=SEEDED), run=FakeFleet(), now=NOW, session_factory=FakeSession, max_workers=1)
+        self.assertEqual([r["cluster"] for r in direct["reviews"]], [GEMMA])
+        for handed in (results, [r for r in results if r[0] != SEEDED]):
+            with self.subTest(records=[t for t, _ in handed]):
+                merged = ur.merge_reviews(args(dry_run=True, scope_exclude_clusters=SEEDED), handed, now=NOW)
+                self.assertEqual(merged["refused_reviews"], {})
+                self.assertEqual(self.comparable(merged), self.comparable(direct))
+
+    def test_a_refused_forced_cluster_of_another_project_is_one_failed_read(self):
+        # `--project` with `--cluster` of another project: the forced
+        # cluster's project is swept, so its refusal reaches the run through
+        # that project's listing alone, not a second line of its own.
+        results = self.results(FakeFleet, NOW)
+        merged = ur.merge_reviews(args(dry_run=True, scope_projects=None, project="other-project", cluster=[SEEDED]), [(SEEDED, "I could not reach it."), results[1]], now=NOW)
+        self.assertIn(SEEDED, merged["refused_reviews"])
+        own_line = ur.CHILD_RECORD_MISSING_TEXT.format(cluster=SEEDED, reason=merged["refused_reviews"][SEEDED])
+        self.assertNotIn(own_line, merged["failed_reads"])
+        self.assertTrue(any(line.startswith(PROJECT + ": ") and own_line in line for line in merged["failed_reads"]))
+
     def test_a_run_after_one_cluster_upgraded_from_records_is_the_run_that_reads(self):
         ur.collect(args(), run=FakeFleet(), now=NOW, session=FakeSession())
         later = NOW + timedelta(days=7)
