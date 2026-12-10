@@ -142,12 +142,13 @@ thing that limits which host the broker calls for MCP.
 **Redaction.** The gateway redaction is off by default (`litellm.redaction` in
 `charts/kube-agents/values.yaml`), covers only the request to the model, and stops the request on an
 error (`charts/kube-agents/files/litellm_redaction_callback.py`). The relay replaces the credential
-shapes of `credential_shapes.py` in a reply to a role of `REDACTED_OUTPUT_ROLES`
-(`redact_reply_body`, [#6820](https://github.com/gke-labs/kube-agents/pull/6820)): `profile`, and
-`session`, which the relay does not admit. The relay asks the upstream for no content coding and
+shapes of `credential_shapes.py` in a reply to a role of `REDACTED_MCP_RELAY_ROLES`
+(`redact_reply_body`, [#6820](https://github.com/gke-labs/kube-agents/pull/6820)): `profile`,
+`chat`, and `session`, which the relay does not admit. The relay asks the upstream for no content coding and
 decodes none: for such a role a JSON reply with a body in a content coding is a 502
 `UPSTREAM_CONTENT_CODING`, and a reply that the redaction cannot process is a 502
-`UPSTREAM_UNREADABLE`. A reply to the `chat` role is not changed.
+`UPSTREAM_UNREADABLE`. The redaction reads a reply as UTF-8 text and decodes no other encoding: for
+such a role a JSON reply whose body is not valid UTF-8, or has a zero byte, is that 502 too.
 
 **Approval.** No human-approval path exists in the broker or in the relay.
 [#1724](https://github.com/gke-labs/kube-agents/issues/1724) is that work.

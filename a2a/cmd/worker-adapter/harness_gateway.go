@@ -16,6 +16,12 @@ import (
 // reads its endpoint when no base URL is configured.
 const coreAgentGatewayURLEnv = "GOOGLE_GEMINI_BASE_URL"
 
+// coreAgentStreamIdleEnv tells the core-agent harness the proxy's idle bound,
+// in milliseconds, so it sends again only a call the proxy cut for silence
+// (a2a/cmd/core-agent-harness, cutRetry). Under coreAgentWithheldPrefixes, so
+// only this adapter sets it.
+const coreAgentStreamIdleEnv = "GW_PROXY_STREAM_IDLE_MS"
+
 // gatewayProxyStreamIdleEnv sets the gateway proxy's stream idle bound, in
 // whole seconds from 1 to gatewayProxyStreamIdleMaxSeconds
 // (workeradapter.GatewayProxyOptions.StreamIdle). Unset, empty or anything
@@ -102,7 +108,8 @@ func startHarnessGateway(harness persona.Harness, env []string, getenv func(stri
 	}
 	log.Info("the harness's model calls go through the loopback gateway proxy", "harness", string(harness), "proxy", proxy.URL, "gateway", gateway)
 	// coreAgentBuilder.env already dropped any pod value for it.
-	out := append(append([]string(nil), env...), coreAgentGatewayURLEnv+"="+proxy.URL)
+	out := append(append([]string(nil), env...), coreAgentGatewayURLEnv+"="+proxy.URL,
+		coreAgentStreamIdleEnv+"="+strconv.FormatInt(proxy.StreamIdle.Milliseconds(), 10))
 	return out, proxy, nil
 }
 

@@ -1942,6 +1942,12 @@ class ProfileVcsRouteTest(unittest.TestCase):
         patcher = mock.patch.object(credential_proxy, "repository_is_managed", self.managed)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # acme/infra is a managed repository, not a project one: the project
+        # gate (_project_repository_answer) reads its own list, which this
+        # stand-in install doesn't mount.
+        patcher = mock.patch.object(credential_proxy, "repository_is_project", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         # The task bar (#6400): a fresh record per test, seeded with what the
         # permit's task made, so the write tests below write on its own work.
         self.record = credential_proxy.ProfileTaskWrites()
@@ -3364,6 +3370,223 @@ class RepoReadCredentialTest(unittest.TestCase):
     def test_a_targeted_credential_is_not_held_to_the_repo_read_routes(self):
         status, body = self.request("POST", "/v1/vcs/publish", token=VALID["token"])
         self.assertNotEqual(credential_proxy.RULE_REPO_READ_CREDENTIAL_ROUTE, body.get("rule"), body)
+
+
+BOUND_NAMESPACE = "team-a"
+DOCUMENTATION_RELAY = "/v1/mcp/developer_knowledge"
+
+
+@dataclasses.dataclass(frozen=True)
+class _TargetWithALaterAttribute(task_credential.TaskTarget):
+    """A target as a later change could make it: one more attribute."""
+
+    zone: str = ""
+
+
+class _VerifierThatRetargets:
+    """task_credential, with a verify that changes the target it read.
+
+    The verifier refuses the target key ``namespace``, so no token gives the
+    gate a target with one; this hands it the valid credential's claims with
+    the target ``retarget`` returns.
+    """
+
+    TaskCredentialError = task_credential.TaskCredentialError
+    bind = staticmethod(task_credential.bind)
+
+    def __init__(self, retarget):
+        self.retarget = retarget
+
+    def verify(self, token, trusted, now, max_lifetime):
+        claims = task_credential.verify(token, trusted, now, max_lifetime)
+        return dataclasses.replace(claims, target=self.retarget(claims.target))
+
+
+class NamespaceCredentialTest(unittest.TestCase):
+    """A credential whose target has a namespace: the documentation relay alone.
+
+    docs/designs/profile-namespace-bound.md, "Each other route". The token is
+    the valid cluster credential; the gate's verifier gives its target the
+    namespace (_VerifierThatRetargets).
+    """
+
+    _restore = staticmethod(ProfileRouteTest._restore)
+    set_gate = ProfileRouteTest.set_gate
+
+    def setUp(self):
+        ProfileRouteTest.setUp(self)
+        self.retarget(lambda target: dataclasses.replace(target, namespace=BOUND_NAMESPACE))
+
+    def retarget(self, function):
+        CredentialProxyHandler.profile_gate._verifier = _VerifierThatRetargets(function)
+
+    def request(self, method, path, token=VALID["token"]):
+        return ReportCredentialTest.request(self, method, path, token=token)
+
+    def exec(self, argv):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request(
+            "POST", "/v1/exec", body=json.dumps({"argv": argv}).encode("utf-8"),
+            headers={"Content-Type": "application/json", credential_proxy.TASK_CREDENTIAL_HEADER: VALID["token"]},
+        )
+        response = connection.getresponse()
+        return response.status, json.loads(response.read())
+
+    def assert_namespace_refused(self, status, body):
+        self.assertEqual(403, status, body)
+        self.assertEqual("SECURITY_POLICY_BLOCKED", body.get("code"), body)
+        self.assertEqual(credential_proxy.RULE_NAMESPACE_CREDENTIAL_ROUTE, body.get("rule"), body)
+        self.assertEqual([], self.executor.calls, "a credential with a namespace target reached the executor")
+
+    # -- the gate ------------------------------------------------------------
+
+    def test_a_namespace_target_is_never_a_plain_cluster_task(self):
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, VALID["token"])
+        self.assertEqual(BOUND_NAMESPACE, principal.task_namespace)
+        self.assertIsNone(principal.task_target)
+        self.assertEqual(BOUND_NAMESPACE, principal.task.target.namespace)
+        self.assertTrue(principal.task.target.is_cluster)
+        # An empty namespace is a namespace too: only None says "no namespace".
+        self.retarget(lambda target: dataclasses.replace(target, namespace=""))
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, VALID["token"])
+        self.assertEqual("", principal.task_namespace)
+        self.assertIsNone(principal.task_target)
+        self.assert_namespace_refused(*self.exec(["kubectl", "get", "pods"]))
+
+    def test_a_namespace_target_that_names_no_cluster_is_refused_whole(self):
+        self.retarget(lambda target: dataclasses.replace(target, location="", cluster="", namespace=BOUND_NAMESPACE))
+        with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "names no cluster"):
+            CredentialProxyHandler.profile_gate.admit(self.principal, VALID["token"])
+        status, body = self.request("POST", DOCUMENTATION_RELAY)
+        self.assertEqual(403, status, body)
+        self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+
+    def test_a_cluster_target_has_no_namespace_mark(self):
+        self.set_gate()
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, VALID["token"])
+        self.assertIsNone(principal.task_namespace)
+        self.assertIsNotNone(principal.task_target)
+        status, body = self.exec(["kubectl", "get", "pods"])
+        self.assertNotEqual(credential_proxy.RULE_NAMESPACE_CREDENTIAL_ROUTE, body.get("rule"), body)
+
+    def test_the_gate_still_binds_a_namespace_credential_to_its_pod(self):
+        other_pod = dataclasses.replace(self.principal, pod="another-pod")
+        with self.assertRaises(credential_proxy.TaskCredentialRefused):
+            CredentialProxyHandler.profile_gate.admit(other_pod, VALID["token"])
+
+    def test_a_target_with_an_attribute_the_broker_does_not_read_is_refused(self):
+        self.assertEqual(
+            credential_proxy.TASK_TARGET_ATTRIBUTES,
+            frozenset(field.name for field in dataclasses.fields(task_credential.TaskTarget)),
+        )
+        for name, function in (
+            ("beside a namespace", lambda target: _TargetWithALaterAttribute(
+                **dataclasses.asdict(dataclasses.replace(target, namespace=BOUND_NAMESPACE)), zone="a")),
+            ("beside a cluster", lambda target: _TargetWithALaterAttribute(**dataclasses.asdict(target), zone="a")),
+            ("with its default", lambda target: _TargetWithALaterAttribute(**dataclasses.asdict(target))),
+        ):
+            with self.subTest(name):
+                self.retarget(function)
+                with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "attribute this broker does not read"):
+                    CredentialProxyHandler.profile_gate.admit(self.principal, VALID["token"])
+                status, body = self.exec(["kubectl", "get", "pods"])
+                self.assertEqual(403, status, body)
+                self.assertEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+        self.assertEqual([], self.executor.calls)
+
+    # -- default deny ----------------------------------------------------------
+
+    def test_the_proxy_has_no_gate_or_its_gate_is_off(self):
+        # The broker's test for that state of the release table of
+        # docs/designs/profile-namespace-bound.md. The proxy then takes no
+        # worker's kubectl, so it can come to /v1/exec; "Each other route"
+        # says that the refusal of /v1/exec holds in each release. The broker
+        # runs none of it, in the namespace or out of it, and no gcloud and
+        # no local command either.
+        for argv in (
+            ["kubectl", "get", "pods"],
+            ["kubectl", "get", "pods", "--namespace", BOUND_NAMESPACE],
+            ["kubectl", "get", "pods", "--all-namespaces"],
+            ["gcloud", "logging", "read", "resource.type=k8s_container"],
+            ["gcloud", "config", "list"],
+            ["kubectl", "version", "--client"],
+        ):
+            with self.subTest(argv=argv):
+                self.assert_namespace_refused(*self.exec(argv))
+
+    def test_each_other_route_is_refused(self):
+        verbs = set(credential_proxy.ROLE_VCS_VERBS[credential_proxy.CALLER_ROLE_PROFILE]) | {"capabilities", "snapshot"}
+        for verb in sorted(verbs):
+            with self.subTest(verb=verb):
+                self.assert_namespace_refused(*self.request("POST", f"/v1/vcs/{verb}"))
+        for method, path in (
+            ("GET", "/v1/audit-reports"),
+            ("GET", "/v1/audit-reports/compliance-audit/acme%2Fgitops/latest"),
+            ("PUT", "/v1/audit-reports/compliance-audit/acme%2Fgitops/latest"),
+            ("POST", "/v1/mcp/gke"),
+            ("GET", "/v1/a-route-added-later"),
+            ("POST", "/v1/a-route-added-later"),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assert_namespace_refused(*self.request(method, path))
+
+    def test_only_the_whole_path_of_the_documentation_relay_is_on_the_list(self):
+        for method, path in (
+            ("GET", DOCUMENTATION_RELAY),
+            ("POST", "/v1/mcp/"),
+            ("POST", "/v1/mcp"),
+            ("POST", DOCUMENTATION_RELAY + "/"),
+            ("POST", DOCUMENTATION_RELAY + "?x=1"),
+            ("POST", DOCUMENTATION_RELAY + "/x"),
+            ("POST", DOCUMENTATION_RELAY + "x"),
+            ("POST", "/v1/mcp/Developer_Knowledge"),
+            ("POST", "/v1/mcp/developer-knowledge"),
+        ):
+            with self.subTest(method=method, path=path):
+                self.assert_namespace_refused(*self.request(method, path))
+
+    def test_every_broker_route_refuses_a_namespace_credential(self):
+        paths = broker_route_paths()
+        self.assertIn("/v1/exec", paths)
+        for path in paths:
+            for method in ("GET", "POST"):
+                if credential_proxy.namespace_credential_permits(method, path):
+                    continue
+                with self.subTest(method=method, path=path):
+                    status, body = self.request(method, path)
+                    self.assertEqual(403, status, body)
+                    if credential_proxy.required_roles(path) and credential_proxy.CALLER_ROLE_PROFILE not in (
+                        credential_proxy.required_roles(path)
+                    ):
+                        self.assertEqual("CALLER_ROLE_FORBIDDEN", body.get("code"), body)
+                    else:
+                        self.assertEqual(credential_proxy.RULE_NAMESPACE_CREDENTIAL_ROUTE, body.get("rule"), body)
+        self.assertEqual([], self.executor.calls)
+
+    # -- the one route ---------------------------------------------------------
+
+    def test_the_documentation_relay_passes_the_gate(self):
+        # Past the gate the relay decides; here the answer is the relay's, not
+        # the list's refusal, and the relay reads the caller as a task.
+        status, body = self.request("POST", DOCUMENTATION_RELAY)
+        self.assertNotEqual(credential_proxy.RULE_NAMESPACE_CREDENTIAL_ROUTE, body.get("rule"), body)
+        self.assertNotEqual(credential_proxy.RULE_TASK_CREDENTIAL, body.get("rule"), body)
+        principal = CredentialProxyHandler.profile_gate.admit(self.principal, VALID["token"])
+        decision, offered = credential_proxy.mcp_relay_decision(principal, "developer_knowledge", {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_documents", "arguments": {"query": "x"}},
+        })
+        self.assertTrue(decision.allowed, decision)
+        self.assertEqual(credential_proxy.mcp_policy.PROFILE_SERVER_TOOLS["developer_knowledge"], offered)
+
+    def test_the_list_is_exactly_the_documentation_relay(self):
+        self.assertEqual(
+            [("POST", DOCUMENTATION_RELAY)],
+            [(method, pattern.pattern.replace("\\", "")) for method, pattern in credential_proxy.NAMESPACE_CREDENTIAL_ROUTES],
+        )
+        self.assertTrue(credential_proxy.namespace_credential_permits("POST", DOCUMENTATION_RELAY))
+        self.assertIn(credential_proxy.NAMESPACE_CREDENTIAL_MCP_SERVER, credential_proxy.mcp_policy.PROFILE_SERVER_TOOLS)
 
 
 UNATTENDED = CASES["the unattended permit, a builtin schedule trigger with a stream"]

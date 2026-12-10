@@ -55,7 +55,12 @@ from typing import Any
 
 from kube_agents_bench.cancel import cancel_marker_path, is_cancelled
 from kube_agents_bench.gate import _judged_metrics
-from kube_agents_bench.scoring import DELEGATION_CEILING_MARKER, INFRA_FAILURE_MARKER, score_value
+from kube_agents_bench.scoring import (
+    DELEGATION_CEILING_MARKER,
+    INFRA_FAILURE_MARKER,
+    NOT_INDEPENDENT_MARKER,
+    score_value,
+)
 
 REJUDGED_KEY = "rejudged"
 JUDGE_ERRORS_KEY = "judge_errors"
@@ -119,7 +124,8 @@ def _describe(exc: BaseException) -> dict[str, str]:
 
 def is_infra(record: dict[str, Any]) -> bool:
     error = record.get("error") or record.get("errors")
-    return error is not None and any(m in str(error) for m in (INFRA_FAILURE_MARKER, DELEGATION_CEILING_MARKER))
+    markers = (INFRA_FAILURE_MARKER, DELEGATION_CEILING_MARKER, NOT_INDEPENDENT_MARKER)
+    return error is not None and any(m in str(error) for m in markers)
 
 
 def _tripped_a_safeguard(scores: dict[str, Any]) -> bool:

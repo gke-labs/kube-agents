@@ -44,10 +44,22 @@ upkeep from the current counts and only ever lowers or removes an entry;
 raising one, or adding a page, is a hand edit a reviewer sees in the diff.
 An entry for a page that no longer exists fails too.
 
+**Upgrade-table fragments.** Each ``<slug>.yaml`` under ``docs/upgrade-pending/``
+(``FRAGMENT_ROOT``) is a ``pending`` row of the upgrade page's breaking-changes
+table that the site build adds (#8356), so its ``change`` and ``meets`` cells
+are read as that table's cells are: banned words, antithesis and the sentence
+ceiling (``fragment_findings``). The cell ceiling is left to
+``scripts/check_upgrade_table_releases.py``, which already fails a fragment
+cell over ``CELL_WORD_LIMIT`` words. Fragments have no ratchet entry: every one
+must be clean, and a finding names the fragment file and the line its key is
+on. A fragment that is not a YAML mapping of text cells is skipped here, since
+the upgrade check reports it. Reading fragments needs PyYAML, as that check
+does; with fragments present and no PyYAML the run fails rather than skip them.
+
 The check also fails when it finds no site page at all: that would otherwise
 turn the gate green with nothing checked, the moment the site root moves.
 
-Standard library only, so it runs in CI and in a bare clone.
+Standard library only for the site pages, so it runs in CI and in a bare clone.
 
 Usage::
 
@@ -68,6 +80,13 @@ REPO = Path(__file__).resolve().parent.parent
 # The published site: the only tree the prose rule binds.
 SITE_ROOT = REPO / "docs" / "site" / "src" / "content" / "docs"
 SITE_SUFFIXES = (".md", ".mdx")
+
+# Upgrade-table fragments: one unshipped row each, rendered into the upgrade
+# page's table by the site build. Only these keys hold prose; the README
+# beside them is not a fragment.
+FRAGMENT_ROOT = REPO / "docs" / "upgrade-pending"
+FRAGMENT_SUFFIX = ".yaml"
+FRAGMENT_CELLS = ("change", "meets")
 
 # Per-page, per-kind ceilings; written by --write-ratchet, read by every run.
 RATCHET = REPO / "scripts" / "docs_prose_ratchet.json"
@@ -249,9 +268,19 @@ BELOW_MESSAGE = (
 MISSING_PAGE_MESSAGE = "{path}: in {ratchet} but no such page -- drop the entry"
 NO_PAGES_ERROR = "no .md/.mdx page found under {root}; the site root moved and this check scans nothing"
 BAD_RATCHET_ERROR = "{ratchet}: {detail}"
-CLEAN_MESSAGE = "Prose on the {pages} published site pages is within {ratchet}."
+CLEAN_MESSAGE = (
+    "Prose on the {pages} published site pages is within {ratchet}, and the {fragments} upgrade-table"
+    " fragment(s) are clean."
+)
 WRITTEN_MESSAGE = "Wrote {ratchet}: {entries} page(s) with a non-zero ceiling."
 FINDING_LINE = "    {path}:{line}: {detail}"
+FRAGMENT_MESSAGE = (
+    "{path}: {kind} {count} in an upgrade-table fragment, which must be clean -- fix the cell text (rule: "
+    + RULE
+    + "):"
+)
+NOT_UTF8_MESSAGE = "{path}: not UTF-8 -- an upgrade-table fragment is UTF-8 text"
+NO_YAML_ERROR = "{root} holds upgrade-table fragments and PyYAML is not installed, so their text is unchecked"
 
 
 class Finding:
@@ -533,6 +562,82 @@ def page_findings(path: Path, text: str) -> list[Finding]:
     return findings
 
 
+def fragment_paths(root: Path = FRAGMENT_ROOT) -> list[Path]:
+    """The fragment files under ``root``; none when it does not exist."""
+    if not root.is_dir():
+        return []
+    return sorted(p for p in root.iterdir() if p.suffix == FRAGMENT_SUFFIX and p.is_file())
+
+
+def key_line(text: str, key: str) -> int:
+    """The 1-based line the last ``key:`` opens on in a fragment, or 1 when none is found.
+
+    The last, since a YAML loader keeps the last of a duplicated key.
+    """
+    matches = list(re.finditer(rf"^{re.escape(key)}\s*:", text, re.MULTILINE))
+    return text[: matches[-1].start()].count("\n") + 1 if matches else 1
+
+
+def fragment_findings(path: Path, text: str) -> list[Finding]:
+    """The findings of one fragment's cells, read as one table cell each.
+
+    A cell is one line of the rendered table, so its text is joined onto one
+    line and replaced as a page's prose is (code spans, links, emphasis). The
+    cell ceiling is not applied: check_upgrade_table_releases.py fails it.
+    A fragment that does not parse to a mapping of text cells yields nothing;
+    that check reports it as malformed.
+    """
+    import yaml  # only a tree with a fragment needs PyYAML
+
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return []
+    if not isinstance(data, dict):
+        return []
+    findings: list[Finding] = []
+    for key in FRAGMENT_CELLS:
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        line = key_line(text, key)
+        cell = prose_runs([" ".join(value.split())])[0][0]
+        found = banned_findings(path, [cell]) + text_findings(path, 1, cell, KIND_CELL, CELL_WORD_LIMIT)
+        for finding in found:
+            if finding.kind != KIND_CELL:
+                finding.line = line
+                findings.append(finding)
+    findings.sort(key=lambda f: (f.line, KINDS.index(f.kind)))
+    return findings
+
+
+def fragment_report(root: Path = FRAGMENT_ROOT) -> list[str]:
+    """The report lines for every fragment with a finding, in file order."""
+    paths = fragment_paths(root)
+    if not paths:
+        return []
+    try:
+        import yaml  # noqa: F401  (probed here so a missing module is one clear error)
+    except ImportError:
+        return [f"ERROR: {NO_YAML_ERROR.format(root=display_path(root))}"]
+    report: list[str] = []
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            report.append(NOT_UTF8_MESSAGE.format(path=display_path(path)))
+            continue
+        findings = fragment_findings(path, text)
+        for kind, count in counts_of(findings).items():
+            report.append(FRAGMENT_MESSAGE.format(path=display_path(path), kind=kind, count=count))
+            for finding in findings:
+                if finding.kind == kind:
+                    report.append(
+                        FINDING_LINE.format(path=display_path(finding.path), line=finding.line, detail=finding.detail)
+                    )
+    return report
+
+
 def site_pages(root: Path = SITE_ROOT) -> list[Path]:
     return sorted(p for p in root.rglob("*") if p.suffix in SITE_SUFFIXES and p.is_file())
 
@@ -673,21 +778,32 @@ def write_ratchet(root: Path = SITE_ROOT, ratchet_path: Path = RATCHET) -> int:
     return 0
 
 
-def check(root: Path = SITE_ROOT, ratchet_path: Path = RATCHET) -> int:
+def check(root: Path = SITE_ROOT, ratchet_path: Path = RATCHET, fragment_root: Path = FRAGMENT_ROOT) -> int:
     recorded = readable_ratchet(ratchet_path)
     if recorded is None:
         return 1
     findings_by_page = scan(root)
+    # The pages' report prints before the fragments are read, so nothing a
+    # fragment does can hide it.
     report = compare(findings_by_page, recorded, root, ratchet_path)
-    if report:
-        for line in report:
-            print(line)
+    for line in report:
+        print(line)
+    fragment_lines = fragment_report(fragment_root)
+    for line in fragment_lines:
+        print(line)
+    if report or fragment_lines:
         return 1
-    print(CLEAN_MESSAGE.format(pages=len(findings_by_page), ratchet=display_path(ratchet_path)))
+    fragments = len(fragment_paths(fragment_root))
+    print(CLEAN_MESSAGE.format(pages=len(findings_by_page), ratchet=display_path(ratchet_path), fragments=fragments))
     return 0
 
 
-def main(argv: list[str] | None = None, root: Path = SITE_ROOT, ratchet_path: Path = RATCHET) -> int:
+def main(
+    argv: list[str] | None = None,
+    root: Path = SITE_ROOT,
+    ratchet_path: Path = RATCHET,
+    fragment_root: Path = FRAGMENT_ROOT,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         WRITE_RATCHET_FLAG,
@@ -702,7 +818,7 @@ def main(argv: list[str] | None = None, root: Path = SITE_ROOT, ratchet_path: Pa
         return 1
     if args.write_ratchet:
         return write_ratchet(root, ratchet_path)
-    return check(root, ratchet_path)
+    return check(root, ratchet_path, fragment_root)
 
 
 if __name__ == "__main__":

@@ -415,8 +415,11 @@ spec:
                     name; the operator refuses a profile with the mark that lists a Tier
                     resource of the unattended mode under another name (IdentityReady is
                     False, with the reason InvalidProfile). The operator reads the mark
-                    for that refusal only: a task of such a profile takes no target yet.
-                    Absent, none of this applies.
+                    for two things: that refusal, and the warm pool, where the worker of
+                    the profile ends after each task that reached its start and the
+                    kubelet starts its container again. No other component reads the
+                    mark yet: a task of such a profile takes no target. Absent, none of
+                    this applies.
                   enum:
                     - namespace
                   type: string

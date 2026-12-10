@@ -5,6 +5,8 @@ Run: python3 -m unittest discover -s deploy/docker/patches -p 'test_apply_python
 
 from __future__ import annotations
 
+import contextlib
+import io
 import pathlib
 import shutil
 import tempfile
@@ -47,6 +49,14 @@ REQUIRED_PACKAGES = [
     'pyasn1==0.6.4',
 ]
 '''
+DOCKERFILE = pathlib.Path(__file__).resolve().parents[1] / "Dockerfile"
+UV_INSTALL = "uv pip install"
+OVERRIDE_OPTION = "--override /tmp/python-security-overrides.txt"
+UNFILTERED_CALL = "unfiltered /tmp/python-security-overrides.txt"
+# hermes-cleaned raises the lines; agent-base installs the image's own packages,
+# then asks uv for the settings of that install (`--show-settings`).
+INSTALLS_THAT_READ_THE_FILE = 3
+
 RAISED = {"aiohttp": "3.14.4", "pillow": "13.0.0", "mcp": "2.2.0", "httpx2": "2.12.0", "pyasn1": "0.6.5"}
 
 
@@ -109,6 +119,39 @@ class PlanTest(unittest.TestCase):
         for shipped in ("3.14.4rc1", "3.14.4.dev2", "3.14.4a1"):
             with self.subTest(shipped=shipped):
                 self.assertEqual(["aiohttp==3.14.4"], overrides.plan({"aiohttp": "3.14.4"}, {"aiohttp": shipped}))
+
+
+class UnfilteredTest(unittest.TestCase):
+    def test_each_line_gets_one_option_and_no_other_package_does(self):
+        self.assertEqual(
+            ["--exclude-newer-package", "aiohttp=false", "--exclude-newer-package", "mcp-types=false"],
+            overrides.unfiltered({"aiohttp": "3.14.4", "mcp-types": "2.2.0"}),
+        )
+
+    def test_no_line_gives_no_option(self):
+        self.assertEqual([], overrides.unfiltered({}))
+
+    def test_the_subcommand_prints_the_options_on_one_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "overrides.txt"
+            path.write_text("# a comment\naiohttp==3.14.4\nmcp-types==2.2.0\n", encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                status = overrides.main(["apply_python_overrides.py", "unfiltered", str(path)])
+        self.assertEqual(0, status)
+        self.assertEqual(
+            "--exclude-newer-package aiohttp=false --exclude-newer-package mcp-types=false\n", output.getvalue()
+        )
+
+    def test_every_install_that_reads_the_file_passes_the_options(self):
+        installs = [
+            command
+            for command in DOCKERFILE.read_text(encoding="utf-8").replace("\\\n", " ").splitlines()
+            if UV_INSTALL in command and OVERRIDE_OPTION in command
+        ]
+        self.assertEqual(INSTALLS_THAT_READ_THE_FILE, sum(command.count(UV_INSTALL) for command in installs))
+        for command in installs:
+            self.assertEqual(command.count(UV_INSTALL), command.count(UNFILTERED_CALL), command[:200])
 
 
 class ClosedTest(unittest.TestCase):
@@ -325,9 +368,19 @@ class AtLeastTest(unittest.TestCase):
             with self.subTest(have=have):
                 self.assertEqual(1, self.run_main(have, "11.21.3"))
 
-    def test_a_version_that_cannot_be_read_fails(self):
-        with self.assertRaises(SystemExit):
-            self.run_main("unknown", "11.21.3")
+    def test_a_version_that_cannot_be_read_has_an_exit_code_of_its_own(self):
+        for have, want in (
+            ("unknown", "11.21.3"),
+            ("", "26.15.0"),
+            ("27.0.0-alpha.0.2.0", "26.15.0"),
+            ("26.15.0", "not-a-version"),
+        ):
+            with self.subTest(have=have, want=want):
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    code = self.run_main(have, want)
+                self.assertEqual(overrides.EXIT_UNREADABLE, code)
+                self.assertNotIn(code, (0, 1))
+                self.assertIn("cannot read a version", stderr.getvalue())
 
 
 if __name__ == "__main__":

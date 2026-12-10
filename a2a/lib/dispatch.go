@@ -167,8 +167,8 @@ type DispatchMessage struct {
 	Reason string `json:"reason,omitempty"`
 	// TaskCredential and ProxyToken are the task's own credentials (#3889,
 	// a2a/taskcred), minted for the confirmed pod. A confirm only, and only
-	// when the dispatcher has a task-signing key; without them the worker
-	// keeps its pod-level grants. TaskCredential (audience nats) is what the
+	// when the dispatcher has a task-signing key; without TaskCredential the
+	// worker runs no task. TaskCredential (audience nats) is what the
 	// worker presents on its task connection to the bus. ProxyToken
 	// (audience credential-proxy) confines the task to the cluster the
 	// dispatcher checked at admission. A task that names no cluster gets
@@ -239,6 +239,13 @@ type DispatchAccept struct {
 	Accepted bool   `json:"accepted"`
 	// Reason says why an offer is declined.
 	Reason string `json:"reason,omitempty"`
+	// RestartsAfterTask says that the worker ends after each task that
+	// reached its start, so that the kubelet starts its container again.
+	// Only a profile worker that runs this way sets it (the worker adapter's
+	// RestartAfterTask), on each answer; every other worker leaves the key
+	// out. No reader uses it yet: the dispatcher decodes it and does nothing
+	// with it.
+	RestartsAfterTask bool `json:"restartsAfterTask,omitempty"`
 }
 
 // Validate reports the first way a is malformed, or nil.

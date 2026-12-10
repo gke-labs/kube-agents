@@ -1266,6 +1266,7 @@ type snapshotEntry struct {
 
 type brokerSnapshotResponse struct {
 	Code          string           `json:"code"`
+	Role          string           `json:"role"`
 	Error         string           `json:"error"`
 	Revision      string           `json:"revision"`
 	ArchiveBase64 string           `json:"archiveBase64"`
@@ -1302,6 +1303,10 @@ func intersectSnapshotDocRoots(entries []snapshotEntry) []string {
 	return matched
 }
 
+// errProjectSnapshot is a broker snapshot of a repository in project_repos,
+// or the broker's refusal of one (a path not found, over the ceiling).
+var errProjectSnapshot = errors.New("the broker reports a project repository; the curator does not index it from a caller's role")
+
 func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *http.Client, endpoint, bearerToken string, body map[string]any) (int, []byte, brokerSnapshotResponse, error) {
 	reqBody, err := json.Marshal(body)
 	if err != nil {
@@ -1331,6 +1336,13 @@ func (c *Curator) postBrokerSnapshotRequest(ctx context.Context, httpClient *htt
 	}
 	var parsed brokerSnapshotResponse
 	_ = json.Unmarshal(rawResp, &parsed)
+	if strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject) {
+		// Whatever role the caller asked to index under, the broker says this
+		// is a project repository. Its records are kept off the shared bank
+		// until the curator resolves project_repos itself, so the snapshot is
+		// never unpacked.
+		return resp.StatusCode, nil, brokerSnapshotResponse{}, errProjectSnapshot
+	}
 	return resp.StatusCode, rawResp, parsed, nil
 }
 
@@ -4041,19 +4053,22 @@ func (c *Curator) collectQueryRecordsLocked() []repoScopedRecord {
 	return out
 }
 
-func gitopsStateFilePaths() (managedPath, contextPath string) {
+func gitopsStateFilePaths() (managedPath, contextPath, projectPath string) {
 	if statePath := strings.TrimSpace(os.Getenv(gitopsStateEnv)); statePath != "" {
 		clean := filepath.Clean(statePath)
 		if root, err := os.OpenRoot(filepath.Dir(clean)); err == nil {
 			st, statErr := root.Stat(filepath.Base(clean))
 			_ = root.Close()
 			if statErr == nil && st.IsDir() {
-				return filepath.Join(clean, defaultManagedReposFile), filepath.Join(clean, defaultContextReposFile)
+				return filepath.Join(clean, defaultManagedReposFile), filepath.Join(clean, defaultContextReposFile),
+					filepath.Join(clean, defaultProjectReposFile)
 			}
 		}
-		return clean, filepath.Join(filepath.Dir(clean), defaultContextReposFile)
+		dir := filepath.Dir(clean)
+		return clean, filepath.Join(dir, defaultContextReposFile), filepath.Join(dir, defaultProjectReposFile)
 	}
-	return filepath.Join(defaultPodStateDir, defaultManagedReposFile), filepath.Join(defaultPodStateDir, defaultContextReposFile)
+	return filepath.Join(defaultPodStateDir, defaultManagedReposFile), filepath.Join(defaultPodStateDir, defaultContextReposFile),
+		filepath.Join(defaultPodStateDir, defaultProjectReposFile)
 }
 
 func parseRepoStateEntries(raw []byte) (entries []string, nonEmpty bool) {
@@ -4097,9 +4112,30 @@ func parseRepoStateEntries(raw []byte) (entries []string, nonEmpty bool) {
 	return entries, hasActiveLine
 }
 
+// repoIsConfiguredProject reports whether /etc/gitops/project_repos lists
+// repoID. It is asked before, and apart from, resolveConfiguredRepoRole: the
+// operator mounts this list alone into the curator, so an install with no
+// project repository resolves roles as it did before. A list that exists but
+// can't be read counts as listing every repository: a project repository is
+// never indexed on a read error.
+func repoIsConfiguredProject(repoID string) bool {
+	_, _, projectPath := gitopsStateFilePaths()
+	raw, err := readFileViaRoot(projectPath)
+	if err != nil {
+		return !errors.Is(err, fs.ErrNotExist)
+	}
+	entries, _ := parseRepoStateEntries(raw)
+	for _, entry := range entries {
+		if SameRepoSlug(entry, repoID) {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveConfiguredRepoRole resolves repoID against /etc/gitops/managed_repos and /etc/gitops/context_repos.
 func resolveConfiguredRepoRole(repoID string) (role string, configured bool) {
-	managedPath, contextPath := gitopsStateFilePaths()
+	managedPath, contextPath, _ := gitopsStateFilePaths()
 	var managedEntries, contextEntries []string
 	var managedConfigured, contextConfigured bool
 	if raw, err := readFileViaRoot(managedPath); err == nil {
@@ -4223,11 +4259,24 @@ func (c *Curator) IndexRepo(ctx context.Context, req MemoryQueryRequest) MemoryQ
 		}
 	}
 	reqRole := strings.ToLower(strings.TrimSpace(req.Role))
+	// A caller never names a repository project: that role comes only from
+	// the install's project_repos (repoIsConfiguredProject).
 	if reqRole != "" && reqRole != RoleManaged && reqRole != RoleContext {
 		return MemoryQueryResponse{
 			Schema: MemoryQueryReplySchema,
 			Repo:   repoID,
 			Error:  fmt.Sprintf("invalid role %q: must be managed or context", req.Role),
+		}
+	}
+
+	// A project repository's records are never indexed into shared memory,
+	// and nothing else holds them yet. Asked first, whatever role the caller
+	// names, and whether or not the other lists are mounted.
+	if repoIsConfiguredProject(repoID) {
+		return MemoryQueryResponse{
+			Schema: MemoryQueryReplySchema,
+			Repo:   repoID,
+			Error:  fmt.Sprintf("repo %q is a project repository; project records are not indexed into shared memory", repoID),
 		}
 	}
 
@@ -5367,6 +5416,11 @@ func (c *Curator) RunDreamForRepo(ctx context.Context, repoID string) (DreamRepo
 	cleanRepo := strings.TrimSpace(repoID)
 	if cleanRepo == "" {
 		cleanRepo = strings.TrimSpace(c.cfg.RepoID)
+	}
+	// A dream upserts what it reads, so a project repository is refused here
+	// as IndexRepo refuses it, whoever calls.
+	if repoIsConfiguredProject(cleanRepo) {
+		return DreamReport{}, fmt.Errorf("repo %q is a project repository; project records are not indexed into shared memory", cleanRepo)
 	}
 	if strings.TrimSpace(c.cfg.BrokerURL) == "" && strings.TrimSpace(c.cfg.VerifiedRepoDir) == "" {
 		return DreamReport{}, errors.New(ErrBrokerNotConfigured)

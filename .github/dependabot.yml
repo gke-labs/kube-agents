@@ -40,6 +40,7 @@ updates:
       - "/k8s-api-proxy"
       - "/kube-proxy"
       - "/hack/ghes-proxy"
+      - "/hack/chart-release-size"
     schedule:
       interval: "weekly"
     cooldown:
@@ -61,8 +62,10 @@ updates:
   # purpose: bench/pyproject.toml pins devops-bench to a git SHA that its own
   # comment says to bump deliberately. The replay proxy directory holds the
   # exact pins its image installs (examples/inference-replay/replay-proxy/Dockerfile).
-  # deploy/docker/python-security-overrides.txt is not here: a line there is
-  # raised by hand for a published fix and dropped when a Hermes bump reaches it.
+  # /deploy/docker also holds python-security-overrides.txt, so this entry
+  # proposes its lines too, after the cooldown below. That cooldown is the only
+  # age gate on those lines: the image build takes them out of uv's own
+  # release-age filter. A line is dropped when a Hermes bump reaches it.
   - package-ecosystem: "pip"
     directories:
       - "/"
@@ -75,6 +78,10 @@ updates:
       # caught by tests/test_credential_proxy_requirements.py and by the image
       # build, which installs with --require-hashes.
       - "/deploy/docker"
+      # The conformance suite's hashed package: tests/conformance/requirements.in
+      # and the .txt compiled from it, which the conformance workflow installs
+      # with --require-hashes.
+      - "/tests/conformance"
     schedule:
       interval: "weekly"
     cooldown:
