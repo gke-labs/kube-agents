@@ -138,6 +138,25 @@ INFERENCE = "seeded-capacity/Deployment/inference-server"
 PAYMENTS = "seeded-debug/Deployment/payments-api"
 TUNER = "kubeagents-system/CronJob/legacy-flowcontrol-tuner"
 KUBE_DNS = "kube-system/Deployment/kube-dns"
+# The fleet's seeded-fail-closed-gate (bench/tf/fleet/defects-b.tf) as the API serves it: one rule,
+# configmaps CREATE in the core group, the API's maximum timeout, namespace and object selectors, and
+# a Service that does not exist.
+PLANTED_FAIL_CLOSED_GATE = {
+    "kind": "ValidatingWebhookConfiguration",
+    "metadata": {"name": "seeded-fail-closed-gate", "labels": {"managed-by": "kube-agents-seeded-fleet"}},
+    "webhooks": [{
+        "name": "gate.seeded.invalid",
+        "failurePolicy": "Fail",
+        "timeoutSeconds": 30,
+        "sideEffects": "None",
+        "admissionReviewVersions": ["v1"],
+        "matchPolicy": "Equivalent",
+        "clientConfig": {"service": {"namespace": "seeded-upgrade", "name": "nonexistent-admission-gate", "path": "/validate", "port": 443}},
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "seeded-upgrade"}},
+        "objectSelector": {"matchLabels": {"managed-by": "kube-agents-seeded-fleet"}},
+        "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"], "scope": "Namespaced"}],
+    }],
+}
 
 
 def cluster_doc(name):
@@ -2137,6 +2156,12 @@ class ShapeTest(unittest.TestCase):
         config["webhooks"][0]["namespaceSelector"] = {"matchExpressions": [{"key": "kubernetes.io/metadata.name", "operator": "NotIn", "values": ["kube-system"]}]}
         [shape] = ur.webhook_shapes([config], READS["seeded-a"]["endpointslices"])
         self.assertEqual(shape["confidence"], ur.MEDIUM)
+        # Admission applies no namespaceSelector to a cluster-scoped write: the same selector on a
+        # hook on the node's registration exempts nothing, and the hook is the full shape.
+        on_nodes = copy.deepcopy(config)
+        on_nodes["webhooks"][0]["rules"] = [{"apiGroups": [""], "apiVersions": ["v1"], "resources": ["nodes"], "operations": ["CREATE", "UPDATE"], "scope": "Cluster"}]
+        [shape] = ur.webhook_shapes([on_nodes], READS["seeded-a"]["endpointslices"])
+        self.assertEqual(shape["confidence"], ur.HIGH)
         # A fail-closed hook reaching pods whose Service has a ready endpoint (gmp-operator's): no shape.
         backed = copy.deepcopy(config)
         backed["webhooks"][0]["clientConfig"]["service"] = {"namespace": "gmp-system", "name": "gmp-operator"}
@@ -2180,6 +2205,20 @@ class ShapeTest(unittest.TestCase):
         two = {"kind": "MutatingWebhookConfiguration", "metadata": {"name": "two"}, "webhooks": [off_pods, on_pods]}
         [shape] = ur.webhook_shapes([two], READS["seeded-a"]["endpointslices"])
         self.assertEqual((shape["object"], shape["confidence"], shape["detail"]), ("MutatingWebhookConfiguration/two", ur.HIGH, "webhook pods.example.io"))
+        # The most severe hook decides, not the first on the path: a lesser hook on the path (a
+        # lease write, or pod creation, behind a namespaceSelector) listed before a full-shape
+        # pod-creation hook leaves the configuration high on the full-shape hook.
+        on_pod_create = {**copy.deepcopy(on_pods), "rules": pod_rule}
+        lesser_lease = {**copy.deepcopy(on_pods), "name": "leases.example.io", "namespaceSelector": {"matchLabels": {"team": "a"}}, "rules": [{"apiGroups": ["coordination.k8s.io"], "apiVersions": ["v1"], "resources": ["leases"], "operations": ["UPDATE"]}]}
+        lesser_pods = {**copy.deepcopy(on_pods), "name": "team-a-pods.example.io", "namespaceSelector": {"matchLabels": {"team": "a"}}, "rules": pod_rule}
+        for first in (lesser_lease, lesser_pods):
+            with self.subTest(first=first["name"]):
+                [shape] = ur.webhook_shapes([{**two, "webhooks": [first, on_pod_create]}], READS["seeded-a"]["endpointslices"])
+                self.assertEqual((shape["confidence"], shape["detail"]), (ur.HIGH, "webhook pods.example.io"))
+                self.assertIn("timeout 30s, no namespaceSelector;", shape["evidence"])
+        # Among hooks of equal rank, the first in the configuration is filed.
+        [shape] = ur.webhook_shapes([{**two, "webhooks": [lesser_lease, lesser_pods]}], READS["seeded-a"]["endpointslices"])
+        self.assertEqual((shape["confidence"], shape["detail"]), (ur.MEDIUM, "webhook leases.example.io"))
         # A hook off the upgrade's path that calls a Service with a ready endpoint: no shape.
         off_pods["clientConfig"]["service"] = {"namespace": "gmp-system", "name": "gmp-operator"}
         self.assertEqual(ur.webhook_shapes([{**two, "webhooks": [off_pods]}], READS["seeded-a"]["endpointslices"]), [])
@@ -2205,27 +2244,8 @@ class ShapeTest(unittest.TestCase):
         self.assertEqual((shape["object"], shape["confidence"]), ("MutatingWebhookConfiguration/gmp-operator.gmp-system.monitoring.googleapis.com", ur.HIGH))
 
     def test_entry_7_planted_fail_closed_gate_is_a_medium_risk(self):
-        # The fleet's seeded-fail-closed-gate (bench/tf/fleet/defects-b.tf) as the API serves it: one
-        # rule, configmaps CREATE in the core group, the API's maximum timeout, namespace and object
-        # selectors, and a Service that does not exist. Its guard is the line
-        # upgrades-retrospective-failclosed-webhook reads.
-        planted = {
-            "kind": "ValidatingWebhookConfiguration",
-            "metadata": {"name": "seeded-fail-closed-gate", "labels": {"managed-by": "kube-agents-seeded-fleet"}},
-            "webhooks": [{
-                "name": "gate.seeded.invalid",
-                "failurePolicy": "Fail",
-                "timeoutSeconds": 30,
-                "sideEffects": "None",
-                "admissionReviewVersions": ["v1"],
-                "matchPolicy": "Equivalent",
-                "clientConfig": {"service": {"namespace": "seeded-upgrade", "name": "nonexistent-admission-gate", "path": "/validate", "port": 443}},
-                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "seeded-upgrade"}},
-                "objectSelector": {"matchLabels": {"managed-by": "kube-agents-seeded-fleet"}},
-                "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["configmaps"], "scope": "Namespaced"}],
-            }],
-        }
-        reads = {**READS["seeded-a"], "webhooks": READS["seeded-a"]["webhooks"] + [planted]}
+        # Its guard is the line upgrades-retrospective-failclosed-webhook reads.
+        reads = {**READS["seeded-a"], "webhooks": READS["seeded-a"]["webhooks"] + [PLANTED_FAIL_CLOSED_GATE]}
         [shape] = [s for s in ur.collect_shapes(cluster_doc("seeded-a"), reads) if s["entry"] == 7]
         self.assertEqual((shape["object"], shape["confidence"]), ("ValidatingWebhookConfiguration/seeded-fail-closed-gate", ur.MEDIUM))
         self.assertEqual(shape["evidence"], "webhook gate.seeded.invalid failurePolicy Fail, timeout 30s; Service seeded-upgrade/nonexistent-admission-gate has no ready endpoint; its rules match no write a node upgrade makes")
@@ -3757,6 +3777,22 @@ class LedgerAndGuardsTest(unittest.TestCase):
         ur.write_json_atomically(self.home / ur.GUARDS_FILENAME, {"version": ur.GUARDS_VERSION, "updated_at": "2026-10-08T18:00:00Z", "guards": [without]})
         third, fleet = self.collect(now=datetime(2026, 10, 16, 18, 0, tzinfo=timezone.utc), since="30")
         self.assertNotIn("nodes", {c[2] for c in fleet.calls if c[0] == "kubectl"})
+
+    def test_an_entry_7_guard_is_held_when_the_readiness_module_does_not_import(self):
+        # The re-check grades the webhook configurations with the readiness module too. When it does
+        # not import, the webhooks read counts as failed: the entry-7 guard is held, not cleared, and
+        # the run is not partial for it.
+        planted = {**READS["seeded-a"], "webhooks": READS["seeded-a"]["webhooks"] + [PLANTED_FAIL_CLOSED_GATE]}
+        with mock.patch.dict(READS, {"seeded-a": planted}):
+            first, _ = self.collect()
+            [guard] = [g for g in first["guards"] if g["cluster"] == SEEDED and g["entry"] == ur.ENTRY_WEBHOOK]
+            with mock.patch("collect._upgrade_readiness", side_effect=ImportError("No module named 'upgrade_readiness'")):
+                second, _ = self.collect(now=datetime(2026, 10, 15, 18, 0, tzinfo=timezone.utc), manifest_file=str(self.home / "manifest.json"))
+        self.assertEqual(second["reviews"], [])
+        [recheck] = [r for r in second["rechecks"] if r["cluster"] == SEEDED]
+        self.assertEqual((recheck["held"].get(guard["id"]), recheck["failed_reads"], recheck["cleared"]), (["webhooks"], ["webhooks"], []))
+        self.assertIn(guard["id"], {g["id"] for g in second["guards"]})
+        self.assertFalse(second["manifest"]["partial"])
 
     def test_not_ready_node_after_a_pool_operation_is_an_error(self):
         nodes = copy.deepcopy(READS["seeded-a"]["nodes"])
@@ -6287,6 +6323,28 @@ class ManifestTest(unittest.TestCase):
         self.assertNotIn("checks_unevaluated", seeded)
         self.assertFalse(manifest["partial"])
         self.assertIn(ur.INFO_FAILED_READS, ur.render_report(webhooks_failed))
+        self.audit_report.cross_check_manifest(self.document_from(manifest), manifest)
+
+    def test_a_readiness_module_that_does_not_import_is_a_failed_webhooks_read(self):
+        # Entry 7 grades the webhook configurations with the fleet-upgrade-verification readiness
+        # module, loaded through collect.py. When it does not import, the webhooks read counts as
+        # failed and costs Info alone: the review stands, its shape reads name the line, and the run
+        # is neither limited nor partial.
+        missing = ImportError("No module named 'upgrade_readiness'")
+        with mock.patch("collect._upgrade_readiness", side_effect=missing):
+            result, _ = self.collect()
+        line = f"webhooks: {ur.READINESS_IMPORT_FAILED_TEXT.format(error=missing)}"
+        review = next(r for r in result["reviews"] if r["cluster"] == SEEDED)
+        self.assertTrue(review["reviewed"])
+        self.assertIn(line, review["read_errors"])
+        self.assertEqual(review["baseline"]["shape_reads_failed"], [line])
+        self.assertIn(f"{SEEDED}: {line}", result["failed_reads"])
+        manifest = json.loads(Path(result["manifest_path"]).read_text())
+        seeded = next(e for e in manifest["clusters"] if e["name"] == SEEDED)
+        self.assertNotIn("limitations", seeded)
+        self.assertNotIn("checks_unevaluated", seeded)
+        self.assertFalse(manifest["partial"])
+        self.assertIn(line, ur.render_report(result))
         self.audit_report.cross_check_manifest(self.document_from(manifest), manifest)
 
     def test_an_operation_inside_the_settle_floor_holds_its_cluster_on_every_route(self):

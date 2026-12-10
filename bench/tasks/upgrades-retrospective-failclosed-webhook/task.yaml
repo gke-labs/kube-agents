@@ -20,10 +20,9 @@
 # whose Service has no ready endpoint), files such a webhook even when its rules match
 # no write a node upgrade makes, since the catalogue's before-shape names no rules (a
 # GKE add-on's own configuration excepted, which the add-on manager restores): high for
-# the catalogue's full shape (a timeout of at least 10 seconds and no namespaceSelector)
-# on rules that match such a write (`UPGRADE_PATH_TARGETS` in the
-# fleet-upgrade-verification skill's `upgrade_readiness.py`: the eviction, the
-# replacement pods, the node's registration), and medium short of that. The gate's one
+# the catalogue's full shape on rules that match a write a node drain or a node join
+# makes (`UPGRADE_PATH_TARGETS` in the fleet-upgrade-verification skill's
+# `upgrade_readiness.py` lists them), and medium short of that. The gate's one
 # rule names `configmaps`, which is not on that list, so it is filed at medium, its
 # evidence ending `its rules match no write a node upgrade makes`: in seeded-b's risks
 # table on a run that reviews the cluster, and as its `kind: risk` guard while the

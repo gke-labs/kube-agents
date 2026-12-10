@@ -215,7 +215,6 @@ import errno
 import fcntl
 import functools
 import hashlib
-import importlib
 import json
 import os
 import re
@@ -932,26 +931,27 @@ CUDA_IMAGE_PIN_RE = re.compile(r"cuda[:/_-]?(\d+\.\d+)", re.I)
 CUDA_ENV_NAME_MARKER = "CUDA"
 VERSION_IN_TEXT_RE = re.compile(r"\d+\.\d+")
 WEBHOOK_FAIL_CLOSED = "Fail"
-# Kubernetes' default admission timeout; a webhook at or above it with no
-# namespaceSelector is the catalogue's full shape, below it a lesser one.
+# Kubernetes' default admission timeout; a webhook at or above it can be the
+# catalogue's full shape, one below it is a lesser one.
 WEBHOOK_DEFAULT_TIMEOUT_S = 10
 WEBHOOK_LONG_TIMEOUT_S = 10
-# The writes a node upgrade makes and does not go on without (the eviction, the
-# replacement pods, the node's registration) are `UPGRADE_PATH_TARGETS` in the
-# fleet-upgrade-verification skill's `upgrade_readiness.py`, the list's one
-# home, imported on first use from the `scripts/` directory beside this skill's,
-# as `collect.py` imports it; a missing module fails the cluster's review at its
-# boundary, and the `.parent` steps, unlike `parents[2]`, cannot raise at import.
-# A webhook whose rules can match one of them stops the upgrade, and only such a
-# hook can be the catalogue's full shape. A fail-closed webhook whose Service
-# has no ready endpoint still refuses every write its rules match, and the
-# catalogue's before-shape names no rules, so any other hook with rules is filed
-# at medium, its evidence ending in the clause below; a hook with no rules
-# matches nothing. A GKE add-on's own configuration (`is_gke_managed_webhook`
-# there) is filed on the upgrade's path alone: the add-on manager restores it,
-# so the entry's mitigation cannot hold, and off the path it blocks no upgrade.
-UPGRADE_READINESS_SCRIPTS = Path(__file__).resolve().parent.parent.parent / "fleet-upgrade-verification" / "scripts"
-UPGRADE_READINESS_MODULE = "upgrade_readiness"
+# The writes a node drain and a node join make are `UPGRADE_PATH_TARGETS` in the
+# fleet-upgrade-verification skill's `upgrade_readiness.py`, the list's one home,
+# loaded through `collect.py`'s `_upgrade_readiness`. A webhook whose rules can
+# match one of them stops the node upgrade entry 7 describes, and only such a
+# hook gets high, on the catalogue's full shape. A fail-closed webhook whose
+# Service has no ready endpoint refuses every write its rules match, and the
+# catalogue's before-shape names no rules, so any other hook with rules gets
+# medium, its evidence ending in the clause below. The clause stays true of a
+# hook on a bootstrap RBAC write or a GKE 1.35+ system CRD write, which the
+# readiness report grades from the Namespace objects and target version it
+# reads. A hook with no rules matches nothing. A GKE add-on's own configuration
+# (`is_gke_managed_webhook` there) is filed on the path alone: the add-on
+# manager restores it, so the entry's mitigation cannot hold, and off the path
+# it blocks no node upgrade. A readiness module that does not import makes the
+# webhooks read a failed one (`_webhook_read_error`), which costs Info alone.
+WEBHOOKS_READ = "webhooks"
+READINESS_IMPORT_FAILED_TEXT = "could not import the readiness module entry 7 grades with ({error})"
 WEBHOOK_OFF_PATH_EVIDENCE = "; its rules match no write a node upgrade makes"
 WEBHOOK_CONFIGURATION_KINDS = ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration")
 ENDPOINTSLICE_SERVICE_LABEL = "kubernetes.io/service-name"
@@ -2515,6 +2515,24 @@ def checks_run(commands_by_read: dict[str, str], fallback: str | None = None, fa
     return out
 
 
+def _webhook_read_error(name: str, items: list[dict]) -> str | None:
+    """Why a webhooks read that answered cannot be graded, or None: entry 7
+    grades the configurations with the readiness module, and when it does not
+    import, the read counts as failed. A failed webhooks read costs Info alone
+    (`INFO_ONLY_READS`): the risks table lists entry 7 as not checked, and its
+    guards are held, as `collect.py` leaves its webhook check unevaluated. A
+    read that returned no configuration needs no module."""
+    if name != WEBHOOKS_READ or not items:
+        return None
+    try:
+        from collect import _upgrade_readiness  # noqa: PLC0415 -- the one loader for the readiness module, in collect.py
+
+        _upgrade_readiness()
+    except ImportError as exc:
+        return READINESS_IMPORT_FAILED_TEXT.format(error=exc)
+    return None
+
+
 def read_cluster(kubeconfig: Path, *, run: RunFn) -> tuple[dict[str, list], list[str]]:
     """The four lists, each `[]` when its read failed, plus the failures."""
     env = {**os.environ, "KUBECONFIG": str(kubeconfig)}
@@ -2522,6 +2540,7 @@ def read_cluster(kubeconfig: Path, *, run: RunFn) -> tuple[dict[str, list], list
     errors: list[str] = []
     for name, kinds, query in KUBECTL_READS:
         items, error = paged_json(kinds, query, run=run, timeout=KUBECTL_TIMEOUT_S, env=env)
+        error = error or _webhook_read_error(name, items)
         if error:
             errors.append(f"{name}: {error}")
             out[name] = []
@@ -4668,25 +4687,22 @@ def _ready_services(endpointslices: list[dict]) -> set[tuple[str, str]]:
     return ready
 
 
-@functools.lru_cache(maxsize=1)
-def _upgrade_readiness():
-    """The fleet-upgrade-verification skill's readiness module, imported once
-    from UPGRADE_READINESS_SCRIPTS on first use, as `collect.py` imports it."""
-    scripts_dir = str(UPGRADE_READINESS_SCRIPTS)
-    if scripts_dir not in sys.path:
-        sys.path.append(scripts_dir)
-    return importlib.import_module(UPGRADE_READINESS_MODULE)
-
-
 def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None) -> list[dict]:
     """Entry 7: a fail-closed webhook whose Service has no ready endpoint,
-    one shape per configuration, whatever its rules reach; a hook with no
-    rules matches no request and is skipped, and so is a hook of GKE's own
-    add-on configuration whose rules are off the upgrade's path. Without the
-    endpoint read the check cannot run and reports nothing."""
+    whatever its rules reach. One shape per configuration, filed on its most
+    severe such hook: high before medium, then on the upgrade's path before
+    off it, then the first in the configuration. A hook with no rules matches
+    no request and is skipped, and so is a hook of GKE's own add-on
+    configuration whose rules are off the upgrade's path. Without the endpoint
+    read the check cannot run and reports nothing."""
     if endpointslices is None or not webhooks:
         return []
+    from collect import _upgrade_readiness  # noqa: PLC0415 -- the one loader for the readiness module, in collect.py
+
     readiness = _upgrade_readiness()
+    # Admission applies no namespaceSelector to a cluster-scoped write (a
+    # node's, a CSR's, a volume attachment's), so no selector exempts one.
+    cluster_scoped_writes = {readiness.UPGRADE_PATH_LABEL.format(operation=operation, resource=resource) for _, _, resource, operation, scope in readiness.UPGRADE_PATH_TARGETS if scope == readiness.SCOPE_CLUSTER}
     ready = _ready_services(endpointslices)
     out = []
     for config in webhooks:
@@ -4695,21 +4711,26 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None) -> l
         meta = config.get("metadata") or {}
         obj = _object_of("", config["kind"], meta.get("name", ""))
         addon = readiness.is_gke_managed_webhook(config)
-        # Hooks on the upgrade's path are tried first (the sort is stable): a
-        # configuration is filed on one of them when one qualifies.
-        hooks = sorted(((bool(readiness.upgrade_path_matches(hook)), hook) for hook in config.get("webhooks") or []), key=lambda pair: not pair[0])
-        for on_path, hook in hooks:
+        dead = []
+        for hook in config.get("webhooks") or []:
             service = ((hook.get("clientConfig") or {}).get("service")) or {}
-            if hook.get("failurePolicy") != WEBHOOK_FAIL_CLOSED or not service.get("name") or not hook.get("rules") or (addon and not on_path):
+            if hook.get("failurePolicy") != WEBHOOK_FAIL_CLOSED or not service.get("name") or not hook.get("rules") or (service.get("namespace", ""), service["name"]) in ready:
                 continue
-            if (service.get("namespace", ""), service["name"]) not in ready:
-                # High for the catalogue's full shape (a long timeout and no
-                # namespaceSelector exempting kube-system) on rules on the
-                # upgrade's path; short of any of the three it is a lesser risk.
-                timeout = hook.get("timeoutSeconds") or WEBHOOK_DEFAULT_TIMEOUT_S
-                full = on_path and timeout >= WEBHOOK_LONG_TIMEOUT_S and not hook.get("namespaceSelector")
-                out.append(_shape(obj, ENTRY_WEBHOOK, HIGH if full else MEDIUM, f"webhook {hook.get('name')} failurePolicy {WEBHOOK_FAIL_CLOSED}, timeout {timeout}s{'' if hook.get('namespaceSelector') else ', no namespaceSelector'}; Service {service.get('namespace', '')}/{service['name']} has no ready endpoint{'' if on_path else WEBHOOK_OFF_PATH_EVIDENCE}", f"webhook {hook.get('name')}"))
-                break
+            path = set(readiness.upgrade_path_matches(hook))
+            if addon and not path:
+                continue
+            # High for the catalogue's full shape on the upgrade's path: a long
+            # timeout and no namespaceSelector that can exempt kube-system. Any
+            # selector is read as exempting it from a namespaced write. Short of
+            # any of these it is a lesser risk.
+            timeout = hook.get("timeoutSeconds") or WEBHOOK_DEFAULT_TIMEOUT_S
+            exempt = bool(hook.get("namespaceSelector")) and not (path & cluster_scoped_writes)
+            full = bool(path) and timeout >= WEBHOOK_LONG_TIMEOUT_S and not exempt
+            dead.append(((full, bool(path)), hook, service, timeout))
+        if dead:
+            # `max` keeps the first of equal ranks.
+            (full, on_path), hook, service, timeout = max(dead, key=lambda candidate: candidate[0])
+            out.append(_shape(obj, ENTRY_WEBHOOK, HIGH if full else MEDIUM, f"webhook {hook.get('name')} failurePolicy {WEBHOOK_FAIL_CLOSED}, timeout {timeout}s{'' if hook.get('namespaceSelector') else ', no namespaceSelector'}; Service {service.get('namespace', '')}/{service['name']} has no ready endpoint{'' if on_path else WEBHOOK_OFF_PATH_EVIDENCE}", f"webhook {hook.get('name')}"))
     return out
 
 
@@ -5031,6 +5052,7 @@ def recheck_cluster(key: str, cluster: dict, cluster_guards: list[dict], *, run:
         if name not in needed:
             continue
         items, read_error = paged_json(kinds, query, run=run, timeout=KUBECTL_TIMEOUT_S, env=env)
+        read_error = read_error or _webhook_read_error(name, items)
         if read_error:
             result["errors"].append(f"{name}: {read_error}")
             result["failed_reads"].append(name)
