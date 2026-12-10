@@ -3,6 +3,7 @@ package dispatch
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -35,7 +36,7 @@ func TestAHeldSubmissionGetsOneHoldNotice(t *testing.T) {
 		t.Fatalf("task-2 got %d hold notices over its hold, want 1: %+v", len(notices), notices)
 	}
 	n := notices[0]
-	if n.text != holdNoticeBusy {
+	if n.text != fmt.Sprintf(holdNoticeBusy, "tse") {
 		t.Errorf("the notice says %q, want the busy wording", n.text)
 	}
 	if !strings.HasPrefix(n.id, holdNoticeEnvelopePrefix) || strings.HasPrefix(n.id, terminalEnvelopePrefix) {
@@ -76,6 +77,9 @@ func TestTheHoldNoticeWordsFollowTheWait(t *testing.T) {
 		}
 	}
 	for _, text := range []string{holdNoticeBusy, holdNoticeNotStarting} {
+		if strings.Count(text, "%s") != 1 || strings.Contains(text, "start on it") {
+			t.Errorf("the notice must name the agent once and promise no start: %q", text)
+		}
 		if strings.Contains(text, "task-") || strings.Contains(text, "reason:") {
 			t.Errorf("the notice carries plumbing: %q", text)
 		}
@@ -86,7 +90,7 @@ func TestTheHoldNoticeWordsFollowTheWait(t *testing.T) {
 // nothing else: non-final, submitted, from the dispatcher's session.
 func TestTheHoldNoticeIsTheOneTheReadersSkip(t *testing.T) {
 	sub := &lib.Envelope{TaskID: "task-9", ContextID: "ctx-9", CorrelationID: "corr-9"}
-	env, err := holdNoticeEnvelope(sub, holdNoticeBusy)
+	env, err := holdNoticeEnvelope(sub, fmt.Sprintf(holdNoticeBusy, "tse"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,11 +194,11 @@ func TestTheHoldNoticeForAHandOffAndAnEmptyPool(t *testing.T) {
 	pool := NewStaticPool()
 	d := &Dispatcher{pool: pool}
 	hk := holdKey{"tse", "read", lib.SubmitKindTop, "task-1"}
-	if got := d.holdNoticeFor(hk, ReasonNoWorker); got != holdNoticeNotStarting {
+	if got := d.holdNoticeFor(hk, ReasonNoWorker); got != fmt.Sprintf(holdNoticeNotStarting, "tse") {
 		t.Errorf("no worker, no pod: %q", got)
 	}
 	pool.Set("tse", "read", "tse-0")
-	if got := d.holdNoticeFor(hk, ReasonNoWorker); got != holdNoticeBusy {
+	if got := d.holdNoticeFor(hk, ReasonNoWorker); got != fmt.Sprintf(holdNoticeBusy, "tse") {
 		t.Errorf("no worker, a pod: %q", got)
 	}
 }
@@ -236,7 +240,7 @@ func TestASubmissionNoWorkerTakesGetsOneHoldNotice(t *testing.T) {
 	waitFor(t, 10*time.Second, "the task waiting for a worker", func() bool { return d.Health().NoWorker[durable] == 1 })
 	waitFor(t, 10*time.Second, "its hold notice", func() bool { return len(b.holdNoticesOf("task-1")) > 0 })
 	time.Sleep(3 * testConfig().RetryDelay)
-	if ns := b.holdNoticesOf("task-1"); len(ns) != 1 || ns[0].text != holdNoticeBusy {
+	if ns := b.holdNoticesOf("task-1"); len(ns) != 1 || ns[0].text != fmt.Sprintf(holdNoticeBusy, "tse") {
 		t.Errorf("hold notices %+v, want one saying every worker is busy", ns)
 	}
 	if ts := b.terminalsOf("task-1"); len(ts) != 0 {

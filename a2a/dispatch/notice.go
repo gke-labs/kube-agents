@@ -340,17 +340,21 @@ const (
 	// holdNoticeTimeout bounds the notice's publish: it is a courtesy, and
 	// the held submission's Nak waits on it.
 	holdNoticeTimeout = 2 * time.Second
-	// holdNoticeBusy and holdNoticeNotStarting are the notice's words, shown
-	// on the requester's status line as they are (the gateway prefixes ⏳).
-	// No task id or reason code: the chat UX rules keep plumbing out of
-	// user text.
-	holdNoticeBusy        = "**queued** — every worker for this request is busy; I'll start on it as soon as one is free"
-	holdNoticeNotStarting = "**queued** — the workers for this request aren't starting right now; I'll start on it once they are"
+	// holdNoticeBusy and holdNoticeNotStarting are the notice's words, with
+	// the profile's name, shown on the requester's status line as they are
+	// (the gateway prefixes ⏳). They name the agent, as the gateway's other
+	// queue notices do, and say why it waits, but promise no start: the
+	// dispatcher holds a task up to its queue timeout (an hour by default),
+	// while the gateway closes the line at its first-event grace (ten
+	// minutes). No task id or reason code: the chat UX rules keep plumbing
+	// out of user text.
+	holdNoticeBusy        = "**queued** — the %s agent is busy with other requests"
+	holdNoticeNotStarting = "**queued** — the %s agent isn't starting new work right now"
 )
 
-// holdNoticeText is the hold notice's words for why the submission waits:
-// a breaker held back, or a worker that couldn't be started, is workers not
-// starting; every other wait is workers busy.
+// holdNoticeText is the hold notice's words, before the profile's name, for
+// why the submission waits: a breaker held back, or a worker that couldn't be
+// started, is the agent not starting; every other wait is the agent busy.
 func holdNoticeText(why string) string {
 	if why == waitBreaker || why == waitHandOffFailed {
 		return holdNoticeNotStarting
@@ -385,14 +389,15 @@ func holdNoticeEnvelope(sub *lib.Envelope, text string) (*lib.Envelope, error) {
 		sub.TaskID, sub.ContextID, sub.CorrelationID, payload, lib.WithEnvelopeID(holdNoticeEnvelopePrefix+hex.EncodeToString(b[:])))
 }
 
-// holdNoticeFor is the notice's words for hk's wait: no worker taking the
+// holdNoticeFor is the notice's words for hk's wait, naming hk's profile: no worker taking the
 // task while its pool has no pod at all (scaled down, or none ready) is
 // workers not starting, not busy.
 func (d *Dispatcher) holdNoticeFor(hk holdKey, why string) string {
+	words := holdNoticeText(why)
 	if why == ReasonNoWorker && d.pool != nil && len(d.pool.Pods(hk.profile, hk.tier)) == 0 {
-		return holdNoticeNotStarting
+		words = holdNoticeNotStarting
 	}
-	return holdNoticeText(why)
+	return fmt.Sprintf(words, hk.profile)
 }
 
 // handOffWait is why a submission whose hand-off didn't land waits: a
