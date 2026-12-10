@@ -41,6 +41,7 @@ Some images install software that is not a Debian package. The image build puts 
 | `uv`                                                 | `platform-agent`                                                      | `/usr/share/licenses/uv/`                                                                     |
 | npm packages of `mcp-remote`                         | `platform-agent`                                                      | `/usr/share/licenses/npm-packages/<package>@<version>/`                                       |
 | Hermes agent, `mcp-remote`, the `hermes-otel` plugin | `platform-agent`                                                      | `/opt/hermes/LICENSE`, `/opt/mcp-remote/LICENSE`, `/opt/defaults/plugins/hermes_otel/LICENSE` |
+| Go modules in the kube-agents binaries               | each image that has a kube-agents Go binary                           | `/usr/share/licenses/kube-agents/`                                                            |
 
 The `<minor>` in the path of the Python license is the minor version of the Python in the image: `python3 --version` prints it.
 
@@ -53,6 +54,8 @@ The `kubectl` directory holds the `LICENSES` tree of the Kubernetes release: the
 The Hermes agent files in `platform-agent` include JavaScript that the Hermes build made: the dashboard (`/opt/hermes/hermes_cli/web_dist`) and the terminal interface (`/opt/hermes/ui-tui/dist`). Each includes npm packages. The Hermes build does not record which packages, so the image has no license files for them.
 
 The three license files under `/opt` are where their projects put them. The user `hermes` owns the license of the `hermes-otel` plugin, and root owns the other two.
+
+The `kube-agents` directory holds a `README`, the license of kube-agents in `LICENSE`, and `third_party/`. `third_party/` has the license of each Go module in the binaries, and the license of Go itself. `platform-agent` and `credential-proxy` have binaries from two Go modules of this repository. They have one such set for each module: `/usr/share/licenses/kube-agents/k8s-operator/` and `/usr/share/licenses/kube-agents/a2a/`.
 
 The Google Cloud CLI packages in `credential-proxy` are Debian packages from Google. Each has a `copyright` file like the other packages in the package list.
 

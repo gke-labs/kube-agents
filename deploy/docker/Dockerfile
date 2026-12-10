@@ -160,11 +160,15 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/curator ./cmd/curator/
 # The binaries' third-party license notices, Go's own and this repository's
 # LICENSE (hack/licenses/notices.sh); the build fails on a dependency whose
-# license is not on hack/licenses/allowed-licenses.txt.
+# license is not on hack/licenses/allowed-licenses.txt. Two sets: the agent
+# image ships both binaries, and credential-proxy ships a2a alone, so its set
+# names a2a alone and holds no module that only curator links.
 COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
 COPY LICENSE /licenses/LICENSE
 RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
-    /licenses/notices.sh save . /workspace/licenses ./cmd/a2a ./cmd/curator
+    /licenses/notices.sh save . /workspace/licenses ./cmd/a2a ./cmd/curator && \
+    GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /workspace/licenses-a2a ./cmd/a2a
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
 # files instead, because the copy leaves things out: three packages for their
@@ -3800,12 +3804,17 @@ COPY --from=envoy-bin --chmod=0755 /usr/local/bin/envoy /usr/local/bin/envoy
 # the gateway pod's agent-api-auth container. Static binaries; the agent image
 # carries the same two from the same builder stage.
 COPY --from=watcher-builder --chmod=0755 /workspace/k8s-event-watcher /workspace/drift-detector /usr/local/bin/
+COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents/k8s-operator/
 # The a2a CLI, from the stage that builds it for the agent image: the broker's
 # side of the A2A bus runs it from start-services. A static binary. Not
 # curator, which nothing here runs.
 # tests/test_credential_proxy_requirements.py holds every /usr/local/bin
 # program start-services runs to an instruction in these stages.
+# Each builder's license notices come with its binaries, to the paths the agent
+# image has them at. The a2a stage collects a set for a2a alone, which is the
+# one here: its README names the one binary this image has.
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /usr/local/bin/a2a
+COPY --from=a2a-builder /workspace/licenses-a2a/ /usr/share/licenses/kube-agents/a2a/
 COPY --chmod=0644 deploy/shared/envoy-credential-proxy.yaml /etc/envoy/envoy-credential-proxy.yaml
 COPY --chmod=0755 deploy/shared/start-services.sh /usr/local/bin/start-services
 # The kubectl cost gate's classifier and table: the shell sandbox's own
