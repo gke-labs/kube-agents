@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -411,7 +413,16 @@ func generateModelHelmValuesYAMLWithEndpoint(modelID, provider, target, reasonin
 		sb.WriteString("  openaiCompatible:\n")
 		sb.WriteString(fmt.Sprintf("    apiBase: %q\n", apiBase))
 		if targetPort >= minCustomTargetPort && targetPort <= maxCustomTargetPort {
-			sb.WriteString(fmt.Sprintf("    egress:\n      targetPort: %d\n", targetPort))
+			sb.WriteString(fmt.Sprintf("    targetPort: %d\n", targetPort))
+		}
+		if u, err := url.Parse(apiBase); err == nil {
+			if ip := net.ParseIP(u.Hostname()); ip != nil {
+				cidr := ip.String() + "/32"
+				if ip.To4() == nil {
+					cidr = ip.String() + "/128"
+				}
+				sb.WriteString(fmt.Sprintf("    egressCIDRs:\n      - %s\n", cidr))
+			}
 		}
 	}
 	switch reasoningLevel {

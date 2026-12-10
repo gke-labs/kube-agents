@@ -81,6 +81,7 @@ const (
 	yamlKeyAPIBase               = "api_base"
 	yamlKeyAPIKey                = "api_key"
 	yamlKeySSLVerify             = "ssl_verify"
+	yamlKeyMaxTokens             = "max_tokens"
 	yamlKeyReasoningEffort       = "reasoning_effort"
 	yamlKeyThinking              = "thinking"
 	yamlKeyThinkingType          = "type"
@@ -437,6 +438,7 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 		// Look up any existing entry matching activeTarget so custom
 		// api_base / api_key / ssl_verify parameters are carried over.
 		sourceParams := findSourceLitellmParams(entries, activeTarget, customModels)
+		defaultMaxTokens := findDefaultMaxTokens(entries)
 
 		hasDefault := false
 		hasHermes := false
@@ -473,6 +475,11 @@ func reconcileLiteLLMConfigYAML(existingYAML, activeModel, activeTarget, reasoni
 		}
 		if !hasDirect && activeModel != "" && !isReservedModelAlias(activeModel) {
 			entry := newAliasEntry(activeModel, activeTarget, reasoningLevel, sourceParams)
+			if defaultMaxTokens != nil {
+				if p, _ := entry[yamlKeyLitellmParams].(map[string]any); p != nil {
+					p[yamlKeyMaxTokens] = defaultMaxTokens
+				}
+			}
 			entries = append(entries, entry)
 			mutated = true
 		}
@@ -612,6 +619,50 @@ func findSourceLitellmParams(entries []map[string]any, activeTarget string, cust
 			}
 			return copied
 		}
+	}
+	// Preserve install-wide endpoint settings (api_base / ssl_verify, such as
+	// a custom Vertex universeDomain or Helm-configured openai_compatible
+	// server) when switching between models on the same provider.
+	activeProvider, _, _ := strings.Cut(activeTarget, inferenceProviderSeparator)
+	for _, entry := range entries {
+		name, _ := entry[yamlKeyModelName].(string)
+		if name != agentModelName {
+			continue
+		}
+		params, _ := entry[yamlKeyLitellmParams].(map[string]any)
+		if params == nil {
+			break
+		}
+		curModel, _ := params[yamlKeyModel].(string)
+		curProvider, _, _ := strings.Cut(curModel, inferenceProviderSeparator)
+		if curProvider != "" && curProvider == activeProvider {
+			copied := map[string]any{}
+			for _, k := range []string{yamlKeyAPIBase, yamlKeySSLVerify} {
+				if v, ok := params[k]; ok {
+					copied[k] = v
+				}
+			}
+			if len(copied) > 0 {
+				return copied
+			}
+		}
+		break
+	}
+	return nil
+}
+
+func findDefaultMaxTokens(entries []map[string]any) any {
+	for _, entry := range entries {
+		name, _ := entry[yamlKeyModelName].(string)
+		if name != agentModelName {
+			continue
+		}
+		if params, _ := entry[yamlKeyLitellmParams].(map[string]any); params != nil {
+			if v, ok := params[yamlKeyMaxTokens]; ok {
+				return v
+			}
+		}
+		break
 	}
 	return nil
 }
