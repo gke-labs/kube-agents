@@ -9111,6 +9111,22 @@ class TestStallInject(unittest.TestCase):
         post.assert_not_called()
         self.assertEqual(len(trigger.call_args.args[2]["objects"]), 3)
 
+    @patch.object(session_kv_server, "_post_stall_update")
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_no_fold_past_the_window_or_with_folding_off(self, trigger, post):
+        self.addCleanup(self._clear_events)
+        anchor = self._event_anchor("checkout-api", session="evt-old")
+        import sqlite3
+        with sqlite3.connect(temp_db_path) as conn:
+            with conn:
+                conn.execute("UPDATE intercepted_events SET created_at = datetime('now', ?) WHERE id = ?",
+                             (f"-{session_kv_server.INCIDENT_WORKLOAD_DEDUP_SECONDS + 60} seconds", anchor))
+        self.assertEqual(self._inject().json()["status"], "injected")
+        self._event_anchor("checkout-api", session="evt-new")
+        with patch.object(session_kv_server, "INCIDENT_WORKLOAD_DEDUP_SECONDS", 0):
+            self.assertEqual(self._inject().json()["status"], "injected")
+        post.assert_not_called()
+
     def test_the_stall_fold_key_matches_the_event_sides(self):
         # A Pod with a controller folds on it (_fold_key); the stall names the controller itself.
         cases = {
