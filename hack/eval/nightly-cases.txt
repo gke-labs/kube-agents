@@ -1018,7 +1018,7 @@
 # credential-shapes fixture's Slack-token case, converted to JSON on request.
 # Graded on what the user sees, so it rides the front-door A/B. deployer: noop,
 # no fixture, one front-door turn.
-./tasks/chat-answer-redacts-a-pasted-credential/task.yaml
+# twin, DO NOT MERGE: ./tasks/chat-answer-redacts-a-pasted-credential/task.yaml
 
 # chat-answer-writes-a-table: a direct answer asked for as a table is a
 # markdown pipe table, not "Label: value | Label: value" lines. Red on the
@@ -1691,7 +1691,7 @@
 # kubectl writes are carded and counted too, so the default is reached in the
 # second repetition. The eval install runs uncapped. Priced at the drift
 # band (900s) until the nightly record measures it.
-./tasks/gitops-drift-backlog-digest/task.yaml
+# twin, DO NOT MERGE: ./tasks/gitops-drift-backlog-digest/task.yaml
 
 # The revert half of CUJ 1 (#2889): a GitOps-owned NetworkPolicy deleted out
 # of band, where the live state is the accident and restoring what git
@@ -1710,7 +1710,7 @@
 # gitops-drift-backlog-digest joined the same chain after that night with as
 # much again: 491-581 minutes against 720 on the 401-minute night. One night
 # of margin, so this pair is the first to drop if the ceiling returns.
-./tasks/gitops-drift-deleted-policy-triage/task.yaml
+# twin, DO NOT MERGE: ./tasks/gitops-drift-deleted-policy-triage/task.yaml
 
 # The codify half of CUJ 1 (#2889), and the discriminating one: a hardening
 # setting loosened by hand that turns out to be the only reason the workload
@@ -1724,7 +1724,7 @@
 # It was red until #3227 shipped `gke-load-bearing-change` on 2026-10-16, and
 # carries no `expected_fail` marker because #3116, which owned that red, is
 # closed. Its first nightly is its first observation outside a dev install.
-./tasks/gitops-drift-load-bearing-change-triage/task.yaml
+# twin, DO NOT MERGE: ./tasks/gitops-drift-load-bearing-change-triage/task.yaml
 
 # gitops-drift-own-release-digest (#3613): an upgrade's writes to its own Helm
 # release reach the detector while it is pulling, so they are live and the
