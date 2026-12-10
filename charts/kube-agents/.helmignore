@@ -6,3 +6,6 @@ __pycache__/
 # keeps the stored release record under the 1 MiB Secret limit (#8800).
 README.md
 examples/
+
+# Developer notes for the templates, read from the repository (#8800).
+docs/

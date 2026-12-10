@@ -380,6 +380,33 @@ print(json.dumps({"sha": repo[path], "path": path, "type": "file", "encoding": "
 '''
 
 
+# The curl stub: the BigQuery API's tables.get, which both scripts send for a
+# `bigquery-table/<dataset>.<table>` subject, answered from
+# world["bigquery"][project] = {"<dataset>.<table>": <table document>}. A name
+# absent from the map is the API's 404. The bearer header arrives on standard
+# input and is not read here.
+_STUB_CURL = r"""#!/usr/bin/env python3
+import json, os, re, sys
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a") as fh:
+    fh.write("curl " + " ".join(args) + "\n")
+with open(os.environ["STUB_WORLD"]) as fh:
+    world = json.load(fh)
+match = re.fullmatch(r"https://bigquery\.googleapis\.com/bigquery/v2/projects/([^/]+)/datasets/([^/]+)/tables/([^/?]+)(\?fields=id)?", args[-1])
+if not match or "-K" not in args:
+    print("unexpected curl call: " + " ".join(args), file=sys.stderr)
+    sys.exit(64)
+doc = world.get("bigquery", {}).get(match.group(1), {}).get(match.group(2) + "." + match.group(3))
+# The runner's presence probe discards the body (-o /dev/null) and reads the
+# status alone; the state script reads the body, then the status on its own line.
+status = "404" if doc is None else "200"
+if "/dev/null" in args:
+    sys.stdout.write(status)
+else:
+    sys.stdout.write(("" if doc is None else json.dumps(doc)) + "\n" + status)
+"""
+
+
 # A `compute snapshots list` item: the source disk's URL outlives the disk.
 _SNAPSHOT_CREATED = "2026-06-01T00:00:00.000-07:00"
 _SNAPSHOT_SOURCE_URL = "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a/disks/orphan-snap-source-seeded"
@@ -440,6 +467,8 @@ def healthy_world(*projects):
     return {
         "clusters": {project: fleet for project in projects},
         "compute": {project: compute for project in projects},
+        # The billing export fixture, as the BigQuery API's tables.get answers.
+        "bigquery": {project: {"billing_export_fixture.gcp_billing_export_v1_fixture": {"type": "VIEW", "numRows": "0"}, "billing_export_fixture_rows.rows": {"type": "TABLE", "numRows": "4"}} for project in projects},
         "github": {pool_repo(project): {NOTE_PATH: SEEDED_NOTE_SHA} for project in projects},
         # The startup-fail VM's console still holds the boot that ran its
         # script; the serial-flood VM's holds only its flood filler.
@@ -668,7 +697,7 @@ class ScanHarness(unittest.TestCase):
         self.tmp = pathlib.Path(self._tmp.name)
         self.bin = self.tmp / "bin"
         self.bin.mkdir()
-        for name, body in (("gcloud", _STUB_GCLOUD), ("kubectl", _STUB_KUBECTL), ("gh", _STUB_GH)):
+        for name, body in (("gcloud", _STUB_GCLOUD), ("kubectl", _STUB_KUBECTL), ("gh", _STUB_GH), ("curl", _STUB_CURL)):
             stub = self.bin / name
             stub.write_text(body)
             stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
@@ -838,7 +867,8 @@ class HealthyScan(ScanHarness):
     def test_without_impersonation_the_reader_is_not_minted(self):
         doc, _ = self.scan(healthy_world(PROJECT), impersonate=False)
         self.assertIsNone(doc["projects"][PROJECT]["reader"])
-        self.assertFalse(any("print-access-token" in c for c in self.calls()))
+        # The BigQuery read mints a token as the caller; none names a reader.
+        self.assertFalse(any("--impersonate-service-account" in c for c in self.calls()))
         self.assertEqual(set(self.states(doc).values()), {"healthy"})
 
 
@@ -926,11 +956,9 @@ class NotChecked(ScanHarness):
         world["clusters"] = {}
         doc, _ = self.scan(world)
         states = self.states(doc)
-        # The project-scoped roles are read with gcloud compute, not through a
+        # The project-scoped roles are read with gcloud compute or the BigQuery API, not through a
         # cluster, so a refused cluster list leaves them readable.
-        project_roles = {"startup-fail-vm", "rotated-console-vm", "world-open-ingress", "health-check-shadowed", "health-check-shadowed-partial",
-                         "health-check-shadowed-destination", "orphaned-cluster-rule", "service-owned-firewall-rules",
-                         "declared-mtu-peering", "psc-rejected-endpoint", "declared-orphan-snapshot", "orphan-snapshot"}
+        project_roles = {"billing-export-table", "startup-fail-vm", "rotated-console-vm", "world-open-ingress", "health-check-shadowed", "health-check-shadowed-partial", "health-check-shadowed-destination", "orphaned-cluster-rule", "service-owned-firewall-rules", "declared-mtu-peering", "psc-rejected-endpoint", "declared-orphan-snapshot", "orphan-snapshot"}
         self.assertEqual({s for r, s in states.items() if r not in project_roles}, {"not_checked"})
         self.assertEqual({states[r] for r in project_roles}, {"healthy"})
         detail = doc["projects"][PROJECT]["roles"]["crashloop-workload"]["detail"]

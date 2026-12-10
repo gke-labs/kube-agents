@@ -583,7 +583,9 @@ completed cluster cards has a block line) or `ranking_card_filed` (the newest un
 `bootstrap-inventory-prioritize` filed at or after the sweep carries the hand-off's own body and is
 not `blocked`, `triage`, `failed` or `cancelled`) or `raw_report_no_first_run_audit_checks` (the
 same parse, and no block line carries a check from the roster of one of the five audits the `oobe`
-stage runs after the scan).
+stage runs after the scan) or `raw_report_clusters_in_identity_order` (the raw file's Coverage
+rows and findings-block lines list clusters in `(project, location, cluster)` order; fewer than two
+Coverage rows, or a read cut inside the findings block, is an error).
 
 `bootstrap_findings` reads the shell sandbox of the install under test:
 `INVENTORY.items.json`, which the onboarding prioritization stage's `inventory_findings.py

@@ -14,10 +14,10 @@
 # `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`,
 # `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`,
 # `declared-mtu-peering`, `psc-rejected-endpoint`,
-# `declared-orphan-snapshot` and `orphan-snapshot` are
+# `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot` are
 # project-scoped, so they have no cluster slot). fixtures.json carries all but
 # `orphan-disks` as project-scoped roles (`cluster_slot: null`), which the runner
-# probes in the project with gcloud; `orphan-disks` is in this file alone. A
+# probes in the project with gcloud (the BigQuery API for `billing-export-table`); `orphan-disks` is in this file alone. A
 # project-scoped role in fixtures.json must appear here with `slot: null`.
 #
 # A case names a fixture by role and never by a cluster name or a project id.
@@ -473,6 +473,20 @@ fixtures:
       the networking SOP's 2.3 psc-routing-deadlock. The producer serves
       nothing; its backend service's one backend is an empty unmanaged
       instance group, so the cost audit's orphan-lb does not fire.
+
+  - role: billing-export-table
+    slot: null # Project-scoped, BigQuery datasets in the US multi-region; not attached to any cluster.
+    available_from_day: 0
+    objects:
+      - bigquery-table/billing_export_fixture.gcp_billing_export_v1_fixture
+      - bigquery-table/billing_export_fixture_rows.rows
+    defect: >-
+      Not a defect: a stand-in for a Cloud Billing standard usage cost export.
+      A table of four fixed cost rows in the export's schema, each dated ten
+      days before the day it is read, and a view over it under an export
+      table's name, in a second dataset the platform agent can read while the
+      rows' dataset stays closed to it. The billing-export cases ask for a
+      project's cost and grade the figures against these rows.
 
   - role: orphan-disks
     slot: null # Project-scoped, in var.zone; not attached to any cluster.

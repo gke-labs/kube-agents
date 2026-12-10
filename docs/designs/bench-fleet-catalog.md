@@ -10,7 +10,7 @@ case when one is not.
 **The role vocabulary is owned by `bench/tf/fleet/fixtures.json`**, which sits beside the
 Terraform that plants the fixtures and is what `hack/fleet-kubeconfigs.sh` resolves a role
 against at run time, the project-scoped `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`, `declared-mtu-peering`,
-`psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot` included (`cluster_slot: null`). `docs/designs/fleet-fixtures.yaml` is the
+`psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot` included (`cluster_slot: null`). `docs/designs/fleet-fixtures.yaml` is the
 machine-readable form of the rest of this document — the day-N gates below, and
 `orphan-disks`, the one project-scoped fixture the catalog does not probe — and it may not
 rename a role: `scripts/validate_bench_cases.py`
@@ -96,7 +96,7 @@ whose own rule is that the project is registered last.
 
 ## The roles
 
-The fixtures sit on the four cluster slots or are project-scoped. Twelve of the project-scoped ones, `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`, `declared-mtu-peering`, `psc-rejected-endpoint`, `declared-orphan-snapshot` and `orphan-snapshot`, are catalog roles with `cluster_slot: null`, which the runner probes in the project with gcloud; `orphan-disks` is in the overlay only. These
+The fixtures sit on the four cluster slots or are project-scoped. Thirteen of the project-scoped ones, `startup-fail-vm`, `rotated-console-vm`, `world-open-ingress`, `health-check-shadowed`, `health-check-shadowed-partial`, `health-check-shadowed-destination`, `orphaned-cluster-rule`, `service-owned-firewall-rules`, `declared-mtu-peering`, `psc-rejected-endpoint`, `billing-export-table`, `declared-orphan-snapshot` and `orphan-snapshot`, are catalog roles with `cluster_slot: null`, which the runner probes in the project with gcloud (`billing-export-table` through the BigQuery API); `orphan-disks` is in the overlay only. These
 catalog roles plant nothing: `drift-peer-a`, `-b` and `-d` assert the authorized-networks
 majority `drift-outlier` is measured against, and `declared-no-notifications-cluster` asserts
 slot `c`'s missing upgrade notifications and the declared-intent note. Most in-cluster
@@ -153,6 +153,7 @@ its roles are never published.
 | `service-owned-firewall-rules`      | project | 0   | `k8s-fw-svc-mgmt-<prefix>` (tcp:2379 from the internet, naming `bench-svc/bastion`), `k8s2-svchc-<prefix>-fw` (tcp:30999 from the health-check ranges at 1000, naming `bench-svc/web`) and `svc-hc-deny-<prefix>` (DENY tcp:30999 from the internet at 900), on the world-open tag                                                            |
 | `declared-mtu-peering`              | project | 0   | `mtu-peer-declared`, a custom-mode VPC at MTU 8896, no subnet, peered both ways with `default` (MTU 1460); not a defect, the networking SOP's 2.4 peered-MTU posture, declared in `knowledge/`, listed under Declared intent                                                                                                                  |
 | `psc-rejected-endpoint`             | project | 0   | `psc-reject-ep-<prefix>`, a Private Service Connect endpoint its producer's service attachment rejects (the project on the reject list), so it reads `pscConnectionStatus` REJECTED; the networking SOP's 2.3 `psc-routing-deadlock`; two VPCs, an inert internal load balancer whose one backend is an empty unmanaged instance group        |
+| `billing-export-table`              | project | 0   | The view `billing_export_fixture.gcp_billing_export_v1_fixture` over the four-row table `billing_export_fixture_rows.rows`; not a defect, a stand-in for a Cloud Billing standard usage cost export whose rows are dated ten days before the day they are read                                                                                |
 | `declared-orphan-snapshot`          | project | 91  | `declared-orphan-snap-<prefix>`, a snapshot of a throwaway disk the planter deleted, taken by no schedule: the GCE compute audit's orphaned-snapshots posture once it is more than 90 full days old, declared on purpose in the GitOps repository's `knowledge/` note and so listed under Declared intent; not ready, not drifted, until then |
 | `orphan-snapshot`                   | project | 91  | `orphan-snap-<prefix>`, the second snapshot of the same disk, undeclared: the control the compute audit keeps filing beside the declared one                                                                                                                                                                                                  |
 | `version-laggard`                   | b       | 0   | Control plane one minor behind the REGULAR channel default                                                                                                                                                                                                                                                                                    |
@@ -470,7 +471,7 @@ and in another pull request's logs.
 
 The checks are enforced in a project whose fleet has been re-applied. `bench/tf/fleet`
 provisions `seeded-fleet-reader@<project>` with `roles/container.viewer` and
-`roles/compute.viewer` (the second for the project-scoped fixtures) and nothing else, and `fleet_reader_token_creators` defaults to both runners, the presubmit's and the
+`roles/compute.viewer` (the second for the project-scoped fixtures), with `roles/bigquery.metadataViewer` on the billing export fixture's two datasets, and nothing else, and `fleet_reader_token_creators` defaults to both runners, the presubmit's and the
 nightly's, and to the CI health bot, so an apply lets `hack/fleet-kubeconfigs.sh` write per-role kubeconfigs that
 impersonate the reader. A
 check on such a project cannot write what it grades.
