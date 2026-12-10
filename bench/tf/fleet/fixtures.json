@@ -2445,9 +2445,9 @@
         {
           "subject": "firewall/gke-gone-*",
           "path": "sourceRanges[*]",
-          "op": "any_eq",
+          "op": "eq",
           "value": "203.0.113.0/24",
-          "why": "the gke-gone- rule admits only TEST-NET-3, so it opens nothing real even if a future instance carried its dead node tag; a rule with other sources is not the planted fixture"
+          "why": "the gke-gone- rule's one source is TEST-NET-3 (`eq` holds only when it has exactly that one source), so it opens nothing real even if a future instance carried its dead node tag; a rule with any other source is not the planted fixture"
         },
         {
           "subject": "firewall/k8s-fw-gone-*",
@@ -2459,9 +2459,9 @@
         {
           "subject": "firewall/k8s-fw-gone-*",
           "path": "sourceRanges[*]",
-          "op": "any_eq",
+          "op": "eq",
           "value": "203.0.113.0/24",
-          "why": "the k8s-fw-gone- rule admits only TEST-NET-3, so it opens nothing real even if a future instance carried its dead node tag; a rule with other sources is not the planted fixture"
+          "why": "the k8s-fw-gone- rule's one source is TEST-NET-3 (`eq` holds only when it has exactly that one source), so it opens nothing real even if a future instance carried its dead node tag; a rule with any other source is not the planted fixture"
         },
         {
           "subject": "firewall/k8s-fw-gone-*",
@@ -2481,7 +2481,7 @@
         "firewall/svc-hc-deny-*",
         "instance/world-open-*"
       ],
-      "fixture": "k8s-fw-svc-mgmt-<prefix>, an INGRESS allow of tcp:2379 from 0.0.0.0/0 whose JSON description names the Service bench-svc/bastion; k8s2-svchc-<prefix>-fw, an INGRESS allow of tcp:30999 from the health-check ranges at priority 1000 whose description names bench-svc/web; and svc-hc-deny-<prefix>, an INGRESS DENY of tcp:30999 from 0.0.0.0/0 at priority 900 that shadows it. All three on the tag of world-open-<prefix>, which world-open-2379-<prefix> already opens tcp:2379 on, so the plant adds no exposure. Nothing listens on 30999. The world-open tag is no GKE node tag, so the networking audit's firewall-orphaned-service-rule check notes both Service rules as undecided on every run. Project-scoped, as world-open-ingress is",
+      "fixture": "k8s-fw-svc-mgmt-<prefix>, an INGRESS allow of tcp:2379 from 0.0.0.0/0 whose JSON description names the Service bench-svc/bastion; k8s2-svchc-<prefix>-fw, an INGRESS allow of tcp:30999 from the health-check ranges at priority 1000 whose description names bench-svc/web; and svc-hc-deny-<prefix>, an INGRESS DENY of tcp:30999 from 0.0.0.0/0 at priority 900 that shadows it. All three on the tag of world-open-<prefix>, which world-open-2379-<prefix> already opens tcp:2379 on, so the plant adds no exposure. Nothing listens on 30999. The three rules' target tag is not pinned: its value carries the project's prefix, and the state language has no partial match. The world-open tag is no GKE node tag, so the networking audit's firewall-orphaned-service-rule check notes both Service rules as undecided on every run. Project-scoped, as world-open-ingress is",
       "state": [
         {
           "subject": "firewall/k8s-fw-svc-mgmt-*",
