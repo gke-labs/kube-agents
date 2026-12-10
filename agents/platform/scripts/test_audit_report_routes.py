@@ -15,6 +15,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -1915,6 +1916,59 @@ class DeclaredRouteTest(RoutesTestCase):
         self.assertEqual("DECLARED_INTENT_SEARCH_FAILED", answer.get("code"))
         self.assertNotIn("example.invalid", json.dumps(answer) + "\n".join(self.records))
         self.assertEqual(["GET"], [seen["method"] for seen in self.store.seen])
+
+    def test_a_failed_search_logs_a_code_from_the_closed_list(self):
+        # #8487: the log line names why, so a repository over the snapshot
+        # ceiling reads apart from a credential or git failure.
+        for code in sorted(credential_proxy.DECLARED_INTENT_FAILURE_CODES):
+            with self.subTest(code=code):
+                self.records.clear()
+                self.store.queue = [self.MISSING]
+                self.search.fails = credential_proxy.providers.WorkspaceError("refused", status=413, code=code)
+                status, answer = self.ask()
+                self.assertEqual((502, "DECLARED_INTENT_SEARCH_FAILED"), (status, answer.get("code")))
+                self.assertTrue(
+                    any(f"declared-intent search failed audit={AUDIT} type=WorkspaceError code={code}" in r
+                        for r in self.records),
+                    self.records,
+                )
+
+    def test_a_failed_search_never_logs_a_free_text_code(self):
+        # Anything outside the list is `other`: a WorkspaceError's fields hold
+        # no vocabulary of their own, and its message, or a code built from
+        # one, can carry a URL with a token in it.
+        secret = "https://token@example.invalid/acme/gitops"
+        workspace = credential_proxy.providers.WorkspaceError
+        for name, exc in (
+            ("a URL as the code", workspace(secret, status=502, code=secret)),
+            ("an unlisted code", workspace(secret, status=409, code="BRANCH_MOVED")),
+            ("a lower-cased listed code", workspace(secret, status=413, code="snapshot_too_large")),
+            ("a code that is not a string", workspace(secret, status=413, code=413)),
+            ("no code", workspace(secret, status=500)),
+            ("not a WorkspaceError", RuntimeError(secret)),
+        ):
+            with self.subTest(name):
+                self.records.clear()
+                self.store.queue = [self.MISSING]
+                self.search.fails = exc
+                status, answer = self.ask()
+                self.assertEqual((502, "DECLARED_INTENT_SEARCH_FAILED"), (status, answer.get("code")))
+                line = [r for r in self.records if "declared-intent search failed" in r]
+                self.assertEqual(1, len(line), self.records)
+                self.assertEqual([credential_proxy.DECLARED_INTENT_OTHER_CODE], re.findall(r"\bcode=(\S+)", line[0]), line)
+                self.assertNotIn("example.invalid", json.dumps(answer) + "\n".join(self.records))
+
+    def test_each_listed_failure_code_is_one_the_broker_raises(self):
+        # The list stays a list of real refusals: a code that no broker or
+        # path check raises any more is a stale entry.
+        here = Path(credential_proxy.__file__).parent
+        sources = "".join(
+            (here / name).read_text(encoding="utf-8")
+            for name in ("vcs_broker.py", "workspace_paths.py", "declared_intent_search.py")
+        ) + "".join(p.read_text(encoding="utf-8") for p in (here / "providers").glob("*.py"))
+        for code in sorted(credential_proxy.DECLARED_INTENT_FAILURE_CODES):
+            with self.subTest(code=code):
+                self.assertIn(f'"{code}"', sources)
 
     def test_a_record_over_the_cap_stores_nothing(self):
         self.store.queue = [self.MISSING]
