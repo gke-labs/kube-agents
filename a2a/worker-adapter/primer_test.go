@@ -23,10 +23,10 @@ func TestTheOpeningPromptCarriesThePrimerAheadOfTheNewMessage(t *testing.T) {
 
 	seen := filepath.Join(t.TempDir(), "stdin.txt")
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
-read first || exit 1
+echo '{"type":"init","session":"stub-1","model":"m"}'
+read -r first || exit 1
 printf '%s' "$first" > '`+seen+`'
-echo '{"type":"result","subtype":"success","result":"PELICAN"}'
+echo '{"type":"result","text":"PELICAN"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
 	cfg.Primer = "Transcript primer:\n\nUser: remember the code word PELICAN\n\nYou: OK\n"

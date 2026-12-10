@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
-	"github.com/gke-labs/kube-agents/a2a/lib/persona"
 )
 
 // The session's one tool: ask the gateway to mint a child task. The harness
@@ -33,20 +32,13 @@ const (
 	DefaultDelegateSocket = "/scratch/a2a-delegate.sock"
 	// EnvDelegateTargets carries the turn's delegateTargets part, as JSON, to
 	// the MCP server, which names them in the addressee description. The
-	// adapter writes it into the server's env per turn (withDelegateTargets).
+	// adapter writes it into the server's env per turn (turnDelegateServer).
 	EnvDelegateTargets = "A2A_DELEGATE_TARGETS"
 	// EnvScopeClusters carries the turn's scopeClusters part, as JSON, to
 	// the MCP server beside EnvDelegateTargets: one page of the clusters a
 	// cluster child may take, which the tool's description names. The
-	// adapter writes it per turn with the targets (withDelegateTargets).
-	EnvScopeClusters = "A2A_SCOPE_CLUSTERS"
-	// MCPConfigFlag, MCPServersKey and MCPEnvKey spell the harness's
-	// --mcp-config argument: the flag, its server map, and a server's env.
-	// cmd/worker-adapter writes the argument and withDelegateSocket edits it
-	// per turn, so both read these.
-	MCPConfigFlag      = "--mcp-config"
-	MCPServersKey      = "mcpServers"
-	MCPEnvKey          = "env"
+	// adapter writes it per turn with the targets (turnDelegateServer).
+	EnvScopeClusters   = "A2A_SCOPE_CLUSTERS"
 	mcpProtocolVersion = "2025-06-18"
 	// delegateExchangeTimeout bounds the whole socket round trip: dial,
 	// write the request, and read the reply. It is not the adapter's own
@@ -448,19 +440,4 @@ func forwardDelegate(socketPath string, req lib.DelegateRequest) (delegateReply,
 		return delegateReply{}, fmt.Errorf("reading the adapter's reply: %w", err)
 	}
 	return reply, nil
-}
-
-// ProfileDelegate is the delegate tool's MCP server for a profile worker's
-// persona render (persona.Target.Delegate): this binary, at self, serving
-// DelegateMCPCommand against socket. Either empty is no tool.
-func ProfileDelegate(self, socket string) persona.Delegate {
-	if self == "" || socket == "" {
-		return persona.Delegate{}
-	}
-	return persona.Delegate{
-		Command: self,
-		Args:    []string{DelegateMCPCommand},
-		Env:     map[string]string{EnvDelegateSocket: socket},
-		Tool:    DelegateToolName,
-	}
 }

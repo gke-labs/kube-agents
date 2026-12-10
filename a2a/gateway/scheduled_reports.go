@@ -90,6 +90,14 @@ const (
 	// as dead: the post's own time, plus the reserve its thread and
 	// outcome writes run in.
 	scheduledPostStale = scheduledPostTimeout + scheduledKVReserve
+	// scheduledStatusStale is the age past which the status reader
+	// (scheduledReportStatus) answers post_unknown for a record still
+	// posting. The operator keeps the first final answer it reads, so this
+	// waits longer than scheduledPostStale: past a writer whose outcome
+	// write is still retrying (each try scheduledKVTimeout, then the
+	// read-back), and past another replica's clock running ahead
+	// (scheduleClaimSkew).
+	scheduledStatusStale = scheduledPostStale + scheduleClaimSkew
 	// scheduledKVReserve is what a post leaves of the batch's budget for
 	// the record writes after it.
 	scheduledKVReserve = 10 * time.Second
@@ -107,10 +115,18 @@ const (
 	scheduledTextMax = 24 << 10
 	// scheduledTruncatedNote ends a cut report.
 	scheduledTruncatedNote = "\n\n[report truncated: %d bytes not shown; the task's full result is on its stream]"
+	// scheduledNoTimeToPost is a record's lastError when its batch had no
+	// time left to post and its try could not go back for another.
+	scheduledNoTimeToPost = "no time left in the batch to post"
+	// scheduledStoredTruncatedNote ends a cut report read from the report
+	// store, where the whole report stays.
+	scheduledStoredTruncatedNote = "\n\n[report truncated: %d bytes not shown; the full report is in the fleet audit's report store]"
 	// scheduledJobKeyFill replaces the characters of a trigger's name that
 	// can't stand in one key token. '_' is in no DNS-1123 name, so a derived
 	// key can't collide with a schedule's own job key.
 	scheduledJobKeyFill = "_"
+	// scheduledSourceStore marks a report read from the report store.
+	scheduledSourceStore = "store"
 	// scheduledOutcomeLostNote is the LastError of a record left saying a
 	// post started (lib.ScheduleReportOutcomeLost): the earlier attempt's
 	// error, if any, is not why this one's outcome is unknown.
@@ -127,7 +143,14 @@ type ScheduledReport struct {
 	State       lib.TaskState `json:"state"`
 	Silent      bool          `json:"silent,omitempty"`
 	Text        string        `json:"text"`
-	Status      string        `json:"status"`
+	// Chat is the run's kube-agents.chat/v1 card from the report store, laid
+	// out by a backend that renders it with Text as its fallback; empty
+	// when the report is the run's result (report_store.go).
+	Chat json.RawMessage `json:"chat,omitempty"`
+	// Source is where the report came from: "store", or empty for the
+	// run's result.
+	Source string `json:"source,omitempty"`
+	Status string `json:"status"`
 	// Where the post landed, once posted.
 	Platform string `json:"platform,omitempty"`
 	ChatID   string `json:"chatId,omitempty"`
@@ -149,6 +172,16 @@ type ScheduledReport struct {
 // truncateReport cuts text to scheduledTextMax bytes at a rune boundary and
 // says how much was cut.
 func truncateReport(text string) string {
+	return truncateReportWith(text, scheduledTruncatedNote)
+}
+
+// truncateStoredReport is truncateReport for a report read from the report
+// store, whose cut note points there rather than at the task's stream.
+func truncateStoredReport(text string) string {
+	return truncateReportWith(text, scheduledStoredTruncatedNote)
+}
+
+func truncateReportWith(text, note string) string {
 	if len(text) <= scheduledTextMax {
 		return text
 	}
@@ -156,7 +189,7 @@ func truncateReport(text string) string {
 	for cut > 0 && !utf8.RuneStart(text[cut]) {
 		cut--
 	}
-	return text[:cut] + fmt.Sprintf(scheduledTruncatedNote, len(text)-cut)
+	return text[:cut] + fmt.Sprintf(note, len(text)-cut)
 }
 
 // settled reports whether the record's status is final: a redelivered
@@ -187,11 +220,26 @@ func isScheduleConversation(key string) bool {
 	return strings.HasPrefix(key, triggerConversationPrefix+lib.TriggerSourceSchedule+"/")
 }
 
+// scheduledStatusFor is a new record's status for delivery d and whether the
+// run was clean.
+func scheduledStatusFor(d *lib.ScheduleDelivery, silent bool) string {
+	switch {
+	case d == nil:
+		return scheduledNoDelivery
+	case d.Mode == lib.ScheduleDeliveryLocal:
+		return scheduledLocal
+	case d.SilentWhenClean && silent:
+		return scheduledSilent
+	default:
+		return scheduledPosting
+	}
+}
+
 // scheduledReportFrom is the seam a run's report comes from: today the
 // task's result text (or, for a run that did not complete, the notice the
-// conversation would have read), clean when it is exactly [SILENT]. The
-// structured kube-agents.report/v1 artifact from the report store plugs in
-// here, ahead of the result text, in a later change.
+// conversation would have read), clean when it is exactly [SILENT]. A
+// builtin audit's completed run reads its kube-agents.report/v1 report from
+// the report store ahead of this (storedReportFor).
 func scheduledReportFrom(state lib.TaskState, result, reason string) (text string, silent bool) {
 	if state != lib.StateCompleted {
 		return terminalNotice(state, reason), false
@@ -220,7 +268,7 @@ type homePost struct {
 // the UTC day (postScheduledReport, schedule_threads.go).
 type homeReporter interface {
 	homeChannel() string
-	postHomeReport(ctx context.Context, home, thread, text string) (homePost, error)
+	postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error)
 }
 
 // SetHomeReporters points scheduled reports at this term's chat.notify
@@ -294,16 +342,7 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	if d == nil {
 		d = rec.Delivery
 	}
-	switch {
-	case d == nil:
-		report.Status = scheduledNoDelivery
-	case d.Mode == lib.ScheduleDeliveryLocal:
-		report.Status = scheduledLocal
-	case d.SilentWhenClean && silent:
-		report.Status = scheduledSilent
-	default:
-		report.Status = scheduledPosting
-	}
+	report.Status = scheduledStatusFor(d, silent)
 	// One resolution for the writer here and the status reader
 	// (scheduledRunStatus), so the reader finds this record.
 	report.JobKey = scheduledRunJobKey(rec, taskID)
@@ -338,6 +377,17 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			return false
 		}
 	}
+	if s.Status.State == lib.StateCompleted && report.Source == "" && report.Attempts == 0 && report.PostStartedAt.IsZero() {
+		// A builtin audit's completed run reads its report from the store,
+		// ahead of the result text, until a try has posted: a try that went
+		// back untried (no time left) reads it again, and a retried post
+		// keeps the report its first post had. Anything short of this
+		// run's falls back.
+		if stored := g.storedReportFor(ctx, ref, logArgs); stored != nil {
+			report.Text, report.Silent, report.Chat, report.Source = truncateStoredReport(stored.Text), stored.Silent, stored.Card, scheduledSourceStore
+			report.Status = scheduledStatusFor(d, stored.Silent)
+		}
+	}
 	var reporter homeReporter
 	var home string
 	if report.Status == scheduledPosting {
@@ -359,7 +409,13 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 	}
 	if postTimeout <= 0 {
 		// No time left in this batch to post and record the outcome: the
-		// record goes first, then the terminal goes back untried.
+		// record goes first, then the terminal goes back untried. A try
+		// that can't go back is given up on: no post started, so
+		// post_failed is what happened.
+		if !try.redeliverable {
+			report.Status, report.LastError, report.DeliveryReason = scheduledPostFailed, scheduledNoTimeToPost, lib.ScheduleReportNoTime
+			g.log.Warn("scheduled report not posted: "+scheduledNoTimeToPost, logArgs...)
+		}
 		if _, err := store.put(key, report, rev); err != nil {
 			return g.scheduledRecordFailed(store, key, try, err, logArgs, report.Status)
 		}
@@ -399,10 +455,12 @@ func (g *Gateway) deliverScheduledReport(ctx context.Context, rec *SessionRecord
 			append(logArgs, "attempts", report.Attempts, "err", postErr)...)
 	}
 	if _, err := store.put(key, report, rev); err != nil {
-		// The record still says a post started: a redelivery reads it as
-		// post_unknown once scheduledPostStale has passed, and posts
-		// nothing.
+		// The record still says a post started. The terminal goes back
+		// when it can, and its redelivery reads the record as post_unknown
+		// once scheduledPostStale has passed, posting nothing; without
+		// one, the status reader does the same (scheduledReportStatus).
 		g.log.Error("scheduled report outcome not recorded", append(logArgs, "status", report.Status, "err", err)...)
+		return try.redeliverable
 	}
 	if report.Status == scheduledPosted {
 		g.log.Info("scheduled report posted", append(logArgs, "platform", report.Platform, "chatId", report.ChatID, "threadId", report.ThreadID)...)
@@ -493,14 +551,32 @@ func (st scheduledStore) get(key string) (r *ScheduledReport, rev uint64, err er
 	return r, rev, err
 }
 
-// put writes r at key over revision rev (0: a create).
+// put writes r at key over revision rev (0: a create). A write that meets
+// an existing key or a moved revision may be its own earlier try that
+// landed with its answer lost: the record is read back, and when it holds
+// the exact bytes sent, the write is taken as landed at the stored revision.
 func (st scheduledStore) put(key string, r ScheduledReport, rev uint64) (next uint64, err error) {
+	data, err := encodeScheduledReport(r)
+	if err != nil {
+		return 0, err
+	}
 	err = st.do(func(ctx context.Context, kv jetstream.KeyValue) error {
 		var e error
-		next, e = putScheduledReport(ctx, kv, key, r, rev)
+		next, e = writeScheduledReport(ctx, kv, key, data, rev)
 		return e
 	})
-	return next, err
+	if !errors.Is(err, jetstream.ErrKeyExists) && !isMintedAlready(err) {
+		return next, err
+	}
+	var stored jetstream.KeyValueEntry
+	if rerr := st.do(func(ctx context.Context, kv jetstream.KeyValue) error {
+		var e error
+		stored, e = kv.Get(ctx, key)
+		return e
+	}); rerr == nil && bytes.Equal(stored.Value(), data) {
+		return stored.Revision(), nil
+	}
+	return 0, err
 }
 
 // getScheduledReport reads key's record and its revision, nil when there is
@@ -524,13 +600,27 @@ func getScheduledReport(ctx context.Context, kv jetstream.KeyValue, key string) 
 // of that revision, so a second writer's record is never overwritten blind.
 // HTML escaping is off: it would grow a report's '<', '>' and '&' six-fold.
 func putScheduledReport(ctx context.Context, kv jetstream.KeyValue, key string, r ScheduledReport, rev uint64) (uint64, error) {
+	data, err := encodeScheduledReport(r)
+	if err != nil {
+		return 0, err
+	}
+	return writeScheduledReport(ctx, kv, key, data, rev)
+}
+
+// encodeScheduledReport is r's stored JSON.
+func encodeScheduledReport(r ScheduledReport) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(r); err != nil {
-		return 0, err
+		return nil, err
 	}
-	data := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// writeScheduledReport writes data at key: a create when rev is 0, else an
+// update of that revision.
+func writeScheduledReport(ctx context.Context, kv jetstream.KeyValue, key string, data []byte, rev uint64) (uint64, error) {
 	if rev == 0 {
 		return kv.Create(ctx, key, data)
 	}
@@ -550,6 +640,11 @@ func (g *Gateway) scheduledReportStatus(ctx context.Context, jobKey, taskID stri
 	r, _, err := getScheduledReport(ctx, kv, scheduledReportKey(jobKey, taskID))
 	if err != nil || r == nil {
 		return "", "", err
+	}
+	if r.Status == scheduledPosting && !r.PostStartedAt.IsZero() && g.scheduleClock().Sub(r.PostStartedAt) >= scheduledStatusStale {
+		// A post that started and recorded no outcome in time: what a
+		// redelivery would record. The stored record is left as it is.
+		return scheduledPostUnknown, lib.ScheduleReportOutcomeLost, nil
 	}
 	return r.Status, r.replyReason(), nil
 }
@@ -702,7 +797,7 @@ func (n *Notifier) homeChannel() string {
 // lands, with where it landed, or with why it did not. Queued behind the
 // route's other requests rather than posted here, since the worker alone
 // owns the route's state.
-func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string) (homePost, error) {
+func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string, chat json.RawMessage) (homePost, error) {
 	answers := make(chan lib.NotifyReply, 1)
 	// A thread is held to the home channel and put in the form the poster
 	// takes, as validate does for a chat.notify request's.
@@ -715,7 +810,7 @@ func (n *Notifier) postHomeReport(ctx context.Context, home, thread, text string
 	// cause is the error behind a refusal, written by the route's worker
 	// before it answers and read here only after the answer arrives.
 	var cause error
-	job := notifyJob{req: lib.NotifyRequest{Text: text, Thread: thread}, home: home, dropLate: true,
+	job := notifyJob{req: lib.NotifyRequest{Text: text, Thread: thread, Chat: chat}, home: home, dropLate: true,
 		answer: func(r lib.NotifyReply) { answers <- r },
 		failed: func(err error) { cause = err }}
 	if dl, ok := ctx.Deadline(); ok {

@@ -24,7 +24,7 @@ func TestSubscribeCoreSurvivesARebuild(t *testing.T) {
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, url, WithName("core-rebuild"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -42,7 +42,10 @@ func TestSubscribeCoreSurvivesARebuild(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
+	release()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 15e9, "rebuild completes", func() bool { return c.rebuilds.Load() == 1 })
@@ -131,7 +134,7 @@ func TestARebuildBindsCoreSubscriptionsBeforeDurables(t *testing.T) {
 	capture := &logCapture{}
 	ctx := testCtx(t)
 	c, err := Connect(ctx, clientURL(s1), WithName("core-first"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
@@ -150,7 +153,10 @@ func TestARebuildBindsCoreSubscriptionsBeforeDurables(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	waitFor(t, 10e9, "terminal close logged", func() bool { return capture.contains("nats connection closed") })
+	release()
 	s2 := runJetStreamServer(t, port, dir, func(o *natsserver.Options) { o.JetStream = false })
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 15e9, "the durable's re-subscribe failing", func() bool {

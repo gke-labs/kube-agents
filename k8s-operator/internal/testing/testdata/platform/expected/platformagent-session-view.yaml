@@ -756,6 +756,27 @@ subjects:
 ---
 apiVersion: v1
 data:
+  identities.json: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: kube-agents
+  name: platformagent-profile-identities
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+type: Opaque
+---
+apiVersion: v1
+data:
   ca.crt: PFJFREFDVEVEX0ZPUl9URVNUUz4=
   tls.crt: PFJFREFDVEVEX0ZPUl9URVNUUz4=
   tls.key: PFJFREFDVEVEX0ZPUl9URVNUUz4=
@@ -1016,6 +1037,9 @@ spec:
             - mountPath: /etc/kube-agents/hold
               name: platform-agent-hold-vol
               readOnly: true
+            - mountPath: /var/run/secrets/kubeagents/profile-identities
+              name: profile-identities
+              readOnly: true
       dnsConfig:
         options:
           - name: ndots
@@ -1054,6 +1078,14 @@ spec:
             name: platformagent-hold
             optional: true
           name: platform-agent-hold-vol
+        - name: profile-identities
+          secret:
+            defaultMode: 288
+            items:
+              - key: identities.json
+                path: identities.json
+            optional: true
+            secretName: platformagent-profile-identities
         - name: kube-proxy-tls
           secret:
             defaultMode: 288
@@ -1794,6 +1826,9 @@ spec:
             - mountPath: /etc/kube-agents/hold
               name: platform-agent-hold-vol
               readOnly: true
+            - mountPath: /var/run/secrets/kubeagents/profile-identities
+              name: profile-identities
+              readOnly: true
             - mountPath: /var/run/secrets/kubeagents/audit-report-store
               name: audit-report-store-ksa
               readOnly: true
@@ -1882,6 +1917,14 @@ spec:
             name: platformagent-hold
             optional: true
           name: platform-agent-hold-vol
+        - name: profile-identities
+          secret:
+            defaultMode: 256
+            items:
+              - key: identities.json
+                path: identities.json
+            optional: true
+            secretName: platformagent-profile-identities
         - name: audit-report-store-ksa
           projected:
             defaultMode: 256
@@ -2492,6 +2535,8 @@ spec:
                   resource: limits.memory
             - name: BRIDGE_DEBUG_ERROR_TEXT
               value: "false"
+            - name: A2A_BRIDGE_GCHAT_HOME_FILE
+              value: /etc/kube-agents/chat-home/gchat_home
             - name: A2A_CAPABILITY_REQUIRED
               value: "true"
           image: ghcr.io/gke-labs/kube-agents/hermes-bridge:v9.9.9
@@ -3302,7 +3347,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "487e3e364199bdc5",
+      "version": "09d387defd404a16",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3470,7 +3515,9 @@ data:
               "$KV.cap.root.*",
               "chat.board",
               "a2a.trigger.reply.>",
+              "chat.incident",
               "credential.session.turnend",
+              "credential.session.turnreply.>",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3517,6 +3564,8 @@ data:
               "a2a.trigger.*.submit",
               "a2a.trigger.*.status",
               "a2a.trigger.*.stop",
+              "chat.incident.reply.gateway.>",
+              "credential.session.turn.*",
               "_INBOX.gateway.>"
             ],
             "denyPublish": [
@@ -3570,7 +3619,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 487e3e364199bdc5
+    kubeagents.x-k8s.io/a2a-authmap-version: 09d387defd404a16
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4049,44 +4098,6 @@ stringData:
     # reads as the bus refusing a workload rather than as a size limit.
     max_control_line: 65536
 
-    # Websocket listener for the console page and the read-only web user.
-    #
-    # TLS, from the same serving pair as the client listener (the tls block
-    # above): the CONNECT frame carries a password, so the pod-network leg from
-    # the console server is encrypted and verified against the bus CA. The
-    # Service is ClusterIP, so nothing OUTSIDE the cluster reaches this listener.
-    # An ingress NetworkPolicy fences the pod network too: 4222 from the
-    # enumerated bus clients, 9222 from the console server alone, and 8222 from
-    # the operator's pod alone. The console server is admitted because it is the
-    # page's proxy. A browser reaches it through a kubectl port-forward and it
-    # forwards the websocket here over wss, with the browser's headers intact. It
-    # is not an in-cluster door for anything else. A port-forward straight to
-    # 9222 still enters from the node, which NetworkPolicy does not govern, but it
-    # now needs a TLS client that trusts the bus CA and names the Service as its
-    # server name: a browser cannot, so the page always goes through the console.
-    #
-    # The origin allow-list is the console server's origin as the browser sees it
-    # through the documented port-forward. The proxy forwards Origin unchanged,
-    # so the list still applies. WebSockets are exempt from CORS, and for as long
-    # as a port-forward runs, every page the operator's browser visits can try to
-    # open a socket through it.
-    #
-    # allowed_origins, NOT same_origin: same_origin compares the browser's Origin
-    # against the Host this listener sees, and behind the proxy that is the bus's
-    # own service name, which no browser page is served from. A CLI or Node client
-    # sends no Origin header at all, which both settings permit.
-    #
-    # Origin is browser-asserted, so this stops a browser page and nothing else.
-    # The boundary is the grant lists below.
-    websocket {
-      port: 9222
-      tls {
-        cert_file: "/etc/nats-tls/tls.crt"
-        key_file: "/etc/nats-tls/tls.key"
-      }
-      allowed_origins: ["http://localhost:8080", "http://127.0.0.1:8080"]
-    }
-
     jetstream {
       store_dir: /data
       # Under the 40Gi PV. Every stream's and bucket's max_bytes is reserved
@@ -4151,8 +4162,10 @@ stringData:
           { stream: "$KV.runtime-state.>", accounts: [ APP ] }
           { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
           { stream: "a2a.cap.reply.>", accounts: [ APP ] }
+          { stream: "credential.session.turnreply.>", accounts: [ APP ] }
           { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
           { stream: "chat.board", accounts: [ APP ] }
+          { stream: "chat.incident", accounts: [ APP ] }
           { stream: "_INBOX.bridge.>", accounts: [ APP ] }
           { stream: "_INBOX.web.>", accounts: [ APP ] }
           { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
@@ -4165,11 +4178,13 @@ stringData:
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
           { stream: { account: APP, subject: "a2a.cap.verify.*" } }
+          { stream: { account: APP, subject: "credential.session.turn.*" } }
           { stream: { account: APP, subject: "chat.notify.gchat" } }
           { stream: { account: APP, subject: "chat.notify.slack" } }
           { stream: { account: APP, subject: "chat.notify.teams" } }
           { stream: { account: APP, subject: "chat.notify.console" } }
           { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+          { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
         ]
         users [
           # task requester, chat-session supervisor, session-registry owner.
@@ -4212,7 +4227,9 @@ stringData:
                   "$KV.cap.root.*",
                   "chat.board",
                   "a2a.trigger.reply.>",
+                  "chat.incident",
                   "credential.session.turnend",
+                  "credential.session.turnreply.>",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -4275,6 +4292,8 @@ stringData:
                   "a2a.trigger.*.submit",
                   "a2a.trigger.*.status",
                   "a2a.trigger.*.stop",
+                  "chat.incident.reply.gateway.>",
+                  "credential.session.turn.*",
                   "_INBOX.gateway.>"
                 ]
                 deny = [
@@ -4377,63 +4396,6 @@ stringData:
           { stream: { account: TRUSTED, subject: "_INBOX.console-mcp.>" } }
         ]
         users [
-          # the web console: web's read surface plus chat.console.*.in and
-          # chat.console.*.confirm, the gateway's console adapter's inbound subjects.
-          # STATIC for web's reason. No JetStream verb on any KV_* stream: STREAM.INFO's
-          # subjects_filter would list every key.
-          {
-            user: console
-            password: "<GENERATED:platformagent-a2a-nats-creds/console-password>"
-            permissions {
-              publish {
-                allow = [
-                  "$JS.API.INFO",
-                  "$JS.API.STREAM.INFO.TASKS",
-                  "$JS.API.STREAM.INFO.DIRECTORY",
-                  "$JS.API.STREAM.INFO.TOPICS-STATE",
-                  "$JS.API.STREAM.INFO.TOPICS-JOURNAL",
-                  "$JS.API.CONSUMER.CREATE.TASKS.>",
-                  "$JS.API.CONSUMER.CREATE.DIRECTORY.>",
-                  "$JS.API.CONSUMER.CREATE.TOPICS-STATE.>",
-                  "$JS.API.CONSUMER.CREATE.TOPICS-JOURNAL.>",
-                  "$JS.API.CONSUMER.INFO.TASKS.*",
-                  "$JS.API.CONSUMER.INFO.DIRECTORY.*",
-                  "$JS.API.CONSUMER.INFO.TOPICS-STATE.*",
-                  "$JS.API.CONSUMER.INFO.TOPICS-JOURNAL.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.TASKS.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.DIRECTORY.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.TOPICS-STATE.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.TOPICS-JOURNAL.*",
-                  "$JS.API.DIRECT.GET.PROFILE_SUBMITS.>",
-                  "chat.console.*.in",
-                  "chat.console.*.confirm",
-                  "_INBOX.console.>"
-                ]
-                deny = [
-                  "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
-                  "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
-                  "$JS.API.CONSUMER.DURABLE.CREATE.TASKS.gateway-relay",
-                  "$JS.API.CONSUMER.DELETE.TASKS.gateway-relay",
-                  "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform",
-                  "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform.>",
-                  "$JS.API.CONSUMER.DURABLE.CREATE.TASKS.bridge-platform",
-                  "$JS.API.CONSUMER.DELETE.TASKS.bridge-platform"
-                ]
-              }
-              subscribe {
-                allow = [
-                  "a2a.>",
-                  "chat.console.*.out",
-                  "_INBOX.console.>"
-                ]
-                deny = [
-                  "a2a.cap.>",
-                  "a2a.dispatch.>",
-                  "a2a.stop.>"
-                ]
-              }
-            }
-          }
           # the MCP server (a2a/cmd/mcp): console's read surface and chat.console.*.in,
           # without chat.console.*.confirm, on its own password and inbox prefix.
           {
@@ -4496,11 +4458,13 @@ stringData:
           { stream: "a2a.dispatch.*.*.*.accept", accounts: [ TRUSTED ] }
           { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
           { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
+          { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
           { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
           { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
           { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
           { stream: "chat.notify.console", accounts: [ TRUSTED ] }
           { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+          { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
         ]
         imports [
           { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -4525,8 +4489,10 @@ stringData:
           { stream: { account: TRUSTED, subject: "$KV.runtime-state.>" } }
           { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
           { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
+          { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
           { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
           { stream: { account: TRUSTED, subject: "chat.board" } }
+          { stream: { account: TRUSTED, subject: "chat.incident" } }
           { stream: { account: TRUSTED, subject: "_INBOX.bridge.>" } }
           { stream: { account: TRUSTED, subject: "_INBOX.web.>" } }
         ]
@@ -4560,7 +4526,8 @@ stringData:
                   "$JS.FC.>",
                   "_INBOX.bridge.>",
                   "a2a.cap.verify.platform",
-                  "chat.board.reply.gateway.>"
+                  "chat.board.reply.gateway.>",
+                  "chat.incident.reply.gateway.>"
                 ]
                 deny = [
                   "$JS.API.*.*.KV_cap",
@@ -4583,6 +4550,7 @@ stringData:
                   "$KV.runtime-state.>",
                   "a2a.cap.reply.platform.>",
                   "chat.board",
+                  "chat.incident",
                   "_INBOX.bridge.>"
                 ]
                 deny = [
@@ -4721,7 +4689,7 @@ stringData:
         # would merge. Or it could move and has not: gateway, which is the
         # remaining migration. The first two reasons are permanent; only the
         # third is a migration.
-        auth_users: [ callout, gateway, bridge, seed, web, console, console-mcp, sys ]
+        auth_users: [ callout, gateway, bridge, seed, web, console-mcp, sys ]
       }
     }
 ---
@@ -4780,7 +4748,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-          image: nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00
+          image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
           lifecycle:
             preStop:
               exec:
@@ -4794,8 +4762,6 @@ spec:
               name: client
             - containerPort: 8222
               name: monitor
-            - containerPort: 9222
-              name: websocket
             - containerPort: 6222
               name: cluster
           readinessProbe:
@@ -4996,9 +4962,6 @@ spec:
       targetPort: 0
     - name: monitor
       port: 8222
-      targetPort: 0
-    - name: websocket
-      port: 9222
       targetPort: 0
   selector:
     app: platformagent-a2a-nats
@@ -5305,13 +5268,6 @@ spec:
         - port: 4222
           protocol: TCP
     - from:
-        - podSelector:
-            matchLabels:
-              app: platformagent-a2a-console
-      ports:
-        - port: 9222
-          protocol: TCP
-    - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: gke-gmp-system
@@ -5500,31 +5456,6 @@ metadata:
     app.kubernetes.io/managed-by: platformagent-controller
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
-    kubeagents.x-k8s.io/a2a-component: console-netpol
-  name: platformagent-a2a-console-netpol
-  namespace: kubeagents-system
-  ownerReferences:
-    - apiVersion: kubeagents.x-k8s.io/v1alpha1
-      blockOwnerDeletion: true
-      controller: true
-      kind: PlatformAgent
-      name: platformagent
-      uid: ""
-spec:
-  podSelector:
-    matchLabels:
-      app: platformagent-a2a-console
-  policyTypes:
-    - Ingress
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  labels:
-    app.kubernetes.io/instance: kubeagents-system-platformagent
-    app.kubernetes.io/managed-by: platformagent-controller
-    app.kubernetes.io/name: platform-agent
-    app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: mcp-netpol
   name: platformagent-a2a-mcp-netpol
   namespace: kubeagents-system
@@ -5541,148 +5472,6 @@ spec:
       app: platformagent-a2a-mcp
   policyTypes:
     - Ingress
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  labels:
-    app.kubernetes.io/instance: kubeagents-system-platformagent
-    app.kubernetes.io/managed-by: platformagent-controller
-    app.kubernetes.io/name: platform-agent
-    app.kubernetes.io/part-of: a2a-next
-    kubeagents.x-k8s.io/a2a-component: console
-  name: platformagent-a2a-console
-  namespace: kubeagents-system
-  ownerReferences:
-    - apiVersion: kubeagents.x-k8s.io/v1alpha1
-      blockOwnerDeletion: true
-      controller: true
-      kind: PlatformAgent
-      name: platformagent
-      uid: ""
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: platformagent-a2a-console
-  strategy:
-    type: Recreate
-  template:
-    metadata:
-      labels:
-        app: platformagent-a2a-console
-        app.kubernetes.io/instance: kubeagents-system-platformagent
-        app.kubernetes.io/managed-by: platformagent-controller
-        app.kubernetes.io/name: platform-agent
-        app.kubernetes.io/part-of: a2a-next
-        kubeagents.x-k8s.io/a2a-component: console
-    spec:
-      automountServiceAccountToken: false
-      containers:
-        - env:
-            - name: CONSOLE_BUS_URL
-              value: https://platformagent-a2a-nats.kubeagents-system.svc:9222
-            - name: CONSOLE_USER
-              value: console
-            - name: CONSOLE_PASSWORD_FILE
-              value: /var/run/secrets/a2a-console/console-password
-            - name: CONSOLE_ALLOWED_HOSTS
-              value: localhost:8080,127.0.0.1:8080
-            - name: NATS_CA_FILE
-              value: /etc/a2a-nats-ca/ca.crt
-            - name: WEB_CONSOLE_MEMORY_LIMIT_BYTES
-              valueFrom:
-                resourceFieldRef:
-                  divisor: "0"
-                  resource: limits.memory
-          image: ghcr.io/gke-labs/kube-agents/a2a-console:latest
-          livenessProbe:
-            failureThreshold: 6
-            httpGet:
-              path: /healthz
-              port: 8080
-            periodSeconds: 10
-          name: console
-          ports:
-            - containerPort: 8080
-              name: http
-          readinessProbe:
-            failureThreshold: 3
-            httpGet:
-              path: /healthz
-              port: 8080
-            periodSeconds: 5
-          resources:
-            limits:
-              cpu: 500m
-              memory: 256Mi
-            requests:
-              cpu: 100m
-              memory: 128Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-            readOnlyRootFilesystem: true
-            seccompProfile:
-              type: RuntimeDefault
-          volumeMounts:
-            - mountPath: /var/run/secrets/a2a-console
-              name: console-key
-              readOnly: true
-            - mountPath: /etc/a2a-nats-ca
-              name: a2a-nats-ca
-              readOnly: true
-          workingDir: /
-      securityContext:
-        fsGroup: 1000
-        runAsNonRoot: true
-        runAsUser: 1000
-        seccompProfile:
-          type: RuntimeDefault
-      volumes:
-        - name: console-key
-          secret:
-            items:
-              - key: console-password
-                mode: 288
-                path: console-password
-            optional: true
-            secretName: platformagent-a2a-nats-creds
-        - configMap:
-            name: platformagent-a2a-nats-ca-bundle
-          name: a2a-nats-ca
-status: {}
----
-apiVersion: v1
-kind: Service
-metadata:
-  labels:
-    app.kubernetes.io/instance: kubeagents-system-platformagent
-    app.kubernetes.io/managed-by: platformagent-controller
-    app.kubernetes.io/name: platform-agent
-    app.kubernetes.io/part-of: a2a-next
-    kubeagents.x-k8s.io/a2a-component: console
-  name: platformagent-a2a-console
-  namespace: kubeagents-system
-  ownerReferences:
-    - apiVersion: kubeagents.x-k8s.io/v1alpha1
-      blockOwnerDeletion: true
-      controller: true
-      kind: PlatformAgent
-      name: platformagent
-      uid: ""
-spec:
-  ports:
-    - name: http
-      port: 8080
-      targetPort: 8080
-  selector:
-    app: platformagent-a2a-console
-  type: ClusterIP
-status:
-  loadBalancer: {}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -5786,7 +5575,7 @@ spec:
               value: http://platformagent-credential-proxy.kubeagents-system.svc.cluster.local:8765
             - name: A2A_MCP_BROKER_TOKEN_FILE
               value: /var/run/secrets/a2a-mcp-broker/token
-          image: ghcr.io/gke-labs/kube-agents/a2a-console:latest
+          image: ghcr.io/gke-labs/kube-agents/a2a-tools:latest
           livenessProbe:
             failureThreshold: 6
             httpGet:
@@ -5947,7 +5736,7 @@ metadata:
       uid: ""
 spec:
   hard:
-    pods: "42"
+    pods: "41"
 status: {}
 ---
 apiVersion: v1
@@ -6264,6 +6053,14 @@ rules:
     verbs:
       - get
       - update
+  - apiGroups:
+      - kubeagents.x-k8s.io
+    resources:
+      - agentschedules
+    verbs:
+      - get
+      - list
+      - watch
   - apiGroups:
       - ""
     resourceNames:

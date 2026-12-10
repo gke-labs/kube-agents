@@ -54,17 +54,18 @@ var ErrEphemeralCreateTimedOut = errors.New("every attempt to create the consume
 // attempt its own bounded timeout and retrying a timed-out attempt with
 // jittered backoff, all within ctx's deadline.
 //
-// Why: on nats-server 2.10 (which a rollback from the operator's 2.11 can
-// still bring back) an ephemeral
-// consumer created with no replica count can be placed on a stream peer that
-// is offline. A create placed there gets no answer until that peer returns,
-// so a create bounded only by the caller's deadline hangs for all of it
-// (#7082, #7104). With one of three servers down, about a third of such
-// creates hung; with the replica count set to 1, none did. So a config with
-// no replica count is created as R1, which is what the server made of it
-// anyway, and placed only on live peers. The bounded, retried attempts stay
-// as a guard against any other create that gets no answer; each retry is a
-// new placement.
+// Why: on nats-server before 2.14.8 (the operator pins 2.11.17, and a
+// rollback can bring back 2.10) an ephemeral consumer can be placed on a
+// stream peer that is offline, with the replica count unset or set to 1. A
+// create placed there gets no answer until that peer returns, so a create
+// bounded only by the caller's deadline hangs for all of it (#7082, #7104).
+// With one of three servers down, a fifth to two-fifths of creates hung on
+// real 2.10.29 and 2.11.17 servers, R1 or not; 2.14.8 prefers peers caught
+// up with the meta layer (nats-server#8643), and none hung there. The
+// bounded, retried attempts are what protect a create until then: each retry
+// is a new placement. A config with no replica count is still created as R1,
+// which is what the server makes of a non-durable consumer on a limits
+// stream anyway, as every caller's is.
 //
 // Each attempt gets AttemptTimeout, or an even share of what is left of ctx's
 // deadline across the attempts still to come when that is shorter, so a

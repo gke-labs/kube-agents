@@ -17,6 +17,7 @@ limitations under the License.
 package controller
 
 import (
+	"fmt"
 	"reflect"
 	"slices"
 	"strconv"
@@ -812,4 +813,65 @@ func TestADeclaredBridgeBindsThePreCreatedIntake(t *testing.T) {
 	if v, ok := value(got[1]); ok {
 		t.Errorf("a sidecar that isn't the bridge got %s=%q", a2aBridgeDurablePrecreatedEnvVar, v)
 	}
+}
+
+// TestTheBridgeIsToldTheChannelsAnIncidentMayName: the rendered bridge names
+// the CR's Slack and Google Chat home channels and the projected learned
+// Slack and Google Chat homes' files, which an incident write must name before the bridge
+// stores it (a2a/hermes-bridge/report_incident.go); with no chat armed it
+// names none, and an inherited copy of any of them is dropped.
+func TestTheBridgeIsToldTheChannelsAnIncidentMayName(t *testing.T) {
+	envOf := func(env []corev1.EnvVar) map[string]string {
+		out := map[string]string{}
+		for _, e := range env {
+			out[e.Name] = e.Value
+		}
+		return out
+	}
+	got := envOf(a2aBridgeIncidentEnv(chatAgent()))
+	want := map[string]string{
+		a2aBridgeIncidentSlackHomeEnvVar: "C0SEEDED",
+		a2aBridgeIncidentSlackFileEnvVar: agentChatHomeDir + "/" + homeChannelProjectionKey,
+		a2aBridgeIncidentGchatHomeEnvVar: "spaces/SEEDED",
+		a2aBridgeIncidentGchatFileEnvVar: agentChatHomeDir + "/" + homeChannelProjectionGchatKey,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("incident env = %v, want %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %q, want %q", k, got[k], v)
+		}
+	}
+	if env := a2aBridgeIncidentEnv(a2aTestAgent()); len(env) != 0 {
+		t.Errorf("an install with no chat names %v", env)
+	}
+	for _, name := range []string{a2aBridgeIncidentSlackHomeEnvVar, a2aBridgeIncidentGchatHomeEnvVar, a2aBridgeIncidentSlackFileEnvVar, a2aBridgeIncidentGchatFileEnvVar} {
+		if !a2aBridgeDroppedAgentEnv[name] {
+			t.Errorf("%s inherited from the agent container would reach the bridge", name)
+		}
+	}
+}
+
+// autopilotRequestsBandCheck says whether the requests pair sits in the band
+// GKE Autopilot admits unchanged (autopilotMinMemoryBytesPerVCPU to
+// autopilotMaxMemoryBytesPerVCPU per vCPU), and whether each request is at
+// or under its limit, so a no-burst clamp of the limits onto the requests
+// leaves a pod the manifest describes.
+func autopilotRequestsBandCheck(r corev1.ResourceRequirements) error {
+	cpu, mem := r.Requests.Cpu(), r.Requests.Memory()
+	if cpu.IsZero() || mem.IsZero() {
+		return fmt.Errorf("requests = %+v, want both cpu and memory set", r.Requests)
+	}
+	perVCPU := mem.Value() * 1000 / cpu.MilliValue()
+	if perVCPU < autopilotMinMemoryBytesPerVCPU || perVCPU > autopilotMaxMemoryBytesPerVCPU {
+		return fmt.Errorf("requests %s CPU and %s memory are %.2f GiB per vCPU, outside the %d to %.1f GiB per vCPU GKE Autopilot admits unchanged",
+			cpu, mem, float64(perVCPU)/float64(bytesPerGiB), autopilotMinMemoryBytesPerVCPU/bytesPerGiB, float64(autopilotMaxMemoryBytesPerVCPU)/float64(bytesPerGiB))
+	}
+	for name, req := range r.Requests {
+		if lim, ok := r.Limits[name]; ok && req.Cmp(lim) > 0 {
+			return fmt.Errorf("the %s request %s is above its limit %s", name, req.String(), lim.String())
+		}
+	}
+	return nil
 }

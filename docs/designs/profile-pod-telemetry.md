@@ -55,10 +55,11 @@ or a trace.
 A profile pod runs a model on text that a tenant can write. Four facts limit what its own
 signals are worth:
 
-- A worker opens a connection for each task. The pod's own connection still reaches the events
-  of each task of its profile, until its wide grants are removed
-  ([#3889](https://github.com/gke-labs/kube-agents/issues/3889)). So an `activity` artifact can
-  come from another task's pod of the same profile.
+- A worker opens a connection for each task, and that connection reaches the events of its own
+  task alone. The pod's own connection holds no grant on a task subject
+  ([#3889](https://github.com/gke-labs/kube-agents/issues/3889)). So, of the pods of a
+  profile, only the pod that holds a task's credential can publish an `activity` artifact of
+  that task. The artifact is still the word of that pod, which runs the model.
 - The harness and the adapter run with one user id in one container. We did not test whether the
   harness can write a line to the container's stderr. This design does not depend on a "no". The
   adapter already copies up to 200 characters of a harness stdout line that it cannot decode

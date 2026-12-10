@@ -1,13 +1,13 @@
 ---
 title: AgentSchedule CRD
-description: Custom resource that runs a prompt, or a built-in schedule's helper script, on an AgentProfile on a cron schedule, each run an Unattended task. Defined, off by default.
+description: Custom resource that runs a prompt, or a built-in schedule's helper script, on an AgentProfile on a cron schedule, each run an Unattended task. On by default.
 sidebar:
   order: 9
 ---
 
 An `AgentSchedule` runs a prompt, or a built-in schedule's helper script, on an `AgentProfile` on a cron schedule. When a slot comes due, the operator submits the run through the A2A gateway as an `Unattended` task, and the profile dispatcher runs it. It is the replacement for the Hermes cron rosters ([scheduling on profiles](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/scheduling-on-profiles.md)).
 
-**Off by default.** The operator reads schedules and submits their runs only with its `A2A_AGENT_SCHEDULES` flag set to `true`. Without it the API server stores schedules and nothing fires. The chart ships no schedules; the operator renders its built-ins.
+**On by default.** The operator reads schedules and submits their runs unless its `A2A_AGENT_SCHEDULES` flag is `false`, which the chart's `operator.agentSchedules.enabled: false` sets. With it off, the API server stores schedules and nothing fires. The chart ships no schedules; the operator renders its built-ins.
 
 ```yaml
 apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -34,14 +34,19 @@ spec:
 - User schedules don't fire yet: an admitted one reads `Accepted=False` (`UserSchedulesDeferred`) until a later change lets the operator submit them.
 - The name is a dot-free DNS-1123 label of at most 63 characters, because each run's trigger is `schedule/<name>`. A schedule with any other name reads `Accepted=False` (`InvalidName`).
 - Each run either asks `prompt`, or runs `script` with no model turn; a schedule sets exactly one of them. `script` names one of the profile's [`spec.scripts`](/kube-agents/operator/agentprofile-crd/), by name, never a path. Only a built-in schedule may name a script: any other schedule that does reads `Accepted=False` (`InvalidSchedule`) and never fires. A script the profile's `spec.scripts` doesn't list reads `Accepted=False` (`ProfileScriptUnknown`), and the schedule is accepted once the profile lists it, with no edit to the schedule. A script schedule takes no `skills` or `maxTurns`; the API server refuses one that sets either.
+
+  A prompt schedule on a profile that sets [`scriptsOnly`](/kube-agents/operator/agentprofile-crd/) reads `Accepted=False` (`ProfileScriptsOnly`) and never fires. A user schedule always asks a prompt, so it can't run on such a profile.
+
 - `schedule` is a standard 5-field cron expression, read in UTC, as a Kubernetes `CronJob` reads it. It takes no time zone prefix.
-- `profileRef` names an `AgentProfile` in the same namespace. A built-in schedule's profile must list `unattended` in `allowedTiers`; a user schedule's profile only has to exist. A schedule whose profile is missing, or a built-in whose profile doesn't allow `unattended`, reads `Accepted=False` and never fires.
+- `profileRef` names an `AgentProfile` in the same namespace. A built-in schedule's profile must list `unattended` in `allowedTiers`; a user schedule's profile must exist and not set `scriptsOnly`. A schedule whose profile is missing, a built-in whose profile doesn't allow `unattended`, or a user schedule on a scriptsOnly profile reads `Accepted=False` and never fires.
 - `concurrencyPolicy` is `Forbid`, the only value: a slot that comes due while the last run is still going is skipped and counted in `status.skipCounts.alreadyRunning`.
-- The operator renders the built-in schedules while schedules are on. One ships: `compliance-audit-canary`, a shadow run of the compliance audit that keeps its report in the report store and posts nothing, rendered only while the chart's `profiles.fleetAudit` is enabled (off by default). A built-in's name is reserved while it renders. A built-in's name is reserved: a schedule you create under one is deleted and replaced by the built-in. Pause a built-in through the PlatformAgent's `spec.schedules.overrides`, keyed on the schedule's name, or pause every built-in but a run-now-only one with `spec.schedules.suspendAll`. While `suspendAll` is set, the operator puts back a `spec.suspend` you clear on the schedule itself; use an override with `suspend: false` to run one.
+- The operator renders the built-in schedules while schedules are on. Two ship: `compliance-audit-canary` and `fleet-consistency-drift-canary`, shadow runs of the compliance and fleet drift audits that keep their reports in the report store and post nothing, rendered only while the chart's `profiles.fleetAudit` is enabled (off by default). A built-in's name is reserved while it renders. A built-in's name is reserved: a schedule you create under one is deleted and replaced by the built-in. Pause a built-in through the PlatformAgent's `spec.schedules.overrides`, keyed on the schedule's name, or pause every built-in but a run-now-only one with `spec.schedules.suspendAll`. While `suspendAll` is set, the operator puts back a `spec.suspend` you clear on the schedule itself; use an override with `suspend: false` to run one.
 - `parameters` (at most 16) go to each run as task parameters. A built-in schedule's report stream is its own name, carried on its trigger, never a parameter.
 - `delivery.jobKey` groups a schedule's posts into one thread per UTC day. It's a DNS-1123 label, defaulting to the schedule's name.
 - `startingDeadlineSeconds` (default 900) is how late a slot may still start. After an outage, one late slot runs if it is still inside the deadline, and the rest are counted once in `status.skipCounts.missedWindow`.
-- `activeDeadlineSeconds` bounds a run, defaulting to the profile's `lifecycle.activeDeadlineSeconds`, the ceiling its Job runs under. A run that reports no end within it plus five minutes is recorded `Lost`, and the schedule moves on.
+- A run is bounded by its profile's `lifecycle.activeDeadlineSeconds`, capped by the install's `maxTaskDeadlineSeconds` and counted from when the run starts. A run that reports no end within the profile's queue timeout, five minutes for its Job to start, that deadline and five minutes more is recorded `Lost`, and the schedule moves on. The schedule's own `activeDeadlineSeconds` isn't applied to the run yet; a value that differs from what the run gets is noted on the `Accepted` condition. Bound a helper script with the profile's `spec.scripts[].timeoutSeconds`.
+- The run keeps the queue timeout and deadline it had when it was accepted, in `status.activeTaskDeadlineSeconds`. A profile edit during the run doesn't change them, except that a deadline raised while the run may still be queued is taken up.
+- `maxTurns` caps how many model calls each turn of the run may make, below the profile's turn budget (`spec.harness.maxTurns`, else the worker's default of 20). Each turn gets the lower of the two, so a schedule can lower the profile's cap but not raise it. A value above it is noted on the `Accepted` condition. A turn that resumes the run, such as the answer after a delegation, counts again from zero, as it does under the profile's budget. A task the run delegates to keeps its own profile's cap.
 - `suspend: true` skips every slot. A slot that passes while suspended is counted, not run later. A `run-now` still runs: it is an explicit request.
 - Editing the spec (a new `schedule`, say) moves the next slot to the new schedule's next one from now.
 

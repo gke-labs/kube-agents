@@ -22,10 +22,9 @@ type harnessSpec struct {
 // workeradapter.Driver's.
 type harnessBuilder interface {
 	command(harnessSpec) []string
-	// env adds the harness's model-auth and switch defaults to base, the pod
-	// environment minus the bus credential; has reports whether the pod set
-	// a variable.
-	env(base []string, has func(string) bool) []string
+	// env is the harness's environment from base, the pod environment minus
+	// the bus credential.
+	env(base []string) []string
 	// userSettings is the settings file the harness reads for its user
 	// source, or "".
 	userSettings(getenv func(string) string) string

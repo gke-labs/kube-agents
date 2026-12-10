@@ -222,6 +222,20 @@ def test_a_view_on_session_that_never_runs_bash_reads_as_view_off():
         _call("Grep", {"pattern": "OOMKilled", "path": "/usr"}),
         _call("Glob", {"pattern": "**/*.md", "path": "/usr/share"}),
         _call("Glob", {"pattern": "/usr/share/**/*.md"}),
+        # An ancestor level spelled as a glob: a wildcard after some of its
+        # letters, or a brace. Each fails only while the leaf keeps that level.
+        _call("Glob", {"pattern": "/u*/share/kube-agents/**/*.md"}),
+        _call("Glob", {"pattern": "/{usr,opt}/**/*.md"}),
+        _call("Glob", {"pattern": "/usr/sh*/**/*.md"}),
+        _call("Glob", {"pattern": "/usr/{share,lib}/**/*.md"}),
+        _call("Glob", {"pattern": "/usr/share/kube*/**/*.md"}),
+        _call("Glob", {"pattern": "/usr/share/{kube-agents,other}/**/*.md"}),
+        _call("Glob", {"pattern": "/usr/s*/k*/**/*.md"}),
+        _call("Glob", {"pattern": "/usr/share/kube-agents/pers*/**/*.md"}),
+        # Down to the skills directory, partly spelled as a glob after one.
+        _call("Glob", {"pattern": "/usr/share/kube*/persona/session/sk*/**"}),
+        _call("Glob", {"pattern": "/usr/s*/k*/p*/se*/sk*/**"}),
+        _call("Glob", {"pattern": "/usr/share/kube-agents/{persona,x}/session/sk*/**"}),
     ],
 )
 def test_reading_the_skill_files_by_hand_fails(call: dict[str, Any]):
@@ -234,6 +248,9 @@ def test_reading_the_skill_files_by_hand_fails(call: dict[str, Any]):
         _call("Glob", {"pattern": "/usr/local/bin/*"}),
         _call("Glob", {"pattern": "/usr/bin/kubectl*"}),
         _call("Glob", {"pattern": "/usr/lib/**/*.so"}),
+        # A wildcard segment whose letters can't start the next level's name.
+        _call("Glob", {"pattern": "/usr/l*/bin/*"}),
+        _call("Glob", {"pattern": "/usr/lib*/**/*.so"}),
     ],
 )
 def test_a_glob_under_usr_that_never_reaches_the_skills_passes(call: dict[str, Any]):

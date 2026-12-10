@@ -49,6 +49,9 @@ const (
 	abbreviationTail = 16
 	// codeHold wraps a held code span's index (CODE_PLACEHOLDER's NULs).
 	codeHold = "\x00"
+	// refusedStepLead opens the line that says a step too long for a button
+	// or holding a bracket (chat_message.REFUSED_STEP_LEAD).
+	refusedStepLead = "Next step: "
 )
 
 // FromAnswer is the answer's chat message, or false when it posts as text
@@ -65,7 +68,8 @@ func ResultPart(answer string) (lib.Part, bool) { return resultChatPart(answer) 
 func VisibleText(answer string) string { return visibleText(answer) }
 
 // HeldStepTail splits a piece of streamed prose before a last line that
-// may still become a step line once the next piece arrives (heldStepTail).
+// may still become a step line once the next piece arrives, with any step
+// lines directly above it, up to a bounded tail (heldStepTail).
 func HeldStepTail(text string) (head, tail string) { return heldStepTail(text) }
 
 // VisibleOr is the answer as shown, or a fallback when nothing is left
@@ -97,9 +101,14 @@ func pyStrip(s string) string { return strings.TrimFunc(s, isPySpace) }
 // cap. An answer is laid out without any step-shaped line at its end
 // (visibleText), and the step it declares (nextStep) is its one choice,
 // unless it offers options, which win, or the gateway would act on the step
-// as a command, which makes it no choice.
+// as a command, which makes it no choice. A step that can be no button for
+// its length or a bracket (refusedStep) is said in words at the end of the
+// rest instead, so the offer is not lost with its line; a command word is
+// not, since saying it would invite the typed command its button was
+// refused to prevent.
 func answerChat(answer string) (chatmsg.Message, bool) {
 	_, step := nextStep(answer)
+	refused := refusedStep(answer)
 	answer = visibleText(answer)
 	headline, body := splitAnswer(answer)
 	if headline == "" {
@@ -118,6 +127,9 @@ func answerChat(answer string) (chatmsg.Message, bool) {
 	step = strings.Join(strings.Fields(chatmsg.ButtonText(step)), " ")
 	if step != "" && !chattext.IsCommand(step) {
 		msg.Choices = []chatmsg.Choice{{Text: step, Next: true}}
+	}
+	if refused = strings.Join(strings.Fields(chatmsg.ButtonText(refused)), " "); refused != "" && !chattext.IsCommand(refused) {
+		rest = pyStrip(rest + "\n\n" + refusedStepLead + refused)
 	}
 	switch n := runeLen(rest); {
 	case n > chatFoldTextMax:

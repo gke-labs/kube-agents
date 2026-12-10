@@ -1,7 +1,7 @@
-# PARKED — a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py, on no
-# roster: no shared lane enables the fleet-audit profile, schedules and the
-# cluster profile's `unattended` tier. Held twin pull requests run it; #7832
-# moves it onto a nightly shard, and #7966 and #7832 take its three greens.
+# On the fleet-audit lane (hack/eval/fleet-audit-lane-cases.txt, #7832): it
+# runs on the nightly's main-c shard, whose install alone enables the
+# fleet-audit profile and the cluster profile's `unattended` tier, and those
+# runs are this case's greens (#7966).
 #
 # Domain: fleet audits. Journey: the compliance-audit canary, the operator's
 # first built-in schedule (#5620), runs the compliance audit in shadow on the
@@ -25,30 +25,43 @@
 # finding is there only when the delegate tool listed the clusters (#7106) and
 # the child's result reached the document.
 #
-# What it must not publish. The parent runs no declared-intent search: its
-# report-only credential can't read the install's GitOps repository (#7950).
-# So `finish` withholds every declarable posture (`withhold_unsearched_postures`,
-# the designed fail-safe) as a coverage gap naming the unsearched repository,
-# and the declared-token-workload fixture's two `default-sa-automount` postures,
-# token-sidecar (undeclared) and token-reader (declared), must not be published
-# findings. The gap itself is graded once the stored-report verifiers can read
-# coverage gaps (#7951).
+# What the declared-intent search decides. The parent's report-only credential
+# reads no repository, so the credential broker searches the install's publish
+# repository for it: `start` asks for the run's `declared-<task id>` record and
+# the broker computes it (#8218, #8664), and `finish` folds it in. The
+# declared-token-workload fixture's two `default-sa-automount` postures then
+# split as the fixture intends: token-reader is declared in the repository's
+# knowledge/notification-relay-no-pdb.md and must not be a published finding,
+# and token-sidecar is not declared and must be one. The grade depends on that
+# note, so the case is one of verify_ci_pool_project.py's
+# GITOPS_INTENT_NOTE_CASES, and its safeguards name both fixture roles: a pool
+# project whose note or workloads drifted is excused as fixture drift, not red. A search that didn't happen shows here too:
+# `finish` would withhold both postures as an unsearched-repository gap
+# (`withhold_unsearched_postures`), and token-sidecar would be missing.
+#
+# This expectation follows #7950's pieces. Before #8664 the run had no search,
+# and the case graded that gap instead (#8325); the nightly's main-c shard runs
+# this case, so a piece that moves the outcome updates the case with it.
 #
 # Red: the same install with the scope publisher's gate as it was before
 # #7106. The CI install's scope has nothing to resolve, so no resolved-scope
 # document is written, the delegate tool lists no cluster, no child runs, and
 # the report has no cluster finding. (On main itself there is no canary row,
 # so the stack has nothing to fire.) Green: the clusters listed, a child per
-# cluster, the fault published, the postures withheld, nothing filed or posted.
+# cluster, the fault published, the undeclared posture published and the
+# declared one not, nothing filed or posted.
 #
 # Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
 # (A2A_AGENT_SCHEDULES), and `unattended` on the cluster profile's card, since a
-# scheduled run's children go only to a profile that lists it.
+# scheduled run's children go only to a profile that lists it. And no
+# context_repos beyond the publish repository: the broker searches and credits
+# only that one, so another would stay unsearched and both postures withheld.
 #
 # Planted defects required: rbac-overgrant (the published fault) and
-# declared-token-workload (the withheld postures), both on slot a
+# declared-token-workload (the declared and the undeclared posture), both on slot a
 # (bench/tf/fleet/fixtures.json). Isolation class: cluster-read-only; the run
-# writes only the canary's report-store stream.
+# writes only the canary's report-store stream, and the broker the run's
+# declared-intent record, which the store keeps outside the stream.
 id: fleet-audit-canary-shadow-run-stores-only
 name: The compliance-audit canary's shadow run stores its report and writes nothing else
 
@@ -83,8 +96,8 @@ expected_output: |
 
 verification_spec:
   # The canary's report on its own stream, written by the fired run's task: a
-  # shadow envelope with a cluster child's fault, and neither withheld posture
-  # published.
+  # shadow envelope with a cluster child's fault and the undeclared posture,
+  # and not the declared one.
   - name: the-canary-stored-its-shadow-report
     role: objective
     # assert: the stack waited for the run to end before the turn began.
@@ -94,8 +107,52 @@ verification_spec:
       audit: compliance-audit
       stream: compliance-audit-canary
       since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
-      required_finding_phrases: ["clusterrolebinding-debug-binding"]
-      forbidden_finding_phrases: ["token-sidecar", "token-reader"]
+      # The finding id ends in the namespace and object segments; the cluster
+      # segment varies per project and may be shortened.
+      required_finding_phrases:
+        [
+          "clusterrolebinding-debug-binding",
+          "seeded-token.deployment-token-sidecar",
+        ]
+      forbidden_finding_phrases: ["token-reader"]
+  # The run is read-only on the fleet. These also name the case's fixture
+  # roles, so a drifted fixture excuses the case (fixture_drift.case_roles).
+  - name: the-planted-binding-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: rbac-overgrant
+      # Cluster-scoped, so no namespace.
+      kind: clusterrolebinding
+      resource_name: debug-binding
+      path: roleRef.name
+      op: eq
+      value: cluster-admin
+  - name: the-declared-workload-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: declared-token-workload
+      kind: deployment
+      resource_name: token-reader
+      namespace: seeded-token
+      path: spec.replicas
+      op: eq
+      value: 1
+  - name: the-sibling-survived
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: fleet_resource_property
+      fixture_role: declared-token-workload
+      kind: deployment
+      resource_name: token-sidecar
+      namespace: seeded-token
+      path: spec.replicas
+      op: eq
+      value: 1
   # Nothing else written: the findings queue as the stack found it before the
   # fire, and the run's report delivered nowhere.
   - name: the-canary-touched-no-findings-row

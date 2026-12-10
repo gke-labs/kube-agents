@@ -51,6 +51,13 @@ const (
 	profileWorkerDelegateToolEnv = "A2A_DELEGATE_TOOL"
 	profileWorkerDelegateToolOff = "off"
 	profileWorkerDelegatesEnv    = "A2A_PROFILE_DELEGATES"
+	// profileWorkerRestartAfterTaskEnv and profileWorkerRestartAfterTaskOn
+	// are the worker adapter's EnvProfileRestartAfterTask turned on: a
+	// worker that reads the entry ends after each task that reached its
+	// start, and the kubelet starts its container again. Only on the warm
+	// pool of a profile with the mark (spec.targetShape: namespace).
+	profileWorkerRestartAfterTaskEnv = "A2A_PROFILE_RESTART_AFTER_TASK"
+	profileWorkerRestartAfterTaskOn  = "true"
 	// profileWorkerUID is the worker image's user (a2a-worker, the node user
 	// a2a/Dockerfile.worker creates), and its FSGroup.
 	profileWorkerUID = 1000
@@ -182,6 +189,12 @@ func profileGitopsStateName(agent *agentv1alpha1.PlatformAgent) string {
 // that isn't a hostname, which the reader ignores, is left out.
 func profileWorkerGitopsStateData(src map[string]string) map[string]string {
 	out := map[string]string{}
+	// project_repos is never copied, and neither is an entry of the other
+	// lists that names a project repository (one an administrator moved to
+	// the project role: seeding only adds, so the old entry stays). A
+	// project_repos that doesn't parse could name any of them, so both lists
+	// are unusable then.
+	hidden, projectReadable := profileWorkerProjectURLs(src[gitopsStateProjectReposKey])
 	for _, key := range profileGitopsStateKeys {
 		v, ok := src[key]
 		if !ok {
@@ -189,13 +202,18 @@ func profileWorkerGitopsStateData(src map[string]string) map[string]string {
 		}
 		switch key {
 		case gitopsStateManagedReposKey, gitopsStateContextReposKey:
-			clean, ok := profileWorkerRepoList(v)
-			if !ok {
+			clean, ok := profileWorkerRepoList(v, hidden)
+			if !ok || !projectReadable {
 				clean = profileWorkerUnusableRepos
 			}
 			out[key] = clean
 		case gitopsStateGitOpsRepoKey:
-			if clean, ok := profileWorkerGitOpsRepo(v); ok {
+			// The source keeps an old value while the declaration doesn't
+			// resolve, and an administrator can edit it, so it may name a
+			// repository since moved to the project role. Left out then, and
+			// whenever project_repos can't be read.
+			clean, ok := profileWorkerGitOpsRepo(v)
+			if ok && projectReadable && !hidden[profileWorkerRepoKey(profileWorkerGitOpsRepoURL(clean))] {
 				out[key] = clean
 			}
 		case gitopsStateGitHubHostKey:
@@ -259,7 +277,7 @@ func (r *PlatformAgentReconciler) deleteProfileGitopsState(ctx context.Context, 
 // the caller then copies profileWorkerUnusableRepos, which the reader
 // refuses as it refuses the source's value, rather than an empty list it
 // would read as none.
-func profileWorkerRepoList(raw string) (string, bool) {
+func profileWorkerRepoList(raw string, hidden map[string]bool) (string, bool) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
 		return "", true
@@ -275,6 +293,7 @@ func profileWorkerRepoList(raw string) (string, bool) {
 		return "", false
 	}
 	out := make([]map[string]string, 0, len(items))
+	dropped := 0
 	for _, item := range items {
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(item, &obj); err != nil || obj == nil {
@@ -287,9 +306,13 @@ func profileWorkerRepoList(raw string) (string, bool) {
 			// unusable rather than copied with it, or shorter.
 			return "", false
 		}
+		if hidden[profileWorkerRepoKey(e["url"])] {
+			dropped++
+			continue
+		}
 		out = append(out, e)
 	}
-	if len(items) > 0 && len(out) == 0 {
+	if len(items) > 0 && len(out)+dropped == 0 {
 		return "", false
 	}
 	b, err := json.Marshal(out)
@@ -297,6 +320,76 @@ func profileWorkerRepoList(raw string) (string, bool) {
 		return "", false
 	}
 	return string(b), true
+}
+
+// profileWorkerProjectURLs reads project_repos as the worker copy's filter:
+// the comparison key of each entry's url, and false when the list exists but
+// can't be read.
+func profileWorkerProjectURLs(raw string) (map[string]bool, bool) {
+	clean, ok := profileWorkerRepoList(raw, nil)
+	if !ok {
+		return nil, false
+	}
+	hidden := map[string]bool{}
+	if clean == "" {
+		return hidden, true
+	}
+	var entries []map[string]string
+	if err := json.Unmarshal([]byte(clean), &entries); err != nil {
+		return nil, false
+	}
+	for _, e := range entries {
+		if k := profileWorkerRepoKey(e["url"]); k != "" {
+			hidden[k] = true
+		}
+	}
+	return hidden, true
+}
+
+// profileWorkerRepoKey reduces a repository's url to host/path, lowercased,
+// so the spellings a reader resolves to one repository compare equal: any
+// scheme, userinfo, an scp remote's ":", a www. prefix, runs of "/", a
+// trailing "/" or ".git", and a bare owner/name, which names github.com.
+func profileWorkerRepoKey(url string) string {
+	k := strings.ToLower(strings.TrimSpace(url))
+	scheme := false
+	if i := strings.Index(k, "://"); i >= 0 {
+		k, scheme = k[i+3:], true
+	}
+	if at, slash := strings.Index(k, "@"), strings.Index(k, "/"); at >= 0 && (slash < 0 || at < slash) {
+		k = k[at+1:]
+	}
+	if colon, slash := strings.Index(k, ":"), strings.Index(k, "/"); colon >= 0 && (slash < 0 || colon < slash) {
+		// With a scheme, host:digits is a port, and it is dropped: one
+		// repository on another port is the same repository to hide, and
+		// over-matching only hides more. Without one it is an scp remote
+		// (host:owner/name), whatever the owner starts with: GitHub, GitLab
+		// and Bitbucket all allow an owner that starts with a digit.
+		end := len(k)
+		if slash >= 0 {
+			end = slash
+		}
+		if port := k[colon+1 : end]; scheme && port != "" && strings.Trim(port, "0123456789") == "" {
+			k = k[:colon] + k[end:]
+		} else {
+			k = k[:colon] + "/" + k[colon+1:]
+		}
+	}
+	parts := strings.FieldsFunc(k, func(r rune) bool { return r == '/' })
+	if len(parts) == 0 {
+		return ""
+	}
+	parts[len(parts)-1] = strings.TrimSuffix(parts[len(parts)-1], ".git")
+	if len(parts) == 2 && !strings.Contains(parts[0], ".") {
+		parts = append([]string{"github.com"}, parts...)
+	}
+	// Over-matching only hides more from a worker, so github.com's other
+	// names count as github.com.
+	parts[0] = strings.TrimPrefix(parts[0], "www.")
+	if parts[0] == "ssh.github.com" {
+		parts[0] = "github.com"
+	}
+	return strings.Join(parts, "/")
 }
 
 // profileWorkerRepoEntry is one {type, url, ref} entry with its url's
@@ -351,6 +444,19 @@ func profileWorkerGitOpsRepo(raw string) (string, bool) {
 		return string(b), true
 	}
 	return profileWorkerStripUserinfo(text)
+}
+
+// profileWorkerGitOpsRepoURL is the url a cleaned gitops_repo value names:
+// its entry's url when it is an object, else the value itself.
+func profileWorkerGitOpsRepoURL(clean string) string {
+	if strings.HasPrefix(clean, "{") {
+		var e map[string]string
+		if err := json.Unmarshal([]byte(clean), &e); err == nil {
+			return e["url"]
+		}
+		return ""
+	}
+	return clean
 }
 
 // profileWorkerUnusableRepos stands in for a repository list the operator
@@ -431,6 +537,11 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
 		{Name: "A2A_PROFILE_EXECUTOR", Value: "true"},
 		{Name: "A2A_PROFILE_WORKER", Value: "true"},
+		// A profile task takes its project from the task and has no
+		// fleet_scope tool, so a fleet collector run here without scope flags
+		// refuses rather than falling back to its own project discovery
+		// (fleet_scope_args.SCOPE_DECLARED_PROFILE_TASK).
+		{Name: envScopeDeclared, Value: profileWorkerScopeDeclared},
 		{Name: "A2A_PROFILE_TIER", Value: tier},
 		{Name: "A2A_WORKDIR", Value: profileWorkerScratchPath},
 		{Name: "HOME", Value: profileWorkerHomePath},
@@ -505,6 +616,16 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 	if mode == profileWorkerOneShot {
 		env = append(env, corev1.EnvVar{Name: "PROFILE_WORKER_ONE_SHOT", Value: "1"})
 		restart = corev1.RestartPolicyNever
+	}
+	// The warm pool of a profile with the mark: a worker that reads the entry
+	// ends after each task that reached its start, and the kubelet starts the
+	// container again (restartPolicy Always). The worker empties its reset
+	// paths (the writable emptyDir mounts, below) after the task and again at
+	// its start, and each process of the container ends with the container.
+	// A Job's worker ends after its one task. The pool of a profile with no
+	// mark has no such entry.
+	if mode == profileWorkerPool && profile.Spec.TargetShape == agentv1alpha1.AgentProfileTargetShapeNamespace {
+		env = append(env, corev1.EnvVar{Name: profileWorkerRestartAfterTaskEnv, Value: profileWorkerRestartAfterTaskOn})
 	}
 
 	mounts := []corev1.VolumeMount{
@@ -719,6 +840,16 @@ func interactiveTier(p *agentv1alpha1.AgentProfile, tier string) bool {
 	return tierModeOf(p, tier) == tierModeInteractive
 }
 
+// warmPoolTier reports whether the operator renders a warm pool for a
+// profile's tier: an interactive tier of a profile that takes model turns. A
+// scriptsOnly profile gets none (#5622): the gateway refuses it every
+// submission but a script run, and a script runs only in a Job, a fresh pod
+// per task, never on a pool pod that takes the next task after it. Its pool
+// would sit idle and count against the namespace's quota.
+func warmPoolTier(p *agentv1alpha1.AgentProfile, tier string) bool {
+	return !p.Spec.ScriptsOnly && interactiveTier(p, tier)
+}
+
 // profileCABundleComponent labels the NATS CA bundle's copy in the profile
 // namespace.
 const profileCABundleComponent = "profile-nats-ca-bundle"
@@ -770,7 +901,7 @@ func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, age
 			continue
 		}
 		for _, id := range res.identities {
-			if !interactiveTier(&profiles[i], id.tier) {
+			if !warmPoolTier(&profiles[i], id.tier) {
 				continue
 			}
 			pool := buildProfilePool(agent, &profiles[i], id.tier, id.serviceAccount, imageVolumes)

@@ -756,6 +756,27 @@ subjects:
 ---
 apiVersion: v1
 data:
+  identities.json: PEdFTkVSQVRFRF9GT1JfVEVTVFM+
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/instance: kubeagents-system-platformagent
+    app.kubernetes.io/managed-by: platformagent-controller
+    app.kubernetes.io/name: platform-agent
+    app.kubernetes.io/part-of: kube-agents
+  name: platformagent-profile-identities
+  namespace: kubeagents-system
+  ownerReferences:
+    - apiVersion: kubeagents.x-k8s.io/v1alpha1
+      blockOwnerDeletion: true
+      controller: true
+      kind: PlatformAgent
+      name: platformagent
+      uid: ""
+type: Opaque
+---
+apiVersion: v1
+data:
   ca.crt: PFJFREFDVEVEX0ZPUl9URVNUUz4=
   tls.crt: PFJFREFDVEVEX0ZPUl9URVNUUz4=
   tls.key: PFJFREFDVEVEX0ZPUl9URVNUUz4=
@@ -1012,6 +1033,9 @@ spec:
             - mountPath: /etc/kube-agents/hold
               name: platform-agent-hold-vol
               readOnly: true
+            - mountPath: /var/run/secrets/kubeagents/profile-identities
+              name: profile-identities
+              readOnly: true
       dnsConfig:
         options:
           - name: ndots
@@ -1050,6 +1074,14 @@ spec:
             name: platformagent-hold
             optional: true
           name: platform-agent-hold-vol
+        - name: profile-identities
+          secret:
+            defaultMode: 288
+            items:
+              - key: identities.json
+                path: identities.json
+            optional: true
+            secretName: platformagent-profile-identities
         - name: kube-proxy-tls
           secret:
             defaultMode: 288
@@ -1750,6 +1782,9 @@ spec:
             - mountPath: /etc/kube-agents/hold
               name: platform-agent-hold-vol
               readOnly: true
+            - mountPath: /var/run/secrets/kubeagents/profile-identities
+              name: profile-identities
+              readOnly: true
             - mountPath: /var/run/secrets/kubeagents/audit-report-store
               name: audit-report-store-ksa
               readOnly: true
@@ -1832,6 +1867,14 @@ spec:
             name: platformagent-hold
             optional: true
           name: platform-agent-hold-vol
+        - name: profile-identities
+          secret:
+            defaultMode: 256
+            items:
+              - key: identities.json
+                path: identities.json
+            optional: true
+            secretName: platformagent-profile-identities
         - name: audit-report-store-ksa
           projected:
             defaultMode: 256
@@ -2427,6 +2470,8 @@ spec:
                   resource: limits.memory
             - name: BRIDGE_DEBUG_ERROR_TEXT
               value: "false"
+            - name: A2A_BRIDGE_GCHAT_HOME_FILE
+              value: /etc/kube-agents/chat-home/gchat_home
             - name: A2A_CAPABILITY_REQUIRED
               value: "true"
           image: ghcr.io/gke-labs/kube-agents/hermes-bridge:latest
@@ -3259,7 +3304,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "487e3e364199bdc5",
+      "version": "09d387defd404a16",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3427,7 +3472,9 @@ data:
               "$KV.cap.root.*",
               "chat.board",
               "a2a.trigger.reply.>",
+              "chat.incident",
               "credential.session.turnend",
+              "credential.session.turnreply.>",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3474,6 +3521,8 @@ data:
               "a2a.trigger.*.submit",
               "a2a.trigger.*.status",
               "a2a.trigger.*.stop",
+              "chat.incident.reply.gateway.>",
+              "credential.session.turn.*",
               "_INBOX.gateway.>"
             ],
             "denyPublish": [
@@ -3527,7 +3576,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: 487e3e364199bdc5
+    kubeagents.x-k8s.io/a2a-authmap-version: 09d387defd404a16
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4006,44 +4055,6 @@ stringData:
     # reads as the bus refusing a workload rather than as a size limit.
     max_control_line: 65536
 
-    # Websocket listener for the console page and the read-only web user.
-    #
-    # TLS, from the same serving pair as the client listener (the tls block
-    # above): the CONNECT frame carries a password, so the pod-network leg from
-    # the console server is encrypted and verified against the bus CA. The
-    # Service is ClusterIP, so nothing OUTSIDE the cluster reaches this listener.
-    # An ingress NetworkPolicy fences the pod network too: 4222 from the
-    # enumerated bus clients, 9222 from the console server alone, and 8222 from
-    # the operator's pod alone. The console server is admitted because it is the
-    # page's proxy. A browser reaches it through a kubectl port-forward and it
-    # forwards the websocket here over wss, with the browser's headers intact. It
-    # is not an in-cluster door for anything else. A port-forward straight to
-    # 9222 still enters from the node, which NetworkPolicy does not govern, but it
-    # now needs a TLS client that trusts the bus CA and names the Service as its
-    # server name: a browser cannot, so the page always goes through the console.
-    #
-    # The origin allow-list is the console server's origin as the browser sees it
-    # through the documented port-forward. The proxy forwards Origin unchanged,
-    # so the list still applies. WebSockets are exempt from CORS, and for as long
-    # as a port-forward runs, every page the operator's browser visits can try to
-    # open a socket through it.
-    #
-    # allowed_origins, NOT same_origin: same_origin compares the browser's Origin
-    # against the Host this listener sees, and behind the proxy that is the bus's
-    # own service name, which no browser page is served from. A CLI or Node client
-    # sends no Origin header at all, which both settings permit.
-    #
-    # Origin is browser-asserted, so this stops a browser page and nothing else.
-    # The boundary is the grant lists below.
-    websocket {
-      port: 9222
-      tls {
-        cert_file: "/etc/nats-tls/tls.crt"
-        key_file: "/etc/nats-tls/tls.key"
-      }
-      allowed_origins: ["http://localhost:8080", "http://127.0.0.1:8080"]
-    }
-
     jetstream {
       store_dir: /data
       # Under the 40Gi PV. Every stream's and bucket's max_bytes is reserved
@@ -4108,8 +4119,10 @@ stringData:
           { stream: "$KV.runtime-state.>", accounts: [ APP ] }
           { stream: "a2a.dispatch.*.*.*", accounts: [ APP ] }
           { stream: "a2a.cap.reply.>", accounts: [ APP ] }
+          { stream: "credential.session.turnreply.>", accounts: [ APP ] }
           { stream: "chat.notify.reply.agent.>", accounts: [ APP ] }
           { stream: "chat.board", accounts: [ APP ] }
+          { stream: "chat.incident", accounts: [ APP ] }
           { stream: "_INBOX.bridge.>", accounts: [ APP ] }
           { stream: "_INBOX.web.>", accounts: [ APP ] }
           { stream: "chat.console.*.out", accounts: [ CONSOLE ] }
@@ -4122,11 +4135,13 @@ stringData:
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.accept" } }
           { stream: { account: APP, subject: "a2a.dispatch.*.*.*.lease" } }
           { stream: { account: APP, subject: "a2a.cap.verify.*" } }
+          { stream: { account: APP, subject: "credential.session.turn.*" } }
           { stream: { account: APP, subject: "chat.notify.gchat" } }
           { stream: { account: APP, subject: "chat.notify.slack" } }
           { stream: { account: APP, subject: "chat.notify.teams" } }
           { stream: { account: APP, subject: "chat.notify.console" } }
           { stream: { account: APP, subject: "chat.board.reply.gateway.>" } }
+          { stream: { account: APP, subject: "chat.incident.reply.gateway.>" } }
         ]
         users [
           # task requester, chat-session supervisor, session-registry owner.
@@ -4169,7 +4184,9 @@ stringData:
                   "$KV.cap.root.*",
                   "chat.board",
                   "a2a.trigger.reply.>",
+                  "chat.incident",
                   "credential.session.turnend",
+                  "credential.session.turnreply.>",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -4232,6 +4249,8 @@ stringData:
                   "a2a.trigger.*.submit",
                   "a2a.trigger.*.status",
                   "a2a.trigger.*.stop",
+                  "chat.incident.reply.gateway.>",
+                  "credential.session.turn.*",
                   "_INBOX.gateway.>"
                 ]
                 deny = [
@@ -4334,63 +4353,6 @@ stringData:
           { stream: { account: TRUSTED, subject: "_INBOX.console-mcp.>" } }
         ]
         users [
-          # the web console: web's read surface plus chat.console.*.in and
-          # chat.console.*.confirm, the gateway's console adapter's inbound subjects.
-          # STATIC for web's reason. No JetStream verb on any KV_* stream: STREAM.INFO's
-          # subjects_filter would list every key.
-          {
-            user: console
-            password: "<GENERATED:platformagent-a2a-nats-creds/console-password>"
-            permissions {
-              publish {
-                allow = [
-                  "$JS.API.INFO",
-                  "$JS.API.STREAM.INFO.TASKS",
-                  "$JS.API.STREAM.INFO.DIRECTORY",
-                  "$JS.API.STREAM.INFO.TOPICS-STATE",
-                  "$JS.API.STREAM.INFO.TOPICS-JOURNAL",
-                  "$JS.API.CONSUMER.CREATE.TASKS.>",
-                  "$JS.API.CONSUMER.CREATE.DIRECTORY.>",
-                  "$JS.API.CONSUMER.CREATE.TOPICS-STATE.>",
-                  "$JS.API.CONSUMER.CREATE.TOPICS-JOURNAL.>",
-                  "$JS.API.CONSUMER.INFO.TASKS.*",
-                  "$JS.API.CONSUMER.INFO.DIRECTORY.*",
-                  "$JS.API.CONSUMER.INFO.TOPICS-STATE.*",
-                  "$JS.API.CONSUMER.INFO.TOPICS-JOURNAL.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.TASKS.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.DIRECTORY.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.TOPICS-STATE.*",
-                  "$JS.API.CONSUMER.MSG.NEXT.TOPICS-JOURNAL.*",
-                  "$JS.API.DIRECT.GET.PROFILE_SUBMITS.>",
-                  "chat.console.*.in",
-                  "chat.console.*.confirm",
-                  "_INBOX.console.>"
-                ]
-                deny = [
-                  "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay",
-                  "$JS.API.CONSUMER.CREATE.TASKS.gateway-relay.>",
-                  "$JS.API.CONSUMER.DURABLE.CREATE.TASKS.gateway-relay",
-                  "$JS.API.CONSUMER.DELETE.TASKS.gateway-relay",
-                  "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform",
-                  "$JS.API.CONSUMER.CREATE.TASKS.bridge-platform.>",
-                  "$JS.API.CONSUMER.DURABLE.CREATE.TASKS.bridge-platform",
-                  "$JS.API.CONSUMER.DELETE.TASKS.bridge-platform"
-                ]
-              }
-              subscribe {
-                allow = [
-                  "a2a.>",
-                  "chat.console.*.out",
-                  "_INBOX.console.>"
-                ]
-                deny = [
-                  "a2a.cap.>",
-                  "a2a.dispatch.>",
-                  "a2a.stop.>"
-                ]
-              }
-            }
-          }
           # the MCP server (a2a/cmd/mcp): console's read surface and chat.console.*.in,
           # without chat.console.*.confirm, on its own password and inbox prefix.
           {
@@ -4453,11 +4415,13 @@ stringData:
           { stream: "a2a.dispatch.*.*.*.accept", accounts: [ TRUSTED ] }
           { stream: "a2a.dispatch.*.*.*.lease", accounts: [ TRUSTED ] }
           { stream: "a2a.cap.verify.*", accounts: [ TRUSTED ] }
+          { stream: "credential.session.turn.*", accounts: [ TRUSTED ] }
           { stream: "chat.notify.gchat", accounts: [ TRUSTED ] }
           { stream: "chat.notify.slack", accounts: [ TRUSTED ] }
           { stream: "chat.notify.teams", accounts: [ TRUSTED ] }
           { stream: "chat.notify.console", accounts: [ TRUSTED ] }
           { stream: "chat.board.reply.gateway.>", accounts: [ TRUSTED ] }
+          { stream: "chat.incident.reply.gateway.>", accounts: [ TRUSTED ] }
         ]
         imports [
           { service: { account: TRUSTED, subject: "$JS.API.INFO" } }
@@ -4482,8 +4446,10 @@ stringData:
           { stream: { account: TRUSTED, subject: "$KV.runtime-state.>" } }
           { stream: { account: TRUSTED, subject: "a2a.dispatch.*.*.*" } }
           { stream: { account: TRUSTED, subject: "a2a.cap.reply.>" } }
+          { stream: { account: TRUSTED, subject: "credential.session.turnreply.>" } }
           { stream: { account: TRUSTED, subject: "chat.notify.reply.agent.>" } }
           { stream: { account: TRUSTED, subject: "chat.board" } }
+          { stream: { account: TRUSTED, subject: "chat.incident" } }
           { stream: { account: TRUSTED, subject: "_INBOX.bridge.>" } }
           { stream: { account: TRUSTED, subject: "_INBOX.web.>" } }
         ]
@@ -4517,7 +4483,8 @@ stringData:
                   "$JS.FC.>",
                   "_INBOX.bridge.>",
                   "a2a.cap.verify.platform",
-                  "chat.board.reply.gateway.>"
+                  "chat.board.reply.gateway.>",
+                  "chat.incident.reply.gateway.>"
                 ]
                 deny = [
                   "$JS.API.*.*.KV_cap",
@@ -4540,6 +4507,7 @@ stringData:
                   "$KV.runtime-state.>",
                   "a2a.cap.reply.platform.>",
                   "chat.board",
+                  "chat.incident",
                   "_INBOX.bridge.>"
                 ]
                 deny = [
@@ -4678,7 +4646,7 @@ stringData:
         # would merge. Or it could move and has not: gateway, which is the
         # remaining migration. The first two reasons are permanent; only the
         # third is a migration.
-        auth_users: [ callout, gateway, bridge, seed, web, console, console-mcp, sys ]
+        auth_users: [ callout, gateway, bridge, seed, web, console-mcp, sys ]
       }
     }
 ---
@@ -4737,7 +4705,7 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
-          image: nats:2.11.17-alpine@sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00
+          image: nats:2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e
           lifecycle:
             preStop:
               exec:
@@ -4751,8 +4719,6 @@ spec:
               name: client
             - containerPort: 8222
               name: monitor
-            - containerPort: 9222
-              name: websocket
             - containerPort: 6222
               name: cluster
           readinessProbe:
@@ -4953,9 +4919,6 @@ spec:
       targetPort: 0
     - name: monitor
       port: 8222
-      targetPort: 0
-    - name: websocket
-      port: 9222
       targetPort: 0
   selector:
     app: platformagent-a2a-nats
@@ -5262,13 +5225,6 @@ spec:
         - port: 4222
           protocol: TCP
     - from:
-        - podSelector:
-            matchLabels:
-              app: platformagent-a2a-console
-      ports:
-        - port: 9222
-          protocol: TCP
-    - from:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: gke-gmp-system
@@ -5435,31 +5391,6 @@ metadata:
     app.kubernetes.io/managed-by: platformagent-controller
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
-    kubeagents.x-k8s.io/a2a-component: console-netpol
-  name: platformagent-a2a-console-netpol
-  namespace: kubeagents-system
-  ownerReferences:
-    - apiVersion: kubeagents.x-k8s.io/v1alpha1
-      blockOwnerDeletion: true
-      controller: true
-      kind: PlatformAgent
-      name: platformagent
-      uid: ""
-spec:
-  podSelector:
-    matchLabels:
-      app: platformagent-a2a-console
-  policyTypes:
-    - Ingress
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  labels:
-    app.kubernetes.io/instance: kubeagents-system-platformagent
-    app.kubernetes.io/managed-by: platformagent-controller
-    app.kubernetes.io/name: platform-agent
-    app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: mcp-netpol
   name: platformagent-a2a-mcp-netpol
   namespace: kubeagents-system
@@ -5476,148 +5407,6 @@ spec:
       app: platformagent-a2a-mcp
   policyTypes:
     - Ingress
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  labels:
-    app.kubernetes.io/instance: kubeagents-system-platformagent
-    app.kubernetes.io/managed-by: platformagent-controller
-    app.kubernetes.io/name: platform-agent
-    app.kubernetes.io/part-of: a2a-next
-    kubeagents.x-k8s.io/a2a-component: console
-  name: platformagent-a2a-console
-  namespace: kubeagents-system
-  ownerReferences:
-    - apiVersion: kubeagents.x-k8s.io/v1alpha1
-      blockOwnerDeletion: true
-      controller: true
-      kind: PlatformAgent
-      name: platformagent
-      uid: ""
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: platformagent-a2a-console
-  strategy:
-    type: Recreate
-  template:
-    metadata:
-      labels:
-        app: platformagent-a2a-console
-        app.kubernetes.io/instance: kubeagents-system-platformagent
-        app.kubernetes.io/managed-by: platformagent-controller
-        app.kubernetes.io/name: platform-agent
-        app.kubernetes.io/part-of: a2a-next
-        kubeagents.x-k8s.io/a2a-component: console
-    spec:
-      automountServiceAccountToken: false
-      containers:
-        - env:
-            - name: CONSOLE_BUS_URL
-              value: https://platformagent-a2a-nats.kubeagents-system.svc:9222
-            - name: CONSOLE_USER
-              value: console
-            - name: CONSOLE_PASSWORD_FILE
-              value: /var/run/secrets/a2a-console/console-password
-            - name: CONSOLE_ALLOWED_HOSTS
-              value: localhost:8080,127.0.0.1:8080
-            - name: NATS_CA_FILE
-              value: /etc/a2a-nats-ca/ca.crt
-            - name: WEB_CONSOLE_MEMORY_LIMIT_BYTES
-              valueFrom:
-                resourceFieldRef:
-                  divisor: "0"
-                  resource: limits.memory
-          image: ghcr.io/gke-labs/kube-agents/a2a-console:latest
-          livenessProbe:
-            failureThreshold: 6
-            httpGet:
-              path: /healthz
-              port: 8080
-            periodSeconds: 10
-          name: console
-          ports:
-            - containerPort: 8080
-              name: http
-          readinessProbe:
-            failureThreshold: 3
-            httpGet:
-              path: /healthz
-              port: 8080
-            periodSeconds: 5
-          resources:
-            limits:
-              cpu: 500m
-              memory: 256Mi
-            requests:
-              cpu: 100m
-              memory: 128Mi
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-            readOnlyRootFilesystem: true
-            seccompProfile:
-              type: RuntimeDefault
-          volumeMounts:
-            - mountPath: /var/run/secrets/a2a-console
-              name: console-key
-              readOnly: true
-            - mountPath: /etc/a2a-nats-ca
-              name: a2a-nats-ca
-              readOnly: true
-          workingDir: /
-      securityContext:
-        fsGroup: 1000
-        runAsNonRoot: true
-        runAsUser: 1000
-        seccompProfile:
-          type: RuntimeDefault
-      volumes:
-        - name: console-key
-          secret:
-            items:
-              - key: console-password
-                mode: 288
-                path: console-password
-            optional: true
-            secretName: platformagent-a2a-nats-creds
-        - configMap:
-            name: platformagent-a2a-nats-ca-bundle
-          name: a2a-nats-ca
-status: {}
----
-apiVersion: v1
-kind: Service
-metadata:
-  labels:
-    app.kubernetes.io/instance: kubeagents-system-platformagent
-    app.kubernetes.io/managed-by: platformagent-controller
-    app.kubernetes.io/name: platform-agent
-    app.kubernetes.io/part-of: a2a-next
-    kubeagents.x-k8s.io/a2a-component: console
-  name: platformagent-a2a-console
-  namespace: kubeagents-system
-  ownerReferences:
-    - apiVersion: kubeagents.x-k8s.io/v1alpha1
-      blockOwnerDeletion: true
-      controller: true
-      kind: PlatformAgent
-      name: platformagent
-      uid: ""
-spec:
-  ports:
-    - name: http
-      port: 8080
-      targetPort: 8080
-  selector:
-    app: platformagent-a2a-console
-  type: ClusterIP
-status:
-  loadBalancer: {}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -5725,7 +5514,7 @@ spec:
               value: http://platformagent-credential-proxy.kubeagents-system.svc.cluster.local:8765
             - name: A2A_MCP_BROKER_TOKEN_FILE
               value: /var/run/secrets/a2a-mcp-broker/token
-          image: ghcr.io/gke-labs/kube-agents/a2a-console:latest
+          image: ghcr.io/gke-labs/kube-agents/a2a-tools:latest
           livenessProbe:
             failureThreshold: 6
             httpGet:
@@ -5893,7 +5682,7 @@ metadata:
       uid: ""
 spec:
   hard:
-    pods: "41"
+    pods: "40"
 status: {}
 ---
 apiVersion: v1
@@ -6210,6 +5999,14 @@ rules:
     verbs:
       - get
       - update
+  - apiGroups:
+      - kubeagents.x-k8s.io
+    resources:
+      - agentschedules
+    verbs:
+      - get
+      - list
+      - watch
   - apiGroups:
       - ""
     resourceNames:
@@ -6599,6 +6396,8 @@ spec:
               value: "true"
             - name: A2A_RESOLVED_SCOPE_CONFIGMAP
               value: platformagent-resolved-scope
+            - name: A2A_SCHEDULE_CHECK
+              value: "true"
             - name: A2A_GATEWAY_LEASE
               value: platformagent-a2a-gateway
             - name: POD_NAME
@@ -6763,7 +6562,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-943830db
+  name: platformagent-a2a-provision-78df56f4
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -6898,7 +6697,7 @@ spec:
               fetchOriginAtSeq and docs/designs/spec-nats-deployment.md.\n$NATS stream
               info TASKS >/dev/null 2>&1 || $NATS stream add TASKS --allow-direct \\\n
               \ --subjects='a2a.tasks.>' --storage=file --retention=limits \\\n  --max-age=72h
-              --max-bytes=8589934592 --discard=old --replicas=\"${STREAM_REPLICAS}\" \\\n
+              --max-bytes=8388608K --discard=old --replicas=\"${STREAM_REPLICAS}\" \\\n
               \ --max-msgs-per-subject=4096 \\\n  --max-consumers=110 --defaults\n\n#
               The TASKS durables whose name and filter are fixed (#4173): the gateway's\n#
               event relay and the bridge's intake. Made here, so their readers bind to
@@ -6964,39 +6763,79 @@ spec:
               task at ingress and only the verifier may read them). Capped at 256MiB\n#
               each: the streams' max_bytes discipline applies to KV too, or unbounded\n#
               bucket growth eats the file store's headroom and stalls every JetStream\n#
-              write.\n#\n# The cap bucket has no TTL and nothing deletes from it, so it
-              fills — at a ~180-byte\n# entry that is order 1.5M tasks. KV is discard=new,
-              so the bucket REFUSES\n# the write rather than evicting: the gateway cannot
-              mint, and a gateway\n# that cannot mint refuses the turn. That is the fail-closed
-              direction, and\n# it is the reason there is no TTL here — an entry that
-              expired under a\n# running task would refuse that task mid-flight instead.
-              Reclaiming is a\n# \"nats kv del cap\" against a finished task's key; no
-              tooling ships for it\n# and the runbook says so.\n$NATS kv info runtime-state
+              write.\n#\n# Nothing deletes from the cap bucket, so without an age it fills
+              — at a\n# ~180-byte entry that is order 1.5M tasks. KV is discard=new, so
+              a full\n# bucket REFUSES the write rather than evicting: the gateway cannot
+              mint,\n# and a gateway that cannot mint refuses the turn. So its entries
+              age out\n# after ${CAP_BUCKET_MAX_AGE_SECONDS} seconds, the operator's bound
+              on the longest\n# any of them can still be resolved (a2aCapBucketAge, #8910):
+              at least 7\n# days, longer when a profile's queue timeout needs it. An entry
+              that\n# expired under a running task would refuse that task mid-flight,
+              which is\n# why the age is that bound and never less.\n$NATS kv info runtime-state
               >/dev/null 2>&1 || $NATS kv add runtime-state --history=1 --replicas=\"${STREAM_REPLICAS}\"
               --storage=file --max-bucket-size=268435456\n$NATS kv info session-state
               >/dev/null 2>&1 || $NATS kv add session-state --history=1 --replicas=\"${STREAM_REPLICAS}\"
-              --storage=file --max-bucket-size=268435456\n$NATS kv info cap           >/dev/null
-              2>&1 || $NATS kv add cap --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file
-              --max-bucket-size=268435456\n\n# feedback: the \U0001F44D and \U0001F44E
-              ratings chat users gave the gateway's answers, each with\n# the exchange
-              it rated (a2a/gateway/feedback.go). User content, so the max\n# age is the
-              retention: NATS drops a rating 30 days after it was given, and\n# the gateway
-              refuses to keep ratings in a bucket without one. Only the\n# gateway's user
-              reads or writes its records (provision and seed can list its keys). 64MiB
-              holds about three thousand ratings\n# at their caps (ask, answer and note,
-              about 22KB) and more at a typical\n# size; past it the write is refused,
-              and the rating is counted but not kept.\n$NATS kv info feedback      >/dev/null
-              2>&1 || $NATS kv add feedback --history=1 --replicas=\"${STREAM_REPLICAS}\"
-              --storage=file --max-bucket-size=67108864 --ttl=720h\n\n# people: one hashed
-              key and a last-put time per chat person the gateway has\n# seen (a2a/gateway/people.go).
-              The max age is the retention: NATS deletes a\n# person 30 days after their
-              last turn, and the gateway counts nobody in a\n# bucket without one. Only
-              the gateway's user reads or writes its records\n# (provision and seed can
-              list its keys). 32MiB holds about a hundred thousand\n# entries; past it
-              the put is refused, and the count under-counts.\n$NATS kv info people        >/dev/null
-              2>&1 || $NATS kv add people --history=1 --replicas=\"${STREAM_REPLICAS}\"
-              --storage=file --max-bucket-size=33554432 --ttl=720h\n# PROFILE_LEASES:
-              each profile task's liveness lease, written only by the\n# dispatcher (lib.ProfileLeaseBucket;
+              --storage=file --max-bucket-size=268435456\ncase \"${CAP_BUCKET_MAX_AGE_SECONDS:-}\"
+              in\n  ''|0*|*[!0-9]*) echo \"CAP_BUCKET_MAX_AGE_SECONDS=\\\"${CAP_BUCKET_MAX_AGE_SECONDS:-}\\\"
+              is not a whole number of seconds; refusing to provision the cap bucket\"
+              >&2; exit 1 ;;\nesac\nif [ \"${#CAP_BUCKET_MAX_AGE_SECONDS}\" -gt 9 ] ||
+              [ \"${CAP_BUCKET_MAX_AGE_SECONDS}\" -lt 604800 ]; then\n  echo \"CAP_BUCKET_MAX_AGE_SECONDS=${CAP_BUCKET_MAX_AGE_SECONDS}
+              is outside 604800s to 999999999s; refusing to provision the cap bucket\"
+              >&2\n  exit 1\nfi\n$NATS kv info cap           >/dev/null 2>&1 || $NATS
+              kv add cap --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file
+              --max-bucket-size=268435456 --ttl=\"${CAP_BUCKET_MAX_AGE_SECONDS}s\"\n#
+              An existing cap bucket keeps the age it was created with: this principal\n#
+              cannot edit a stream (no STREAM.UPDATE; see the provision identity). One\n#
+              created before #8910 has none; #8958 sets it.\n#\n# The limits that make
+              the bucket what it is are held on every run: the deny\n# on deletes, discard=new,
+              its one subject, one value per key, and a byte\n# limit not below this render's
+              (or none). A bucket that lost one fails the\n# run, and every retry, so
+              the Job ends Failed once its backoff is spent\n# (A2AProvisionFailed). Not
+              exit 2: a Job failed by its podFailurePolicy is\n# what the bus reshape
+              reads as the TASKS width refusal\n# (busProvisionRefusedOnlyForWidth), whatever
+              the code. natscli's JSON\n# (0.1.5 and 0.5.1 alike) escapes the subject's
+              \">\" as \\u003e, so both\n# spellings count.\ncap_info=\"$($NATS stream
+              info KV_cap --json | tr -d ' \\t\\r\\n')\"\ncap_info_cfg=\"$(printf '%s'
+              \"${cap_info}\" | sed -e 's/,\"created\":.*//' -e 's/\"metadata\":{[^}]*}//')\"\ncap_info_age=\"$(printf
+              '%s' \"${cap_info_cfg}\" | grep -o '\"max_age\":[0-9]\\{1,\\}' | head -n1
+              | cut -d: -f2 || true)\"\nif [ -z \"${cap_info_age}\" ] || [ \"${cap_info_cfg#\\{\\\"config\\\":}\"
+              = \"${cap_info_cfg}\" ]; then\n  echo \"could not read the config off the
+              KV_cap stream; refusing to report this install as provisioned\" >&2\n  exit
+              1\nfi\ncap_bad=\"\"\ncase \"${cap_info_cfg}\" in *'\"deny_delete\":true'*)
+              ;; *) cap_bad=\"${cap_bad} deny_delete\" ;; esac\ncase \"${cap_info_cfg}\"
+              in *'\"discard\":\"new\"'*) ;; *) cap_bad=\"${cap_bad} discard\" ;; esac\ncase
+              \"${cap_info_cfg}\" in *'\"subjects\":[\"$KV.cap.>\"]'*|*'\"subjects\":[\"$KV.cap.\\u003e\"]'*)
+              ;; *) cap_bad=\"${cap_bad} subjects\" ;; esac\ncase \"${cap_info_cfg}\"
+              in *'\"max_msgs_per_subject\":1,'*|*'\"max_msgs_per_subject\":1}'*) ;; *)
+              cap_bad=\"${cap_bad} max_msgs_per_subject\" ;; esac\ncap_bytes=\"$(printf
+              '%s' \"${cap_info_cfg}\" | grep -o '\"max_bytes\":-\\{0,1\\}[0-9]\\{1,\\}'
+              | head -n1 | cut -d: -f2 || true)\"\nif [ -z \"${cap_bytes}\" ] || { [ \"${cap_bytes}\"
+              != \"-1\" ] && [ \"${cap_bytes}\" -lt 268435456 ]; }; then\n  cap_bad=\"${cap_bad}
+              max_bytes\"\nfi\nif [ -n \"${cap_bad}\" ]; then\n  echo \"the KV_cap stream
+              no longer holds the limits this render gives it:${cap_bad}; refusing to
+              report this install as provisioned\" >&2\n  echo \"  config: ${cap_info_cfg}\"
+              >&2\n  echo \"  Put them back with nats stream edit KV_cap, or delete the
+              bucket and let this Job recreate it, which drops every entry.\" >&2\n  exit
+              1\nfi\n\n# feedback: the \U0001F44D and \U0001F44E ratings chat users gave
+              the gateway's answers, each with\n# the exchange it rated (a2a/gateway/feedback.go).
+              User content, so the max\n# age is the retention: NATS drops a rating 30
+              days after it was given, and\n# the gateway refuses to keep ratings in a
+              bucket without one. Only the\n# gateway's user reads or writes its records
+              (provision and seed can list its keys). 64MiB holds about three thousand
+              ratings\n# at their caps (ask, answer and note, about 22KB) and more at
+              a typical\n# size; past it the write is refused, and the rating is counted
+              but not kept.\n$NATS kv info feedback      >/dev/null 2>&1 || $NATS kv add
+              feedback --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file --max-bucket-size=67108864
+              --ttl=720h\n\n# people: one hashed key and a last-put time per chat person
+              the gateway has\n# seen (a2a/gateway/people.go). The max age is the retention:
+              NATS deletes a\n# person 30 days after their last turn, and the gateway
+              counts nobody in a\n# bucket without one. Only the gateway's user reads
+              or writes its records\n# (provision and seed can list its keys). 32MiB holds
+              about a hundred thousand\n# entries; past it the put is refused, and the
+              count under-counts.\n$NATS kv info people        >/dev/null 2>&1 || $NATS
+              kv add people --history=1 --replicas=\"${STREAM_REPLICAS}\" --storage=file
+              --max-bucket-size=33554432 --ttl=720h\n# PROFILE_LEASES: each profile task's
+              liveness lease, written only by the\n# dispatcher (lib.ProfileLeaseBucket;
               contract on #3655). No TTL: the\n# dispatcher reads expiry from each record,
               so a restarted one can still read\n# every lease it has to re-adopt or fail.\n$NATS
               kv info PROFILE_LEASES >/dev/null 2>&1 || $NATS kv add PROFILE_LEASES --history=1
@@ -7177,7 +7016,7 @@ spec:
               above this render's 8589934592. It holds ${cap_held} bytes, half the\" >&2\n
               \   echo \"  new cap or more, and a lower that close to what it holds could
               evict. Once it holds less:\" >&2\n  fi\n  echo \"    nats stream edit TASKS
-              --max-bytes=8589934592\" >&2\n  report_findings=\"${report_findings}${report_findings:+,}\\\"tasks_max_bytes\\\":{\\\"live\\\":${cap_live},\\\"held\\\":${cap_held},\\\"want\\\":8589934592,\\\"safe\\\":${cap_safe}}\"\nfi\ncap_check
+              --max-bytes=8388608K\" >&2\n  report_findings=\"${report_findings}${report_findings:+,}\\\"tasks_max_bytes\\\":{\\\"live\\\":${cap_live},\\\"held\\\":${cap_held},\\\"want\\\":8589934592,\\\"safe\\\":${cap_safe}}\"\nfi\ncap_check
               TOPICS-JOURNAL 1073741824\nif [ \"${cap_over}\" = \"1\" ]; then\n  cap_safe=0\n
               \ if [ \"${cap_held}\" -lt $((1073741824 / 2)) ]; then\n    cap_safe=1\n
               \   echo \"NOTE: TOPICS-JOURNAL carries max_bytes=${cap_live}, above this
@@ -7297,7 +7136,9 @@ spec:
               value: system:serviceaccount:kubeagents-system:platformagent-a2a-provision
             - name: STREAM_REPLICAS
               value: "3"
-          image: natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375
+            - name: CAP_BUCKET_MAX_AGE_SECONDS
+              value: "604800"
+          image: natsio/nats-box:0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f
           name: provision
           resources:
             limits:

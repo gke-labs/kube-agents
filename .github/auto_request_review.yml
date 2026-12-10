@@ -29,11 +29,15 @@ reviewers:
     # Mirrors the eval-crew alias in OWNERS_ALIASES: only it can /approve a
     # change to hack/eval/presubmit-cases.txt, hack/eval/blocking-roster.txt
     # (#1546), the inject lane's exclusions and safeguards, or
-    # hack/replay-proxy/ (hack/OWNERS). Keep the two lists identical. A mixed
+    # hack/replay-proxy/ (hack/OWNERS), or to what the fleet reconcile's
+    # requirements backfill grants the pool: scripts/pool_requirements.py
+    # (scripts/OWNERS) and
+    # hack/fleet_reconcile.py (hack/OWNERS). Keep the two lists identical. A mixed
     # pull request routes here alone; scripts/request_reviewers.py draws
     # approvers until every file has one asked, so when the member drawn is
     # not a root approver it adds one for the rest, from the defaults when no
-    # member is one. hack/replay-proxy/ needs
+    # member is one. hack/replay-proxy/ and the two
+    # reconcile files need
     # no entry here: the catch-all pool holds both members, and the same rule
     # draws one of them.
     eval-crew:

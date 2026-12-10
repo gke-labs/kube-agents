@@ -73,11 +73,11 @@ func TestADelegateCallPublishesTheArtifactAndEndsTheTurn(t *testing.T) {
 	harness := stub(t, `
 trap '' TERM
 touch `+armed+`
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"I will ask the platform agent."}]}}'
+echo '{"type":"text","text":"I will ask the platform agent."}'
 read -t 30 line || true
-echo '{"type":"result","subtype":"success","result":"late result nobody should see"}'
+echo '{"type":"result","text":"late result nobody should see"}'
 sleep 60
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
@@ -122,10 +122,10 @@ func TestADelegateCallIsRefusedOverTheTextCap(t *testing.T) {
 	submit(t, c, session, taskID, "x")
 	sock := delegateSock(t)
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
 read -t 8 line || true
-echo '{"type":"result","subtype":"success","result":"normal result"}'
+echo '{"type":"result","text":"normal result"}'
 `)
 	cfg := adapterConfig(url, taskID, session, harness)
 	cfg.DelegateSocket = sock
@@ -152,6 +152,44 @@ echo '{"type":"result","subtype":"success","result":"normal result"}'
 	}
 	if r := artifactText(task, lib.ArtifactResult); r != "normal result" {
 		t.Fatalf("result = %q", r)
+	}
+}
+
+// A model's turn is the only one this adapter serves a delegation for, and a
+// model names an agent and text: a request naming a script (#8282), with
+// text or without, is refused here and publishes nothing, before the gateway
+// would refuse it too.
+func TestADelegateCallNamingAScriptIsRefusedAndPublishesNothing(t *testing.T) {
+	url := startServer(t)
+	c := testClient(t, url)
+	const session, taskID = "chat-test-del-script", "task-del-script"
+	submit(t, c, session, taskID, "x")
+	sock := delegateSock(t)
+	harness := stub(t, `
+echo '{"type":"init","session":"stub-1","model":"m"}'
+read first || exit 1
+read -t 8 line || true
+echo '{"type":"result","text":"normal result"}'
+`)
+	cfg := adapterConfig(url, taskID, session, harness)
+	cfg.DelegateSocket = sock
+	done := runAdapter(context.Background(), cfg)
+
+	for _, req := range []lib.DelegateRequest{
+		{Addressee: "cluster", Text: "scan it", Script: "stall-scan"},
+		{Addressee: "cluster", Script: "stall-scan"},
+	} {
+		if reply := askDelegate(t, sock, req); reply.OK || reply.Message != refuseDelegateScript {
+			t.Fatalf("request %+v: reply %+v, want refused %q", req, reply, refuseDelegateScript)
+		}
+	}
+	out := waitOutcome(t, done, 45*time.Second)
+	if out.err != nil || out.res.State != lib.StateCompleted {
+		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
+	}
+	task := foldTask(t, c, session, taskID)
+	if task.Artifact(lib.ArtifactDelegate) != nil {
+		t.Fatal("a request naming a script published an artifact")
 	}
 }
 
@@ -204,7 +242,7 @@ func TestADelegateCallAfterCancelIsRefused(t *testing.T) {
 	harness := stub(t, `
 trap 'touch `+marker+`' TERM
 touch `+armed+`
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
 while true; do sleep 1; done
 `)
@@ -272,7 +310,7 @@ func TestADelegateCallAfterTheDeadlineIsRefused(t *testing.T) {
 	marker := filepath.Join(filepath.Dir(sock), "termed")
 	harness := stub(t, `
 trap 'touch `+marker+`' TERM
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
 while true; do sleep 1; done
 `)
@@ -316,7 +354,7 @@ func TestAnEvictionAfterADelegateCallCompletesTheTurn(t *testing.T) {
 	harness := stub(t, `
 trap '' TERM
 touch `+armed+`
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
 sleep 120
 `)
@@ -412,18 +450,22 @@ func TestValidateDelegateForHoldsABatchToTheWidth(t *testing.T) {
 		width int
 		want  string
 	}{
-		"single at width one":          {req: lib.DelegateRequest{Addressee: "platform", Text: "x"}, width: 1},
-		"single at width four":         {req: lib.DelegateRequest{Addressee: "platform", Text: "x"}, width: 4},
-		"a batch at the width":         {req: batch(4), width: 4},
-		"a batch of one":               {req: batch(1), width: 4},
-		"a batch over the width":       {req: batch(5), width: 4, want: "5 tasks; this conversation may hand out at most 4"},
-		"a batch with no width":        {req: batch(2), width: 1, want: "one task per call"},
-		"both shapes":                  {req: lib.DelegateRequest{Addressee: "platform", Text: "x", Tasks: []lib.DelegateTask{entry}}, width: 4, want: "not both"},
-		"an empty batch":               {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{}}, width: 4, want: "empty"},
-		"an entry over the text cap":   {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "cluster", Text: strings.Repeat("x", lib.DelegateTextCap+1)}}}, width: 4, want: "task 2: text is too long"},
-		"an entry with no addressee":   {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Text: "y"}}}, width: 4, want: "task 2: addressee is required"},
-		"platform parameters inside":   {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "platform", Text: "y", Parameters: map[string]string{"cluster": "dev"}}}}, width: 4, want: "task 2: platform takes no parameters"},
-		"a batch over the lib ceiling": {req: batch(lib.DelegateBatchMax + 1), width: 4, want: "at most 4"},
+		"single at width one":              {req: lib.DelegateRequest{Addressee: "platform", Text: "x"}, width: 1},
+		"single at width four":             {req: lib.DelegateRequest{Addressee: "platform", Text: "x"}, width: 4},
+		"a batch at the width":             {req: batch(4), width: 4},
+		"a batch of one":                   {req: batch(1), width: 4},
+		"a batch over the width":           {req: batch(5), width: 4, want: "5 tasks; this conversation may hand out at most 4"},
+		"a batch with no width":            {req: batch(2), width: 1, want: "one task per call"},
+		"both shapes":                      {req: lib.DelegateRequest{Addressee: "platform", Text: "x", Tasks: []lib.DelegateTask{entry}}, width: 4, want: "not both"},
+		"an empty batch":                   {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{}}, width: 4, want: "empty"},
+		"an entry over the text cap":       {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "cluster", Text: strings.Repeat("x", lib.DelegateTextCap+1)}}}, width: 4, want: "task 2: text is too long"},
+		"an entry with no addressee":       {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Text: "y"}}}, width: 4, want: "task 2: addressee is required"},
+		"platform parameters inside":       {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "platform", Text: "y", Parameters: map[string]string{"cluster": "dev"}}}}, width: 4, want: "task 2: platform takes no parameters"},
+		"a batch over the lib ceiling":     {req: batch(lib.DelegateBatchMax + 1), width: 4, want: "at most 4"},
+		"an entry naming a script":         {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{entry, {Addressee: "cluster", Text: "y", Script: "stall-scan"}}}, width: 4, want: "task 2: " + refuseDelegateScript},
+		"a script entry with no text":      {req: lib.DelegateRequest{Tasks: []lib.DelegateTask{{Addressee: "cluster", Script: "stall-scan"}}}, width: 4, want: "task 1: " + refuseDelegateScript},
+		"a script beside the tasks":        {req: lib.DelegateRequest{Script: "stall-scan", Tasks: []lib.DelegateTask{entry}}, width: 4, want: "not both"},
+		"a single request naming a script": {req: lib.DelegateRequest{Addressee: "cluster", Text: "y", Script: "stall-scan"}, width: 4, want: refuseDelegateScript},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := validateDelegateFor(tc.req, tc.width)
@@ -457,7 +499,7 @@ func TestADelegateBatchIsHeldToTheTurnsWidth(t *testing.T) {
 	harness := stub(t, `
 trap '' TERM
 touch `+armed+`
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
 read -t 30 line || true
 sleep 60

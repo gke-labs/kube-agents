@@ -28,9 +28,6 @@
           "kubeagents.x-k8s.io/a2a-component": "agentprofile-worker",
           "kubeagents.x-k8s.io/agentprofile": "tse",
           "kubeagents.x-k8s.io/agentprofile-tier": "unattended"
-        },
-        "annotations": {
-          "cluster-autoscaler.kubernetes.io/safe-to-evict": "false"
         }
       },
       "spec": {
@@ -259,6 +256,10 @@
               {
                 "name": "A2A_PROFILE_WORKER",
                 "value": "true"
+              },
+              {
+                "name": "KUBEAGENTS_SCOPE_DECLARED",
+                "value": "profile-task"
               },
               {
                 "name": "A2A_PROFILE_TIER",

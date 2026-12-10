@@ -362,8 +362,9 @@ readonly SLACK_ALLOWLIST_DOC="https://gke-labs.github.io/kube-agents/install/sla
 readonly SLACK_HOME_CHANNEL_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#home-channel"
 # A Slack home channel the A2A gateway arms its notify route on: a public
 # (C...) or private (G...) channel id, the prefix letter then two or more of
-# A-Z0-9. This mirrors the gateway's slackIsHomeChannelID and
-# slackMinChannelIDLen (a2a/gateway/slack.go). The operator's
+# A-Z0-9. This mirrors the gateway's slackIsHomeChannelID, which is
+# SlackIsHomeChannelID and slackMinChannelIDLen in
+# a2a/lib/schedule_destinations.go. The operator's
 # a2aSlackHomeChannel (k8s-operator platformagent_a2a_manifests.go) holds
 # the same rule. Keep the three in step (docs/README.md lists them; a test
 # checks all three agree).
@@ -1338,7 +1339,8 @@ trim_go_space() {
 
 # A Google Chat home channel ($1), trimmed, when it is set and is not a bare
 # space name: "spaces/" and an id with no further "/". The gateway's
-# gchatIsSpaceName (a2a/gateway/gchat.go) refuses anything else and leaves
+# gchatIsSpaceName (GchatIsSpaceName in a2a/lib/schedule_destinations.go)
+# refuses anything else and leaves
 # its notify route unarmed; the operator's a2aGchatHomeSpace holds the same
 # rule.
 gchat_home_channel_not_a_space_name() {

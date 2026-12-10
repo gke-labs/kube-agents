@@ -85,7 +85,13 @@ ROSTER_WRITE = re.compile(r'trigger_job|"cron", *"(?:pause|resume)"')
 # fails the test below until it is listed here. infra_lock_exempt's comment
 # in the script names their stacks and is kept by hand.
 ROSTER_WRITERS = (
+    "fleet-audit-scheduled-cost-run-files-the-finding",
+    "fleet-audit-scheduled-drift-run-files-the-finding",
+    "fleet-audit-scheduled-networking-run-files-the-finding",
+    "fleet-audit-scheduled-obtainability-run-files-the-finding",
+    "fleet-audit-scheduled-patch-run-files-the-finding",
     "fleet-audit-scheduled-run-files-the-finding",
+    "fleet-audit-scheduled-stockout-prevention-run-files-the-finding",
     "fleet-audit-unchanged-manifest-skips-synthesis",
     "oobe-first-run-audits",
 )
@@ -749,8 +755,10 @@ class ArrayHygieneTest(unittest.TestCase):
             "networking-shared-vpc-host-read",
             "networking-orphaned-cluster-firewall-rule",
             "networking-service-owned-firewall-rules",
+            "networking-orphaned-service-firewall-rule",
             "stockout-shared-reservation-consumers",
             "stockout-shared-reservation-owner-reference",
+            "stockout-shared-reservation-consumer-remediation",
             "obtainability-pdb-kustomize-overlay",
             "gce-chat-request-runs-collector",
             "fleet-audit-manifest-fix-names-stalled-config-connector",

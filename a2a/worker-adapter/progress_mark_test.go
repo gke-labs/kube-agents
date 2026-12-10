@@ -24,12 +24,13 @@ func TestProgressCarriesTheAsksKindAsAMarkOnlyChatMessage(t *testing.T) {
 	submit(t, c, session, taskID, ask)
 
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"pondering"}]}}'
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"reading the pod events"}]}}'
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"found the OOM kill"},{"type":"tool_use","name":"Bash","input":{"command":"kubectl get pods"}}]}}'
-echo '{"type":"result","subtype":"success","result":"it was OOM killed"}'
+echo '{"type":"thinking","text":"pondering"}'
+echo '{"type":"text","text":"reading the pod events"}'
+echo '{"type":"text","text":"found the OOM kill"}'
+echo '{"type":"tool_call","id":"c1","tool":"bash","input":{"command":"kubectl get pods"}}'
+echo '{"type":"result","text":"it was OOM killed"}'
 `)
 	out := waitOutcome(t, runAdapter(context.Background(), adapterConfig(url, taskID, session, harness)), 30*time.Second)
 	if out.err != nil || out.res.State != lib.StateCompleted {
