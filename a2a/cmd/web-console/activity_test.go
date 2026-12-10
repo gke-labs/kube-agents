@@ -533,3 +533,95 @@ func TestSkillMatchingUsesWholeNames(t *testing.T) {
 		t.Errorf("scheduled slug skills = %v, want only gce-compute-fleet-audit", got)
 	}
 }
+
+
+func TestDerivePipelineAndTraceStagesAndLifecycle(t *testing.T) {
+	s := newServer(config{})
+	strPtr := func(v string) *string { return &v }
+	fPtr := func(v float64) *float64 { return &v }
+
+	// 1. PR Ready when a PR URL is present and no active delegation remains.
+	prRefs := extractPullRequestRefs("Opened https://github.com/org/gitops/pull/42 to fix OOMKilled.")
+	if len(prRefs) != 1 || prRefs[0].Number != "42" || prRefs[0].RepoName != "org/gitops" {
+		t.Fatalf("unexpected prRefs: %+v", prRefs)
+	}
+	stage, active, hops := s.derivePipelineAndTrace(
+		kindEventTriage,
+		[]hermesMessage{
+			{Role: roleUser, Content: strPtr("Triage prod/Pod/api (OOMKilled)"), Timestamp: fPtr(100)},
+			{Role: roleAssistant, Content: strPtr("Opened https://github.com/org/gitops/pull/42."), Timestamp: fPtr(110)},
+		},
+		prRefs,
+		true,
+		false,
+	)
+	if stage != stagePRReady || active != nil || len(hops) < 2 {
+		t.Fatalf("want pr_ready with >=2 hops, got stage=%q active=%+v hops=%d", stage, active, len(hops))
+	}
+
+	// 2. Assistant-role [pr-lifecycle] verified_deployed transitions stage to verified_deployed.
+	stage, _, hops = s.derivePipelineAndTrace(
+		kindEventTriage,
+		[]hermesMessage{
+			{Role: roleUser, Content: strPtr("Triage prod/Pod/api (OOMKilled)"), Timestamp: fPtr(100)},
+			{Role: roleAssistant, Content: strPtr("[pr-lifecycle] state=verified_deployed pr=#42 url=https://github.com/org/gitops/pull/42\n2/2 pods Ready"), Timestamp: fPtr(200)},
+		},
+		prRefs,
+		true,
+		false,
+	)
+	if stage != stageVerifiedDeployed {
+		t.Fatalf("want verified_deployed, got %q", stage)
+	}
+	if hops[len(hops)-1].Direction != hopModelToDashboard || hops[len(hops)-1].State != traceStateDone {
+		t.Fatalf("unexpected terminal hop: %+v", hops[len(hops)-1])
+	}
+
+	// 3. deploy_failed transitions stage to deploy_failed with failed hop.
+	stage, _, hops = s.derivePipelineAndTrace(
+		kindEventTriage,
+		[]hermesMessage{
+			{Role: roleAssistant, Content: strPtr("[pr-lifecycle] state=deploy_failed pr=#42 url=https://github.com/org/gitops/pull/42\nCrashLoopBackOff"), Timestamp: fPtr(250)},
+		},
+		prRefs,
+		true,
+		false,
+	)
+	if stage != stageDeployFailed || hops[len(hops)-1].State != traceStateFailed {
+		t.Fatalf("want deploy_failed with failed hop, got stage=%q hop=%+v", stage, hops[len(hops)-1])
+	}
+
+	// 4. Platform task titles containing "prod"/"upgrade"/"probe" must NOT match as PR tasks.
+	for _, title := range []string{
+		"Triage prod-databases/Pod/db-1",
+		"Check upgrade readiness for cluster-a",
+		"Inspect readiness probe failures",
+	} {
+		if isPRTaskTitleOrAssignee(title, "platform") {
+			t.Fatalf("expected non-PR classification for %q", title)
+		}
+	}
+	if !isPRTaskTitleOrAssignee("Open PR for api memory limit", "platform") {
+		t.Fatalf("expected PR classification for explicit PR title")
+	}
+
+	// 5. Blocked/crashed/timed-out/gave-up/failed kanban statuses terminate and land in stageBlocked.
+	for _, st := range []string{"blocked; needs attention", "crashed", "timed out", "gave up", "failed"} {
+		cardText := "[kanban] Task t_abc123 " + st + ".\nTitle: Triage default/Pod/web\nAssignee: @cluster-a\nResult: error details"
+		gotStage, gotActive, gotHops := s.derivePipelineAndTrace(
+			kindEventTriage,
+			[]hermesMessage{
+				{Role: roleUser, Content: strPtr(cardText), Timestamp: fPtr(300)},
+			},
+			nil,
+			true,
+			false,
+		)
+		if gotStage != stageBlocked || gotActive != nil {
+			t.Fatalf("status %q: want stage=%q active=nil, got stage=%q active=%+v", st, stageBlocked, gotStage, gotActive)
+		}
+		if len(gotHops) == 0 || (gotHops[0].State != traceStateBlocked && gotHops[0].State != traceStateFailed) {
+			t.Fatalf("status %q: want blocked/failed hop, got %+v", st, gotHops)
+		}
+	}
+}
