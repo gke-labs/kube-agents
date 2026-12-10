@@ -43,6 +43,11 @@ const (
 	MCPRelayCommand = "mcp-relay"
 	// MCPRelayPath is the broker's MCP relay route.
 	MCPRelayPath = "/v1/mcp"
+	// scheduleRelayServer is the schedule tool's server under the relay
+	// (docs/designs/scheduling-on-profiles.md §6; the broker's
+	// schedule_tool.SCHEDULE_SERVER), the one server a claims-only credential
+	// is sent to.
+	scheduleRelayServer = "schedule"
 
 	// The broker's address and the pod's two credential files, as the
 	// kubectl and gcloud shims read them (credential_proxy_client.py).
@@ -359,7 +364,8 @@ func relayOneWithRetry(
 // broker's replies: none for an accepted notification, one or more from a
 // JSON or event-stream body.
 func relayOne(ctx context.Context, client *http.Client, u *url.URL, message []byte) ([][]byte, error) {
-	headers, err := relayCredentials()
+	// RelayTarget held u to the relay route plus one server name.
+	headers, err := relayCredentials(path.Base(u.Path))
 	if err != nil {
 		return nil, err
 	}
@@ -408,8 +414,12 @@ func relayOne(ctx context.Context, client *http.Client, u *url.URL, message []by
 // task; the broker then refuses what needs one. A report credential (one
 // naming no target cluster) is never sent: the broker admits it on the
 // audit-report routes alone and refuses it on the MCP relay, so the task's
-// MCP calls go as a task with no credential's do.
-func relayCredentials() (map[string]string, error) {
+// MCP calls go as a task with no credential's do. A claims-only credential
+// names no target either, and is sent to the schedule server alone
+// (scheduleRelayServer), where the broker carries its requester and
+// interactive claims to the schedule tool; to every other server it goes
+// unsent, as before.
+func relayCredentials(server string) (map[string]string, error) {
 	headers := map[string]string{}
 	tokenFile := strings.TrimSpace(os.Getenv(EnvCredentialProxyTokenFile))
 	if tokenFile == "" {
@@ -442,7 +452,7 @@ func relayCredentials() (map[string]string, error) {
 	if len(t) > maxTaskCredentialBytes || !taskCredentialShape.MatchString(t) {
 		return nil, errors.New("the task credential file doesn't hold a task credential")
 	}
-	if isReportCredential(t) {
+	if isReportCredential(t) && (server != scheduleRelayServer || !isClaimsOnlyCredential(t)) {
 		return headers, nil
 	}
 	headers[taskCredentialHeader] = t
@@ -450,28 +460,57 @@ func relayCredentials() (map[string]string, error) {
 }
 
 // isReportCredential is whether a task credential's claims name no target
-// cluster (a report credential, or a claims-only one, which the relay refuses
-// alike), read without verifying: it decides only whether to send it, and the
-// broker verifies whatever is sent. A token whose claims can't be read is not
-// called one, so it is sent and the broker refuses it loudly
-// (credential_proxy_client._targetless_nats).
+// cluster (a report credential, or a claims-only one, which the relay
+// withholds alike except on the schedule server), read without verifying: it
+// decides only whether to send it, and the broker verifies whatever is sent.
+// A token whose claims can't be read is not called one, so it is sent and the
+// broker refuses it loudly (credential_proxy_client._targetless_nats).
 func isReportCredential(token string) bool {
+	nats := credentialNATSClaims(token)
+	if nats == nil {
+		return false
+	}
+	_, targeted := nats["target"]
+	return !targeted
+}
+
+// isClaimsOnlyCredential is whether a task credential reads as claims-only
+// (taskcred's ClaimsOnly), unverified: no target and no trigger, a
+// requester, and interactive true. A report credential carries a trigger, so
+// it never reads as one (credential_proxy_client._is_claims_only). A
+// repository-read credential (repo_read true) never reads as one either: the
+// client sends it on the version-control read verbs alone, and so does the
+// relay, to no server (credential_proxy_client.task_credential_headers).
+func isClaimsOnlyCredential(token string) bool {
+	nats := credentialNATSClaims(token)
+	if nats == nil {
+		return false
+	}
+	_, targeted := nats["target"]
+	_, triggered := nats["trigger"]
+	_, requester := nats["requester"]
+	return !targeted && !triggered && requester && string(nats["interactive"]) == "true" &&
+		string(nats["repo_read"]) != "true"
+}
+
+// credentialNATSClaims is a task credential's nats claims, read without
+// verifying; nil when they can't be read.
+func credentialNATSClaims(token string) map[string]json.RawMessage {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return false
+		return nil
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
 	if err != nil {
-		return false
+		return nil
 	}
 	var claims struct {
 		NATS map[string]json.RawMessage `json:"nats"`
 	}
-	if err := json.Unmarshal(payload, &claims); err != nil || claims.NATS == nil {
-		return false
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil
 	}
-	_, targeted := claims.NATS["target"]
-	return !targeted
+	return claims.NATS
 }
 
 // jsonMessages is a JSON body's messages: one object, or each of a batch.
