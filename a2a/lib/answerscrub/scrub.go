@@ -402,10 +402,11 @@ func (s *Seen) Clear() int {
 // first where two overlap: read left to right, the longest tracked value
 // that starts at a position is replaced and the read resumes after it, as
 // strings.Replacer does with the values ordered longest first. A tracked
-// value that ends in a joiner and is followed at once by a line break and a
-// wrapped rest, by the rule the wrap pass reads one with (wrappedRestEnd),
-// is replaced with its rest as one marker, as the wrap pass replaces the
-// same text when nothing is tracked.
+// value whose run (wrappedRunBytes, read forward from the value's end) ends
+// in a joiner followed at once by a line break and a wrapped rest, by the
+// rule the wrap pass reads one with (wrappedRestEnd), is replaced with the
+// run's tail and the rest as one marker, as the wrap pass replaces the same
+// text when nothing is tracked.
 func (s *Seen) Redact(text string) string {
 	if s == nil || text == "" {
 		return text
@@ -416,7 +417,7 @@ func (s *Seen) Redact(text string) string {
 	}
 	var sb strings.Builder
 	last, taken := 0, 0 // last: text before it is read; taken: text before it is written or replaced
-	var joiners joinerRun
+	var runs runEnd
 	newValueTrie(vals).eachMatch(text, func(start, end int) {
 		if start > taken {
 			sb.WriteString(text[max(last, taken):start])
@@ -427,9 +428,10 @@ func (s *Seen) Redact(text string) string {
 		}
 		if end > taken {
 			taken = end
-			// The head is the value and the joiners right after it: a
-			// value may be tracked without a trailing dot its run holds.
-			head := joiners.end(text, end)
+			// The head is the value and the rest of its run: a value may
+			// be tracked without a trailing dot, or sit inside a longer
+			// token.
+			head := runs.end(text, end)
 			if rest := wrappedRestEnd(text, head); rest > head {
 				taken = rest
 			}
@@ -542,17 +544,17 @@ func (t *valueTrie) eachMatch(text string, fn func(start, end int)) {
 	}
 }
 
-// joinerRun finds where the run of joiners (wrappedTokenJoiners) starting at
-// an offset of a text ends, remembering the last run it read: matches in
-// order inside one long run then read it once, not once each.
-type joinerRun struct{ from, to int }
+// runEnd finds where the run of wrappedRunBytes starting at an offset of a
+// text ends, remembering the last run it read: matches in order inside one
+// long run then read it once, not once each.
+type runEnd struct{ from, to int }
 
-func (r *joinerRun) end(text string, at int) int {
+func (r *runEnd) end(text string, at int) int {
 	if r.to > 0 && at >= r.from && at <= r.to {
 		return r.to
 	}
 	to := at
-	for to < len(text) && strings.IndexByte(wrappedTokenJoiners, text[to]) >= 0 {
+	for to < len(text) && wrappedRunByte[text[to]] {
 		to++
 	}
 	r.from, r.to = at, to

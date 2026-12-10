@@ -561,7 +561,21 @@ var inlineScrubRules = []inlineScrubRule{
 // indent, and the run that starts that line (#8092): a value an answer
 // wrapped. The whole match, line break included, becomes one marker, but
 // only where wrappedTokenRedacted says the run is the value's rest.
-var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+var wrappedTokenPattern = regexp.MustCompile(`(` + inlineTokenValuePattern.String() + `)\r?\n[ \t]*([A-Za-z0-9][` + wrappedRunBytes + `]*)`)
+
+// wrappedRunBytes is the bytes of a wrapped value's run past its first: the
+// union of the classes a token's body takes in inlineTokenValuePattern, and
+// what a rest line holds (wrappedTokenPattern, wrappedContinuationPattern).
+const wrappedRunBytes = `A-Za-z0-9_.-`
+
+// wrappedRunByte says whether a byte is in wrappedRunBytes.
+var wrappedRunByte = func() (in [256]bool) {
+	re := regexp.MustCompile(`^[` + wrappedRunBytes + `]$`)
+	for b := 0; b < 256; b++ {
+		in[b] = re.MatchString(string([]byte{byte(b)}))
+	}
+	return in
+}()
 
 // wrappedRestProsePattern is proseSecretPattern anchored at the run's
 // start, the noun led by no word but one joined to it ("db.password",
@@ -644,7 +658,7 @@ func wrappedRestTaken(s string, start, end int) bool {
 
 // wrappedContinuationPattern reads the next line's run after a wrapped
 // value's rest that ends in a joiner alone on its line (wrappedTokenNextLine).
-var wrappedContinuationPattern = regexp.MustCompile(`\A\r?\n[ \t]*([A-Za-z0-9][A-Za-z0-9_.-]*)`)
+var wrappedContinuationPattern = regexp.MustCompile(`\A\r?\n[ \t]*([A-Za-z0-9][` + wrappedRunBytes + `]*)`)
 
 // wrappedTokenNextLine extends a wrapped value past its rest when the value
 // was wrapped more than once: the rest, ending at end, ends in a joiner and

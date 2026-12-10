@@ -177,6 +177,36 @@ func seenWrapCorpus() []string {
 	return corpus
 }
 
+// seenWrapCase is a text, the value tracked for it ("" for what collecting
+// the text tracks) and the part of the text whose runs are compared ("" for
+// the whole text).
+type seenWrapCase struct{ text, tracked, read string }
+
+// seenWrapInnerCorpus is wraps whose tracked value sits inside a longer
+// token: the whole token or its tail past the prefix tracked, then a tail
+// of letters, digits or both, with or without a joiner at its end, then a
+// rest or a stop line. What follows the token is compared: a token's head
+// before a tracked value, or its tail with no rest, is kept as before this
+// rule, and the untracked path's token rule takes those whole.
+func seenWrapInnerCorpus() []seenWrapCase {
+	var corpus []seenWrapCase
+	tokens := []string{"ghp_SYNTHETICabcdefghijklmn", "xoxb-SYNTH1-FAKE22abc", "AIzaSyD-SYNTHETIC0123456789abcdefghij"}
+	tails := []string{"", "Y", "zz9", "AB", "Q1-", "Y_", "A.b", "7-", "x.", "a-b"}
+	afters := []string{"\nREST1", "\nNOTA-\nFAKE9Z", "\r\nREST1", "\n  REST1)", "\nRestart it.", "\npassword: hunter2-synthetic", " \nREST1"}
+	for _, tok := range tokens {
+		for _, tracked := range []string{tok, tok[4:]} {
+			for _, lead := range []string{"a X", "x ", "v: "} {
+				for _, tail := range tails {
+					for _, after := range afters {
+						corpus = append(corpus, seenWrapCase{lead + tok + tail + after, tracked, after})
+					}
+				}
+			}
+		}
+	}
+	return corpus
+}
+
 var seenWrapRunPattern = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9_.-]*`)
 
 // Differential: with the text collected as a tool result, an answer quoting
@@ -186,19 +216,34 @@ var seenWrapRunPattern = regexp.MustCompile(`[A-Za-z0-9][A-Za-z0-9_.-]*`)
 // The whole corpus runs in a plain build; under -race every 7th case does,
 // as the package's other corpus tests do.
 func TestSeenRedactNeverKeepsMoreThanTheUntrackedPath(t *testing.T) {
-	corpus := seenWrapCorpus()
+	corpus := seenWrapInnerCorpus()
+	for _, text := range seenWrapCorpus() {
+		corpus = append(corpus, seenWrapCase{text: text})
+	}
 	stride := 1
 	if raceEnabled {
 		stride = 7
 	}
 	ran, failed := 0, 0
 	for i := 0; i < len(corpus); i += stride {
-		text := corpus[i]
+		text := corpus[i].text
 		ran++
-		s := collectedFrom(t, text)
+		// A case naming a tracked value tracks it alone: collecting its
+		// text would track the whole token, which hides the shape.
+		var s *Seen
+		if v := corpus[i].tracked; v != "" {
+			s = &Seen{}
+			s.addPlain(v, true, s.newGen())
+		} else {
+			s = collectedFrom(t, text)
+		}
 		answer := "the tool said: " + text
 		tracked, untracked := Scrub(answer, s), Scrub(answer, &Seen{})
-		for _, run := range seenWrapRunPattern.FindAllString(text, -1) {
+		read := text
+		if corpus[i].read != "" {
+			read = corpus[i].read
+		}
+		for _, run := range seenWrapRunPattern.FindAllString(read, -1) {
 			if !strings.Contains(untracked, run) && strings.Contains(tracked, run) {
 				failed++
 				if failed <= 10 {
@@ -412,5 +457,31 @@ func TestValueTrieMatchesStringsReplacer(t *testing.T) {
 		if got := replaceEachMatch(text, vals); got != want {
 			t.Fatalf("values %q, text %q:\n got %q\nwant %q", vals, text, got, want)
 		}
+	}
+}
+
+// A tracked value inside a longer token: the token's tail after the value,
+// up to a joiner directly before a line break, and the wrapped rest after
+// it are taken with the value. A tail with no joiner, or a joiner with no
+// rest after it, is kept as before; so is the token's head before the value.
+func TestSeenRedactTakesTheTokensTailAndRestAfterATrackedValue(t *testing.T) {
+	for _, tc := range []struct{ name, tracked, in, want string }{
+		{"a tail of a letter and a joiner", "ghp_SYNTHETICabcdefghijklmn", "a Xghp_SYNTHETICabcdefghijklmnY_\nREST1", "a X[redacted]"},
+		{"a tail of letters, the value inside", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmnzz-\nRESTPART", "x ghp_[redacted]"},
+		{"a tail of digits", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmn123.\nREST1\nnext: x", "x ghp_[redacted]\nnext: x"},
+		{"a mixed tail, three lines", "xoxb-SYNTH1-FAKE22", "v: xoxb-SYNTH1-FAKE22a1B2-\nNOTA-\nFAKE9Z", "v: [redacted]"},
+		{"a mixed tail, CRLF", "xoxb-SYNTH1-FAKE22", "v: xoxb-SYNTH1-FAKE22a1-b2_\r\nREST1\r\nok", "v: [redacted]\r\nok"},
+		{"a tail with no joiner", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmnzz\nREST1", "x ghp_[redacted]zz\nREST1"},
+		{"a tail ending in a joiner, no rest", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmnzz-\nRestart it.", "x ghp_[redacted]zz-\nRestart it."},
+		{"a tail ending in a joiner, a space before the break", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmnzz- \nREST1", "x ghp_[redacted]zz- \nREST1"},
+		{"a tail ending in a joiner, the end of the text", "SYNTHETICabcdefghijklmn", "x ghp_SYNTHETICabcdefghijklmnzz-", "x ghp_[redacted]zz-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s Seen
+			s.addPlain(tc.tracked, true, s.newGen())
+			if got := s.Redact(tc.in); got != tc.want {
+				t.Fatalf("Redact(%q)\n got %q\nwant %q", tc.in, got, tc.want)
+			}
+		})
 	}
 }
