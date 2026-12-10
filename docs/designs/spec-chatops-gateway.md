@@ -2376,7 +2376,10 @@ conversation prefix (`inject:`): conversation requests only, each request one en
 inject conversation's transcript (a `post`, or an `edit` naming the post an `update` key made),
 carrying the whole text, `replyTo` (the chain's root, as on a console frame) and `report: true`
 on a card's report, so the harness reads a relayed report back through the door's read route; a
-report is kept for the reply under it exactly as a console report is. The gateway subscribes
+report is kept for the reply under it exactly as a console report is. A gateway post that continues
+the message posted just before it, a chunk after the first of one long message the relay split,
+carries `continues: true` on its `post` entry (#9076), so a reader joins a message's chunks as one
+and keeps separate messages on separate lines. The gateway subscribes
 only with the inject door armed (`A2A_INJECT_LISTEN` and its token, which the operator renders
 only under `A2A_INJECT_BACKEND`), and the operator grants the subject (the agent's publish, the
 gateway's subscribe, APP's export and TRUSTED's import, each beside the console's) only under the

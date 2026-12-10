@@ -2051,12 +2051,22 @@ func (g *Gateway) post(conversation, text string) {
 	if strings.TrimSpace(text) == "" || g.unpostableTrigger(conversation) {
 		return
 	}
-	for _, chunk := range chatChunks(text, pieceSizeOf(g.adapter, conversation)) {
-		if _, err := g.adapter.Post(conversation, chunk); err != nil {
+	for i, chunk := range chatChunks(text, pieceSizeOf(g.adapter, conversation)) {
+		if _, err := g.postChunk(conversation, chunk, i > 0); err != nil {
 			g.log.Error("post failed", "conversation", conversation, "err", err)
 			return
 		}
 	}
+}
+
+// postChunk posts one chunk of a message: as a continuation of the post
+// before it when continues is set and the backend records that
+// (ContinuationPoster), otherwise as a post.
+func (g *Gateway) postChunk(conversation, chunk string, continues bool) (string, error) {
+	if cp, ok := g.adapter.(ContinuationPoster); ok && continues {
+		return cp.PostContinuation(conversation, chunk)
+	}
+	return g.adapter.Post(conversation, chunk)
 }
 
 // sessionForTask resolves a task to its conversation: the in-memory cache
