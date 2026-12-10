@@ -314,11 +314,17 @@ The worker pod:
 
 The bus:
 
-- A worker pod's own connection to the bus reaches the task subjects of each task of its
-  profile. A change that gives each task a connection of its own is planned (#3889) and not
-  merged.
-- With one profile that the teams share, those are the tasks of each team: their inputs and
-  their events.
+- A worker pod's own connection to the bus holds no grant on a task subject since #8846, the
+  last change of #3889: no publish on a task's events, no subscription to a task's input
+  subject and no consumer on `TASKS`. It holds the hand-off and the lease renewal of its own
+  pod, the pod's inbox and the profile's topics. A task's events, its follow-ups and its
+  cancels are on the task connection, which is for that one task and opens with the pod's
+  ServiceAccount token and the task credential that the dispatcher signs.
+- With one profile that the teams share, the pod's own connection thus reaches the task
+  subjects of no task, whichever team the task is of. That was the reach of #3889, which the
+  first condition of row 9 names. The hand-off stays on the pod's own connection. The
+  dispatcher's offer brings the submission of each task that it offers to this pod, and its
+  confirm brings the task's credentials.
 - Not checked: if a process of a task can use the pod's own connection.
 - Decided on 2026-11-30 (row 9): a bound profile ships only when a worker pod's own bus
   connection can no longer reach the tasks of other teams (#3889), or when the build shows

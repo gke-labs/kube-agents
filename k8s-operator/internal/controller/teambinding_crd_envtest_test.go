@@ -151,6 +151,8 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 			"spec.members[0].user", "should match"},
 		{"a user with a tab", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\tben" },
 			"spec.members[0].user", "should match"},
+		{"a user with a newline", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\nben" },
+			"spec.members[0].user", "should match"},
 		{"one person two times", func(b *agentv1alpha1.TeamBinding) {
 			b.Spec.Members = []agentv1alpha1.TeamBindingMember{{Backend: "slack", User: "ana"}, {Backend: "slack", User: "ana"}}
 		}, "spec.members[1]", "Duplicate value"},
@@ -222,9 +224,9 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 			b.Spec.Clusters[0].Namespaces = []agentv1alpha1.TeamBindingNamespace{"payments", agentv1alpha1.TeamBindingNamespace(name)}
 		}, "spec.clusters[0].namespaces[1]", teamBindingRefusedNamespaceMessage})
 	}
-	// The list of backends is closed: a requester that is no person gets no
-	// binding. A backend below that is added to the list makes its case fail.
-	for _, backend := range []string{"a2a", "console", "teams"} {
+	// Backends the enum does not list, and a listed one in another letter
+	// case. A backend below that is added to the enum makes its case fail.
+	for _, backend := range []string{"a2a", "console", "teams", "inject", "trigger", "Slack"} {
 		refused = append(refused, struct {
 			name         string
 			change       func(*agentv1alpha1.TeamBinding)
@@ -232,8 +234,9 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 		}{"the backend " + backend, func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].Backend = backend },
 			"spec.members[0].backend", "Unsupported value"})
 	}
-	// Each pattern refuses a dot and an upper case letter in the middle and
-	// at the end of the value, not only at its start.
+	// The pattern of each field below refuses a dot and an upper case letter
+	// at the start, in the middle and at the end of the value. Each value has
+	// one flaw.
 	type patternField struct {
 		name, field string
 		set         func(*agentv1alpha1.TeamBinding, string)
@@ -249,8 +252,12 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 			func(b *agentv1alpha1.TeamBinding, v string) { b.Spec.Clusters[0].Cluster.ProjectID = v }},
 		{"a location", "spec.clusters[0].cluster.location",
 			func(b *agentv1alpha1.TeamBinding, v string) { b.Spec.Clusters[0].Cluster.Location = v }},
+		{"a cluster name of the cluster", "spec.clusters[0].cluster.clusterName",
+			func(b *agentv1alpha1.TeamBinding, v string) { b.Spec.Clusters[0].Cluster.ClusterName = v }},
 	}
 	patternForms := []struct{ name, value string }{
+		{"a dot at the start", ".team-one"},
+		{"an upper case letter at the start", "Team-one"},
 		{"a dot in the middle", "team.one"},
 		{"a dot at the end", "team-one."},
 		{"an upper case letter in the middle", "teAm-one"},

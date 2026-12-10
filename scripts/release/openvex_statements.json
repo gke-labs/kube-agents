@@ -21,6 +21,32 @@
       "subcomponents": ["pkg:golang/golang.org/x/net@v0.57.0"],
       "assessed": "2026-12-09",
       "applies_from": "0.55.0"
+    },
+    {
+      "vulnerability": "CVE-2026-60002",
+      "images": ["agent-sandbox"],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "CVE-2026-60002 is an OpenSSH ssh client (before 10.4) use-after-free during host-key re-exchange. deploy/sandbox/Dockerfile deletes /usr/bin/ssh, scp, sftp, ssh-add, and ssh-agent and guards ssh, scp, and sftp at build time; entrypoint.sh uses ssh-keygen for host keys and starts sshd. Scanners still match the openssh-client dpkg dependency of openssh-server plus openssh-server and openssh-sftp-server.",
+      "status_notes": "Debian 13 (trixie) marks CVE-2026-60002 no-dsa (minor) at openssh 1:10.0p1-7+deb13u4; fixed upstream in OpenSSH 10.4 (Debian 1:10.4p1-1). Remove this statement when trixie ships an openssh fix (security update or backport) or openssh-client leaves the image.",
+      "subcomponents": [
+        "pkg:deb/debian/openssh-client",
+        "pkg:deb/debian/openssh-server",
+        "pkg:deb/debian/openssh-sftp-server"
+      ],
+      "assessed": "2026-12-09",
+      "applies_from": "0.55.0"
+    },
+    {
+      "vulnerability": "CVE-2026-60002",
+      "images": ["platform-agent"],
+      "status": "not_affected",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "CVE-2026-60002 needs a hostile SSH server swapping host keys on re-exchange. In operator-managed installs, no model code runs in platform-agent and SSH callers (Hermes, sandbox_exec.py, sandbox_mirror.py) use operator-pinned settings (/etc/hermes/config.yaml and .env) to reach only the paired agent-sandbox sshd (StrictHostKeyChecking=accept-new, root-owned keys in /var/lib/sandbox-sshd, default NetworkPolicy admits SSH only to it).",
+      "status_notes": "Debian 13 (trixie) marks CVE-2026-60002 no-dsa (minor) at openssh 1:10.0p1-7+deb13u4; fixed upstream in OpenSSH 10.4 (Debian 1:10.4p1-1). Remove this statement when DEBIAN_SNAPSHOT in deploy/docker/Dockerfile moves to a trixie openssh fix (security update or backport).",
+      "subcomponents": ["pkg:deb/debian/openssh-client"],
+      "assessed": "2026-12-09",
+      "applies_from": "0.55.0"
     }
   ]
 }
