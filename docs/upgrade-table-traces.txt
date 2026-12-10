@@ -24,3 +24,11 @@ c60609b81da533873f985d3fb229b4c67759b804 a helpers AgentProfile ships, off by de
 d926e5c7cbace4252d9fac494cd0966dab89a8b0 the operator owns Secret `<agent>-profile-identities`
 3255be62b877909afeab3e841796f990dce426d8 the `platform-agent` image has no `npm` or `npx`
 d7e50e96f9c4a0f5e1af3539f2bed1614487db90 a project-scoped grant or profile no longer runs a cluster task
+0818aff915a3ad5366e53e86743d4343b43c43d1 the A2A bus holds a bus image that would start a server below what has run or move one past a minor line
+4604deebc7336a2e47c9d558702f639204b64e29 the A2A console is removed; the web console is the supported web interface
+50f05920f9b3d37103eaab1bdc471eb1f6c2e38c a fleet audit's cluster child returns its collector's record as the command printed it
+42e575b8ad6d7d9d3a8054e1539f95a97d75bf22 the MCP server and the OKF memory curator run from a new `a2a-tools` image
+12f419fb73e4674966bd4341741c6c8f3f811ddd the operator's RBAC writes are limited to the objects it manages
+2662c2f2ae411777d2bc13420df5279e57aa0418 a profile worker's pod connection holds no grant on a task subject
+72e60dc6a0339e570d393ab638d81ce3d47bdf8c a session pod's first turn asks for the credential its submission couldn't carry
+33320c8364da3520b8170b740db7aa805441893d the task credential readers no longer accept a `report_run` claim

@@ -147,6 +147,10 @@ func (r *PlatformAgentReconciler) busReshapeRefusal(ctx context.Context, agent *
 		// The version walk and a migration don't run together (#8031).
 		return "the bus is stepping its NATS server version; ask again once A2ABusServerVersion reads Current", "walking", false
 	}
+	if msg, _ := r.a2aBusRollInFlight(ctx, agent); msg != "" {
+		// Nor a reshape over servers still rolling (#8986).
+		return msg + "; ask again once it has", "rolling", false
+	}
 	refusedForWidth := false
 	if !busProvisioned(agent) {
 		if refusedForWidth = r.busProvisionRefusedOnlyForWidth(ctx, agent); !refusedForWidth {
