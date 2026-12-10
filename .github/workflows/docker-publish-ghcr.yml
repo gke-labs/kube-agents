@@ -400,18 +400,6 @@ jobs:
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-helpers-cluster:${{ github.sha }}
 
-      # The helpers-cluster profile's persona (#5622): the same, with the
-      # cluster target as its parameters.
-      - name: Build and Push Helpers Cluster Persona
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        id: build-persona-helpers-cluster
-        with:
-          context: agents/helpers-cluster/persona
-          file: a2a/Dockerfile.persona-helpers-cluster
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-helpers-cluster:${{ github.sha }}
       # The helper scripts' leeway tools image (#5622): the leeway release
       # binary, its checksums verified against the release's sigstore bundle
       # in the build. The helpers-cluster AgentProfile mounts it.
