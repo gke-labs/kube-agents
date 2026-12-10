@@ -986,6 +986,28 @@ func TestTheMixedHoldUnderTheOperatorsImageIsNotReportedCurrentOnItsSecondPass(t
 	}
 }
 
+// A steady bus with a running server whose /varz never answers still
+// settles: a hold needs a server that answered behind the record, so an
+// unanswering one alone doesn't keep every reconcile reading (#8951).
+func TestASteadyBusWithAServerThatNeverAnswersStillSettles(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	unreadBusServers(rig, "test-agent-a2a-nats-1")
+	r := rig.poller.r
+	inner := r.busVarz
+	reads := 0
+	r.busVarz = func(ctx context.Context, a *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error) {
+		reads++
+		return inner(ctx, a, pod)
+	}
+	rig.reconcile()
+	for pass := 2; pass <= 4; pass++ {
+		reads = 0
+		if g := rig.reconcile(); g.message != "" || reads != 0 {
+			t.Fatalf("pass %d = %+v, %d /varz reads; want a settled bus read only when a pod changes", pass, g, reads)
+		}
+	}
+}
+
 // Hold rule: a normal step mid-roll (servers on the previous step, the
 // record already the new one) never holds.
 func TestTheHoldRuleLetsANormalStepRoll(t *testing.T) {

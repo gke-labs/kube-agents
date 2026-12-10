@@ -90,8 +90,8 @@ its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the 
 through the guard; the rollback floor is 0.51.0.
 
 **Amended 12/09 (#8568, #8951):** the walk holds on the servers it reads, not only on the record
-and the StatefulSet's image. This replaces the 12/06 paragraph's sentences on a record the bus
-doesn't run and a record below the running version. The gate needs at least one stream seen. A
+and the StatefulSet's image. This replaces the 12/06 paragraph's sentences on a one-server bus's gate, a
+record the bus doesn't run, and a record below the running version. The gate needs at least one stream seen. A
 one-server bus is judged by its server alone and needs `BusStreamsPresent` True; a larger one is
 held by it only when it is False, not while it is Unknown (as without the exporter image). A
 record naming a version no hop or running image has holds the bus unless every server runs it,
@@ -107,8 +107,9 @@ the bus is held, decided again on every reconcile. A hold offers a safe image wh
 When servers are more than a line apart it says no image is safe and names the ways out, removing
 the annotation (which loses the bus's data) among them. A bus on the image the operator renders
 (a pin included), at its record and not walking, is read again only when a bus pod changes, and
-only once its last read found every server answering at the record. Until then every reconcile
-reads it, so a hold is never reported `Current` because the bus looks steady. So the walk never
+only once its last read found every server that answered at the record. Until then every
+reconcile reads it, so a hold is never reported `Current` because the bus looks steady. A server
+that doesn't answer doesn't keep it reading. So the walk never
 renders below what has run.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
