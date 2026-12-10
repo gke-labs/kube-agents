@@ -44,12 +44,17 @@ A build with no count for an answer it produced (a record written before
 counts) adds 1; one whose newest count is 0 adds nothing. A weights file
 past `--max-bytes` is left out and counted; its key's answers then weigh 1.
 
-What fits under `--max-bytes` is chosen before anything downloads, in this
-order: answers in the older layout; alternates; room for a weights file for
-each key with two or more chosen alternates; slots whose key has a chosen
-answer; variants; messages; newest record first within each kind but the
-weights files, which go by key. Weights come straight after the answers they
-weigh, so a slot, variant or message never takes their room; the counts come
+What fits is chosen before anything downloads, under two budgets. What replay
+serves fits under `--max-bytes`, in this order: answers in the older layout;
+alternates; room for a weights file for each key with two or more chosen
+alternates; slots whose key has a chosen answer; variants. Stored messages,
+which are never served and are read only to diagnose a miss, fit under their
+own `--max-message-bytes` (#7036): neither budget can take the other's room, so
+a growing cache never leaves out a served object for a message, and a pooled
+window of served objects never leaves the lane with no messages. Within each
+kind the newest record goes first, but the weights files go by key. Weights
+come straight after the answers they weigh, so a slot or variant never takes
+their room; the counts come
 from the records, so a file is charged at its size over every chosen
 alternate, which is never less than the file written over the ones that
 arrive. An object is costed as the disk it takes, its size rounded up to
@@ -58,7 +63,7 @@ each new variant or alternate directory), from the size the record gives.
 What does not fit is left out and counted, never refused: the lane replays
 less rather than nothing. After the download each file is costed again at
 its real size in the same order (an object the nightly found already in the
-bucket can differ from the copy it recorded), and one past the bound is
+bucket can differ from the copy it recorded), and one past its budget's bound is
 removed and counted. The weights files are written once the alternates are
 in, by key, for every key two or more arrived for, whether or not the plan
 found room: one is left out (and counted) only when the arrived answers, and
@@ -81,7 +86,9 @@ class as collect_shadow.error_class names it, never gcloud's own text), so the
 lane stops before it spends a cluster on nothing. A bucket with no records
 lists empty (`records: 0`), not as a failure. Beside the counts by kind
 (`fetched`, `left_out`, `removed`), the line gives the disk the written cache
-takes as costed against `--max-bytes` (`disk`) and, per kind, the disk that
+takes as costed (`disk`, both budgets together, which is what a pod holds), the
+same per budget (`disk_by_budget`: `served` against `--max-bytes`, `messages`
+against `--max-message-bytes`) and, per kind, the disk that
 what did not fit would have taken (`left_out_bytes`): the objects the plan
 left out, at the size their record gives (an alternate no in-window record
 sizes is charged as an empty file), and those removed after the download for
@@ -96,13 +103,24 @@ enough to fetch, of the lane's mode and forge, at any normalizer version
 (main's can differ from the recording's, which is the point). A night is one
 run of the nightly schedule: its builds all start together from the same main
 and publish over the next hours. A build's start is the creation time of its
-first record, and the newest night is every such build that started within
-NIGHT_SPAN_HOURS of the newest one. A build whose newest record lists no
+first record, and graded builds whose starts are no more than NIGHT_SPAN_HOURS
+apart, one after another, are one night. The night chosen is the newest whose
+builds name more than half of the jobs the window's graded builds name (each
+record's `job.name`, one per shard; NIGHT_ROSTER_SHARE). So a rerun of one
+shard later in the day never takes over from the night that ran every shard,
+while tonight's shards do once most of them have graded a run (every shard
+had by about 01:30 UTC on 2026-12-07 and -08), a night missing a shard or two
+included, and so does a rerun of most shards. When a newer night is passed
+over, the summary names its builds and the jobs it lacked
+(`passed_over_builds`, `missing_jobs`). With no night of most shards in the
+window (tonight not graded yet, the last full night aged down to a shard or
+two), it takes the night with the most jobs, the older on a tie, and the
+summary says `no_majority`. A build whose newest record lists no
 graded run (`runs` empty: one not yet past its first verdict, or a lane that
 grades no case on this matrix, such as the Slack nightly) never sets the
-night, here or in `--night-out`; its objects and runs are fetched as
-before. A build's records all name its job, so it reads the newest record
-of each build; only when the night's builds name more
+night, here or in `--night-out`; its objects and runs are fetched as before.
+A build's records all name its job, so it reads the newest record of each
+build; only when the night's builds name more
 than one commit does it read all their records, and print the commit whose
 records confirmed answers to the most keys (a key's several alternates
 counting once), saying so on stderr. Any listed key
@@ -121,12 +139,13 @@ newest night (a presubmit's base) anchors on the newest night it descends
 from, among the builds with a record within `--max-age-hours`: the search is
 no deeper than the window, so a base older than every night in it finds none,
 and a caller with older bases needs a wider window. The filter comes before
-the night and before the tie-break: the night is every remaining build that
-started within NIGHT_SPAN_HOURS of the newest remaining one, and the
-most-confirmed rule picks among ancestors only, so a non-ancestor neither wins
-nor shifts the window. A build naming no commit cannot be shown to be an
-ancestor and is left out. A commit git cannot read in that repository (absent
-from a shallow clone) counts as unknown, never as an ancestor: this reads the
+the night and before the tie-break: nights and the jobs they are measured
+against are made of the remaining builds, and the most-confirmed rule picks
+among ancestors only, so a non-ancestor neither wins, nor joins a night, nor
+counts toward any night's jobs.
+A build naming no commit cannot be shown to be an ancestor and is left out. A
+commit git cannot read in that repository (absent from a shallow clone)
+counts as unknown, never as an ancestor: this reads the
 repository and never fetches, so the caller decides how deep a clone it
 trusts (a shallow one can also answer "no" for a real ancestor past its
 boundary, which leaves an older night or none, never a wrong one). With
@@ -178,18 +197,22 @@ LS_TOTAL_PREFIX = "TOTAL:"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
 SECONDS_PER_HOUR = 3600
 DEFAULT_MAX_AGE_HOURS = 30.0
-# How far before the newest graded build's start a build may have started and
-# still be the same night (--print-commit, --night-out). A build's start is its
-# first record, and a night's shards all start from the 00:00 UTC schedule:
-# their first records land within the first hour or so (00:27-00:47 UTC on
-# 2026-11-11 and -12), a shard that waited for a pool project somewhat later.
-# Four hours keeps those shards together and leaves out builds that started
-# more than four hours before the newest one. It does not leave out a build
-# that started later: a Deck rerun of a nightly shard whose records list
-# graded runs starts after the night and becomes the newest night on its own
-# (gke-labs/kube-agents#8230). A build with no graded run never anchors the
-# night (graded()).
+# The longest gap between two graded builds' starts that still keeps them in
+# one night (--print-commit, --night-out). A build's start is its first record,
+# and a night's shards all start from the 00:00 UTC schedule: their first
+# records land within the first hour or so (00:20-00:32 UTC on 2026-12-07 and
+# -08), a shard that waited for a pool project somewhat later. Four hours keeps
+# those shards together and splits them from the night before. A build with no
+# graded run never joins a night (graded()). A Deck rerun of one nightly shard
+# later in the day is a night of its own, and is passed over: the night chosen
+# is the newest whose graded builds name more than NIGHT_ROSTER_SHARE of the
+# jobs the window's graded builds name (newest_night(), gke-labs/kube-agents#8230).
 NIGHT_SPAN_HOURS = 4.0
+# More than this share of the window's shards (jobs) makes a night the one the
+# lane anchors on. Half: a night missing a shard or two still takes over (7 of
+# the 29 nights from 2026-11-11 to 12-09 UTC had one with no graded run), and a
+# rerun of one shard does not while a night of most shards is in the window.
+NIGHT_ROSTER_SHARE = 0.5
 # --print-commit's staging: each build's newest record, then a contested night's records.
 NEWEST_RECORDS_DIR = "newest"
 NIGHT_RECORDS_DIR = "night"
@@ -204,8 +227,13 @@ SECONDS_PER_DAY = 86400
 # an empty bucket, not a failure.
 LS_MATCHED_NOTHING_RE = re.compile(r"matched no objects", re.IGNORECASE)
 LIST_FAILED = "list_failed"
-# The replay lane's limit (REPLAY_LANE_CACHE_MAX_BYTES in hack/ci-env.sh), which it passes.
+# The replay lane's limit for what replay serves (REPLAY_LANE_CACHE_MAX_BYTES in hack/ci-env.sh),
+# which it passes: answers, alternates, weights, slots and variants.
 DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
+# The replay lane's separate limit for stored messages (REPLAY_LANE_MESSAGE_MAX_BYTES), which are never
+# served, only read to diagnose a miss: their own budget, so the served kinds never take their room and
+# they never take the served kinds' (#7036).
+DEFAULT_MAX_MESSAGE_BYTES = 512 * 1024 * 1024
 # The cost of an object on the pod's disk: whole blocks, and a block for its
 # directory entry (spool.py counts blocks for the same reason).
 DISK_BLOCK_BYTES = 4096
@@ -230,10 +258,15 @@ ZERO_COUNT = "zero_count"
 UNKNOWN_SIZE = 0
 # The weights files written beside the alternates (replay_cache.WEIGHTS_DIR), by name in the summary.
 WEIGHTS = replay_cache.WEIGHTS_DIR
-# Summary fields: the disk what was written takes, as disk_cost charges it
-# against --max-bytes, and per kind the disk what was left out would have taken.
+# Summary fields: the disk what was written takes, as disk_cost charges it, both budgets
+# together (each budget's own figure, and bound, is SUMMARY_DISK_BY_BUDGET's), and per kind
+# the disk what was left out would have taken.
 SUMMARY_DISK = "disk"
 SUMMARY_LEFT_OUT_BYTES = "left_out_bytes"
+# Summary field: the disk the written cache takes per budget, each bounded by its own limit.
+SUMMARY_DISK_BY_BUDGET = "disk_by_budget"
+BUDGET_SERVED = "served"
+BUDGET_MESSAGES = "messages"
 # --ancestor-of: `git merge-base --is-ancestor` exits 0 for an ancestor (or the
 # commit itself), 1 for none; anything else (128 for an object git can't read)
 # leaves the commit unknown. A lookup is local, so a minute is generous.
@@ -264,6 +297,11 @@ class NightCommit:
     # commit is not an ancestor, or is one git can't read (or names none).
     not_ancestor_builds: int = 0
     unknown_ancestry_builds: int = 0
+    # Newer nights' builds passed over for lacking a job the chosen night ran, and those jobs.
+    passed_over_builds: List[str] = field(default_factory=list)
+    missing_jobs: List[str] = field(default_factory=list)
+    # No night named most of the window's jobs, so the night with the most was taken.
+    no_majority: bool = False
 
 
 Ancestry = Callable[[str], Optional[bool]]
@@ -347,8 +385,10 @@ class Fetched:
     # Per kind, what did not fit would have taken on disk (disk_cost): left out
     # by the plan at the record's size, or removed at download at the real size.
     left_out_bytes: Dict[str, int] = field(default_factory=dict)
-    # What the written objects take on disk (disk_cost), the figure --max-bytes bounds.
+    # What the written objects take on disk (disk_cost), both budgets together: what the pod holds.
     disk: int = 0
+    # The same per budget (budget_of): served under --max-bytes, messages under --max-message-bytes.
+    disk_by_budget: Dict[str, int] = field(default_factory=dict)
     removed: Dict[str, int] = field(default_factory=dict)
     # Alternates the lane may not load (NOT_PRODUCED, ZERO_COUNT).
     skipped: Dict[str, int] = field(default_factory=dict)
@@ -364,6 +404,11 @@ class Fetched:
         """Count one object of `kind` left out, and the disk it would have taken."""
         self.count(self.left_out, kind)
         self.count(self.left_out_bytes, kind, cost)
+
+
+def budget_of(kind: str) -> str:
+    """The budget a kind's objects are charged to: stored messages have their own (#7036)."""
+    return BUDGET_MESSAGES if kind == P.MESSAGES else BUDGET_SERVED
 
 
 def disk_cost(size: int) -> int:
@@ -422,28 +467,71 @@ def graded(record: Dict[str, object]) -> bool:
     return isinstance(runs, list) and len(runs) > 0
 
 
-def newest_night(started: Dict[str, float], commits: Dict[str, str]) -> Tuple[List[str], Dict[str, List[str]], int]:
-    """The newest night among `commits`' builds (module docstring, --print-commit).
+def newest_night(started: Dict[str, float], commits: Dict[str, str],
+                 names: Dict[str, str]) -> Tuple[List[str], Dict[str, List[str]], int, List[str], List[str], bool]:
+    """The newest night that ran most of the window's shards (module docstring, --print-commit).
 
     `started` is each build's first record's creation time; `commits` the
     commit each graded build (graded()) of the lane's mode and forge names,
-    empty for none.
-    Returns the night's builds, those by the commit they name, and how many name none.
+    empty for none; `names` the job each of them names (its newest record's
+    job name, one per shard of the schedule), empty for none.
+
+    The builds, by start, split into nights wherever two starts are more than
+    NIGHT_SPAN_HOURS apart; graded reruns that each start within the span of
+    the one before chain into one night, which can then name several commits
+    (night_commit()'s most-confirmed rule decides). The window's roster is
+    every job any of these builds names. The night chosen is the newest whose
+    builds name more than half of the roster, so a rerun of one shard later in
+    the day never takes over from the night that ran them all
+    (gke-labs/kube-agents#8230), while tonight's shards do once most of them
+    have graded a run, a night missing a shard or two included. A rerun of
+    most shards does too. The roster is the whole window's, never only the
+    older night's builds still in it, so a night aging out shard by shard
+    never lets a one-shard rerun count as most of it while a night of most
+    shards is in the window. With no such night (tonight has graded nothing
+    yet, and the last full night has aged out down to a shard or two), the
+    night with the most jobs, the oldest of those tied, so a rerun does not
+    displace what is left of the night before it; the caller reports that no
+    night had most. With no job named at all, the newest night. A build
+    naming no job counts for no job.
+    Returns the night's builds, those by the commit they name, how many name
+    none, the builds of newer nights passed over with the roster's jobs they
+    lacked, so a lane held on an older night says why, and whether no night
+    had most of the roster.
     """
     if not commits:
-        return [], {}, 0
-    newest = max(started[build] for build in commits)
-    builds = sorted(b for b in commits if started[b] >= newest - NIGHT_SPAN_HOURS * SECONDS_PER_HOUR)
+        return [], {}, 0, [], [], False
+    nights: List[List[str]] = []
+    for build in sorted(commits, key=lambda b: (started[b], b)):
+        if nights and started[build] - started[nights[-1][-1]] <= NIGHT_SPAN_HOURS * SECONDS_PER_HOUR:
+            nights[-1].append(build)
+        else:
+            nights.append([build])
+    jobs = [{names.get(b, "") for b in night} - {""} for night in nights]
+    roster: Set[str] = set().union(*jobs)
+    most = [i for i, night_jobs in enumerate(jobs) if len(night_jobs) > NIGHT_ROSTER_SHARE * len(roster)]
+    if most:
+        pick = most[-1]
+    elif roster:
+        pick = max(range(len(nights)), key=lambda i: (len(jobs[i]), -i))
+    else:
+        pick = len(nights) - 1
+    chosen = nights[pick]
+    passed = [b for night in nights[pick + 1:] for b in night]
+    lacked: Set[str] = set().union(*(roster - night_jobs for night_jobs in jobs[pick + 1:]))
+    builds = sorted(chosen)
     commit_builds: Dict[str, List[str]] = {}
     for build in builds:
         if commits[build]:
             commit_builds.setdefault(commits[build], []).append(build)
-    return builds, commit_builds, sum(1 for b in builds if not commits[b])
+    return (builds, commit_builds, sum(1 for b in builds if not commits[b]), sorted(passed), sorted(lacked),
+            bool(roster) and not most)
 
 
 class Fetcher:
     def __init__(self, *, bucket: str, version: str, run: Run, max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
-                 max_bytes: int = DEFAULT_MAX_BYTES, clock: Callable[[], float] = time.time,
+                 max_bytes: int = DEFAULT_MAX_BYTES, max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
+                 clock: Callable[[], float] = time.time,
                  mode: str = P.MODE_NEXT, forge: str = P.DEFAULT_FORGE, ancestry: Optional[Ancestry] = None):
         self.bucket = bucket
         # --ancestor-of: the night is chosen among builds whose commit this says is an ancestor.
@@ -456,7 +544,12 @@ class Fetcher:
         self.max_age_seconds = max_age_hours * SECONDS_PER_HOUR
         self.verdict_age_seconds = max(CACHE_LIFECYCLE_DAYS * SECONDS_PER_DAY, self.max_age_seconds)
         self.max_bytes = max_bytes
+        self.max_message_bytes = max_message_bytes
         self.clock = clock
+
+    def limit(self, budget: str) -> int:
+        """A budget's bound: --max-message-bytes for stored messages, --max-bytes for the rest."""
+        return self.max_message_bytes if budget == BUDGET_MESSAGES else self.max_bytes
 
     def _gcloud(self, kind: str, args: Sequence[str], input: Optional[bytes] = None) -> Optional[subprocess.CompletedProcess]:
         return self.run(kind, ["gcloud", "storage", *args], GCLOUD_TIMEOUT_SECONDS, input=input, env=GCLOUD_ENV)
@@ -564,6 +657,12 @@ class Fetcher:
         job = record.get(P.RECORD_JOB)
         return isinstance(job, dict) and job.get(P.JOB_MODE) == self.mode and job.get(P.JOB_FORGE) == self.forge
 
+    def _job_name(self, record: Dict[str, object]) -> str:
+        """The job a record names (its shard of the schedule), or empty for none or one that is not a string."""
+        job = record.get(P.RECORD_JOB)
+        name = job.get(P.JOB_NAME, "") if isinstance(job, dict) else ""
+        return name if isinstance(name, str) else ""
+
     def _commit(self, record: Dict[str, object]) -> str:
         """The commit a record's job names, or empty for none; Refused on one that is not a commit."""
         job = record.get(P.RECORD_JOB)
@@ -632,6 +731,7 @@ class Fetcher:
         stage = tempfile.mkdtemp(prefix=STAGING_PREFIX)
         try:
             commits: Dict[str, str] = {}
+            names: Dict[str, str] = {}
             for key, record in self._read_records(sorted(newest_key.values()), os.path.join(stage, NEWEST_RECORDS_DIR)).items():
                 if not isinstance(record, dict):
                     continue
@@ -642,13 +742,16 @@ class Fetcher:
                     continue
                 if not graded(record):
                     continue
-                commits[RECORD_KEY_RE.match(key).group(1)] = commit  # type: ignore[union-attr]
+                build = RECORD_KEY_RE.match(key).group(1)  # type: ignore[union-attr]
+                commits[build] = commit
+                names[build] = self._job_name(record)
             if self.ancestry is not None:
                 commits, result.not_ancestor_builds, result.unknown_ancestry_builds = ancestor_builds(
                     commits, self.ancestry)
             if not commits:
                 return result
-            result.builds, result.commit_builds, result.uncommitted_builds = newest_night(started, commits)
+            (result.builds, result.commit_builds, result.uncommitted_builds, result.passed_over_builds,
+             result.missing_jobs, result.no_majority) = newest_night(started, commits, names)
             if len(result.commit_builds) == 1:
                 result.commit = next(iter(result.commit_builds))
             if len(result.commit_builds) <= 1:
@@ -677,7 +780,7 @@ class Fetcher:
     def _plan(self, confirmed: List[Tuple[str, int, str]], result: Fetched,
               produced_by: Dict[str, Set[Tuple[str, str]]], counted: Dict[str, Dict[Tuple[str, str], int]],
               ) -> Dict[str, List[Tuple[str, int, str]]]:
-        """What fits under max_bytes, by kind in PRIORITY order; the rest counted as left out.
+        """What fits, by kind in PRIORITY order, each kind under its budget's bound (budget_of); the rest counted as left out.
 
         Once the alternates are chosen, the room for each weights file they
         need (a key with two or more) is charged before slots, at its size
@@ -692,8 +795,9 @@ class Fetcher:
         answers: Set[str] = set()
         contexts: Set[str] = set()
         alternates_of: Dict[str, List[str]] = {}
-        used = 0
+        used: Dict[str, int] = {BUDGET_SERVED: 0, BUDGET_MESSAGES: 0}
         for kind in PRIORITY:
+            budget = budget_of(kind)
             for name, size, target in by_kind[kind]:
                 if kind == P.SLOTS and target not in answers:
                     result.leave_out(kind, disk_cost(size))
@@ -702,10 +806,10 @@ class Fetcher:
                 context = nested_dir(name)
                 if context and context not in contexts:
                     cost += DISK_BLOCK_BYTES
-                if used + cost > self.max_bytes:
+                if used[budget] + cost > self.limit(budget):
                     result.leave_out(kind, cost)
                     continue
-                used += cost
+                used[budget] += cost
                 if context:
                     contexts.add(context)
                 key = P.answered_key(name)
@@ -721,8 +825,8 @@ class Fetcher:
                 if len(names) < 2:
                     continue
                 cost = weights_cost(weights_of(fingerprint, names, produced_by, counted))
-                if used + cost <= self.max_bytes:
-                    used += cost
+                if used[BUDGET_SERVED] + cost <= self.max_bytes:
+                    used[BUDGET_SERVED] += cost
         return chosen
 
     def _write_weights(self, dest: str, produced_by: Dict[str, Set[Tuple[str, str]]],
@@ -731,8 +835,9 @@ class Fetcher:
         """A weights file (replay_cache.WEIGHTS_DIR) for every key two or more alternates arrived for, within the bound.
 
         Run once the alternates are in and before any slot, variant or
-        message, by key; `used` is what the arrived objects take at their
-        real size. A key with one answer has nothing to weigh. A file past
+        message, by key; `used` is what the arrived served objects take at
+        their real size (the served budget: a weights file is never charged
+        to the messages'). A key with one answer has nothing to weigh. A file past
         the bound is left out and counted: its key's answers then each weigh
         1. Returns the bytes used, these files included.
         """
@@ -758,6 +863,7 @@ class Fetcher:
         for created, key in listed:  # oldest first: a build's first record sets its start
             started.setdefault(RECORD_KEY_RE.match(key).group(1), created)  # type: ignore[union-attr]
         commits: Dict[str, str] = {}
+        names: Dict[str, str] = {}
         keys = [key for created, key in listed if created >= now - self.max_age_seconds]
         # Each build's newest in-window record, as night_commit() reads it: only it can set the night.
         newest_key: Dict[str, str] = {}
@@ -822,6 +928,7 @@ class Fetcher:
                 # Its newest record decides, as in night_commit(): an older one listing runs does not,
                 # nor does one behind a newest record that is unreadable or names no job.
                 if key == newest_key[build] and graded(record):
+                    names.setdefault(build, self._job_name(record))
                     try:
                         commits.setdefault(build, self._commit(record))
                     except Refused:
@@ -856,7 +963,8 @@ class Fetcher:
             result.objects = len(confirmed)
             chosen = self._plan(list(confirmed.values()), result, produced_by, counted)
             prefix = P.cache_prefix(self.bucket, self.version)
-            used = 0
+            # Per budget (budget_of), at the real sizes.
+            used: Dict[str, int] = {BUDGET_SERVED: 0, BUDGET_MESSAGES: 0}
             contexts: Set[str] = set()
             answers: Set[str] = set()
             # Each key's alternates that arrived, for its weights file.
@@ -864,10 +972,12 @@ class Fetcher:
             for kind in PRIORITY:
                 if kind == P.SLOTS:
                     # Right after the alternates, before anything below them can take the room.
-                    used = self._write_weights(dest, produced_by, counted, answers_of, used, result)
+                    used[BUDGET_SERVED] = self._write_weights(dest, produced_by, counted, answers_of,
+                                                              used[BUDGET_SERVED], result)
                 if not chosen[kind]:
                     continue
                 into = os.path.join(stage, kind)
+                budget = budget_of(kind)
                 self._download("fetch_objects", [f"{prefix}/{name}" for name, _, _ in chosen[kind]], into)
                 for name, _, target in chosen[kind]:
                     got = os.path.join(into, os.path.basename(name))
@@ -881,11 +991,11 @@ class Fetcher:
                     context = nested_dir(name)
                     if context and context not in contexts:
                         cost += DISK_BLOCK_BYTES
-                    if used + cost > self.max_bytes:
+                    if used[budget] + cost > self.limit(budget):
                         result.count(result.removed, kind)
                         result.count(result.left_out_bytes, kind, cost)
                         continue
-                    used += cost
+                    used[budget] += cost
                     if context:
                         contexts.add(context)
                     target_path = object_path(dest, name)
@@ -900,12 +1010,13 @@ class Fetcher:
                     result.downloaded += 1
                     result.bytes += size
                     result.count(result.by_kind, kind)
-            result.disk = used
+            result.disk = sum(used.values())
+            result.disk_by_budget = dict(used)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
         if self.ancestry is not None:
             commits = ancestor_builds(commits, self.ancestry)[0]
-        result.night_builds, result.night_commit_builds, _ = newest_night(started, commits)
+        result.night_builds, result.night_commit_builds, *_ = newest_night(started, commits, names)
         if runs_out:
             with open(runs_out, "w", encoding=TEXT_ENCODING) as handle:
                 json.dump(result.runs, handle, sort_keys=True)
@@ -988,6 +1099,10 @@ def print_commit(fetcher: Fetcher) -> int:
     summary.update(records=night.records, other_job_records=night.other_job_records, builds=night.builds,
                    uncommitted_builds=night.uncommitted_builds, commit_builds=night.commit_builds,
                    answers=night.answers)
+    if night.passed_over_builds:
+        summary.update(passed_over_builds=night.passed_over_builds, missing_jobs=night.missing_jobs)
+    if night.no_majority:
+        summary["no_majority"] = True
     ancestry = fetcher.ancestry
     if ancestry is not None:
         summary.update(ancestor_of=getattr(ancestry, "target", ""), not_ancestor_builds=night.not_ancestor_builds,
@@ -1020,7 +1135,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--version", default=normalizer.NORMALIZER_VERSION,
                         help="the normalizer version to fetch (default: this checkout's)")
     parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS)
-    parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES)
+    parser.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES,
+                        help="the disk bound for what replay serves (answers, alternates, weights, slots, variants)")
+    parser.add_argument("--max-message-bytes", type=int, default=DEFAULT_MAX_MESSAGE_BYTES,
+                        help="the separate disk bound for stored messages, which are never served")
     parser.add_argument("--forge", default="", help="the lane's EVAL_FORGE (empty is github)")
     parser.add_argument("--ancestor-of", default="",
                         help="choose the newest night among builds whose commit is this commit or an ancestor of it")
@@ -1044,6 +1162,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     job = P.job_identity("", args.forge)
     fetcher = Fetcher(bucket=args.bucket, version=args.version, run=default_run,
                       max_age_hours=args.max_age_hours, max_bytes=args.max_bytes,
+                      max_message_bytes=args.max_message_bytes,
                       mode=job[P.JOB_MODE], forge=job[P.JOB_FORGE], ancestry=ancestry)
     if args.print_commit:
         return print_commit(fetcher)
@@ -1065,6 +1184,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    downloaded=result.downloaded, bytes=result.bytes, fetched=result.by_kind,
                    left_out=result.left_out, removed=result.removed, skipped=result.skipped)
     summary[SUMMARY_DISK] = result.disk
+    summary[SUMMARY_DISK_BY_BUDGET] = result.disk_by_budget
     summary[SUMMARY_LEFT_OUT_BYTES] = result.left_out_bytes
     print(json.dumps(summary, sort_keys=True))
     return 0 if answers_arrived(args.dest) else 1

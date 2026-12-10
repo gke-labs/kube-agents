@@ -30,6 +30,8 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import billing_catalogue
+import billing_export
 from command_policy import Decision
 import credential_proxy_client
 
@@ -76,7 +78,8 @@ REFUSED_HOSTS = frozenset(
 # API might normalise -- through the project position. The table does not
 # constrain *which* project; the `gcloud` allowlist takes the same position and
 # its comment says why. IAM bounds the project set, this table bounds the
-# operation.
+# operation. The two billing routes take BILLING_JOB_PROJECT instead, a dotted
+# domain prefix included, since the setting's job project may carry one.
 PROJECT = r"(?:(?:[a-z][a-z0-9-]{0,15}:)?[a-z][a-z0-9-]{4,28}[a-z0-9]|[1-9][0-9]{0,18})"
 
 # A Cloud Trace v1 trace id as the API returns it: a 128-bit value as 32
@@ -101,6 +104,22 @@ GKE_CLUSTER = r"[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?"
 CLOUDBILLING_SERVICE_ID = r"[A-Za-z0-9-]+"
 CLOUDBILLING_SERVICES_LIST_RULE = "gcp.api.cloudbilling.services-list"
 CLOUDBILLING_SKUS_LIST_RULE = "gcp.api.cloudbilling.skus-list"
+
+# Cluster Director ML Diagnostics (`hypercomputecluster.googleapis.com/v1alpha`):
+# location is `global`, `-` (all locations), or a standard GCP region/zone; each
+# resource id starts with an alphanumeric character and admits only alphanumerics,
+# hyphens, underscores, and dots (no `/`, `:`, or leading `.`, so child paths,
+# path traversal, and custom `:methods` stay refused).
+MLDIAG_LOCATION = rf"(?:global|{GKE_LOCATION})"
+MLDIAG_RESOURCE_ID = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+HYPERCOMPUTE_MLRUNS_LIST_RULE = "gcp.api.hypercomputecluster.mlruns-list"
+HYPERCOMPUTE_MLRUNS_GET_RULE = "gcp.api.hypercomputecluster.mlruns-get"
+HYPERCOMPUTE_EVENTS_LIST_RULE = "gcp.api.hypercomputecluster.monitored-events-list"
+HYPERCOMPUTE_EVENTS_GET_RULE = "gcp.api.hypercomputecluster.monitored-events-get"
+HYPERCOMPUTE_TARGETS_LIST_RULE = "gcp.api.hypercomputecluster.profiler-targets-list"
+HYPERCOMPUTE_TARGETS_GET_RULE = "gcp.api.hypercomputecluster.profiler-targets-get"
+HYPERCOMPUTE_SESSIONS_LIST_RULE = "gcp.api.hypercomputecluster.profiler-sessions-list"
+HYPERCOMPUTE_SESSIONS_GET_RULE = "gcp.api.hypercomputecluster.profiler-sessions-get"
 
 # What a host may look like, in the table and in a request: a lower-case DNS
 # name with at least one dot. No scheme, no port, no path, no user info, no
@@ -130,6 +149,21 @@ LOGGING_BODY_KEYS = frozenset(
 LOGGING_ORDERS = frozenset({"timestamp asc", "timestamp desc"})
 LOGGING_MAX_PAGE_SIZE = 1000
 _LOGGING_RESOURCE = re.compile(rf"projects/{PROJECT}")
+
+
+# The billing export queries (docs/designs/billing-export-queries.md). The two
+# routes enter through the relay's door and are not forwards: the broker runs
+# the sequence in `billing_export` itself, from a query's name and parameters,
+# and no caller text reaches BigQuery as SQL, a job or a table. The job id
+# segment is the shape of the ids the broker makes, so the results route admits
+# no child path and no job made elsewhere by name.
+BILLING_QUERY_RULE = "gcp.api.bigquery.billing-query"
+BILLING_RESULTS_RULE = "gcp.api.bigquery.billing-results"
+BILLING_RULES = frozenset({BILLING_QUERY_RULE, BILLING_RESULTS_RULE})
+BILLING_JOB_ID = rf"{billing_export.JOB_ID_PREFIX}[0-9a-f]{{{billing_export.JOB_ID_DIGEST_CHARS}}}"
+# The job project as the setting may write it, a domain prefix included
+# (`example.com:finops`), which `PROJECT` does not take.
+BILLING_JOB_PROJECT = billing_catalogue.PROJECT_ID_PATTERN
 
 
 @dataclass(frozen=True)
@@ -336,6 +370,99 @@ API_READ_ROUTES: tuple[ApiRoute, ...] = (
         re.compile(rf"^v1/services/{CLOUDBILLING_SERVICE_ID}/skus$"),
         CLOUDBILLING_SKUS_LIST_RULE,
     ),
+    # Cluster Director ML Diagnostics reads (for TPU performance degradation and
+    # MXLA hang troubleshooting skills, #6971): list/describe machine learning
+    # runs, monitored events, profiler targets, and profiler sessions. Writes
+    # (including `POST .../profilerSessions` capture), cluster mutations,
+    # operations, and every other path stay refused.
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/machineLearningRuns$"),
+        HYPERCOMPUTE_MLRUNS_LIST_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}$"
+        ),
+        HYPERCOMPUTE_MLRUNS_GET_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/monitoredEvents$"
+        ),
+        HYPERCOMPUTE_EVENTS_LIST_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/monitoredEvents/{MLDIAG_RESOURCE_ID}$"
+        ),
+        HYPERCOMPUTE_EVENTS_GET_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/profilerTargets$"
+        ),
+        HYPERCOMPUTE_TARGETS_LIST_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/profilerTargets/{MLDIAG_RESOURCE_ID}$"
+        ),
+        HYPERCOMPUTE_TARGETS_GET_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/profilerSessions$"
+        ),
+        HYPERCOMPUTE_SESSIONS_LIST_RULE,
+    ),
+    ApiRoute(
+        "hypercomputecluster.googleapis.com",
+        API_READ_METHOD,
+        re.compile(
+            rf"^v1alpha/projects/{PROJECT}/locations/{MLDIAG_LOCATION}/"
+            rf"machineLearningRuns/{MLDIAG_RESOURCE_ID}/profilerSessions/{MLDIAG_RESOURCE_ID}$"
+        ),
+        HYPERCOMPUTE_SESSIONS_GET_RULE,
+    ),
+    # The install's own billing export, read by named query. Neither route is
+    # forwarded: `runs_in_broker` hands them to `billing_export.Runner`, which
+    # refuses both unless the install wrote the billing setting. Every other
+    # BigQuery path and method stays refused: datasets, tables, `tabledata`,
+    # `jobs/<id>`, job listing, cancel, and a `jobs` POST that carries SQL
+    # (the body check takes a query's name, its parameters and a request id).
+    ApiRoute(
+        billing_export.BIGQUERY_HOST,
+        API_BODY_METHOD,
+        re.compile(rf"^{billing_export.BIGQUERY_API}/projects/{BILLING_JOB_PROJECT}/jobs$"),
+        BILLING_QUERY_RULE,
+        body=billing_export.check_request_body,
+    ),
+    ApiRoute(
+        billing_export.BIGQUERY_HOST,
+        API_READ_METHOD,
+        re.compile(rf"^{billing_export.BIGQUERY_API}/projects/{BILLING_JOB_PROJECT}/queries/{BILLING_JOB_ID}$"),
+        BILLING_RESULTS_RULE,
+    ),
 )
 
 
@@ -406,6 +533,11 @@ _BODY_CHECKS = {route.rule_id: route.body for route in API_READ_ROUTES if route.
 def response_projection(rule_id: str) -> Callable[[bytes], bytes | None] | None:
     """The projection the allowed route `rule_id` applies to a 2xx body, if any."""
     return _PROJECTIONS.get(rule_id)
+
+
+def runs_in_broker(rule_id: str) -> bool:
+    """Whether the allowed route `rule_id` is answered by the broker's own sequence, not forwarded."""
+    return rule_id in BILLING_RULES
 
 
 def carries_body(rule_id: str) -> bool:

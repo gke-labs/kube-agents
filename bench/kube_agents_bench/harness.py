@@ -432,6 +432,13 @@ _QUESTION_SECTION = "Question from delegated task {tid}:\n{text}"
 # chunk reopens it with a bare fence), and a pipe table's delimiter row, which
 # with its header row heads the next chunk of a table cut across posts.
 _ASK_MARK = "❓ "
+#: The working note a profile task's worker publishes while its children run
+#: (worker-adapter childwait.go, waitingNote), as the relay posts it: the
+#: status-note prefix (relay.go, applyStatus) and "waiting on N delegated
+#: task(s)". Only that note: the relay prefixes every non-final status text
+#: the same way, a steer refusal included, and an answer may open with the
+#: same emoji.
+_WAITING_NOTE = re.compile(re.escape(slack.STATUS_NOTE_PREFIX) + r"waiting on \d+ delegated tasks?")
 _CHUNK_FENCE = "```"
 _CHUNK_FENCE_CLOSE = "\n```"
 _TABLE_DELIMITER_ROW = re.compile(r"^[ \t]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
@@ -593,6 +600,17 @@ DELEGATION_CEILING_MARKER = "KUBE_AGENTS_DELEGATION_CEILING"
 # ``test_scoring.py`` asserts the two agree.
 DELEGATION_FALLBACK_NOTE = "the delegation wait fell back to the trajectory's cards"
 
+# Leads the errors line that says a repetition was not independent of an
+# earlier one (#4658): cards an earlier run's purge owed were still on the
+# board when this run started, or their retry failed, so its role-history
+# digest could show their summaries; or a card this run waited on was filed
+# before it started, handed back by its idempotency key (#4794). ``scoring.py``
+# matches it and sets the repetition aside like an infrastructure run, under a
+# reason that leads with the marker so the dashboard counts it apart from a
+# quota storm. One line per record, naming each cause. Duplicated in ``scoring.py`` for the
+# reason the markers above give; ``test_scoring.py`` asserts the two agree.
+NOT_INDEPENDENT_MARKER = "KUBE_AGENTS_NOT_INDEPENDENT"
+
 # The addressee the door reports for a child task handed to the platform agent
 # (a profile's child carries the profile's name). Only that child's turn runs
 # in the conversation's Hermes session, so only it can have filed the cards
@@ -738,10 +756,18 @@ _EXEC_TIMEOUT = 60.0
 # ``date``, not python3: that takes about 30 s to start in the sandboxed
 # container, so it is started only when there is something to retry. Shorter
 # than ``_EXEC_TIMEOUT`` because the run waits on it before the agent is invoked.
+# Only a pending file younger than ``_PURGE_PENDING_MAX_AGE_SECONDS`` counts, the
+# age the purge itself gives a debt up at: on a pod where the retry can never run,
+# an old file would otherwise mark every later repetition as not independent for
+# good. ``find`` gives the age; a pod without it falls back to any file at all.
 _PURGE_PENDING_PRESENT = "purge-pending"
 _POD_CLOCK_SCRIPT = (
-    f"date +%s; for f in {_PURGE_PENDING_DIR}/*{_PURGE_PENDING_SUFFIX}; do "
-    f'[ -e "$f" ] && echo {_PURGE_PENDING_PRESENT}; break; done'
+    "date +%s; if command -v find >/dev/null 2>&1; then "
+    f"if [ -n \"$(find {_PURGE_PENDING_DIR} -maxdepth 1 -name '*{_PURGE_PENDING_SUFFIX}' "
+    f"-mmin -{_PURGE_PENDING_MAX_AGE_SECONDS // 60} 2>/dev/null | head -n 1)\" ]; "
+    f"then echo {_PURGE_PENDING_PRESENT}; fi; "
+    f"else for f in {_PURGE_PENDING_DIR}/*{_PURGE_PENDING_SUFFIX}; do "
+    f'[ -e "$f" ] && echo {_PURGE_PENDING_PRESENT}; break; done; fi'
 )
 _POD_CLOCK_TIMEOUT_SECONDS = 15.0
 # How long the purge's shell fallback (clearing the run's files when the script
@@ -1289,6 +1315,22 @@ def _guardrail_blocked_cards(
     return blocked
 
 
+def _mark_not_independent(result: AgentResult, detail: str, *, earlier: bool = False) -> None:
+    """Put :data:`NOT_INDEPENDENT_MARKER` on ``result``'s errors, on one line whatever the number of causes.
+
+    A second cause joins the line rather than adding one. ``earlier`` is a cause
+    that happened before the one already written (the pre-run retry's, which is
+    added after the run returns), so it leads.
+    """
+    for i, e in enumerate(result.errors):
+        if NOT_INDEPENDENT_MARKER in str(e):
+            already = str(e).partition(NOT_INDEPENDENT_MARKER)[2].lstrip(": ").strip()
+            causes = (detail, already) if earlier else (already, detail)
+            result.errors[i] = f"{NOT_INDEPENDENT_MARKER}: {'; and '.join(causes)}"
+            return
+    result.errors.append(f"{NOT_INDEPENDENT_MARKER}: {detail}")
+
+
 def _mark_result_infra_failure(result: AgentResult, detail: str) -> None:
     """Convert an AgentResult in-place into an infrastructure failure."""
     result.errors.insert(0, f"{INFRA_FAILURE_MARKER}: {detail}")
@@ -1566,14 +1608,19 @@ def _append_delivered(
     _append_final(result, all_sections)
 
 
-def _session_child_sections(fold: inject.Fold) -> list[str]:
-    """The delegated-task sections of a session-routed turn (:func:`_session_child_fold`)."""
-    return _session_child_fold(fold)[0]
+def _session_child_sections(fold: inject.Fold, *, profile: bool = False) -> list[str]:
+    """The delegated-task sections of a session-routed or profile-addressed
+    turn (:func:`_session_child_fold`)."""
+    return _session_child_fold(fold, profile=profile)[0]
 
 
-def _session_child_fold(fold: inject.Fold, *, cards_found: bool = False) -> tuple[list[str], set[int]]:
-    """The delegated-task sections of a session-routed turn, from its children (#8119),
-    and the posts each was read from.
+def _session_child_fold(
+    fold: inject.Fold, *, cards_found: bool = False, profile: bool = False
+) -> tuple[list[str], set[int]]:
+    """The delegated-task sections of a session-routed or profile-addressed
+    turn, from its children (#8119, #7904), and the positions of the posts to
+    take out of its text: each folded child's, and a profile task's working
+    notes.
 
     On the session front door a turn delegates through the gateway's child
     tasks, not Kanban cards, so :func:`_append_delivered` finds nothing of
@@ -1619,12 +1666,24 @@ def _session_child_fold(fold: inject.Fold, *, cards_found: bool = False) -> tupl
     A child's text the door cut to its bound ends in "…" and never matches,
     so that child is left out (a known gap: its answer was over any check's
     length anyway).
+
+    A turn addressed to a profile (``profile``, a ``[bench:profile ...]``
+    case) delegates through child tasks on either front door, so its
+    children are folded the same way on the platform door too (#7904). Its
+    working notes are lifted with them: while its children run, a profile
+    task's worker says it is waiting, and the relay posts that as a note
+    (:data:`_WAITING_NOTE`). The note is progress, not the answer, and left in
+    the text it would read as the answer still waiting. It is lifted even
+    when no child's text was shown, so the turn's text is its own answer
+    alone. Any other status note (a steer refusal) stays.
     """
-    if fold.route != inject.ROUTE_SESSION or not fold.children:
+    if not fold.children or (fold.route != inject.ROUTE_SESSION and not profile):
         return [], set()
     posts = fold.shown_posts
     sections: list[str] = []
     lifted: set[int] = set()
+    if profile:
+        lifted.update(i for i, post in enumerate(posts) if _WAITING_NOTE.fullmatch(post.strip()))
     for child in fold.children:
         if child.question and (run := _posted_run(posts, _ASK_MARK + child.question, lifted)):
             sections.append(_QUESTION_SECTION.format(tid=child.task_id, text=child.question))
@@ -2654,7 +2713,7 @@ def _log_retried(lines: list[str], mine: Collection[str] = ()) -> list[str]:
     return [t for t in dict.fromkeys(owed) if t not in mine]
 
 
-def _retry_pending_purges(timeout: float) -> None:
+def _retry_pending_purges(timeout: float) -> str | None:
     """Take on the purges earlier runs could not finish, before this run's agent is invoked.
 
     A purge keeps a card it cannot safely delete (it, or a card in its
@@ -2663,21 +2722,32 @@ def _retry_pending_purges(timeout: float) -> None:
     A later repetition is a separate process, so the retry happens here: by the
     time the next run starts, the card that was running has usually settled,
     and deleting it now keeps its summary out of this run's role-history
-    digest (#4658). What is still owed after this is logged; this run is not
-    independent of it.
+    digest (#4658). What is still owed after this is logged, and returned as
+    the reason this run is not independent of it (``None`` when nothing is):
+    :meth:`KubeAgentsHarness.run` puts it on the record's errors.
     """
     out = _agent_shell(_purge_python([], [], None), timeout)
     lines = out.splitlines()
+    owed: str | None = None
     if still := _log_retried(lines):
         _log.warning(
             "cards %s, left by an earlier run's purge, are still on the board; this run's "
             "role-history digest can show their summaries", ", ".join(still),
+        )
+        owed = (
+            f"cards {', '.join(still)}, which an earlier run's purge owed, were still on the board when "
+            "this run started, so its role-history digest could show their summaries"
         )
     if _PURGE_DONE_MARKER not in lines:
         _log.warning(
             "could not retry the purges earlier runs left pending; their cards' summaries can reach "
             "this run's role-history digest (%s)", out[:_LOG_EXCERPT_CHARS] or "no output",
         )
+        owed = owed or (
+            "the retry of the purges earlier runs left pending failed, so their cards may still have "
+            "been on the board and in this run's role-history digest"
+        )
+    return owed
 
 
 def _fanned_out_closure(
@@ -4662,9 +4732,10 @@ class KubeAgentsHarness(AgentHarness):
         # before this run's first card view digests them.
         self._pod_floor_asked = time.monotonic()
         self._pod_floor, pending = _pod_start()
-        if pending:
-            _retry_pending_purges(_EXEC_TIMEOUT)
+        owed = _retry_pending_purges(_EXEC_TIMEOUT) if pending else None
         result = super().run(prompt, workspace_path)
+        if owed:
+            _mark_not_independent(result, owed, earlier=True)
         transcript.set(
             result.output,
             result.trajectory,
@@ -6853,7 +6924,9 @@ class KubeAgentsHarness(AgentHarness):
             # executor), falls through to the wait below.
             # A session-routed turn delegates through child tasks, which the
             # door's chain read lists; their sections are folded from that,
-            # only where the room showed them (#8119). The session itself
+            # only where the room showed them (#8119). So does a turn addressed
+            # to a profile, on either door, whose working notes are lifted too
+            # (#7904). The session itself
             # files no card, but a child addressed to the platform agent can:
             # it files its cards and ends its turn on an acknowledgement, the
             # session answers that the work is still running, and its task
@@ -6864,20 +6937,25 @@ class KubeAgentsHarness(AgentHarness):
             # fold leaves that child's acknowledgement in the turn's text and
             # the cards' results are the delivered ones, as on the platform
             # door. A turn whose children filed none is graded on the fold
-            # alone, with no status turn, as before; one whose children all
-            # went to profiles can have filed none, and the store is not read
-            # for it. A door older than the list reports no child, and the
+            # alone, with no status turn, as before; a session-routed one
+            # whose children all went to profiles can have filed none, and
+            # the store is not read for it (a profile-addressed turn on the
+            # platform door still reads it). A door older than the list reports no child, and the
             # turn falls through.
-            folds: list[list[str]] = []
+            # Whether each fold changed the turn's text: a section, or a
+            # lifted working note with no section (#7904).
+            folds: list[bool] = []
 
             def _fold_children(cards_found: bool) -> None:
-                sections, lifted = _session_child_fold(exchange.fold, cards_found=cards_found)
-                if sections:
+                sections, lifted = _session_child_fold(
+                    exchange.fold, cards_found=cards_found, profile=target is not None
+                )
+                if sections or lifted:
                     posts = exchange.fold.shown_posts
                     result.output = _fold_sections(_lift_posts(result.output, posts, lifted), sections)
                     final = str(result.metadata.get("final_message") or "")
                     result.metadata["final_message"] = _fold_sections(_lift_posts(final, posts, lifted), sections)
-                folds.append(sections)
+                folds.append(bool(sections or lifted))
 
             context_id = exchange.probe.context_id if exchange.probe else ""
             session_id = board.api_session_id(context_id) if context_id else ""
@@ -7130,7 +7208,9 @@ class KubeAgentsHarness(AgentHarness):
         :data:`_MAX_UNKNOWN_CARD_READS` reads running is dropped from the
         wait with a line on ``errors`` (:func:`_vanished_card_error`), and
         nothing is graded for it. A card filed before the run started
-        (:func:`_predates_run`) is logged as a warning when first read.
+        (:func:`_predates_run`) is logged as a warning when first read, and
+        the first such card marks the record not independent
+        (:func:`_mark_not_independent`), which the scorer sets aside.
 
         Every read is retried up to :data:`_MAX_TRANSPORT_FAILURES` times
         running. Returns ``False``, having changed nothing else, when the store
@@ -7214,9 +7294,9 @@ class KubeAgentsHarness(AgentHarness):
         # Each awaited card's ``created_at`` from the last read that had its row,
         # and the awaited cards already logged as filed before the run started
         # (_predates_run): this run did not file them, so it is not independent
-        # whether they settle or leave the board mid-wait (#4794). Logged, not put
-        # on errors, which the scorer reads: what such a run counts for is
-        # #4658's call. A dropped one also gets its errors line.
+        # whether they settle or leave the board mid-wait (#4794). Logged, and
+        # marked on errors (_mark_not_independent) so the scorer sets the
+        # repetition aside (#4658). A dropped one also gets its errors line.
         created: dict[str, int | None] = {}
         predating: set[str] = set()
 
@@ -7264,6 +7344,12 @@ class KubeAgentsHarness(AgentHarness):
                         "awaited card %s was filed before this run started, so this run did not "
                         "file it and this repetition is not independent", t,
                     )
+                    if len(predating) == 1:  # the first adopted card names the cause
+                        _mark_not_independent(
+                            result,
+                            f"awaited card {t} was filed before this run started, so this run did not file "
+                            "it (most likely an earlier repetition's card, handed back by its idempotency key)",
+                        )
             gone = [t for t in awaited if unknown[t] >= _MAX_UNKNOWN_CARD_READS]
             for t in gone:
                 result.errors.append(_vanished_card_error(t, created.get(t), self._pod_floor))

@@ -398,6 +398,10 @@ type AgentScheduleStatus struct {
 	// ActiveTaskStartedAt is when the run in flight was accepted.
 	// +optional
 	ActiveTaskStartedAt *metav1.Time `json:"activeTaskStartedAt,omitempty"`
+	// ActiveTaskDeadlineSeconds is the deadline of the run in flight, in seconds after ActiveTaskStartedAt, as given when it was accepted.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ActiveTaskDeadlineSeconds *int64 `json:"activeTaskDeadlineSeconds,omitempty"`
 	// LastTaskID is the most recent run's task.
 	// +optional
 	LastTaskID string `json:"lastTaskID,omitempty"`
@@ -452,7 +456,7 @@ type AgentScheduleStatus struct {
 // +kubebuilder:printcolumn:name="Schedule",type=string,JSONPath=`.spec.schedule`
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=`.spec.profileRef.name`
 // +kubebuilder:printcolumn:name="Suspend",type=boolean,JSONPath=`.spec.suspend`
-// +kubebuilder:printcolumn:name="Next",type=date,JSONPath=`.status.nextScheduleTime`
+// +kubebuilder:printcolumn:name="Next",type=string,JSONPath=`.status.nextScheduleTime`
 // +kubebuilder:printcolumn:name="Last",type=string,JSONPath=`.status.lastOutcome`
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.lastReason`
 

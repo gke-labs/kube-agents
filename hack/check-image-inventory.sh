@@ -24,6 +24,23 @@ readonly GOTOOLCHAIN_PIN='ENV GOTOOLCHAIN=local'
 # Where the agent plugins live; every <plugin>/Dockerfile under it must go
 # through check_literal_from, which check_plugin_dockerfiles_are_fenced enforces.
 readonly PLUGIN_DIR=agentplugins
+# The one RUN a plugin or persona Dockerfile holds, between its FROM and its
+# COPY (check_literal_from compares the line to this, byte for byte). The base
+# is pinned by digest, so without it the image keeps the packages of the day
+# that base was built until the pin moves; with it a build takes what Debian
+# has published since. Each command fails the build on its own status:
+# Error-Mode=any because a plain `apt-get update` exits 0 when it could not
+# fetch an index, and the image would ship as pinned with no error; the hold
+# list and the simulation are captured before they are tested, because `sh -c`
+# has no pipefail and a pipeline would report grep's status in place of apt's.
+# `upgrade` installs no new package and so leaves out an update that needs
+# one: the two tests after it fail the build, saying why, if a package is on
+# hold or was kept back.
+# shellcheck disable=SC2016 # the text of a Dockerfile line, not expanded here
+readonly DEBIAN_UPGRADE_RUN='RUN apt-get update -o APT::Update::Error-Mode=any && apt-get upgrade -y --no-install-recommends && held="$(apt-mark showhold)" && if [ -n "${held}" ]; then echo "held packages block the upgrade: ${held}" >&2; exit 1; fi && simulated="$(apt-get -s dist-upgrade)" && if printf "%s\n" "${simulated}" | grep "^Inst" >&2; then echo "the upgrade kept a package back" >&2; exit 1; fi && rm -rf /var/lib/apt/lists/*'
+# The Dockerfile a failure points to for the upgrade line, when the one it
+# read is the FROM and the COPY alone.
+readonly UPGRADE_RUN_EXAMPLE=a2a/Dockerfile.persona-cluster
 MIRROR=registry.example.invalid/mirror
 
 # The Terraform variable that picks the cert-manager chart version the
@@ -204,7 +221,7 @@ check_base_image python deploy/sandbox/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 check_base_image python deploy/docker/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 # The a2a images. All parameterize their builder bases: the auth callout and
 # the gateway already did, the worker arrived with #1334, and the capability
-# verifier and the console are added here, and the AgentProfile dispatcher
+# verifier is added here, and the AgentProfile dispatcher and the tools image
 # beside them.
 check_base_image golang a2a/Dockerfile.authcallout GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.authcallout DISTROLESS_IMAGE DISTROLESS_VERSION
@@ -218,9 +235,6 @@ check_base_image golang a2a/Dockerfile.web-console GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.web-console DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.worker GOLANG_IMAGE GOLANG_VERSION
 check_base_image debian a2a/Dockerfile.worker DEBIAN_IMAGE DEBIAN_VERSION
-check_base_image node a2a/Dockerfile.console NODE_IMAGE NODE_VERSION
-check_base_image golang a2a/Dockerfile.console GOLANG_IMAGE GOLANG_VERSION
-check_base_image distroless-static a2a/Dockerfile.console DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.tools GOLANG_IMAGE GOLANG_VERSION
 check_base_image distroless-static a2a/Dockerfile.tools DISTROLESS_IMAGE DISTROLESS_VERSION
 check_base_image golang a2a/Dockerfile.teams-inbound GOLANG_IMAGE GOLANG_VERSION
@@ -243,14 +257,28 @@ check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 # The agent plugin images pin their base with a literal `FROM repo:tag@digest`
 # rather than an ARG pair, so the ARG check above never reaches them. This
 # fence does not parse Dockerfiles and carries no grammar of its own: a plugin
-# Dockerfile is exactly `FROM <ref>` plus `COPY <src> /` (the shape both
-# builders read alike -- `docker build`, and the crane reader in
-# agentplugins/lib/plugin_image.sh, which takes the first word after `FROM`
-# as the base and stages the tree at `/`), so once comment and blank lines are
-# dropped the remainder must be exactly those two lines, byte for byte, with
-# the FROM reference normalised and compared to the inventory. Anything else
+# Dockerfile is exactly `FROM <ref>`, the upgrade line DEBIAN_UPGRADE_RUN and
+# `COPY <src> /`, so once comment and blank lines are dropped the remainder
+# must be exactly those three lines, byte for byte, with the FROM reference
+# normalised and compared to the inventory.
+#
+# Two builders read the file, and they do not build the same image.
+# `docker build` runs all three lines. The crane reader in
+# agentplugins/lib/plugin_image.sh, which a plugin installer falls back to
+# where no Docker daemon answers, cannot run a command: it takes the first
+# word after `FROM` as the base, stages the tree at `/`, and skips the RUN, so
+# its image has the payload of a docker build on the Debian packages of the
+# pinned base, not upgraded (it says so when it builds). The FROM and the COPY
+# are still the lines both read alike, which is why their shape is fixed. The
+# RUN is fixed so that a line which does anything else to the image (removes a
+# file, adds one, fetches something) cannot pass as the upgrade, and so that
+# every image here has the same one: the layer it makes is then one layer,
+# shared by all of them in a build that runs them together.
+#
+# Anything else
 # -- an indented or lowercase keyword, an empty reference, a flag, a tab, a
-# CR, a stage name, a continuation, a second stage, a RUN, a heredoc, another
+# CR, a stage name, a continuation, a second stage, a missing, altered, moved
+# or second RUN, a heredoc, another
 # COPY destination than the call names (the fourth argument, `/` by default;
 # a persona image's is `/files/`) --
 # fails closed with the expected lines and the lines found, printed through
@@ -266,7 +294,7 @@ check_base_image python hack/replay-proxy/Dockerfile PYTHON_IMAGE PYTHON_VERSION
 # comment to Docker and to this fence alike.
 check_literal_from() {
   local name=$1 dockerfile=$2 src=$3 dest=${4:-/}
-  local want body other first second ref got
+  local want body other first second third ref got hint=""
   fenced_plugin_dockerfiles="${fenced_plugin_dockerfiles:-}$dockerfile"$'\n'
   want="$(normalise "$(repo_of "$name")"):$(pin_of "$name")"
   other="$(sed -n -e '/^[[:blank:]]*#/!q' -e '/^[[:blank:]]*#.*=/p' "$dockerfile" | head -n1)"
@@ -277,12 +305,15 @@ check_literal_from() {
   body="$(sed -e '/^[[:blank:]]*#/d' -e '/^[[:blank:]]*$/d' "$dockerfile")"
   first="$(printf '%s\n' "$body" | sed -n '1p')"
   second="$(printf '%s\n' "$body" | sed -n '2p')"
+  third="$(printf '%s\n' "$body" | sed -n '3p')"
   ref="${first#FROM }"
   got="$(normalise "$ref")"
-  if [ "$(printf '%s\n' "$body" | wc -l | tr -d ' ')" != 2 ] || [ "$ref" = "$first" ] || [ -z "$got" ] ||
-    [ "$ref" != "${ref%% *}" ] || [ "$second" != "COPY $src $dest" ] ||
+  if [ "$(printf '%s\n' "$body" | wc -l | tr -d ' ')" != 3 ] || [ "$ref" = "$first" ] || [ -z "$got" ] ||
+    [ "$ref" != "${ref%% *}" ] || [ "$second" != "$DEBIAN_UPGRADE_RUN" ] || [ "$third" != "COPY $src $dest" ] ||
     LC_ALL=C grep -q '[^[:print:]]' <<<"$body"; then
-    fail "$dockerfile: after comment and blank lines, a plugin or persona Dockerfile must be exactly two lines, 'FROM <ref>' (one space, nothing after the reference) and 'COPY $src $dest', the shape docker build and the crane reader in agentplugins/lib/plugin_image.sh read alike; found: $(printf '%s\n' "$body" | LC_ALL=C cat -vet | tr '\n' ' ')"
+    [ "$body" != "$first"$'\n'"COPY $src $dest" ] ||
+      hint="(the upgrade RUN is missing: copy the RUN line from $UPGRADE_RUN_EXAMPLE to between the FROM and the COPY)"
+    fail "$dockerfile: after comment and blank lines, a plugin or persona Dockerfile must be exactly three lines: 'FROM <ref>' (one space, nothing after the reference), the upgrade line '$DEBIAN_UPGRADE_RUN' (DEBIAN_UPGRADE_RUN in hack/check-image-inventory.sh, byte for byte) and 'COPY $src $dest'. docker build runs all three; the crane reader in agentplugins/lib/plugin_image.sh reads the FROM and the COPY and cannot run the upgrade; found: $(printf '%s\n' "$body" | LC_ALL=C cat -vet | tr '\n' ' ')$hint"
     return
   fi
   [ "$got" = "$want" ] ||
@@ -291,12 +322,14 @@ check_literal_from() {
 
 check_literal_from debian agentplugins/pubsub-platform/Dockerfile files/platforms/pubsub/
 check_literal_from debian agentplugins/gke-stockout-investigator/Dockerfile files/
-# A persona image has the same two-line shape, with the persona directory as
+# A persona image has the same three-line shape, with the persona directory as
 # its build context and the payload under /files, where profilepod mounts it.
 check_literal_from debian a2a/Dockerfile.persona-cluster . /files/
 check_literal_from debian a2a/Dockerfile.persona-tse . /files/
 check_literal_from debian a2a/Dockerfile.persona-fleet-audit . /files/
 check_literal_from debian a2a/Dockerfile.persona-helpers . /files/
+check_literal_from debian a2a/Dockerfile.persona-helpers-cluster . /files/
+check_literal_from debian a2a/Dockerfile.persona-project-planner . /files/
 
 # The calls above name their files, so a third plugin copied from the pair
 # (agentplugins/README.md, "Adding a plugin"), or a second persona image copied
@@ -377,7 +410,6 @@ check_go_directive a2a/Dockerfile.worker GOLANG_VERSION a2a/go.mod
 # The worker's build stage also builds go-licenses from this module.
 check_go_directive a2a/Dockerfile.worker GOLANG_VERSION hack/licenses/go.mod
 check_go_directive a2a/Dockerfile.hermes-bridge GOLANG_VERSION a2a/go.mod
-check_go_directive a2a/Dockerfile.console GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.tools GOLANG_VERSION a2a/go.mod
 check_go_directive a2a/Dockerfile.teams-inbound GOLANG_VERSION a2a/go.mod
 check_go_directive hack/ghes-proxy/Dockerfile GOLANG_VERSION hack/ghes-proxy/go.mod
@@ -415,7 +447,7 @@ jq -r '.images[] | select(.tagFrom) | "\(.name)\t\(.tagFrom.file)\t\(.tagFrom.ke
 #    is the string the operator renders into the pod template; the comparison
 #    is on the normalised form, the same way check 1 reads a Dockerfile ARG.
 #    The first-party next defaults (gateway, worker, callout, capability
-#    verifier, console, AgentProfile dispatcher, and the Hermes bridge sidecar) are release images with no fixed tag in the inventory,
+#    verifier, AgentProfile dispatcher, tools, Teams inbound receiver, and the Hermes bridge sidecar) are release images with no fixed tag in the inventory,
 #    so the operator compiles in the bare image name and takes registry and tag
 #    from its own or the agent image; the second check below holds each name to
 #    the inventory's entry, and that entry's repository to the name under the
@@ -473,7 +505,6 @@ check_compiled_image_name a2a-worker k8s-operator/internal/controller/platformag
 check_compiled_image_name a2a-authcallout k8s-operator/internal/controller/platformagent_a2a_callout.go a2aCalloutImageName
 check_compiled_image_name a2a-verifier k8s-operator/internal/controller/platformagent_a2a_verifier.go a2aVerifierImageName
 check_compiled_image_name a2a-dispatcher k8s-operator/internal/controller/platformagent_a2a_dispatcher.go a2aDispatcherImageName
-check_compiled_image_name a2a-console k8s-operator/internal/controller/platformagent_a2a_console.go a2aConsoleImageName
 check_compiled_image_name a2a-tools k8s-operator/internal/controller/platformagent_a2a_mcp.go a2aToolsImageName
 check_compiled_image_name a2a-teams-inbound k8s-operator/internal/controller/platformagent_teams_inbound.go a2aTeamsInboundImageName
 check_compiled_image_name hermes-bridge k8s-operator/internal/controller/platformagent_a2a_bridge.go a2aBridgeImageName
@@ -746,6 +777,8 @@ check_toggle profiles.tse --set profiles.tse.enabled=true
 check_toggle profiles.fleetAudit --set profiles.fleetAudit.enabled=true
 # The helpers AgentProfile (#5622) adds its persona image the same way.
 check_toggle profiles.helpers --set profiles.helpers.enabled=true
+# The helpers-cluster AgentProfile (#5622) adds its persona image the same way.
+check_toggle profiles.helpersCluster --set profiles.helpersCluster.enabled=true
 # The Hindsight memory store adds its API and Postgres images. hindsight.enabled
 # is a tri-state that follows the memory provider when null; true turns the
 # store on whatever the provider says.

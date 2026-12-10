@@ -466,7 +466,7 @@ func (s *server) handleRepositoriesSet(w http.ResponseWriter, r *http.Request) {
 		if r.Role == "gitops" {
 			gitopsCount++
 			if gitopsCount > 1 {
-				writeError(w, http.StatusBadRequest, "multiple_gitops_repos", "At most one repository may have role 'gitops'. Secondary repositories must be 'managed' or 'context'.")
+				writeError(w, http.StatusBadRequest, "multiple_gitops_repos", "At most one repository may have role 'gitops'. Secondary repositories must be 'managed', 'context', or 'project'.")
 				return
 			}
 		}

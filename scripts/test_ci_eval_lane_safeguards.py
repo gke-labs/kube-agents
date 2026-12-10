@@ -361,6 +361,13 @@ class TwoPhaseFanOutTest(unittest.TestCase):
                 lifted_block(r"^case_repetitions\(\) \{.*?^\}$"),
                 lifted_block(r"^first_queued_rep\(\) \{.*?^\}$"),
                 lifted_block(r"^run_replay_lane_live_arm\(\) \{.*?^\}$"),
+                # The deferral (#5570): none of these cases is deferred, so the launcher
+                # starts nothing and the join returns at once.
+                lifted_block(r"^deferred_case_rep_seconds\(\) \{.*?^\}$"),
+                lifted_block(r"^unit_state_lock\(\) \{.*?^\}$"),
+                lifted_block(r"^deferred_cases_for_matrix\(\) \{.*?^\}$"),
+                lifted_block(r"^start_deferred_launcher\(\) \{.*?^\}$"),
+                lifted_block(r"^join_deferred_launcher\(\) \{.*?^\}$"),
                 lifted_block(r"^# Two phases on both lanes.*?^fi$"),
                 'echo "TOTAL=$((UNIT_TOTAL + WRITER_TOTAL))"',
             ]
@@ -377,7 +384,7 @@ class TwoPhaseFanOutTest(unittest.TestCase):
         others_ended = [i for i, line in enumerate(lines) if line.startswith("END ") and not line.startswith(("END w", "END v"))]
         self.assertEqual(len(others_ended), 4)
         self.assertLess(max(others_ended), first_writer)
-        self.assertTrue(any("every other unit is done; launching the 4 unit(s)" in line and "one at a time, each after a 1s pause" in line for line in lines))
+        self.assertTrue(any("every first-phase unit is done; launching the 4 unit(s)" in line and "one at a time, each after a 1s pause" in line for line in lines))
         # The second phase is serial: every writer unit ends before the next
         # starts, whichever case it belongs to.
         writer_lines = [lines[i] for i in writers]
@@ -399,7 +406,7 @@ class TwoPhaseFanOutTest(unittest.TestCase):
     def test_with_no_requesting_case_there_is_one_phase(self):
         lines = self.run_fanout("")
         self.assertIn("TOTAL=8", lines)
-        self.assertFalse(any("every other unit is done" in line for line in lines))
+        self.assertFalse(any("every first-phase unit is done" in line for line in lines))
         self.assertEqual(sum(1 for line in lines if line.startswith("END ")), 8)
 
     def test_a_stopped_ask_runs_in_the_second_phase_without_requesting(self):

@@ -44,7 +44,8 @@ checked in the code and what was not. Nothing here is a proposal.
 - The version-control read verbs (`clone`, `proposal-list`, `issue-view` and others) reach each
   managed repository, with no tie to the task.
 - A profile pod's network: no ingress, and egress to DNS, the bus, LiteLLM and the broker only.
-  On the bus a profile worker gets the task subjects of its own profile. So a profile task has
+  On the bus a profile worker gets the hand-off of its own pod and, for each task, the subjects
+  of that one task. So a profile task has
   no route to a cluster but the broker. This rests on a network plugin that enforces
   NetworkPolicy.
 
@@ -185,10 +186,16 @@ checked in the code and what was not. Nothing here is a proposal.
   `kubectl` and `gcloud` shims; the task's processes can read it. The dispatcher sets a
   credential's expiry from the task's deadline. After each task the worker adapter empties
   each reset path (the working directory, `HOME`, `/tmp` and the like) and ends the worker when
-  that fails. That no process of a task outlives the task was not checked.
-- A worker pod's own connection to the bus reaches the task subjects of each task of its
-  profile. The callout's code names the change that gives each task a connection of its own
-  (#3889); it is not merged.
+  that fails. That no process of a task outlives the task was not checked. The worker of the
+  warm pool of a profile with the mark (`spec.targetShape: namespace`) also ends after each
+  task that reached its start, and the kubelet then starts its container again.
+- A worker pod's own connection to the bus holds no grant on a task subject and no consumer on
+  `TASKS` (`profileWorkerGrants` in the callout, since #8846, the last change of #3889). It holds
+  the hand-off and the lease renewal of its own pod, the pod's inbox and the profile's topics.
+  A task's events, its follow-ups and its cancels are on the task connection, which is for
+  that one task and opens with the pod's ServiceAccount token and the task credential of the
+  dispatcher's confirm. The hand-off is on the pod's own connection: the dispatcher's offer
+  holds the task's submission, and its confirm holds the task's credentials.
 - The operator renders the proxy in the mode `read-only-dry-run`. That mode admits `get`, `list`
   and `watch`, and `create`, `update` and `patch` only with a dry run. `exec`, `attach`,
   `portforward` and `proxy` are refused, and so is an upgraded connection. `pods/log` is a read.
@@ -426,7 +433,8 @@ Checked in the code on `main` at `439361639`:
 
 Checked in the code on `main` at `5d8905f37`, for the two sections on the proxy and on the
 grant; the gate's files, the worker's credential file and reset, and the callout's grant for a
-worker pod were read again at `830912607`:
+worker pod were read again at `830912607`; the grant of a worker pod's own bus connection and
+the hand-off were read again at `986fd438d`:
 
 - The gate: the callers that it gates, each check of a credential, and that it does not read
   the `RequestInfo`; the two keys of an identity entry; the fields that the hook gets; the

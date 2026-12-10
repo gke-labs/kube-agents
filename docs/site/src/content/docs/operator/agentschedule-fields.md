@@ -47,6 +47,7 @@ Every field of the `AgentSchedule` resource's `spec` and `status`, generated fro
 | `pendingSlot.claimedAt` | `metav1.Time` | yes |  |  | ClaimedAt is when the slot was claimed; the starting deadline is counted from it for a run-now. |
 | `activeTaskID` | `string` | no |  |  | ActiveTaskID is the run in flight, if any. |
 | `activeTaskStartedAt` | `metav1.Time` | no |  |  | ActiveTaskStartedAt is when the run in flight was accepted. |
+| `activeTaskDeadlineSeconds` | `integer` | no |  | min `1` | ActiveTaskDeadlineSeconds is the deadline of the run in flight, in seconds after ActiveTaskStartedAt, as given when it was accepted. |
 | `lastTaskID` | `string` | no |  |  | LastTaskID is the most recent run's task. |
 | `lastCompletionTime` | `metav1.Time` | no |  |  | LastCompletionTime is when the most recent run ended. |
 | `lastOutcome` | `string` | no |  | one of `Succeeded`, `Failed`, `Cancelled`, `Lost` | LastOutcome is how the most recent run ended. |

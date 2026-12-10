@@ -45,7 +45,7 @@ HERMES_BRIDGE_IMAGE_ARGS := $(foreach v,$(HERMES_BRIDGE_IMAGE_VARS),$(if $($(v))
 KUBE_AGENTS_VERSION ?= dev
 VERSION_ARG := --build-arg KUBE_AGENTS_VERSION=$(KUBE_AGENTS_VERSION)
 
-.PHONY: default help gosec docker-build docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-sandbox docker-smoke-sandbox dev-rebuild-agent mirror-images images-check new-pins prettier-check prettier-write shellcheck lint-python test-python test-python-deps test-bench test-bench-deps bench-case-check recipe-new recipe-check e2e-tests test-e2e-deps validate prompt-check skills-sync skills-continue skills-import skills-refresh skills-generate skills-check skills-status skills-verify-upstream docs-generate docs-check docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory chart-sync chart-check iac-parity-check cluster-reads-check concurrency-check sqlite-plan-check tfvar-check terraform-test tf-apply tf-destroy fleet-audit-view coverage coverage-merge coverage-check test-integration conformance persona-manifests python-test-durations-refresh python-test-durations-compare
+.PHONY: default help gosec docker-build docker-build-agents docker-build-credential-proxy docker-build-hermes-bridge docker-build-kube-proxy docker-build-k8s-api-proxy docker-build-sandbox docker-smoke-sandbox dev-rebuild-agent mirror-images images-check chart-release-size new-pins prettier-check prettier-write shellcheck lint-python test-python test-python-deps test-bench test-bench-deps bench-case-check recipe-new recipe-check e2e-tests test-e2e-deps validate prompt-check skills-sync skills-continue skills-import skills-refresh skills-generate skills-check skills-status skills-verify-upstream docs-generate docs-check docs-check-generated docs-check-links docs-check-terminology docs-check-audience docs-check-prose docs-check-context-budget docs-check-pr-template docs-check-upgrade-releases docs-check-cron-inventory chart-sync chart-check iac-parity-check cluster-reads-check concurrency-check sqlite-plan-check tfvar-check import-check terraform-test tf-apply tf-destroy fleet-audit-view coverage coverage-merge coverage-check test-integration conformance persona-manifests python-test-durations-refresh python-test-durations-compare
 
 # The agent images this repository builds -- one per `--target` stage in
 # deploy/docker/Dockerfile, which is not the same thing as one per directory
@@ -117,6 +117,9 @@ dev-rebuild-agent: ## Fast local iteration: rebuild and redeploy an agent image 
 # --help` for the full set of knobs.
 mirror-images: ## Mirror the images in images.json into MIRROR_PREFIX (e.g. make mirror-images MIRROR_PREFIX=registry.example.com/kube-agents).
 	@./scripts/mirror_images.sh $(ARGS)
+
+chart-release-size: ## Fail when the Helm release record of the chart with its two largest default-off renders on, computed offline as Helm stores it (needs helm and go), is over the threshold scripts/chart_release_size.py states (the Secret Helm keeps it in is capped at 1 MiB, #8800; CI runs this).
+	@python3 -I scripts/chart_release_size.py --check
 
 images-check: ## Verify images.json still matches every pin it mirrors, that the Go builder pin matches k8s-operator/go.mod, that the chart renders nothing off a public registry when mirrored, that cert_manager_version matches the cert-manager pins, and that each Dockerfile takes its base images from images.json and checks each curl -o or wget -O download with sha256sum, but for the lines and files that the script names (CI runs this).
 	@./hack/check-image-inventory.sh
@@ -313,10 +316,12 @@ PYTHON_TEST_SHARDS_SCRIPT := $(PYTHON_TEST_MAKEFILE_DIR)scripts/python_test_shar
 # CI runs the required job as five shards on five runners and joins their
 # coverage after (python-tests.yml). The script packs the files into n shards,
 # longest first, each into the shard with the least time so far, so the shards
-# take about the same time and each file is in exactly one. Five is where, at
-# the time of writing, the longest single file becomes the slowest shard's
-# whole sweep; a sixth shard gains nothing until that file is shorter. The
-# default, 1/1, is the whole sweep.
+# take about the same time and each file is in exactly one. On 2026-12-09 the
+# recorded durations predict about 370 s for each of five shards, and the
+# longest single file takes about 290 s, so that file does not yet set a
+# shard's time: six shards are predicted at about 310 s each and seven at
+# that file's length, each for one more runner. The default, 1/1, is the
+# whole sweep.
 PYTHON_TEST_SHARD ?= 1/1
 # Kept out of the environment of the tests the sweep runs, or a test that
 # drives the Makefile itself (tests/test_python_test_sweep.py) would shard its
@@ -428,6 +433,16 @@ PYTHON_TEST_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 # a single quote. It also must not contain a comma: $(call) splits arguments on
 # commas before the body ever sees them, so `python3 -c "import os, sys"` would
 # arrive silently truncated at the comma. Both callers avoid each.
+#
+# The whole macro reaches the shell as one `sh -c` argument, and Linux refuses
+# any single argument over 128 KiB (MAX_ARG_STRLEN) with "Argument list too
+# long" before the shell starts. Every file name in the sweep costs its length
+# once for each time the file list is written out here, so the output loop
+# asks shard.list whether a file is in the shard instead of matching it
+# against a third copy of the list: at 984 files the third copy put the macro
+# over the limit and `make test-python` stopped starting at all.
+# tests/test_python_test_sweep.py fails before the remaining two copies get
+# there.
 
 # How many recorded gcloud calls a file's block shows: REPORTED_CALLS of
 # tests/testing/no_live_gcloud.py, on purpose the same number.
@@ -483,7 +498,7 @@ xargs -P $(PYTHON_TEST_JOBS) -I{} sh -c ' \
 echo; \
 failed=""; \
 for file in $(PYTHON_TEST_FILES) $(filter $(PYTHON_TEST_SHARD_BAD),$(PYTHON_TEST_SHARD_ORDER)); do \
-	case " $(PYTHON_TEST_SHARD_ORDER) " in *" $$file "*) ;; *) continue ;; esac; \
+	grep -qxF -- "$$file" "$$work/shard.list" || continue; \
 	echo "==> $$file"; \
 	stem="$$work/$$(printf "%s" "$$file" | tr "/" "_")"; \
 	if [ -f "$$stem.log" ]; then \
@@ -572,7 +587,7 @@ test-e2e-deps: ## Install dependencies required to run the E2E test suite.
 GOSEC_PIN_MODULE := k8s-operator
 GOSEC_BIN := $(CURDIR)/$(GOSEC_PIN_MODULE)/bin/gosec
 GOSEC_OPERATOR_EXCLUDE := G703,G706
-GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy k8s-api-proxy kube-proxy
+GOSEC_UNEXCLUDED_MODULES := a2a hack/ghes-proxy hack/chart-release-size k8s-api-proxy kube-proxy
 
 gosec: ## Run gosec from k8s-operator/go.mod's pin over every Go module, the scan CI runs on each.
 	@echo "==> build gosec"; cd "$(GOSEC_PIN_MODULE)" && go build -o "$(GOSEC_BIN)" github.com/securego/gosec/v2/cmd/gosec
@@ -605,6 +620,8 @@ verify: ## Run everything a PR must pass offline: go build, go vet, go test, pyt
 	@echo "==> go test (kube-proxy)";  cd kube-proxy && go test ./...
 	@echo "==> go vet (ghes-proxy)";  cd hack/ghes-proxy && go vet ./...
 	@echo "==> go test (ghes-proxy)"; cd hack/ghes-proxy && go test ./...
+	@echo "==> go vet (chart-release-size)";  cd hack/chart-release-size && go vet ./...
+	@echo "==> go test (chart-release-size)"; cd hack/chart-release-size && go test ./...
 	@echo "==> python (k8s-operator)"; $(MAKE) --no-print-directory -C k8s-operator test-python
 	@echo "==> python (everything else)"; $(MAKE) --no-print-directory test-python
 	@echo "==> conformance"; $(MAKE) --no-print-directory conformance
@@ -1023,8 +1040,9 @@ docs-generate: persona-manifests ## Regenerate the generated doc regions and fil
 	@python3 scripts/generate_sop_geography.py
 	@python3 scripts/generate_docs.py
 
-# A shipped persona's skills_manifest.sha256 is committed beside it, because a
-# persona image's Dockerfile is only FROM and COPY (hack/check-image-inventory.sh);
+# A shipped persona's skills_manifest.sha256 is committed beside it, because no
+# step of a persona image's build writes one: its Dockerfile is FROM, a fixed
+# package upgrade and COPY (hack/check-image-inventory.sh);
 # a2a/cmd/persona's tests fail while one doesn't match its persona. --git
 # covers only the files a clean checkout holds, which is what CI builds the
 # image from, so an ignored local file (a __pycache__) is left out and left
@@ -1061,7 +1079,7 @@ docs-check-prose: ## Fail when a published site page's prose is out of step with
 docs-check-context-budget:
 	@python3 scripts/check_context_budget.py
 
-docs-check-upgrade-releases: ## Fail when an upgrade-table row names a tagged release that does not contain the commit that added it (or the one docs/upgrade-table-traces.txt names), or says pending after a release contains it, or sits out of newest-first order (needs the full history and the release tags).
+docs-check-upgrade-releases: ## Fail when an upgrade-table row names a tagged release that does not contain the commit that added it (or the one docs/upgrade-table-traces.txt names), or says pending after a release contains it, or sits out of newest-first order, and hold each docs/upgrade-pending/ fragment to the same rule (needs the full history and the release tags).
 	@python3 scripts/check_upgrade_table_releases.py
 
 docs-check-pr-template: ## Fail when a section of .github/PULL_REQUEST_TEMPLATE.md tells the author to delete it, opens with a condition and names no one-line answer for the rest, or holds a comment the description readers split on (why: .agents/rules/pre_pr_review.md).
@@ -1095,6 +1113,9 @@ sqlite-plan-check: ## Fail when a fixed SQL statement in the KV server, the find
 # where Terraform answers `tostring(null)`; #1350 has the story).
 tfvar-check: ## Run lifecycle.sh's tfvar() against a real terraform console for every variable it reads and fail on any unnormalised shape (CI runs this).
 	@./hack/check-tfvar-console.sh
+
+import-check: ## Run a real terraform import against full-install, as lifecycle.sh's resource adoption does, with Google APIs stubbed locally; fails when the import walk cannot evaluate the configuration (CI runs this).
+	@./hack/check-import-walk.sh
 
 # The version the suites need; the install floor the modules declare is
 # lower, and a binary below this reads a green suite as a parse error, so
