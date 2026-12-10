@@ -1619,21 +1619,25 @@ CONFIGSYNC_OOM_REASON = "OOMKilled"
 CONFIGSYNC_OOM_MIN_RESTARTS = 2
 CONFIGSYNC_OOM_RECENT_SECONDS = 900
 # `check_serviceentry_host_collision` (§2.19). The Istio kind, fully qualified
-# so the read cannot land on another group's `serviceentries`.
+# so no reader takes it for another group's `serviceentries`.
 SERVICEENTRY_KIND = "serviceentries.networking.istio.io"
-# The read projects each entry to its namespace, name and spec, one
-# tab-separated line per entry. A full `-o json` list also carries every
-# entry's managedFields, annotations and status, which is most of its bytes and
-# what pushes a large mesh's reply past the credential proxy's output cap.
-# kubectl's jsonpath prints a map as JSON, so the spec field parses as JSON.
-# Measured on one cluster with the shell sandbox's default 2 GiB: correct to
-# 50,000 entries, but kubectl decodes every full object before projecting, so it
-# peaked at 917 MiB there (sandbox 1,160 MiB, against 239 MiB with no mesh). The
-# sandbox's memory guard kills the largest process near 1.75 GiB, so one mesh of
-# roughly 85-90k entries, or two large meshes read in the same sweep wave, ends
-# the read and leaves the check Undetermined. The SOP's §2.19 states the same.
-SERVICEENTRY_PROJECTION = 'jsonpath={range .items[*]}{.metadata.namespace}{"\\t"}{.metadata.name}{"\\t"}{.spec}{"\\n"}{end}'
-SERVICEENTRY_PROJECTION_FIELDS = 3
+# The read pages the kind through `collector_run.paged_list`, `PAGE_SIZE`
+# entries a page, on Istio's `v1` (served from 1.22) and, only when the API
+# server answers that with a 404, on `v1beta1` (served before it). A 404 on
+# both is Istio not installed. One `kubectl get -A -o jsonpath` read was
+# correct to 50,000 entries but decoded every full object before projecting,
+# so kubectl alone peaked at 917 MiB in the shell sandbox's default 2 GiB;
+# the same mesh read in pages of 500 peaked at 139 MiB.
+SERVICEENTRY_RESOURCES = (
+    "serviceentries.v1.networking.istio.io",
+    "serviceentries.v1beta1.networking.istio.io",
+)
+# What `kubectl get --raw` prints on a 404, which is the API server's answer
+# for a group or version it does not serve.
+SERVICEENTRY_ABSENT_MARKER = "the server could not find the requested resource"
+# The reason a read that paged cleanly is still Undetermined: an item, or its
+# `spec`, is not a JSON object, which the check could not read.
+SERVICEENTRY_NOT_AN_OBJECT_TEXT = "a ServiceEntry item or its spec is not an object"
 # Istio's `exportTo` values (`pkg/config/visibility`): namespace-local, every
 # namespace, and no namespace. Any other entry is a namespace name. An absent
 # or empty list exports to every namespace, the ServiceEntry reference's
@@ -1715,6 +1719,7 @@ default_run = functools.partial(collector_run.default_run, timeout=DEFAULT_TIMEO
 paged_dump = collector_run.paged_dump
 paged_command_text = collector_run.paged_command_text
 list_argv = collector_run.list_argv
+failed_page_text = collector_run.failed_page_text
 listing_fields = collector_run.listing_fields
 listed_node_pools = collector_run.listed_node_pools
 
@@ -14248,31 +14253,44 @@ def _configsync_disposition(
     return "", _record("; ".join(cmd for cmd, _ in served), combined)
 
 
-def _parse_serviceentry_projection(result: Run) -> list[dict] | None:
-    """The projected read's lines as ServiceEntry-shaped objects, or `None` when
-    the read failed or a line is not `<namespace>\\t<name>\\t<spec JSON>`.
-    The credential proxy exits non-zero on a reply it cuts (`run_and_gate`
-    says which shim), which reads as a failed read; a line cut short also
-    fails to parse. A cut that falls exactly on a line break under a shim
-    that exits 0 would read as fewer entries, which nothing here can tell."""
-    if result.rc != 0:
+def _serviceentry_objects(listed: dict | None) -> list[dict] | None:
+    """The paged list's items cut to the namespace, name and spec the check
+    reads, or `None` when the read failed or an item is not an object or
+    carries a `spec` that is not one. An absent or null `spec` reads as `{}`."""
+    if listed is None:
         return None
     items = []
-    for line in result.stdout.splitlines():
-        if not line.strip():
-            continue
-        fields = line.split("\t", SERVICEENTRY_PROJECTION_FIELDS - 1)
-        if len(fields) != SERVICEENTRY_PROJECTION_FIELDS:
+    for item in listed.get("items") or []:
+        if not isinstance(item, dict):
             return None
-        namespace, name, spec_text = fields
-        try:
-            spec = json.loads(spec_text) if spec_text.strip() else {}
-        except json.JSONDecodeError:
-            return None
+        spec = item.get("spec")
+        if spec is None:
+            spec = {}
         if not isinstance(spec, dict):
             return None
-        items.append({"metadata": {"namespace": namespace, "name": name}, "spec": spec})
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        items.append({
+            "metadata": {"namespace": str(metadata.get("namespace") or ""), "name": str(metadata.get("name") or "")},
+            "spec": spec,
+        })
     return items
+
+
+def _serviceentry_absent(result: Run) -> bool:
+    """True when a failed page is the API server's 404 for the collection."""
+    return result.rc not in (0, TIMEOUT_RC) and SERVICEENTRY_ABSENT_MARKER in result.stderr
+
+
+def _read_serviceentries(paged: Callable[[str], tuple[dict | None, Run]]) -> tuple[dict | None, Run, str]:
+    """§2.19's read: each of `SERVICEENTRY_RESOURCES` in turn through `paged`,
+    moving to the next only when the API server answered 404. Returns the
+    parsed list (or `None`), the `Run` of the last read and the resource it
+    read, so a 404 on the last one means every version answered 404."""
+    for resource in SERVICEENTRY_RESOURCES:
+        parsed, result = paged(resource)
+        if parsed is not None or not _serviceentry_absent(result):
+            break
+    return parsed, result, resource
 
 
 def _serviceentry_disposition(items: list[dict] | None, result: Run) -> str:
@@ -14286,25 +14304,26 @@ def _serviceentry_disposition(items: list[dict] | None, result: Run) -> str:
             "Istio's ServiceEntry kind is served on this cluster but no namespace "
             "declares one, so there is no host two declarations could share."
         )
+    page = failed_page_text(result.argv)
     if result.rc == TIMEOUT_RC:
         return (
-            f"{UNDETERMINED_PREFIX} `kubectl get {SERVICEENTRY_KIND} -A` did not finish within "
+            f"{UNDETERMINED_PREFIX} `{page}` did not finish within "
             f"{DEFAULT_TIMEOUT_S}s and was killed, so whether any host is declared twice "
             "was not established. This check cleared nothing on this cluster."
         )
-    if result.rc != 0 and RESOURCE_TYPE_ABSENT_MARKER in result.stderr:
+    if _serviceentry_absent(result):
         return (
-            "Istio is not installed on this cluster: `kubectl get` answered that the "
-            f"server does not serve {SERVICEENTRY_KIND}. No ServiceEntry routes anything here."
+            "Istio is not installed on this cluster: the API server answered 404 for "
+            f"{SERVICEENTRY_KIND} on both v1 and v1beta1. No ServiceEntry routes anything here."
         )
     stderr = result.stderr.strip()[:ERROR_EXCERPT_CHARS] or "no stderr"
     detail = (
-        f"exited {result.rc} without saying the kind is unserved ({stderr})"
+        f"exited {result.rc} without a 404 for the kind ({stderr})"
         if result.rc != 0
-        else "exited 0 but returned output this collector could not read as a list of objects"
+        else f"exited 0 but returned output this collector could not read as a list of objects ({stderr})"
     )
     return (
-        f"{UNDETERMINED_PREFIX} `kubectl get {SERVICEENTRY_KIND} -A` {detail}, so whether "
+        f"{UNDETERMINED_PREFIX} `{page}` {detail}, so whether "
         "any host is declared twice was not established. This check cleared nothing on "
         "this cluster."
     )
@@ -14783,12 +14802,16 @@ def _collect_compliance(
 
     # Istio's ServiceEntries, for §2.19. Ungated like the Config Sync reads
     # above and for the same reason: most clusters run no mesh, and an unserved
-    # kind is their ordinary answer. One projected read (SERVICEENTRY_PROJECTION
-    # says why), parsed line by line so a reply the proxy cut reads as
+    # kind is their ordinary answer. Paged, v1 then v1beta1
+    # (SERVICEENTRY_RESOURCES says why); a failed or cut page reads as
     # Undetermined rather than as a shorter list.
-    serviceentry_argv = ["kubectl", "get", SERVICEENTRY_KIND, "-A", "-o", SERVICEENTRY_PROJECTION]
-    result = run(serviceentry_argv, env={**os.environ, "KUBECONFIG": str(kubeconfig)}, timeout=DEFAULT_TIMEOUT_S)
-    serviceentry_items = _parse_serviceentry_projection(result)
+    serviceentry_parsed, result, serviceentry_resource = _read_serviceentries(paged)
+    serviceentry_items = _serviceentry_objects(serviceentry_parsed)
+    if serviceentry_parsed is not None and serviceentry_items is None:
+        result = result._replace(rc=0, stderr=SERVICEENTRY_NOT_AN_OBJECT_TEXT)
+    # The full objects are not kept past the cut: the sweep's threads share one
+    # process, and a large mesh's annotations and status would stay alive in it.
+    del serviceentry_parsed
     serviceentry_reason = _serviceentry_disposition(serviceentry_items, result)
     if serviceentry_reason.startswith(UNDETERMINED_PREFIX):
         context.setdefault("unevaluated", {})[SERVICEENTRY_HOST_COLLISION_SLUG] = serviceentry_reason
@@ -14796,7 +14819,7 @@ def _collect_compliance(
         context.setdefault("not_applicable", {})[SERVICEENTRY_HOST_COLLISION_SLUG] = serviceentry_reason
     else:
         context["serviceentries"] = serviceentry_items
-        commands[SERVICEENTRY_HOST_COLLISION_SLUG] = _record(f"KUBECONFIG={kubeconfig} {shlex.join(serviceentry_argv)}", result)
+        commands[SERVICEENTRY_HOST_COLLISION_SLUG] = _record(paged_text(serviceentry_resource), result)
 
     # Every ServiceAccount, not only `default`: §2.14 looks up the one each
     # workload names, and a read narrowed to `default` left it nothing to find

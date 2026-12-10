@@ -724,6 +724,16 @@ func interactiveTier(p *agentv1alpha1.AgentProfile, tier string) bool {
 	return tierModeOf(p, tier) == tierModeInteractive
 }
 
+// warmPoolTier reports whether the operator renders a warm pool for a
+// profile's tier: an interactive tier of a profile that takes model turns. A
+// scriptsOnly profile gets none (#5622): the gateway refuses it every
+// submission but a script run, and a script runs only in a Job, a fresh pod
+// per task, never on a pool pod that takes the next task after it. Its pool
+// would sit idle and count against the namespace's quota.
+func warmPoolTier(p *agentv1alpha1.AgentProfile, tier string) bool {
+	return !p.Spec.ScriptsOnly && interactiveTier(p, tier)
+}
+
 // profileCABundleComponent labels the NATS CA bundle's copy in the profile
 // namespace.
 const profileCABundleComponent = "profile-nats-ca-bundle"
@@ -775,7 +785,7 @@ func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, age
 			continue
 		}
 		for _, id := range res.identities {
-			if !interactiveTier(&profiles[i], id.tier) {
+			if !warmPoolTier(&profiles[i], id.tier) {
 				continue
 			}
 			pool := buildProfilePool(agent, &profiles[i], id.tier, id.serviceAccount, imageVolumes)

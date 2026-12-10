@@ -1050,6 +1050,45 @@ class TestGluedKeyOtherTokens(unittest.TestCase):
                 self.assertNotIn("Zk9", out)
                 self.assertTrue(out.startswith("Authorization: Bearer [REDACTED_SECRET]"), out)
 
+    def test_text_after_a_token_inside_a_bearer_value_is_masked_with_it(self):
+        # A token inside a bearer value, then a joiner, more text and a glued
+        # key: the text between the token and the key goes with the head mask,
+        # so the bearer value keeps none of it.
+        for token in ("ghp_" + "A" * 36, "sk-" + "A" * 22, "xoxb-1234-" + "a" * 12, "github_pat_11" + "B" * 22):
+            for joiner in ("-", "_"):
+                with self.subTest(token=token[:4], joiner=joiner):
+                    line = "Authorization: Bearer " + token + joiner + "TAILPARTofBEARERcred0123456789_token=" + self.VALUE
+                    out = AuditRedactor.redact(line)
+                    self.assertNotIn("TAILPART", out)
+                    self.assertNotIn(self.VALUE, out)
+                    self.assertTrue(out.startswith("Authorization: Bearer [REDACTED_SECRET]"), out)
+
+    def test_a_gap_of_only_joiners_stays_as_before(self):
+        # Only `-` and `_` between the token and the key stay. (A `github_pat_`
+        # body takes a lone `_`; `ghp_<body>_token=v` covers that joiner.)
+        for gap in ("-", "-_"):
+            with self.subTest(gap=gap):
+                out = AuditRedactor.redact("github_pat_11" + "B" * 22 + gap + "token=" + self.VALUE)
+                self.assertEqual(out, "[REDACTED_SECRET]" + gap + "token=[REDACTED_SECRET]")
+
+    def test_a_hyphenated_key_glued_to_a_token_keeps_its_value_masked(self):
+        # The key's tail alphabet holds `-`, so `api-key` is read whole.
+        out = AuditRedactor.redact("ghp_" + "A" * 36 + "api-key=" + self.VALUE)
+        self.assertNotIn(self.VALUE, out)
+
+    def test_a_span_inside_an_earlier_one_keeps_the_earlier_end(self):
+        # The `ghp_` token starts inside the `sk-` span, which runs to the key;
+        # the merged span keeps the later end, so no joiner is left before it.
+        line = "sk-" + "E" * 22 + "Xkeyghp_" + "A" * 36 + "_secret:" + self.VALUE
+        self.assertEqual(AuditRedactor.redact(line), "[REDACTED_SECRET]secret:[REDACTED_SECRET]")
+
+    def test_a_basic_value_cut_by_a_glued_head_mask_is_masked_whole(self):
+        for token in ("sk-" + "A" * 22, "ghp_" + "A" * 36):
+            with self.subTest(token=token[:4]):
+                out = AuditRedactor.redact("Authorization: Basic Zk9-" + token + "_token=x")
+                self.assertNotIn("Zk9", out)
+                self.assertTrue(out.startswith("Authorization: Basic [REDACTED_SECRET]"), out)
+
     def test_a_token_without_a_glued_credential_key_is_masked_as_before(self):
         for text in (
             "sk-" + "A" * 30 + "foo=bar",
