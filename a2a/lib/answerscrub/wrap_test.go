@@ -567,3 +567,33 @@ func TestScrubEndsGluedTextAtAMarkerAQueryParameterOrPunctuation(t *testing.T) {
 		}
 	}
 }
+
+// A credential key's whole value is still taken whole when it starts with a
+// marker and has a value glued on and more after it: the key-value rule
+// reads it before the marker pass could cut it at the marker. A second scrub
+// changes nothing: the next word is not read after this package's own
+// marker.
+func TestScrubTakesAKeyedValueWholeBehindAGluedMarker(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	const w = "SYNTHETICw9k2m4n6p8q1r3s5t7uY"
+	for in, want := range map[string]string{
+		"Authorization: Bearer [REDACTED]" + v + " " + w:                                  "Authorization: Bearer [redacted]",
+		"Authorization: Bearer [REDACTED]" + v + ", " + w:                                 "Authorization: Bearer [redacted]",
+		"Authorization: Bearer [REDACTED] " + v + " " + w:                                 "Authorization: Bearer [redacted]",
+		"Proxy-Authorization: Basic [REDACTED]" + v + " " + w:                             "Proxy-Authorization: Basic [redacted]",
+		"token: Bearer [REDACTED]" + v + " " + w:                                          "token: Bearer [redacted]",
+		`{"Authorization": "Bearer [REDACTED]` + v + " " + w + `"}`:                       `{"Authorization": "Bearer [redacted]"}`,
+		"curl -H 'Authorization: Bearer [REDACTED]" + v + " " + w + "' https://x.example": "curl -H 'Authorization: Bearer [redacted]' https://x.example",
+	} {
+		got := Scrub(in, nil)
+		if got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, in := range []string{"Bearer " + v + " " + w, "Bearer [REDACTED]" + v + " " + w} {
+		once := Scrub(in, nil)
+		if again := Scrub(once, nil); again != once {
+			t.Errorf("Scrub is not idempotent on %q: %q, then %q", in, once, again)
+		}
+	}
+}

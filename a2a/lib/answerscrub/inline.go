@@ -581,7 +581,6 @@ var inlineScrubRules = []inlineScrubRule{
 		return redactSubmatchTo(authHeaderPairPattern, s, 1, nil, sink)
 	}},
 	{"auth-scheme", func(s string, _ secretSink) string {
-		s = scrubAuthSchemeMarkerValues(s)
 		return redactSubmatch(authSchemeCredentialPattern, s, 2, authSchemeCredentialRedacted)
 	}},
 	{"url-userinfo", func(s string, sink secretSink) string {
@@ -595,6 +594,10 @@ var inlineScrubRules = []inlineScrubRule{
 	{"env-name-value", scrubEnvNameValuePairs},
 	{"markdown-table", scrubMarkdownTables},
 	{"key-value", scrubInlineKVSecrets},
+	// After the key-value rule, which takes a credential key's whole value
+	// (an Authorization or token line's rest, a marker in it included) before
+	// this rule could cut it at the marker.
+	{"auth-scheme-marker", func(s string, _ secretSink) string { return scrubAuthSchemeMarkerValues(s) }},
 }
 
 // wrappedTokenPattern is a token-shaped value, a line break, the next line's
@@ -1008,7 +1011,7 @@ func authSchemeCredentialRedacted(s string, m []int) bool {
 	// A rule that ran first (a wrapped token) left its placeholder here, or
 	// the answer quotes the broker's marker; the value stops before its "]",
 	// so taking it would leave a stray one. A value glued on or written after
-	// the marker is scrubAuthSchemeMarkerValues's, which runs first.
+	// the marker is scrubAuthSchemeMarkerValues's, which runs last.
 	if markerPrefix(s[m[4]:]) {
 		return false
 	}
@@ -1065,8 +1068,11 @@ func authSchemeCredentialLooksReal(scheme, credential string) bool {
 // ("Bearer [REDACTED]<value>") goes with the marker, and a token-shaped word
 // after it on the same line ("Bearer [REDACTED] <value>") is redacted as
 // the credential. The auth-scheme rule's value class stops at the marker's
-// "]", so it reads neither. On a line an Authorization key leads, the
-// key=value rule would take the same value later.
+// "]", so it reads neither. It runs after the key-value rule, so a value
+// that rule takes whole (an Authorization line's rest) is already one
+// marker here. The next word is not read after this package's own marker:
+// that is an earlier rule's, whose value is already gone, so a second scrub
+// changes nothing.
 func scrubAuthSchemeMarkerValues(s string) string {
 	ms := authSchemeCredentialPattern.FindAllStringSubmatchIndex(s, -1)
 	if ms == nil {
@@ -1080,6 +1086,9 @@ func scrubAuthSchemeMarkerValues(s string) string {
 		}
 		lo, hi := m[4], m[4]+markerGluedEnd(s[m[4]:])
 		if hi == m[4]+len(Redacted) {
+			if strings.HasPrefix(s[m[4]:], Redacted) {
+				continue
+			}
 			// Nothing glued on: the next word, past blanks, if it is a token.
 			after := s[hi:]
 			word := strings.TrimLeft(after, " \t")
