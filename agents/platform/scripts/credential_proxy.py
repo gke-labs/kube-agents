@@ -1119,7 +1119,7 @@ API_RELAY_REPLY_CODED_LOG = "api reply coded request_id=%s host=%s rule=%s statu
 API_RELAY_REPLY_CODED_MESSAGE = "the upstream answered with a content coding, which the relay does not ask for"
 API_RELAY_REPLY_CODED_CODE = "UPSTREAM_UNEXPECTED"
 # The MCP relay's refusal for a reply with a body in a content coding, for a
-# caller of REDACTED_OUTPUT_ROLES.
+# caller of REDACTED_MCP_RELAY_ROLES.
 MCP_RELAY_REPLY_CODED = (
     "UPSTREAM_CONTENT_CODING",
     "the upstream answered in a content coding, which the relay does not ask for",
@@ -3026,14 +3026,15 @@ CALLER_ROLES = (
     CALLER_ROLE_TEAMS_INBOUND,
 )
 
-# The roles whose `/v1/exec` output and MCP relay replies the broker passes
-# through `redact_tool_output` before answering: the callers whose model reads
-# the answer with nothing between it and the broker. The Cloud API relay's
+# The roles whose `/v1/exec` output the broker passes through
+# `redact_tool_output` before answering: the callers whose model reads the
+# answer with nothing between it and the broker. The Cloud API relay's
 # handler has the same step for them (`_handle_api_relay`); the route table
-# admits neither role on that relay (ROUTE_ROLES). The shell is not one: the
-# Hermes runtime behind it redacts tool results on its own side
-# (deploy/docker/patches/credential_redaction.py), and its answers reach the
-# model through that. The scope Job's answers feed scope_policy, not a model.
+# admits neither role on that relay (ROUTE_ROLES). The shell is not one: its
+# commands run for the gateway's Hermes runtime, whose terminal-output
+# redaction, with the patterns deploy/docker/patches/credential_redaction.py
+# adds, masks them before the model reads them. The scope Job's answers feed
+# scope_policy, not a model.
 REDACTED_OUTPUT_ROLES: frozenset[str] = frozenset({CALLER_ROLE_PROFILE, CALLER_ROLE_SESSION})
 # The version-control verbs whose answers those roles get redacted: the reads
 # whose answer is a forge's text. Left out: `clone`, whose answer is a git
@@ -3060,6 +3061,12 @@ REDACTED_VCS_READ_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_M
 # header is passed on unchanged. A UTF-8 body with nothing to redact passes as
 # it came; a body that is not UTF-8 text is the routes' 502 (`_redacted_report`).
 REDACTED_REPORT_READ_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_A2A_REPORTS}
+# The roles whose MCP relay replies are redacted: REDACTED_OUTPUT_ROLES's
+# two, and the gateway's chat role, the token mcp-remote presents for the
+# gateway's Hermes runtime. Hermes's terminal-output redaction doesn't see an
+# MCP tool's result, so the relay redacts the reply for both roles the route
+# admits.
+REDACTED_MCP_RELAY_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_CHAT}
 
 # Which executables a role may hand to /v1/exec. A role absent here keeps
 # whatever the route carries (`EXEC_ROUTE_EXECUTABLES`); the profile role keeps
@@ -21891,7 +21898,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             upstream.body
             and upstream.content_coding
             and principal is not None
-            and principal.role in REDACTED_OUTPUT_ROLES
+            and principal.role in REDACTED_MCP_RELAY_ROLES
         ):
             # The relay asks the upstream for no content coding and decodes
             # none. For the callers whose model reads the reply, a reply with
@@ -21934,11 +21941,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 refused = ("UPSTREAM_UNREADABLE", "the install's scope file can't be read, so the listing isn't relayed")
         redacted = 0
         if refused is None:
-            # A profile caller's reply loses its credential shapes here
-            # (REDACTED_OUTPUT_ROLES); the log carries the count alone. A reply
-            # that the function cannot process is refused, not relayed.
+            # A chat or profile caller's reply loses its credential shapes
+            # here (REDACTED_MCP_RELAY_ROLES); the log carries the count alone.
+            # A reply that the function cannot process is refused, not relayed.
             try:
-                reply_body, redacted = redact_reply_body(reply_body, principal.role if principal else None)
+                reply_body, redacted = redact_reply_body(
+                    reply_body, principal.role if principal else None, REDACTED_MCP_RELAY_ROLES
+                )
             except Exception as exc:  # noqa: BLE001 - every failure is the one answer
                 # The type alone: the message can carry text of the reply.
                 LOGGER.warning(MCP_RELAY_REPLY_UNREADABLE_LOG, request_id, type(exc).__name__)

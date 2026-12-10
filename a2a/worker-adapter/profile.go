@@ -1010,6 +1010,14 @@ func (w *profileWorker) serveReadiness(addr string, ln net.Listener) (func(), er
 	// Alive while its bus connection is: one that has closed for good (it
 	// reconnects forever, so only a fatal error closes it) can't take a task
 	// again, so liveness fails and the kubelet restarts the worker.
+	//
+	// A bus that refuses the worker's credential after it has connected does
+	// not close the connection: the raw connection ignores nats.go's close
+	// after repeated authentication errors (dialBus). With a projected token (BusTokenFile) it reads the
+	// file again on every dial, so a rotated token is picked up without a
+	// restart; a static user and password is what a restart would dial with
+	// too. A worker refused for good therefore stays alive but not Ready,
+	// and takes no offers; the kubelet does not restart it.
 	mux.HandleFunc("/healthz", func(rw http.ResponseWriter, _ *http.Request) {
 		if w.b.nc.IsClosed() {
 			http.Error(rw, "the bus connection is closed", http.StatusServiceUnavailable)
