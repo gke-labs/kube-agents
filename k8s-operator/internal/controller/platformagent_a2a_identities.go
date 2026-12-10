@@ -732,10 +732,9 @@ func gatewayIdentity(agent *agentv1alpha1.PlatformAgent, ns string) a2aIdentity 
 		// credential.session.turnreply.<pod>.>.
 		a2aSessionTurnCredentialReplyWildcard,
 		// The answer to the broker's schedule tool ask (cron epic #4685,
-		// piece 4), on the request's reply subject, the broker identity's own
-		// inbox. That identity uses no JetStream, so this grant forges no
-		// JetStream reply, and no other identity reads the inbox.
-		a2aSessionRevocationsInbox,
+		// piece 4): the gateway is the one writer, and the broker identity
+		// the one reader (sessionRevocationsIdentity).
+		a2aScheduleReplyWildcard,
 	}
 	publish = append(publish, a2aGatewayJetStreamGrants()...)
 	// The profile cards' start-up read (a2a/gateway/profiledir.go): the

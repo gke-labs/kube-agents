@@ -794,7 +794,7 @@ SOURCES: dict[str, Source] = {
             "func sessionRevocationsIdentity(",
             "a2aSessionRevocationsUser",
             "a2aScheduleAskWildcard",
-            "a2aSessionRevocationsInbox",
+            "a2aScheduleReplyWildcard",
         ),
     ),
     # The AgentProfile dispatcher's identity is built in its own file, from the

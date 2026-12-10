@@ -162,14 +162,16 @@ func TestEveryRenderedPrincipalIsUsable(t *testing.T) {
 		}
 
 		if id.User == "session-revocations" {
-			// The broker's one identity: the revocation process reads the
-			// turn-end subject, and the schedule relay asks on
-			// lib.ScheduleAskWildcard and waits on its own inbox (checked
-			// below like every other principal's). The live tests measure
-			// both.
-			if !contains(id.Grants.Subscribe, lib.SessionTurnEndSubject) || !contains(id.Grants.Publish, lib.ScheduleAskWildcard) {
-				t.Errorf("%q grants %+v: want the turn-end subscription and the schedule-ask publish", id.User, id.Grants)
+			// The broker's one identity holds no inbox: the revocation
+			// process reads the turn-end subject, and the schedule relay
+			// asks on lib.ScheduleAskWildcard and reads the gateway's answer
+			// under lib.ScheduleReplyWildcard, a namespace of its own. The
+			// live tests measure both.
+			if !contains(id.Grants.Subscribe, lib.SessionTurnEndSubject) || !contains(id.Grants.Subscribe, lib.ScheduleReplyWildcard) ||
+				!contains(id.Grants.Publish, lib.ScheduleAskWildcard) {
+				t.Errorf("%q grants %+v: want the turn-end and schedule-answer subscriptions and the schedule-ask publish", id.User, id.Grants)
 			}
+			continue
 		}
 		inbox := "_INBOX." + id.User + ".>"
 		if !contains(id.Grants.Subscribe, inbox) {

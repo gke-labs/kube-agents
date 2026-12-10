@@ -3324,7 +3324,7 @@ apiVersion: v1
 data:
   identities.json: |
     {
-      "version": "cd32e61b652045fa",
+      "version": "653989dd5c3c7a98",
       "shard": 0,
       "shards": 1,
       "identities": [
@@ -3462,12 +3462,11 @@ data:
           "account": "TRUSTED",
           "grants": {
             "publish": [
-              "credential.schedule.ask.*",
-              "_INBOX.session-revocations.>"
+              "credential.schedule.ask.*"
             ],
             "subscribe": [
               "credential.session.turnend",
-              "_INBOX.session-revocations.>"
+              "credential.schedule.reply.>"
             ]
           }
         },
@@ -3494,7 +3493,7 @@ data:
               "chat.incident",
               "credential.session.turnend",
               "credential.session.turnreply.>",
-              "_INBOX.session-revocations.>",
+              "credential.schedule.reply.>",
               "$JS.API.STREAM.INFO.TASKS",
               "$JS.API.CONSUMER.CREATE.TASKS.>",
               "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",
@@ -3597,7 +3596,7 @@ metadata:
   annotations:
     kubeagents.x-k8s.io/a2a-authmap-shard: "0"
     kubeagents.x-k8s.io/a2a-authmap-shards: "1"
-    kubeagents.x-k8s.io/a2a-authmap-version: cd32e61b652045fa
+    kubeagents.x-k8s.io/a2a-authmap-version: 653989dd5c3c7a98
   labels:
     app.kubernetes.io/instance: kubeagents-system-platformagent
     app.kubernetes.io/managed-by: platformagent-controller
@@ -4208,7 +4207,7 @@ stringData:
                   "chat.incident",
                   "credential.session.turnend",
                   "credential.session.turnreply.>",
-                  "_INBOX.session-revocations.>",
+                  "credential.schedule.reply.>",
                   "$JS.API.STREAM.INFO.TASKS",
                   "$JS.API.CONSUMER.CREATE.TASKS.>",
                   "$JS.API.CONSUMER.INFO.TASKS.gateway-relay",

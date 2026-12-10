@@ -15,9 +15,9 @@ import (
 // server running the shipped nats.conf and the fullest rendered map: every
 // other principal, narrowed ones with their attested pods included, publishes
 // the subject and is refused, or (sys, in its own account) is heard by no
-// one; and the revocation principal publishes only the schedule asks and its
-// own inbox (cron epic #4685, piece 4), and subscribes to nothing beyond the
-// turn-end subject and that inbox.
+// one; and the revocation principal publishes only the schedule asks (cron
+// epic #4685, piece 4), and subscribes to nothing beyond the turn-end subject
+// and the schedule answers.
 func TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal(t *testing.T) {
 	h, others := connectEveryRenderedPrincipal(t)
 
@@ -44,19 +44,21 @@ func TestOnlyTheGatewayReachesTheSessionRevocationsPrincipal(t *testing.T) {
 	}
 
 	// The revocation principal's own surface: it publishes the schedule asks
-	// and its own inbox and nothing else, the turn-end subject included, and
-	// subscribes to nothing beyond the turn-end subject and that inbox.
+	// and nothing else, its own inbox, the answers and the turn-end subject
+	// included, and subscribes to nothing beyond the turn-end subject and the
+	// schedule answers.
 	t.Run("session-revocations", func(t *testing.T) {
 		checkPublish(t, reader.nc, reader.v, map[string]bool{
 			lib.SessionTurnEndSubject:              true,
 			lib.ScheduleAskPrefix + "pod-a":        false,
-			"_INBOX.session-revocations.x":         false,
+			lib.ScheduleReplyPrefix + "r1":         true,
+			"_INBOX.session-revocations.x":         true,
 			"credential.schedule.other":            true,
 			"a2a.tasks.chat-otter-0001.task-1.in":  true,
 			"$JS.API.STREAM.INFO.TASKS":            true,
 			"credential.session.turnend.something": true,
 		})
-		for _, subject := range []string{"a2a.>", "credential.>", lib.ScheduleAskWildcard, "_INBOX.>", "$JS.API.>", ">"} {
+		for _, subject := range []string{"a2a.>", "credential.>", lib.ScheduleAskWildcard, "_INBOX.session-revocations.>", "$JS.API.>", ">"} {
 			if !subscribeRefused(t, reader.nc, reader.v, subject) {
 				t.Errorf("the revocation principal may subscribe to %s", subject)
 			}

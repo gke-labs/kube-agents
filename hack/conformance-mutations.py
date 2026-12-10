@@ -5851,7 +5851,7 @@ Mutation(
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
         ("\t\tpublish: []string{\n\t\t\ta2aScheduleAskWildcard,",
          "\t\tpublish: []string{\n\t\t\t\"credential.*\","),
-        "test_A3_the_broker_identity_publishes_the_schedule_asks_and_its_inbox_alone",
+        "test_A3_the_broker_identity_publishes_the_schedule_asks_alone",
         "grant the broker's identity credential.* rather than the one ask subject, "
         "the shortcut for its next relay. The broker can then publish on every "
         "credential subject, the turn-credential answers' family included",
@@ -5859,9 +5859,9 @@ Mutation(
     Mutation(
         "A3-schedule-asks-widened-to-every-schedule-subject",
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
-        ('\ta2aScheduleAskWildcard = "credential.schedule.ask.*"',
-         '\ta2aScheduleAskWildcard = "credential.schedule.>"'),
-        "test_A3_the_broker_identity_publishes_the_schedule_asks_and_its_inbox_alone",
+        ('\ta2aScheduleAskWildcard   = "credential.schedule.ask.*"',
+         '\ta2aScheduleAskWildcard   = "credential.schedule.>"'),
+        "test_A3_the_broker_identity_publishes_the_schedule_asks_alone",
         "spell the ask grant as credential.schedule.>, so a later reply subject "
         "needs no grant of its own. The broker then writes any subject the gateway "
         "might come to answer on",
@@ -5869,9 +5869,9 @@ Mutation(
     Mutation(
         "A3-schedule-asks-under-a2a",
         "k8s-operator/internal/controller/credential_proxy_session_revocations.go",
-        ('\ta2aScheduleAskWildcard = "credential.schedule.ask.*"',
-         '\ta2aScheduleAskWildcard = "a2a.schedule.ask.*"'),
-        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_reader",
+        ('\ta2aScheduleAskWildcard   = "credential.schedule.ask.*"',
+         '\ta2aScheduleAskWildcard   = "a2a.schedule.ask.*"'),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
         "put the asks under a2a.*, beside the other subjects. Every a2a.> reader "
         "(web, an agent) then sees each caller's schedule requests",
     ),
@@ -5880,18 +5880,27 @@ Mutation(
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ('\t\t\ta2aIncidentSubject,\n\t\t\t"_INBOX." + a2aBridgeUser + ".>",',
          '\t\t\ta2aIncidentSubject,\n\t\t\ta2aScheduleAskWildcard,\n\t\t\t"_INBOX." + a2aBridgeUser + ".>",'),
-        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_reader",
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
         "let the bridge watch the schedule asks too, for a board count of pending "
         "requests. The bridge then reads every caller's schedule tool call",
     ),
     Mutation(
-        "A3-bridge-writes-the-broker-inbox",
+        "A3-bridge-answers-the-schedule-asks",
         "k8s-operator/internal/controller/platformagent_a2a_identities.go",
         ('\t\t"_INBOX."+a2aBridgeUser+".>",\n\t)',
-         '\t\t"_INBOX."+a2aBridgeUser+".>",\n\t\ta2aSessionRevocationsInbox,\n\t)'),
-        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_reader",
+         '\t\t"_INBOX."+a2aBridgeUser+".>",\n\t\ta2aScheduleReplyWildcard,\n\t)'),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
         "let the bridge answer the broker too, as a fallback when the gateway is "
         "down. The bridge can then forge the gateway's answer to a schedule tool call",
+    ),
+    Mutation(
+        "A3-gateway-reads-the-schedule-answers",
+        "k8s-operator/internal/controller/platformagent_a2a_identities.go",
+        ("\t\t\ta2aScheduleAskWildcard,\n",
+         "\t\t\ta2aScheduleAskWildcard,\n\t\t\ta2aScheduleReplyWildcard,\n"),
+        "test_A3_the_schedule_ask_has_one_writer_one_reader_and_its_answer_one_of_each",
+        "let the gateway read the answers too, to log what it sent. A gateway that "
+        "reads the namespace can be fed its own answers back as another reply",
     ),
     Mutation(
         "A3-gateway-answers-turn-credential-anywhere",
