@@ -422,11 +422,11 @@ class A2AStackTest(unittest.TestCase):
             ("profiles.fleetAudit.persona", "persona-fleet-audit"),
             ("profiles.fleetAudit.harness", "a2a-worker"),
             ("profiles.helpers.persona", "persona-helpers"),
-            ("profiles.projectPlanner.persona", "persona-project-planner"),
-            ("profiles.projectPlanner.harness", "a2a-worker"),
             ("profiles.helpers.harness", "a2a-worker"),
             ("profiles.helpersCluster.persona", "persona-helpers-cluster"),
             ("profiles.helpersCluster.harness", "a2a-worker"),
+            ("profiles.projectPlanner.persona", "persona-project-planner"),
+            ("profiles.projectPlanner.harness", "a2a-worker"),
         ):
             expected += [
                 "--set-string",

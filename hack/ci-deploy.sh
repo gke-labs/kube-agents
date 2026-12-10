@@ -2251,10 +2251,6 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[1].value=${A2A_CALLOUT_URI}"
   --set-string "operator.extraEnv[2].name=${A2A_WORKER_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[2].value=${A2A_WORKER_URI}"
-  --set-string "profiles.projectPlanner.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}"
-  --set-string "profiles.projectPlanner.persona.image.tag=${TAG}"
-  --set-string "profiles.projectPlanner.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
-  --set-string "profiles.projectPlanner.harness.image.tag=${TAG}"
   # The verifier is on the request path: unoverridden it stays on a
   # private dev registry a leased eval project cannot pull, the Deployment
   # never comes up, and every executor refuses every task -- an eval that
@@ -2310,6 +2306,10 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "profiles.helpersCluster.persona.image.tag=${TAG}"
   --set-string "profiles.helpersCluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
   --set-string "profiles.helpersCluster.harness.image.tag=${TAG}"
+  --set-string "profiles.projectPlanner.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}"
+  --set-string "profiles.projectPlanner.persona.image.tag=${TAG}"
+  --set-string "profiles.projectPlanner.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
+  --set-string "profiles.projectPlanner.harness.image.tag=${TAG}"
   # The A2A door, for the card-wait stopped ask (above).
   --set-string "operator.extraEnv[11].name=${A2A_AGENT_DOOR_ENV_VAR}"
   --set-string "operator.extraEnv[11].value=${A2A_AGENT_DOOR_ON}"

@@ -776,11 +776,11 @@ check_toggle profiles.tse --set profiles.tse.enabled=true
 # The fleet-audit AgentProfile (#5623) adds its persona image the same way.
 check_toggle profiles.fleetAudit --set profiles.fleetAudit.enabled=true
 # The helpers AgentProfile (#5622) adds its persona image the same way.
-# The project planner's AgentProfile (#8279) adds its persona image the same way.
-check_toggle profiles.projectPlanner --set profiles.projectPlanner.enabled=true
 check_toggle profiles.helpers --set profiles.helpers.enabled=true
 # The helpers-cluster AgentProfile (#5622) adds its persona image the same way.
 check_toggle profiles.helpersCluster --set profiles.helpersCluster.enabled=true
+# The project planner's AgentProfile (#8279) adds its persona image the same way.
+check_toggle profiles.projectPlanner --set profiles.projectPlanner.enabled=true
 # The Hindsight memory store adds its API and Postgres images. hindsight.enabled
 # is a tri-state that follows the memory provider when null; true turns the
 # store on whatever the provider says.
