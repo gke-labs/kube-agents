@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -271,6 +272,9 @@ func renderPersona(pw ProfileWorkerConfig, log *slog.Logger) (*persona.Output, [
 	}
 	if err := render.CheckOutput(out); err != nil {
 		return nil, nil, err
+	}
+	if p.Manifest.Answer != nil {
+		out.AnswerOpensWith = slices.Clone(p.Manifest.Answer.OpensWith)
 	}
 	skills := make([]string, 0, len(p.Skills))
 	for _, s := range p.Skills {
@@ -608,6 +612,7 @@ func (w *profileWorker) start(ctx context.Context, h *held) <-chan turnOutcome {
 	// persona-render init, so the worker writes no per-task copy of it.
 	if w.persona != nil {
 		cfg.PersonaMCP = w.persona.MCPServers
+		cfg.AnswerOpensWith = w.persona.AnswerOpensWith
 	}
 	removeToken := w.writeTaskToken(h.proxyToken)
 	endKubeProxy := w.beginKubeProxyTask(&cfg, h)
@@ -935,13 +940,16 @@ func taskParameters(origin *lib.Envelope) (map[string]string, error) {
 }
 
 // scriptMarker is the script a held task is marked with, and what marks
-// it: the task credential's trigger, else the submission's own (its
-// authority block's trigger, which admission checked). Both are "" for a
-// model task.
+// it: the task credential's trigger or child script (#8282), else the
+// submission's own (its authority block's trigger or child script, which
+// admission checked). Both are "" for a model task.
 func scriptMarker(h *held) (from, script string, err error) {
 	if h.proxyToken != "" {
 		if tr, err := taskcred.UnverifiedTrigger(h.proxyToken); err == nil && tr != nil && tr.Script != "" {
 			return "task credential", tr.Script, nil
+		}
+		if cs, err := taskcred.UnverifiedChildScript(h.proxyToken); err == nil && cs != "" {
+			return "task credential", cs, nil
 		}
 	}
 	if h.origin != nil {
@@ -953,6 +961,13 @@ func scriptMarker(h *held) (from, script string, err error) {
 		}
 		if tr != nil && tr.Script != "" {
 			return "submission's trigger", tr.Script, nil
+		}
+		cs, err := capability.ChildScriptFromAuthority(h.origin.Authority)
+		if err != nil {
+			return "", "", err
+		}
+		if cs != "" {
+			return "submission's child script", cs, nil
 		}
 	}
 	return "", "", nil

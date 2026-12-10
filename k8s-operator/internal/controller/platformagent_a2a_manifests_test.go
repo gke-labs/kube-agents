@@ -23,6 +23,7 @@ import (
 	"fmt"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"maps"
+	"math"
 	"net"
 	"os"
 	"path"
@@ -352,7 +353,7 @@ func TestBuildA2AProvisionJob(t *testing.T) {
 
 	for _, want := range []string{
 		// TASKS: a2a.tasks.>, 72h, 8GiB
-		"TASKS", "a2a.tasks.>", "--max-age=72h", "--max-bytes=8589934592 ",
+		"TASKS", "a2a.tasks.>", "--max-age=72h", "--max-bytes=8388608K ",
 		// DIRECTORY: last-value, 1GiB
 		"DIRECTORY", "a2a.agents.>", "--max-msgs-per-subject=1",
 		// TOPICS-STATE: 8-deep, no age, the state topics
@@ -1928,7 +1929,7 @@ func TestEveryA2AContainerLandsInAWorkingDirectoryItsUserCanUse(t *testing.T) {
 		// the render owes nothing.
 		{render: "nats", builder: "buildA2ANATSStatefulSet", container: "nats", spec: sts.Spec.Template.Spec,
 			imageWorkDir: "/", traversable: true},
-		// natsio/nats-box:0.14.5 -- WORKDIR /root, no USER, and /root is
+		// natsio/nats-box:0.20.2 -- WORKDIR /root, no USER, and /root is
 		// drwx------ root:root. This is #1259. The cwd is also the nats CLI's
 		// HOME, so it has to be writable, which leaves the emptyDir.
 		{render: "provision", builder: "buildA2AProvisionJob", container: "provision", spec: job.Spec.Template.Spec,
@@ -6977,6 +6978,92 @@ func TestTheGatewayAlwaysArmsTheConsoleDoor(t *testing.T) {
 // provisioning starts failing with "insufficient storage".
 const a2aJetStreamCapMargin = int64(2) << 30
 
+// natsCLIStreamBytes reads a stream's --max-bytes value by the part of
+// natscli v0.5.1's rule the operator writes (ParseStringAsBytes at 32 bits):
+// a count that fits 32 bits, bare or before one K, M or G. The CLI also takes
+// B, T and a trailing B or iB, which the operator never writes and this
+// reader refuses.
+func natsCLIStreamBytes(v string) (int64, error) {
+	digits := strings.TrimRight(v, "KMG")
+	shift, ok := map[string]uint{"": 0, "K": 10, "M": 20, "G": 30}[v[len(digits):]]
+	if !ok {
+		return 0, fmt.Errorf("%q: more than one unit", v)
+	}
+	n, err := strconv.ParseInt(digits, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("%q: the nats CLI reads the count at 32 bits: %w", v, err)
+	}
+	return n << shift, nil
+}
+
+// The nats CLI the provision image ships refuses a stream's --max-bytes whose
+// count does not fit 32 bits: with nats-box 0.20.2 a bare 8589934592 failed
+// the first create of every fresh install. Every stream create line carries a
+// spelling that CLI takes, and the spelling is still the cap. So does every
+// edit the script and the Event tell an operator to run: the script's NOTE
+// and the Event printed --max-bytes=8589934592 for TASKS, which that CLI
+// refuses as well.
+func TestTheProvisionScriptSpellsByteCapsTheCLITakes(t *testing.T) {
+	for n, want := range map[int64]string{
+		1 << 30:       "1073741824",
+		math.MaxInt32: "2147483647",
+		1 << 31:       "2097152K",
+		8 << 30:       "8388608K",
+		1 << 41:       "2097152M",
+		1<<31 + 1:     "2147483649",
+	} {
+		if got := a2aNATSCLIBytes(n); got != want {
+			t.Errorf("a2aNATSCLIBytes(%d) = %q, want %q", n, got, want)
+		}
+	}
+	read := map[string]int64{}
+	for name, f := range provisionCreateLines(t) {
+		if f["kind"] != "stream" {
+			continue
+		}
+		n, err := natsCLIStreamBytes(f["max-bytes"])
+		if err != nil {
+			t.Errorf("%s: --max-bytes=%s is not a spelling the nats CLI takes: %v", name, f["max-bytes"], err)
+		}
+		read[name] = n
+	}
+	for name, want := range map[string]int64{a2aTasksStream: a2aTasksMaxBytes, a2aTopicsJournalStream: a2aTopicsJournalMaxBytes} {
+		if read[name] != want {
+			t.Errorf("%s: the create line's --max-bytes reads as %d, want %d", name, read[name], want)
+		}
+	}
+
+	// The advice: each "nats stream edit <stream> --max-bytes=<cap>" in the
+	// script's text and in the byte-cap Event, both streams and both wordings.
+	advice := regexp.MustCompile(`nats stream edit (\S+) --max-bytes=([^\s"]+)`)
+	texts := []string{a2aProvisionScript(a2aTestAgent())}
+	for stream, render := range map[string]int64{a2aTasksStream: a2aTasksMaxBytes, a2aTopicsJournalStream: a2aTopicsJournalMaxBytes} {
+		for _, safe := range []bool{true, false} {
+			_, _, msg := (&streamCapFinding{stream: stream, live: render * 2, held: 1, want: render, safe: safe, render: render}).event("job-a")
+			texts = append(texts, msg)
+		}
+	}
+	advised := map[string]int{}
+	for _, text := range texts {
+		for _, m := range advice.FindAllStringSubmatch(text, -1) {
+			n, err := natsCLIStreamBytes(m[2])
+			if err != nil {
+				t.Errorf("advice %q is not a command the nats CLI takes: %v", m[0], err)
+			}
+			if want := map[string]int64{a2aTasksStream: a2aTasksMaxBytes, a2aTopicsJournalStream: a2aTopicsJournalMaxBytes}[m[1]]; n != want && err == nil {
+				t.Errorf("advice %q reads as %d bytes, want %d", m[0], n, want)
+			}
+			advised[m[1]]++
+		}
+	}
+	// Not vacuous: one script line and two Event wordings for each stream.
+	for _, stream := range []string{a2aTasksStream, a2aTopicsJournalStream} {
+		if advised[stream] != 3 {
+			t.Errorf("%s: found %d --max-bytes edits in the script and the Events, want 3", stream, advised[stream])
+		}
+	}
+}
+
 // TestProvisionedJetStreamCapsFitTheStore holds the provision script's byte caps,
 // summed, under the server's max_file_store less a2aJetStreamCapMargin, and the
 // store under the bus's claim (#4476). Every create must carry a cap: one without
@@ -7013,6 +7100,9 @@ func TestProvisionedJetStreamCapsFitTheStore(t *testing.T) {
 		for _, f := range strings.Fields(rest) {
 			if v, ok := strings.CutPrefix(f, flag); ok {
 				n, err := strconv.ParseInt(v, 10, 64)
+				if flag == "--max-bytes=" {
+					n, err = natsCLIStreamBytes(v)
+				}
 				if err != nil || n <= 0 {
 					t.Fatalf("%s: %s%s is not a positive byte count", name, flag, v)
 				}

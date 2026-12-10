@@ -91,6 +91,54 @@ type Manifest struct {
 	// Harness holds per-harness hints keyed by Harness. An adapter reads its
 	// own key and ignores the others.
 	Harness map[string]map[string]any `json:"harness,omitempty"`
+	// Answer is the shape the persona's final answer takes, which the profile
+	// worker enforces whatever the harness (#8767). Nil means no contract.
+	Answer *Answer `json:"answer,omitempty"`
+}
+
+// Answer is a persona's answer contract: how its final answer opens.
+type Answer struct {
+	// OpensWith are the lines an answer may open with. The profile worker
+	// refuses a final answer whose first non-empty line, trimmed and with
+	// AnswerOpeningMarks dropped from its start, starts with none of them
+	// (case-sensitive). It never trims an answer down to a matching line: a
+	// model's working can quote the same lines.
+	OpensWith []string `json:"opensWith"`
+}
+
+// AnswerOpeningMarks are markdown emphasis and quote marks, which a model
+// adds around an opening because a persona's instructions often show the
+// openings bold and quoted (**"Yes: …"**). The worker drops them from the
+// start of an answer's first line, and drops emphasis ('*', '_') anywhere in
+// the part it compares, so "**Yes**: …" reads as "Yes: …". An opening can't
+// hold emphasis or start with a quote mark.
+const AnswerOpeningMarks = "*_\"\u201c"
+
+// answerInvisibles are characters with no width that can lead a line and
+// that strings.TrimSpace keeps: a byte-order mark and the zero-width space,
+// joiners and non-joiner.
+const answerInvisibles = "\ufeff\u200b\u200c\u200d\u2060"
+
+// OpensAsDeclared reports whether answer's first non-empty line starts with
+// one of opensWith, case-sensitive, once the line is trimmed of space and
+// answerInvisibles, AnswerOpeningMarks are dropped from its start, and
+// emphasis is dropped from the rest. Lines split on "\n" only.
+func OpensAsDeclared(answer string, opensWith []string) bool {
+	for _, line := range strings.Split(answer, "\n") {
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), answerInvisibles))
+		if line == "" {
+			continue
+		}
+		line = strings.TrimLeft(line, AnswerOpeningMarks)
+		line = strings.NewReplacer("*", "", "_", "").Replace(line)
+		for _, o := range opensWith {
+			if strings.HasPrefix(line, o) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 // Parameter is one value a task supplies.
@@ -187,6 +235,10 @@ type Output struct {
 	Disallowed []string
 	// Model is the manifest's model hint, for the worker to honour or not.
 	Model string
+	// AnswerOpensWith is the manifest's answer contract (Answer.OpensWith),
+	// for the worker to enforce, or nil. It is the same for every harness,
+	// so the worker sets it after rendering; an adapter leaves it alone.
+	AnswerOpensWith []string
 	// MCPServers are the MCP servers a harness that takes them in-process
 	// starts, for an adapter that renders them so rather than as Args or
 	// Files.
