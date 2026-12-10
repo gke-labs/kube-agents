@@ -28,9 +28,10 @@ import (
 // so every test is also a test that the dispatcher is its only writer.
 
 const (
-	adminUser = "admin"
-	adminPass = "admin-pw"
-	workerPW  = "worker-pw"
+	adminUser           = "admin"
+	adminPass           = "admin-pw"
+	workerPW            = "worker-pw"
+	taskSubjectWildcard = "a2a.tasks.>"
 )
 
 // testConfig is the dispatcher's process settings at test speed.
@@ -193,10 +194,8 @@ func newBusWith(t *testing.T, extra []*natsserver.User, pods ...string) *bus {
 		t.Fatal(err)
 	}
 	b.gateway = b.connect("gateway")
-	for _, class := range []string{lib.TaskClassEvents, lib.TaskClassSupervisor} {
-		if _, err := b.admin.Subscribe("a2a.tasks.*.*."+class, b.onEvent); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := b.admin.Subscribe(taskSubjectWildcard, b.onEvent); err != nil {
+		t.Fatal(err)
 	}
 	return b
 }
@@ -225,7 +224,7 @@ func (b *bus) onEvent(msg *nats.Msg) {
 		return
 	}
 	_, _, class, ok := lib.ParseTaskSubject(msg.Subject)
-	if !ok {
+	if !ok || (class != lib.TaskClassEvents && class != lib.TaskClassSupervisor) {
 		return
 	}
 	var su lib.StatusUpdate
