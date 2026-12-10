@@ -597,6 +597,13 @@ jobs:
             exit 1
           fi
 
+      # Helm stores each release revision in a Secret, which Kubernetes caps at
+      # 1 MiB; an upgrade whose record passes it fails (#8800). The script
+      # builds the record offline from helm package and helm template, as
+      # Helm encodes it, and says why its threshold is where it is.
+      - name: The stored Helm release record stays under its threshold
+        run: make chart-release-size
+
       # terraform_wrapper: false for the same reason deploy-environment.yml
       # gives: the tfvar check below captures `terraform console` stdout
       # through lifecycle.sh, and the wrapper re-prints it.
@@ -662,6 +669,17 @@ jobs:
       # binary before merge; it reuses the composition the loop above initialised.
       - name: Check lifecycle.sh reads terraform console correctly
         run: make tfvar-check
+
+      # terraform import evaluates the configuration in a walk of its own, where
+      # a data source with no instance in state is unknown as a whole, so a
+      # count or for_each that turns on one refuses every import while every
+      # plan and terraform test passes. lifecycle.sh imports before an apply
+      # to adopt existing resources, and that is where such a break first
+      # showed: the RC pipeline's KMS adoption. This runs a real import against
+      # the composition the loop above initialised, with the Google APIs its
+      # reads call stubbed on localhost.
+      - name: Check terraform import can evaluate full-install
+        run: make import-check
 
       # Compares each upstream copy with google/skills at its locked commit,
       # which catches a hand edit to a copy that came with a matching edit to its

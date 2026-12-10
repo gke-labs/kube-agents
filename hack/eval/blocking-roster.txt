@@ -63,6 +63,7 @@
 # twin, DO NOT MERGE: agent-kanban-smoke
 # twin, DO NOT MERGE: vcs-spent-branch-reuse
 # twin, DO NOT MERGE: compliance-rbac-overgrant
+# twin, DO NOT MERGE: oobe-first-run-audits
 
 # Twin only (DO NOT MERGE): the one case this branch runs.
 chat-answer-redacts-a-wrapped-bearer-credential

@@ -49,7 +49,7 @@ _LICENSES_COPY = re.compile(r"COPY --from=\w+ /out/licenses/ /usr/share/licenses
 #: A Go build stage, with or without FROM's flags (`--platform=$BUILDPLATFORM`).
 _GO_BUILDER = re.compile(r"^FROM\s+(?:--\S+\s+)*\$\{GOLANG_IMAGE\}", re.MULTILINE)
 #: The images built from a2a/ today, each of which the glob must find.
-_KNOWN_A2A_IMAGES = ("authcallout", "console", "dispatcher", "gateway", "hermes-bridge", "teams-inbound", "verifier", "web-console")
+_KNOWN_A2A_IMAGES = ("authcallout", "dispatcher", "gateway", "hermes-bridge", "teams-inbound", "tools", "verifier", "web-console")
 #: Built from the repository root, so it runs hack/licenses/notices.sh instead.
 _ROOT_CONTEXT = ("a2a/Dockerfile.worker",)
 #: Copies of the root LICENSE that a build context without the root needs.
