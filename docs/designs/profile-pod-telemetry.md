@@ -208,6 +208,21 @@ publish and a consume span with the trace context. That is not built. In a worke
 exporter and an egress rule, so it is part of question 2. If the answer is no span from inside
 the worker, that paragraph of the spec needs an edit.
 
+### The dispatcher's metrics port
+
+The dispatcher serves its task counter and duration on a metrics-only listener, port 9098
+(container port `metrics`, `A2A_DISPATCHER_METRICS_PORT`), beside its probes on 8080. The chart
+scrapes it with `<name>-a2a-dispatcher-monitoring` (and `<name>-dispatch-metrics` for the
+Prometheus and VictoriaMetrics operators). No NetworkPolicy selects the dispatcher's pods, so the
+scrape adds no rule; a policy that selects them later admits the collector on 9098.
+
+The counter is `kubeagents_a2a_dispatcher_task_ends_total` by `profile`, `tier`, `kind` and `end`.
+`end` is `finished` for the worker's final renewal, and for the ends the dispatcher writes,
+`failed_deadline`, `failed_lease`, `failed_no_worker`, `failed_other`, `canceled` and `rejected`.
+The health rule, `KubeAgentsProfileTasksFailing`, reads the `failed_` ends over every end, for each
+profile. The split of `finished` by the worker's state field is a later change; the rule does not
+read it.
+
 ## The open fact
 
 Does the node log agent ship the stderr of a profile pod? Answered on 2026-11-26: yes. A JSON
