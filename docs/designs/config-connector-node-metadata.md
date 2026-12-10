@@ -24,14 +24,21 @@ For a read of a `ContainerCluster` or `ContainerNodePool`, at any version:
 - An annotation holding a copy of the object is dropped.  That's
   `kubectl.kubernetes.io/last-applied-configuration`, plus any other annotation whose value parses
   as a JSON object with a `spec` (the form other deploy tools use to record what they applied).
+- Any other annotation whose value names `nodeConfig` (in any case) or contains one of the
+  object's metadata values keeps its key, and its value becomes `[REDACTED]`.
 - An object that had something redacted or dropped gets
   `kubeagents.x-k8s.io/redacted: "true (node metadata values are redacted by kube-proxy)"`, the
   same annotation key the Secret redaction uses.
 - Nothing else in the object changes.
 
 It covers every response that carries one of these objects: get, list, watch events, the `status`
-subresource, a Table row's embedded object, and the dry-run write responses kube-proxy admits.
-A PartialObjectMetadata response carries no spec, so only the annotation step applies.
+subresource, a Table row's embedded object, and a delete's answer.  A PartialObjectMetadata
+response carries no spec, so only the annotation steps apply (without the values to look for).
+
+Update and patch on these two kinds, and on their subresources, are refused, dry run or not.
+A write answers with the stored object, and a JSON patch can copy a metadata value into a field
+the rule keeps.  The Secret redaction refuses the same two verbs for the same reason.  Changes to
+these objects go through the customer's GitOps repo, not through `kubectl`.
 
 A reply the path can't read is refused, not passed through.  That means a body that isn't JSON,
 an object of some other kind, or a `spec`, `nodeConfig` or `metadata` of the wrong type.  kube-proxy

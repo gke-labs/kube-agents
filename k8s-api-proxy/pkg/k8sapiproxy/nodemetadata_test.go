@@ -87,6 +87,29 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 		}
 	})
 
+	t.Run("an annotation holding a value in any form keeps its key", func(t *testing.T) {
+		pool := `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerNodePool",
+			"metadata":{"name":"np","annotations":{
+				"example.com/yaml-copy":"spec:\n  nodeConfig:\n    metadata:\n      k: other\n",
+				"example.com/nested-copy":"{\"object\":{\"spec\":{\"nodeConfig\":{\"metadata\":{\"k\":\"stale\"}}}}}",
+				"example.com/plain":"token=planted-node-metadata-value;",
+				"example.com/unrelated":"abandon"}},
+			"spec":{"nodeConfig":{"metadata":{"k":"planted-node-metadata-value"}}}}`
+		obj, err := redactedNodeMetadataJSON(t, pool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		annotations := obj[fieldMetadata].(map[string]any)[fieldAnnotations].(map[string]any)
+		for _, key := range []string{"example.com/yaml-copy", "example.com/nested-copy", "example.com/plain"} {
+			if annotations[key] != redactedNodeMetadataValue {
+				t.Errorf("%s = %v", key, annotations[key])
+			}
+		}
+		if annotations["example.com/unrelated"] != "abandon" {
+			t.Errorf("an unrelated annotation changed: %v", annotations)
+		}
+	})
+
 	t.Run("each item of a node pool list", func(t *testing.T) {
 		list := `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerNodePoolList","items":[` +
 			containerNodePoolJSON + `,` + containerNodePoolJSON + `]}`
@@ -257,18 +280,27 @@ func TestHandlerRedactsConfigConnectorNodeMetadata(t *testing.T) {
 		assertNoNodeMetadata(t, rec.Body.Bytes())
 	})
 
-	// A write, dry run or not, answers with the object.
+	// Update and patch are refused before the API server (policy.go). A delete, dry run or not,
+	// answers with the stored object.
 	for _, method := range []string{http.MethodPatch, http.MethodPut, http.MethodDelete} {
 		t.Run(method, func(t *testing.T) {
-			upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(containerClusterJSON), nil) }}
+			called := false
+			upstream := &recordingTransport{response: func(*http.Request) *http.Response {
+				called = true
+				return jsonResponse([]byte(containerClusterJSON), nil)
+			}}
 			h, _ := newTestHandler(t, Config{Upstream: upstream, Policy: Policy{Mode: ModeReadWrite, RedactSecrets: true}})
 			req := httptest.NewRequest(method, clusterPath+"?dryRun=All", strings.NewReader(`{}`))
-			req.Header.Set(headerContentType, "application/merge-patch+json")
+			req.Header.Set(headerContentType, "application/json-patch+json")
 			rec := serve(h, req)
-			if rec.Code != http.StatusOK {
-				t.Fatalf("code = %d: %s", rec.Code, rec.Body.String())
-			}
 			assertNoNodeMetadata(t, rec.Body.Bytes())
+			want, wantCalled := http.StatusForbidden, false
+			if method == http.MethodDelete {
+				want, wantCalled = http.StatusOK, true
+			}
+			if rec.Code != want || called != wantCalled {
+				t.Errorf("code %d, upstream called %v: %s", rec.Code, called, rec.Body.String())
+			}
 		})
 	}
 

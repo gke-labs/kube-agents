@@ -66,6 +66,7 @@ const (
 	ReasonResourceBlocked          RejectionReason = "resource_blocked"
 	ReasonSecretSubresourceBlocked RejectionReason = "secret_subresource_blocked"
 	ReasonSecretWriteBlocked       RejectionReason = "secret_write_blocked"
+	ReasonNodeMetadataWriteBlocked RejectionReason = "node_metadata_write_blocked"
 	ReasonSubresourceBlocked       RejectionReason = "subresource_blocked"
 	ReasonDryRunRequired           RejectionReason = "dry_run_required"
 	ReasonVerbBlocked              RejectionReason = "verb_blocked"
@@ -378,6 +379,16 @@ func (p Policy) Evaluate(r *http.Request, info *request.RequestInfo) *PolicyErro
 				"%sverb %q on secrets: this proxy redacts Secret values, and changing a Secret through it could reveal them.",
 				policyPrefix, info.Verb), info))
 		}
+	}
+
+	// A write to a Config Connector GKE cluster or node pool answers with the stored object, and
+	// a JSON patch can copy a node metadata value to a field the redaction keeps
+	// (nodemetadata.go), so, as for Secrets, update and patch are refused on it and its
+	// subresources.
+	if p.RedactSecrets && isKCCNodeMetadataResource(info) && (info.Verb == verbUpdate || info.Verb == verbPatch) {
+		return forbidden(ReasonNodeMetadataWriteBlocked, p.refusal(fmt.Sprintf(
+			"%sverb %q on %s: this proxy redacts node metadata values, and changing the object through it could reveal them.",
+			policyPrefix, info.Verb, info.Resource), info))
 	}
 
 	upgradePermitted := p.permitsUpgrade(info)

@@ -77,11 +77,11 @@ func redactNodeMetadataObject(obj map[string]any) error {
 	case group == kccContainerGroup && (kind == kindContainerCluster+listKindSuffix || kind == kindContainerNodePool+listKindSuffix):
 		return eachItem(obj, redactKCCObject)
 	case apiVersion == metaAPIVersion && kind == asPartial:
-		stripObjectCopies(obj)
+		stripObjectCopies(obj, nil)
 		return nil
 	case apiVersion == metaAPIVersion && kind == asPartialList:
 		return eachItem(obj, func(item map[string]any) error {
-			stripObjectCopies(item)
+			stripObjectCopies(item, nil)
 			return nil
 		})
 	case apiVersion == metaAPIVersion && kind == asTable:
@@ -91,19 +91,16 @@ func redactNodeMetadataObject(obj map[string]any) error {
 	}
 }
 
-// redactKCCObject replaces each value of spec.nodeConfig.metadata, keeping its keys, and drops
-// the annotations that copy the object.
+// redactKCCObject replaces each value of spec.nodeConfig.metadata, keeping its keys, and
+// redacts the annotations that copy them.
 func redactKCCObject(obj map[string]any) error {
-	redacted := stripObjectCopies(obj)
+	var metadata map[string]any
 	if spec, ok := obj[fieldSpec].(map[string]any); ok {
 		if nodeConfig, ok := spec[fieldNodeConfig].(map[string]any); ok {
-			switch metadata := nodeConfig[fieldMetadata].(type) {
+			switch m := nodeConfig[fieldMetadata].(type) {
 			case nil:
 			case map[string]any:
-				for key := range metadata {
-					metadata[key] = redactedNodeMetadataValue
-					redacted = true
-				}
+				metadata = m
 			default:
 				return errors.New("spec.nodeConfig.metadata is not a map")
 			}
@@ -113,6 +110,18 @@ func redactKCCObject(obj map[string]any) error {
 	} else if obj[fieldSpec] != nil {
 		return errors.New("spec is not an object")
 	}
+	// The values, read before they're replaced, so an annotation holding one is found.
+	var values []string
+	for _, value := range metadata {
+		if s, ok := value.(string); ok && s != "" {
+			values = append(values, s)
+		}
+	}
+	redacted := stripObjectCopies(obj, values)
+	for key := range metadata {
+		metadata[key] = redactedNodeMetadataValue
+		redacted = true
+	}
 	if redacted {
 		markRedacted(obj, redactedNodeMetadataAnnotationText)
 	}
@@ -121,21 +130,45 @@ func redactKCCObject(obj map[string]any) error {
 
 // stripObjectCopies removes the annotations that hold a copy of the object: kubectl's
 // last-applied-configuration, and any other whose value is a JSON object with a spec, as other
-// deploy tools record what they applied. It reports whether it removed any.
-func stripObjectCopies(obj map[string]any) bool {
+// deploy tools record what they applied. Any other annotation that names nodeConfig, or holds
+// one of values, keeps its key and has its value replaced. It reports whether it changed any.
+func stripObjectCopies(obj map[string]any, values []string) bool {
 	meta, _ := obj[fieldMetadata].(map[string]any)
 	annotations, _ := meta[fieldAnnotations].(map[string]any)
-	removed := false
+	changed := false
 	for key, value := range annotations {
-		if key == lastAppliedAnnotation || holdsObjectCopy(value) {
+		switch {
+		case key == lastAppliedAnnotation || holdsObjectCopy(value):
 			delete(annotations, key)
-			removed = true
+			changed = true
+		case mentionsNodeMetadata(value, values):
+			annotations[key] = redactedNodeMetadataValue
+			changed = true
 		}
 	}
 	if annotations != nil && len(annotations) == 0 {
 		delete(meta, fieldAnnotations)
 	}
-	return removed
+	return changed
+}
+
+// mentionsNodeMetadata reports whether an annotation's value names nodeConfig, in any case, or
+// holds one of values. A value that isn't a string is refused by the API server, so it's
+// redacted as one that might.
+func mentionsNodeMetadata(value any, values []string) bool {
+	s, ok := value.(string)
+	if !ok {
+		return true
+	}
+	if strings.Contains(strings.ToLower(s), strings.ToLower(fieldNodeConfig)) {
+		return true
+	}
+	for _, v := range values {
+		if strings.Contains(s, v) {
+			return true
+		}
+	}
+	return false
 }
 
 func holdsObjectCopy(value any) bool {
