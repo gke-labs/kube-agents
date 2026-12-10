@@ -4734,7 +4734,8 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None, cont
     # Admission applies no namespaceSelector to a cluster-scoped write (a
     # node's, a CSR's, a volume attachment's, a ClusterRole's, a CRD's), so no
     # selector exempts one. The set is the readiness module's own rows, each
-    # in the label its matcher writes.
+    # in the label its matcher writes, and, per hook, the system CRD writes
+    # its rules pinned to the cluster scope match.
     cluster_scoped_writes = {readiness.UPGRADE_PATH_LABEL.format(operation=operation, resource=resource) for _, _, resource, operation, scope in readiness.GRADED_TARGETS if scope == readiness.SCOPE_CLUSTER}
     cluster_scoped_writes |= {readiness.SYSTEM_CRD_MATCH_LABEL.format(operation=operation, resource=resource, group=group) for group, _, resource, operation, scope in readiness.SYSTEM_CRD_CLUSTER_WRITES if scope == readiness.SCOPE_CLUSTER}
     ready = _ready_services(endpointslices)
@@ -4751,8 +4752,11 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None, cont
             if hook.get("failurePolicy") != WEBHOOK_FAIL_CLOSED or not service.get("name") or not hook.get("rules") or (service.get("namespace", ""), service["name"]) in ready:
                 continue
             blocking = readiness.upgrade_path_matches(hook) + readiness.kube_system_write_matches(hook)
+            cluster_scoped = cluster_scoped_writes
             if system_crd_writes_apply and not addon:
                 blocking += readiness.system_crd_write_matches(hook)
+                cluster_rules = [rule for rule in hook["rules"] if isinstance(rule, dict) and rule.get("scope") == readiness.SCOPE_CLUSTER]
+                cluster_scoped = cluster_scoped | set(readiness.system_crd_write_matches({**hook, "rules": cluster_rules}))
             if addon and not blocking:
                 continue
             # High for the catalogue's full shape on a blocking write: a long
@@ -4760,7 +4764,7 @@ def webhook_shapes(webhooks: list[dict], endpointslices: list[dict] | None, cont
             # selector is read as exempting it from a namespaced write. Short of
             # any of these it is a lesser risk.
             timeout = hook.get("timeoutSeconds") or WEBHOOK_DEFAULT_TIMEOUT_S
-            exempt = bool(hook.get("namespaceSelector")) and not (set(blocking) & cluster_scoped_writes)
+            exempt = bool(hook.get("namespaceSelector")) and not (set(blocking) & cluster_scoped)
             full = bool(blocking) and timeout >= WEBHOOK_LONG_TIMEOUT_S and not exempt
             dead.append(((full, bool(blocking)), hook, service, timeout, blocking))
         if dead:
