@@ -1614,9 +1614,13 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// map's profiles are recorded as confirmed, which releases a newly bound
 	// one to dispatch and its card below; ProxyProfileMapLoaded names a
 	// replica that holds it up, and is written on the way out.
+	// A failed read holds the new profiles one more recheck and nothing
+	// else: the rest of the pass goes on.
 	proxyProfileMap, err := r.reconcileProxyProfileMap(ctx, renderAgent, brokerProfiles, kubeProxyProfiles, time.Now())
 	if err != nil {
-		return ctrl.Result{}, err
+		log.Info("the proxies' loaded profile map could not be read or recorded; newly bound profiles stay held",
+			"name", instance.Name, "namespace", instance.Namespace, "error", err.Error())
+		proxyProfileMap = proxyProfileMapPass{requeue: proxyProfileMapRecheck}
 	}
 	proxyProfileMapLoaded = proxyProfileMap.verdict
 	earlyRequeue := func(base time.Duration) time.Duration {
