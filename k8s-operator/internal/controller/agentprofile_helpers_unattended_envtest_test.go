@@ -70,6 +70,9 @@ func TestTheAgentProfileCRDHoldsTheHelperProfilesToScriptsOnlyForUnattended(t *t
 			p := helpersProfile(ns, tc.profile, tc.scriptsOnly, tc.tiers...)
 			err := c.Create(ctx, p)
 			if tc.refused {
+				if err == nil {
+					_ = c.Delete(ctx, p)
+				}
 				if err == nil || !strings.Contains(err.Error(), helpersUnattendedRefusal) {
 					t.Fatalf("create = %v, want the helpers unattended refusal", err)
 				}
