@@ -30,7 +30,9 @@ For a read of a `ContainerCluster` or `ContainerNodePool`, at any version:
 - The kept settings are short identifiers or keywords Config Connector reads, under
   `cnrm.cloud.google.com/`: `project-id`, `folder-id`, `organization-id`, `deletion-policy`,
   `state-into-spec`, `management-conflict-prevention-policy`, `reconcile-interval-in-seconds` and
-  `remove-default-node-pool`.  Nothing else under that prefix is kept.
+  `remove-default-node-pool`.  Nothing else under that prefix is kept.  The one other kept
+  annotation is the API server's `k8s.io/initial-events-end` on a watch-list bookmark, which a
+  client reads to know its initial list is complete.
 - An object that had something redacted gets
   `kubeagents.x-k8s.io/redacted: "true (node metadata values are redacted by kube-proxy)"`, the
   same annotation key the Secret redaction uses.
@@ -44,6 +46,10 @@ Update and patch on these two kinds, and on their subresources, are refused, dry
 A write answers with the stored object, and a JSON patch can copy a metadata value into a field
 the rule keeps.  The Secret redaction refuses the same two verbs for the same reason.  Changes to
 these objects go through the customer's GitOps repo, not through `kubectl`.
+
+A Table of either kind may have only the API server's Name column and the CRDs' printer columns
+(Age, Ready, Status, Status Age), none of which reads spec.  A Table with any other column is
+refused, so a printer column added to the CRD later can't carry a value in a cell.
 
 A reply the path can't read is refused, not passed through.  That means a body that isn't JSON,
 an object of some other kind, or a `spec`, `nodeConfig` or `metadata` of the wrong type.  kube-proxy

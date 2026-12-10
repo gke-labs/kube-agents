@@ -22,7 +22,11 @@ const (
 	kccNodePoolsResource  = "containernodepools"
 	kindContainerCluster  = "ContainerCluster"
 	kindContainerNodePool = "ContainerNodePool"
-	listKindSuffix        = "List"
+
+	fieldColumnDefinitions     = "columnDefinitions"
+	fieldName                  = "name"
+	initialEventsEndAnnotation = "k8s.io/initial-events-end"
+	listKindSuffix             = "List"
 
 	fieldSpec       = "spec"
 	fieldNodeConfig = "nodeConfig"
@@ -81,6 +85,9 @@ func redactNodeMetadataObject(obj map[string]any) error {
 	case apiVersion == metaAPIVersion && kind == asPartialList:
 		return eachItem(obj, redactKCCObject)
 	case apiVersion == metaAPIVersion && kind == asTable:
+		if err := checkTableColumns(obj); err != nil {
+			return err
+		}
 		return eachTableObject(obj, redactNodeMetadataObject)
 	default:
 		return fmt.Errorf("unexpected kind %q in %q", kind, apiVersion)
@@ -115,6 +122,27 @@ func redactKCCObject(obj map[string]any) error {
 	return nil
 }
 
+// kccTableColumns are the columns a Table of either kind may have: the API server's Name, and the
+// CRDs' printer columns, none of which reads spec. A Table with any other column is refused, so
+// a printer column added to the CRD later can't carry a value out in a cell.
+var kccTableColumns = sets.New("Name", "Age", "Ready", "Status", "Status Age")
+
+// checkTableColumns refuses a Table whose columns aren't all kccTableColumns.
+func checkTableColumns(table map[string]any) error {
+	columns, ok := table[fieldColumnDefinitions].([]any)
+	if !ok {
+		return errors.New("table column definitions are not an array")
+	}
+	for _, c := range columns {
+		column, _ := c.(map[string]any)
+		name, _ := column[fieldName].(string)
+		if !kccTableColumns.Has(name) {
+			return fmt.Errorf("unexpected table column %q", name)
+		}
+	}
+	return nil
+}
+
 // kccSettingAnnotations are the Config Connector annotations whose values a read keeps: settings
 // Config Connector reads, each a short identifier or keyword. Others under its prefix aren't
 // kept; mutable-but-unreadable-fields, for one, holds spec values.
@@ -127,6 +155,9 @@ var kccSettingAnnotations = sets.New(
 	"cnrm.cloud.google.com/management-conflict-prevention-policy",
 	"cnrm.cloud.google.com/reconcile-interval-in-seconds",
 	"cnrm.cloud.google.com/remove-default-node-pool",
+	// Not a setting: the API server's marker on a watch-list bookmark, whose value a client
+	// reads to know the initial events are over.
+	initialEventsEndAnnotation,
 )
 
 // redactAnnotations replaces the value of every annotation but kccSettingAnnotations, keeping

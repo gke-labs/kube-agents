@@ -133,6 +133,28 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 		}
 	})
 
+	t.Run("a table with a column that isn't a printer column is refused", func(t *testing.T) {
+		obj, err := parseJSONObject([]byte(`{"apiVersion":"meta.k8s.io/v1","kind":"Table",
+			"columnDefinitions":[{"name":"Name"},{"name":"Age"},{"name":"Startup"}],"rows":[{"cells":["c","1d","planted-node-metadata-value"]}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := redactNodeMetadataObject(obj); err == nil {
+			t.Error("a table with an extra column was passed")
+		}
+	})
+
+	t.Run("a watch-list bookmark keeps its marker", func(t *testing.T) {
+		obj, err := redactedNodeMetadataJSON(t, `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerCluster",
+			"metadata":{"resourceVersion":"7","annotations":{"k8s.io/initial-events-end":"true"}}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := obj[fieldMetadata].(map[string]any)[fieldAnnotations].(map[string]any)[initialEventsEndAnnotation]; got != "true" {
+			t.Errorf("the bookmark marker became %v", got)
+		}
+	})
+
 	t.Run("partial metadata loses its annotation values", func(t *testing.T) {
 		partial := `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
 			"metadata":{"name":"c","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{\"spec\":{\"nodeConfig\":{\"metadata\":{\"k\":\"planted-node-metadata-value\"}}}}"}}}]}`
@@ -304,6 +326,49 @@ func TestHandlerRedactsConfigConnectorNodeMetadata(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a watch", func(t *testing.T) {
+		events := `{"type":"ADDED","object":` + oneLine(containerClusterJSON) + "}\n" +
+			`{"type":"MODIFIED","object":` + oneLine(containerClusterJSON) + "}\n"
+		upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(events), nil) }}
+		h, _ := newTestHandler(t, Config{Upstream: upstream})
+		rec := serve(h, httptest.NewRequest(http.MethodGet, poolsPath+"?watch=true", nil))
+		assertNoNodeMetadata(t, rec.Body.Bytes())
+		if strings.Count(rec.Body.String(), redactedNodeMetadataValue) < 2 {
+			t.Errorf("code %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("a table and a metadata-only list keep the view asked for", func(t *testing.T) {
+		for accept, body := range map[string]string{
+			acceptTable: `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[{"name":"Name"},{"name":"Age"}],
+				"rows":[{"cells":["c","1d"],"object":` + containerClusterJSON + `}]}`,
+			acceptPartialLst: `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
+				"metadata":{"name":"c","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"planted-node-metadata-value"}}}]}`,
+		} {
+			upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(body), nil) }}
+			h, _ := newTestHandler(t, Config{Upstream: upstream})
+			req := httptest.NewRequest(http.MethodGet, poolsPath, nil)
+			req.Header.Set(headerAccept, accept)
+			rec := serve(h, req)
+			assertNoNodeMetadata(t, rec.Body.Bytes())
+			if rec.Code != http.StatusOK || upstream.req.Header.Get(headerAccept) != accept {
+				t.Errorf("%s: code %d, upstream Accept %q", accept, rec.Code, upstream.req.Header.Get(headerAccept))
+			}
+		}
+	})
+
+	t.Run("a cache hit is the redacted body", func(t *testing.T) {
+		upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(containerClusterJSON), nil) }}
+		h, _ := newTestHandler(t, Config{Upstream: upstream, Cache: &CacheConfig{DefaultResourceTTL: testPartitionTTL}})
+		for _, want := range []string{cacheStatusMiss, cacheStatusHit} {
+			rec := serve(h, httptest.NewRequest(http.MethodGet, clusterPath, nil))
+			assertNoNodeMetadata(t, rec.Body.Bytes())
+			if rec.Code != http.StatusOK || rec.Header().Get(headerCacheStatus) != want {
+				t.Fatalf("code %d, Cache-Status %q, want %q", rec.Code, rec.Header().Get(headerCacheStatus), want)
+			}
+		}
+	})
 
 	t.Run("without RedactSecrets nothing changes", func(t *testing.T) {
 		upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(containerClusterJSON), nil) }}

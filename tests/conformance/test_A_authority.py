@@ -6359,6 +6359,15 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
             "\t\t\tannotations[key] = redactedNodeMetadataValue\n",
             h.go_function_body(source, "redactAnnotations"),
         )
+        # A Table may carry only the printer columns, none of which reads spec.
+        columns = re.search(r"var kccTableColumns = sets\.New\(([^)]*)\)\n", source)
+        self.assertIsNotNone(columns)
+        assert columns is not None
+        self.assertEqual(sorted(re.findall(r'"([^"]+)"', columns.group(1))), ["Age", "Name", "Ready", "Status", "Status Age"])
+        self.assertIn(
+            "kind == asTable:\n\t\tif err := checkTableColumns(obj); err != nil {\n\t\t\treturn err\n",
+            h.go_function_body(source, "redactNodeMetadataObject"),
+        )
         # A metadata-only view of these kinds takes the same steps.
         self.assertRegex(
             h.go_function_body(source, "redactNodeMetadataObject"),
