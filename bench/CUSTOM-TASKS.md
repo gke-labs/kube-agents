@@ -296,7 +296,9 @@ its reply instead of its empty trajectory as the evidence the agent ran; see
 
 A task that requests no pull request but whose wrong answer may open one the reply never names
 carries a top-level `writes_alone: true`: the lane runs it alone in the second phase and charges
-it any write in its window; see [bench-case-format.md](../docs/designs/bench-case-format.md).
+it any write in its window. A task that rolls a shared component of the install, such as the
+gateway, carries it too, so nothing else runs during the roll; see
+[bench-case-format.md](../docs/designs/bench-case-format.md).
 
 A new task must also be registered: the presubmit runs only what
 `hack/eval/presubmit-cases.txt` names, the nightly adds what `hack/eval/nightly-cases.txt`

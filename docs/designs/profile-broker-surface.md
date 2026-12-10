@@ -213,10 +213,6 @@ question 11.
    `capabilities`, so this step depends on open question 1.
 5. The proposal verbs and `branch-delete`, after open question 6.
 
-At most two pull requests of this work are open on `credential_proxy.py` at one time, and the
-second opens only when the first is in review. The tests-only change, the permit gate and the
-findings route of the state homes design take turns in the same queue.
-
 ## Done When
 
 The group issue for blocker 7 is done when:
@@ -261,6 +257,9 @@ the exception: another design owns it.
 3. May a profile call `snapshot` for a context repository, which the operator registered for
    reading? The audit's declared-intent search and the `inspect-repository` skill need it.
    Recommendation: later, with the move of the audits.
+   One case is settled apart from this question: the profile that `spec.projectPlanner` names
+   may `clone` and `snapshot` a repository in `project_repos`, read-only, and no other profile
+   may (the project planner design, epic #8279).
 4. Does a new read verb go to a named profile from an operator list, and not to each profile as
    the eight reads of today? Recommendation: yes, when one kind of work needs the verb.
 5. For a ledger issue of an earlier run, is this bar sufficient: opened by the credential's login,

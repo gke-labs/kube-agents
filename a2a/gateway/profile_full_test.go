@@ -445,3 +445,78 @@ func TestAProfileTurnThatNeverReachedTheBusIsNotCounted(t *testing.T) {
 		t.Fatalf("outstanding = %d, %v; want 0", n, err)
 	}
 }
+
+// heldChildRecord is a single delegated child of the cutoff rig's profile,
+// on conv, its line msgID, submitted age ago, with nothing on its stream.
+func heldChildRecord(conv, taskID, msgID string, age time.Duration) *SessionRecord {
+	parent := "parent-" + taskID
+	return &SessionRecord{
+		Key: conv, ContextID: "ctx-" + taskID, Kind: "group", LastActivity: time.Now().UTC(),
+		BusSession: "chat-otter-1", Addressee: "chat-otter-1",
+		ActiveTask: &ActiveTask{TaskID: taskID, CorrelationID: "corr-" + taskID,
+			Ask: "check the cluster", SubmittedAt: time.Now().Add(-age), StatusMsgID: msgID,
+			LineNote: fmt.Sprintf(delegatedProfileLineNote, cutoffProfileAddressee)},
+		Tasks: []TaskRef{
+			{ID: parent, Addressee: "chat-otter-1", Requester: &TaskRequester{Backend: "discord", Subject: "s"}},
+			{ID: taskID, Addressee: cutoffProfileAddressee, Tier: "read", Role: taskRoleChild, ParentTaskID: parent,
+				CorrelationID: "corr-" + taskID, StartedAt: time.Now().Add(-age).UTC()},
+		},
+	}
+}
+
+// All three queue notices on one delegated child's line, in the agreed
+// order (hold, then at-limit, then waiting): the at-limit notice lands
+// first, the dispatcher's hold notice replaces it, neither the at-limit
+// check nor the waiting scan puts its own back, and at the grace the line
+// is closed in place with no separate post.
+func TestTheThreeQueueNoticesShareOneLine(t *testing.T) {
+	t.Parallel()
+	r := startCutoffRig(t, time.Now().Add(-time.Minute))
+	ctx := context.Background()
+	r.g.profiles.put(cutoffProfileAddressee, &lib.AgentCard{Name: cutoffProfileAddressee, Concurrency: 1})
+	conv, task, line := "discord:g1/three-notices", "task-three-notices", "line-three-notices"
+	r.putRecord(t, heldChildRecord(conv, task, line, waitingNoticeAfter+10*time.Second))
+	r.putRecord(t, heldChildRecord("discord:g1/three-notices-other", "task-three-other", "line-other", time.Second))
+	r.g.mu.Lock()
+	r.g.relays[task] = &relayState{}
+	r.g.mu.Unlock()
+	last := func() string {
+		edits := r.adapter.editsOf(line)
+		if len(edits) == 0 {
+			return ""
+		}
+		return edits[len(edits)-1]
+	}
+
+	r.g.noticeProfileFull(conv, task, cutoffProfileAddressee, true, 1)
+	if got := last(); got != profileFullNotice(cutoffProfileAddressee, 1) {
+		t.Fatalf("line = %q, want the at-limit notice first", got)
+	}
+	relayOne(r, conv, lib.ProfileSupervisorSubject(cutoffProfileAddressee, task), holdNotice(t, task), 951)
+	waitFor(t, "the hold notice replacing the at-limit notice", func() bool {
+		return strings.HasPrefix(last(), "⏳ "+holdNoticeText)
+	})
+	held := len(r.adapter.editsOf(line))
+
+	r.g.noticeProfileFull(conv, task, cutoffProfileAddressee, true, 1)
+	r.g.reapOnce(ctx) // the waiting pass
+	if n := len(r.adapter.editsOf(line)); n != held {
+		t.Fatalf("the at-limit check or the waiting scan edited the held line again: %q", r.adapter.editsOf(line)[held:])
+	}
+
+	rec, err := r.g.reg.Get(ctx, conv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.ActiveTask.SubmittedAt = time.Now().Add(-(r.g.cfg.FirstEventGrace + time.Minute))
+	if err := r.g.reg.Put(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	r.g.reapOnce(ctx) // the grace
+	if got := last(); strings.Contains(got, "⏳") || !strings.Contains(got, "**didn't start**") {
+		t.Fatalf("the line at the grace = %q, want it closed in place", got)
+	}
+	if posts := noticePosts(r.adapter, task); len(posts) != 0 {
+		t.Fatalf("the grace posted the never-started notice beside the closed line: %q", posts)
+	}
+}

@@ -55,6 +55,13 @@ const (
 	// host or a name under it, or nothing is dialled. The broker holds the
 	// ticket's URL to the same rule (TEAMS_SOCKET_SIGNALR_HOST).
 	socketHostSuffix = "service.signalr.net"
+	// An IP literal is not a name under the suffix, even when its zone or
+	// its text ends with it, so a socket URL's host that opens with
+	// socketHostIPLiteralPrefix or holds one of socketHostRefusedChars is
+	// refused. The broker refuses the same
+	// (TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX, TEAMS_SOCKET_HOST_REFUSED_CHARS).
+	socketHostIPLiteralPrefix = "["
+	socketHostRefusedChars    = ":%["
 	// The JSON hub protocol's message types this client acts on. Every
 	// other type is read and dropped.
 	hubInvocation = 1
@@ -421,8 +428,8 @@ func completionErrorFrame(id, msg string) []byte {
 // allowedSocketURL parses a socket URL and refuses any that is not https, on
 // Azure SignalR Service, and free of userinfo. The host is compared on whole
 // labels, so "xservice.signalr.net" and "service.signalr.net.example.com"
-// are refused. The suffix bounds where this receiver dials; it does not show
-// who answers there.
+// are refused, and so is an IP literal. The suffix bounds where this receiver
+// dials; it does not show who answers there.
 func allowedSocketURL(raw string) (*url.URL, error) {
 	for i := 0; i < len(raw); i++ {
 		// Printable ASCII alone, and no backslash, which URL parsers
@@ -441,6 +448,9 @@ func allowedSocketURL(raw string) (*url.URL, error) {
 		}
 	}
 	host := strings.ToLower(u.Hostname())
+	if strings.HasPrefix(u.Host, socketHostIPLiteralPrefix) || strings.ContainsAny(host, socketHostRefusedChars) {
+		return nil, errSocketURL
+	}
 	if host != socketHostSuffix && !strings.HasSuffix(host, "."+socketHostSuffix) {
 		return nil, errSocketURL
 	}

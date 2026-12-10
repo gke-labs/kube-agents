@@ -125,6 +125,8 @@ It may push a branch and open or update a pull request only when the credential 
 
 Within that, a task writes only on what it made itself: a branch it pushed while the name was free, and a pull request it opened. A later task can't continue an earlier task's branch or pull request.
 
+One profile, the one [`spec.projectPlanner`](/kube-agents/operator/platformagent-crd/#specprojectplanner) names, may also clone and snapshot the repositories in `project_repos`, read-only. The memory curator's role may snapshot them too, and never indexes them into shared memory. The broker refuses every write there, to that profile too, and answers any other profile as if the repository were not registered. With no planner named, no profile reaches them.
+
 While the scope publisher's Job may run, on the condition the audience table gives, it names the publisher's ServiceAccount too, bound both ways to `kubeagents-credential-proxy-scope` through `CREDENTIAL_PROXY_SCOPE_CALLERS`; that role reaches `gcloud` alone.
 
 **Nothing crosses as a path.** No filesystem is common to the sandbox and the broker, so a directory name sent from one means nothing in the other — or, worse, names a same-named directory of the broker's. The working directory is therefore not sent at all, and every proxied command runs at the broker's own workspace root. Four things cross instead: a document on stdin, a kubeconfig as a **context name**, a change as a **bundle of revisions**, and a read as a **tar of one revision**.
