@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 import replay_records as R
-from test_run_attribution import World, front, worker
+from test_run_attribution import World, created, front, worker
 
 POD = "inference-replay-shadow-abc12-xyz34"
 NIGHT = "1790000000000000001"
@@ -115,6 +115,15 @@ class ReplayRecordsTest(unittest.TestCase):
         self.assertEqual(self.counts("case-a", 1), {
             "replay_served_prompt_tokens": 40, "replay_live_prompt_tokens": 200,
             "replay_served_requests": 1, "replay_requests": 3})
+
+    def test_a_tag_does_not_count_a_line_whose_cards_name_another_run(self):
+        self.run_with_record("case-a", 1, ["t_00000001"])
+        self.run_with_record("case-a", 2, ["t_00000002"])
+        both = front(*created("t_00000001", "call_1"), *created("t_00000002", "call_2"))
+        self.line(both, "fp-both", served=True, prompt_tokens=900, tag=World.tag("case-a", 1))
+        self.annotate()
+        for rep in (1, 2):
+            self.assertEqual(self.counts("case-a", rep), {"replay_counts_absent": "no_line_matched_this_run"})
 
     def test_a_run_no_line_matched_has_its_counts_absent_with_the_reason(self):
         self.run_with_record("case-a", 1, ["t_00000001"])

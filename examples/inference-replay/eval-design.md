@@ -914,7 +914,9 @@ before stage 3 of the rollout (turning replay on):
   original run. So the eval record's token numbers, and rung 3's check that the run really called a
   model, both act as if the model was called. To show real savings per run, we match the proxy's log
   to runs the same way as above (card and task IDs) and add the replayed-token count to each run's
-  record afterwards.
+  record afterwards. Done: each run's record carries its served and live prompt tokens, matched by
+  cards, then the `eval_run` tag, then the conversation
+  ([`hack/replay-proxy/README.md`](../../hack/replay-proxy/README.md#in-ci)).
 
 ## Rollout
 

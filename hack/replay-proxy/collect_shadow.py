@@ -64,8 +64,9 @@ Rollout step 2):
 In record and replay mode, with `--verdicts-dir`, the last pass also writes
 each graded run's replay counts into its own results.json (replay_records.py),
 once every pod is copied and, in replay mode, before the uploads. A last pass
-that did not keep every line (a deadline or byte budget cut it, or a listing,
-copy or keep failed) writes them absent instead.
+that did not keep every line (a deadline or byte budget cut it, or a listing or
+copy failed), or any pass that failed to keep a line or stored request, writes
+them absent instead. Record mode writes them after the last publish.
 
 It never fails the eval: every command has a timeout, an error is counted and
 retried on the next pass, and the exit status is always 0. The job's stdout
@@ -149,9 +150,11 @@ TMP_SUFFIX_PLACEHOLDER = "__TMP_SUFFIX__"
 SEED_TAR_NAME = "seed.tar"
 REPORT_DIR = "report"
 # The errors (by kind prefix) that mean the last pass may not have kept every
-# line and stored request: a pod or file listing, a copy out of a pod, or a
-# write into the kept copy. Each run's replay counts are then written absent.
-COPY_ERROR_PREFIXES = ("list_pods", "list_files", "fetch", "keep_write")
+# line and stored request: a pod or file listing, or a copy out of a pod. Each
+# run's replay counts are then written absent, as they are after any failed
+# write of a line or stored request into the kept copy, in any pass
+# (Collector.keep_failures): that file is uploaded and emptied all the same.
+COPY_ERROR_PREFIXES = ("list_pods", "list_files", "fetch")
 
 # The chart closes a segment 30 s after its first line
 # (REPLAY_LOG_SEGMENT_SECONDS), so at this interval a line is in the bucket
@@ -565,8 +568,10 @@ class Collector:
         self.record_counts = record_counts
         self.record_counts_tried = False
         # Whether the last pass kept every line it listed: no deadline or byte
-        # budget cut it, and no listing, copy or keep failed.
+        # budget cut it, no listing or copy failed, and no pass ever failed to
+        # keep a line or stored request (keep_failures).
         self.last_pass_complete = False
+        self.keep_failures = 0
 
     # --- plumbing ---------------------------------------------------------
 
@@ -751,6 +756,7 @@ class Collector:
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 _copy_atomically(os.path.join(root, name), target)
             except OSError:
+                self.keep_failures += 1
                 self.fail("keep_write")
 
     def cache_safe(self, name: str) -> bool:
@@ -1030,7 +1036,8 @@ class Collector:
             if self.mode == MODE_RECORD and self.keep_dir and budget > 0 and not self.cut_short(final):
                 budget -= self.collect_cache(pod, budget, final)
         if final:
-            self.last_pass_complete = complete and self.copy_errors() == copy_errors
+            self.last_pass_complete = (complete and self.copy_errors() == copy_errors
+                                       and not self.keep_failures)
         if report_first:
             self.write_lane_report()
             self.write_record_counts()
@@ -1040,10 +1047,11 @@ class Collector:
                 for root, batch, written in staged:
                     self._upload_batch(root, batch, written, emptiable, stats)
                 self.empty(pod, emptiable)
-        elif final:
-            self.write_record_counts()
         self.totals.passes += 1
         self.maybe_publish(final)
+        # Record mode: after the last publish, so the counts never take its deadline.
+        if final and not report_first:
+            self.write_record_counts()
         return stats
 
     def report(self, stats: Dict[str, int], final: bool) -> None:

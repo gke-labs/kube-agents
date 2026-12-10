@@ -6,7 +6,7 @@ scoring.py, `_liveness_failures`, which reads `tokens.total`) can't tell a
 replayed run from a live one (examples/inference-replay/eval-design.md, "What
 changes for the gate"). This module matches the proxy's request lines to the
 graded runs and adds, to the record of each repetition (the first record of
-its `results.json`, beside `tokens`):
+its `results.json`, at the top level of the record, alongside `tokens`):
 
 - `replay_served_prompt_tokens`: the prompt tokens of its requests the proxy
   answered from the replay cache;
@@ -20,9 +20,12 @@ A line in shadow or record mode is never served, so such a run has
 matched a run, or the proxy logged no line at all, nothing is guessed: the
 four counts are left out and `replay_counts_absent` says why
 (`no_proxy_lines`, `no_line_matched_this_run`, or `collection_incomplete` when
-the collector's last pass did not keep every line: a deadline or byte budget
-cut it, or a listing, copy or keep failed). A line lost before it reached a
-segment, or a pod gone between passes, still leaves the counts short.
+the collector did not keep every line: a deadline or byte budget cut its last
+pass, a listing or copy in it failed, or any pass failed to keep a line or
+stored request). A line lost before it reached a segment, a pod gone between
+passes, or a line whose analysis was dropped or failed (run_attribution.LogSet.lost:
+no fingerprint or request id) counts toward no run, so such a run's counts can
+read short.
 
 A line belongs to a run by `join`: the one run its own cards name
 (run_attribution.Attribution.run_of); else, with `by_tag`, the graded

@@ -706,7 +706,7 @@ class RecordModeTest(CollectorTestCase):
         self.collector.collect_pass(final=True)
         self.assertEqual(self.publishes, [(0.0, False), (301.0, False), (302.0, True)])
 
-    def test_the_last_pass_writes_the_record_counts_once_before_its_publish(self):
+    def test_the_last_pass_writes_the_record_counts_once_after_its_publish(self):
         order = []
         self.collector.record_counts = lambda complete: order.append(("counts", complete)) or {}
         self.collector.publisher = mock.Mock(publish=lambda final=False: order.append(("publish", final)))
@@ -714,7 +714,7 @@ class RecordModeTest(CollectorTestCase):
         self.collector.deadline = 1000.0
         self.collector.collect_pass(final=True)
         C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
-        self.assertEqual(order[:3], [("publish", False), ("counts", True), ("publish", True)])
+        self.assertEqual(order[:3], [("publish", False), ("publish", True), ("counts", True)])
         self.assertEqual(order.count(("counts", True)), 1)
 
     def test_only_record_and_replay_mode_with_the_verdicts_write_record_counts(self):
@@ -1069,6 +1069,18 @@ class ReplayModeTest(CollectorTestCase):
         self.collector.record_counts = self.record_counts(calls)
         with mock.patch.object(C, "BATCH_MAX_BYTES", 1), mock.patch.object(C, "PASS_MAX_BYTES", 1):
             C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
+        self.assertEqual([complete for complete, _, _ in calls], [False])
+
+    def test_an_earlier_pass_that_failed_to_keep_a_line_writes_the_counts_absent(self):
+        # The line was uploaded and emptied in the pod all the same, so the last pass can't recover it.
+        self.put("logs/p-1-000001.jsonl", b"first\n")
+        with mock.patch.object(C, "_copy_atomically", side_effect=OSError("disk full")):
+            self.collector.collect_pass()
+        self.assertEqual(self.size("logs/p-1-000001.jsonl"), 0, "uploaded and emptied")
+        calls = []
+        self.collector.lane_report = lambda out_dir: ""
+        self.collector.record_counts = self.record_counts(calls)
+        C.run_loop(self.collector, 0, 10, 0, stop=lambda: True, sleep=lambda s: None)
         self.assertEqual([complete for complete, _, _ in calls], [False])
 
     def test_an_earlier_pass_writes_no_record_counts(self):
