@@ -441,6 +441,13 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			d = guardA2ABusImage(want, rec, recErr, live)
 			if d.Refused == "" {
 				version = a2aBusCurrentState(wantV)
+				// Servers that answered behind the operator's version are
+				// mid-roll to it, whatever the record says: Current waits for
+				// them (#8986), and the pass looks again soon.
+				if behind := a2aBusServersBehind(srv, wantV); len(behind) > 0 {
+					version = a2aBusSteppingState(srv.oldest, wantV, wantV, "is there once every server is current on it ("+strings.Join(behind, ", ")+")")
+					requeue = a2aBusWalkPoll
+				}
 			}
 			if seeded != nil && d.Record == nil {
 				d.Record = seeded

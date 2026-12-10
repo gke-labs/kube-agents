@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // setBusRollout sets the bus StatefulSet's status: updated of its replicas
@@ -48,6 +50,8 @@ func TestABusReplicasChangeWaitsForTheBusRollToFinish(t *testing.T) {
 	m.r.Recorder = recorder
 	m.agent.Status.BusMigration = nil
 	m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.10")}
+	// A read found every server on the record; the StatefulSet still rolls.
+	m.r.busServersSettled.Store(m.agent.UID, true)
 	setBusRollout(t, m.cl, client.ObjectKeyFromObject(m.sts), 1)
 	if err := m.r.resolveA2ABusReplicas(context.Background(), m.agent); err != nil {
 		t.Fatal(err)
@@ -72,16 +76,16 @@ func TestABusReplicasChangeWaitsForTheBusRollToFinish(t *testing.T) {
 	}
 }
 
-// #8986: the record raised to the operator's version over servers still
-// rolling forward one released line doesn't let a bus reshape start; the
-// refusal names the StatefulSet and its roll.
+// #8986: a roll in flight on a settled bus (every server read on the
+// record, the StatefulSet's template changed) doesn't let a bus reshape
+// start; the refusal names the StatefulSet and its roll. Servers behind the
+// record are held earlier, as a walk under way.
 func TestABusReshapeIsRefusedWhileTheBusRollIsInFlight(t *testing.T) {
 	t.Setenv(operatorImageEnvVar, "registry.example/operator:v1")
-	rig := newWalkRig(t, 3, "2.12.15", defaultA2ANATSImage, recJSON("2.12.15"))
-	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
 	rig.reconcile()
-	if rig.record() != "2.14.10" {
-		t.Fatalf("record %s, want it raised to 2.14.10", rig.record())
+	if rig.poller.r.a2aBusWalking(rig.agent()) {
+		t.Fatal("every server read on the record and the walk still reads as under way")
 	}
 	setBusRollout(t, rig.cl, client.ObjectKeyFromObject(rig.sts()), 1)
 	agent := rig.agent()
@@ -107,18 +111,29 @@ func TestAStuckBusRollHoldsAndAnUnreadyServerOnASettledBusDoesnt(t *testing.T) {
 		name            string
 		current, update string
 		updated, ready  int32
+		observedBehind  bool
 		wantHeld        bool
 	}{
-		{"stuck: every server updated, one never Ready", "rev-old", "rev-new", 3, 2, true},
-		{"settled: one server not Ready", "rev-new", "rev-new", 3, 2, false},
-		{"no revisions reported, one server not updated", "", "", 2, 3, true},
+		{"stuck: every server updated, one never Ready", "rev-old", "rev-new", 3, 2, false, true},
+		{"settled: one server not Ready", "rev-new", "rev-new", 3, 2, false, false},
+		{"no revisions reported, one server not updated", "", "", 2, 3, false, true},
+		// A pod left Terminating on a lost node, or missing, isn't counted as
+		// updated; on a settled revision that is no roll, and a shrink is how
+		// a person brings the bus down.
+		{"settled: one server terminating or missing", "rev-new", "rev-new", 2, 2, false, false},
+		{"settled: two servers terminating or missing", "rev-new", "rev-new", 1, 1, false, false},
+		{"spec not yet observed, all else settled", "rev-new", "rev-new", 3, 3, true, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			sts := &appsv1.StatefulSet{}
 			if err := m.cl.Get(context.Background(), key, sts); err != nil {
 				t.Fatal(err)
 			}
-			sts.Status = appsv1.StatefulSetStatus{ObservedGeneration: sts.Generation, Replicas: 3, ReadyReplicas: c.ready, UpdatedReplicas: c.updated,
+			observed := sts.Generation
+			if c.observedBehind {
+				observed--
+			}
+			sts.Status = appsv1.StatefulSetStatus{ObservedGeneration: observed, Replicas: 3, ReadyReplicas: c.ready, UpdatedReplicas: c.updated,
 				CurrentRevision: c.current, UpdateRevision: c.update}
 			if err := m.cl.Status().Update(context.Background(), sts); err != nil {
 				t.Fatal(err)
@@ -127,7 +142,7 @@ func TestAStuckBusRollHoldsAndAnUnreadyServerOnASettledBusDoesnt(t *testing.T) {
 			if (msg != "") != c.wantHeld {
 				t.Fatalf("roll in flight %q, want held %v", msg, c.wantHeld)
 			}
-			if c.updated == 3 && c.wantHeld && (!strings.Contains(msg, "3 of 3 updated, 2 ready") || !strings.Contains(msg, "every server on the new revision is Ready")) {
+			if c.current != c.update && c.wantHeld && (!strings.Contains(msg, "3 of 3 updated, 2 ready") || !strings.Contains(msg, "every server on the new revision is Ready")) {
 				t.Errorf("message %q, want the counts (3 of 3 updated, 2 ready) and what the roll waits for", msg)
 			}
 		})
@@ -158,6 +173,52 @@ func TestTheRollHoldIsOnlyForAWalkedBusAndAStartableRun(t *testing.T) {
 		setBusRollout(t, m.cl, client.ObjectKeyFromObject(m.sts), 1)
 		if msg, _ := m.r.a2aBusRollInFlightForStart(context.Background(), m.agent, 3, 1); msg != "" {
 			t.Fatalf("a change that wouldn't start a run waits on the roll: %q", msg)
+		}
+	})
+}
+
+// The roll hold's other edges: no record is no walked bus; a change that
+// asks for the count the bus runs gets no wait; a roll is noted once; and a
+// StatefulSet that can't be read holds.
+func TestTheRollHoldsEdges(t *testing.T) {
+	t.Setenv(a2aNATSImageEnvVar, "")
+	t.Run("no record", func(t *testing.T) {
+		m := newMigrationRig(t, busMigrationShrink, busMigrationPinning, 3, time.Now().Add(time.Hour))
+		setBusRollout(t, m.cl, client.ObjectKeyFromObject(m.sts), 1)
+		if msg, _ := m.r.a2aBusRollInFlight(context.Background(), m.agent); msg != "" {
+			t.Fatalf("a bus with no record is held: %q", msg)
+		}
+	})
+	t.Run("no change asked", func(t *testing.T) {
+		m := newMigrationRig(t, busMigrationShrink, busMigrationPinning, 3, time.Now().Add(time.Hour))
+		m.agent.Status.BusMigration = nil
+		m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.10")}
+		setBusRollout(t, m.cl, client.ObjectKeyFromObject(m.sts), 1)
+		if msg, _ := m.r.a2aBusRollInFlightForStart(context.Background(), m.agent, 3, 3); msg != "" {
+			t.Fatalf("a change to the count the bus runs waits on the roll: %q", msg)
+		}
+	})
+	t.Run("noted once per roll", func(t *testing.T) {
+		m := newMigrationRig(t, busMigrationShrink, busMigrationPinning, 3, time.Now().Add(time.Hour))
+		recorder := record.NewFakeRecorder(16)
+		m.r.Recorder = recorder
+		m.r.noteBusMigrationWaitsForRoll(m.agent, 1, 3, "waiting", "5/rev-new")
+		m.r.noteBusMigrationWaitsForRoll(m.agent, 1, 3, "waiting", "5/rev-new")
+		if n := len(recorder.Events); n != 1 {
+			t.Fatalf("%d Events for one roll, want 1", n)
+		}
+	})
+	t.Run("unreadable StatefulSet", func(t *testing.T) {
+		m := newMigrationRig(t, busMigrationShrink, busMigrationPinning, 3, time.Now().Add(time.Hour))
+		m.agent.Annotations = map[string]string{a2aBusVersionAnnotation: recJSON("2.14.10")}
+		m.r.Client = interceptor.NewClient(m.cl.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*appsv1.StatefulSet); ok {
+				return errors.New("the API server is unavailable")
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}})
+		if msg, _ := m.r.a2aBusRollInFlight(context.Background(), m.agent); !strings.Contains(msg, "to be read") {
+			t.Fatalf("an unreadable StatefulSet: %q, want held until it is read", msg)
 		}
 	})
 }

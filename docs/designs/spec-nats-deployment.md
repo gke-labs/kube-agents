@@ -119,7 +119,12 @@ a walked bus (a record, not a pin) also wait while the bus StatefulSet's roll ha
 controller hasn't observed its spec, or a server isn't on its new revision, Ready or not. A server
 that isn't Ready on a settled revision doesn't hold them, since a shrink is how a person brings
 such a bus down. The Event or refusal names the StatefulSet and how many servers are updated and
-Ready.
+Ready. A server whose pod is terminating or missing on a settled revision doesn't hold them either:
+the revisions decide, and the updated count only for a StatefulSet that reports none. The walk
+also counts as under way until a read of the servers finds every one that answers at the record,
+which covers servers held more than a released line apart under a steady StatefulSet, and an
+operator that has just restarted. Until then `A2ABusServerVersion` says `Stepping`, naming the
+servers behind, never `Current`.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's

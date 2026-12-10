@@ -345,8 +345,10 @@ func (r *PlatformAgentReconciler) warnA2ABusVersion(agent *agentv1alpha1.Platfor
 }
 
 // a2aBusWalking reports whether the bus is stepping toward the operator's
-// version: the record readable and below it, or at it and not yet gated,
-// and the operator's image not one someone pinned.
+// version: the record readable and below it, or at it and not yet gated or
+// not yet settled (the last read of the servers found one behind the record,
+// or there has been no read since the operator started: #8986), and the
+// operator's image not one someone pinned.
 func (r *PlatformAgentReconciler) a2aBusWalking(agent *agentv1alpha1.PlatformAgent) bool {
 	pinned, wantV, _ := a2aBusPinned(a2aNATSImage())
 	if pinned {
@@ -356,7 +358,7 @@ func (r *PlatformAgentReconciler) a2aBusWalking(agent *agentv1alpha1.PlatformAge
 	if err != nil || rec == nil {
 		return false
 	}
-	return rec.Version.Less(wantV) || (rec.Version == wantV && !r.a2aBusWalkDone(agent, wantV))
+	return rec.Version.Less(wantV) || (rec.Version == wantV && (!r.a2aBusWalkDone(agent, wantV) || !r.a2aBusServersSettled(agent)))
 }
 
 // a2aBusRollInFlight says why a bus migration or reshape waits for the bus
@@ -365,10 +367,11 @@ func (r *PlatformAgentReconciler) a2aBusWalking(agent *agentv1alpha1.PlatformAge
 // raises before the roll to it finishes, and an operator that restarted
 // during the walk's last roll has no walk progress to go on (#8986). Only a
 // walked bus is held (a record, not a pin). A roll counts while the
-// controller hasn't observed the spec or some server isn't on its new
-// revision, Ready or not, so a stuck roll holds too; a server that isn't
-// Ready on a settled revision doesn't, since a shrink is how a person brings
-// such a bus down. key names the roll, for an Event once per roll.
+// controller hasn't observed the spec or its current revision isn't the
+// update revision, which it becomes only once every server is updated and
+// Ready, so a stuck roll holds too. A server that isn't Ready, or is
+// terminating or missing, on a settled revision doesn't, since a shrink is
+// how a person brings such a bus down. key names the roll, for an Event once per roll.
 func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (msg, key string) {
 	if pinned, _, _ := a2aBusPinned(a2aNATSImage()); pinned {
 		return "", ""
@@ -389,7 +392,15 @@ func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent 
 		want = *sts.Spec.Replicas
 	}
 	st := sts.Status
-	if st.ObservedGeneration >= sts.Generation && st.UpdatedReplicas >= want && (st.UpdateRevision == "" || st.CurrentRevision == st.UpdateRevision) {
+	// The revisions say whether a roll is under way. Only a StatefulSet that
+	// reports none is judged by its updated count: on a settled revision, a
+	// pod left Terminating or missing isn't counted as updated, and that is
+	// no roll.
+	settled := st.CurrentRevision == st.UpdateRevision
+	if st.UpdateRevision == "" {
+		settled = st.UpdatedReplicas >= want
+	}
+	if st.ObservedGeneration >= sts.Generation && settled {
 		return "", ""
 	}
 	msg = fmt.Sprintf("waiting for the bus StatefulSet %s to finish rolling out: %d of %d updated, %d ready", name, st.UpdatedReplicas, want, st.ReadyReplicas)
