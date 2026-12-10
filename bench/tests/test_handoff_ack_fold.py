@@ -4,9 +4,10 @@ The inject door is driven as Discord is, and on Discord, as on Slack, a turn
 that hands the ask to kanban cards posts its acknowledgement ("reviewing
 inference-gpu.") and the card's report follows as its own post. That is the
 product's shape, and it stays. What this pins is the grader's reading of it:
-with the door's hand-off mark on the turn's terminal, the acknowledgement is
-lifted from the graded text once a card's report is delivered, so the answer
-opens on the report. With no mark, or no report, nothing changes.
+with the door's hand-off mark on the turn's terminal, the turn's own text is
+moved behind the delivered report once one arrives, so the answer opens on the
+report and nothing the turn said is dropped. With no mark, or no report,
+nothing changes.
 """
 
 from __future__ import annotations
@@ -47,11 +48,36 @@ def test_the_door_mark_is_read_off_the_turns_own_terminal() -> None:
     assert fold.handed_to_cards is False
 
 
-def test_a_marked_acknowledgement_is_lifted_once_a_report_is_delivered() -> None:
+def test_a_marked_acknowledgement_follows_the_report_once_one_is_delivered() -> None:
     result = _result(f"{ACK}\n\n{REPORT}")
     harness._lift_handoff_ack(result, _fold(cards=True), profile=False)
-    assert result.metadata["final_message"] == REPORT
-    assert result.output == REPORT
+    assert result.metadata["final_message"] == f"{REPORT}\n\n{ACK}"
+    assert result.output == f"{REPORT}\n\n{ACK}"
+
+
+def test_a_turn_that_answered_and_filed_a_card_keeps_what_it_said() -> None:
+    """The mark means the turn filed cards, not that it said nothing else: a
+    turn that answered and filed a card still has its answer graded, behind
+    the report."""
+    said = "inference-gpu is Pending: the L4 pool is at its max size. I filed a card to check quota."
+    fold = inject.Fold("root")
+    fold.apply({"seq": 1, "kind": inject.ENTRY_TASK, "taskId": "root"})
+    fold.apply({"seq": 2, "kind": inject.ENTRY_POST, "text": said, "messageId": "m-2"})
+    fold.apply({"seq": 3, "kind": inject.ENTRY_TERMINAL, "taskId": "root", "state": "completed", inject.ENTRY_CARDS_FIELD: True})
+    fold.route = "platform"
+    result = _result(f"{said}\n\n{REPORT}")
+    harness._lift_handoff_ack(result, fold, profile=False)
+    assert said in result.metadata["final_message"]
+    assert result.metadata["final_message"].startswith(REPORT)
+
+
+def test_a_question_alone_is_not_a_report_to_open_on() -> None:
+    """A card that paused on a question delivers no report: the turn's text
+    stays first."""
+    question = "Question from delegated task card-1:\nwhich project?"
+    result = _result(f"{ACK}\n\n{question}")
+    harness._lift_handoff_ack(result, _fold(cards=True), profile=False)
+    assert result.metadata["final_message"] == f"{ACK}\n\n{question}"
 
 
 def test_an_unmarked_turn_keeps_its_text() -> None:

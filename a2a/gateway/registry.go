@@ -708,9 +708,10 @@ type TaskRef struct {
 	// (lib.ArtifactHandoff) and the chain's end has not been told yet: the
 	// console's terminal frame tells its client to wait for the cards'
 	// reports (consoleFrame), the inject door marks the terminal entry
-	// (observeTaskTerminal), and either takes the mark. On the record, beside CardsAnswer, so several children
-	// can set it, the chain's end takes it once, and a gateway restarted in
-	// between still frames the end with it. False otherwise.
+	// (observeTaskTerminal), and either takes the mark. On the record,
+	// beside CardsAnswer, so several children can set it, the chain's end
+	// takes it once, and a gateway restarted in between still tells the end
+	// with it. False otherwise.
 	CardsPending bool `json:"cardsPending,omitempty"`
 	// BatchSize, on a turn whose delegate request was a batch of two or
 	// more, is how many children the batch asked for. It is written in one

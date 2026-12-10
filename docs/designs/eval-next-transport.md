@@ -167,9 +167,9 @@ Selected by `AGENT_TRANSPORT=inject`; unset, or `api`, is the agent API transpor
    does not write to the record, so it reaches the log and nothing graded); and the `chat` entry
    tagged with this task (`answerTo`, the chain's final answer), into `answer_chat` (`Fold.answer_chat`),
    which `reply_chat` reads. When the turn's `terminal` entry carries `cards` (the turn handed the
-   ask to cards) and a card's report is delivered, the turn's own posts, its acknowledgement, are
-   lifted from the graded text, so the answer opens on the report (`harness._lift_handoff_ack`,
-   #8908); with no mark or no report, nothing changes. The front door's
+   ask to cards) and a card's result is delivered, the turn's own text, its acknowledgement, moves
+   behind the delivered sections, so the answer opens on the report and nothing the turn said is
+   dropped (`harness._lift_handoff_ack`, #8908); with no mark or no result, nothing changes. The front door's
    token counts come from one probed read after the terminal (`usage=chain`), which sums the `usage` artifact of the root
    turn and every wake that continued its chain
    (`input` and `output` and their `total`; Hermes reports no cached or reasoning split), reports
