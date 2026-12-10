@@ -450,8 +450,14 @@ def main(argv: list[str]) -> int:
     overrides = parse_overrides(_read(arguments[0]))
     if command == "plan" and len(arguments) == 2:
         specs = plan(overrides, parse_freeze(_read(arguments[1])))
-        if not specs:
+        if not overrides:
             print(f"{PATCH_PREFIX}: the override file has no line, so no Python package is raised", file=sys.stderr)
+        elif not specs:
+            print(
+                f"{PATCH_PREFIX}: no line of the override file names a package Hermes' venv holds, so no Python "
+                "package is raised",
+                file=sys.stderr,
+            )
         else:
             print("\n".join(specs))
     elif command == "unfiltered" and len(arguments) == 1:

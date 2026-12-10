@@ -143,6 +143,24 @@ class UnfilteredTest(unittest.TestCase):
             "--exclude-newer-package aiohttp=false --exclude-newer-package mcp-types=false\n", output.getvalue()
         )
 
+    def test_plan_says_which_of_the_two_empty_plans_it_has(self):
+        for lines, message in (
+            ("# a comment\n", "the override file has no line"),
+            ("opentelemetry-exporter-otlp-common==0.66b3\n", "no line of the override file names a package"),
+        ):
+            with self.subTest(lines=lines), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "overrides.txt"
+                path.write_text(lines, encoding="utf-8")
+                freeze = pathlib.Path(directory) / "freeze.txt"
+                freeze.write_text("aiohttp==3.14.4\n", encoding="utf-8")
+                output, errors = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                    status = overrides.main(["apply_python_overrides.py", "plan", str(path), str(freeze)])
+                self.assertEqual(0, status)
+                self.assertEqual("", output.getvalue())
+                self.assertIn(message, errors.getvalue())
+                self.assertEqual(1, errors.getvalue().count("\n"))
+
     def test_every_install_that_reads_the_file_passes_the_options(self):
         installs = [
             command
