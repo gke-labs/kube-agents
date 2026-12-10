@@ -521,7 +521,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			}
 		}
 	}
-	if settledNow && requeue == 0 {
+	if settledNow && requeue == 0 && !pinned && r.a2aBusWalkHoldsARequest(ctx, agent) {
 		// This read is what a busReplicas change or a reshape held as a walk
 		// under way (a2aBusWalking) waits for, and the hold is decided before
 		// this guard in a pass: come back soon so it is decided again.

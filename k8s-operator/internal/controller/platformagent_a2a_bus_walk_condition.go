@@ -430,6 +430,19 @@ func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent 
 	return msg, fmt.Sprintf("%d/%s", sts.Generation, st.UpdateRevision)
 }
 
+// a2aBusWalkHoldsARequest reports whether a person has asked for something
+// a2aBusWalking holds: a busReplicas count other than the one the bus runs,
+// or a bus reshape whose nonce hasn't been consumed.
+func (r *PlatformAgentReconciler) a2aBusWalkHoldsARequest(ctx context.Context, agent *agentv1alpha1.PlatformAgent) bool {
+	if limits := agentTuning(agent); limits != nil && limits.BusReplicas != nil {
+		if running := int(agent.Status.BusReplicas); running != 0 && *limits.BusReplicas != running {
+			return true
+		}
+	}
+	nonce := agent.Annotations[a2aBusReshapeAnnotation]
+	return nonce != "" && !r.busReshapeConsumed(ctx, agent, nonce)
+}
+
 // a2aBusRollInFlightForStart is a2aBusRollInFlight for a busReplicas change
 // that would start a run: "" when the counts agree or no run would start (a
 // run under way, whose own phases roll the bus, or a Failed one waiting for

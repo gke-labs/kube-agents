@@ -10,7 +10,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
 // #8986: servers one released line behind a record the read raised to the
@@ -62,6 +65,16 @@ func TestTheWalkIsUnderWayWhileAServerIsBehindTheRecord(t *testing.T) {
 func TestAnOperatorRestartCountsTheWalkUnderWayUntilItReadsTheServers(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
 	setBusRollout(t, rig.cl, client.ObjectKeyFromObject(rig.sts()), 3)
+	// A busReplicas change asked for and held for the first read.
+	agent := rig.agent()
+	agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{BusReplicas: ptr.To(1)}}
+	if err := rig.cl.Update(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+	agent.Status.BusReplicas = 3
+	if err := rig.cl.Status().Update(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
 	if !rig.poller.r.a2aBusWalking(rig.agent()) {
 		t.Fatal("before any read the walk reads as done")
 	}
@@ -118,5 +131,15 @@ func TestTheWaitForTheFirstReadIsNotedAsSuch(t *testing.T) {
 	}
 	if _, seen := m.r.busWalkMigrationNoted.Load(string(m.agent.UID) + "/2.14.10"); seen {
 		t.Error("the first-read note took the walk's own key for 2.14.10")
+	}
+}
+
+// With nothing asked for that the walk holds, the read that settles it
+// doesn't requeue: the pass keeps the pace the rest of the reconcile sets.
+func TestTheFirstReadRequeuesOnlyWhenSomethingWaitsForIt(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", defaultA2ANATSImage, recJSON("2.14.10"))
+	setBusRollout(t, rig.cl, client.ObjectKeyFromObject(rig.sts()), 3)
+	if g := rig.reconcile(); g.requeue != 0 {
+		t.Fatalf("the settling read with nothing waiting = %+v; want no requeue", g)
 	}
 }
