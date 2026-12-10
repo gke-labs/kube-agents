@@ -330,8 +330,10 @@ func IsSensitiveEnvVar(name string) bool {
 // to platform-agent-dashboard, which put the projected bus token into a second
 // container with the CR never mentioning one. spec.deployment.storages is NOT
 // in the list and does not need to be: it renders a PersistentVolumeClaim
-// volume under the name plus a "-vol" suffix, so it cannot collide with a
-// reserved name or carry a token projection.
+// volume under the name plus a "-vol" suffix, so it cannot collide with a name
+// in this map or carry a token projection. It can collide with the agent Pod's
+// other operator volumes, several of which end in "-vol"; the controller's
+// StorageDropped covers that (#9045).
 //
 // This map is the NAME half. It shipped alone first, and a check on names
 // alone left the volume SOURCE unexamined: a differently-named projected
