@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import cluster_metadata_scope
+import config_connector_metadata
 import instance_metadata
 import codecs
 import collections
@@ -22666,6 +22667,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         decision, offered = mcp_relay_decision(principal, server_name, message)
         if decision.allowed:
             decision = self._mcp_exclusion_decision(server_name, message) or decision
+        if decision.allowed:
+            # A Config Connector cluster or node pool read in a form the broker
+            # can't redact, for every caller (config_connector_metadata).
+            node_refusal = config_connector_metadata.check_call(server_name, message)
+            if node_refusal is not None:
+                decision = command_policy.Decision(allowed=False, rule_id=node_refusal[0], message=node_refusal[1])
         if not decision.allowed:
             LOGGER.warning("mcp blocked request_id=%s rule=%s", request_id, decision.rule_id)
             reply = mcp_policy.refusal(message, decision) if entry is not None else None
@@ -22765,6 +22772,18 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 refused = ("UPSTREAM_UNREADABLE", "the upstream tools/list reply could not be read")
             else:
                 reply_body = filtered
+        if refused is None:
+            # A gke Kubernetes read that reaches Config Connector clusters or
+            # node pools loses their node metadata values, for every caller; a
+            # reply the broker can't redact is refused (config_connector_metadata,
+            # docs/designs/config-connector-node-metadata.md).
+            node_reply = config_connector_metadata.redact_reply(server_name, message, reply_body)
+            if node_reply is None:
+                refused = config_connector_metadata.REFUSED_REPLY
+            else:
+                reply_body, node_reached = node_reply
+                if node_reached:
+                    LOGGER.info("mcp config connector reply redacted request_id=%s", request_id)
         listing_tool = _mcp_listing_tool(server_name, message)
         if (
             refused is None

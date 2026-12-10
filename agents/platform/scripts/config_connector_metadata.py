@@ -1,0 +1,379 @@
+"""Config Connector node metadata in the gke MCP server's Kubernetes reads.
+
+The rule is written once, in docs/designs/config-connector-node-metadata.md:
+a read of a Config Connector ``ContainerCluster`` or ``ContainerNodePool``
+returns each ``spec.nodeConfig.metadata`` value as ``[REDACTED]`` with its key
+kept, and every annotation value replaced, keys kept, except Config
+Connector's settings and the watch-list bookmark marker. kube-proxy applies it
+to ``kubectl``; this module applies it to the broker's MCP relay, for the gke
+server's ``get_k8s_resource`` and ``describe_k8s_resource``, for every caller.
+
+A call reaches the two kinds when its ``resourceType`` is any spelling the
+server could resolve to them (`reaches_by_arguments`). For such a call:
+
+- ``describe_k8s_resource`` is refused: its answer is free text.
+- ``get_k8s_resource`` with ``customColumns`` is refused: a column can name a
+  spec field.
+- a YAML or JSON ``output`` is parsed, and each object of the two kinds is
+  redacted. Output that can't be parsed is refused.
+- a table ``output`` passes when each section that may list the two kinds has
+  only the Name column and the CRDs' printer columns. A section whose rows
+  name another kind passes as it came.
+- an error's message is withheld, its code kept.
+
+A reply that names the two kinds' API group (`names_the_group`) is read too,
+for a spelling the first test misses. Such a reply may as well be about
+something else that names the group (the CRDs themselves, a role's rules), so
+only what can be about the two kinds is judged: a YAML or JSON object of the
+two kinds is redacted, a describe whose object is one of them is refused, and
+so is a table read with ``customColumns``.
+
+Output with no object of the two kinds passes as it came.
+
+Every check returns None, or a refusal the relay answers with.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+SERVER = "gke"
+GET_TOOL = "get_k8s_resource"
+DESCRIBE_TOOL = "describe_k8s_resource"
+TOOLS = frozenset({GET_TOOL, DESCRIBE_TOOL})
+
+RULE = "gcp.config-connector-node-metadata"
+
+GROUP = "container.cnrm.cloud.google.com"
+KINDS = frozenset({"ContainerCluster", "ContainerNodePool"})
+LIST_KINDS = frozenset(kind + "List" for kind in KINDS)
+LIST_KIND = "List"
+
+# Every `resourceType` word that resolves to one of the two CRDs: the singular,
+# plural and short names in their `spec.names` (Config Connector v1.158.0),
+# their category, and `all`. Matched case-folded, before any `.group` suffix.
+RESOURCE_TYPES = frozenset({
+    "containercluster", "containerclusters", "gcpcontainercluster", "gcpcontainerclusters",
+    "containernodepool", "containernodepools", "gcpcontainernodepool", "gcpcontainernodepools",
+    "gcp", "all",
+})
+# The words whose table rows the server prefixes with the kind and group.
+ROW_PREFIXES = tuple(f"{word}.{GROUP}/" for word in ("containercluster", "containernodepool"))
+
+# A table section of the two kinds may carry only these columns: the API
+# server's Name and the CRDs' printer columns, none of which reads spec.
+TABLE_COLUMNS = frozenset({"NAME", "AGE", "READY", "STATUS", "STATUS AGE"})
+TABLE_FORMATS = frozenset({"", "table", "wide"})
+PARSED_FORMATS = frozenset({"json", "yaml"})
+NO_RESOURCES = re.compile(r"^No resources found( in \S+ namespace)?\.$")
+COLUMN_GAP = re.compile(r" {2,}")
+
+REDACTED = "[REDACTED]"
+REDACTED_ANNOTATION = "kubeagents.x-k8s.io/redacted"
+REDACTED_ANNOTATION_TEXT = "true (node metadata values are redacted by the credential proxy)"
+# The annotations whose values a read keeps (docs/designs/config-connector-node-metadata.md).
+SETTING_ANNOTATIONS = frozenset(
+    "cnrm.cloud.google.com/" + key
+    for key in (
+        "project-id", "folder-id", "organization-id", "deletion-policy", "state-into-spec",
+        "management-conflict-prevention-policy", "reconcile-interval-in-seconds",
+        "remove-default-node-pool",
+    )
+)
+INITIAL_EVENTS_END = "k8s.io/initial-events-end"
+# A describe's own object is named on a top-level `Kind:` line; a nested one
+# (a CRD's `Names:` block) is indented.
+DESCRIBED_KIND = re.compile(r"^Kind:\s+(?:" + "|".join(sorted(KINDS)) + r")\s*$", re.MULTILINE)
+
+WITHHELD_ERROR = "The error's message is withheld: the call reads Config Connector clusters or node pools."
+
+REFUSED_DESCRIBE = (
+    RULE,
+    "describe_k8s_resource is refused for Config Connector clusters and node pools, since its "
+    "free text can carry node metadata values. Use get_k8s_resource with outputFormat json or "
+    "yaml, which returns them with those values redacted.",
+)
+REFUSED_COLUMNS = (
+    RULE,
+    "get_k8s_resource with customColumns is refused for Config Connector clusters and node pools, "
+    "since a column can name a node metadata value. Leave customColumns out, or use outputFormat "
+    "json or yaml.",
+)
+REFUSED_REPLY = (
+    "UPSTREAM_UNREADABLE",
+    "the upstream reply for Config Connector clusters or node pools could not be read",
+)
+
+
+class Unreadable(Exception):
+    """A reply, or a part of one, this module can't redact."""
+
+
+def _call(server_name: str, message: Any) -> tuple[str, dict[str, Any]] | None:
+    """The tool and arguments of a gke tools/call this module reads, or None."""
+    if server_name != SERVER or not isinstance(message, dict) or message.get("method") != "tools/call":
+        return None
+    params = message.get("params")
+    if not isinstance(params, dict) or params.get("name") not in TOOLS:
+        return None
+    arguments = params.get("arguments")
+    return params["name"], arguments if isinstance(arguments, dict) else {}
+
+
+def reaches_by_arguments(arguments: dict[str, Any]) -> bool:
+    """Whether `resourceType` may resolve to either kind.
+
+    Each comma-separated part, before any ``/name``, is case-folded and cut at
+    its first dot (``containercluster.container.cnrm.cloud.google.com`` and
+    ``containercluster.v1beta1.container...`` both fold to the word). A value
+    that isn't a string reaches them: the server's reading of it is unknown.
+    """
+    value = arguments.get("resourceType")
+    if not isinstance(value, str):
+        return True
+    for part in value.split(","):
+        word = part.split("/", 1)[0].strip().casefold().split(".", 1)[0]
+        if word in RESOURCE_TYPES:
+            return True
+    return False
+
+
+def names_the_group(body: bytes) -> bool:
+    """Whether a reply names the two kinds' API group anywhere."""
+    return GROUP.encode() in body
+
+
+def check_call(server_name: str, message: Any) -> tuple[str, str] | None:
+    """The refusal for a call that reaches the two kinds in a form that can't be redacted."""
+    call = _call(server_name, message)
+    if call is None or not reaches_by_arguments(call[1]):
+        return None
+    tool, arguments = call
+    if tool == DESCRIBE_TOOL:
+        return REFUSED_DESCRIBE
+    if arguments.get("customColumns") not in (None, ""):
+        return REFUSED_COLUMNS
+    return None
+
+
+def _redact_annotations(obj: dict[str, Any]) -> bool:
+    meta = obj.get("metadata")
+    annotations = meta.get("annotations") if isinstance(meta, dict) else None
+    if annotations is None:
+        return False
+    if not isinstance(annotations, dict):
+        raise Unreadable("metadata.annotations is not a map")
+    redacted = False
+    for key, value in list(annotations.items()):
+        if key == INITIAL_EVENTS_END and value == "true":
+            continue
+        if key not in SETTING_ANNOTATIONS:
+            annotations[key] = REDACTED
+            redacted = True
+    return redacted
+
+
+def redact_object(obj: dict[str, Any]) -> None:
+    """Redact one ContainerCluster or ContainerNodePool in place."""
+    redacted = _redact_annotations(obj)
+    spec = obj.get("spec")
+    if spec is not None and not isinstance(spec, dict):
+        raise Unreadable("spec is not an object")
+    node_config = spec.get("nodeConfig") if isinstance(spec, dict) else None
+    if node_config is not None and not isinstance(node_config, dict):
+        raise Unreadable("spec.nodeConfig is not an object")
+    metadata = node_config.get("metadata") if isinstance(node_config, dict) else None
+    if metadata is not None and not isinstance(metadata, dict):
+        raise Unreadable("spec.nodeConfig.metadata is not a map")
+    for key in metadata or {}:
+        metadata[key] = REDACTED
+        redacted = True
+    if redacted:
+        meta = obj.setdefault("metadata", {})
+        if not isinstance(meta, dict):
+            raise Unreadable("metadata is not an object")
+        annotations = meta.get("annotations")
+        if not isinstance(annotations, dict):
+            annotations = meta["annotations"] = {}
+        annotations[REDACTED_ANNOTATION] = REDACTED_ANNOTATION_TEXT
+
+
+def _is_kind(obj: dict[str, Any], kinds: frozenset[str]) -> bool:
+    api_version = obj.get("apiVersion")
+    group = api_version.split("/", 1)[0] if isinstance(api_version, str) else None
+    return group == GROUP and obj.get("kind") in kinds
+
+
+def redact_document(doc: Any) -> int:
+    """Redact every object of the two kinds in one parsed document, in place.
+
+    An object of the two kinds, their lists, and a generic List's items are
+    walked. Any other object passes as it came; one that names the two kinds'
+    group as its own but isn't a kind this reads is unreadable. Returns how
+    many objects of the two kinds it read.
+    """
+    if not isinstance(doc, dict):
+        raise Unreadable("the document is not an object")
+    if _is_kind(doc, KINDS):
+        redact_object(doc)
+        return 1
+    if _is_kind(doc, LIST_KINDS) or doc.get("kind") == LIST_KIND:
+        items = doc.get("items")
+        if items is None:
+            return 0
+        if not isinstance(items, list):
+            raise Unreadable("items is not a list")
+        return sum(redact_document(item) for item in items)
+    api_version = doc.get("apiVersion")
+    if isinstance(api_version, str) and api_version.split("/", 1)[0] == GROUP:
+        raise Unreadable(f"unexpected kind {doc.get('kind')!r} in {api_version!r}")
+    return 0
+
+
+def _redact_parsed(output: str, output_format: str) -> str:
+    if NO_RESOURCES.match(output.strip()):
+        return output
+    if output_format == "json":
+        try:
+            doc = json.loads(output)
+        except ValueError as exc:
+            raise Unreadable("the output is not JSON") from exc
+        if not redact_document(doc):
+            return output
+        return json.dumps(doc, indent=4)
+    import yaml  # lazy: keeps the module importable without pyyaml, as elsewhere in this directory
+
+    try:
+        docs = [doc for doc in yaml.safe_load_all(output) if doc is not None]
+    except yaml.YAMLError as exc:
+        raise Unreadable("the output is not YAML") from exc
+    if not sum(redact_document(doc) for doc in docs):
+        return output
+    return yaml.safe_dump_all(docs, sort_keys=False)
+
+
+def check_table(output: str) -> None:
+    """Refuse a table with a section of the two kinds whose columns aren't all TABLE_COLUMNS.
+
+    Sections are separated by blank lines. A section passes as it came only
+    when every row names another kind (`kind/name`, as the server writes rows
+    when it lists more than one type); any other section's header is judged.
+    """
+    for section in re.split(r"\n\s*\n", output.strip("\n")):
+        lines = [line for line in section.split("\n") if line.strip()]
+        if not lines or (len(lines) == 1 and NO_RESOURCES.match(lines[0].strip())):
+            continue
+        rows = [line.split(None, 1)[0] for line in lines[1:]]
+        if rows and all("/" in row and not row.startswith(ROW_PREFIXES) for row in rows):
+            continue
+        columns = [column.strip() for column in COLUMN_GAP.split(lines[0].strip())]
+        unexpected = [column for column in columns if column not in TABLE_COLUMNS]
+        if unexpected:
+            raise Unreadable(f"unexpected table columns {unexpected!r}")
+
+
+def _redact_response(tool: str, response: Any, output_format: str, by_arguments: bool, custom_columns: bool) -> Any:
+    """One carrier's response document, redacted.
+
+    `by_arguments` is whether the call's resourceType reaches the two kinds;
+    when it doesn't, the reply only names their group, and a describe or a
+    table is judged by the narrower test the module docstring gives.
+    """
+    if not isinstance(response, dict):
+        raise Unreadable("the response is not an object")
+    errors = response.get("errors")
+    if errors is not None:
+        if not isinstance(errors, list):
+            raise Unreadable("errors is not a list")
+        response["errors"] = [
+            {"code": error.get("code"), "message": WITHHELD_ERROR} if isinstance(error, dict)
+            else {"message": WITHHELD_ERROR}
+            for error in errors
+        ]
+    if tool == DESCRIBE_TOOL:
+        description = response.get("description")
+        if description in (None, ""):
+            return response
+        if not isinstance(description, str):
+            raise Unreadable("description is not a string")
+        if by_arguments or DESCRIBED_KIND.search(description):
+            raise Unreadable("describe output can't be redacted")
+        return response
+    output = response.get("output")
+    if output in (None, ""):
+        return response
+    if not isinstance(output, str):
+        raise Unreadable("output is not a string")
+    if output_format in PARSED_FORMATS:
+        response["output"] = _redact_parsed(output, output_format)
+    elif output_format in TABLE_FORMATS:
+        if by_arguments:
+            check_table(output)
+        elif custom_columns:
+            raise Unreadable("a custom-columns table can't be judged")
+    else:
+        raise Unreadable(f"unexpected output format {output_format!r}")
+    return response
+
+
+def redact_reply(server_name: str, message: Any, body: bytes) -> tuple[bytes, bool] | None:
+    """A gke k8s-resource reply with the rule applied, and whether the call reached the two kinds.
+
+    Returns the body unchanged for a call this module doesn't read or that
+    doesn't reach the two kinds. None means the reply can't be redacted and
+    the relay refuses it. Both carriers are redacted and written back in the
+    form they came in: ``content[].text`` holding the response as a JSON
+    document, and ``structuredContent``. An error result (``isError``) has its
+    text withheld.
+    """
+    call = _call(server_name, message)
+    if call is None:
+        return body, False
+    tool, arguments = call
+    by_arguments = reaches_by_arguments(arguments)
+    if not (by_arguments or names_the_group(body)):
+        return body, False
+    custom_columns = arguments.get("customColumns") not in (None, "")
+    output_format = arguments.get("outputFormat") or ""
+    if not isinstance(output_format, str):
+        return None
+    output_format = output_format.casefold()
+    try:
+        reply = json.loads(body)
+    except ValueError:
+        return None
+    result = reply.get("result") if isinstance(reply, dict) else None
+    if result is None:
+        # A JSON-RPC error object: the server's own, carrying no read.
+        return body, True
+    if not isinstance(result, dict):
+        return None
+    try:
+        content = result.get("content") or []
+        if not isinstance(content, list):
+            raise Unreadable("content is not a list")
+        for entry in content:
+            if not isinstance(entry, dict) or entry.get("type") != "text":
+                raise Unreadable("a content entry is not text")
+            if result.get("isError"):
+                entry["text"] = WITHHELD_ERROR
+                continue
+            try:
+                document = json.loads(entry.get("text", ""))
+            except ValueError as exc:
+                raise Unreadable("a text entry is not JSON") from exc
+            entry["text"] = json.dumps(_redact_response(tool, document, output_format, by_arguments, custom_columns))
+        if "structuredContent" in result:
+            if result.get("isError"):
+                result["structuredContent"] = {"errors": [{"message": WITHHELD_ERROR}]}
+            else:
+                result["structuredContent"] = _redact_response(
+                    tool, result["structuredContent"], output_format, by_arguments, custom_columns,
+                )
+        if not content and "structuredContent" not in result:
+            raise Unreadable("the reply has neither carrier")
+    except Unreadable:
+        return None
+    return json.dumps(reply).encode(), True
