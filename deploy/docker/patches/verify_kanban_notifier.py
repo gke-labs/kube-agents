@@ -8,9 +8,10 @@ replaces ``verify_kanban_wake_kinds.py`` and the delivery half of
 file), and it additionally covers the clip wiring, which previously had nothing
 behind it but two ``grep -q``\\ s in the Dockerfile.
 
-The applier only proves its five anchors matched, and a matched anchor is the
-weaker half of every concern here — the five below, and the ``KAGE_SLACK_UX``
-completion message and held failure lines, which sections 11 and 12 drive:
+The applier only proves its six anchors matched, and a matched anchor is the
+weaker half of every concern here — the five below, the ``KAGE_SLACK_UX``
+completion message and held failure lines (sections 11 and 12), and the
+blocked-card wake reason (section 13):
 
 * **Clip.** A textual grep proves ``_clip_handoff`` is called; it does not prove
   the name resolves at runtime, and the whole patch exists because a URL arrived
@@ -1268,6 +1269,94 @@ try:
     )
 except Exception as exc:  # noqa: BLE001 -- report, do not crash past the summary
     check("the patched deliver() ran", False, repr(exc))
+
+# --- 13. Blocked-card wake reason ---------------------------------------------
+print("blocked-card wake reason:")
+from gateway.kanban_notifier import (  # noqa: E402
+    BLOCK_REASON_MAX_CHARS,
+    ELLIPSIS,
+    append_block_reason,
+)
+
+check(
+    "the notifier resolved the block-reason import",
+    hasattr(notifier, "_kanban_append_block_reason"),
+    "the trailer import did not execute",
+)
+check(
+    "the block-reason helper is called exactly once",
+    NOTIFIER_SOURCE.count("_kanban_append_block_reason(") == 1,
+    "a second call would duplicate the block-reason hook",
+)
+_block_reason_at = BUILD_WAKE.find("_kanban_append_block_reason(")
+_guidance_at = BUILD_WAKE.find('t("gateway.kanban.wake.guidance")')
+check(
+    "the block-reason helper runs before the wake guidance footer",
+    0 <= _block_reason_at < _guidance_at,
+    "Reason: must sit ahead of the guidance footer so web-console and the agent see it",
+)
+_blocked_ev = SimpleNamespace(
+    kind="blocked", payload={"reason": "NO_REGISTERED_REPO: repo missing"}
+)
+_with_reason = append_block_reason([_blocked_ev], {"blocked"}, "[kanban] Task t_1 blocked.")
+check(
+    "blocked wake appends Reason: <reason>",
+    _with_reason == "[kanban] Task t_1 blocked.\nReason: NO_REGISTERED_REPO: repo missing",
+    f"got {_with_reason!r}",
+)
+_unchanged = append_block_reason([_blocked_ev], {"completed"}, "[kanban] Task t_1 completed.")
+check(
+    "non-blocked wake leaves synth unchanged",
+    _unchanged == "[kanban] Task t_1 completed.",
+    f"got {_unchanged!r}",
+)
+_long_ev = SimpleNamespace(
+    kind="blocked",
+    payload={"reason": "START " + "word " * (BLOCK_REASON_MAX_CHARS // 4)},
+)
+_clipped = append_block_reason([_long_ev], {"blocked"}, "hdr")
+check(
+    "long block reason clips at BLOCK_REASON_MAX_CHARS keeping the start",
+    _clipped.startswith("hdr\nReason: START ")
+    and _clipped.endswith(ELLIPSIS)
+    and len(_clipped.split("\nReason: ", 1)[1]) <= BLOCK_REASON_MAX_CHARS,
+    f"len={len(_clipped)}",
+)
+try:
+    _blocked_n = notifier._KanbanNotification(
+        _HeldRunner(),
+        {
+            "sub": {
+                "task_id": "t_blocked_verify",
+                "platform": "api_server",
+                "chat_id": "sess_1",
+                "delivery_mode": "notify+wake",
+            },
+            "task": SimpleNamespace(
+                id="t_blocked_verify",
+                title="Open PR",
+                assignee="platform",
+                session_id="sess_1",
+                result=None,
+            ),
+            "events": [_blocked_ev],
+            "board": "default",
+            "cursor": 1,
+        },
+        platform_cls=lambda name: name,
+        sub_fail_counts={},
+    )
+    _blocked_n.build_wake_text()
+    _synth_text = getattr(_blocked_n, "synth", "") or ""
+    _reason_idx = _synth_text.find("\nReason: NO_REGISTERED_REPO: repo missing")
+    _guide_idx = _synth_text.find("\n\n")
+    check(
+        "patched build_wake_text() includes Reason: ahead of the guidance footer",
+        _reason_idx > 0 and (_guide_idx < 0 or _reason_idx < _synth_text.rfind("\n\n")),
+        f"synth={_synth_text!r}",
+    )
+except Exception as exc:  # noqa: BLE001 -- report, do not crash past the summary
+    check("patched build_wake_text() ran for blocked event", False, repr(exc))
 
 print()
 if FAILURES:
