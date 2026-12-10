@@ -22,9 +22,6 @@
 
 set -euo pipefail
 
-# DO NOT MERGE: twin-only, nine repetitions of the one case (#8843).
-export EVAL_REPETITIONS=9
-
 # The eval rosters, four files beside this script under hack/eval/ (#1546):
 # what every pull request runs, what can red one on a graded failure, what
 # the nightly adds, and what the GitLab lane runs on a pull request (#2394).
