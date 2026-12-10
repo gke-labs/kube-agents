@@ -215,3 +215,47 @@ func TestTheFleetAuditPersonasFileReferencesResolveOnTheWorker(t *testing.T) {
 		}
 	}
 }
+
+// The parent delegates before it reads (#8843, #7966): a parent that opened
+// the findings reference or read files first explored for minutes and never
+// delegated, with no failed read before it. So the instructions put the step
+// right before the delegate step, and the skill says its reference is for
+// after the results are in.
+func TestTheFleetAuditPersonaDelegatesBeforeItReads(t *testing.T) {
+	instructions, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "instructions.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The numbered steps, by their opening words: the delegate-first step is
+	// the one right before the step that sends the batch.
+	var steps []string
+	for _, line := range strings.Split(string(instructions), "\n") {
+		if m := regexp.MustCompile(`^\d+\. (.*)$`).FindStringSubmatch(line); m != nil {
+			steps = append(steps, m[1])
+		}
+	}
+	at := -1
+	for i, step := range steps {
+		if strings.HasPrefix(step, "Delegate before you read.") {
+			at = i
+		}
+	}
+	if at < 0 || at+1 >= len(steps) || !strings.HasPrefix(steps[at+1], "Delegate one `cluster` task") {
+		t.Fatalf("the instructions don't put \"Delegate before you read\" as the step right before the delegate step: %q", steps)
+	}
+	step := steps[at]
+	// It keeps the skill's own body open (start's command is in SKILL.md),
+	// holds the ban until the last batch, and lets an empty scope finish.
+	for _, part := range []string{"Load the `fleet-audit` skill and run its `start`", "these instructions or your task's request", "until every batch's results are in", "With no cluster in scope there is nothing to wait for"} {
+		if !strings.Contains(step, part) {
+			t.Errorf("the delegate-first step doesn't say %q", part)
+		}
+	}
+	skill, err := os.ReadFile(filepath.Join(fleetAuditPersonaDir, "skills", "fleet-audit", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(skill), "once every child's result is in: delegating needs nothing in it, so don't open it before you delegate.") {
+		t.Errorf("the skill doesn't say its findings reference is for after the children's results")
+	}
+}

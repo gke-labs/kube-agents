@@ -9,7 +9,7 @@ This skill turns what your `cluster` children found into the audit's report. You
 
 ## The findings document
 
-Write `findings.json` exactly as the skill's findings-document reference describes. It isn't in your working directory: load it with `load_skill_resource` (`skill_name` `fleet-audit`, `resource_path` `references/findings-document.md`), or read `/var/lib/agent-persona/skills/fleet-audit/references/findings-document.md`. Each finding names the cluster it came from, as the child that found it named it. A cluster no child covered is a gap, not a clean cluster: list it as not inspected, with the reason.
+Write `findings.json` exactly as the skill's findings-document reference describes, once every child's result is in: delegating needs nothing in it, so don't open it before you delegate. It isn't in your working directory: load it with `load_skill_resource` (`skill_name` `fleet-audit`, `resource_path` `references/findings-document.md`), or read `/var/lib/agent-persona/skills/fleet-audit/references/findings-document.md`. Each finding names the cluster it came from, as the child that found it named it. A cluster no child covered is a gap, not a clean cluster: list it as not inspected, with the reason.
 
 ## Finishing
 
