@@ -1616,7 +1616,7 @@ temporary directory of its own, runs `hack/fleet-kubeconfigs.sh` and then
 publishes `gs://kube-agents-dashboards/evals/fixture-state.json`. It is its
 own job rather than a step on the top-of-hour tick because it needs `kubectl`
 and `gke-gcloud-auth-plugin`, runs every mapped project for a few minutes (a
-healthy project takes about 20 s), and must never hold the 15-minute verdict:
+healthy project takes four to five minutes, ten at a time), and must never hold the 15-minute verdict:
 the tick reads whatever scan is published. The project list is
 `gitops_repo_for_project()` in `hack/ci-deploy.sh`, the one list of pool
 projects this repository holds; the leasable roster is Boskos's, and every
@@ -1625,7 +1625,8 @@ provisioned or not visible scans as "not checked".
 
 **The document.** `fixture-state.json` is `{schema_version, scanned_at,
 duration_s, projects{}, summary, previous}`. `projects` has one entry per
-pool project, `{roles{}, summary, duration_s, reader, error?}`, and `roles`
+pool project, `{roles{}, summary, duration_s, steps_s{}, reader, error?}`
+(`steps_s` is the seconds each step that ran took: `mint`, `kubeconfigs`, `state`), and `roles`
 one entry per catalog role: `{"state": "healthy" | "drifted" | "absent" | "not_ready" | "not_checked",
 "detail": [...]}` — for a drifted role, the assertion and what the scan
 observed, as `hack/fleet-fixture-state.py` writes it (`deployment/checkout-gateway
@@ -1776,7 +1777,7 @@ or a project leased for the whole run; the run's report says which.
 
 **What never fails the bot.** A missing `kubectl` or `gcloud`, a project the
 publisher cannot read, a missing grant, a runner or a state check that hangs
-past its ceiling (300 s per project, 1920 s for the scan): each is "not
+past its ceiling (420 s per project, 2520 s for the scan): each is "not
 checked" with its reason, the scan exits 0 and publishes, and the tick reads
 it as such. Only a repository bug — no mapping in `hack/ci-deploy.sh`, no
 catalog — reds the scan job. `fixture_state.py --projects <id> --no-impersonate`
