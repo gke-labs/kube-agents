@@ -1077,6 +1077,11 @@ func (rec *SessionRecord) handOffOnly(taskID, result string) bool {
 		if !ok || child.Lineless {
 			return false
 		}
+		// A line whose placeholder post failed left no message: the child
+		// is active with no line id, and the room has seen nothing of it.
+		if rec.ActiveTask != nil && rec.ActiveTask.TaskID == id && rec.ActiveTask.StatusMsgID == "" {
+			return false
+		}
 	}
 	return true
 }

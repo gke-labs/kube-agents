@@ -663,7 +663,7 @@ func TestTheHealDoesTheRelaysWorkForALostDelegation(t *testing.T) {
 			}
 		}
 		child := awaitSubmission(t, r2, targetPlatform, 0)
-		waitFor(t, "the hand-off line posted", postedContaining(r2, "delegated to platform"))
+		waitParentTerminalRelayed(t, r2, "delegated to platform")
 		completeTask(t, r2.execFor(t, child, targetPlatform), "fleet is green")
 		waitFor(t, "wake spawn", func() bool { return len(spawn2.calls()) == 1 })
 		wakeSession := spawn2.calls()[0].Session
@@ -824,7 +824,7 @@ func TestALostDelegateArtifactIsRunFromTheStreamAtTheTerminal(t *testing.T) {
 		conv := injectKeyPrefix + "case-lost-artifact-mint"
 		r2, spawn2, obs, origin := lost(t, nil, conv)
 		child := awaitSubmission(t, r2, targetPlatform, 0)
-		waitFor(t, "the turn's terminal relayed", postedContaining(r2, "delegated to platform"))
+		waitParentTerminalRelayed(t, r2, "delegated to platform")
 		for _, e := range obs.events() {
 			if e.kind == "terminal" || e.kind == "delivered" {
 				t.Fatalf("the delegating turn's terminal reached the observer: %v", obs.kinds())

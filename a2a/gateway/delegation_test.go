@@ -1356,7 +1356,7 @@ func TestNoWakeWhenTheRequesterAgedOut(t *testing.T) {
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/t-wake-ttl"
 	origin, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal folded", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	putRecord(t, r, conv, func(rec *SessionRecord) {
 		for i := range rec.Tasks {
 			if rec.Tasks[i].ID == origin.TaskID {
@@ -1416,7 +1416,7 @@ func TestAWakeAfterAGatewayRestartStillCarriesTheRequester(t *testing.T) {
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/t-wake-restart"
 	origin, session, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	r2, spawn2 := restartRig(t, r)
 	completeTask(t, r2.execFor(t, child, targetPlatform), "done")
 	waitFor(t, "wake on the new gateway", func() bool { return len(spawn2.calls()) == 1 })
@@ -1478,7 +1478,7 @@ func TestHumanTextWhileTheChildRunsSteersTheChild(t *testing.T) {
 	ctx := context.Background()
 	conv := "discord:g1/t-steer"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	cexec := r.execFor(t, child, targetPlatform)
 	if err := cexec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
 		t.Fatal(err)
@@ -1538,7 +1538,7 @@ func TestHealAfterRestartSeesTheChildAsActive(t *testing.T) {
 	ctx := context.Background()
 	conv := "discord:g1/t-heal"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	if err := r.execFor(t, child, targetPlatform).PublishStatus(ctx, lib.StateWorking, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1570,7 +1570,7 @@ func TestAHealedChildNoLongerBlocksADelegation(t *testing.T) {
 	ctx := context.Background()
 	conv := "discord:g1/t-heal-child"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	time.Sleep(grace + 100*time.Millisecond)
 
 	exec2, origin2, _ := sessionTurn(t, r, spawn, conv, "again")
@@ -1812,7 +1812,7 @@ func TestAnOffListSteerIntoTheChildIsRefusedAndNotSent(t *testing.T) {
 			ctx := context.Background()
 			conv := "discord:g1/t-child-steer-" + tc.author
 			_, _, child := delegated(t, r, spawn, conv, "")
-			waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+			waitParentTerminalRelayed(t, r, "delegated to platform")
 			_ = r.execFor(t, child, targetPlatform).PublishStatus(ctx, lib.StateWorking, false)
 			steerAs(r, conv, "cs-1", tc.author, "include costs")
 			if tc.sent {
@@ -1855,7 +1855,7 @@ func TestASteerIntoTheChildTravelsToTheWake(t *testing.T) {
 	ctx := context.Background()
 	conv := "discord:g1/t-steer-child"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	cexec := r.execFor(t, child, targetPlatform)
 	_ = cexec.PublishStatus(ctx, lib.StateWorking, false)
 	steerAs(r, conv, "s-c", "1002", "include costs")
@@ -1973,7 +1973,7 @@ func TestAHealThatFindsTheChildsTerminalWakesTheSession(t *testing.T) {
 	ctx := context.Background()
 	conv := "discord:g1/t-heal-wake"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	cexec := r.execFor(t, child, targetPlatform)
 	r2, spawn2 := restartRig(t, r, func() {
 		completeTask(t, cexec, "fleet is green")
@@ -2128,7 +2128,7 @@ func TestAWakesIncarnationStartsFromTheParents(t *testing.T) {
 		return len(pref.Children) == 1
 	})
 	completeTask(t, exec, "delegated to platform")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 
 	planted := TaskRequester{Backend: slackBackend, Subject: "hmac:planted"}
 	older := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
@@ -2666,7 +2666,7 @@ func TestAHealedChildsTurnAnswersAllReachTheWake(t *testing.T) {
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/t-heal-wake-turns"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	cexec := r.execFor(t, child, targetPlatform)
 	r2, spawn2 := restartRig(t, r, func() {
 		publishTurnAnswer(t, r, child, targetPlatform, 1, "the fleet audit")
@@ -2801,7 +2801,7 @@ func TestAHealedFailedChildsTurnAnswersReachTheWake(t *testing.T) {
 			r, spawn := startRigWithSpawner(t)
 			conv := "discord:g1/t-heal-wake-failed"
 			_, _, child := delegated(t, r, spawn, conv, "")
-			waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+			waitParentTerminalRelayed(t, r, "delegated to platform")
 			r2, spawn2 := restartRig(t, r, func() {
 				if turns {
 					publishTurnAnswer(t, r, child, targetPlatform, 1, "the fleet audit")
@@ -2931,7 +2931,7 @@ func TestAChildEndingWithCardsPendingWakesWithPendingNote(t *testing.T) {
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/t-wake-cards-pending"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 
 	// Complete the child with an ack and a cards mark.
 	markPart, err := chatmsg.MarkPart(chatmsg.Mark{Ask: "diagnose"})
@@ -2988,7 +2988,7 @@ func TestAHealWithCardsPendingWakesWithPendingNote(t *testing.T) {
 	r, spawn := startRigWithSpawner(t)
 	conv := "discord:g1/t-heal-cards-pending"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	cexec := r.execFor(t, child, targetPlatform)
 
 	markPart, err := chatmsg.MarkPart(chatmsg.Mark{Ask: "diagnose"})
@@ -3098,7 +3098,7 @@ func TestAHealedHandoffWithoutTheMarkWakesSayingTheCardIsRunning(t *testing.T) {
 	r, spawn := startRigWithSpawner(t)
 	conv := "slack:C1/t-heal-handoff-nomark"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	cexec := r.execFor(t, child, targetPlatform)
 	r2, spawn2 := restartRig(t, r, func() {
 		handOff(t, cexec)
@@ -3136,7 +3136,7 @@ func TestAHandoffAckedBeforeARestartIsReadOffTheReplay(t *testing.T) {
 	r, spawn := startRigWithSpawner(t)
 	conv := "slack:C1/t-replay-handoff"
 	_, _, child := delegated(t, r, spawn, conv, "")
-	waitFor(t, "parent terminal relayed", postedContaining(r, "delegated to platform"))
+	waitParentTerminalRelayed(t, r, "delegated to platform")
 	cexec := r.execFor(t, child, targetPlatform)
 	r2, spawn2 := restartRig(t, r, func() {
 		handOff(t, cexec)
@@ -3662,13 +3662,20 @@ func TestTheWakesAnswerIsTaggedWithTheChainRoot(t *testing.T) {
 	}
 }
 
-// TestEveryWakeGuideLeadsWithTheAskedFormat: whoever reads the wake's reply,
-// its guide opens by telling the model to start with the opening or line form
-// the person's question fixed, copied from what came back, and to quote the
-// report where that form does (#8908). The inject door's guide no longer says
-// the result went unseen: its transcript carries the posted result.
+// TestEveryWakeGuideLeadsWithTheAskedFormat: where the wake's reply is read
+// as the answer (the inject and A2A doors, a heal-found result), its guide
+// opens by telling the model to start with the opening or line form the
+// question fixed, filled in from what came back, and to quote the report where
+// that form does (#8908). The chat guide doesn't: the child's result is
+// already the first post there, and repeating its lines would re-say it. The
+// inject door's guide no longer says the result went unseen.
 func TestEveryWakeGuideLeadsWithTheAskedFormat(t *testing.T) {
-	for _, a := range []wakeAudience{wakeInChat, wakeSawResult, wakeUnseen} {
+	for _, may := range []bool{false, true} {
+		if g := wakeReplyGuideFor(wakeInChat, may); strings.Contains(g, wakeFormatFirst) {
+			t.Errorf("chat guide %q carries the format-first sentence", g)
+		}
+	}
+	for _, a := range []wakeAudience{wakeSawResult, wakeUnseen} {
 		for _, may := range []bool{false, true} {
 			g := wakeReplyGuideFor(a, may)
 			if !strings.HasPrefix(g, wakeFormatFirst) || !strings.Contains(wakeFormatFirst, "start your reply with exactly that") ||
@@ -3699,7 +3706,9 @@ func TestOnlyABareHandOffLineIsHeldBack(t *testing.T) {
 		{ID: "lineless-kid", Role: taskRoleChild, Lineless: true},
 		{ID: "no-child"},
 		{ID: "profile", Tier: "read", Children: []string{"kid"}},
-	}}
+		{ID: "failed-line-turn", Children: []string{"failed-line-kid"}},
+		{ID: "failed-line-kid", Role: taskRoleChild},
+	}, ActiveTask: &ActiveTask{TaskID: "failed-line-kid"}}
 	for _, tc := range []struct {
 		task, result string
 		want         bool
@@ -3713,6 +3722,8 @@ func TestOnlyABareHandOffLineIsHeldBack(t *testing.T) {
 		{"no-child", "delegated to platform", false},
 		{"profile", "delegated to platform", false},
 		{"missing", "delegated to platform", false},
+		// The child's placeholder post failed: active with no line id.
+		{"failed-line-turn", "delegated to platform", false},
 	} {
 		if got := rec.handOffOnly(tc.task, tc.result); got != tc.want {
 			t.Errorf("handOffOnly(%q, %q) = %v, want %v", tc.task, tc.result, got, tc.want)

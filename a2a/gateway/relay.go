@@ -1491,7 +1491,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 				// child or the wake; posted, the line led the room's reply
 				// ahead of an answer whose opening the person had fixed
 				// (#8908).
-				g.log.Info("hand-off line not posted: the turn delegated", "taskId", taskID, "children", len(ref.Children))
+				g.log.Info("hand-off line not posted: the turn delegated", "taskId", taskID)
 			} else if doneLine != "" && (toCards || (rs.turnsStarted == 0 && rs.steersSent == 0 && g.answersWholeOnLine(rec.Key, answer))) && result != completedNonTextResult {
 				// The task's live message becomes the acknowledgement, or
 				// the whole answer where the backend takes one that fits

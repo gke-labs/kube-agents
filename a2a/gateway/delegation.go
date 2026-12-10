@@ -1194,15 +1194,18 @@ const (
 // used to loop to the depth bound with nothing answered (#2819). A wake that
 // may not (at the bound, or with a card report still to come) is told so.
 //
-// Every guide starts with wakeFormatFirst: when the person's question fixes
-// how the answer starts or the form of its lines, the reply opens with
-// exactly that. A reply that opened with its own sentence and gave the asked
-// lines later broke the asked format even when the child's result honoured
-// it (#8908); where the asked form quotes the report, quoting it outranks
-// "without repeating it".
+// The guides for a reader who reads the wake's reply as the answer (the
+// inject and A2A doors, a heal-found result) start with wakeFormatFirst: when
+// the question fixed how the answer starts or the form of its lines, the reply
+// opens with exactly that. A reply that opened with its own sentence and gave
+// the asked lines later broke the asked format even when the child's result
+// honoured it (#8908); where the asked form quotes the report, quoting it
+// comes first. The chat guide doesn't: there the child's whole result is
+// already the first thing posted, and a wake that re-posted its asked-for
+// lines would repeat what the room just read.
 const (
-	wakeFormatFirst    = "If their question said how the answer must start, or gave a form for its lines, start your reply with exactly that, copied from what came back, even where that repeats it; where that form quotes the report, quote it. "
-	wakeReplyGuideChat = wakeFormatFirst + "The user has already seen what came back above. Reply in a few sentences with what it means for their question, without repeating it. If it failed, or says more is still running or will follow later, say so plainly."
+	wakeFormatFirst    = "If the question you were asked said how the answer must start, or gave a form for its lines, start your reply with exactly that, filled in from what came back; where that form quotes the report, quote it. "
+	wakeReplyGuideChat = "The user has already seen what came back above. Reply in a few sentences with what it means for their question, without repeating it. If it failed, or says more is still running or will follow later, say so plainly."
 	wakeReplyGuideSeen = wakeFormatFirst + "The person asking has seen what came back above and reads your reply as the answer to their question. Give them the complete answer from it, in the format their question asked for if it gave one. If it failed, or says more is still running or will follow later, say so plainly."
 	wakeReplyGuideDoor = wakeFormatFirst + "The person asking hasn't seen what came back above; they see only your reply. Give them the complete answer to their question from it, in the format their question asked for if it gave one. If it failed, or says more is still running or will follow later, say so plainly."
 	wakeNoDelegate     = " You can't delegate on this turn."
