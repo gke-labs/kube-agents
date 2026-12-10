@@ -88,8 +88,9 @@ Amended 12/09 (#8868): a triage card finishes once its report is in, in minutes,
 longer ends when its card does. It holds its namespace until the namespace's rows clear, for at
 most a day (`EPISODE_MAX_AGE_SECONDS`). An object that joins while the card is open is still a
 comment on it. One that joins after the card finished is a `controller-stall-update` inject on the
-alert's own session: one line in the alert's thread and on its card, with no ledger row, no quota
-and no agent turn. Past the day, the next object raises a fresh alert naming everything still
+alert's own session: one line in the alert's chat thread, with no quota and no agent turn. It is
+never a comment on the finished card, so no text of it reaches a triage agent; with no thread to
+say it in, the object is an unnotified ledger row and nothing else. Past the day, the next object raises a fresh alert naming everything still
 stalled, as a stall that clears and comes back does. Before alerting, the daemon folds a stall into
 its workload's open event incident (`incidentWorkloadDedupSeconds`, the event fold's window): an
 object whose Pods' controller, or which itself, has an admitted event row inside the window is said

@@ -736,7 +736,7 @@ INJECTED_STATUS = "injected"
 FOLDED_STATUS = "folded"
 FOLDED_KEY = "folded"
 # The note an open episode sends for an object that joined it (#8868): one line
-# in the alert's thread and on its card, never a second alert; and the answer
+# in the alert's chat thread (never its card), never a second alert; and the answer
 # for one that landed.
 UPDATE_KIND = "controller-stall-update"
 UPDATED_STATUS = "updated"

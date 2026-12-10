@@ -9144,7 +9144,7 @@ class TestStallInject(unittest.TestCase):
     @patch.object(session_kv_server, "_comment_alert_card", return_value=True)
     @patch.object(session_kv_server, "_lookup_session_routing", return_value=("slack", "C1", "1234.5"))
     @patch.object(session_kv_server, "trigger_agent_troubleshooter")
-    def test_an_update_is_one_line_in_the_thread_with_no_row_quota_or_turn(self, trigger, routing, comment, send):
+    def test_an_update_is_one_line_in_the_thread_with_no_row_quota_turn_or_card(self, trigger, routing, comment, send):
         before = len(self._rows())
         self.assertEqual(self._update().json()["status"], session_kv_server.STALL_UPDATED_STATUS)
         trigger.assert_not_called()
@@ -9153,14 +9153,21 @@ class TestStallInject(unittest.TestCase):
         self.assertEqual(call.args[2:4], ("C1", "1234.5"), "a reply in the alert's own thread")
         self.assertIn("Deployment/cart-api", call.args[1])
         self.assertIn("`checkout`", call.args[1])
-        comment.assert_called_once()
+        comment.assert_not_called()  # the card is what a triage agent reads; no text of this reaches a model
 
-    @patch.object(session_kv_server, "_comment_alert_card", return_value=True)
+    @patch.object(session_kv_server, "_send_to_chat")
+    @patch.object(session_kv_server, "_comment_alert_card")
     @patch.object(session_kv_server, "_lookup_session_routing", return_value=("", "", ""))
-    def test_an_update_with_no_thread_goes_on_the_card_or_is_unrouted(self, routing, comment):
+    @patch.object(session_kv_server, "trigger_agent_troubleshooter")
+    def test_an_update_with_no_thread_is_a_ledger_row_only(self, trigger, routing, comment, send):
+        before = len(self._rows())
         self.assertEqual(self._update().json()["status"], session_kv_server.STALL_UPDATED_STATUS)
-        comment.return_value = False
-        self.assertEqual(self._update().json()["status"], "unrouted")
+        comment.assert_not_called()
+        send.assert_not_called()
+        trigger.assert_not_called()
+        rows = self._rows()
+        self.assertEqual(len(rows), before + 1)
+        self.assertEqual(rows[-1][8], 0, "unnotified: it neither anchors nor spends a budget")
 
     def test_an_update_naming_nothing_is_refused(self):
         self.assertEqual(self._update(objects=[]).status_code, 400)

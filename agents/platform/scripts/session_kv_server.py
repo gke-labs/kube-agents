@@ -1226,8 +1226,9 @@ INJECT_KIND_DRIFT = "gitops-drift"
 INJECT_KIND_STALL = "controller-stall"
 # A stall producer's note on an open episode (#8868): an object that stopped
 # making progress in a namespace whose alert is already out, or one whose
-# workload's event incident is open. One line in the alert's thread and on its
-# card; no ledger row, no quota, no agent turn.
+# workload's event incident is open. One line in the alert's chat thread, and
+# nowhere a model reads: never the card, so no text of it reaches a triage
+# agent. With no thread, a ledger row alone. No quota, no agent turn.
 INJECT_KIND_STALL_UPDATE = "controller-stall-update"
 # What `_inject_stall` answers for a record whose every object folded into its
 # workload's open event incident, and what the update answers; stall_watch.py
@@ -8376,17 +8377,17 @@ def _stall_update_text(namespace: str, names: list[str]) -> str:
 
 
 def _post_stall_update(session_id: str, namespace: str, names: list[str], routing: tuple[str, str, str] | None = None) -> None:
-    """One line in the alert's thread and on its card, in the background.
+    """One line in the alert's chat thread, in the background; nothing else.
 
     A reply, never an edit of the alert, for the reason `_inject_followup`
-    gives: the triage holds the alert's update key. `routing` is the session's
-    when the caller has read it already.
+    gives: the triage holds the alert's update key. Never a card comment: the
+    card is what a triage agent reads, and this line is for people (#8868).
+    `routing` is the session's when the caller has read it already.
     """
     text = _stall_update_text(namespace, names)
     platform, chat_id, thread_id = routing if routing is not None else _lookup_session_routing(session_id)
     if platform and thread_id and _send_to_chat(platform, text, chat_id, thread_id) is None:
         logger.error(f"Stall update for session {session_id} did not reach {platform} thread {thread_id}")
-    _comment_alert_card(session_id, text)
 
 
 def _inject_stall_update(
@@ -8398,11 +8399,11 @@ def _inject_stall_update(
 
     The stall watch sends one on an open episode's session when another object
     in the namespace stops making progress: the namespace's alert is out, so
-    the object is a line in its thread and on its card, not a second alert.
-    No ledger row, no quota, no agent turn. With a thread the line goes there
-    in the background, as a follow-up's does; with none, the card is the only
-    delivery and is written before the answer, and a session with neither is
-    `unrouted`.
+    the object is a line in its thread, not a second alert. No quota, no agent
+    turn, and no text where a model reads it (never the card). With a thread
+    the line goes there in the background, as a follow-up's does; with none (an
+    install with no chat surface), the object is recorded as an unnotified
+    ledger row and nothing else, so the watch is answered and stops retrying.
     """
     typed = _stall_raw_name(payload.get("namespace")) and _stall_raw_name(payload.get("cluster"))
     namespace = _stall_field(payload, "namespace")
@@ -8416,9 +8417,20 @@ def _inject_stall_update(
     if routing[0] and routing[2]:
         background_tasks.add_task(_post_stall_update, session_id, namespace, names, routing)
         return {"status": STALL_UPDATED_STATUS}
-    if _comment_alert_card(session_id, _stall_update_text(namespace, names)):
-        return {"status": STALL_UPDATED_STATUS}
-    return {"status": "unrouted"}
+    record_intercepted_event(
+        cluster=_stall_field(payload, "cluster"),
+        namespace=namespace,
+        workload=_stall_names_text(names),
+        object_uid=session_id,
+        object_kind=STALL_LEDGER_OBJECT_KIND,
+        reason=STALL_LEDGER_REASON,
+        message=f"also stopped making progress: {_stall_names_text(names)}; no chat thread to say it in",
+        severity=STALL_SEVERITY_LABEL,
+        occurrences=len(names),
+        notified=False,
+        session_id=session_id,
+    )
+    return {"status": STALL_UPDATED_STATUS}
 
 
 @app.post("/sessions/{session_id}/inject", dependencies=[Depends(verify_api_key)])
