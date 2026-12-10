@@ -32,9 +32,10 @@ import (
 // the person asked for, and the limit is the one number the count supports.
 // The count includes requests waiting as well as running ones, so the line
 // says the agent "has" that many, not that it is working on them. No place
-// in a line and no promise of which slot: admission isn't first in, first
-// out, so "when there's room", as the busy notice says it.
-const profileFullNoticeText = "⏳ **queued** — the %s agent already has as many requests as it takes at once (%d); this one starts when there's room"
+// in a line and no promise of a start: admission isn't first in, first out,
+// and a line still queued at the first-event grace is closed there as
+// "didn't start" (closeWaitingLine), which a promise would contradict.
+const profileFullNoticeText = "⏳ **queued** — the %s agent already has as many requests as it takes at once (%d)"
 
 // profileFullNotice renders the notice for profile at its limit.
 func profileFullNotice(profile string, limit int) string {

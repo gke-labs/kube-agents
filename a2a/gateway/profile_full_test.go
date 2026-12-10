@@ -77,7 +77,7 @@ func TestAProfileAtItsLimitSaysSoOnTheNewTasksLine(t *testing.T) {
 		t.Fatalf("edits = %q, want the at-limit notice", got)
 	}
 	if !strings.Contains(got[0], "the cluster agent already has as many requests as it takes at once (1)") ||
-		!strings.Contains(got[0], "when there's room") || strings.Contains(got[0], "task-") {
+		strings.Contains(got[0], "starts") || strings.Contains(got[0], "task-") {
 		t.Fatalf("notice = %q, want plain words naming the agent and no id", got[0])
 	}
 	rec, _ := r.g.reg.Get(ctx, "console:full/new")

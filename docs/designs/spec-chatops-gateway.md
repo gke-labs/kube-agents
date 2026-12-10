@@ -400,7 +400,7 @@ unchanged, and nothing is published.
 
 **The at-limit notice.** A task addressed to an AgentProfile that is already running as many
 tasks of its kind as the profile takes at once (`spec.concurrency`, carried on the profile's
-card as `concurrency`) has its line edited, at submit, to "⏳ **queued** — the cluster agent already has as many requests as it takes at once (2); this one starts when there's room" (#8830). The limit is per kind, top-level tasks and delegated children each, across
+card as `concurrency`) has its line edited, at submit, to "⏳ **queued** — the cluster agent already has as many requests as it takes at once (2)" (#8830). The limit is per kind, top-level tasks and delegated children each, across
 tiers: each (tier, kind) has its own durable whose `MaxAckPending` is the concurrency, and the
 dispatcher's reserve counts the profile's holdings of one kind against it. Past that many,
 JetStream holds the submission on its durable, or the reserve holds it, and a submission
