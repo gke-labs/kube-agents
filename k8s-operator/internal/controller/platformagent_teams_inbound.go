@@ -22,17 +22,20 @@ import (
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
-// The Microsoft Teams inbound receiver (#1034): the one component of an
-// install that accepts connections from the internet. Bot Framework
-// delivers each Teams message by an HTTPS request to the address registered
-// for the bot, so without a listener a message typed in Teams never reaches
-// the agent. The receiver (a2a/teamsinbound) verifies Microsoft's signed
-// token on each request, pins the tenant, and hands the activity to the
-// credential broker's Teams queue, which the install's Teams consumer
-// already reads. It holds no credential of the install's own, runs in a
-// pod of its own, and reaches the broker on one route under a role of its
+// The Microsoft Teams inbound receiver (#1034): under https delivery, the
+// one component of an install that accepts connections from the internet.
+// Bot Framework delivers each Teams message by an HTTPS request to the
+// address registered for the bot, so without a listener a message typed in
+// Teams never reaches the agent. The receiver (a2a/teamsinbound) verifies
+// Microsoft's signed token on each request, pins the tenant, and hands the
+// activity to the credential broker's Teams queue, which the install's Teams
+// consumer already reads. It holds no credential of the install's own, runs
+// in a pod of its own, and reaches the broker on two routes, both by POST
+// (the queue's intake and the socket-mode connect call), under a role of its
 // own (CALLER_ROLE_TEAMS_INBOUND). The admin exposes its Service with their
-// own Ingress and TLS certificate; the operator renders no Ingress.
+// own Ingress and TLS certificate; the operator renders no Ingress. Under
+// socket delivery nothing connects to the receiver from outside: it opens
+// its connections to Microsoft itself, and the operator renders no Service.
 const (
 	a2aTeamsInboundImageName   = "a2a-teams-inbound"
 	a2aTeamsInboundImageEnvVar = "A2A_TEAMS_INBOUND_IMAGE"
@@ -72,6 +75,11 @@ const (
 	teamsInboundEnvRelayURL     = "TEAMS_INBOUND_RELAY_URL"
 	teamsInboundEnvTokenPath    = "TEAMS_INBOUND_TOKEN_PATH" // #nosec G101 -- an environment variable name, not a credential
 	teamsInboundListenAnyHost   = ""
+	// teamsInboundEnvDelivery is set in socket mode alone
+	// (spec.integration.teams.inbound.delivery). The receiver reads an
+	// absent variable as https, so a receiver from before the field keeps
+	// the pod template it has and an upgrade does not roll it.
+	teamsInboundEnvDelivery = "TEAMS_INBOUND_DELIVERY"
 
 	// The projected ServiceAccount token the receiver presents to the
 	// broker, under an audience of its own.
@@ -109,6 +117,9 @@ const (
 	// is removed last, once no receiver pod is left, so a terminating pod
 	// is never unfenced.
 	teamsInboundFenceIndex = 3
+	// teamsInboundServiceIndex is the Service's place in the same list: in
+	// socket mode it is removed alone, while the receiver runs.
+	teamsInboundServiceIndex = 1
 )
 
 // teamsInboundTenantPattern is the shape of a tenant id, a GUID: the CRD
@@ -131,6 +142,33 @@ func teamsInboundEnabled(agent *agentv1alpha1.PlatformAgent) bool {
 	}
 	teams := agent.Spec.Integration.Teams
 	return teams.Inbound != nil && teams.Inbound.Enabled != nil && *teams.Inbound.Enabled && teamsInboundTenantPattern.MatchString(strings.TrimSpace(teams.TenantId))
+}
+
+// teamsInboundSocketDelivery reports whether the receiver takes activities
+// over connections it opens to Microsoft (delivery "socket"). Any other
+// value, an absent one included, is https: the receiver listens on the
+// public port.
+func teamsInboundSocketDelivery(agent *agentv1alpha1.PlatformAgent) bool {
+	return teamsInboundEnabled(agent) && agent.Spec.Integration.Teams.Inbound.Delivery == agentv1alpha1.TeamsInboundDeliverySocket
+}
+
+// teamsInboundDeliveryEnv names the delivery method to the receiver in
+// socket mode and is empty otherwise (teamsInboundEnvDelivery).
+func teamsInboundDeliveryEnv(agent *agentv1alpha1.PlatformAgent) []corev1.EnvVar {
+	if !teamsInboundSocketDelivery(agent) {
+		return nil
+	}
+	return []corev1.EnvVar{{Name: teamsInboundEnvDelivery, Value: agentv1alpha1.TeamsInboundDeliverySocket}}
+}
+
+// teamsInboundPublicIngress admits any source to the public port, since the
+// Ingress controller or load balancer that fronts it is the admin's. Empty
+// in socket mode: nothing connects to the receiver then.
+func teamsInboundPublicIngress(agent *agentv1alpha1.PlatformAgent) []networkingv1.NetworkPolicyIngressRule {
+	if teamsInboundSocketDelivery(agent) {
+		return nil
+	}
+	return []networkingv1.NetworkPolicyIngressRule{{Ports: []networkingv1.NetworkPolicyPort{tcpPort(teamsInboundPort)}}}
 }
 
 func a2aTeamsInboundImage() string {
@@ -250,7 +288,7 @@ func buildA2ATeamsInboundDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.
 							{Name: teamsInboundEnvTenantID, Value: teams.TenantId},
 							{Name: teamsInboundEnvRelayURL, Value: credentialProxyBaseURL(agent)},
 							{Name: teamsInboundEnvTokenPath, Value: path.Join(teamsInboundTokenDir, teamsInboundTokenKey)},
-						}, append(proxyEnv(agent), outboundCAGoEnv(agent)...)...),
+						}, append(teamsInboundDeliveryEnv(agent), append(proxyEnv(agent), outboundCAGoEnv(agent)...)...)...),
 						Ports: []corev1.ContainerPort{
 							{Name: teamsInboundPortName, ContainerPort: teamsInboundPort},
 							{Name: teamsInboundStatusPortName, ContainerPort: teamsInboundStatusPort},
@@ -311,7 +349,8 @@ func buildTeamsInboundService(agent *agentv1alpha1.PlatformAgent) *corev1.Servic
 // buildTeamsInboundNetworkPolicy fences the receiver both ways. Ingress: the
 // public port from anywhere, since the Ingress controller or load balancer
 // that fronts it is the cluster owner's and has no label this policy can
-// name; and the status port from the collector's namespace. Egress: the
+// name, and not at all in socket mode (teamsInboundPublicIngress); and the
+// status port from the collector's namespace. Egress: the
 // cluster's DNS, the broker's port, 443 to the internet less every
 // private range, for Microsoft's key endpoint, and the outbound proxy where
 // spec.proxy.egress names one. Nothing else: not the bus, not the gateway,
@@ -327,15 +366,12 @@ func buildTeamsInboundNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsClust
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{MatchLabels: teamsInboundPodSelector(agent)},
 			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
-			Ingress: []networkingv1.NetworkPolicyIngressRule{
-				{Ports: []networkingv1.NetworkPolicyPort{tcpPort(teamsInboundPort)}},
-				{
-					From: []networkingv1.NetworkPolicyPeer{{
-						NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{labelMetadataName: gmpNamespace}},
-					}},
-					Ports: []networkingv1.NetworkPolicyPort{tcpPort(teamsInboundStatusPort)},
-				},
-			},
+			Ingress: append(teamsInboundPublicIngress(agent), networkingv1.NetworkPolicyIngressRule{
+				From: []networkingv1.NetworkPolicyPeer{{
+					NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{labelMetadataName: gmpNamespace}},
+				}},
+				Ports: []networkingv1.NetworkPolicyPort{tcpPort(teamsInboundStatusPort)},
+			}),
 			// The proxy's rules last (spec.proxy.egress), as in the gateway's
 			// egress policy.
 			Egress: append([]networkingv1.NetworkPolicyEgressRule{
@@ -373,11 +409,18 @@ func (r *PlatformAgentReconciler) reconcileTeamsInbound(ctx context.Context, age
 	if err := r.stampSecretEnvHash(ctx, agent, dep, &dep.Spec.Template); err != nil {
 		return err
 	}
-	for _, obj := range []client.Object{
-		buildTeamsInboundServiceAccount(agent),
-		dep,
-		buildTeamsInboundService(agent),
-	} {
+	objs := []client.Object{buildTeamsInboundServiceAccount(agent), dep}
+	if teamsInboundSocketDelivery(agent) {
+		// Socket mode publishes no address: a Service left from https
+		// delivery goes, by the rule removeTeamsInbound deletes under.
+		svc := r.teamsInboundObjects(agent)[teamsInboundServiceIndex]
+		if err := r.deleteA2AObjectIfOwned(ctx, agent, svc.obj, svc.reader, nil); err != nil {
+			return fmt.Errorf("failed to remove the Teams inbound receiver's %T: %w", svc.obj, err)
+		}
+	} else {
+		objs = append(objs, buildTeamsInboundService(agent))
+	}
+	for _, obj := range objs {
 		if err := ctrl.SetControllerReference(agent, obj, r.Scheme); err != nil {
 			return err
 		}
