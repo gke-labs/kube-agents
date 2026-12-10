@@ -1063,6 +1063,14 @@ class TestGluedKeyOtherTokens(unittest.TestCase):
                     self.assertNotIn(self.VALUE, out)
                     self.assertTrue(out.startswith("Authorization: Bearer [REDACTED_SECRET]"), out)
 
+    def test_a_gap_of_only_joiners_stays_as_before(self):
+        # Only `-` and `_` between the token and the key stay. (A `github_pat_`
+        # body takes a lone `_`; `ghp_<body>_token=v` covers that joiner.)
+        for gap in ("-", "-_"):
+            with self.subTest(gap=gap):
+                out = AuditRedactor.redact("github_pat_11" + "B" * 22 + gap + "token=" + self.VALUE)
+                self.assertEqual(out, "[REDACTED_SECRET]" + gap + "token=[REDACTED_SECRET]")
+
     def test_a_hyphenated_key_glued_to_a_token_keeps_its_value_masked(self):
         # The key's tail alphabet holds `-`, so `api-key` is read whole.
         out = AuditRedactor.redact("ghp_" + "A" * 36 + "api-key=" + self.VALUE)

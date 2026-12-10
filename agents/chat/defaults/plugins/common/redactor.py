@@ -312,8 +312,9 @@ class AuditRedactor:
     # key first. Not covered: a key glued to a JWT's last segment, whose mask
     # takes the key, and one glued to a bearer or basic value with no listed
     # token in it (`Bearer <value>token: v`), whose mask takes the key with the
-    # value; in both the value after the sign stays. Fixed-length keys end
-    # before a key can glue on.
+    # value; in both the value after the sign stays. Nor is an AWS access key
+    # id with a key glued on (`AKIA<16>token=v`): its pattern's `\b` refuses
+    # the match, so the id stays and only the value is masked.
     GLUED_TOKEN_PATTERNS = (
         GCP_OAUTH_TOKEN_PATTERN,
         GITHUB_TOKEN_PATTERN,
@@ -1176,9 +1177,10 @@ class AuditRedactor:
                 if name is not None:
                     # Masked up to the key's name. Text between the token's end
                     # and the name (`ghp_<body>-<more>_token=v`) goes with the
-                    # mask: left, inside a bearer value it stayed, since the
-                    # bearer rule then finds only the mask to take. A bare
-                    # joiner (`ghp_<body>_token=v`) stays, as before.
+                    # mask: left, inside a bearer value it stayed, since
+                    # BEARER_INTO_GLUED_HEAD_PATTERN takes the value only up to
+                    # the mask. A gap of only `_` and `-` (`ghp_<body>_token=v`)
+                    # stays, as before.
                     kept_from = name.start()
                     if kept_from > found.end() and not line[found.end():kept_from].strip("_-"):
                         kept_from = found.end()
