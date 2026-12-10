@@ -376,7 +376,8 @@ own line edited to "⏳ **waiting** — the cluster agent hasn't started on this
 other requests sent through me are waiting for it too" when there are others. The scan runs
 every minute, so the notice lands 30 to 90 seconds in. It claims no cause: busy workers, a
 dispatcher queue, a cold pod and a dispatcher that is down all look the same from the gateway,
-which sees only an empty stream. The line leaves out the "(delegated to …)" note the relay
+which sees only an empty stream. A child whose line already shows the dispatcher's hold notice
+(which does say why) keeps it and gets no waiting notice. The line leaves out the "(delegated to …)" note the relay
 renders, since it names the profile already; the relay's first render past submitted puts it
 back. N is this gateway's other children for the same profile and tier, single or fan-out,
 not cancelled or ended, inside their own grace (`A2A_FIRST_EVENT_GRACE`, or the fan-out
@@ -711,7 +712,8 @@ heal during a fan-out looks at each child still running as it looks at a single 
 on the stream or nothing past its grace, so the last one it finds wakes the session. A child's grace
 is `A2A_FIRST_EVENT_GRACE`, except for a profile child not stopped: a batch wider than its
 profile's concurrency leaves children queued at the dispatcher, which publishes nothing for a
-queued submission (it holds it back until a slot frees) and ends one itself, with a
+queued submission but its hold notice, which the heal reads past as no event (payload spec 22),
+and ends one itself, with a
 `queue-timeout` terminal the heal reads, once it has waited past the profile's queue timeout. So a
 profile child's grace is the dispatcher's default queue timeout, an hour, then
 `A2A_FIRST_EVENT_GRACE` for the pod to start after it is admitted (`batchChildQueueAllowance`):

@@ -207,8 +207,9 @@ const relayStopDrainTimeout = 15 * time.Second
 // is cache: a gateway restart loses it, and the terminal path falls back to
 // a stream replay to recover the result — the stream is the record.
 type relayState struct {
-	// holdNoticeShown is the dispatcher's hold notice already posted for
-	// the task (#4362), so a repeat after its restart isn't posted again.
+	// holdNoticeShown is the dispatcher's hold notice already shown for
+	// the task (#4362), so a repeat (the dispatcher restarting, or holding
+	// the task again later) isn't shown again.
 	holdNoticeShown bool
 	state           lib.TaskState
 	progress        string
@@ -1079,8 +1080,9 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 // relayState.busyShown then keeps the relay's own submitted render from
 // replacing, and a post only for a turn with no line to edit. The task's
 // start replaces it as it replaces the placeholder. It is shown once per
-// task for this gateway process: a dispatcher that restarts mid-hold may
-// send it again, and the room has already been told. The mark is in memory,
+// task for this gateway process: a dispatcher that restarts mid-hold, or
+// holds the task again later, may send it again, and the room has already
+// been told. The mark is in memory,
 // so a repeat after a gateway restart is shown once more. One that trails
 // the task's start is stale and isn't shown. A door conversation doesn't get
 // it, for the reasons busyNoticeBackend gives: its caller reads a line edit

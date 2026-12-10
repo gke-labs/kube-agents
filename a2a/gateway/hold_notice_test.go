@@ -128,7 +128,8 @@ func TestTheHoldNoticeGoesOnTheStatusLine(t *testing.T) {
 }
 
 // The dispatcher's hold notice is shown to the room once: a second copy of
-// it (a dispatcher that restarted mid-hold) isn't posted again (#4362).
+// it (a dispatcher that restarted mid-hold, or held the task again) isn't
+// posted again (#4362).
 func TestTheDispatchersHoldNoticeIsPostedOnce(t *testing.T) {
 	t.Parallel()
 	r := startCutoffRig(t, time.Now().Add(-time.Minute))
