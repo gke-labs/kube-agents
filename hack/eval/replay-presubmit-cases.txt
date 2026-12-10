@@ -5,8 +5,8 @@
 #
 # hack/ci-env.sh reads this file from the pull request's base commit
 # (PULL_BASE_SHA), never from the pull request's checkout, so a pull request
-# cannot add itself: an edit here takes effect on the pull requests opened or
-# rebased after it merges. With no case listed, nothing is replayed and the
+# cannot add itself: an edit here takes effect on every presubmit run
+# triggered after it merges. With no case listed, nothing is replayed and the
 # proxy stays in shadow mode.
 #
 # One case id per line (a task's directory under bench/tasks/); `#` starts a

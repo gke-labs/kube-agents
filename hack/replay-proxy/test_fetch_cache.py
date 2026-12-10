@@ -741,6 +741,15 @@ class CasesFilterTest(FetchTest):
         self.assertEqual((summary["cases"], summary["case_builds"], summary["other_case_records"]), (["probe-a"], 0, 1))
         self.assertFalse(FC.answers_arrived(self.dest))
 
+    def test_a_run_case_that_is_not_a_string_matches_nothing(self):
+        self.objects(VERSION, f"answers/{fp(1)}.json", f"answers/{fp(2)}.json")
+        odd = [{"case": ["probe-a"], "rep": 1, "outcome": "pass"}, {"case": {"probe-a": 1}, "rep": 1, "outcome": "pass"},
+               {"case": None, "rep": 1, "outcome": "pass"}]
+        self.record("100", 1, {VERSION: [f"answers/{fp(1)}.json"]}, runs=odd)
+        self.record("101", 1, {VERSION: [f"answers/{fp(2)}.json"]}, runs=odd + _runs("probe-a"))
+        result = self.fetcher(cases=["probe-a"]).fetch(self.dest)
+        self.assertEqual((result.case_builds, result.downloaded), (["101"], 1))
+
     def test_the_summary_names_the_cases_and_the_builds_kept(self):
         self.objects(VERSION, f"answers/{fp(1)}.json")
         self.record("100", 1, {VERSION: [f"answers/{fp(1)}.json"]}, runs=_runs("probe-b"))

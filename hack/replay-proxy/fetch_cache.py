@@ -737,7 +737,9 @@ class Fetcher:
             runs = record.get(P.RECORD_RUNS) if isinstance(record, dict) else None
             if not isinstance(runs, list):
                 continue
-            if any(isinstance(r, dict) and r.get(P.RUN_CASE) in self.cases for r in runs):  # type: ignore[operator]
+            # A case that is not a string (a list, a dict) matches nothing; `in` would raise on it.
+            if any(isinstance(r, dict) and isinstance(r.get(P.RUN_CASE), str)
+                   and r.get(P.RUN_CASE) in self.cases for r in runs):  # type: ignore[operator]
                 out.add(RECORD_KEY_RE.match(key).group(1))  # type: ignore[union-attr]
         return out
 

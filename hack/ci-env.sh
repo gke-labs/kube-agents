@@ -461,6 +461,8 @@ readonly REPLAY_PROXY_BASE_REMOTE="origin"
 # mode. Unlike the replay lane, a cache it cannot fetch or seed never fails the
 # run: every request then goes live (prepare_replay_presubmit_cache).
 readonly REPLAY_PRESUBMIT_DEFAULT="false"
+# A Tide batch belongs to no one pull request: the switch changes nothing on it.
+readonly REPLAY_PRESUBMIT_BATCH_JOB_TYPE="batch"
 readonly REPLAY_PRESUBMIT_CASES_FILE="hack/eval/replay-presubmit-cases.txt"
 # Every listed case must be one the presubmit runs, in the base's roster.
 readonly REPLAY_PRESUBMIT_ROSTER_FILE="hack/eval/presubmit-cases.txt"
@@ -1097,8 +1099,12 @@ _replay_cache_bucket() {
 # sets it asked for replay by name. It replays only on a pull request's run,
 # with the proxy and scripts built from PULL_BASE_SHA, never beside the lane,
 # never recording, and only with the eval run tags REPLAY_SERVE_CASES matches.
+# A batch run is the exception: it belongs to no one pull request, so the
+# switch changes nothing there and resolve_replay_shadow leaves it without a
+# proxy, as it does with the switch off.
 _resolve_replay_presubmit() {
   local ref
+  [ "${JOB_TYPE:-}" != "${REPLAY_PRESUBMIT_BATCH_JOB_TYPE}" ] || return 0
   if [ "${EVAL_REPLAY_LANE:-false}" = "true" ]; then
     echo "ERROR: EVAL_REPLAY_PRESUBMIT=true with EVAL_REPLAY_LANE=true: the lane replays on main and gates nothing, a presubmit replays on its pull request's base; set one." >&2
     return 1
@@ -1800,6 +1806,25 @@ _replay_lane_check_ancestor_anchor() {
   return 0
 }
 
+# _replay_seed_once <collect_shadow.py> <keep dir> <seed dir>: one
+# collect_shadow.py --seed-once pass over every live proxy pod, in replay mode.
+# Returns its status; the caller decides whether a failure fails the run (the
+# lane) or only warns (a presubmit).
+_replay_seed_once() {
+  local script="$1" keep_dir="$2" seed_dir="$3"
+  local namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}"
+  local args=(
+    --namespace "${namespace}" --selector "${REPLAY_SHADOW_POD_SELECTOR}" --container "${REPLAY_SHADOW_CONTAINER}"
+    --bucket "${REPLAY_SHADOW_BUCKET}" --kind "${REPLAY_SHADOW_KIND}" --build "${REPLAY_SHADOW_BUILD}"
+    --mode "${REPLAY_MODE_REPLAY}" --keep-dir "${keep_dir}" --cache-subdir "${REPLAY_CACHE_SUBDIR}"
+    --seed-dir "${seed_dir}" --seed-once
+  )
+  if [ -n "${AGENT_CLUSTER_CONTEXT:-}" ]; then
+    args+=(--context "${AGENT_CLUSTER_CONTEXT}")
+  fi
+  python3 "${script}" "${args[@]}" < /dev/null
+}
+
 # Seeds every live proxy pod with what prepare_replay_lane_cache fetched
 # (collect_shadow.py --seed-once; a pod draining after a rollout is skipped);
 # the collector then seeds any pod that replaces one. Until this runs, a
@@ -1811,17 +1836,7 @@ _replay_lane_check_ancestor_anchor() {
 seed_replay_lane_cache() {
   [ "${EVAL_REPLAY_LANE:-false}" = "true" ] || return 0
   [ -n "${REPLAY_LANE_SEED_DIR:-}" ] || return 0
-  local namespace="${TARGET_NAMESPACE:-${NAMESPACE:-kubeagents-system}}"
-  local args=(
-    --namespace "${namespace}" --selector "${REPLAY_SHADOW_POD_SELECTOR}" --container "${REPLAY_SHADOW_CONTAINER}"
-    --bucket "${REPLAY_SHADOW_BUCKET}" --kind "${REPLAY_SHADOW_KIND}" --build "${REPLAY_SHADOW_BUILD}"
-    --mode "${REPLAY_MODE_REPLAY}" --keep-dir "${REPLAY_KEEP_DIR}" --cache-subdir "${REPLAY_CACHE_SUBDIR}"
-    --seed-dir "${REPLAY_LANE_SEED_DIR}" --seed-once
-  )
-  if [ -n "${AGENT_CLUSTER_CONTEXT:-}" ]; then
-    args+=(--context "${AGENT_CLUSTER_CONTEXT}")
-  fi
-  if ! python3 "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${args[@]}" < /dev/null; then
+  if ! _replay_seed_once "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}"; then
     echo "ERROR: no live replay proxy pod was running, or one did not take the cache (the lines above count them)." >&2
     return 1
   fi
@@ -1898,16 +1913,7 @@ prepare_replay_presubmit_cache() {
     mkdir -p "${REPLAY_LANE_SEED_DIR}"
     return 0
   fi
-  local args=(
-    --namespace "${namespace}" --selector "${REPLAY_SHADOW_POD_SELECTOR}" --container "${REPLAY_SHADOW_CONTAINER}"
-    --bucket "${REPLAY_SHADOW_BUCKET}" --kind "${REPLAY_SHADOW_KIND}" --build "${REPLAY_SHADOW_BUILD}"
-    --mode "${REPLAY_MODE_REPLAY}" --keep-dir "${work}/keep" --cache-subdir "${REPLAY_CACHE_SUBDIR}"
-    --seed-dir "${work}/cache" --seed-once
-  )
-  if [ -n "${AGENT_CLUSTER_CONTEXT:-}" ]; then
-    args+=(--context "${AGENT_CLUSTER_CONTEXT}")
-  fi
-  if ! python3 "${scripts}/collect_shadow.py" "${args[@]}" < /dev/null; then
+  if ! _replay_seed_once "${REPLAY_SHADOW_COLLECTOR_SCRIPT}" "${REPLAY_KEEP_DIR}" "${REPLAY_LANE_SEED_DIR}"; then
     echo "WARNING: replay in presubmits: no live proxy pod was running, or one did not take the cache (the lines above count them); the run goes on: a pod that took it serves the listed cases, the collector seeds the others at their turn, and until then their requests go live." >&2
     return 0
   fi

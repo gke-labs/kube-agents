@@ -1133,6 +1133,7 @@ class PrepareLaneCacheTest(_LifecycleBase):
         script = self._script("") .replace("set -euo pipefail\n", "set -euo pipefail\n", 1)
         text = _CI_ENV.read_text()
         script += lift_function("prepare_replay_lane_cache", text, _CI_ENV)
+        script += lift_function("_replay_seed_once", text, _CI_ENV)
         script += lift_function("seed_replay_lane_cache", text, _CI_ENV)
         script += lift_function("_replay_lane_check_ancestor_anchor", text, _CI_ENV)
         script += f"REPLAY_CACHE_FETCH_SCRIPT={str(self.fetch)!r}\n"
@@ -1522,7 +1523,7 @@ class PresubmitReplayResolveTest(unittest.TestCase):
                 self.assertIn(says, err)
 
     def test_it_runs_only_on_a_pull_requests_run(self):
-        for overrides in ({"JOB_TYPE": "periodic"}, {"JOB_TYPE": "postsubmit"}, {"JOB_TYPE": "batch"},
+        for overrides in ({"JOB_TYPE": "periodic"}, {"JOB_TYPE": "postsubmit"},
                           {"JOB_TYPE": None}, {"JOB_TYPE": None, "EVAL_REPLAY_SHADOW_JOB_KIND": "nightly"},
                           {"PULL_NUMBER": None}, {"PULL_BASE_SHA": None}, {"PULL_BASE_SHA": "main"},
                           {"PULL_PULL_SHA": None}, {"BUILD_ID": None}, {"PROJECT_ID": ""}):
@@ -1530,6 +1531,16 @@ class PresubmitReplayResolveTest(unittest.TestCase):
                 values, err = _resolve_presubmit(**_presubmit_env(**overrides))
                 self.assertEqual((values["rc"], values["presubmit"]), ("1", "false"))
                 self.assertIn("ERROR: EVAL_REPLAY_PRESUBMIT=true", err)
+
+    def test_a_batch_run_gets_no_proxy_as_with_the_switch_off(self):
+        values, err = _resolve_presubmit(**_presubmit_env(JOB_TYPE="batch", PULL_NUMBER=None))
+        self.assertEqual((values["rc"], values["presubmit"], values["active"], values["mode"]),
+                         ("0", "false", "false", "shadow"))
+        self.assertEqual(err.splitlines(), ["Shadow replay proxy: not on this run (a batch run belongs to no one "
+                                            "pull request and is not a nightly)."])
+        off, off_err = _resolve_presubmit(**_presubmit_env(JOB_TYPE="batch", PULL_NUMBER=None,
+                                                           EVAL_REPLAY_PRESUBMIT="false"))
+        self.assertEqual((values, err), (off, off_err))
 
     def test_a_switch_that_is_not_true_or_false_is_refused(self):
         for value in ("yes", "1", "True"):
@@ -1707,7 +1718,7 @@ class PreparePresubmitCacheTest(_LifecycleBase):
     def _prepare(self, **overrides):
         text = _CI_ENV.read_text()
         script = self._script("")
-        for name in (*_PRESUBMIT_CASES, "_replay_presubmit_live", "prepare_replay_presubmit_cache"):
+        for name in (*_PRESUBMIT_CASES, "_replay_presubmit_live", "_replay_seed_once", "prepare_replay_presubmit_cache"):
             script += lift_function(name, text, _CI_ENV)
         script += f"REPLAY_CHECKOUT_DIR={str(self.repo / 'hack')!r}\n"
         script += 'REPLAY_LANE_SEED_DIR=""\nREPLAY_KEEP_DIR=""\n'
