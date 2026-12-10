@@ -343,3 +343,40 @@ func TestAHoldNoticeForATaskThatIsNotTheActiveOneShowsNowhere(t *testing.T) {
 		}
 	}
 }
+
+// A direct profile turn whose line shows the hold notice is closed in place at
+// FirstEventGrace, as a delegated child's is: no ⏳ left, and no separate
+// never-started post with the task's id. The close is an edit of the same
+// message, the one whose first frame carried the task id, so a client keeps
+// the id (#4362).
+func TestTheGraceClosesADirectTurnsHoldNoticeLineInPlace(t *testing.T) {
+	t.Parallel()
+	r := startCutoffRig(t, time.Now().Add(-time.Minute))
+	ctx := context.Background()
+	conv := "discord:hold/direct-grace"
+	rec := cutoffRecord(conv, cutoffProfileAddressee, cutoffProfileTask, true)
+	rec.ActiveTask.StatusMsgID = "line-direct"
+	r.putRecord(t, rec)
+	relayOne(r, conv, lib.ProfileSupervisorSubject(cutoffProfileAddressee, cutoffProfileTask), holdNotice(t, cutoffProfileTask), 861)
+	waitFor(t, "the notice on the line", func() bool {
+		edits := r.adapter.editsOf("line-direct")
+		return len(edits) > 0 && strings.Contains(edits[len(edits)-1], holdNoticeText)
+	})
+	got, err := r.g.reg.Get(ctx, conv)
+	if err != nil || got.ActiveTask.WaitingNoticeAt.IsZero() {
+		t.Fatalf("the hold notice's line wasn't recorded as a waiting line (%v), so the grace can't close it in place", err)
+	}
+	got.ActiveTask.SubmittedAt = time.Now().Add(-(r.g.cfg.FirstEventGrace + time.Minute))
+	if err := r.g.reg.Put(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	r.g.reapOnce(ctx)
+	edits := r.adapter.editsOf("line-direct")
+	last := edits[len(edits)-1]
+	if strings.Contains(last, "⏳") || !strings.Contains(last, "**didn't start**") {
+		t.Fatalf("the line at the grace = %q, want it closed in place", last)
+	}
+	if posts := noticePosts(r.adapter, cutoffProfileTask); len(posts) != 0 {
+		t.Fatalf("the grace posted the never-started notice beside the closed line: %q", posts)
+	}
+}

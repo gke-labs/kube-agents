@@ -1116,6 +1116,14 @@ func (g *Gateway) applyHoldNotice(rec *SessionRecord, rs *relayState, taskID str
 	if g.editLine(rec.Key, active.StatusMsgID, line, stop) {
 		rs.lastLine = line
 		rs.busyShown = true
+		// Recorded as a waiting line, as the waiting notice records one, so
+		// at FirstEventGrace the line is closed in place (closeWaitingLine,
+		// direct turn or delegated child alike) rather than left on ⏳ with
+		// the never-started notice posted beside it. The relay saves rec
+		// after the batch, so the mark outlives this process.
+		if active.WaitingNoticeAt.IsZero() {
+			active.WaitingNoticeAt = time.Now().UTC()
+		}
 	}
 }
 
