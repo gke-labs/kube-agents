@@ -7,7 +7,7 @@ docs/designs/fleet-audit-collector-manifest.md, which `audit_report.py finish
 --manifest-file` cross-checks the published document against.
 
 **Scope: three streams' check tables in full.** `obtainability-audit`'s
-thirty-four-check roster (§3.1–§3.34 of `governance/obtainability_audit_sop.md`),
+thirty-five-check roster (§3.1–§3.35 of `governance/obtainability_audit_sop.md`),
 `compliance-audit`'s twenty-two-check roster (§2.1–§2.22 of
 `governance/compliance_audit_sop.md`), and `ai-security-audit`'s six-check
 roster (§3.1–§3.6 of `governance/ai_security_audit_sop.md`). Every check the
@@ -1107,6 +1107,120 @@ _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER = (
     "While it holds a file or working directory inside one of them, the "
     "kubelet cannot unmount that volume: the deleted pod stays Terminating and "
     "its persistent disk stays attached to the node until the container lets go."
+)
+
+# §3.35 `pid-exhaustion`: a container whose own command starts other processes
+# (a shell script that puts a job in the background with `&`, or a process
+# supervisor) on a node pool whose kubelet configuration sets no pod PID limit
+# (`config.kubeletConfig.podPidsLimit` unset, GKE's default). Every process
+# takes one of the node's process IDs; with no pod limit, a container that
+# leaks child processes is held back only by its node. Live tests recorded in
+# the case node-pid-pressure-fork-exhaustion took a node with no pod PID limit
+# to PIDPressure with leaking pods, with evictions of unrelated pods, and a pod
+# PID limit on the pool held each leak inside its pod. `minor`: the template
+# shows a container that can start processes, not a leak, and the excerpt says
+# so. An image's own entrypoint is read only for the supervisor images the
+# predicate below lists: a container that forks from any other entrypoint the
+# template does not override is not named. Autopilot is not applicable, as for
+# §3.31: the cluster owner manages no node pool there.
+PID_EXHAUSTION_SLUG = "pid-exhaustion"
+PID_POOLS_KEY = "pid_node_pools"
+POD_PIDS_LIMIT_FIELD = "podPidsLimit"
+KUBELET_CONFIG_FIELD = "kubeletConfig"
+MACHINE_TYPE_FIELD = "machineType"
+MACHINE_TYPE_UNKNOWN = "machine type not listed"
+# The forking shapes come from the readiness rule for the upgrade catalogue's entry 15
+# (fleet-upgrade-verification `readiness_rules/group_oom_kill.py`, `multi_process_shape`): a
+# supervisor program, a shell `-c` script with a background job read with the shell's grammar,
+# or an image whose entrypoint is a supervisor. One predicate for both checks, so the fleet's
+# readiness rule and this check name the same containers. A script it cannot read is not named.
+GROUP_OOM_KILL_MODULE = "readiness_rules.group_oom_kill"
+PID_SHAPE_IMPORT_FAILED_REASON = (
+    "{prefix} the forking-container predicate (`{module}`) could not be imported ({error}). "
+    "This check cleared nothing on this cluster."
+)
+# Node labels GKE sets from fields of the pool listing, so a selector on them is decided by the
+# listing: `kubernetes.io/os` and the OS distribution (`cos`, `ubuntu`) from `config.imageType`,
+# `kubernetes.io/arch` from the machine family, the instance type and machine family from
+# `config.machineType`, Spot and preemptible from `config.spot` and `config.preemptible`, the
+# accelerator from `config.accelerators`, the GKE metadata server from
+# `config.workloadMetadataConfig.mode`, and the zone from the pool's `locations`. A selector key neither these nor any pool's
+# `config.labels` decide (a compute class, a label set by a DaemonSet) leaves the workload's
+# pools unknown, and the check names nothing for that workload.
+OS_LABEL_KEYS = ("kubernetes.io/os", "beta.kubernetes.io/os")
+INSTANCE_TYPE_LABEL_KEYS = ("node.kubernetes.io/instance-type", "beta.kubernetes.io/instance-type")
+ZONE_LABEL_KEYS = ("topology.kubernetes.io/zone", "failure-domain.beta.kubernetes.io/zone")
+MACHINE_FAMILY_LABEL = "cloud.google.com/machine-family"
+SPOT_LABEL = "cloud.google.com/gke-spot"
+PREEMPTIBLE_LABEL = "cloud.google.com/gke-preemptible"
+ACCELERATOR_LABEL = "cloud.google.com/gke-accelerator"
+IMAGE_TYPE_FIELD = "imageType"
+POOL_LOCATIONS_FIELD = "locations"
+WINDOWS_IMAGE_PREFIX = "WINDOWS"
+OS_WINDOWS = "windows"
+OS_LINUX = "linux"
+ARCH_AMD64_VALUE = "amd64"
+# Arm machine families (Ampere Altra, Axion, NVIDIA Grace); any other family is amd64.
+ARM_MACHINE_FAMILIES = frozenset({"t2a", "c4a", "n4a", "a4x"})
+# Compute Engine names N1 custom and shared-core types with no family prefix
+# (`custom-4-8192`, `f1-micro`, `g1-small`), as `fleet_stockout._pool_family` reads them.
+PID_N1_TYPE_PREFIXES = frozenset({"custom", "f1", "g1"})
+PID_N1_FAMILY = "n1"
+# A GKE Sandbox pool: `config.sandboxConfig.type` GVISOR gives its nodes the label the gvisor
+# RuntimeClass selects on (`sandbox.gke.io/runtime: gvisor`).
+SANDBOX_CONFIG_FIELD = "sandboxConfig"
+SANDBOX_TYPE_FIELD = "type"
+SANDBOX_TYPE_GVISOR = "GVISOR"
+OS_DISTRIBUTION_LABEL = "cloud.google.com/gke-os-distribution"
+# `config.imageType` prefix -> the OS distribution label GKE sets.
+OS_DISTRIBUTION_BY_IMAGE_PREFIX = (("COS", "cos"), ("UBUNTU", "ubuntu"))
+METADATA_SERVER_LABEL = "iam.gke.io/gke-metadata-server-enabled"
+WORKLOAD_METADATA_FIELD = "workloadMetadataConfig"
+WORKLOAD_METADATA_MODE_FIELD = "mode"
+WORKLOAD_METADATA_GKE_MODE = "GKE_METADATA"
+SPOT_FIELD = "spot"
+PREEMPTIBLE_FIELD = "preemptible"
+ACCELERATORS_FIELD = "accelerators"
+ACCELERATOR_TYPE_FIELD = "acceleratorType"
+NODE_AFFINITY_FIELD = "nodeAffinity"
+REQUIRED_NODE_AFFINITY_FIELD = "requiredDuringSchedulingIgnoredDuringExecution"
+NODE_SELECTOR_TERMS_FIELD = "nodeSelectorTerms"
+MATCH_EXPRESSIONS_FIELD = "matchExpressions"
+MATCH_FIELDS_FIELD = "matchFields"
+# Required-affinity parts `_pool_satisfies_scheduling_selectors` does not read: a `matchFields`
+# term and a `Gt`/`Lt` expression. Each stands for a key no listing decides, so the workload's
+# pools are unknown and the check names nothing.
+UNREAD_AFFINITY_OPERATORS = frozenset({"Gt", "Lt"})
+UNREAD_AFFINITY_KEY_TEMPLATE = "{part}:{key}"
+# The keys `_pool_listed_label_sets` decides for every pool, present or absent.
+LISTING_DECIDED_LABEL_KEYS = frozenset(
+    {NODE_POOL_LABEL, MACHINE_FAMILY_LABEL, SPOT_LABEL, PREEMPTIBLE_LABEL, ACCELERATOR_LABEL,
+     OS_DISTRIBUTION_LABEL, METADATA_SERVER_LABEL, GVISOR_SANDBOX_TAINT_KEY,
+     *OS_LABEL_KEYS, *ARCH_LABEL_KEYS, *INSTANCE_TYPE_LABEL_KEYS, *ZONE_LABEL_KEYS}
+)
+MACHINE_FAMILY_SEPARATOR = "-"
+LABEL_TRUE = "true"
+PID_POOL_TEMPLATE = "{name} ({machine})"
+PID_POOL_JOIN = ", "
+PID_HIT_JOIN = "; "
+PID_COMMAND_JOIN = "; "
+PID_CONTAINER_HIT_TEMPLATE = "{container}: {how}"
+PID_EXHAUSTION_EXCERPT_TEMPLATE = (
+    "{hits}, on node pool {pools} with no pod PID limit: a process leak here "
+    "could exhaust the node's process IDs (read from the pod template and the "
+    "pool's kubelet configuration; not a measured leak)"
+)
+PID_EXHAUSTION_AUTOPILOT_NA_REASON = (
+    "Autopilot clusters do not expose user-managed node pools, so there is no "
+    "pool pod PID limit for the cluster owner to set."
+)
+PID_EXHAUSTION_POOLS_UNREAD_REASON = "{prefix} {error}. This check cleared nothing on this cluster."
+_IMPACT_PID_EXHAUSTION = (
+    "Each process in this container takes one of its node's process IDs, and "
+    "the pool sets no pod PID limit to stop one pod from taking them all. A "
+    "leak of child processes could use up the node's process IDs: the kubelet "
+    "then marks the node PIDPressure, evicts pods (other workloads' included) "
+    "and refuses new ones until the leak stops."
 )
 
 
@@ -8743,6 +8857,153 @@ def check_hostpath_mount_propagation(workload: dict, context: dict) -> dict | No
         ),
     }
 
+
+def _group_oom_kill_rule():
+    """The readiness rule module whose `multi_process_shape` names a forking container."""
+    _upgrade_readiness()
+    return importlib.import_module(GROUP_OOM_KILL_MODULE)
+
+
+def _forking_shape(container: dict) -> str | None:
+    """How a container starts other processes, by the readiness rule's predicate, or
+    None; a script that predicate cannot read is None here."""
+    rule = _group_oom_kill_rule()
+    shape = rule.multi_process_shape(container)
+    return None if shape == rule.SHAPE_UNREADABLE else shape
+
+
+def _pool_listed_label_sets(pool: dict) -> list[dict]:
+    """The node labels a pool listing states for the pool's nodes, one set per zone:
+    the labels GKE derives from pool fields, the pool name, and `config.labels`."""
+    config = pool.get("config") or {}
+    machine = str(config.get(MACHINE_TYPE_FIELD) or "")
+    family = machine.split(MACHINE_FAMILY_SEPARATOR, 1)[0]
+    if family in PID_N1_TYPE_PREFIXES:
+        family = PID_N1_FAMILY
+    image = str(config.get(IMAGE_TYPE_FIELD) or "").upper()
+    labels: dict = {NODE_POOL_LABEL: pool.get("name") or ""}
+    for key in OS_LABEL_KEYS:
+        labels[key] = OS_WINDOWS if image.startswith(WINDOWS_IMAGE_PREFIX) else OS_LINUX
+    if family:
+        labels[MACHINE_FAMILY_LABEL] = family
+        for key in ARCH_LABEL_KEYS:
+            labels[key] = ARCH_ARM64_VALUE if family in ARM_MACHINE_FAMILIES else ARCH_AMD64_VALUE
+    if machine:
+        for key in INSTANCE_TYPE_LABEL_KEYS:
+            labels[key] = machine
+    for prefix, distribution in OS_DISTRIBUTION_BY_IMAGE_PREFIX:
+        if image.startswith(prefix):
+            labels[OS_DISTRIBUTION_LABEL] = distribution
+    if (config.get(WORKLOAD_METADATA_FIELD) or {}).get(WORKLOAD_METADATA_MODE_FIELD) == WORKLOAD_METADATA_GKE_MODE:
+        labels[METADATA_SERVER_LABEL] = LABEL_TRUE
+    if (config.get(SANDBOX_CONFIG_FIELD) or {}).get(SANDBOX_TYPE_FIELD) == SANDBOX_TYPE_GVISOR:
+        labels[GVISOR_SANDBOX_TAINT_KEY] = GVISOR_RUNTIME_CLASS
+    if config.get(SPOT_FIELD):
+        labels[SPOT_LABEL] = LABEL_TRUE
+    if config.get(PREEMPTIBLE_FIELD):
+        labels[PREEMPTIBLE_LABEL] = LABEL_TRUE
+    accelerators = [a.get(ACCELERATOR_TYPE_FIELD) for a in config.get(ACCELERATORS_FIELD) or [] if isinstance(a, dict)]
+    if accelerators and accelerators[0]:
+        labels[ACCELERATOR_LABEL] = accelerators[0]
+    labels.update(config.get("labels") or {})
+    zones = [z for z in pool.get(POOL_LOCATIONS_FIELD) or [] if z]
+    if not zones:
+        return [labels]
+    return [{**labels, **{key: zone for key in ZONE_LABEL_KEYS}} for zone in zones]
+
+
+def _template_selector_keys(template: dict) -> set[str]:
+    """Every key the template's node selector and required node affinity name. A `matchFields`
+    term or a `Gt`/`Lt` expression, which the scheduling helpers do not read, adds a key no
+    listing decides."""
+    keys = set(template.get("nodeSelector") or {})
+    required = ((template.get("affinity") or {}).get(NODE_AFFINITY_FIELD) or {}).get(REQUIRED_NODE_AFFINITY_FIELD) or {}
+    for term in required.get(NODE_SELECTOR_TERMS_FIELD) or []:
+        for e in term.get(MATCH_EXPRESSIONS_FIELD) or []:
+            if not e.get("key"):
+                continue
+            unread = e.get("operator") in UNREAD_AFFINITY_OPERATORS
+            keys.add(UNREAD_AFFINITY_KEY_TEMPLATE.format(part=e.get("operator"), key=e["key"]) if unread else e["key"])
+        keys.update(
+            UNREAD_AFFINITY_KEY_TEMPLATE.format(part=MATCH_FIELDS_FIELD, key=f.get("key"))
+            for f in term.get(MATCH_FIELDS_FIELD) or []
+        )
+    return keys
+
+
+def _pool_with_labels(pool: dict, labels: dict) -> dict:
+    """The pool as `_pool_satisfies_scheduling_selectors` reads it, carrying `labels`."""
+    return {**pool, "config": {**(pool.get("config") or {}), "labels": labels}}
+
+
+def _pool_pod_pids_limited(pool: dict) -> bool:
+    """Whether a node pool's kubelet configuration sets a pod PID limit."""
+    raw = ((pool.get("config") or {}).get(KUBELET_CONFIG_FIELD) or {}).get(POD_PIDS_LIMIT_FIELD)
+    try:
+        return int(raw or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def check_pid_exhaustion(workload: dict, context: dict) -> dict | None:
+    """§3.35 -- a container or init container that starts other processes
+    (`_forking_shape`), where a pool the workload can run on sets no pod PID
+    limit: its node selector and required node affinity match the labels the
+    listing states for the pool's nodes (`_pool_listed_label_sets`, any zone),
+    and it tolerates the pool's taints. A selector key the listing does not
+    decide leaves the pools unknown and names nothing."""
+    pools = context.get(PID_POOLS_KEY) or []
+    if not pools:
+        # Not read (Autopilot, a failed pool read or a missing predicate): nothing to name.
+        return None
+    template = workload["template"]
+    containers = (template.get("containers") or []) + (template.get("initContainers") or [])
+    hits = [
+        PID_CONTAINER_HIT_TEMPLATE.format(container=c.get("name") or MOUNT_PROPAGATION_CONTAINER_DEFAULT_NAME, how=how)
+        for c in containers
+        if isinstance(c, dict) and (how := _forking_shape(c))
+    ]
+    if not hits:
+        return None
+    # The selectors GKE admission adds to the pods: a namespace or cluster default ComputeClass
+    # (as §3.30 reads it), and the gvisor RuntimeClass's sandbox node selector.
+    effective_selector = dict(template.get("nodeSelector") or {})
+    default_cc = _default_compute_class_for_workload(workload, context)
+    if default_cc:
+        effective_selector[COMPUTE_CLASS_LABEL] = default_cc
+    if template.get("runtimeClassName") == GVISOR_RUNTIME_CLASS:
+        effective_selector[GVISOR_SANDBOX_TAINT_KEY] = GVISOR_RUNTIME_CLASS
+    effective_template = {**template, "nodeSelector": effective_selector}
+    decided = set(LISTING_DECIDED_LABEL_KEYS)
+    for pool in pools:
+        decided.update((pool.get("config") or {}).get("labels") or {})
+    if not _template_selector_keys(effective_template) <= decided:
+        return None
+    tolerations = _gke_effective_tolerations(effective_template)
+    reachable = [
+        p for p in pools
+        if _tolerates_pool(tolerations, p)
+        and any(
+            _pool_satisfies_scheduling_selectors(effective_template, _pool_with_labels(p, labels))
+            for labels in _pool_listed_label_sets(p)
+        )
+    ]
+    open_pools = [p for p in reachable if not _pool_pod_pids_limited(p)]
+    if not open_pools:
+        return None
+    named = PID_POOL_JOIN.join(
+        PID_POOL_TEMPLATE.format(
+            name=p.get("name") or "",
+            machine=(p.get("config") or {}).get(MACHINE_TYPE_FIELD) or MACHINE_TYPE_UNKNOWN,
+        )
+        for p in open_pools
+    )
+    return {
+        "object": f"{workload['kind']}/{workload['name']}",
+        "excerpt": PID_EXHAUSTION_EXCERPT_TEMPLATE.format(hits=PID_HIT_JOIN.join(hits), pools=named),
+        "impact": _IMPACT_PID_EXHAUSTION,
+    }
+
 # --------------------------------------------------------------------------- #
 # obtainability-audit §3.31 (`boot-disk-log-throughput`): node-pool boot-disk
 # sizing against measured log/disk write throughput, kubelet log-rotation
@@ -12295,6 +12556,14 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         None,
         _IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER,
     ),
+    CheckSpec(
+        PID_EXHAUSTION_SLUG,
+        CHECK_KIND_WORKLOAD,
+        check_pid_exhaustion,
+        SEVERITY_MINOR,
+        None,
+        _IMPACT_PID_EXHAUSTION,
+    ),
 )
 
 def _condition(item: dict, condition_type: str) -> dict | None:
@@ -13649,6 +13918,9 @@ def _collect_obtainability(
             context.setdefault("not_applicable", {})[BOOT_DISK_LOG_THROUGHPUT_SLUG] = (
                 AUTOPILOT_BOOT_DISK_NOT_APPLICABLE_REASON
             )
+        if PID_EXHAUSTION_SLUG in commands:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("not_applicable", {})[PID_EXHAUSTION_SLUG] = PID_EXHAUSTION_AUTOPILOT_NA_REASON
         return CollectedContext(context, workloads, commands)
 
     np_state: dict[str, object] = {"done": False, "ok": False, "pools": [], "cmd": "", "err": None}
@@ -13772,6 +14044,29 @@ def _collect_obtainability(
             monitoring_session=monitoring_session,
             boot_disk_cache=boot_disk_cache,
         )
+
+    if PID_EXHAUSTION_SLUG in commands:
+        try:
+            _group_oom_kill_rule()
+        except ImportError as exc:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("unevaluated", {})[PID_EXHAUSTION_SLUG] = PID_SHAPE_IMPORT_FAILED_REASON.format(
+                prefix=UNDETERMINED_PREFIX, module=GROUP_OOM_KILL_MODULE, error=exc
+            )
+    if PID_EXHAUSTION_SLUG in commands:
+        pools_listed, pid_pools, np_cmd, np_err = _ensure_node_pools()
+        if pools_listed:
+            context[PID_POOLS_KEY] = pid_pools
+            pools_text = json.dumps(pid_pools, sort_keys=True)
+            commands[PID_EXHAUSTION_SLUG] = _record(
+                PID_COMMAND_JOIN.join([record["command"], np_cmd]),
+                Run([], 0, dump_run.stdout + pools_text, "", dump_run.duration_s),
+            )
+        else:
+            commands.pop(PID_EXHAUSTION_SLUG, None)
+            context.setdefault("unevaluated", {})[PID_EXHAUSTION_SLUG] = PID_EXHAUSTION_POOLS_UNREAD_REASON.format(
+                prefix=UNDETERMINED_PREFIX, error=np_err
+            )
 
     return CollectedContext(context, workloads, commands)
 

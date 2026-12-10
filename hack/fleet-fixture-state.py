@@ -61,11 +61,14 @@ output contract a consumer reads.
 A project-scoped role (`cluster_slot: null`: the startup-fail VM, the
 serial-flood VM, the world-open firewall rule and its VM, the health-check
 shadow rules on that VM's tags, the peered jumbo-frame network, the two orphaned snapshots,
-the rejected Private Service Connect endpoint) is published as
+the rejected Private Service Connect endpoint, the billing export table and
+view) is published as
 `<role>.confirmed` alone, and its subjects
 are read with `gcloud compute instances list`, `gcloud compute firewall-rules
 list`, `gcloud compute networks list`, `gcloud compute snapshots list` or
-`gcloud compute forwarding-rules list` in the project. A cluster role can carry one such subject too, `reservation/<prefix>*`,
+`gcloud compute forwarding-rules list` in the project; a
+`bigquery-table/<dataset>.<table>` subject (the billing export fixture) is read
+from the BigQuery API's tables.get, with gcloud's access token. A cluster role can carry one such subject too, `reservation/<prefix>*`,
 read with `gcloud compute reservations list`, and one more project subject of its own, `region-quota/<METRIC>`: the
 row of that regional Compute Engine quota (`metric`, `limit`, `usage`) in the region of the role's cluster, read with
 `gcloud compute regions describe`. `serial_contains` reads an instance subject's serial port 1 output as
@@ -211,6 +214,25 @@ PROJECT_COLLECTIONS = {
     "forwarding-rule": "forwarding-rules",
 }
 PROJECT_SUBJECT_RE = re.compile(r"(instance|firewall|network|snapshot|reservation|forwarding-rule)/(?P<prefix>[a-z0-9][a-z0-9-]*)\*")
+# One project subject is not Compute Engine's: a BigQuery table or view, by
+# its whole name `bigquery-table/<dataset>.<table>` (a dataset id takes
+# underscores and no hyphen, and the name carries no cluster prefix). It is
+# read from the BigQuery API with gcloud's access token, so by whichever
+# identity gcloud runs as, and the observation is the API's table document
+# (`type` is TABLE or VIEW).
+BIGQUERY_TABLE_KIND = "bigquery-table"
+BIGQUERY_SUBJECT_RE = re.compile(BIGQUERY_TABLE_KIND + r"/(?P<dataset>[a-z][a-z0-9_]*)\.(?P<table>[a-z][a-z0-9_]*)")
+BIGQUERY_TABLE_URL = "https://bigquery.googleapis.com/bigquery/v2/projects/{project}/datasets/{dataset}/tables/{table}"
+BIGQUERY_TIMEOUT_SECONDS = 30
+ACCESS_TOKEN_ARGV = ("gcloud", "auth", "print-access-token")
+# curl reads the bearer header from its standard input (`-K -`), prints the
+# body and then the status on a line of its own.
+BIGQUERY_CURL_ARGV = ("curl", "-sS", "--max-time", str(BIGQUERY_TIMEOUT_SECONDS), "-K", "-", "-o", "-", "-w", "\\n%{http_code}")
+BIGQUERY_CURL_CONFIG = 'header = "Authorization: Bearer {token}"\n'
+# What _run allows curl beyond its own --max-time before giving up on it.
+CURL_GRACE_SECONDS = 5
+HTTP_OK = 200
+HTTP_NOT_FOUND = 404
 # A reservation is the project's, and the node pool that names it is a
 # cluster's. So this one project subject is also for a cluster role: each of
 # the two reservation roles (missing-reservation-pool and
@@ -630,7 +652,9 @@ def load_assertions(catalog_path: Path) -> dict[str, dict]:
                 # Only the Compute Engine shape: a project-scoped role has no
                 # cluster to describe and no kubeconfig to read objects with,
                 # and a reservation is read in the project on a cluster role too.
-                if not isinstance(subject, str) or not PROJECT_SUBJECT_RE.fullmatch(subject):
+                if not isinstance(subject, str) or not (
+                    PROJECT_SUBJECT_RE.fullmatch(subject) or BIGQUERY_SUBJECT_RE.fullmatch(subject)
+                ):
                     raise CatalogError(f"{where} declares a malformed project subject {subject!r}")
             elif subject != CLUSTER_SUBJECT and (
                 not isinstance(subject, str) or not SUBJECT_RE.fullmatch(subject)
@@ -704,9 +728,9 @@ def read_context(directory: Path) -> dict[str, str]:
 # --- Reading subjects ----------------------------------------------------------
 
 
-def _run(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+def _run(cmd: list[str], timeout: float, stdin: str | None = None) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False, input=stdin)
     except FileNotFoundError as exc:
         return 127, "", str(exc)
     except OSError as exc:
@@ -822,6 +846,37 @@ def read_compute(project: str, subject: str) -> list[dict]:
         raise Unreadable(f"{subject!r} is not a project subject")
     collection = PROJECT_COLLECTIONS[subject.split("/", 1)[0]]
     return _compute_list(project, collection, f"^{match.group('prefix')}")
+
+
+def read_bigquery_table(project: str, subject: str) -> list[dict]:
+    """The BigQuery table or view a `bigquery-table/<dataset>.<table>` subject
+    names, as the API's table document. None there (the API's 404) is an
+    observation, an empty list; any other failure is Unreadable. The token
+    reaches curl on its standard input, never on its command line."""
+    match = BIGQUERY_SUBJECT_RE.fullmatch(subject)
+    if not match:
+        raise Unreadable(f"{subject!r} is not a BigQuery table subject")
+    name = f"{match.group('dataset')}.{match.group('table')}"
+    rc, out, err = _run(list(ACCESS_TOKEN_ARGV), GCLOUD_TIMEOUT_SECONDS)
+    token = out.strip()
+    if rc != 0 or not token:
+        raise Unreadable(f"could not mint an access token to read BigQuery ({rc}): {err.strip().splitlines()[-1] if err.strip() else 'no output'}")
+    url = BIGQUERY_TABLE_URL.format(project=project, dataset=match.group("dataset"), table=match.group("table"))
+    rc, out, err = _run([*BIGQUERY_CURL_ARGV, url], BIGQUERY_TIMEOUT_SECONDS + CURL_GRACE_SECONDS, stdin=BIGQUERY_CURL_CONFIG.format(token=token))
+    body, _, status = out.rpartition("\n")
+    if rc != 0 or not status.strip().isdigit():
+        raise Unreadable(f"BigQuery tables.get {name} got no answer ({rc}): {err.strip().splitlines()[-1] if err.strip() else 'no output'}")
+    if int(status) == HTTP_NOT_FOUND:
+        return []
+    if int(status) != HTTP_OK:
+        raise Unreadable(f"BigQuery tables.get {name} answered HTTP {int(status)}")
+    try:
+        doc = json.loads(body)
+    except ValueError as exc:
+        raise Unreadable(f"BigQuery tables.get {name} printed something other than JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise Unreadable(f"BigQuery tables.get {name} printed an unexpected document")
+    return [doc]
 
 
 def read_disks_named(project: str, name: str) -> list[dict]:
@@ -1297,6 +1352,8 @@ class Reader:
                     "region of its quota is not known"
                 )
             return read_region_quota(self.project, region_of(location), subject)
+        if BIGQUERY_SUBJECT_RE.fullmatch(subject):
+            return read_bigquery_table(self.project, subject)
         if spec["cluster_slot"] is None or names_reservations(subject):
             return read_compute(self.project, subject)
         if subject == CLUSTER_SUBJECT:

@@ -53,8 +53,9 @@ DOCKERFILE = pathlib.Path(__file__).resolve().parents[1] / "Dockerfile"
 UV_INSTALL = "uv pip install"
 OVERRIDE_OPTION = "--override /tmp/python-security-overrides.txt"
 UNFILTERED_CALL = "unfiltered /tmp/python-security-overrides.txt"
-# hermes-cleaned raises the lines; agent-base installs the image's own packages.
-INSTALLS_THAT_READ_THE_FILE = 2
+# hermes-cleaned raises the lines; agent-base installs the image's own packages,
+# then asks uv for the settings of that install (`--show-settings`).
+INSTALLS_THAT_READ_THE_FILE = 3
 
 RAISED = {"aiohttp": "3.14.4", "pillow": "13.0.0", "mcp": "2.2.0", "httpx2": "2.12.0", "pyasn1": "0.6.5"}
 

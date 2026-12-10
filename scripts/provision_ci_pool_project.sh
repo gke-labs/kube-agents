@@ -528,6 +528,7 @@ gcloud services enable \
   cloudquotas.googleapis.com \
   iam.googleapis.com \
   cloudkms.googleapis.com \
+  bigquery.googleapis.com \
   dns.googleapis.com \
   apikeys.googleapis.com \
   secretmanager.googleapis.com \
@@ -657,13 +658,20 @@ done
 # setIamPolicy.
 # iam.roleAdmin and serviceusage.serviceUsageAdmin: for the reconcile's
 # requirements backfill (hack/fleet_reconcile.py creates the platform GSA's
-# calendar-mode advice role and enables a required API on a project
-# registered before either was required); serviceUsageAdmin also for the
-# stack's own Cloud Quotas enable and the surge-quota-pool fixture's T2D_CPUS
-# preference (bench/tf/fleet/defects-b.tf), whose create and update need
-# cloudquotas.quotas.get and .update, both in this role.
+# calendar-mode advice role and enables a required API on a project registered
+# before either was required); roleAdmin also for the stack, which creates the
+# billing export fixture's two custom roles, and serviceUsageAdmin also for
+# the stack's own Cloud Quotas enable and the surge-quota-pool fixture's
+# T2D_CPUS preference (bench/tf/fleet/defects-b.tf), whose create and update
+# need cloudquotas.quotas.get and .update, both in this role.
+# bigquery.dataOwner and bigquery.jobUser: the stack plants the billing export
+# fixture (bench/tf/fleet/billing-export.tf): two datasets, a table and a view
+# (bigquery.datasets.* and bigquery.tables.*, dataOwner's) and the query job
+# that writes the table's rows (bigquery.jobs.create, jobUser's).
 echo "Granting the seeded-fleet reconciler access to ${PROJECT_ID}..."
 for role in \
+  roles/bigquery.dataOwner \
+  roles/bigquery.jobUser \
   roles/compute.instanceAdmin.v1 \
   roles/compute.loadBalancerAdmin \
   roles/compute.securityAdmin \

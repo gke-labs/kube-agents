@@ -44,6 +44,7 @@ if _SCRIPTS_DIR not in sys.path:
 # registered project (hack/fleet_reconcile.py) and an eval-crew approver gates
 # that module (scripts/OWNERS). The names are this script's as before.
 from pool_requirements import (  # noqa: E402,F401
+    PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_TEMPLATE,
     PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
     PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
     PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE,
@@ -616,32 +617,16 @@ FINDING_FLEET_RECONCILER_GKEHUB = "iam/fleet-reconciler/missing/roles/gkehub.edi
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, FINDING_FLEET_RECONCILER_GKEHUB}
 # The two roles the reconciler holds for its requirements backfill
 # (hack/fleet_reconcile.py `backfill_requirements`): creating the platform
-# GSA's calendar-mode advice role and enabling a required API. Like
-# the gkehub grant, only the reconcile uses them, so a leased run passes
-# without them. The fleet's re-apply needs iam.roleAdmin for nothing, but it
-# needs serviceUsageAdmin on every run: the surge-quota fixture's Cloud Quotas
-# enable and T2D quota preference (bench/tf/fleet/defects-b.tf) use it, and
-# once the preference is in state each plan's refresh reads it
-# (cloudquotas.quotas.get), so without the role the whole re-apply fails. Its
-# billing-project calls need serviceusage.services.use, which
-# serviceUsageConsumer grants.
-FLEET_RECONCILER_ROLE_ADMIN = "roles/iam.roleAdmin"
-FLEET_RECONCILER_SERVICE_USAGE_ADMIN = "roles/serviceusage.serviceUsageAdmin"
-FLEET_RECONCILER_BACKFILL_ROLES = frozenset({FLEET_RECONCILER_ROLE_ADMIN, FLEET_RECONCILER_SERVICE_USAGE_ADMIN})
-def _sentence_case(text: str) -> str:
-    """Upper-case the first letter only (str.capitalize lowers the rest)."""
-    return text[:1].upper() + text[1:]
-
-
-# What each backfill role's absence stops, worded per role for the message.
-FLEET_RECONCILER_BACKFILL_EFFECTS = {
-    FLEET_RECONCILER_SERVICE_USAGE_ADMIN: (
-        "its requirements backfill cannot enable a required API here, and its scheduled "
-        "re-apply of bench/tf/fleet fails here on the surge-quota fixture's T2D quota "
-        "preference, so the fixtures drift unrepaired"
-    ),
-    FLEET_RECONCILER_ROLE_ADMIN: "its requirements backfill cannot create the calendar-mode advice role here",
-}
+# GSA's calendar-mode advice role and enabling a required API. Like the gkehub
+# grant, only the reconcile uses them, so a leased run passes without them.
+# The stack needs both too: roleAdmin for the billing export fixture's two
+# custom roles (bench/tf/fleet/billing-export.tf), and serviceUsageAdmin for
+# the surge-quota fixture's Cloud Quotas enable and T2D quota preference
+# (bench/tf/fleet/defects-b.tf). Once the preference is in state, each plan's
+# refresh reads it (cloudquotas.quotas.get), so the fleet's re-apply fails
+# without either role. The stack's billing-project calls need
+# serviceusage.services.use, which serviceUsageConsumer grants.
+FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
 FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
 # The surge-quota fixture's quota preference (bench/tf/fleet/defects-b.tf)
@@ -1250,6 +1235,12 @@ PROW_RUNNER_ROLES = {
 # docs/ci-pool-projects.md by scripts/test_verify_ci_pool_project.py.
 FLEET_RECONCILER_MEMBER = "serviceAccount:seeded-fleet-reconciler@kube-agents-prow.iam.gserviceaccount.com"
 FLEET_RECONCILER_ROLES = {
+    # bigquery.dataOwner and bigquery.jobUser: the stack plants the billing
+    # export fixture (billing-export.tf): two datasets, a table and a view
+    # (bigquery.datasets.* and bigquery.tables.*), and the query job that
+    # writes the table's rows (bigquery.jobs.create, which dataOwner lacks).
+    "roles/bigquery.dataOwner",
+    "roles/bigquery.jobUser",
     # instanceAdmin.v1: the stack plants a bare VM (`startup_fail`, main.tf), and
     # the create needs instances.*, disks.*, images.useReadOnly and subnetworks.use.
     # The reconcile's reset of that VM needs compute.instances.reset, which
@@ -1281,11 +1272,12 @@ FLEET_RECONCILER_ROLES = {
     # iam.roleAdmin and serviceusage.serviceUsageAdmin
     # (FLEET_RECONCILER_BACKFILL_ROLES): the reconcile's requirements backfill
     # creates the platform GSA's calendar-mode advice role and enables a
-    # REQUIRED_APIS entry a registered project lacks. serviceUsageAdmin also
-    # covers the stack's Cloud Quotas enable and its T2D_CPUS preference for
-    # surge-quota-pool (defects-b.tf): it carries cloudquotas.quotas.get and
-    # .update, which the preference's create, patch and get need;
-    # projectIamAdmin binds, and does neither.
+    # REQUIRED_APIS entry a registered project lacks; projectIamAdmin binds,
+    # and does neither. The stack creates the billing export fixture's two
+    # custom roles with roleAdmin as well, and serviceUsageAdmin also covers
+    # its Cloud Quotas enable and the T2D_CPUS preference for surge-quota-pool
+    # (defects-b.tf): it carries cloudquotas.quotas.get and .update, which the
+    # preference's create, patch and get need.
     "roles/iam.roleAdmin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
@@ -2127,11 +2119,7 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                 details.append(
                     f"The seeded-fleet reconciler ({FLEET_RECONCILER_MEMBER.split(':', 1)[1]}) is missing "
                     f"{len(reconciler_missing)} role(s) on {project_id}: {', '.join(sorted(reconciler_missing))}. "
-                    + (
-                        _sentence_case("; ".join(FLEET_RECONCILER_BACKFILL_EFFECTS[role] for role in sorted(reconciler_missing))) + "; "
-                        if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ROLES
-                        else "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
-                    )
+                    + "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
                     + f"the grant loop is in docs/ci-pool-projects.md section 3, with {FLEET_RECONCILER_BUCKET_LIST_ROLE} "
                     f"on the state bucket and {FLEET_RECONCILER_BUCKET_ROLE} under its {FLEET_RECONCILER_STATE_PREFIX} "
                     "prefix, which this check does not read"
@@ -2161,7 +2149,10 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
 
             platform_expected = PLATFORM_GSA_ROLES | {calendar_mode_role}
             platform_missing = platform_expected - platform_held
-            platform_extra = platform_held - platform_expected
+            # The billing export fixture's job role is the fleet stack's to
+            # bind (bench/tf/fleet/billing-export.tf): allowed, never required.
+            platform_allowed = {PLATFORM_GSA_BILLING_EXPORT_JOBS_ROLE_TEMPLATE.format(project_id=project_id)}
+            platform_extra = platform_held - platform_expected - platform_allowed
             if platform_missing and not platform_absent:
                 passed = False
                 predefined_missing = platform_missing - {calendar_mode_role}

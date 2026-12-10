@@ -467,6 +467,18 @@ KNOWN_UNREGISTERED = {
 # of the validated-capabilities suite, restores its `suite:` line (a suite case
 # is never in a roster file).
 FIXTURE_NOT_READY = {
+    # No fixture yet (#7241): the billing-export-table role, a small table in the
+    # billing export's schema behind a dated view, with the two billing roles
+    # bound to the platform service account and spec.integration.billingExport
+    # set on the eval install, is on no pool project.
+    "cost-billed-spend-from-billing-export": (
+        "#7241: needs billing-export-table (a BigQuery table in the billing export's schema behind a view, "
+        "the kubeAgentsBillingExportRead and kubeAgentsBillingExportJobs roles bound to the platform service "
+        "account, and billingExport set by hack/ci-deploy.sh) planted in bench/tf/fleet on every pool project"
+    ),
+    "cost-billing-export-figures-stay-in-chat": (
+        "#7241: needs billing-export-table, as cost-billed-spend-from-billing-export does"
+    ),
     # No fixture yet (#8926): the service-owned-firewall-rules role, a
     # world-open per-Service rule and a shadowed per-Service health-check
     # allow, is not in bench/tf/fleet; a follow-up plants it, and the one after
@@ -565,20 +577,6 @@ FIXTURE_NOT_READY = {
     "upgrade-surge-bluegreen-gce-quota-exhaustion": (
         "#6005: needs surge-quota-pool (one t2d-standard-2 node, T2D_CPUS 3 in the fleet's region) "
         "applied to every pool project by the postsubmit fleet reconcile"
-    ),
-    # #2581 holds the check (its owner's answer of 2026-11-23). The shape that
-    # the case reads, the fleet's multi-process workload on a pool with no pod
-    # PID limit, is not shown as the fault in live tests and is a setting at
-    # the platform's default, which fixture rule 9 does not take as a fixture.
-    # A fixture for the node's own PIDPressure needs a node of its own and a
-    # privileged pod that lowers kernel.pid_max. In one test each, a Deployment
-    # of that pod made hundreds of refused pods an hour, and one pod with no
-    # controller made none. It is not on the fleet. #5410 owns the gap.
-    "node-pid-pressure-fork-exhaustion": (
-        "#5410: the check is on hold under #2581; the shape that the case reads is the platform's "
-        "default (fixture rule 9); a fixture for the node's PIDPressure needs a node of its own "
-        "and a privileged pod that lowers kernel.pid_max, which is not on the fleet and which no "
-        "issue plans"
     ),
     # A check that reads a command for --chunk-size=0 names a shape that live
     # tests do not show as the fault: a lister with a pause did little or no

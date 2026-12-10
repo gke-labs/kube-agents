@@ -263,9 +263,41 @@ elif args[:2] == ["container", "get-server-config"]:
         print("ERROR: (gcloud.container.get-server-config) ResponseError: code=503", file=sys.stderr)
         sys.exit(1)
     print(json.dumps(world.get("server_config", {})))
+elif args == ["auth", "print-access-token"]:
+    # The token the BigQuery read hands to curl; "bigquery_token": "UNREACHABLE"
+    # is an identity that cannot mint one.
+    if world.get("bigquery_token") == "UNREACHABLE":
+        print("ERROR: (gcloud.auth.print-access-token) There was a problem refreshing your current auth tokens", file=sys.stderr)
+        sys.exit(1)
+    print("stub-access-token")
 else:
     print("unexpected gcloud call: " + " ".join(args), file=sys.stderr)
     sys.exit(64)
+'''
+
+# The curl stub: one GET of the BigQuery API's tables.get, as
+# hack/fleet-fixture-state.py sends it (the body, then the status on a line of
+# its own), answered from world["bigquery"] = {"<dataset>.<table>": <table
+# document>}. A name absent from the map is the API's 404; "UNREACHABLE" is a
+# 403. The bearer header arrives on standard input and is not read here.
+_STUB_CURL = r'''#!/usr/bin/env python3
+import json, os, re, sys
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a") as fh:
+    fh.write("curl " + " ".join(args) + "\n")
+with open(os.environ["STUB_WORLD"]) as fh:
+    world = json.load(fh)
+match = re.fullmatch(r"https://bigquery\.googleapis\.com/bigquery/v2/projects/[^/]+/datasets/([^/]+)/tables/([^/?]+)", args[-1])
+if not match or "-K" not in args:
+    print("unexpected curl call: " + " ".join(args), file=sys.stderr)
+    sys.exit(64)
+doc = world.get("bigquery", {}).get(match.group(1) + "." + match.group(2))
+if doc is None:
+    sys.stdout.write("\n404")
+elif doc == "UNREACHABLE":
+    sys.stdout.write("\n403")
+else:
+    sys.stdout.write(json.dumps(doc) + "\n200")
 '''
 
 # The gh stub: `gh api repos/<org>/<repo>[/contents/<path>]`, answered from
@@ -883,6 +915,11 @@ def _healthy_world() -> dict:
         # holds the boot that ran its script; the serial-flood VM's holds only
         # its flood filler, the boot already rotated out.
         "serial": {"startup-fail-seeded": _FRESH_SERIAL, "serial-flood-seeded": _FLOODED_SERIAL},
+        # The billing export fixture, as the BigQuery API's tables.get answers.
+        "bigquery": {
+            "billing_export_fixture.gcp_billing_export_v1_fixture": {"type": "VIEW", "numRows": "0"},
+            "billing_export_fixture_rows.rows": {"type": "TABLE", "numRows": "4"},
+        },
         "describe": {
             "seeded-a": _peer(),
             "seeded-b": _cluster_b(),
@@ -959,7 +996,7 @@ class _Harness(unittest.TestCase):
         # its program on PATH, and as python3 compiles a program: without this
         # module's `from __future__` import.
         self.stub_code = {}
-        for name, body in (("kubectl", _STUB_KUBECTL), ("gcloud", _STUB_GCLOUD), ("gh", _STUB_GH)):
+        for name, body in (("kubectl", _STUB_KUBECTL), ("gcloud", _STUB_GCLOUD), ("gh", _STUB_GH), ("curl", _STUB_CURL)):
             stub = self.bin / name
             stub.write_text(body, encoding="utf-8")
             stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
@@ -3511,6 +3548,65 @@ class AutoscaledReservationPoolRoleTest(_Harness):
         assert 'EXEMPT_VALUE = "exempt"' in watch
 
 
+
+class BigQueryTableSubjectTest(_Harness):
+    """The billing-export-table role's `bigquery-table/<dataset>.<table>`
+    subjects, read from the BigQuery API through gcloud's token and curl."""
+
+    VIEW = "billing_export_fixture.gcp_billing_export_v1_fixture"
+    ROWS = "billing_export_fixture_rows.rows"
+    ROLE = "billing-export-table"
+
+    def test_the_designed_state_is_not_drift(self):
+        done = self.run_script(_healthy_world())
+        assert "0 drifted, 0 not checked" in done.stderr, done.stderr
+        assert self.ROLE not in self.drift_files()
+        calls = self.log.read_text()
+        assert calls.count("gcloud auth print-access-token") == 2, calls
+        for name in (self.VIEW, self.ROWS):
+            dataset, table = name.split(".")
+            assert f"/projects/kube-agents-evals/datasets/{dataset}/tables/{table}" in calls, calls
+        # The token is handed to curl on standard input, never on its command line.
+        assert "stub-access-token" not in calls and "Bearer" not in calls, calls
+
+    def test_a_table_under_the_views_name_is_drift(self):
+        world = _healthy_world()
+        world["bigquery"][self.VIEW] = {"type": "TABLE", "numRows": "4"}
+        done = self.run_script(world)
+        assert self.ROLE in self.drift_files(), done.stderr
+        assert "VIEW" in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+    def test_a_table_the_rows_job_has_not_written_is_drift(self):
+        world = _healthy_world()
+        world["bigquery"][self.ROWS] = {"type": "TABLE", "numRows": "0"}
+        done = self.run_script(world)
+        assert self.ROLE in self.drift_files(), done.stderr
+        assert "numRows" in self.drift_files()[self.ROLE], self.drift_files()[self.ROLE]
+
+    def test_an_absent_view_is_drift(self):
+        world = _healthy_world()
+        del world["bigquery"][self.VIEW]
+        done = self.run_script(world)
+        assert self.ROLE in self.drift_files(), done.stderr
+
+    def test_a_refused_read_or_no_token_is_not_checked_and_never_drift(self):
+        for change in ({"bigquery": {self.VIEW: "UNREACHABLE", self.ROWS: "UNREACHABLE"}}, {"bigquery_token": "UNREACHABLE"}):
+            with self.subTest(change=sorted(change)):
+                world = _healthy_world() | change
+                done = self.run_script(world)
+                assert self.ROLE not in self.drift_files(), done.stderr
+                assert "0 drifted, 1 not checked" in done.stderr, done.stderr
+                assert f"fixture role '{self.ROLE}' could not be checked" in done.stderr, done.stderr
+
+    def test_the_catalog_refuses_a_malformed_bigquery_subject(self):
+        ffs = _load_module()
+        for subject in ("bigquery-table/billing-export.rows", "bigquery-table/rows", "bigquery-table/a.b.c", "bigquery-table/a.b*", "bigquery-table/A.b"):
+            with self.subTest(subject=subject):
+                assert not ffs.BIGQUERY_SUBJECT_RE.fullmatch(subject)
+                assert not ffs.PROJECT_SUBJECT_RE.fullmatch(subject)
+        assert ffs.BIGQUERY_SUBJECT_RE.fullmatch("bigquery-table/" + self.VIEW)
+
+
 class ReportTest(_Harness):
     """`--report` writes every catalog role's verdict as JSON, for the health
     bot's scan (scripts/eval_dashboard/fixture_state.py), which runs this
@@ -3546,6 +3642,7 @@ class ReportTest(_Harness):
         self.assertEqual(
             states,
             {
+                "billing-export-table": "converged",
                 "cgroup-blind-runtime": "converged",
                 "compute-class-affinity-workload": "converged",
                 "compute-class-toleration-workload": "converged",
