@@ -29,18 +29,34 @@ is still the only thing that executes it.
 
 Two more pieces are read and evaluated the same way: the loop `stop_process`
 waits in, whose longest wait is worked out for every call and held under a
-ceiling, and the jq program that reads the rows file, which is run here on a
+ceiling set by where the call is (in `cleanup`, the stops' waits summed
+against the exit trap's; a cell's anywhere else; a loop anywhere in
+`cleanup`, or a stop in another function it reaches, fails, since such a
+stop cannot be summed), and the jq program that reads the rows file, which is run here on a
 file with a row cut short. Everything else is a wiring pin: it holds the
 script's text and its order, says so, and does not show that a cancelled run
-behaves. For an interrupted sweep those are the order the record is owed and
-settled in, the signal traps, the `--max-time` on every `curl` and the
-`timeout`, with its length, on every `kubectl` through the proxy, the job
-summary appended once, that both readers of the rows file use that jq
-program, and how dropped lines are counted. Besides those: the name of the
-RSS growth column and the health probe's count and length, each against the
-README. Not checked: that the record's `rows` are the readable rows, which
-cell `last_finished_cell` names, and how long the `wait` after the proxy's
-SIGKILL and the cgroup removal take.
+behaves. For an interrupted sweep those are: the order the record is owed
+and settled in; the signal traps, and that they are the script's only traps;
+the `--max-time` on every `curl`; the `timeout`, with its length, on every
+`kubectl` in the script's code that is neither a listed mention that runs
+nothing (the table's text, a jq name, a log line, the `need` line) nor one
+of the two calls to the cluster itself (`kubectl --kubeconfig "$KC"
+--context "$CTX"` in `kc_admin`, and `kubectl config current-context
+--kubeconfig "$KC"`), which must name no other kubeconfig, context or
+server, keep the one assignment each variable has, and are made at the top
+level of setup, before the record is owed, apart from the one inside
+`kc_admin`; the lines that make a caller's `timeout` run to the cell's
+kill time; the job summary appended once; that both readers of the rows file
+use that jq program, and how dropped lines are counted. Besides those: the
+name of the RSS growth column; the readiness wait's loop, line by line, and
+the health probes' count, the loop's and the one after it, and their length,
+each against the README and the script's own message. Not checked: that the
+record's `rows` are the readable rows; which cell `last_finished_cell`
+names; how long the `wait` after the proxy's SIGKILL and the cgroup removal
+take; a command run through a variable or through a function that shadows
+it; a variable these pins read (`KC`, `CTX`, `kill_at`, `deadline`, `now`)
+set by anything but an assignment; how long the calls to the cluster itself
+take, which have no bound; and any interrupted run.
 """
 
 import json
@@ -59,6 +75,7 @@ _PROXY_DIR = _REPO_ROOT / "k8s-api-proxy" / "pkg" / "k8sapiproxy"
 _WATCHER_DIR = _REPO_ROOT / "k8s-operator" / "cmd" / "k8s-event-watcher"
 _PROXY_SERVER = _REPO_ROOT / "k8s-api-proxy" / "pkg" / "proxyserver" / "server.go"
 _SATURATION = _LANE / "saturation.sh"
+_LOAD_GENERATOR = _REPO_ROOT / "k8s-operator" / "cmd" / "kwok-load" / "load.go"
 _KUBE_PROXY_MANIFESTS = _REPO_ROOT / "k8s-operator" / "internal" / "controller" / "kube_proxy_manifests.go"
 
 #: `readonly NAME="value"` lines of the script, the only form its constants take.
@@ -152,8 +169,31 @@ _STOP_LOOP_SLEEP = re.compile(r'      sleep "\$(?P<constant>[A-Z_]+)"\n')
 #: Wherever on a line it is made: what follows the name is its arguments.
 _STOP_CALL = re.compile(r"\bstop_process (?P<arguments>.*)$", re.MULTILINE)
 _STOP_CALL_ARGUMENTS = re.compile(r'"\$PROXY_PID"(?: "\$(?P<grace>[A-Z_]+)")?')
-_STOP_CALL_START = 'stop_process "'
-_EXIT_STOP_GRACE = "EXIT_STOP_TIMEOUT_SECONDS"
+_STOP_FUNCTION = "stop_process"
+#: The exit trap's function. A stop made in it, or in a function it reaches,
+#: runs after the signal, whatever grace it passes.
+_EXIT_TRAP_FUNCTION = "cleanup"
+#: Every `trap` the script sets, in order: one for EXIT, the signals to an
+#: exit, and both signals ignored once the exit or a signal is being handled.
+_TRAP_LINE = re.compile(r"^.*(?<![\w-])trap(?![\w-]).*$", re.MULTILINE)
+_TRAPS = (
+    "trap '' INT TERM",
+    "trap cleanup EXIT",
+    "trap '' INT TERM",
+    "trap 'on_signal \"$SIGNAL_INT\" \"$SIGINT_EXIT\"' INT",
+    "trap 'on_signal \"$SIGNAL_TERM\" \"$SIGTERM_EXIT\"' TERM",
+)
+#: A top-level shell function, whole: on several lines or on one.
+_FUNCTION = re.compile(r"^(?P<name>[a-z_][a-z0-9_]*)\(\) \{(?:\n[\s\S]*?^\}| .*\})$", re.MULTILINE)
+#: A function definition in either syntax, at any depth, whatever its name:
+#: each must be one `_FUNCTION` read whole.
+_FUNCTION_DEFINITION = re.compile(r"^[ \t]*(?:function[ \t]+[\w:.-]+|[\w:.-]+[ \t]*\(\))", re.MULTILINE)
+#: A loop's `do` or `done`, as a word of its own, wherever it stands. The exit
+#: trap's function may hold neither: a stop in a loop runs more than once and
+#: cannot be summed, and deciding where a shell command may start is bash's
+#: lexer to do, not this file's. Quoted strings are not set apart, so a string
+#: in cleanup that holds the word ` do ` fails too.
+_LOOP_WORD = re.compile(r"(?<![\w$-])(?:do|done)(?![\w-])")
 #: The longest a stop may wait before SIGKILL. In the exit trap: a cancelled
 #: job is killed about ten seconds after its signal. Anywhere else: a minute,
 #: which a sweep of thirty cells can afford in each.
@@ -167,19 +207,92 @@ _CURL_USE = re.compile(r"(?<![\w-])curl(?=\s)")
 _CURL_NEEDED = re.compile(r"^need .*$", re.MULTILINE)
 # The one form of call this file can read: the flags first, the bound among them.
 _CURL_BOUND = re.compile(r'(?<![\w-])curl -\w+ --max-time "\$(?P<constant>[A-Z_]+)"')
-#: A CLI call through the proxy, and the `timeout` every one of them runs
-#: under, on its line or the line before. Every `timeout` in the script is
-#: read: the constant SIGKILL follows after, and how long the command may run.
-_PROXY_CLI_CALL = 'kubectl --kubeconfig "$CALLER_KUBECONFIG"'
+#: The CLI's name. Every place the script's code holds it is a listed mention
+#: or a use, whatever stands around it.
+_KUBECTL = "kubectl"
+#: The calls that go to the KWOK cluster itself, by how they start: `kc_admin`
+#: and the context lookup, both on the cluster's own kubeconfig. Any other
+#: `kubectl` is taken to go through the proxy and is held to the `timeout`.
+_KUBECTL_DIRECT = (
+    'kubectl --kubeconfig "$KC" --context "$CTX" ',
+    'kubectl config current-context --kubeconfig "$KC"',
+)
+#: What the rest of such a call, and a call of `kc_admin`, must not carry:
+#: another kubeconfig, context, cluster or server.
+_KUBECTL_RETARGET = re.compile(r"--(?:kubeconfig|context|cluster|server)(?![\w-])|KUBECONFIG|(?<!\S)-s(?![\w-])")
+_DIRECT_WRAPPER = "kc_admin"
+_DIRECT_WRAPPER_CALL = "kc_admin "
+#: The variables the direct forms name, each assigned once.
+_DIRECT_VARIABLES = ("KC", "CTX")
+#: Where the script's code names the CLI and runs nothing: the table's text,
+#: the jq names that carry a cell's counts, and a cell's log line. The `need`
+#: line, which names it as a tool, is left out the same way.
+_KUBECTL_NAMED = (
+    "every read is a new `kubectl` process",
+    "`kubectl get -o json` commands",
+    "`kubectl get --raw \\(.path)`",
+    "| kubectl runs | kubectl failures |",
+    "\\(.kubectl.runs) | \\(.kubectl.failures) | \\(.kubectl.throttled_after_retries) | \\(.kubectl.cut_off)",
+    '--argjson kubectl "$results_json"',
+    "kubectl: ($kubectl + {other_failure_sample: $failure_sample}),",
+    'refusals, kubectl $(jq -c . <<<"$results_json")',
+)
+_KUBECTL_UNREAD = (
+    "a kubectl this file cannot place: add a mention that runs nothing to _KUBECTL_NAMED, add a call to the cluster"
+    " itself to _KUBECTL_DIRECT, or put the call under a `timeout -k` this file can read"
+)
+#: The `timeout` a call through the proxy runs under, on its line or the line
+#: before. Every `timeout` in the script is read: the constant SIGKILL follows
+#: after, how long the command may run, and the command's first word.
 _TIMEOUT_USE = "timeout -"
-_TIMEOUT_CALL = re.compile(r'timeout -k "\$(?P<kill_after>[A-Z_]+)" "(?P<duration>[^"\n]+)" (?P<command>(?:\\\n +)?\S+ \S+ \S+)')
-#: The lengths a `timeout` may have: a cell's, for a read made once, and what
-#: is left until the cell's kill time, for a caller's.
-_TIMEOUT_DURATIONS = ("$SATURATION_CELL_SECONDS", "$(( kill_at - now ))")
+_TIMEOUT_CALL = re.compile(r'timeout -k "\$(?P<kill_after>[A-Z_]+)" "(?P<duration>[^"\n]+)" (?:\\\n +)?(?P<command>\S+)')
+#: The length a `timeout` has, by where it is: what is left until the cell's
+#: kill time for a caller's read, a cell's for a read made once.
+_CALLER_FUNCTION = "caller_loop"
+_CALLER_TIMEOUT_DURATION = "$(( kill_at - now ))"
+_CELL_TIMEOUT_DURATION = "$SATURATION_CELL_SECONDS"
+#: What makes that caller's length run to the cell's kill time: the clock, the
+#: kill time worked out once a cell, handed to the caller as it is, and the
+#: time read again straight before each read.
+_CLOCK = "\nnow_seconds() { date +%s; }\n"
+_CELL_KILL_TIME = (
+    '  started="$(now_seconds)"\n'
+    "  deadline=$(( started + SATURATION_CELL_SECONDS ))\n"
+    "  kill_at=$(( deadline + SATURATION_GRACE_SECONDS ))\n"
+)
+_CALLER_START = '    caller_loop "$index" "$deadline" "$kill_at" "$CELL_DIR" &\n'
+_CALLER_CALL = "caller_loop "
+_CALLER_LOCALS = '  local index="$1" deadline="$2" kill_at="$3" dir="$4"\n'
+_CALLER_READ_LEAD = (
+    '      now="$(now_seconds)"\n'
+    '      if [ -e "$stop_file" ] || [ "$now" -ge "$deadline" ]; then return 0; fi\n'
+)
+#: How often each is assigned in the script's code: where it is worked out,
+#: and for the two a caller is handed, where the caller takes its arguments.
+_ASSIGNMENTS = {"started": 1, "deadline": 2, "kill_at": 2}
 #: The longest SIGKILL may follow a `timeout`'s SIGTERM.
 _KILL_AFTER_CEILING_SECONDS = 10
-#: The README's sentence on the readiness wait, from the script's constants.
-_README_PROBES = "{passes} probes of up to {probe} seconds, a second apart"
+#: The README's sentence on the readiness wait, from the loop's constant plus
+#: the probes after the loop.
+_README_PROBES = "{probes} probes of up to {probe} seconds, a second apart"
+#: The wait itself: a counted loop, then whatever follows it. One probe of the
+#: health path, and the count the script's own message gives: the loop's
+#: constant plus the probes made after the loop.
+_HEALTH_WAIT_FUNCTION = "wait_proxy_healthy"
+_HEALTH_WAIT = re.compile(r'  for _ in \$\(seq 1 "\$(?P<passes>[A-Z_]+)"\); do\n(?P<loop>[\s\S]*?)  done\n(?P<after>[\s\S]*)')
+_HEALTH_PROBE = 'curl -fsS --max-time "$HEALTH_PROBE_TIMEOUT_SECONDS"'
+_HEALTH_PROBE_ARGUMENTS = ' --cacert "$PROXY_CERT" -o /dev/null "$PROXY_HEALTHZ_URL"'
+#: The loop's lines, whole: one probe that ends the wait, the test that the
+#: proxy still runs, one sleep. And a probe after the loop, whole.
+_HEALTH_LOOP = [
+    f"    {_HEALTH_PROBE}{_HEALTH_PROBE_ARGUMENTS} 2>/dev/null && return 0",
+    '    kill -0 "$PROXY_PID" 2>/dev/null || break',
+    '    sleep "$POLL_SECONDS"',
+]
+_HEALTH_PROBE_AFTER = f"  if {_HEALTH_PROBE}{_HEALTH_PROBE_ARGUMENTS}; then return 0; fi"
+_HEALTH_MESSAGE_COUNT = re.compile(
+    r" in \$\(\( (?P<passes>[A-Z_]+) \+ (?P<after>\d+) \)\) probes of up to \$\{HEALTH_PROBE_TIMEOUT_SECONDS\}s each, "
+)
 #: The jq program that reads the rows file, in the single quotes it is declared in.
 _ROWS_PARSE_PROGRAM = re.compile(r"^readonly ROWS_PARSE_JQ='(?P<program>[^'\n]*)'$", re.MULTILINE)
 #: Its form: `[source | filter | ...] as $name` bindings joined by ` | `.
@@ -275,6 +388,48 @@ def _function_body(text: str, name: str) -> str:
 def _code(text: str) -> str:
     """The script without its comment lines, which no parser here should read as code."""
     return "".join(line for line in text.splitlines(keepends=True) if not line.lstrip().startswith("#"))
+
+
+def _function_spans(code: str) -> dict:
+    """Where each top-level shell function starts and ends in the script's code, by name.
+
+    Fails when the script defines a function this cannot read whole: nested,
+    in the `function` syntax, or twice under one name.
+    """
+    spans = {match.group("name"): match.span() for match in _FUNCTION.finditer(code)}
+    defined = len(_FUNCTION_DEFINITION.findall(code))
+    if defined != len(spans):
+        raise AssertionError(f"saturation.sh defines {defined} functions and this file reads {len(spans)} of them whole")
+    return spans
+
+
+def _command_rest(code: str, at: int) -> str:
+    """From `at` to the end of the command line it is on, backslash continuations included."""
+    end = code.index("\n", at)
+    # An odd run of backslashes ends in one that continues the line; an even run is escaped backslashes.
+    while (end - len(code[:end].rstrip("\\"))) % 2 == 1:
+        end = code.index("\n", end + 1)
+    return code[at:end]
+
+
+def _exit_trap_spans(code: str) -> list:
+    """The spans of the exit trap's function and of every function it reaches, `stop_process` aside.
+
+    A function is reached when its name stands as a word in the body of one
+    already reached: more than the calls, never fewer.
+    """
+    spans = _function_spans(code)
+    if _EXIT_TRAP_FUNCTION not in spans:
+        raise AssertionError(f"saturation.sh no longer declares {_EXIT_TRAP_FUNCTION}() at the top level")
+    reached = [_EXIT_TRAP_FUNCTION]
+    for name in reached:
+        body = code[slice(*spans[name])]
+        for other in spans:
+            if other in reached or other == _STOP_FUNCTION:
+                continue
+            if re.search(rf"(?<![\w-]){re.escape(other)}(?![\w-])", body):
+                reached.append(other)
+    return [spans[name] for name in reached]
 
 
 def _stop_wait_seconds(text: str, constants: dict, grace) -> float:
@@ -434,6 +589,15 @@ class ScaleLaneWiringTest(unittest.TestCase):
     def test_watcher_sync_line_is_still_logged(self):
         self.assertIn(self.script["WATCHER_SYNC_LINE"], (_WATCHER_DIR / "reload.go").read_text())
 
+    def test_load_generator_knows_the_proxys_own_refusal(self):
+        """kwok-load tells the proxy's 429 from the API server's by the prefix of the proxy's Status messages."""
+        self.assertEqual(
+            _go_string_constant(_LOAD_GENERATOR, "proxyMessagePrefix"),
+            _go_string_constant(_PROXY_DIR / "policy.go", "messagePrefix"),
+        )
+        # The shared cap's refusal still opens with that prefix.
+        self.assertRegex((_PROXY_DIR / "handler.go").read_text(), r'throttledMessage\s*=\s*messagePrefix \+ "')
+
     def test_dispatch_choices_are_the_profile_files(self):
         """A profile file without a dispatch option is silently undispatchable, and the reverse fails late."""
         workflow = yaml.safe_load(_WORKFLOW.read_text())
@@ -587,27 +751,51 @@ class SaturationWiringTest(unittest.TestCase):
         `stop_process` is read and its loop timed for every call: the passes
         its grace allows, each as long as the loop's sleeps. An uncounted
         loop, a line that cannot be timed, a grace over the ceiling, or a
-        call this file cannot read fails.
+        call this file cannot read fails. The ceiling is set by where the
+        call is, not by what it passes. In `cleanup` the waits of all its
+        stops together are held to the exit trap's. A stop in a loop, or in
+        another function `cleanup` reaches, cannot be summed, so `cleanup`
+        may hold no loop at all (no `do` or `done` as a word, a quoted one
+        included) and no such stop. Anywhere else each is held to a cell's.
+        That `cleanup` is the one exit trap, among the traps listed, is a
+        wiring pin.
         """
         text = _SATURATION.read_text()
         self.assertEqual(text.count('wait "$PROXY_PID"'), 0)
         code = _code(text)
-        calls = _STOP_CALL.findall(code)
+        self.assertEqual([line.strip() for line in _TRAP_LINE.findall(code)], list(_TRAPS))
+        trap_start, trap_end = _function_spans(code)[_EXIT_TRAP_FUNCTION]
+        exit_spans = _exit_trap_spans(code)
+        calls = list(_STOP_CALL.finditer(code))
         self.assertGreater(len(calls), 0)
-        self.assertEqual(len(calls), code.count(_STOP_CALL_START))
-        graces = []
-        for arguments in calls:
-            with self.subTest(call=arguments):
+        self.assertEqual(len(calls), code.count(_STOP_FUNCTION) - 1, "a use of stop_process that is not a call this file can read")
+        exit_seconds = []
+        for found in calls:
+            arguments = found.group("arguments")
+            on_exit = any(start <= found.start() < end for start, end in exit_spans)
+            with self.subTest(call=arguments, in_exit_trap=on_exit):
                 call = _STOP_CALL_ARGUMENTS.fullmatch(arguments)
                 self.assertIsNotNone(call, "a stop_process call this file cannot read")
-                graces.append(call.group("grace"))
-                ceiling = _EXIT_STOP_CEILING_SECONDS if call.group("grace") == _EXIT_STOP_GRACE else _CELL_STOP_CEILING_SECONDS
                 seconds = _stop_wait_seconds(text, self.script, call.group("grace"))
                 self.assertGreater(seconds, 0)
-                self.assertLessEqual(seconds, ceiling)
-        # The exit trap's stop is the one call with the short grace.
-        self.assertEqual(graces.count(_EXIT_STOP_GRACE), 1)
-        self.assertIn('    stop_process "$PROXY_PID" "$EXIT_STOP_TIMEOUT_SECONDS"\n', _function_body(text, "cleanup"))
+                if not on_exit:
+                    self.assertLessEqual(seconds, _CELL_STOP_CEILING_SECONDS)
+                    continue
+                self.assertTrue(
+                    trap_start <= found.start() < trap_end,
+                    "a stop in a function the exit trap reaches cannot be summed: make it in cleanup itself",
+                )
+                before = code[trap_start : found.start()]
+                self.assertEqual(before.rsplit("\n", 1)[-1].strip(), "", "a stop in cleanup that is not a line of its own")
+                self.assertEqual(
+                    _LOOP_WORD.findall(code[trap_start:trap_end]),
+                    [],
+                    "cleanup holds a loop, so its stops cannot be summed: loop in a function that makes no stop",
+                )
+                exit_seconds.append(seconds)
+        # The exit trap stops the proxy itself, and all its stops fit in what a cancelled job has left.
+        self.assertGreater(len(exit_seconds), 0)
+        self.assertLessEqual(sum(exit_seconds), _EXIT_STOP_CEILING_SECONDS, "the exit trap's stops together wait too long")
 
     def test_record_is_owed_from_before_the_first_cell_until_it_is_in_place(self):
         """A wiring pin, of text and order, not of a cancelled run: where the owed flag is raised and where it is dropped.
@@ -697,19 +885,80 @@ class SaturationWiringTest(unittest.TestCase):
 
         A trap runs once the foreground command returns, so one that never
         does holds the record. This holds the flags and what they are set
-        to, not a cancelled run, and not the script's other waits.
+        to, not a cancelled run, and not the script's other waits. Every
+        place the code holds the word `kubectl` is found. A listed mention
+        that runs nothing is left out. One that starts as a listed call to
+        the cluster itself and names no other target after that start is
+        left alone, and so is a call of `kc_admin`; each has no bound, so
+        each must stand at the top level of the script, in no function,
+        above the line that makes the record owed: where a line is in the
+        file says when it runs only outside a function. The one inside
+        `kc_admin` itself is the exception. Every other one, however it
+        names the proxy, must be the command of a `timeout` read here.
         """
         text = _code(_SATURATION.read_text())
+        caller_start, caller_end = _function_spans(text)[_CALLER_FUNCTION]
         timeouts = list(_TIMEOUT_CALL.finditer(text))
         self.assertEqual(len(timeouts), text.count(_TIMEOUT_USE), "a `timeout` this file cannot read")
         for call in timeouts:
             with self.subTest(timeout=call.group(0)):
-                self.assertIn(call.group("duration"), _TIMEOUT_DURATIONS)
+                # A caller's read ends by the cell's kill time; a read made once, within a cell's length.
+                in_caller = caller_start <= call.start() < caller_end
+                self.assertEqual(call.group("duration"), _CALLER_TIMEOUT_DURATION if in_caller else _CELL_TIMEOUT_DURATION)
                 kill_after = int(self.script[call.group("kill_after")])
                 self.assertGreater(kill_after, 0)
                 self.assertLessEqual(kill_after, _KILL_AFTER_CEILING_SECONDS)
-        bounded = [call for call in timeouts if call.group("command").lstrip("\\\n ") == _PROXY_CLI_CALL]
-        self.assertEqual(len(bounded), text.count(_PROXY_CLI_CALL))
+        named = text
+        for mention in _KUBECTL_NAMED:
+            with self.subTest(mention=mention):
+                self.assertIn(mention, text, "a mention the script no longer makes; drop it from _KUBECTL_NAMED")
+            named = named.replace(mention, " " * len(mention))
+        named = _CURL_NEEDED.sub(lambda need: " " * len(need.group(0)), named)
+        uses = [use.start() for use in re.finditer(_KUBECTL, named)]
+        for form in _KUBECTL_DIRECT:
+            with self.subTest(direct=form):
+                self.assertTrue(
+                    any(text.startswith(form, at) for at in uses), "a call the script no longer makes; drop it from _KUBECTL_DIRECT"
+                )
+        direct = [
+            at
+            for at in uses
+            for form in _KUBECTL_DIRECT
+            if text.startswith(form, at) and not _KUBECTL_RETARGET.search(_command_rest(text, at + len(form)))
+        ]
+        through_proxy = [at for at in uses if at not in direct]
+        self.assertGreater(len(through_proxy), 0)
+        bounded = [call.start("command") for call in timeouts]
+        for at in through_proxy:
+            with self.subTest(kubectl=_command_rest(text, text.rindex("\n", 0, at) + 1).strip()):
+                self.assertIn(at, bounded, _KUBECTL_UNREAD)
+        self.assertEqual(len(through_proxy), len([at for at in bounded if at in through_proxy]))
+        # The hot path: a caller's read is one of them.
+        self.assertEqual(len([at for at in through_proxy if caller_start <= at < caller_end]), 1)
+        # The calls left alone go where the script's one kubeconfig and context of the cluster point, in setup.
+        for name in _DIRECT_VARIABLES:
+            with self.subTest(assigned=name):
+                self.assertEqual(len(re.findall(rf"(?<!\w){name}=", text)), 1)
+        wrapped = [call.start() for call in re.finditer(_DIRECT_WRAPPER_CALL, text)]
+        self.assertEqual(len(wrapped), text.count(_DIRECT_WRAPPER) - 1, "a use of kc_admin that is not its definition or a call")
+        for at in wrapped:
+            with self.subTest(kc_admin=_command_rest(text, at)):
+                self.assertIsNone(_KUBECTL_RETARGET.search(_command_rest(text, at)), "kc_admin handed another target")
+        # A function is defined above that line and may run below it, so only a line in no function is placed by its offset.
+        owed = text.index("\nRECORD_OWED=true\n")
+        spans = _function_spans(text)
+        wrapper_start, wrapper_end = spans[_DIRECT_WRAPPER]
+        in_wrapper = [at for at in direct if wrapper_start <= at < wrapper_end]
+        self.assertEqual(len(in_wrapper), 1, "kc_admin is no longer one direct call")
+        for at in direct + wrapped:
+            if at in in_wrapper:
+                continue
+            with self.subTest(unbounded=_command_rest(text, at)):
+                self.assertTrue(
+                    at < owed and not any(start <= at < end for start, end in spans.values()),
+                    "a call to the cluster itself has no bound: move it to top-level setup before the record is owed, or bound it",
+                )
+
         bounds = list(_CURL_BOUND.finditer(text))
         self.assertGreater(len(bounds), 0)
         self.assertEqual(
@@ -724,11 +973,56 @@ class SaturationWiringTest(unittest.TestCase):
                 self.assertGreater(seconds, 0)
                 self.assertLessEqual(seconds, _CURL_CEILING_SECONDS)
 
+    def test_a_callers_timeout_runs_to_the_cells_kill_time(self):
+        """A wiring pin: the two operands of a caller's `timeout` length are made by these lines and no others.
+
+        The kill time is worked out once a cell from its start, its length
+        and the grace, and handed to the caller as it is; the caller reads
+        the time straight before each read, and returns once the deadline
+        has passed, so the length is positive. Text and order only: nothing
+        here runs a caller.
+        """
+        text = _code(_SATURATION.read_text())
+        spans = _function_spans(text)
+        cell = text[slice(*spans["run_cell"])]
+        caller = text[slice(*spans[_CALLER_FUNCTION])]
+        self.assertIn(_CLOCK, text)
+        self.assertIn(_CELL_KILL_TIME, cell)
+        self.assertIn(_CALLER_START, cell)
+        self.assertEqual(text.count(_CALLER_CALL), 1)
+        self.assertLess(cell.index(_CELL_KILL_TIME), cell.index(_CALLER_START))
+        self.assertIn(_CALLER_LOCALS, caller)
+        for name, times in _ASSIGNMENTS.items():
+            with self.subTest(assigned=name):
+                self.assertEqual(len(re.findall(rf"(?<!\w){name}=", text)), times)
+        # The time is read once a pass, and the read follows it at once.
+        self.assertIn(_CALLER_READ_LEAD + _CALLER_READ_BLOCK, caller)
+        self.assertEqual(len(re.findall(r"(?<!\w)now=", caller)), 1)
+
     def test_readme_gives_the_readiness_wait_as_the_script_makes_it(self):
-        """A wiring pin: the README's count of health probes and their length are the script's constants."""
+        """A wiring pin: the README and the script's own message count the loop's health probes and the one after it.
+
+        The loop is read line by line and must be one probe, the test that
+        the proxy still runs and one sleep of a second, so a pass makes one
+        probe and the probes are a second apart; a probe after the loop must
+        be a line of the one form counted. The message prints the loop's
+        constant plus that count as written, and the README gives its value.
+        """
         self.assertEqual(self.script["POLL_SECONDS"], "1")
+        body = _function_body(_code(_SATURATION.read_text()), _HEALTH_WAIT_FUNCTION)
+        wait = _HEALTH_WAIT.fullmatch(body[body.index("  for ") :])
+        self.assertIsNotNone(wait, "wait_proxy_healthy is no longer one counted loop and what follows it")
+        self.assertEqual(wait.group("loop").splitlines(), _HEALTH_LOOP, "the readiness loop holds a line this file cannot read")
+        after = wait.group("after").splitlines().count(_HEALTH_PROBE_AFTER)
+        self.assertEqual(body.count("curl "), 1 + after, "a probe of another form than the ones counted here")
+        message = _HEALTH_MESSAGE_COUNT.findall(wait.group("after"))
+        self.assertEqual(
+            message,
+            [(wait.group("passes"), str(after))],
+            "the message's count is not the loop's constant plus the probes made after the loop",
+        )
         sentence = _README_PROBES.format(
-            passes=self.script["PROXY_START_TIMEOUT_SECONDS"], probe=self.script["HEALTH_PROBE_TIMEOUT_SECONDS"]
+            probes=int(self.script[wait.group("passes")]) + after, probe=self.script["HEALTH_PROBE_TIMEOUT_SECONDS"]
         )
         self.assertIn(sentence, " ".join(_README.read_text().split()))
 

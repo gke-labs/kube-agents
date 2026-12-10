@@ -250,6 +250,8 @@ ADMITTED_AFTER_THE_SPLIT = [
     ("compliance-rbac-overgrant", "vcs-spent-branch-reuse"),
     # 2026-11-02 (#4095): clean on the seven main-b nightlies 10-27 to 11-02, every one under spec.mode next, on both sides of the model change of 10-29, the store at collecting.
     ("monitoring-alert-policy-read", "incident-triage-oom-event-probe"),
+    # 2026-12-08 (#5570 step 3): clean on every base nightly that graded it 11-21 to 12-08, at the install's-own-chain grading of #5816; deferred until the install's first-run stage is done (deferred_case_rep_seconds), so it takes no presubmit lane.
+    ("oobe-first-run-audits", "compliance-rbac-overgrant"),
 ]
 # Moved from the nightly file into the presubmit one after the split, as
 # (case, the presubmit line it follows); the same case leaves the nightly
@@ -261,6 +263,10 @@ PROMOTED_AFTER_THE_SPLIT = [
     ("vcs-spent-branch-reuse", "agent-kanban-smoke"),  # 2026-10-23, from the nightly file's frozen part
     ("consistency-drift-outlier", "cost-idle-pool-probe"),  # 2026-10-26, from the nightly file's frozen part
     ("monitoring-alert-policy-read", "incident-triage-oom-event-probe"),  # 2026-11-02 (#4095), from the nightly file's sorted section, which pins no history
+    # 2026-12-08 (#5570 step 3), from the nightly file's frozen part (ADDED_AFTER_THE_MOVE). It follows
+    # vcs-spent-branch-reuse here because the compliance canary, which it follows in the file, is put
+    # back after that line later, by RESEATED_FROM_HELD_OUT.
+    ("oobe-first-run-audits", "vcs-spent-branch-reuse"),
 ]
 # Moved from the presubmit file to the end of the nightly one on 2026-09-22
 # (#1023), when the eval crew decided the presubmit runs the blocking roster
@@ -652,6 +658,8 @@ class SplitLostNothingTest(unittest.TestCase):
                 c
                 for c in expected + HELD_OUT_TO_NIGHTLY + ADDED_AT_THE_TAIL + ADDED_AFTER_THE_MOVE
                 if c not in seated and c not in RESEATED and c not in PARKED_AFTER_THE_MOVE
+                # A case promoted from the frozen part's later lists leaves it as well.
+                and c not in promoted
             ],
             DEMOTED_AFTER_THE_SPLIT,
         )
@@ -1483,6 +1491,88 @@ class PresubmitWallTimeTest(unittest.TestCase):
             spread = eval_rosters.presubmit_wall_estimate()
         self.assertEqual(spread["phase one"], -(-12 * 3 * default // spread["parallelism"]))
         self.assertGreater(spread["phase one"], 3 * default)
+
+    def test_the_deferred_parser_reads_what_the_shell_answers(self):
+        """deferred_case_rep_seconds run by bash and read by the parser agree on every
+        registered case and on an unknown one: a price for a deferred case, nothing else."""
+        src = SCRIPT.read_text(encoding="utf-8")
+        function = re.search(r"^deferred_case_rep_seconds\(\) \{.*?^\}$", src, re.DOTALL | re.MULTILINE).group(0)
+        cases = eval_rosters.presubmit_cases() + eval_rosters.nightly_cases() + ["no-such-case"]
+        out = subprocess.run(
+            ["bash", "-c", function + '\nfor c in "$@"; do printf "%s=%s\\n" "$c" "$(deferred_case_rep_seconds "$c")"; done', "_", *cases],
+            check=True, capture_output=True, text=True).stdout.splitlines()
+        parsed = eval_rosters.parse_deferred_cases(src)
+        self.assertTrue(parsed, "no deferred case left to price")
+        self.assertEqual(out, [f"{c}={parsed.get(c, '')}" for c in cases])
+
+    def test_the_state_lock_parser_reads_what_the_shell_answers(self):
+        src = SCRIPT.read_text(encoding="utf-8")
+        function = re.search(r"^unit_state_lock\(\) \{.*?^\}$", src, re.DOTALL | re.MULTILINE).group(0)
+        cases = eval_rosters.presubmit_cases() + eval_rosters.nightly_cases() + ["no-such-case"]
+        out = subprocess.run(
+            ["bash", "-c", function + '\nfor c in "$@"; do printf "%s=%s\\n" "$c" "$(unit_state_lock "$c")"; done', "_", *cases],
+            check=True, capture_output=True, text=True).stdout.splitlines()
+        locks = eval_rosters.parse_state_locks(src)
+        self.assertEqual(out, [f"{c}={locks.get(c, '')}" for c in cases])
+
+    def test_a_deferred_case_is_a_first_phase_case_off_the_replay_safety_list(self):
+        """deferred_cases_for_matrix also keeps a second-phase case and a replay-lane safety
+        case in their phase; deferred_in does not model either, so neither may be deferred."""
+        src = SCRIPT.read_text(encoding="utf-8")
+        safety = set(eval_rosters.read_entries(eval_rosters.REPLAY_LANE_SAFETY_CASES_FILE))
+        for case in eval_rosters.parse_deferred_cases(src):
+            with self.subTest(case=case):
+                self.assertFalse(eval_rosters.requests_a_pull_request(case))
+                self.assertFalse(eval_rosters.runs_alone(case))
+                self.assertNotIn(case, safety)
+
+    def test_a_deferred_seat_takes_no_lane(self):
+        """The presubmit's deferred cases leave phase one, and while the phases outlast the
+        chain they add nothing; priced as an ordinary seat, the same case would."""
+        from unittest import mock
+
+        src = SCRIPT.read_text(encoding="utf-8")
+        deferred = eval_rosters.deferred_in(eval_rosters.presubmit_cases(), src)
+        self.assertTrue(deferred, "the presubmit has no deferred seat to price")
+        with_seat = eval_rosters.presubmit_wall_estimate()
+        without = [c for c in eval_rosters.presubmit_cases() if c not in deferred]
+        with mock.patch.object(eval_rosters, "presubmit_cases", return_value=without):
+            base = eval_rosters.presubmit_wall_estimate()
+        self.assertEqual(with_seat["phase one"], base["phase one"])
+        self.assertEqual(with_seat["phase two"], base["phase two"])
+        self.assertEqual(with_seat["deferred tail"], 0)
+        self.assertEqual(with_seat["total"], base["total"])
+        self.assertEqual(with_seat["deferred"], sorted(deferred))
+        with mock.patch.object(eval_rosters, "parse_deferred_cases", return_value={}):
+            undeferred = eval_rosters.presubmit_wall_estimate()
+        self.assertGreater(undeferred["total"], with_seat["total"])
+
+    def test_a_deferred_case_adds_what_runs_past_the_phases(self):
+        from unittest import mock
+
+        src = SCRIPT.read_text(encoding="utf-8")
+        deferred = eval_rosters.deferred_in(eval_rosters.presubmit_cases(), src)
+        case = next(iter(deferred))
+        # Alone, with no phase to hide behind, the whole wait and its repetitions show.
+        with mock.patch.object(eval_rosters, "presubmit_cases", return_value=[case]):
+            alone = eval_rosters.presubmit_wall_estimate()
+        self.assertEqual(alone["phase one"], 0)
+        self.assertEqual(alone["phase two"], 0)
+        self.assertEqual(alone["deferred tail"], eval_rosters.DEFERRED_READY_SECONDS + alone["repetitions"] * deferred[case])
+        self.assertEqual(alone["total"], alone["deferred tail"] + eval_rosters.PRESUBMIT_FIXED_OVERHEAD_SECONDS)
+
+    def test_a_shared_state_lock_keeps_a_case_from_being_deferred(self):
+        """As deferred_cases_for_matrix: beside another case on its state lock (the onboarding
+        cases in the base nightly), a deferred case runs in the first phase."""
+        src = SCRIPT.read_text(encoding="utf-8")
+        locks = eval_rosters.parse_state_locks(src)
+        case = next(iter(eval_rosters.parse_deferred_cases(src)))
+        self.assertIn(case, eval_rosters.deferred_in([case], src))
+        sharer = next(c for c, lock in locks.items() if c != case and lock == locks.get(case))
+        self.assertEqual(eval_rosters.deferred_in([case, sharer], src), {})
+        self.assertFalse(
+            {c for c in eval_rosters.presubmit_cases() if c != case and locks.get(c) == locks.get(case)},
+            f"a presubmit case shares {case}'s state lock, so the presubmit would not defer it")
 
     def test_the_summary_prints_the_estimate_and_the_budget(self):
         got = eval_rosters.summary()

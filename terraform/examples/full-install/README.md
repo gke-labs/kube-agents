@@ -31,7 +31,9 @@ install without the interview.
   [Remote state](#remote-state)), its read-only project roles, optionally
   (`enable_calendar_mode_advice = true`) a project custom role carrying
   `compute.advice.calendarMode` alone for the capacity-obtainability skill's
-  future-window probe, and the Workload
+  future-window probe, optionally (`billing_export`) the two custom roles of the
+  [billing export queries](../../../docs/site/src/content/docs/deploy/billing-queries.md)
+  with the chart's `billingExport` setting, and the Workload
   Identity binding to the agent KSA (`agent_ksa_name`,
   `kubeagents-platform-agent` by default; see
   [IAM roles](#iam-roles-permission_set-and-project_roles) below), and, when

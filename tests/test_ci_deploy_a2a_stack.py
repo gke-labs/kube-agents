@@ -1,13 +1,13 @@
 """The smoke pipeline deploys the A2A stack on every run.
 
-`hack/ci-deploy.sh` has one path: section 4 names the eight A2A images (the
+`hack/ci-deploy.sh` has one path: section 4 names the seven A2A images (the
 pull request's own builds, or the candidate's published ones on the
 release-candidate path) and fills the operator.extraEnv values the release
 expands (the five image overrides, the inject door's flag, and two settings of
 the bridge the operator renders: its image and its concurrency; its executor is
 left to the bridge's default, api, which the start-line wait requires; and the
 card stop), the Cloud Build's `a2a` and `a2a-bridge` steps run with `docker`
-stubbed build and push those eight in order with the bridge FROM this build's
+stubbed build and push those seven in order with the bridge FROM this build's
 platform image, and the concurrency guard runs against the values it refuses
 and admits. EVAL_MODE_NEXT, the flag that once chose this path, is read
 nowhere: the build section runs the same with it unset and in every spelling,
@@ -64,7 +64,6 @@ _CONTROLLER = _REPO_ROOT / "k8s-operator" / "internal" / "controller"
 _A2A_MANIFESTS = _CONTROLLER / "platformagent_a2a_manifests.go"
 _A2A_CALLOUT = _CONTROLLER / "platformagent_a2a_callout.go"
 _A2A_VERIFIER = _CONTROLLER / "platformagent_a2a_verifier.go"
-_A2A_CONSOLE = _CONTROLLER / "platformagent_a2a_console.go"
 _A2A_MCP = _CONTROLLER / "platformagent_a2a_mcp.go"
 _A2A_BRIDGE = _CONTROLLER / "platformagent_a2a_bridge.go"
 _A2A_GATEWAY_LEASE = _CONTROLLER / "platformagent_a2a_gateway_lease.go"
@@ -84,7 +83,7 @@ _A2A_SUBSTITUTIONS = (
     "_A2A_CALLOUT_URI",
     "_A2A_WORKER_URI",
     "_A2A_VERIFIER_URI",
-    "_A2A_CONSOLE_URI",
+    "_A2A_TOOLS_URI",
     "_A2A_BRIDGE_URI",
     "_A2A_DISPATCHER_URI",
     "_A2A_TEAMS_INBOUND_URI",
@@ -92,10 +91,11 @@ _A2A_SUBSTITUTIONS = (
     "_PERSONA_TSE_URI",
     "_PERSONA_FLEET_AUDIT_URI",
     "_PERSONA_HELPERS_URI",
-    "_A2A_TOOLS_URI",
+    "_PERSONA_HELPERS_CLUSTER_URI",
+    "_PERSONA_PROJECT_PLANNER_URI",
 )
-_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-console", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-helpers", "a2a-tools")
-_A2A_DOCKERFILE_SUFFIXES = ("gateway", "authcallout", "worker", "verifier", "console", "tools", "dispatcher", "teams-inbound")
+_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-tools", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-helpers", "persona-helpers-cluster", "persona-project-planner")
+_A2A_DOCKERFILE_SUFFIXES = ("gateway", "authcallout", "worker", "verifier", "tools", "dispatcher", "teams-inbound")
 _PLATFORM_URI = f"{_AR_REPO}/platform-agent:{_TAG}"
 # The retired flag, in the spellings a job environment could still carry.
 _FLAG_SPELLINGS = (None, "", "0", "1", "true", "yes")
@@ -354,7 +354,8 @@ class A2AStackTest(unittest.TestCase):
             # not override it leaves the Deployment on a private dev registry
             # it cannot pull, and every executor refuses every task.
             go_constant(_A2A_VERIFIER, "a2aVerifierImageEnvVar"),
-            go_constant(_A2A_CONSOLE, "a2aConsoleImageEnvVar"),
+            # The tools image the MCP server and the curator run from.
+            go_constant(_A2A_MCP, "a2aToolsImageEnvVar"),
         )
         expected = []
         for index, (env_var, image) in enumerate(zip(env_vars, _A2A_IMAGES[:5], strict=True)):
@@ -422,6 +423,8 @@ class A2AStackTest(unittest.TestCase):
             ("profiles.fleetAudit.harness", "a2a-worker"),
             ("profiles.helpers.persona", "persona-helpers"),
             ("profiles.helpers.harness", "a2a-worker"),
+            ("profiles.helpersCluster.persona", "persona-helpers-cluster"),
+            ("profiles.helpersCluster.harness", "a2a-worker"),
         ):
             expected += [
                 "--set-string",
@@ -453,14 +456,6 @@ class A2AStackTest(unittest.TestCase):
             f"operator.extraEnv[13].name={go_constant(_A2A_TEAMS_INBOUND, 'a2aTeamsInboundImageEnvVar')}",
             "--set-string",
             f"operator.extraEnv[13].value={_AR_REPO}/a2a-teams-inbound:{_TAG}",
-        ]
-        # The tools image the MCP server and the curator run from, at this
-        # build, under the name the operator reads it by.
-        expected += [
-            "--set-string",
-            f"operator.extraEnv[14].name={go_constant(_A2A_MCP, 'a2aToolsImageEnvVar')}",
-            "--set-string",
-            f"operator.extraEnv[14].value={_AR_REPO}/a2a-tools:{_TAG}",
         ]
         self.assertEqual(args, expected)
         # Nothing names the executor setting, under any index: set to anything,
@@ -626,9 +621,7 @@ class A2AStackTest(unittest.TestCase):
         self.assertEqual(values[12], "operator.extraEnv[12].value=true")
         # The Teams inbound receiver, at the candidate's published image (#1034).
         self.assertEqual(values[13], f"operator.extraEnv[13].value={_RC_REGISTRY_PREFIX}/a2a-teams-inbound:{_RC_COMMIT_SHA}")
-        # The tools image, at the candidate's published image.
-        self.assertEqual(values[14], f"operator.extraEnv[14].value={_RC_REGISTRY_PREFIX}/a2a-tools:{_RC_COMMIT_SHA}")
-        self.assertEqual(len(values), 15, values)
+        self.assertEqual(len(values), 14, values)
         self.assertNotIn(_AR_REPO, result.stdout)
         # The names are the ones the release publishes.
         common = text(_REPO_ROOT / "scripts" / "release" / "common.sh")
@@ -1950,7 +1943,6 @@ class BridgeImageBuildTest(unittest.TestCase):
             ("a2a-worker", "A2A_WORKER_IMAGE"),
             ("a2a-authcallout", "A2A_CALLOUT_IMAGE"),
             ("a2a-verifier", "A2A_VERIFIER_IMAGE"),
-            ("a2a-console", "A2A_CONSOLE_IMAGE"),
             ("a2a-tools", "A2A_TOOLS_IMAGE"),
             ("a2a-dispatcher", "A2A_DISPATCHER_IMAGE"),
             ("hermes-bridge", "A2A_BRIDGE_IMAGE"),
@@ -1958,14 +1950,14 @@ class BridgeImageBuildTest(unittest.TestCase):
             self.assertEqual(by_name[name]["override"], override)
             self.assertEqual(by_name[name]["tagPolicy"], "release")
 
-    def test_the_a2a_step_starts_at_once_and_builds_the_eight_in_order(self) -> None:
-        """The eight A2A images do not depend on the platform image, so their
+    def test_the_a2a_step_starts_at_once_and_builds_the_seven_in_order(self) -> None:
+        """The seven A2A images do not depend on the platform image, so their
         step must not queue behind it."""
         self.assertEqual(build_step("a2a")["waitFor"], ["-"])
         result = run_build_step("a2a", next_stack_substitutions(), 'docker() { echo "docker $*"; }')
         self.assertEqual(result.returncode, 0, result.stderr)
         expected = []
-        for suffix, image in zip(_A2A_DOCKERFILE_SUFFIXES, (*_A2A_IMAGES[:5], "a2a-tools", "a2a-dispatcher", "a2a-teams-inbound"), strict=True):
+        for suffix, image in zip(_A2A_DOCKERFILE_SUFFIXES, (*_A2A_IMAGES[:5], "a2a-dispatcher", "a2a-teams-inbound"), strict=True):
             uri = f"{_AR_REPO}/{image}:{_TAG}"
             # The worker's Dockerfile copies the credential broker's shim client
             # from agents/platform/scripts, so it builds from the repository
@@ -1973,23 +1965,31 @@ class BridgeImageBuildTest(unittest.TestCase):
             # gateway and the callout stay on the a2a/ module root.
             context = "." if suffix == "worker" else "a2a"
             extra = f" --build-arg KUBE_AGENTS_VERSION={_KUBE_AGENTS_VERSION}" if suffix == "worker" else ""
-            expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.{suffix} --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian{extra} {context}")
+            expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.{suffix} --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian{extra} {context}")
             expected.append(f"docker push {uri}")
         # The cluster persona, from its own directory, as the ghcr workflow builds it.
         uri = f"{_AR_REPO}/persona-cluster:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-cluster --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/cluster/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-cluster --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/cluster/persona")
         expected.append(f"docker push {uri}")
         # The tse persona, the same way (#3842).
         uri = f"{_AR_REPO}/persona-tse:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-tse --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/tse/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-tse --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/tse/persona")
         expected.append(f"docker push {uri}")
         # The fleet-audit persona, the same way (#5623).
         uri = f"{_AR_REPO}/persona-fleet-audit:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-fleet-audit --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/fleet-audit/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-fleet-audit --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/fleet-audit/persona")
         expected.append(f"docker push {uri}")
         # The helpers persona, the same way (#5622).
         uri = f"{_AR_REPO}/persona-helpers:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-helpers --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-helpers --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers/persona")
+        expected.append(f"docker push {uri}")
+        # The helpers-cluster persona, the same way (#5622).
+        uri = f"{_AR_REPO}/persona-helpers-cluster:{_TAG}"
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-helpers-cluster --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers-cluster/persona")
+        expected.append(f"docker push {uri}")
+        # The project planner persona, the same way (#8279).
+        uri = f"{_AR_REPO}/persona-project-planner:{_TAG}"
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-project-planner --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/project-planner/persona")
         expected.append(f"docker push {uri}")
         self.assertEqual(result.stdout.splitlines(), expected)
 

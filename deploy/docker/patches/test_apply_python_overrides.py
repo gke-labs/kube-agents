@@ -53,8 +53,9 @@ DOCKERFILE = pathlib.Path(__file__).resolve().parents[1] / "Dockerfile"
 UV_INSTALL = "uv pip install"
 OVERRIDE_OPTION = "--override /tmp/python-security-overrides.txt"
 UNFILTERED_CALL = "unfiltered /tmp/python-security-overrides.txt"
-# hermes-cleaned raises the lines; agent-base installs the image's own packages.
-INSTALLS_THAT_READ_THE_FILE = 2
+# hermes-cleaned raises the lines; agent-base installs the image's own packages,
+# then asks uv for the settings of that install (`--show-settings`).
+INSTALLS_THAT_READ_THE_FILE = 3
 
 RAISED = {"aiohttp": "3.14.4", "pillow": "13.0.0", "mcp": "2.2.0", "httpx2": "2.12.0", "pyasn1": "0.6.5"}
 
@@ -367,9 +368,19 @@ class AtLeastTest(unittest.TestCase):
             with self.subTest(have=have):
                 self.assertEqual(1, self.run_main(have, "11.21.3"))
 
-    def test_a_version_that_cannot_be_read_fails(self):
-        with self.assertRaises(SystemExit):
-            self.run_main("unknown", "11.21.3")
+    def test_a_version_that_cannot_be_read_has_an_exit_code_of_its_own(self):
+        for have, want in (
+            ("unknown", "11.21.3"),
+            ("", "26.15.0"),
+            ("27.0.0-alpha.0.2.0", "26.15.0"),
+            ("26.15.0", "not-a-version"),
+        ):
+            with self.subTest(have=have, want=want):
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    code = self.run_main(have, want)
+                self.assertEqual(overrides.EXIT_UNREADABLE, code)
+                self.assertNotIn(code, (0, 1))
+                self.assertIn("cannot read a version", stderr.getvalue())
 
 
 if __name__ == "__main__":

@@ -183,6 +183,18 @@ operator ignores the flag, tries to create the durable, and is refused. That hol
 rendered bridge too, whose image follows the agent's tag, and for a gateway image pinned
 older than the operator: roll the agent, bridge and gateway images with the operator.
 
+**Two operator volumes a declared bridge may mount.** The rendered bridge carries the agent
+container's mounts except the bus token, and two of them are credentials a task-executing
+bridge uses: `agent-credential-proxy-token` (the agent's token for the credential proxy,
+mounted at `/var/run/secrets/kubeagents/credential-proxy`) and `sandbox-ssh` (the staged key for
+the shell sandbox, at `/etc/sandbox-ssh`). A declared bridge mounts them by name, at the same
+paths, to do the same work. The operator renders both volumes into the pod; the bridge's entry
+names them and declares no volume of its own. The webhook refuses a mount of either on any
+other CR container, and on an init container or `extraVolumeMounts`, and the render leaves such
+a mount out of the Pod (`VolumesDropped` names it). The operator's other credential volumes
+(`event-watcher-ksa-token`, `event-watcher-kubeconfig`, `sandbox-ssh-secret`) are refused on
+every CR container, the declared bridge included.
+
 The bridge starts no Hermes process: each task is a request to the agent container's API
 server, which runs turns in one session one at a time. The bridge binary's own default is 2
 workers, matching the platform profile's `concurrency` in the profiles spec; the rendered
@@ -585,7 +597,7 @@ cancel raced the end of the turn too: a withheld answer ends `failed`, not `comp
 `OpensWithUnstructuredReasoning` in `a2a/lib/answerscrub` (`reasoning.go`), one shared
 implementation for the bridge and session paths: the session front door's worker-adapter withholds
 such an answer with the same reason and the harness session, publishes no assistant text block
-that opens that way as progress, and attaches none as a failure's partial output. The image patch
+that opens that way as progress, and attaches none as a failure's partial output. A profile worker whose persona declares an answer contract (`answer.opensWith` in `persona.yaml`, #8767) withholds an answer whose first line opens with none of its openings the same way, with the same reason, and attaches no partial output that opens otherwise; see `a2a/lib/persona/README.md`. The image patch
 `apply_unstructured_reasoning_replay.py` keeps such a reply out of the history Hermes sends the
 model on later calls. On the API executor one more guard follows the answer: a reply that names a card
 or task id (`t_` and eight hex characters) when the turn's prompt, the user's words, names no task,
@@ -657,7 +669,8 @@ The bridge does not steer a turn that is running: a follow-up waits for that tur
 
 ### Upgrade order for the card wait
 
-A console, MCP or A2A-door turn that files kanban cards holds its task open while they run,
+A console, MCP or A2A-door turn, or a session's single delegated child (`via.waitCards`, #8909),
+that files kanban cards holds its task open while they run,
 and the bridge polls the board for them once a second. It asks the agent container's
 session-kv server, `POST /v1/kanban/session-cards` under the session-kv bearer; it used to
 read `kanban.db` itself with the agent image's Python. So the bridge depends on the agent
@@ -813,22 +826,22 @@ when its deadline passes ends `reason: session-busy - waited <d> for the session
 turn; no request was sent`, and one cancelled while waiting ends `canceled-before-start`. The
 failures name themselves in the status message:
 
-| Reason                          | When                                                                                                                                 | Eval harness class |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------ |
-| `hermes-rate-limited`           | the server answered 429 (its concurrent-run cap), or `X-Hermes-Failure-Reason` names the provider's rate limit or billing            | infrastructure     |
-| `hermes-api-unreachable`        | no response: still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed    | infrastructure     |
-| `hermes-api-refused`            | any other 4xx answer: the server refused the request before running a turn                                                           | infrastructure     |
-| `session-busy`                  | the deadline passed while the task waited for the session's previous turn; no request was sent                                       | infrastructure     |
-| `hermes-api-failed`             | a 5xx answer, or a 200 whose turn Hermes marks failed; the message carries the status, session and the error or a body tail          | persona            |
-| `hermes-api-unreadable`         | a 2xx answer that is not a chat completion with at least one choice                                                                  | persona            |
-| `hermes-api-read-failed`        | the response body broke off mid-read                                                                                                 | persona            |
-| `hermes-api-oversize`           | a 2xx body over the 8 MiB read cap (`apiResponseCap` in `api.go`); refused rather than truncated, with the limit named               | persona            |
-| `hermes-cli-oversize`           | a `cli` child exited 0 with over 8 MiB on stdout (`cliStdoutCap`, `bridge.go`); refused rather than truncated, with the limit named  | persona            |
-| `hermes-unstructured-reasoning` | the answer opens with a `thought` or `thought:` line, the model's reasoning written as content (#3206); withheld, on either executor | persona            |
-| `request-encode-failed`         | the bridge could not encode the request; a bridge fault, not expected in practice                                                    | graded (unlisted)  |
-| `request-build-failed`          | the bridge could not build the request; the URL is checked at start, so likewise                                                     | graded (unlisted)  |
-| `card-stop-unavailable`         | a card-stop control got no usable answer from session-kv ("Stopping a conversation's cards" below)                                   | not an eval task   |
-| `card-stop-unsupported`         | a card-stop control reached the `cli` executor, which has no conversation session                                                    | not an eval task   |
+| Reason                          | When                                                                                                                                                                                                 | Eval harness class |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| `hermes-rate-limited`           | the server answered 429 (its concurrent-run cap), or `X-Hermes-Failure-Reason` names the provider's rate limit or billing                                                                            | infrastructure     |
+| `hermes-api-unreachable`        | no response: still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed                                                                    | infrastructure     |
+| `hermes-api-refused`            | any other 4xx answer: the server refused the request before running a turn                                                                                                                           | infrastructure     |
+| `session-busy`                  | the deadline passed while the task waited for the session's previous turn; no request was sent                                                                                                       | infrastructure     |
+| `hermes-api-failed`             | a 5xx answer, or a 200 whose turn Hermes marks failed; the message carries the status, session and the error or a body tail                                                                          | persona            |
+| `hermes-api-unreadable`         | a 2xx answer that is not a chat completion with at least one choice                                                                                                                                  | persona            |
+| `hermes-api-read-failed`        | the response body broke off mid-read                                                                                                                                                                 | persona            |
+| `hermes-api-oversize`           | a 2xx body over the 8 MiB read cap (`apiResponseCap` in `api.go`); refused rather than truncated, with the limit named                                                                               | persona            |
+| `hermes-cli-oversize`           | a `cli` child exited 0 with over 8 MiB on stdout (`cliStdoutCap`, `bridge.go`); refused rather than truncated, with the limit named                                                                  | persona            |
+| `hermes-unstructured-reasoning` | the answer opens with a `thought` or `thought:` line, the model's reasoning written as content (#3206), or a profile answer doesn't open as its persona's answer contract declares (#8767); withheld | persona            |
+| `request-encode-failed`         | the bridge could not encode the request; a bridge fault, not expected in practice                                                                                                                    | graded (unlisted)  |
+| `request-build-failed`          | the bridge could not build the request; the URL is checked at start, so likewise                                                                                                                     | graded (unlisted)  |
+| `card-stop-unavailable`         | a card-stop control got no usable answer from session-kv ("Stopping a conversation's cards" below)                                                                                                   | not an eval task   |
+| `card-stop-unsupported`         | a card-stop control reached the `cli` executor, which has no conversation session                                                                                                                    | not an eval task   |
 
 ## What of an answer reaches TASKS
 
@@ -852,7 +865,9 @@ a status message is the bridge's own text. There are two passes:
    - **Secret data.** Every `data` value (the base64 as given, and the decoded value when it is
      text) and every `stringData` value of an object whose kind is `Secret`. It reads JSON at any
      depth, including JSON text inside a result's strings (a terminal result is JSON whose output
-     is kubectl's JSON), and YAML documents and list items, each item for its own lines (a
+     is kubectl's JSON), JSON values that start on a line of their own after other output (a
+     warning, a step's echo, another command's output), read line by line so a line that isn't
+     JSON hides nothing after it, and YAML documents and list items, each item for its own lines (a
      `kubectl get secrets -o yaml` List), a comment on the kind line allowed. An item of a
      `SecretList`'s `items` is a Secret: the API server's list (`kubectl get --raw`, a curl through
      the API proxy) leaves kind off its items, whether the list's kind comes before its items or
@@ -881,7 +896,9 @@ a status message is the bridge's own text. There are two passes:
      and a key naming a Secret object (`existingSecret`, `imagePullSecret`) do not, so a Secret's
      name is never tracked. Neither is a value with a space in it (`14 bytes` in
      `kubectl describe secret`, a phrase after a label), nor what the auth-scheme, password-file
-     and YAML-block rules catch, so an image digest is not.
+     and YAML-block rules catch on one line, so an image digest is not. A credential after an auth
+     scheme word wrapped past its line is tracked joined when it is token-shaped, and so is each
+     prefixed token in it.
 
    A value under 8 bytes is not tracked. Each pool has a fixed reserve: Secret data 384 entries
    and 768 KiB, shape-caught values 128 entries and 256 KiB. Each tool result has an allowance in
@@ -904,7 +921,11 @@ a status message is the bridge's own text. There are two passes:
    base64 wrapped at 64 or 76 characters, breaks wherever the width falls, usually not after a
    joiner, so its lines after the first are not joined. And after a wrapped value (or a whole
    token that happens to end in a joiner), lines that are each one word ending in a joiner, alone,
-   are read as more of the value, and so is the lone word after them.
+   are read as more of the value, and so is the lone word after them. A credential after an auth
+   scheme word (`Bearer`, `Basic` and the others the scheme-word rule names) is joined the same
+   way (`scrubWrappedAuthSchemeCredentials`): after an authorization key, whatever its shape, as the
+   key's own rule takes it; elsewhere judged joined as the scheme-word rule judges one, with plain
+   words after `Bearer` or `Basic` read as prose.
 
 The bridge sees a tool's result only through the activity door. Hermes's `post_tool_call`
 delivery carries the tool's whole result (`extra.result`). Under `cli` that comes from the

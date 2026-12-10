@@ -78,6 +78,12 @@ const (
 	// in a chain a schedule started: such a turn never gets the delegate
 	// tool (wakeMayDelegate), so one arriving anyway is refused here too.
 	noticeBelowScheduleSession = "a turn in a chain a schedule started doesn't delegate"
+	// noticeScriptChildParent refuses a script child (#8282) asked for by a
+	// task that isn't a script run.
+	noticeScriptChildParent = "only a scheduled script run can hand a script to another agent"
+	// noticeUnknownScript refuses a script child whose script the child
+	// profile's card doesn't name.
+	noticeUnknownScript = "%s has no script %s"
 	// noticeWakeNotGranted refuses a delegation from a wake the gateway
 	// didn't let delegate again (wakeMayDelegate): it has no delegate tool,
 	// so one arriving anyway is refused.
@@ -164,8 +170,10 @@ const profileGrantDelegate = "dispatcher"
 
 // mintTaskCapability mints a task's root grant: against the resolved profile
 // for a profile route, binding claims (runClaimsFor, the same value the
-// submission's authority block claims), and as mintCapability does for
-// everything else.
+// submission's authority block claims) and the route's child script, and as
+// mintCapability does for everything else. It is the one gateway writer of a
+// grant's ChildScript, which it takes from the route alone: a child's grant
+// is a fresh root, so nothing of the parent's grant reaches it.
 func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee string, route *profileRoute, claims capability.RunClaims) (*capability.Ref, error) {
 	if route == nil {
 		return g.mintCapability(ctx, taskID, addressee)
@@ -178,11 +186,21 @@ func (g *Gateway) mintTaskCapability(ctx context.Context, taskID, addressee stri
 		Requester:    claims.Requester,
 		Interactive:  claims.Interactive,
 		ScheduledRun: claims.ScheduledRun,
+		ChildScript:  route.ChildScript,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return &ref, nil
+}
+
+// routeChildScript is the child script a task's route carries, "" for a task
+// with no profile route.
+func routeChildScript(route *profileRoute) string {
+	if route == nil {
+		return ""
+	}
+	return route.ChildScript
 }
 
 // submissionPayload is the submission's message: the text, for a profile
@@ -366,6 +384,12 @@ type profileRoute struct {
 	// none. Only a trigger run sets it: a child task keeps its own
 	// profile's cap (#8121).
 	MaxTurns int32
+	// ChildScript is a script child's script (#8282), set only by
+	// delegateEntryCheck from that child's own delegate entry, once the
+	// child's card names it (cardListsScript). mintTaskCapability mints it
+	// into the child's grant and startTaskWith into its authority block;
+	// empty on every other route, so no other task's grant names one.
+	ChildScript string
 }
 
 // routeAuthors is the people a task is routed for, as its call site knows
@@ -684,9 +708,10 @@ func (g *Gateway) scriptRouteFor(addressee string, params map[string]string, tie
 // profileRouteRunning is profileRouteWith for a task that runs script, or a
 // model turn when script is "". Every route is resolved here, so a
 // scriptsOnly profile (AgentProfile spec.scriptsOnly, #5622) is refused a
-// chat turn, a delegation and a schedule run with a prompt alike, and a
+// chat turn, a model child and a schedule run with a prompt alike, and a
 // delegating task's target list (profileDelegateTargets, which probes
-// through here) never offers it.
+// through here) offers it only for a script child (#8282), whose script is
+// the delegate entry's own, checked against the card by delegateEntryCheck.
 func (g *Gateway) profileRouteRunning(addressee string, params map[string]string, tier capability.Tier, kind string, scopeChecked bool, script string, authors routeAuthors) (*profileRoute, error) {
 	if g.routeAuthorsHook != nil {
 		g.routeAuthorsHook(addressee, kind, authors)
@@ -821,17 +846,26 @@ func declaredParameters(card lib.AgentCard) string {
 // profile task, which is woken instead. A delivery that fails is logged and
 // the parent still holds the conversation again, so a stop reaches it.
 func (g *Gateway) deliverChildResult(ctx context.Context, rec *SessionRecord, child TaskRef, state lib.TaskState, result, reason string) bool {
+	handled, _ := g.handChildResult(ctx, rec, child, state, result, reason)
+	return handled
+}
+
+// handChildResult is deliverChildResult, and also reports whether the
+// parent was sent the end: not when it no longer reads, nor when the publish
+// failed. The relay posts a completed child's answer it held back for the
+// parent when it wasn't sent, so the answer is never shown nowhere (#7904).
+func (g *Gateway) handChildResult(ctx context.Context, rec *SessionRecord, child TaskRef, state lib.TaskState, result, reason string) (handled, sent bool) {
 	parent, ok := rec.TaskRefFor(child.ParentTaskID)
 	if !ok || parent.Tier == "" {
-		return false
+		return false, false
 	}
 	if !g.profileParentListens(ctx, &parent, child.ID) {
 		// Restoring it would hand the conversation a task the user already
 		// saw end, or steer the next message into one they stopped.
 		// Handled, so no session is woken.
-		return true
+		return true, false
 	}
-	g.sendChildResult(ctx, rec, parent, child, state, result, reason)
+	sent = g.sendChildResult(ctx, rec, parent, child, state, result, reason)
 	// The parent is running again: it holds the conversation, so a stop
 	// reaches it, a steer goes to it, and a new ask waits behind it. Its
 	// rolling line comes back from the entry that kept it while the child ran.
@@ -842,7 +876,7 @@ func (g *Gateway) deliverChildResult(ctx context.Context, rec *SessionRecord, ch
 		setParentLine(rec, parent.ID, "")
 		rec.Addressee = parent.Addressee
 	}
-	return true
+	return true, sent
 }
 
 // profileParentListens reports whether a profile parent still reads its .in:
@@ -865,6 +899,26 @@ func (g *Gateway) profileParentListens(ctx context.Context, parent *TaskRef, chi
 		return false
 	}
 	return true
+}
+
+// profileParentWaitsOn reports whether ref is a delegated child whose parent
+// is a profile task still waiting open on it: the parent deliverChildResult
+// would hand the child's end to. Unlike profileParentListens it logs nothing
+// and records nothing on the parent, so the relay can ask before it posts.
+// A parent whose executor said it closed the wait on the child's round
+// (WaitClosedRound) drops the child's end, so it isn't waiting.
+func (g *Gateway) profileParentWaitsOn(ctx context.Context, rec *SessionRecord, ref TaskRef) bool {
+	if ref.Role != taskRoleChild || ref.ParentTaskID == "" {
+		return false
+	}
+	parent, ok := rec.TaskRefFor(ref.ParentTaskID)
+	if !ok || parent.Tier == "" || parent.endedUnread || parent.Canceled || parent.TerminalObserved {
+		return false
+	}
+	if parent.WaitClosedRound > 0 && roundOf(ref.BatchRound) <= parent.WaitClosedRound {
+		return false
+	}
+	return !g.parentEnded(ctx, parent.ID)
 }
 
 // sendChildResult publishes a child's end to its profile parent, logs how

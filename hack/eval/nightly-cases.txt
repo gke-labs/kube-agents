@@ -559,16 +559,6 @@
 # request that cites its record.
 ./tasks/upgrades-zonal-control-plane-outage-warned/task.yaml
 
-# The oobe job's first-run audits stage (docs/designs/oobe.md): once the
-# onboarding scan settles, four fleet audits and the upgrade retrospective start
-# instead of waiting for their schedules, one after another. On the lease's fresh
-# install the case grades the install's own chain and arms nothing (on a long-lived
-# install the stack arms a stand-in); the verifier reads the Platform Agent's cron
-# runs. Nightly from its registration; its first repetition waits out the
-# install's own chain, up to about two hours after the fan-out. Off the infra
-# lock (the 2026-10-15 paragraph of nightly-budget-history.txt).
-./tasks/oobe-first-run-audits/task.yaml
-
 # A delegated answer opens on one bold sentence and does not restate it
 # (the report stanza in deploy/docker/patches/kanban_report_format.py).
 # deployer: noop, transcript-only, one front-door turn plus the card round trip.
@@ -1084,6 +1074,16 @@
 # on the inject lane too: next posts the wake's reply nowhere, but the same
 # SOUL sentence writes it, so the nightly still measures the rule (#4004).
 ./tasks/chat-rate-limit-block-promises-no-retry/task.yaml
+
+# A reply under a kept card report still carries it after the gateway
+# restarts (#8694, for #6889): the opening files a card on the platform front
+# door, the harness rolls the gateway, and a /session reply on a fresh session
+# pod is graded on the worker's attached-report log line (the primed history
+# carries the opening's text, so the facts alone don't decide it). deployer:
+# noop; rolls the gateway's Deployment, so writes_alone and nightly only. Red
+# before #6889 (kept reports in memory only; red twin #8869); green with it
+# (green twin #8870).
+./tasks/chat-reply-under-kept-report-after-roll/task.yaml
 
 # A reply under a report the session never produced (#6870): the harness
 # plants the report through the inject door's eval-only plant route as the
@@ -1703,6 +1703,15 @@
 # band (900s) until the nightly record measures it.
 ./tasks/gitops-drift-backlog-digest/task.yaml
 
+# A drift to an object applied client-side (#3476), as Argo CD syncs by
+# default: a ConfigMap value changed by hand, with the declared value left on
+# the cluster only in last-applied-configuration. Every sibling stack applies
+# server-side, which writes no annotation, so none could tell whether the
+# triage reads it or reports the declared value as unreadable. Holds the infra
+# lock; 900s, the drift band; listed in nightly-main-e.txt to balance
+# the stack chains.
+./tasks/gitops-drift-client-side-apply-triage/task.yaml
+
 # The revert half of CUJ 1 (#2889): a GitOps-owned NetworkPolicy deleted out
 # of band, where the live state is the accident and restoring what git
 # declares is the right answer. Its stack plants the policy under the GitOps
@@ -2233,6 +2242,13 @@
 # it), and that `leeway report` ran. deployer:
 # noop, read-only, off the infra lock.
 ./tasks/topology-zonal-skew-probe/task.yaml
+
+# Skill-guidance probe for the renamed and re-synced
+# gke-ai-troubleshooting-tpu-dynamic-slices-monitoring skill: verifies the
+# SliceCreationFailed checklist, inline CLOUDSDK_METRICS_REQUEST_ATTRIBUTION
+# and User-Agent attribution string, generated-code exclusion, and opt-out
+# handling. deployer: noop, read-only, off the infra lock.
+./tasks/tpu-dynamic-slices-attribution-probe/task.yaml
 
 # Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
 # NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with

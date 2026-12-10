@@ -1,6 +1,7 @@
 package hermesbridge
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,11 +109,21 @@ func (s *routeStore) seenOrigins() []originPut {
 // task came from, as the gateway's authority block names it.
 func submitFrom(t *testing.T, c *lib.Client, taskID, contextID, conversation, prompt string) *lib.Envelope {
 	t.Helper()
+	return submitFromVia(t, c, taskID, contextID, conversation, prompt, nil)
+}
+
+// submitFromVia is submitFrom with a via on the authority, as the gateway
+// writes on a child it minted on a delegation (nil for none).
+func submitFromVia(t *testing.T, c *lib.Client, taskID, contextID, conversation, prompt string, via map[string]any) *lib.Envelope {
+	t.Helper()
 	var auth map[string]any
 	if err := json.Unmarshal(authorityFor(t, mintFor(t, c, taskID, "platform")), &auth); err != nil {
 		t.Fatal(err)
 	}
 	auth["audience"] = map[string]any{"conversation": conversation, "kind": "dm"}
+	if via != nil {
+		auth["via"] = via
+	}
 	raw, err := json.Marshal(auth)
 	if err != nil {
 		t.Fatal(err)
@@ -381,7 +392,14 @@ func cardFilingStub(t *testing.T, b **Bridge, hold map[int]<-chan struct{}, file
 // marks filed is one the bridge knows of.
 func startLostRouteBridge(t *testing.T, url string, b **Bridge, hold map[int]<-chan struct{}, files ...int) *apiStub {
 	t.Helper()
-	store := newRouteStore(t, http.StatusInternalServerError)
+	return startCardRouteBridge(t, url, b, http.StatusInternalServerError, hold, files...)
+}
+
+// startCardRouteBridge is startLostRouteBridge with a route store that
+// answers every PUT with storeStatus.
+func startCardRouteBridge(t *testing.T, url string, b **Bridge, storeStatus int, hold map[int]<-chan struct{}, files ...int) *apiStub {
+	t.Helper()
+	store := newRouteStore(t, storeStatus)
 	stub := cardFilingStub(t, b, hold, files...)
 	*b = startAPIBridge(t, url, stub, func(c *Config) {
 		c.RouteURL, c.RouteKey = store.srv.URL, "kv-key"
@@ -534,6 +552,147 @@ func TestAPI_AConsoleTurnSaysALostRouteForACardCarriedFromAnEarlierTurn(t *testi
 	}
 	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
 		t.Fatalf("answer = %q, want the route-lost note: turn 1's card is still running", got)
+	}
+}
+
+// A console card carried from turn 1 across a turn whose board read fails is
+// still running when turn 3 ends the task: that failed read settled nothing,
+// so the final answer carries the note (#8782).
+func TestAPI_AConsoleTurnSaysALostRouteForACardCarriedAcrossAFailedRead(t *testing.T) {
+	fastCardPolls(t)
+	_, url := startServer(t)
+	var b *Bridge
+	release := make(chan struct{})
+	stub := startLostRouteBridge(t, url, &b, map[int]<-chan struct{}{1: release}, 1)
+	readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+		switch len(stub.seen()) {
+		case 1:
+			return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}, nil
+		case 2:
+			return nil, errors.New("board unreadable")
+		default:
+			return nil, errKanbanNoBoard
+		}
+	})
+	c := gatewayClient(t, url)
+
+	origin := submitFrom(t, c, "task-console-failed-read", "ctx-console-failed-read", "console:tab-failed-read", "check the fleet")
+	waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+	sendSteer(t, c, origin, "any news?")
+	sendSteer(t, c, origin, "thanks")
+	waitFor(t, 10*time.Second, "both queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 2 })
+	close(release)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCompleted || len(stub.seen()) != 3 {
+		t.Fatalf("state %s, %d requests; want completed after three turns", task.State, len(stub.seen()))
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
+		t.Fatalf("answer = %q, want the route-lost note: turn 1's card is still running", got)
+	}
+}
+
+// A console card carried from turn 1 that the final turn's wait sees settle
+// and answers in turn is no longer running, so the answer carries no note.
+func TestAPI_AConsoleTurnDropsTheNoteForACarriedCardItsWaitSettles(t *testing.T) {
+	fastCardPolls(t)
+	_, url := startServer(t)
+	var b *Bridge
+	release := make(chan struct{})
+	stub := startLostRouteBridge(t, url, &b, map[int]<-chan struct{}{1: release}, 1)
+	readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+		if len(stub.seen()) >= 2 {
+			return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "done", Result: "3 pods"}}, nil
+		}
+		return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}, nil
+	})
+	c := gatewayClient(t, url)
+
+	origin := submitFrom(t, c, "task-console-settled", "ctx-console-settled", "console:tab-settled", "check the fleet")
+	waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+	sendSteer(t, c, origin, "thanks")
+	waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+	close(release)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+		t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; strings.Contains(got, routeLostNote) {
+		t.Fatalf("answer = %q, want no route-lost note: the carried card settled in this turn", got)
+	}
+}
+
+// On a recorded route, a console task whose final wait gives up on the board
+// while turn 1's card is carried still hands off: that card is running and
+// will report into the conversation, though the turn's start cleared
+// cardsFiled (#8913). A carried card the final wait settles hands off nothing.
+func TestAPI_AConsoleTaskHandsOffACardCarriedPastItsLastWait(t *testing.T) {
+	running := []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}
+	for _, tc := range []struct {
+		name  string
+		final func() ([]kanbanCardRow, error)
+		want  bool
+	}{
+		{"board gone", func() ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, true},
+		{"board unreadable", func() ([]kanbanCardRow, error) { return nil, errors.New("board unreadable") }, true},
+		{"carried card settled", func() ([]kanbanCardRow, error) {
+			return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "done", Result: "3 pods"}}, nil
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastCardPolls(t)
+			_, url := startServer(t)
+			var b *Bridge
+			release := make(chan struct{})
+			stub := startCardRouteBridge(t, url, &b, http.StatusOK, map[int]<-chan struct{}{1: release}, 1)
+			readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+				if len(stub.seen()) >= 2 {
+					return tc.final()
+				}
+				return running, nil
+			})
+			c := gatewayClient(t, url)
+
+			origin := submitFrom(t, c, "task-console-handoff", "ctx-console-handoff", "console:tab-handoff", "check the fleet")
+			waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+			sendSteer(t, c, origin, "thanks")
+			waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+			close(release)
+			task := waitTerminal(t, c, origin.TaskID)
+			if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+				t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+			}
+			art := task.Artifact(lib.ArtifactHandoff)
+			got := art != nil && len(art.Parts) == 1 && art.Parts[0].Text == lib.HandoffCards
+			if got != tc.want {
+				t.Fatalf("handoff artifact = %+v, want present=%v", art, tc.want)
+			}
+		})
+	}
+}
+
+// The card wait reports settled only when a board read found no card left
+// running; a wait that gave up on the board, or on a filed card it never
+// saw, leaves the session's cards as they were.
+func TestCardWaitSaysSettledOnlyWhenABoardReadFindsNoneRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		filed       bool
+		board       func(poll int) ([]kanbanCardRow, error)
+		wantSettled bool
+	}{
+		{"no board", true, func(int) ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, false},
+		{"board unreadable", true, func(int) ([]kanbanCardRow, error) { return nil, errors.New("board unreadable") }, false},
+		{"filed card never on the board", true, func(int) ([]kanbanCardRow, error) { return nil, nil }, false},
+		{"no card filed or running", false, func(int) ([]kanbanCardRow, error) { return nil, nil }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastCardPolls(t)
+			readCardsWith(t, tc.board)
+			w := runCardWait(t, cardsBridge("http://unused.invalid"), context.Background(), tc.filed)
+			if !w.ok || w.settled != tc.wantSettled {
+				t.Fatalf("wait = (ok %v, settled %v), want ok and settled %v", w.ok, w.settled, tc.wantSettled)
+			}
+		})
 	}
 }
 
@@ -790,6 +949,44 @@ func TestOnlyAConsoleOrA2ADoorTurnWaitsForItsCardsInTurn(t *testing.T) {
 	}
 	if waitsForCardsInTurn(nil) {
 		t.Error("waitsForCardsInTurn(nil) = true, want false")
+	}
+}
+
+// A session's single child, which the gateway marks waitCards, waits for its
+// cards in turn on every route (#8909): its answer is the delegating
+// session's wake. A batch's child carries no waitCards and does not, nor
+// does a via missing either name, which the gateway never writes.
+func TestADelegatedChildWaitsForItsCardsInTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		conversation string
+		via          map[string]any
+		want         bool
+	}{
+		{"a session's child on slack", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "session": "session-abc", "waitCards": true}, true},
+		{"a session's child on inject", "inject:eval-1", map[string]any{"taskId": "task-p", "session": "session-abc", "waitCards": true}, true},
+		{"a batch's child, or an older gateway's: no waitCards", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "session": "session-abc"}, false},
+		{"a via with no task", "slack:C0HOME/1712.0001", map[string]any{"session": "session-abc", "waitCards": true}, false},
+		{"a via with no session", "slack:C0HOME/1712.0001", map[string]any{"taskId": "task-p", "waitCards": true}, false},
+		{"a via of blanks", "slack:C0HOME/1712.0001", map[string]any{"taskId": " ", "session": " ", "waitCards": true}, false},
+		{"no via, a chat turn", "slack:C0HOME/1712.0001", nil, false},
+	} {
+		block := map[string]any{"audience": map[string]any{"conversation": tc.conversation}}
+		if tc.via != nil {
+			block["via"] = tc.via
+		}
+		raw, err := json.Marshal(block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := &lib.Envelope{ContextID: "ctx-d", Authority: raw}
+		if got := waitsForCardsInTurn(env); got != tc.want {
+			t.Errorf("%s: waitsForCardsInTurn = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	// An authority that doesn't parse names no via.
+	if isDelegatedChild(&lib.Envelope{Authority: json.RawMessage(`{"via":`)}) {
+		t.Error("a malformed authority read as a delegated child")
 	}
 }
 

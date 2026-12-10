@@ -116,7 +116,7 @@ RUN apt-get update && \
 # that for all three. Keep it within one minor of the fleet. A version change
 # re-profiles kubectl-costs.json (.agents/skills/update-kubectl-cost-table),
 # and test_kubectl_admit.py holds the table's recorded kubectl equal to this
-# pin. 1.36.7 is ahead of the table: its figures are still the 1.35.10
+# pin. 1.36.8 is ahead of the table: its figures are still the 1.35.10
 # measurements, because neither tier's reference cluster existed to measure on
 # when the pin moved. That test admits this one pair (PIN_AHEAD_OF_TABLE) until
 # the table is measured again (#8113), so the admission charges 1.35.10's
@@ -124,9 +124,9 @@ RUN apt-get update && \
 # kubectl that drops the path, smoke-test.sh section 5 proves it against the
 # running image, and tests/test_sandbox_kubectl_pin.py holds the pin at or above
 # the floor.
-ARG KUBECTL_VERSION=1.36.7
-ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
-ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
+ARG KUBECTL_VERSION=1.36.8
+ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
+ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
 # yq and helm are pinned and checked per architecture like kubectl above. yq
 # publishes the bare binary, so its hash is the SHA-256 column of the release's
 # `checksums` file; helm's is the archive's, from the `.sha256sum` file beside
@@ -861,6 +861,10 @@ COPY agents/platform/governance/ /opt/defaults/governance/
 #                          comparison helper (VM families, GKE tiers, Standard
 #                          vs. Autopilot) for gke-cost-analysis,
 #                          gke-cost-optimization and gke-rightsizing-checks (#5735)
+#   billing_export_queries.py  billed spend from the install's Cloud Billing
+#                          export, by named query through the broker; says
+#                          whether the install set it (gke-cost-analysis,
+#                          gke-cost-optimization)
 #
 # agents/platform/scripts/test_sandbox_delivery.py holds this list to the agents'
 # instructions: a skill that starts calling a shared script the sandbox does not
@@ -915,6 +919,7 @@ COPY agents/platform/scripts/sandbox_exec.py \
      agents/platform/scripts/machine_family_preflight.py \
      agents/platform/scripts/runbook_lookup.py \
      agents/platform/scripts/cloud_billing_pricing.py \
+     agents/platform/scripts/billing_export_queries.py \
      /opt/defaults/scripts/
 # automation_rules.py reads the kinds of fix from the fix-recipe registry, a
 # package with one directory per kind, so it is its own COPY: a directory in the
@@ -926,10 +931,11 @@ COPY --chmod=0755 deploy/sandbox/agent-pod-only-stub.py /opt/defaults/scripts/eo
 
 # Three things, in one layer.
 #
-# The tests come out. The agent image ships them because its copy of the tree is
-# also what CI and a developer shell read; nothing here runs them, and
-# test_audit_report.py alone is 354 KB. Stripping tests and __pycache__ takes the
-# staged skills tree from 2.3 MB to 0.9 MB.
+# The tests stay out. The root .dockerignore now keeps the tests under agents/
+# out of the build context, so the COPYs above bring none and no layer holds
+# one; nothing here runs them, and test_audit_report.py alone is 354 KB. The
+# two deletes below remain for a test that arrives another way, and for
+# __pycache__.
 #
 # Then the shebang guard. Four scripts in this set used to start
 # `#!/opt/hermes/.venv/bin/python3` — a path that exists in the agent image and not

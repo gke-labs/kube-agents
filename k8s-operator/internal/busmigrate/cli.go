@@ -349,6 +349,7 @@ func restoreAllDirected(ctx context.Context, nc *nats.Conn, streams []string, di
 		// forward, the snapshot's own on the way back (RestoreAsItWas).
 		built := policy
 		built.MaxConsumers = widenedMaxConsumers(meta.Config.MaxConsumers, policy.MaxConsumers)
+		built.MaxAge = widenedMaxAge(meta.Config.MaxAge, policy.MaxAge, policy.KeepWiderMaxAge)
 		if !forward {
 			built.MaxBytes, built.MaxAge, built.MaxConsumers = meta.Config.MaxBytes, meta.Config.MaxAge, meta.Config.MaxConsumers
 		}

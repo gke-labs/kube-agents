@@ -447,9 +447,10 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	// Only a recorded route lets a card's post reach the conversation, so only
 	// then may the terminal keep the ask for those posts to settle (cardsMark).
 	run.routeRecorded.Store(routeErr == nil)
-	// Only a console, MCP or A2A door turn waits on its cards in turn
-	// (#5170, #5180); every other turn ends at its acknowledgement, as
-	// before the in-turn wait.
+	// Only a console, MCP or A2A door turn, or a session's single delegated
+	// child (via.waitCards, #8909), waits on its cards in turn (#5170,
+	// #5180); every other turn ends at its acknowledgement, as before the
+	// in-turn wait.
 	waitKanbanInTurn := waitsForCardsInTurn(run.origin)
 	if waitKanbanInTurn {
 		b.rememberConsoleSession(sessionID, run.origin)
@@ -475,11 +476,10 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	go b.runActivity(run)
 	run.mu.Unlock()
 
-	carriedCards := false
 	if waitKanbanInTurn {
 		b.beginKanbanWait(sessionID)
 		defer func() {
-			if run.canceled.Load() && (act.cardsFiled.Load() || carriedCards) {
+			if run.canceled.Load() && (act.cardsFiled.Load() || run.cardsCarried.Load()) {
 				b.markRunCanceled(run, sessionID)
 			}
 			b.endKanbanWait(sessionID)
@@ -491,9 +491,6 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 	for turn := 1; ; turn++ {
 		// A follow-up's synthesis step needs work of its own (beginTurn).
 		act.beginTurn()
-		// Cards the turn before's wait left running, before the reset
-		// below forgets them (the route-lost note reads it).
-		carriedIn := carriedCards
 		if waitKanbanInTurn {
 			act.cardsFiled.Store(false)
 		}
@@ -520,12 +517,17 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			text = restated
 		}
 		if waitKanbanInTurn {
-			text, ok = b.waitForKanbanCards(run, taskCtx, act, sessionID, taskStartUnix, turn, text)
+			var settled bool
+			text, settled, ok = b.waitForKanbanCards(run, taskCtx, act, sessionID, taskStartUnix, turn, text)
 			if !ok {
 				return
 			}
-			carriedCards = act.cardsFiled.Load()
-			if !carriedCards {
+			// A card an earlier turn left running stays carried until a
+			// wait settles the session's cards: a wait that gave up on the
+			// board (unreadable, gone) leaves it running, as it was.
+			carried := act.cardsFiled.Load() || (run.cardsCarried.Load() && !settled)
+			run.cardsCarried.Store(carried)
+			if !carried {
 				taskStartUnix = time.Now().Unix() - kanbanStartGraceSeconds
 			}
 		}
@@ -538,13 +540,12 @@ func (b *Bridge) runTaskAPI(ctx context.Context, run *taskRun) {
 			// chat turn never clears cardsFiled, so it holds for a card any
 			// turn of this task filed. A console or A2A door turn clears it
 			// when the turn starts and when the wait settles its cards, so
-			// here it says this turn's wait left a card running; carriedIn
-			// adds one an earlier turn left running, which this wait may
-			// have given up on with cardsFiled already cleared (or settled:
-			// the note then shows, as it always did). An untraced bridge
-			// never hears a card filed (apiTraced), so it keeps the note
-			// rather than drop it where a result is lost.
-			if routeLost && (act.cardsFiled.Load() || carriedIn || !act.traced) {
+			// here it says this turn's wait left a card running;
+			// cardsCarried adds one an earlier turn left running that no
+			// wait since has settled. An untraced bridge never hears a card
+			// filed (apiTraced), so it keeps the note rather than drop it
+			// where a result is lost.
+			if routeLost && (act.cardsFiled.Load() || run.cardsCarried.Load() || !act.traced) {
 				// Above a declared step's line, which has to stay last.
 				text = chatanswer.WithNote(text, routeLostNote)
 			}

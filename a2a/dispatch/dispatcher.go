@@ -17,6 +17,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/gke-labs/kube-agents/a2a/authcallout"
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"github.com/gke-labs/kube-agents/a2a/lib"
 	"github.com/gke-labs/kube-agents/a2a/taskcred"
 )
@@ -106,6 +107,13 @@ type holdKey struct{ profile, tier, kind, taskID string }
 type holding struct {
 	profile, tier, kind, taskID string
 	unattended                  bool
+	// unattendedChain is a child below an unattended trigger's run: its
+	// requester is the trigger's (capability.TriggerRequesterBackend), which
+	// the gateway copies down the whole chain. reserve keeps it off the
+	// interactive reserve (#8864). A child re-adopted after a restart counts
+	// as one too, its submission not being read again: unknown keeps off the
+	// slots people need.
+	unattendedChain bool
 	// onJob is a task run on a Job of its own (job.go), whose Job endJob
 	// deletes; a pool task has none.
 	onJob bool
@@ -132,6 +140,10 @@ type holding struct {
 	// (#4685, Track 7), none when it didn't or the submission named none:
 	// its credential-proxy token carries them, beside the trigger.
 	claims runClaims
+	// childScript is the child script (#8282) the verifier compared with the
+	// grant's, "" for none: only a cluster task's credential-proxy token
+	// carries it.
+	childScript string
 	// script is the helper script the task runs, resolved at admission from
 	// the profile's spec.scripts (#5622), nil for a model task. The confirm
 	// carries it.
@@ -222,12 +234,16 @@ type Dispatcher struct {
 	taskKeys        []string
 	taskMaxLifetime time.Duration
 
-	mu        sync.Mutex
-	started   time.Time
-	active    map[holdKey]*holding
-	offers    map[offerKey]chan lib.DispatchAccept
-	waiting   map[holdKey]waiting
-	lastAdmit map[string]time.Time
+	mu      sync.Mutex
+	started time.Time
+	active  map[holdKey]*holding
+	offers  map[offerKey]chan lib.DispatchAccept
+	waiting map[holdKey]waiting
+	// heldNoticed is the held submissions whose hold notice is on their
+	// task (sayHeld): one per hold, kept in memory, so a restart may say it
+	// once more. Health prunes it of tasks neither waiting nor held.
+	heldNoticed map[holdKey]bool
+	lastAdmit   map[string]time.Time
 	// released is the lease keys of tasks whose final renewal came while no
 	// hold here had them, by when: settled, not failed, when the
 	// submission comes back.
@@ -392,18 +408,19 @@ func New(cfg Config, bus *lib.Client, src Source, pool Pool, verifier Verifier, 
 	return &Dispatcher{
 		cfg: cfg, bus: bus, src: src, pool: pool, verifier: verifier, log: log, now: time.Now,
 		mint: mint, taskKeys: taskKeys, taskMaxLifetime: maxLifetime,
-		active:     map[holdKey]*holding{},
-		offers:     map[offerKey]chan lib.DispatchAccept{},
-		waiting:    map[holdKey]waiting{},
-		lastAdmit:  map[string]time.Time{},
-		released:   map[string]time.Time{},
-		verified:   map[holdKey]permit{},
-		answers:    map[string]*answerBudget{},
-		orphanBusy: map[string]bool{},
-		orphanSem:  make(chan struct{}, orphanLookups),
-		subs:       map[string]lib.HeldSubscription{},
-		binding:    map[string]bool{},
-		granted:    map[string]bool{},
+		active:      map[holdKey]*holding{},
+		offers:      map[offerKey]chan lib.DispatchAccept{},
+		waiting:     map[holdKey]waiting{},
+		heldNoticed: map[holdKey]bool{},
+		lastAdmit:   map[string]time.Time{},
+		released:    map[string]time.Time{},
+		verified:    map[holdKey]permit{},
+		answers:     map[string]*answerBudget{},
+		orphanBusy:  map[string]bool{},
+		orphanSem:   make(chan struct{}, orphanLookups),
+		subs:        map[string]lib.HeldSubscription{},
+		binding:     map[string]bool{},
+		granted:     map[string]bool{},
 
 		grantedProfiles: map[string]bool{},
 		regrants:        []*regrantSlot{{}},
@@ -844,6 +861,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	if errors.Is(err, errHeldBack) {
 		d.noteWaiting(hk, del.Received(), waitBreaker)
 		log.Debug("held back at admission; the submission stays queued", "reason", waitBreaker)
+		d.sayHeld(ctx, log, del, hk, waitBreaker)
 		_ = del.Nak(d.cfg.RetryDelay)
 		return
 	}
@@ -862,7 +880,7 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	// as a probe: it is never stamped as one, so its end can't close the
 	// breaker while the probe runs.
 	family := d.probesChild(prof.Name, tier, kind, del.Envelope().CorrelationID)
-	h, why := d.reserve(snap, prof, tier, kind, taskID, d.permitJobOffPool(prof, tier, adm.changeRequested, adm.cluster))
+	h, why := d.reserve(snap, prof, tier, kind, taskID, d.ownJobOffPool(prof, tier, adm.changeRequested, adm.cluster, adm.childScript), unattendedChainChild(kind, del.Envelope()))
 	if h != nil {
 		// A stop heard since admission read the stream (onStop marks only
 		// the holdings it finds, and this one is new): mark it, so the
@@ -886,12 +904,13 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 		}
 		d.noteWaiting(hk, del.Received(), why)
 		log.Debug("over a cap; the submission stays queued", "cap", why)
+		d.sayHeld(ctx, log, del, hk, why)
 		_ = del.Nak(d.cfg.RetryDelay)
 		return
 	}
 	d.offeringWaiting(hk)
 	h.cluster, h.changeRequested = adm.cluster, adm.changeRequested
-	h.trigger, h.claims = adm.trigger, adm.claims
+	h.trigger, h.claims, h.childScript = adm.trigger, adm.claims, adm.childScript
 	h.script = adm.script
 	h.repositoryReads = prof.RepositoryReads
 
@@ -902,7 +921,9 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 	// A permit-carrying task runs only in its own one-pod Job, at any tier
 	// and of any kind (#5646): admission refused one with no Job runner for
 	// its tier (change-needs-job), and the mint gives a pool pod no permit.
-	if (h.unattended || carriesPermit(h.changeRequested, h.cluster)) && d.jobRunner(prof, h.tier) {
+	// So does a script child (#8282): admission refused one with no Job
+	// runner for its tier.
+	if (h.unattended || carriesPermit(h.changeRequested, h.cluster) || h.childScript != "") && d.jobRunner(prof, h.tier) {
 		h.onJob = true
 		var ended bool
 		rec, key, ended, err = d.runJob(ctx, log, del, snap, prof, h)
@@ -947,6 +968,9 @@ func (d *Dispatcher) handle(ctx context.Context, del lib.Delivery) {
 			d.noteWaiting(hk, del.Received(), ReasonNoWorker)
 			log.Info("no worker took the task; the submission stays queued")
 		}
+		// Said while the holding is still this delivery's, so a redelivery
+		// can't dispatch or end the task between the release and the notice.
+		d.sayHeld(ctx, log, del, hk, handOffWait(err))
 		d.release(h, false)
 		if ctx.Err() == nil {
 			_ = del.Nak(d.cfg.RetryDelay)
@@ -999,10 +1023,9 @@ func (d *Dispatcher) followHolder(ctx context.Context, log *slog.Logger, del lib
 // written the refusal stands, so its terminal is owed even to a stop, for up
 // to reportAfterStop; one still unpublished then (or lost to a crash) stays
 // unpublished, since the redelivery finds the tombstone and is acked as a
-// replay. A repeat terminal after a lost ack is a duplicate the stream drops
-// on the five-token form (its envelope id is fixed per task); on the
-// six-token form, whose id is drawn again after a failed send, it can be a
-// second identical final status, which readers fold past.
+// replay. A repeat terminal after a lost ack, whose id is drawn again after
+// a failed send, can be a second identical final status, which readers fold
+// past.
 func (d *Dispatcher) reject(ctx context.Context, log *slog.Logger, del lib.Delivery, hk holdKey, ref *refusal) {
 	d.endUnstarted(ctx, log, del, hk, lib.StateRejected, ref)
 }
@@ -1041,6 +1064,20 @@ func (d *Dispatcher) endUnstarted(ctx context.Context, log *slog.Logger, del lib
 	}
 }
 
+// unattendedChainChild says a child submission is below an unattended
+// trigger's run (#8864): its authority block's requester is the trigger's,
+// which the gateway copies from parent to child down the whole chain. A
+// block that doesn't say, or doesn't parse (refused at admission anyway),
+// reads as an interactive chain's: a gateway has always written the
+// requester, so that is a person's.
+func unattendedChainChild(kind string, env *lib.Envelope) bool {
+	if kind != lib.SubmitKindChild || env == nil {
+		return false
+	}
+	backend, err := capability.RequesterBackendFromAuthority(env.Authority)
+	return err == nil && backend == capability.TriggerRequesterBackend
+}
+
 // capHeld is reserve's answer for a submission this process already holds.
 const capHeld = "already held here"
 
@@ -1054,17 +1091,23 @@ const capHeld = "already held here"
 //   - the install ceiling C, every kind counted, split into three disjoint
 //     shares: the child reserve, the interactive reserve, and the shared
 //     rest (at least one slot whenever C is; the config's Validate holds
-//     the reserves to C-1 together). A child fills the child reserve first,
-//     then the shared slots; an interactive top-level task the interactive
+//     the reserves to C-1 together). A child fills the child reserve first;
+//     past it, a child of an interactive chain (a person's turn, at any
+//     depth) takes the interactive reserve and then the shared slots, and a
+//     child of an unattended trigger's run (unattendedChain) only the shared
+//     slots (#8864). An interactive top-level task takes the interactive
 //     reserve first, then the shared slots; unattended top-level work only
 //     the shared slots. So parents never hold the slots their children
-//     need, and unattended work never holds the slots people need.
+//     need, and a trigger's run, its children included, never holds the
+//     slots people need. Counting the reserves, an unattended chain's
+//     children are placed in the child reserve first, since they have no
+//     other reserve to fall back on.
 //
 // The reserves come resolved in the config. A task over a cap is never
 // failed for it: it stays queued. A submission already held here (a second
 // delivery that raced the first past handle's check) is refused as capHeld,
 // never given a second holding.
-func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, tier, kind, taskID string, permitJob bool) (*holding, string) {
+func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, tier, kind, taskID string, permitJob, unattendedChain bool) (*holding, string) {
 	unattended := d.cfg.unattendedFor(prof, tier)
 	shared := snap.Ceiling - snap.ChildReserve - snap.InteractiveReserve
 
@@ -1074,12 +1117,14 @@ func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, 
 	if d.active[hk] != nil {
 		return nil, capHeld
 	}
-	var total, children, interactiveTop, unattendedTop, profKind int
+	var total, unattendedChildren, interactiveChildren, interactiveTop, unattendedTop, profKind int
 	for _, h := range d.active {
 		total++
 		switch {
+		case h.kind == lib.SubmitKindChild && h.unattendedChain:
+			unattendedChildren++
 		case h.kind == lib.SubmitKindChild:
-			children++
+			interactiveChildren++
 		case h.unattended:
 			unattendedTop++
 		default:
@@ -1089,15 +1134,25 @@ func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, 
 			profKind++
 		}
 	}
-	sharedUsed := max(0, children-snap.ChildReserve) + max(0, interactiveTop-snap.InteractiveReserve) + unattendedTop
+	// The child reserve takes an unattended chain's children first, then an
+	// interactive chain's; what overflows it goes to the interactive reserve
+	// (an interactive chain's) or the shared slots.
+	unattendedInChild := min(unattendedChildren, snap.ChildReserve)
+	interactiveInChild := min(interactiveChildren, snap.ChildReserve-unattendedInChild)
+	interactiveDemand := interactiveTop + interactiveChildren - interactiveInChild
+	sharedUsed := (unattendedChildren - unattendedInChild) + max(0, interactiveDemand-snap.InteractiveReserve) + unattendedTop
+	childReserveFree := unattendedChildren+interactiveChildren < snap.ChildReserve
+	interactiveReserveFree := interactiveDemand < snap.InteractiveReserve
 	var fits bool
 	switch {
+	case kind == lib.SubmitKindChild && unattendedChain:
+		fits = childReserveFree || sharedUsed < shared
 	case kind == lib.SubmitKindChild:
-		fits = children < snap.ChildReserve || sharedUsed < shared
+		fits = childReserveFree || interactiveReserveFree || sharedUsed < shared
 	case unattended:
 		fits = sharedUsed < shared
 	default:
-		fits = interactiveTop < snap.InteractiveReserve || sharedUsed < shared
+		fits = interactiveReserveFree || sharedUsed < shared
 	}
 	switch {
 	case profKind >= prof.Concurrency:
@@ -1108,7 +1163,8 @@ func (d *Dispatcher) reserve(snap lib.DispatchConfig, prof lib.DispatchProfile, 
 		return nil, "the free slots are reserved for other kinds"
 	}
 	h := &holding{profile: prof.Name, tier: tier, kind: kind, taskID: taskID, unattended: unattended,
-		permitJob: permitJob, renewals: make(chan renewal, renewalBuffer), done: make(chan struct{})}
+		unattendedChain: kind == lib.SubmitKindChild && unattendedChain,
+		permitJob:       permitJob, renewals: make(chan renewal, renewalBuffer), done: make(chan struct{})}
 	if !permitJob {
 		h.probe = d.breakers.probeEpoch(prof.Name, tier, d.now())
 	}
@@ -1431,6 +1487,14 @@ func (d *Dispatcher) taskCredentials(log *slog.Logger, h *holding, pod, uid stri
 				log.Error("a task with a confirmed change reached a pool pod; minting no write permit", "task", h.taskID, "profile", h.profile, "tier", h.tier)
 			}
 		}
+		// So does the child script: admission puts a script child on a Job.
+		if h.childScript != "" {
+			if h.onJob {
+				proxy.ChildScript = h.childScript
+			} else {
+				log.Error("a script child reached a pool pod; minting no child script", "task", h.taskID, "profile", h.profile, "tier", h.tier)
+			}
+		}
 		proxyToken, err = d.mintOne(log, proxy, taskcred.AudienceCredentialProxy, h.cluster, h.trigger, h.claims, now)
 		if err != nil {
 			return "", "", err
@@ -1556,6 +1620,10 @@ func (d *Dispatcher) adopt(ctx context.Context, log *slog.Logger, del lib.Delive
 		renew = min(seconds(snap.RenewSeconds), lease/3)
 	}
 	h := &holding{profile: hk.profile, tier: hk.tier, kind: hk.kind, taskID: hk.taskID, unattended: d.cfg.unattendedFor(prof, hk.tier),
+		// Its submission isn't read again here, so its chain is unknown: a
+		// child counts as an unattended chain's (#8864), keeping off the
+		// interactive reserve until it ends.
+		unattendedChain: hk.kind == lib.SubmitKindChild,
 		// The record says (#5646); one from an older dispatcher doesn't, and
 		// its task ran on a Job only at an unattended tier. A delete of a Job
 		// never made is no error.
@@ -1792,7 +1860,7 @@ func (d *Dispatcher) publishTerminalRetry(ctx context.Context, log *slog.Logger,
 
 // terminalRefusal is one terminal's retry state across its attempts: the
 // start of its run of permission refusals, for terminalGivenUp's bound, and
-// the six-token terminal's envelope id (sixTokenTerminalID), drawn on the
+// the terminal's envelope id (drawTerminalID), drawn on the
 // first attempt and again after any attempt that fails (publishTerminal).
 type terminalRefusal struct {
 	since time.Time
@@ -1812,8 +1880,8 @@ type terminalRefusal struct {
 // responders, a timeout with no refusal, a JetStream API error) resets it, so
 // a NATS or TASKS outage of any length is retried and the terminal lands
 // after it. An unlatched install keeps retrying, as it always has. A
-// duplicate ack is never a failure: the six-token terminal's id is random per
-// retry loop (sixTokenTerminalID), so a duplicate is that loop's own send.
+// duplicate ack is never a failure: the terminal's id is random per retry
+// loop (drawTerminalID), so a duplicate is that loop's own send.
 //
 // Giving up is loud: the Error log names ReasonTerminalUnpublished, and the
 // health line counts it (supervisorGiveUps). The requester sees no terminal;
