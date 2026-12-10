@@ -64,7 +64,7 @@ const (
 	profileIdentitiesConfirmedAnnotation = "kubeagents.x-k8s.io/profile-identities-confirmed"
 
 	proxyNameKubeProxy       = "kube-proxy"
-	proxyNameCredentialProxy = "credential-proxy"
+	proxyNameCredentialProxy = "credential-proxy" // #nosec G101 -- Container name, not a credential
 	proxyNameExecTier        = "credential-proxy-exec"
 )
 

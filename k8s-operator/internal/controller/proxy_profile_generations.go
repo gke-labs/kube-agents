@@ -43,7 +43,7 @@ const (
 	kubeProxyProfileGateInfoMetric = "kubeagents_kube_proxy_profile_gate_info"
 	// credentialProxyProfileGateInfoMetric is the broker's, served on its
 	// metrics port (credential_proxy.py, PROFILE_GATE_INFO_METRIC).
-	credentialProxyProfileGateInfoMetric = "kubeagents_credential_proxy_profile_gate_info"
+	credentialProxyProfileGateInfoMetric = "kubeagents_credential_proxy_profile_gate_info" // #nosec G101 -- Prometheus metric name, not a credential
 	// proxyProfileGenerationLabel names the label both gauges carry.
 	proxyProfileGenerationLabel = "generation"
 	// proxyProfileGenerationUnconfigured is the generation a replica without
