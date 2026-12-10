@@ -1,5 +1,5 @@
 {
-  "provenance": "Captured 2026-10-31 by running the create lines of the operator's rendered provision script (operator commit 710c74b94, test agent, STREAM_REPLICAS=1) with natscli v0.1.5 (the CLI natsio/nats-box:0.14.5 ships, read from its binary's build info) against nats-server v2.10.29 (the bus image's line), then reading each stream back with STREAM.INFO. Regenerate with the capture tool whenever the provision script, the provision image or the bus image changes. Cross-checked against four /jsz dumps from the ka-next-4 lane (streams created there by the real provision Job, nats-box 0.14.5 against the nats:2.10-alpine bus): every field of the eight streams those dumps hold matched, absent and false read alike, except TOPICS-STATE's subjects, which come from the agent's topics and are policy fields; the two PROFILE streams postdate the dumps. KV_people (the people bucket, added to the provision script after the capture) is KV_feedback's captured entry with its name, subject and max_bytes changed: its provision line differs from feedback's only in those, so natscli renders the same fields; regenerate with the capture tool to replace it with a capture. DISPATCH_STOPS was added 2026-11-11 from its create line in the same script, captured with natscli v0.4.0 against nats-server v2.14.5 (the tools at hand). PROFILE_SUBMITS, captured beside it as a control, matched this file on every field it records, and the entry keeps only those fields. TASKS and TOPICS-JOURNAL took their lower caps (8 GiB and 1 GiB) on 2026-11-13 with #5595, which changed only max_bytes on their provision lines; their entries changed max_bytes alone, as KV_people's did, until a capture replaces them. KV_SCHEDULED_REPORTS (#5618) was captured 2026-11-19 the same way: its provision line run with natscli v0.1.5 against nats-server v2.10.29 (both built with go install, STREAM_REPLICAS=1), read back with STREAM.INFO. KV_PROFILE_LEASES, recaptured beside it as a control, matched this file in every field. KV_SCHEDULE_THREADS (#5618) was captured the same way on the same day. Re-checked 2026-12-03 against nats-server v2.11.17 (the bus image's line from then on), the same provision script and natscli v0.1.5: every stream then in this file read back identical, but for compression none and an empty placement, which 2.11 omits when they are the default; KV_SCHEDULE_THREADS came after that check. KV_NOTIFY_THREADS (#6572) was captured the same way on 2026-11-19, against nats-server v2.10.29, with KV_SCHEDULE_THREADS recaptured beside it as a control: the control matched this file in every field but placement (read back empty) and allow_msg_ttl (read back absent), which the server leaves out when unset, so the new entry keeps those two as the control's entry records them; it predates the 2026-12-03 re-check.",
+  "provenance": "Captured 2026-12-09 by running the operator's rendered provision script (the operator at the change that pins natsio/nats-box:0.20.2, test agent, STREAM_REPLICAS=1) in natsio/nats-box:0.20.2, whose nats CLI is natscli 0.5.1, under the provision pod's constraints (UID 1000, read-only root, /tmp as HOME), against nats-server v2.14.10 (the bus image), then reading each stream back with STREAM.INFO and encoding it as nats.StreamConfig. The repository has no capture tool: this procedure is the capture. Do it again whenever the provision script, the provision image or the bus image changes. Checked the same day with the same script: natscli v0.1.5 (natsio/nats-box:0.14.5) against nats-server v2.10.29 read back every stream of the file this capture replaces, field for field; against v2.11.17, v2.12.15 and v2.14.10 the two CLIs read back the same config for every stream. Against v2.10.29, natscli 0.5.1 differed from v0.1.5 in one thing: it sends no empty placement for the eight KV buckets. From v2.11 the server returns no empty placement and adds its _nats.* metadata keys to every stream; OutsidePolicyDrift ignores both. TOPICS-STATE's subjects and TASKS's max_consumers come from the test agent and are policy fields. KV_cap took a max_age of 7 days with #8910, which added --ttl from the provision Job's CAP_BUCKET_MAX_AGE_SECONDS (604800 on a default install) to its provision line and changed only max_age; its entry changed max_age alone. Checked 2026-12-10 against that provision line run with natscli 0.5.1 against nats-server v2.14.10 and read back with STREAM.INFO: every field matched, absent and false or none read alike. KV_NOTIFY_THREADS (#6572) is this capture's KV_SCHEDULE_THREADS entry with its name, subject, max_age (168h) and max_msg_size (1024) changed: its provision line differs from that bucket's only in those, so natscli renders the same fields; capture it to replace this.",
   "streams": {
     "DIRECTORY": {
       "name": "DIRECTORY",
@@ -21,6 +21,11 @@
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "KV_PROFILE_LEASES": {
@@ -39,15 +44,17 @@
       "storage": "file",
       "num_replicas": 1,
       "duplicate_window": 120000000000,
-      "placement": {
-        "cluster": ""
-      },
       "deny_delete": true,
       "allow_rollup_hdrs": true,
       "compression": "none",
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "KV_cap": {
@@ -60,21 +67,23 @@
       "max_msgs": -1,
       "max_bytes": 268435456,
       "discard": "new",
-      "max_age": 0,
+      "max_age": 604800000000000,
       "max_msgs_per_subject": 1,
       "max_msg_size": -1,
       "storage": "file",
       "num_replicas": 1,
       "duplicate_window": 120000000000,
-      "placement": {
-        "cluster": ""
-      },
       "deny_delete": true,
       "allow_rollup_hdrs": true,
       "compression": "none",
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "KV_feedback": {
@@ -93,15 +102,17 @@
       "storage": "file",
       "num_replicas": 1,
       "duplicate_window": 120000000000,
-      "placement": {
-        "cluster": ""
-      },
       "deny_delete": true,
       "allow_rollup_hdrs": true,
       "compression": "none",
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "KV_people": {
@@ -120,15 +131,17 @@
       "storage": "file",
       "num_replicas": 1,
       "duplicate_window": 120000000000,
-      "placement": {
-        "cluster": ""
-      },
       "deny_delete": true,
       "allow_rollup_hdrs": true,
       "compression": "none",
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "KV_runtime-state": {
@@ -147,15 +160,17 @@
       "storage": "file",
       "num_replicas": 1,
       "duplicate_window": 120000000000,
-      "placement": {
-        "cluster": ""
-      },
       "deny_delete": true,
       "allow_rollup_hdrs": true,
       "compression": "none",
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "KV_session-state": {
@@ -174,15 +189,17 @@
       "storage": "file",
       "num_replicas": 1,
       "duplicate_window": 120000000000,
-      "placement": {
-        "cluster": ""
-      },
       "deny_delete": true,
       "allow_rollup_hdrs": true,
       "compression": "none",
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "PROFILE_SUBMITS": {
@@ -205,6 +222,11 @@
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "TASKS": {
@@ -227,6 +249,11 @@
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "TOPICS-JOURNAL": {
@@ -249,6 +276,11 @@
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "TOPICS-STATE": {
@@ -274,6 +306,11 @@
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "DISPATCH_STOPS": {
@@ -296,6 +333,11 @@
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "KV_SCHEDULED_REPORTS": {
@@ -314,15 +356,17 @@
       "storage": "file",
       "num_replicas": 1,
       "duplicate_window": 120000000000,
-      "placement": {
-        "cluster": ""
-      },
       "deny_delete": true,
       "allow_rollup_hdrs": true,
       "compression": "none",
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "KV_SCHEDULE_THREADS": {
@@ -341,15 +385,17 @@
       "storage": "file",
       "num_replicas": 1,
       "duplicate_window": 120000000000,
-      "placement": {
-        "cluster": ""
-      },
       "deny_delete": true,
       "allow_rollup_hdrs": true,
       "compression": "none",
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     },
     "KV_NOTIFY_THREADS": {
@@ -368,15 +414,17 @@
       "storage": "file",
       "num_replicas": 1,
       "duplicate_window": 120000000000,
-      "placement": {
-        "cluster": ""
-      },
       "deny_delete": true,
       "allow_rollup_hdrs": true,
       "compression": "none",
       "allow_direct": true,
       "mirror_direct": false,
       "consumer_limits": {},
+      "metadata": {
+        "_nats.level": "4",
+        "_nats.req.level": "0",
+        "_nats.ver": "2.14.10"
+      },
       "allow_msg_ttl": false
     }
   }

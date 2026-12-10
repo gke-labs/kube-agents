@@ -382,7 +382,7 @@ readonly SANDBOX_SSH_KEY_COMMENT="kube-agents-ci-eval"
 #   - section 2b refuses a fan-out the bridge cannot be given as its
 #     concurrency, before anything is built, and sizes the CR's maxSessions
 #     so the first provisioning Job's budget holds the bridge's workers;
-#   - step 4 also builds the A2A gateway, auth callout, worker and console
+#   - step 4 also builds the A2A gateway, auth callout, worker and tools
 #     images from a2a/Dockerfile.* (the pull request's own builds, the same
 #     way the images above are; the operator would derive these same
 #     references from its own image, and step 5 names them anyway so the
@@ -417,6 +417,14 @@ readonly PLATFORM_AGENT_CR_NAME="platform-agent"
 # to SCRIPT_DIR at the use site because the tests that lift this file's
 # readonly lines into a harness run them without SCRIPT_DIR.
 readonly CHART_CRD_DIR="charts/kube-agents/crds/"
+# The token-minter Apps the pool's installs sign as, one per row
+# (minter_app_for_project below), relative to this script's directory and
+# joined to SCRIPT_DIR at the use site like CHART_CRD_DIR; and the projects
+# per row, the ledger-reader Apps' rule (LEDGER_READER_SHARD_SIZE in
+# hack/ci-eval-pr.sh; scripts/test_verify_ci_pool_project.py holds the copies
+# of both equal).
+readonly EVAL_MINTER_APPS_FILE="eval/minter-apps.txt"
+readonly MINTER_APP_SHARD_SIZE=10
 # 5b′'s probe for a chart CRD still Terminating from a previous install: each
 # CRD's name and deletionTimestamp, which kubectl prints as this placeholder
 # when the field is absent (#6458, #3764).
@@ -458,6 +466,19 @@ readonly SLACK_LANE_BOT_TOKEN_SECRET="slack-eval-bot-token"
 readonly SLACK_LANE_APP_TOKEN_SECRET="slack-eval-app-token"
 readonly SLACK_LANE_CHANNEL_SECRET="slack-eval-channel-id"
 readonly SLACK_LANE_TEST_USER_SECRET="slack-eval-test-user-id"
+# The billing export fixture (bench/tf/fleet/billing-export.tf): the view the
+# install's billingExport names, the table behind it, the column the view
+# dates its rows on, the job role the fleet stack binds on the platform
+# service account, and the limits on what the fixture's queries may be billed.
+# The names are the stack's locals, restated; tests/test_ci_deploy_billing_export.py
+# holds the two equal.
+readonly BILLING_EXPORT_FIXTURE_VIEW="billing_export_fixture.gcp_billing_export_v1_fixture"
+readonly BILLING_EXPORT_FIXTURE_ROWS="billing_export_fixture_rows.rows"
+readonly BILLING_EXPORT_FIXTURE_LOCATION="US"
+readonly BILLING_EXPORT_FIXTURE_PARTITION_COLUMN="partition_time"
+readonly BILLING_EXPORT_JOBS_ROLE_ID="kubeAgentsBillingExportJobs"
+readonly BILLING_EXPORT_MAX_BYTES_PER_QUERY="1Gi"
+readonly BILLING_EXPORT_MAX_BYTES_PER_DAY="50Gi"
 readonly AGENT_DEPLOYMENT_NAME="${PLATFORM_AGENT_CR_NAME}-gateway"
 
 # The agent gateway runs one replica, so a node drain or an autoscaler
@@ -772,15 +793,16 @@ readonly MODE_NEXT_ENTRYPOINT_SCAN_LINES=400
 readonly MODE_NEXT_ENTRYPOINT_MATCH_LINES=40
 # The operator's override variables (a2aGatewayImage and a2aWorkerImage in
 # platformagent_a2a_manifests.go, a2aCalloutImage in platformagent_a2a_callout.go,
-# a2aVerifierImage in platformagent_a2a_verifier.go, a2aConsoleImage in
-# platformagent_a2a_console.go) and the repository names step 4 pushes the
-# builds under, and the AgentProfile dispatcher's (a2aDispatcherImage in
-# platformagent_a2a_dispatcher.go), which runs by default.
+# a2aVerifierImage in platformagent_a2a_verifier.go, a2aToolsImage in
+# platformagent_a2a_mcp.go for the MCP server and curator) and the repository
+# names step 4 pushes the builds under, and the AgentProfile dispatcher's
+# (a2aDispatcherImage in platformagent_a2a_dispatcher.go), which runs by
+# default.
 readonly A2A_GATEWAY_IMAGE_ENV_VAR="A2A_GATEWAY_IMAGE"
 readonly A2A_CALLOUT_IMAGE_ENV_VAR="A2A_CALLOUT_IMAGE"
 readonly A2A_WORKER_IMAGE_ENV_VAR="A2A_WORKER_IMAGE"
 readonly A2A_VERIFIER_IMAGE_ENV_VAR="A2A_VERIFIER_IMAGE"
-readonly A2A_CONSOLE_IMAGE_ENV_VAR="A2A_CONSOLE_IMAGE"
+readonly A2A_TOOLS_IMAGE_ENV_VAR="A2A_TOOLS_IMAGE"
 readonly A2A_TEAMS_INBOUND_IMAGE_ENV_VAR="A2A_TEAMS_INBOUND_IMAGE"
 readonly A2A_DISPATCHER_IMAGE_ENV_VAR="A2A_DISPATCHER_IMAGE"
 # Two of the rendered bridge's four operator settings (a2aBridgeImageEnvVar
@@ -797,7 +819,7 @@ readonly A2A_GATEWAY_IMAGE_NAME="a2a-gateway"
 readonly A2A_CALLOUT_IMAGE_NAME="a2a-authcallout"
 readonly A2A_WORKER_IMAGE_NAME="a2a-worker"
 readonly A2A_VERIFIER_IMAGE_NAME="a2a-verifier"
-readonly A2A_CONSOLE_IMAGE_NAME="a2a-console"
+readonly A2A_TOOLS_IMAGE_NAME="a2a-tools"
 readonly A2A_TEAMS_INBOUND_IMAGE_NAME="a2a-teams-inbound"
 readonly A2A_DISPATCHER_IMAGE_NAME="a2a-dispatcher"
 # The cluster AgentProfile's persona image (a2a/Dockerfile.persona-cluster,
@@ -813,6 +835,14 @@ readonly PERSONA_FLEET_AUDIT_IMAGE_NAME="persona-fleet-audit"
 # The helpers AgentProfile's persona image (a2a/Dockerfile.persona-helpers,
 # context agents/helpers/persona), built the same way (#5622).
 readonly PERSONA_HELPERS_IMAGE_NAME="persona-helpers"
+# The helpers-cluster AgentProfile's persona image
+# (a2a/Dockerfile.persona-helpers-cluster, context
+# agents/helpers-cluster/persona), built the same way (#5622).
+readonly PERSONA_HELPERS_CLUSTER_IMAGE_NAME="persona-helpers-cluster"
+# The project planner AgentProfile's persona image
+# (a2a/Dockerfile.persona-project-planner, context agents/project-planner/persona),
+# built the same way (#8279).
+readonly PERSONA_PROJECT_PLANNER_IMAGE_NAME="persona-project-planner"
 # The bridge image goes to the operator too (A2A_BRIDGE_IMAGE_ENV_VAR), which
 # renders the bridge sidecar from it.
 readonly A2A_BRIDGE_IMAGE_NAME="hermes-bridge"
@@ -1348,6 +1378,39 @@ if [ "${EVAL_SLACK_LANE:-}" = "1" ]; then
   fi
 fi
 
+# ─── 2a-ii. The billing export fixture ───────────────────────────────────────
+# The install answers cost questions from the fleet stack's billing export
+# fixture, on a project that already carries it. The reconcile plants the
+# fixture and binds the job role in one apply, some hours after the merge that
+# adds them, project by project; until it has reached the leased project the
+# install is left without billingExport, so no query is sent that BigQuery
+# would refuse. The binding is read, never made: the policy read is the
+# runner's roles/viewer. A read that fails leaves the setting off and says so.
+BILLING_EXPORT_HELM_ARGS=()
+billing_export_role="projects/${PROJECT_ID}/roles/${BILLING_EXPORT_JOBS_ROLE_ID}"
+billing_export_member="serviceAccount:${GSA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+if billing_export_bound="$(gcloud projects get-iam-policy "${PROJECT_ID}" \
+  --flatten='bindings[].members' \
+  --filter="bindings.role=${billing_export_role} AND bindings.members=${billing_export_member}" \
+  --format='value(bindings.role)' 2>/dev/null)"; then
+  if [ "${billing_export_bound}" = "${billing_export_role}" ]; then
+    BILLING_EXPORT_HELM_ARGS=(
+      --set-string "platformAgent.integration.billingExport.jobProject=${PROJECT_ID}"
+      --set-string "platformAgent.integration.billingExport.location=${BILLING_EXPORT_FIXTURE_LOCATION}"
+      --set-string "platformAgent.integration.billingExport.standardTable.table=${PROJECT_ID}.${BILLING_EXPORT_FIXTURE_VIEW}"
+      --set-string "platformAgent.integration.billingExport.standardTable.viewSources[0]=${PROJECT_ID}.${BILLING_EXPORT_FIXTURE_ROWS}"
+      --set-string "platformAgent.integration.billingExport.standardTable.partitionColumn=${BILLING_EXPORT_FIXTURE_PARTITION_COLUMN}"
+      --set-string "platformAgent.integration.billingExport.maxBytesBilledPerQuery=${BILLING_EXPORT_MAX_BYTES_PER_QUERY}"
+      --set-string "platformAgent.integration.billingExport.maxBytesBilledPerDay=${BILLING_EXPORT_MAX_BYTES_PER_DAY}"
+    )
+    echo "Billing export: ${billing_export_role} is bound on ${PROJECT_ID}; the install reads the fixture view ${BILLING_EXPORT_FIXTURE_VIEW}"
+  else
+    echo "Billing export: ${billing_export_role} is not bound on ${PROJECT_ID} (the fleet reconcile has not planted the fixture here); installing without billingExport"
+  fi
+else
+  echo "Billing export: could not read ${PROJECT_ID}'s IAM policy; installing without billingExport"
+fi
+
 # ─── 2b. GitOps Repository for This Run ───────────────────────────────────────
 # Every GitHub-writing eval scenario begins by reading the registered repositories
 # out of the gitops-state ConfigMap — the fleet-audit streams do it in `audit_report.py
@@ -1377,8 +1440,8 @@ fi
 # gitlab_project_for_project() below, and the same pair in _EXPECTED_MAPPING in
 # tests/test_ci_gitops_repo.py — no other edit in this file.
 #
-# A mapping here is a claim that the repo exists and that App 4675512 is
-# installed on it. It is not self-verifying: with the line present and either
+# A mapping here is a claim that the repo exists and that the project's
+# minter App (its row of EVAL_MINTER_APPS_FILE) is installed on it. It is not self-verifying: with the line present and either
 # of those missing, the deploy succeeds and every GitHub-writing scenario
 # fails at `audit_report.py start` with a clone or token error instead of the
 # named, actionable refusal below. Add the row when the repo and the
@@ -1725,10 +1788,12 @@ fi
 # says "the manual half is done for this project" — and if it is not, the
 # deploy failing loudly is the right outcome.
 #
-# The pool's App is kube-agents-evals-token-minter, id 4675512, installed on
-# the three *-infra repos above and nothing else. One App for the whole pool, so
-# the value is the same in every project's job environment; what is per-project
-# is the KMS key its PEM was imported into. That installation list -- not this
+# The pool's Apps are kube-agents-evals-token-minter, id 4675512, and its
+# numbered copies (EVAL_MINTER_APPS_FILE), each installed on its projects'
+# *-infra repos above and nothing else (the first also keeps a moved
+# project's until no checkout older than its row can deploy it). EVAL_GITHUB_APP_ID is the
+# same in every project's job environment; what is per-project is the KMS key its PEM
+# was imported into. That installation list -- not this
 # script, and not the minty rule the chart renders -- is what bounds where a
 # run can write, because a presubmit deploys the pull request's own chart and
 # could otherwise rewrite either of them.
@@ -1737,17 +1802,64 @@ fi
 # kubeagents-platform-gsa@<harness.projectId> — exactly the GSA_NAME/PROJECT_ID
 # pair this deploy annotates the agent KSA with, so the rule is keyed on this
 # project's platform GSA and no other's.
+#
+# Which App: the pool's repositories can be spread over copies of the App, one
+# per row of EVAL_MINTER_APPS_FILE, MINTER_APP_SHARD_SIZE projects per row in
+# number order, so that concurrent runs on different rows draw on different hourly
+# budgets. A mapped pool project is deployed as its row's App with its row's
+# key version; EVAL_GITHUB_APP_ID stays the switch. A repository named by
+# EVAL_GITOPS_REPO (a laptop run against another App) keeps
+# EVAL_GITHUB_APP_ID and the chart's key version.
+
+# Prints "<App id> <KMS key version>" for the minter App whose installation
+# holds <project id>'s repository: (number - 1) / MINTER_APP_SHARD_SIZE, the
+# bare kube-agents-evals being number 1. One row serves the whole pool. With
+# more rows, a project past the last gets the first row's with a warning:
+# that installation keeps every repository until a row's are moved off it.
+# Returns 1 when the file names no App.
+minter_app_for_project() { # <project id>
+  local -a apps=() fields=()
+  local line ordinal=1 shard
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    [[ "${line}" =~ [^[:space:]] ]] && apps+=("${line}")
+  done < "${SCRIPT_DIR}/${EVAL_MINTER_APPS_FILE}"
+  if [ "${#apps[@]}" -eq 0 ]; then
+    echo "ERROR: ${EVAL_MINTER_APPS_FILE} names no token-minter App; the minter has nothing to sign as." >&2
+    return 1
+  fi
+  if [[ "$1" =~ -([0-9]+)$ ]]; then ordinal="${BASH_REMATCH[1]}"; fi
+  shard=$(( (10#${ordinal} - 1) / MINTER_APP_SHARD_SIZE ))
+  if [ "${#apps[@]}" -eq 1 ]; then
+    shard=0
+  elif [ "${shard}" -ge "${#apps[@]}" ]; then
+    echo "WARNING: GitHub token minter: ${1} is on minter App $((shard + 1)) (${MINTER_APP_SHARD_SIZE} projects per App, in number order) and ${EVAL_MINTER_APPS_FILE} has ${#apps[@]} row(s); deploying as minter App 1, whose installation must still hold the repository. Register App $((shard + 1)) and append its row (docs/ci-pool-projects.md 5.2)." >&2
+    shard=0
+  fi
+  read -r -a fields <<< "${apps[${shard}]}"
+  echo "${fields[0]} ${fields[2]}"
+}
+
 if [ "${EVAL_FORGE_KIND}" = "gitlab" ]; then
   GITHUB_MINTER_ARGS=(--set "githubMinter.enabled=false")
   echo "GitHub token minter: off (EVAL_FORGE=${EVAL_FORGE})"
 elif [ -n "${GITOPS_REPO}" ] && [ -n "${EVAL_GITHUB_APP_ID:-}" ]; then
+  MINTER_APP_ID="${EVAL_GITHUB_APP_ID}"
+  MINTER_KEY_VERSION=""
+  if [ -z "${EVAL_GITOPS_REPO:-}" ]; then
+    MINTER_APP_ROW="$(minter_app_for_project "${PROJECT_ID}")" || exit 1
+    read -r MINTER_APP_ID MINTER_KEY_VERSION <<< "${MINTER_APP_ROW}"
+  fi
   GITHUB_MINTER_ARGS=(
     --set "githubMinter.enabled=true"
     --set-string "githubMinter.org=${GITOPS_REPO%%/*}"
     --set-string "githubMinter.repo=${GITOPS_REPO##*/}"
-    --set-string "githubMinter.appId=${EVAL_GITHUB_APP_ID}"
+    --set-string "githubMinter.appId=${MINTER_APP_ID}"
   )
-  echo "GitHub token minter: enabled for ${GITOPS_REPO} (app ${EVAL_GITHUB_APP_ID})"
+  if [ -n "${MINTER_KEY_VERSION}" ]; then
+    GITHUB_MINTER_ARGS+=(--set-string "githubMinter.kms.keyVersion=${MINTER_KEY_VERSION}")
+  fi
+  echo "GitHub token minter: enabled for ${GITOPS_REPO} (app ${MINTER_APP_ID}, key version ${MINTER_KEY_VERSION:-as the chart pins})"
 else
   GITHUB_MINTER_ARGS=(--set "githubMinter.enabled=false")
   echo "GitHub token minter: disabled (EVAL_GITHUB_APP_ID unset) — the agent can read" \
@@ -2122,7 +2234,7 @@ A2A_GATEWAY_URI="${A2A_IMAGE_PREFIX}/${A2A_GATEWAY_IMAGE_NAME}:${TAG}"
 A2A_CALLOUT_URI="${A2A_IMAGE_PREFIX}/${A2A_CALLOUT_IMAGE_NAME}:${TAG}"
 A2A_WORKER_URI="${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}:${TAG}"
 A2A_VERIFIER_URI="${A2A_IMAGE_PREFIX}/${A2A_VERIFIER_IMAGE_NAME}:${TAG}"
-A2A_CONSOLE_URI="${A2A_IMAGE_PREFIX}/${A2A_CONSOLE_IMAGE_NAME}:${TAG}"
+A2A_TOOLS_URI="${A2A_IMAGE_PREFIX}/${A2A_TOOLS_IMAGE_NAME}:${TAG}"
 A2A_TEAMS_INBOUND_URI="${A2A_IMAGE_PREFIX}/${A2A_TEAMS_INBOUND_IMAGE_NAME}:${TAG}"
 A2A_BRIDGE_URI="${A2A_IMAGE_PREFIX}/${A2A_BRIDGE_IMAGE_NAME}:${TAG}"
 A2A_DISPATCHER_URI="${A2A_IMAGE_PREFIX}/${A2A_DISPATCHER_IMAGE_NAME}:${TAG}"
@@ -2130,6 +2242,8 @@ PERSONA_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_CLUSTER_IMAGE_NAME}:${TAG}"
 PERSONA_TSE_URI="${A2A_IMAGE_PREFIX}/${PERSONA_TSE_IMAGE_NAME}:${TAG}"
 PERSONA_FLEET_AUDIT_URI="${A2A_IMAGE_PREFIX}/${PERSONA_FLEET_AUDIT_IMAGE_NAME}:${TAG}"
 PERSONA_HELPERS_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_IMAGE_NAME}:${TAG}"
+PERSONA_HELPERS_CLUSTER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}:${TAG}"
+PERSONA_PROJECT_PLANNER_URI="${A2A_IMAGE_PREFIX}/${PERSONA_PROJECT_PLANNER_IMAGE_NAME}:${TAG}"
 A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[0].name=${A2A_GATEWAY_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[0].value=${A2A_GATEWAY_URI}"
@@ -2143,8 +2257,11 @@ A2A_OPERATOR_ENV_ARGS=(
   # reads as a broken product rather than a missing override.
   --set-string "operator.extraEnv[3].name=${A2A_VERIFIER_IMAGE_ENV_VAR}"
   --set-string "operator.extraEnv[3].value=${A2A_VERIFIER_URI}"
-  --set-string "operator.extraEnv[4].name=${A2A_CONSOLE_IMAGE_ENV_VAR}"
-  --set-string "operator.extraEnv[4].value=${A2A_CONSOLE_URI}"
+  # The tools image the MCP server (on by default) and the opt-in curator run
+  # from, from this build: unoverridden, the operator derives it from the
+  # operator's registry and tag, which on this lane is a CI tag ghcr never has.
+  --set-string "operator.extraEnv[4].name=${A2A_TOOLS_IMAGE_ENV_VAR}"
+  --set-string "operator.extraEnv[4].value=${A2A_TOOLS_URI}"
   --set-string "operator.extraEnv[5].name=${A2A_INJECT_BACKEND_ENV_VAR}"
   --set-string "operator.extraEnv[5].value=${A2A_INJECT_BACKEND_ON}"
   # The rendered bridge: its image and the concurrency section 2b admitted
@@ -2185,6 +2302,10 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "profiles.helpers.persona.image.tag=${TAG}"
   --set-string "profiles.helpers.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
   --set-string "profiles.helpers.harness.image.tag=${TAG}"
+  --set-string "profiles.helpersCluster.persona.image.repository=${A2A_IMAGE_PREFIX}/${PERSONA_HELPERS_CLUSTER_IMAGE_NAME}"
+  --set-string "profiles.helpersCluster.persona.image.tag=${TAG}"
+  --set-string "profiles.helpersCluster.harness.image.repository=${A2A_IMAGE_PREFIX}/${A2A_WORKER_IMAGE_NAME}"
+  --set-string "profiles.helpersCluster.harness.image.tag=${TAG}"
   # The A2A door, for the card-wait stopped ask (above).
   --set-string "operator.extraEnv[11].name=${A2A_AGENT_DOOR_ENV_VAR}"
   --set-string "operator.extraEnv[11].value=${A2A_AGENT_DOOR_ON}"
@@ -2197,14 +2318,19 @@ A2A_OPERATOR_ENV_ARGS=(
   --set-string "operator.extraEnv[13].value=${A2A_TEAMS_INBOUND_URI}"
 )
 
-# The fleet-audit lane (#7832): EVAL_FLEET_AUDIT_LANE=true, read here and in
-# hack/ci-eval-pr.sh, runs hack/eval/fleet-audit-lane-cases.txt, the
-# scheduled-audit canaries. They need three things no other lane renders: the
-# fleet-audit profile, the AgentSchedule reconciler (A2A_AGENT_SCHEDULES, off
-# by default) that renders the canary's built-in schedule on it, and
+# The fleet-audit lane (#7832): EVAL_FLEET_AUDIT_LANE, which hack/ci-env.sh
+# turns on for the nightly's main-c shard and hack/ci-eval-pr.sh reads too,
+# adds hack/eval/fleet-audit-lane-cases.txt, the scheduled-audit canaries, to
+# that shard. They need the fleet-audit profile, the AgentSchedule reconciler
+# (A2A_AGENT_SCHEDULES; the chart turns it on, and this sets it outright) and
 # `unattended` on the cluster profile's card, since a scheduled run's
-# children are offered only profiles that list it and run at read. This is a
-# CI opt-in for this lane's install, not a change to the chart's defaults.
+# children are offered only profiles that list it and run at read. The
+# canaries' built-in schedules (compliance-audit-canary daily, and
+# fleet-consistency-drift-canary weekly, both rendered with the fleet-audit
+# profile) are suspended: their crons would otherwise fire real runs in the
+# middle of the shard, and a case fires one by run-now, which runs a
+# suspended schedule. This is a CI opt-in for this install, not a
+# change to the chart's defaults.
 EVAL_FLEET_AUDIT_LANE="${EVAL_FLEET_AUDIT_LANE:-false}"
 FLEET_AUDIT_LANE_HELM_SETS=()
 case "${EVAL_FLEET_AUDIT_LANE}" in
@@ -2225,8 +2351,12 @@ case "${EVAL_FLEET_AUDIT_LANE}" in
     FLEET_AUDIT_LANE_HELM_SETS=(
       --set "profiles.fleetAudit.enabled=true"
       --set "profiles.cluster.allowedTiers={read,unattended}"
+      --set-string "platformAgent.schedules.overrides[0].name=compliance-audit-canary"
+      --set "platformAgent.schedules.overrides[0].suspend=true"
+      --set-string "platformAgent.schedules.overrides[1].name=fleet-consistency-drift-canary"
+      --set "platformAgent.schedules.overrides[1].suspend=true"
     )
-    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier"
+    echo "EVAL_FLEET_AUDIT_LANE=true: the install turns on the fleet-audit profile, A2A_AGENT_SCHEDULES (operator env ${fleet_audit_env_index}) and the cluster profile's unattended tier, and suspends the compliance-audit and drift canaries' crons (a case fires one by run-now)"
     ;;
   *)
     echo "ERROR: EVAL_FLEET_AUDIT_LANE must be 'true' or 'false', got '${EVAL_FLEET_AUDIT_LANE}'." >&2
@@ -2241,7 +2371,7 @@ esac
 # a rebuild would not be grading the thing the release ships.
 if [ -n "${RC_COMMIT_SHA:-}" ]; then
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Skipping image builds: installing published images at ${RC_COMMIT_SHA:0:7} ==="
-  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and console images, the cluster, tse, fleet-audit and helpers personas and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
+  echo "the A2A gateway, auth callout, worker, verifier, dispatcher and tools images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar are the candidate's published ones, from ${A2A_IMAGE_PREFIX}"
 else
   STEP_START=$SECONDS
   echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Building Container Images (platform, credential-proxy, sandbox, operator) ==="
@@ -2268,8 +2398,8 @@ else
   # The web console, built on every lane for the same reason: the deploy
   # installs it on every lane, at the reference section 2a gave the chart.
   WEB_CONSOLE_BUILD_SUBSTITUTIONS=",_WEB_CONSOLE_URI=${AR_REPO}/${WEB_CONSOLE_IMAGE_NAME}:${TAG}"
-  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_CONSOLE_URI=${A2A_CONSOLE_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI}"
-  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, console and Teams inbound receiver images, the cluster, tse, fleet-audit and helpers personas and the Hermes bridge sidecar"
+  A2A_BUILD_SUBSTITUTIONS=",_A2A_GATEWAY_URI=${A2A_GATEWAY_URI},_A2A_CALLOUT_URI=${A2A_CALLOUT_URI},_A2A_WORKER_URI=${A2A_WORKER_URI},_A2A_VERIFIER_URI=${A2A_VERIFIER_URI},_A2A_TOOLS_URI=${A2A_TOOLS_URI},_A2A_TEAMS_INBOUND_URI=${A2A_TEAMS_INBOUND_URI},_A2A_BRIDGE_URI=${A2A_BRIDGE_URI},_A2A_DISPATCHER_URI=${A2A_DISPATCHER_URI},_PERSONA_CLUSTER_URI=${PERSONA_CLUSTER_URI},_PERSONA_TSE_URI=${PERSONA_TSE_URI},_PERSONA_FLEET_AUDIT_URI=${PERSONA_FLEET_AUDIT_URI},_PERSONA_HELPERS_URI=${PERSONA_HELPERS_URI},_PERSONA_HELPERS_CLUSTER_URI=${PERSONA_HELPERS_CLUSTER_URI},_PERSONA_PROJECT_PLANNER_URI=${PERSONA_PROJECT_PLANNER_URI}"
+  echo "also building the A2A gateway, auth callout, worker, verifier, dispatcher, tools and Teams inbound receiver images, the cluster, tse, fleet-audit, helpers, helpers-cluster and project-planner personas and the Hermes bridge sidecar"
   REPLAY_SHADOW_BUILD_SUBSTITUTIONS=""
   if [ -n "${REPLAY_SHADOW_PROXY_URI:-}" ]; then
     REPLAY_SHADOW_BUILD_SUBSTITUTIONS=",_REPLAY_SHADOW_PROXY_URI=${REPLAY_SHADOW_PROXY_URI}${REPLAY_SHADOW_CONTEXT_SUBSTITUTION}"
@@ -2655,6 +2785,7 @@ for ((attempt=1; attempt<=HELM_DEPLOY_ATTEMPTS; attempt++)); do
     "${FORGE_ARGS[@]}" \
     "${GITHUB_MINTER_ARGS[@]}" \
     ${SLACK_LANE_HELM_ARGS[@]+"${SLACK_LANE_HELM_ARGS[@]}"} \
+    ${BILLING_EXPORT_HELM_ARGS[@]+"${BILLING_EXPORT_HELM_ARGS[@]}"} \
     --set "platformAgent.credentials.create=true" \
     --set-string "platformAgent.credentials.data.API_SERVER_KEY=${API_SERVER_KEY}" \
     --set-string "platformAgent.credentials.data.GEMINI_API_KEY=${AGENT_GEMINI_API_KEY}" \

@@ -306,14 +306,25 @@ The worker pod:
   of the dispatch spec, and it leaves no process. Its cost is the start of a container for
   each task. The decision did not take the other ways: the build shows that the adapter ends
   each process of a task; a pod for each task; a pool for each team.
+- Proposed: each worker says in its answer to an offer if it restarts its container after each
+  task, and the dispatcher gives a namespace target only to a pod whose answer says so. A pool
+  pod whose answer does not say so then gets no namespace target. In the code, the pool worker
+  of a profile with the mark sets the field `restartsAfterTask` in each answer, and no reader
+  uses the field.
 
 The bus:
 
-- A worker pod's own connection to the bus reaches the task subjects of each task of its
-  profile. A change that gives each task a connection of its own is planned (#3889) and not
-  merged.
-- With one profile that the teams share, those are the tasks of each team: their inputs and
-  their events.
+- A worker pod's own connection to the bus holds no grant on a task subject since #8846, the
+  last change of #3889: no publish on a task's events, no subscription to a task's input
+  subject and no consumer on `TASKS`. It holds the hand-off and the lease renewal of its own
+  pod, the pod's inbox and the profile's topics. A task's events, its follow-ups and its
+  cancels are on the task connection, which is for that one task and opens with the pod's
+  ServiceAccount token and the task credential that the dispatcher signs.
+- With one profile that the teams share, the pod's own connection thus reaches the task
+  subjects of no task, whichever team the task is of. That was the reach of #3889, which the
+  first condition of row 9 names. The hand-off stays on the pod's own connection. The
+  dispatcher's offer brings the submission of each task that it offers to this pod, and its
+  confirm brings the task's credentials.
 - Not checked: if a process of a task can use the pod's own connection.
 - Decided on 2026-11-30 (row 9): a bound profile ships only when a worker pod's own bus
   connection can no longer reach the tasks of other teams (#3889), or when the build shows
@@ -393,7 +404,24 @@ classifier, before the gate runs.
 | A resource request with another verb                                                     | Refused, also a write with a dry run, which the proxy's mode admits for each other caller (decided on 2026-11-28)                                                                                                                                                                                 |
 | A path that is no resource                                                               | `GET` or `HEAD` on the discovery paths that `kubectl` needs pass: `/api`, `/api/<version>`, `/apis`, `/apis/<group>`, `/apis/<group>/<version>`, `/version`, `/openapi/v2`, `/openapi/v3` and the paths below it. Each other path is refused, also `/metrics`, `/healthz`, `/livez` and `/readyz` |
 | A path with no cluster                                                                   | Refused, as today                                                                                                                                                                                                                                                                                 |
+| A resource request for the resource `namespaces`                                         | Proposed: refused, in each API group, with the name compared without case. The classifier gives the name of a namespace object as its namespace, so the compare alone admits a read of the task's own namespace object. The other way: the rule admits a `get` of that one object                 |
+| A resource request for the `exec`, `attach`, `portforward` or `proxy` subresource        | Proposed: refused by the rule, compared without case. The classifier gives the verb `get` for a `GET` of one. The proxy's policy refuses these four in its read-only modes and admits them in its read-write mode with one setting. The other way: the rule leaves them to that policy            |
+| A resource request with a method that is not `GET` or `HEAD`, or with no request         | Proposed: refused, also with the verb `get`, `list` or `watch`. The classifier gives the verb `watch` for a `DELETE` of a path with the watch prefix. The proxy's policy has the same line for a read verb. The other way: the rule leaves the method to that policy                              |
+| A resource request with no resource, or with an empty or dot part after its namespace    | Proposed: refused: no resource, or an empty part or a dot segment after its namespace. For `/api/v1/namespaces/<namespace>/pods/../../<other>/secrets` the classifier gives the first namespace. The proxy refuses such a path before the gate. The other way: leave it to the proxy              |
+| A request with no classification, or a task whose namespace is no namespace name         | Proposed: refused, each request. A namespace name is a DNS label of 1 to 63 bytes, the form that [Names for the build](#names-for-the-build) gives the `namespace` key                                                                                                                            |
 | A credential with a cluster target, of a profile that is not bound                       | The rule of today. This rule does not apply                                                                                                                                                                                                                                                       |
+
+The rows that start with "Proposed" are lines of the build, and the table did not have them:
+`checkNamespaceRequest` in `kube-proxy/taskgate/namespacerule.go` refuses each of these requests.
+No gate calls the function yet. The function makes these checks for each resource request and
+passes a request only after the last of them, so today it refuses a request of the first row that
+is also a request of a proposed row. What these rows say of the proxy is in
+`k8s-api-proxy/pkg/k8sapiproxy/policy.go`: `permitsUpgrade` admits the four subresources only in
+the read-write mode, with `AllowUpgradeSubresources` and with no `DenyStreaming`; `Evaluate` admits
+a read verb only with a read method; `ValidateURLPath` refuses an empty segment and a dot segment.
+The line of the list below on the four subresources is the policy of the read-only modes. The
+approver decides each line, as [Answers of the build](#answers-of-the-build) says for a case for
+which the design has no line.
 
 Behind the gate the proxy's policy of today applies to a bound task as to each caller:
 
@@ -421,7 +449,8 @@ Limits of the rule:
 - An object of the namespace can name things outside it, such as a pod's node. The rule reads
   the request, not the answer.
 - A read of the namespace object itself, and what the classifier gives for it, is not checked.
-  The build checks it; the rule admits no list of namespaces.
+  The build checks it; the rule admits no list of namespaces. The proposed row for the resource
+  `namespaces` has what the build found.
 - The rule refuses each cluster-scoped read and each health path. The other way: a later design
   gives a chosen one a line in the rule, such as a node's state or `/readyz`. A read that has no
   line stays refused.
@@ -614,7 +643,7 @@ of row 2, the rule id `caller.task-namespace`, the kind `TeamBinding`, and the t
 | The size limit of the file                                                     | 1 MiB less 4 KiB, which is 1,044,480 bytes                                                                                                                                                                                                                                                                                      | `a2aDispatchConfigLimitBytes` and `a2aDispatchConfigEnvelopeBytes`, the limit for one key in one ConfigMap (`k8s-operator/internal/controller/platformagent_a2a_dispatcher_ceiling.go`)                                                                                                                                                                                                                                                                                               |
 | The broker's rule id for a route that is not on the list                       | `caller.namespace-credential-route`, in the constant `RULE_NAMESPACE_CREDENTIAL_ROUTE`                                                                                                                                                                                                                                          | `caller.report-credential-route` and `caller.repo-read-credential-route` (`agents/platform/scripts/credential_proxy.py`)                                                                                                                                                                                                                                                                                                                                                              |
 | The broker's closed list, and its entry                                        | `NAMESPACE_CREDENTIAL_ROUTES`, with the function `namespace_credential_permits`. The one entry is `POST` on the exact path `/v1/mcp/developer_knowledge`. The prefix `/v1/mcp/` is not an entry                                                                                                                                 | `REPORT_CREDENTIAL_ROUTES` and `REPO_READ_CREDENTIAL_ROUTES`: each entry is a method and a pattern for the whole request path (`agents/platform/scripts/credential_proxy.py`). `PROFILE_SERVER_TOOLS` has the server name (`agents/platform/scripts/mcp_policy.py`)                                                                                                                                                                                                                   |
-| The values key for the list of principals                                      | `admissionPolicy.teamBindingPrincipals`: a list of user names, empty by default. The policy compares each name with `request.userInfo.username`                                                                                                                                                                                 | `admissionPolicy` has one key today, `enabled`, and its schema refuses each other key (`charts/kube-agents/values.yaml`, `charts/kube-agents/values.schema.json`). A policy of the chart names its principals by `request.userInfo.username` (`charts/kube-agents/templates/agentschedule-builtin-admission-policy.yaml`)                                                                                                                                                             |
+| The values key for the list of principals                                      | `admissionPolicy.teamBindingPrincipals`: a list of user names, empty by default. The policy compares each name with `request.userInfo.username`                                                                                                                                                                                 | Before this key, `admissionPolicy` had one key, `enabled`; its schema refuses each key that it does not name (`charts/kube-agents/values.yaml`, `charts/kube-agents/values.schema.json`). A policy of the chart names its principals by `request.userInfo.username` (`charts/kube-agents/templates/agentschedule-builtin-admission-policy.yaml`)                                                                                                                                      |
 | The values key for the bindings that the chart renders                         | `teamBindings`: a list at the top level, empty by default. Each item has `name`, `members` and `clusters`                                                                                                                                                                                                                       | `profiles.custom`: a list whose items have a `name`, so that no name of the install is a key (`charts/kube-agents/values.yaml`, `charts/kube-agents/values.schema.json`)                                                                                                                                                                                                                                                                                                              |
 | The condition names                                                            | One condition type, `TeamBindings`, with three reasons. `Rendered` (`True`): the file has each binding. `KindUnavailable` (`False`): the CRD or the operator's role for the kind is absent. `BindingsRefused` (`False`): the message names each binding that the operator refused, and the cause; the size refusal is one cause | `DispatcherCeiling`: one type with the reasons `WithinBudget`, `NearBudget`, `ProfilesRefused` and `OverBudget` (`k8s-operator/internal/controller/platformagent_a2a_dispatcher_ceiling.go`). `condition_docs.go` in that folder has the text of that type                                                                                                                                                                                                                            |
 | The object that has each condition of a binding                                | The PlatformAgent. The operator writes nothing to a TeamBinding, and its role for the kind has `get`, `list` and `watch` only                                                                                                                                                                                                   | This is not the pattern of the Tier kind: its `Accepted` condition is on the Tier (`k8s-operator/api/v1alpha1/tier_types.go`). The reason is row 7: the operator's ServiceAccount is no principal for a binding                                                                                                                                                                                                                                                                       |
@@ -625,8 +654,9 @@ of row 2, the rule id `caller.task-namespace`, the kind `TeamBinding`, and the t
 
 ### Answers of the build
 
-The list has no answer now. Proposed: the change that an item names records its answer here,
-in one line. The first three items are the three checks of "Done when" 9.
+The third item has its answer, and the second item has a part of its answer; the other items
+have none now. Proposed: the change that an item names records its answer here, in one line.
+The first three items are the three checks of "Done when" 9.
 
 - The API requests of `kubectl describe` and `kubectl top pod` for a namespace, against the
   table of [The request rule](#the-request-rule). The change with the handler tests of the gate
@@ -634,15 +664,27 @@ in one line. The first three items are the three checks of "Done when" 9.
 - What a profile worker's key reads on LiteLLM's own endpoints, and if LiteLLM keeps anything
   of the model's session between two tasks. The change that reads the LiteLLM configuration of
   the install records the answer.
+  The answer: by LiteLLM's caller hook, a worker's key reaches the inference routes, the model
+  list, the model information and `/health`, and the hook refuses each other route that
+  reaches it; LiteLLM answers its probes, `/metrics`, its API reference and the static pages
+  of its UI without a call to the hook; the LiteLLM configuration that the chart renders has
+  no database, no Redis and no response cache; not checked: a request from a worker pod or
+  with a worker's key, and what the LiteLLM process or the model provider keeps of a session
+  between two tasks.
 - What the worker adapter of today does with a target key that it does not know. This is also
   the result of the state "The worker adapter is below A" of row 6. The change with the fixture
   of a namespace target records the answer.
+  The answer: the routing drops the key and routes by the cluster of the other three keys, with
+  no refusal for the key and no namespace bound of its own, and the script check refuses the
+  whole credential, so a script run is closed.
 - Each case for which the design has no line. Proposed: the change that meets the case adds
   the line at its row as a proposal, and names it here. The approver decides the line, as for
   each row. Three cases are known. A bound profile has a tier that is a Tier of the mode
   `unattended` with another name. A pool pod from before the mark takes a task with no restart
   between two tasks (row 8). An operator renders the gate and gives a worker no route, so that
-  the worker's `kubectl` goes to the broker (row 5).
+  the worker's `kubectl` goes to the broker (row 5). Named so far, as proposals: the rows of the
+  table of [The request rule](#the-request-rule) that start with "Proposed" (row 4); the bullet
+  of [What the teams share](#what-the-teams-share) that starts with "Proposed" (row 8).
 
 ## Options for the task bound
 

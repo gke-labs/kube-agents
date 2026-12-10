@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"sigs.k8s.io/yaml"
 )
@@ -88,6 +89,7 @@ const (
 	defaultPodStateDir      = "/etc/gitops"
 	defaultManagedReposFile = "managed_repos"
 	defaultContextReposFile = "context_repos"
+	defaultProjectReposFile = "project_repos"
 	gitSuffix               = ".git"
 	schemeDelimiter         = "://"
 	githubHost              = "github.com"
@@ -154,7 +156,253 @@ const (
 
 	RoleManaged = "managed"
 	RoleContext = "context"
+	// RoleProject marks a record from the install's project repository: project
+	// memory that only the named planner reads. A project record never carries
+	// SharedTag, is never served on the shared query subject, never enters the
+	// shared Hindsight bank or the blueprint digest, and must carry sources.
+	RoleProject = "project"
 )
+
+// Source types a record may cite (RecordSource.Type): a closed set. A fact
+// derived from several items lists every one.
+const (
+	SourceTypePR       = "pr"
+	SourceTypeIssue    = "issue"
+	SourceTypeIncident = "incident"
+)
+
+// Write-side source refusals, named as the read-side check names them, so a
+// record refused at write and one refused at read say the same thing.
+const (
+	SourceRefusalNone        = "no-source"
+	SourceRefusalUnknownType = "unknown-source-type"
+	SourceRefusalBadRef      = "unparseable-ref"
+	// SourceRefusalNotOKF refuses an outcome event entry OKF v0.2 doesn't allow.
+	SourceRefusalNotOKF = "not-an-okf-source"
+)
+
+// ProjectTagPrefix tags a project record with its repository: project:<repo>.
+// The shared query subject refuses it, as it refuses user: tags.
+const ProjectTagPrefix = "project:"
+
+// sourceTagPrefix tags a record with each source type it cites: source:<type>.
+const sourceTagPrefix = "source:"
+
+var (
+	// reSourceForgeRef is a pr or issue ref: owner/repo#N.
+	reSourceForgeRef = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*#[1-9][0-9]*$`)
+	// reSourceIncidentRef is an incident ref: <project>/<location>/<cluster>/<namespace>@<id>.
+	reSourceIncidentRef = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]/[a-z0-9-]{1,63}/[a-z]([a-z0-9-]{0,38}[a-z0-9])?/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?@[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`)
+)
+
+// RecordSource is one item a record's claim rests on. A typed entry names a
+// type from the closed set and a ref its grammar parses; it is the only form
+// a project record's sources are read in. Any other entry OKF v0.2 allows (a
+// string, or a mapping without a closed-set type) is free-form: kept and
+// written back as it came, never checked and never tagged. A project record
+// refuses one (SourcesRefusal).
+type RecordSource struct {
+	Type string `json:"type" yaml:"type"`
+	Ref  string `json:"ref" yaml:"ref"`
+	// raw is the entry as written when it isn't exactly {type, ref} strings.
+	raw string
+	// bare marks a sources value written as one item, not a list
+	// (RecordSources); it is kept as raw, with no type, so nothing checks it,
+	// and a project record counts it as no sources.
+	bare bool
+}
+
+// UnmarshalJSON reads a typed entry or keeps a free-form one as written.
+// sigs.k8s.io/yaml goes through JSON, so frontmatter reads here too.
+func (s *RecordSource) UnmarshalJSON(b []byte) error {
+	*s = RecordSource{}
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || b[0] != '{' {
+		s.raw = string(b)
+		return nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &m); err != nil {
+		return err
+	}
+	exact := len(m) == 2
+	for _, k := range []string{"type", "ref"} {
+		v, ok := m[k]
+		var str string
+		if !ok || json.Unmarshal(v, &str) != nil {
+			exact = false
+			continue
+		}
+		if k == "type" {
+			s.Type = str
+		} else {
+			s.Ref = str
+		}
+	}
+	if !exact {
+		s.raw = string(b)
+	}
+	return nil
+}
+
+// RecordSources is a record's sources list. OKF wants a list, but a record
+// written without that check may hold one string or one mapping instead.
+// decision_memory.py reads such a value as no sources and keeps it as written;
+// so does this: it is one bare entry with no type, never checked or tagged, so
+// the record still loads (and its guard still holds) as it did before records
+// had a sources field, a project record has no typed source, and the value is
+// written back as it came.
+type RecordSources []RecordSource
+
+// UnmarshalJSON reads a list as is, null as no sources, and any other value
+// as one bare entry.
+func (s *RecordSources) UnmarshalJSON(b []byte) error {
+	b = bytes.TrimSpace(b)
+	switch {
+	case len(b) == 0 || bytes.Equal(b, []byte("null")):
+		*s = nil
+		return nil
+	case b[0] != '[':
+		*s = RecordSources{{raw: string(b), bare: true}}
+		return nil
+	}
+	var list []RecordSource
+	if err := json.Unmarshal(b, &list); err != nil {
+		return err
+	}
+	*s = list
+	return nil
+}
+
+// MarshalJSON writes a bare value back as it came and a list as a list.
+func (s RecordSources) MarshalJSON() ([]byte, error) {
+	if len(s) == 1 && s[0].bare {
+		return []byte(s[0].raw), nil
+	}
+	return json.Marshal([]RecordSource(s))
+}
+
+// MarshalJSON writes a free-form entry back as it came.
+func (s RecordSource) MarshalJSON() ([]byte, error) {
+	if s.raw != "" {
+		return []byte(s.raw), nil
+	}
+	return json.Marshal(struct {
+		Type string `json:"type"`
+		Ref  string `json:"ref"`
+	}{s.Type, s.Ref})
+}
+
+// pyStrip trims s as Python's str.strip() does: Go's strings.TrimSpace plus
+// U+001C to U+001F, which Python counts as whitespace and Go does not. The
+// OKF check this mirrors is Python, so an entry made only of those characters
+// is empty to it and must be empty here.
+func pyStrip(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool { return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f) })
+}
+
+// sourceIsOKFItem is true when an entry is one OKF v0.2 allows, as
+// scripts/check_okf_knowledge.py is_valid_source_item reads it: a non-empty
+// string, or a mapping whose keys are non-empty, whose values are never null
+// or an empty string, and which holds at least one non-empty string.
+func sourceIsOKFItem(src RecordSource) bool {
+	if src.raw == "" {
+		return pyStrip(src.Type) != "" && pyStrip(src.Ref) != ""
+	}
+	var v any
+	if json.Unmarshal([]byte(src.raw), &v) != nil {
+		return false
+	}
+	switch t := v.(type) {
+	case string:
+		return pyStrip(t) != ""
+	case map[string]any:
+		hasString := false
+		for k, val := range t {
+			if pyStrip(k) == "" || val == nil {
+				return false
+			}
+			if str, ok := val.(string); ok {
+				if pyStrip(str) == "" {
+					return false
+				}
+				hasString = true
+			}
+		}
+		return hasString
+	}
+	return false
+}
+
+// OutcomeSourcesRefusal is why an outcome event's sources can't be written, or
+// "". An event is the curator's own input, not a file a team wrote, so it is
+// held tighter than a shared record: every entry must be one OKF allows (else
+// the record would fail the repository's OKF check), and every typed entry
+// must parse (else it would replace good provenance with a bad ref).
+func OutcomeSourcesRefusal(sources []RecordSource) string {
+	for _, src := range sources {
+		if !sourceIsOKFItem(src) {
+			return SourceRefusalNotOKF
+		}
+		if sourceIsTyped(src) {
+			if why := SourceRefusal(src); why != "" {
+				return why
+			}
+		}
+	}
+	return ""
+}
+
+// sourceIsTyped is true when an entry names a type from the closed set.
+func sourceIsTyped(src RecordSource) bool {
+	switch strings.TrimSpace(src.Type) {
+	case SourceTypePR, SourceTypeIssue, SourceTypeIncident:
+		return true
+	}
+	return false
+}
+
+// SourceRefusal is why one source can't be checked, or "" when it parses: a
+// type outside the closed set, or a ref its type's grammar refuses.
+func SourceRefusal(src RecordSource) string {
+	ref := strings.TrimSpace(src.Ref)
+	switch strings.TrimSpace(src.Type) {
+	case SourceTypePR, SourceTypeIssue:
+		if !reSourceForgeRef.MatchString(ref) {
+			return SourceRefusalBadRef
+		}
+	case SourceTypeIncident:
+		if !reSourceIncidentRef.MatchString(ref) {
+			return SourceRefusalBadRef
+		}
+	default:
+		return SourceRefusalUnknownType
+	}
+	return ""
+}
+
+// SourcesRefusal is why a project record's sources can't stand, or "". A
+// project record lists typed entries alone, at least one, and each must
+// parse: the first entry that is free-form (a string, or a mapping without a
+// closed-set type) is unknown-source-type, and the first typed entry that
+// fails is its own refusal. A sources value that isn't a list counts as none,
+// so it is no-source. A shared record's sources are never refused.
+func SourcesRefusal(sources []RecordSource) string {
+	listed := false
+	for _, src := range sources {
+		if src.bare {
+			continue
+		}
+		listed = true
+		if why := SourceRefusal(src); why != "" {
+			return why
+		}
+	}
+	if !listed {
+		return SourceRefusalNone
+	}
+	return ""
+}
 
 // OutcomeEvent is the structured payload carried inside the DataPart of an
 // a2a.topics.shared.annotations topic-update artifact.
@@ -191,6 +439,8 @@ type OutcomeEvent struct {
 	Scope           *RecordScope `json:"scope,omitempty"`
 	Guard           *RecordGuard `json:"guard,omitempty"`
 	Supersedes      []string     `json:"supersedes,omitempty"`
+	// Sources are the items the proposed record's claim rests on (RecordMeta.Sources).
+	Sources []RecordSource `json:"sources,omitempty"`
 }
 
 // RecordScope defines which GitOps paths, Kubernetes resources, clusters, and
@@ -265,6 +515,10 @@ type RecordMeta struct {
 	Evidence     RecordEvidence `json:"evidence,omitempty" yaml:"evidence,omitempty"`
 	Supersedes   []string       `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	SupersededBy string         `json:"superseded_by,omitempty" yaml:"superseded_by,omitempty"`
+	// Sources are the items the record's claim rests on. A project record
+	// takes typed ones alone (SourcesRefusal); on a shared record they're never
+	// refused, and only passing typed entries are tagged.
+	Sources RecordSources `json:"sources,omitempty" yaml:"sources,omitempty"`
 }
 
 // Record is a parsed OKF decision or lesson file.
@@ -450,12 +704,29 @@ func (r Record) UntrustedSource() string {
 	return ""
 }
 
-// Tags returns the sorted Hindsight tag list for this record.
+// IsProject reports whether the record is project memory (RoleProject). The
+// role is trimmed as Python's str.strip() trims it (pyStrip), so Go and
+// decision_memory.py agree on every file.
+func (r Record) IsProject() bool {
+	return strings.EqualFold(pyStrip(r.Meta.Role), RoleProject)
+}
+
+// Tags returns the sorted Hindsight tag list for this record. A project
+// record carries project:<repo> and never SharedTag.
 func (r Record) Tags() []string {
 	seen := map[string]struct{}{
-		SharedTag:                         {},
 		"kind:" + string(r.Meta.Type):     {},
 		"status:" + string(r.Meta.Status): {},
+	}
+	if r.IsProject() {
+		seen[ProjectTagPrefix+strings.TrimSpace(r.Meta.Repo)] = struct{}{}
+	} else {
+		seen[SharedTag] = struct{}{}
+	}
+	for _, src := range r.Meta.Sources {
+		if SourceRefusal(src) == "" {
+			seen[sourceTagPrefix+strings.TrimSpace(src.Type)] = struct{}{}
+		}
 	}
 	if r.Meta.ID != "" {
 		seen["id:"+r.Meta.ID] = struct{}{}
@@ -538,6 +809,9 @@ func cloneRecord(r Record) Record {
 	if r.Meta.Evidence.RejectedProposals != nil {
 		cp.Meta.Evidence.RejectedProposals = append([]string(nil), r.Meta.Evidence.RejectedProposals...)
 	}
+	if r.Meta.Sources != nil {
+		cp.Meta.Sources = append([]RecordSource(nil), r.Meta.Sources...)
+	}
 	if r.Meta.Supersedes != nil {
 		cp.Meta.Supersedes = append([]string(nil), r.Meta.Supersedes...)
 	}
@@ -619,6 +893,9 @@ func sanitizeUntrustedRecordID(r Record) string {
 }
 
 // NormalizeRepoRecords returns a deep copy of recs stamped with repository and role metadata.
+// The configured role wins over a role the file declares, so a project repository's
+// records are project records whatever their frontmatter says; the one exception is that a
+// file marked role: project is never downgraded to a shared role.
 // When role is "context", it marks records untrusted, strips machine assertions, and downgrades blocking guards.
 func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 	if len(recs) == 0 {
@@ -626,7 +903,7 @@ func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 	}
 	cleanRepo := strings.TrimSpace(repoID)
 	normRole := strings.ToLower(strings.TrimSpace(role))
-	if normRole != RoleManaged && normRole != RoleContext {
+	if normRole != RoleManaged && normRole != RoleContext && normRole != RoleProject {
 		normRole = ""
 	}
 	seenIDs := make(map[string]bool, len(recs))
@@ -636,7 +913,9 @@ func NormalizeRepoRecords(repoID, role string, recs []Record) []Record {
 		if cleanRepo != "" {
 			cp.Meta.Repo = cleanRepo
 		}
-		if normRole != "" {
+		// The configured role wins, except that a record the file marks
+		// project is never downgraded into a shared role.
+		if normRole != "" && (normRole == RoleProject || !cp.IsProject()) {
 			cp.Meta.Role = normRole
 		}
 		if normRole == RoleContext {
@@ -903,6 +1182,11 @@ func ValidateRecord(r Record) []string {
 	}
 	if r.Meta.Status == StatusSuperseded && r.Meta.SupersededBy == "" {
 		errs = append(errs, "a superseded record requires superseded_by")
+	}
+	if r.IsProject() {
+		if why := SourcesRefusal(r.Meta.Sources); why != "" {
+			errs = append(errs, "sources: "+why)
+		}
 	}
 	return errs
 }
@@ -1203,6 +1487,12 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 			}
 		}
 	}
+	// A file that names itself project memory stays project memory here too,
+	// valid or not: the fallback must never turn it into a shared record.
+	role := ""
+	if r, ok := fm["role"].(string); ok && strings.EqualFold(pyStrip(r), RoleProject) {
+		role = RoleProject
+	}
 	created := time.Now().UTC().Format("2006-01-02")
 	if fm != nil {
 		if cStr, ok := fm["created"].(string); ok && strings.TrimSpace(cStr) != "" {
@@ -1218,6 +1508,7 @@ func parseExternalDocRecord(text, relPath string) (rec Record, explicitID bool) 
 			Status: status,
 			Title:  title,
 			Date:   created,
+			Role:   role,
 			Scope: RecordScope{
 				Clusters:  clusters,
 				Paths:     paths,
@@ -1842,6 +2133,11 @@ func BuildBlueprintDigest(repoID string, records []Record, lastEvent string, gra
 		Records:            make([]BlueprintRecordDigest, 0, len(records)),
 	}
 	for _, r := range records {
+		// Every subscribed profile reads the digest; project memory is the
+		// named planner's alone.
+		if r.IsProject() {
+			continue
+		}
 		switch r.Meta.Status {
 		case StatusActive:
 			digest.Counts.Active++

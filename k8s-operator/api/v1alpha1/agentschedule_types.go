@@ -272,9 +272,10 @@ type AgentScheduleSpec struct {
 	// default of 20) does; a turn that resumes the run (a later message, the
 	// answer after a delegation) counts again from zero. The run's turns get
 	// the lower of the two: a schedule can lower the profile's cap, not raise
-	// it, and a value above it leaves the profile's cap, which the worker
-	// logs. A task the run delegates to keeps its own profile's cap. A script
-	// run takes none: set it only with prompt.
+	// it, and a value above it leaves the profile's cap, which the Accepted
+	// condition notes and the worker logs. A task the run delegates to keeps
+	// its own profile's cap. A script run takes none: set it only with
+	// prompt.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=1000
 	// +optional
@@ -397,6 +398,10 @@ type AgentScheduleStatus struct {
 	// ActiveTaskStartedAt is when the run in flight was accepted.
 	// +optional
 	ActiveTaskStartedAt *metav1.Time `json:"activeTaskStartedAt,omitempty"`
+	// ActiveTaskDeadlineSeconds is the deadline of the run in flight, in seconds after ActiveTaskStartedAt, as given when it was accepted.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	ActiveTaskDeadlineSeconds *int64 `json:"activeTaskDeadlineSeconds,omitempty"`
 	// LastTaskID is the most recent run's task.
 	// +optional
 	LastTaskID string `json:"lastTaskID,omitempty"`
@@ -451,7 +456,7 @@ type AgentScheduleStatus struct {
 // +kubebuilder:printcolumn:name="Schedule",type=string,JSONPath=`.spec.schedule`
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=`.spec.profileRef.name`
 // +kubebuilder:printcolumn:name="Suspend",type=boolean,JSONPath=`.spec.suspend`
-// +kubebuilder:printcolumn:name="Next",type=date,JSONPath=`.status.nextScheduleTime`
+// +kubebuilder:printcolumn:name="Next",type=string,JSONPath=`.status.nextScheduleTime`
 // +kubebuilder:printcolumn:name="Last",type=string,JSONPath=`.status.lastOutcome`
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.lastReason`
 

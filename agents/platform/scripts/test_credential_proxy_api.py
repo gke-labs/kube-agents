@@ -6,6 +6,7 @@ Run: python3 -m unittest test_credential_proxy_api -v
 """
 
 import contextlib
+import gzip
 import http.client
 import itertools
 import json
@@ -32,6 +33,7 @@ from unittest import mock
 import api_policy
 import credential_proxy
 import credential_proxy_client
+import instance_metadata
 import logging_reads
 import no_live_kubectl
 import scope_exclude
@@ -1890,6 +1892,29 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(1, len(self.upstream_requests))
         self.assertEqual(f"/v3/projects/kagents-dev/timeSeries?{at_cap}", self.upstream_requests[0][0])
 
+    def test_the_answer_object_names_the_content_coding_of_the_upstream(self):
+        # `identity` and an empty header name no coding; the names are lower-cased.
+        for header, named in (
+            (None, ""), ("", ""), ("identity", ""), ("Identity", ""), ("gzip", "gzip"), ("GZIP", "gzip"),
+            ("gzip, identity", "gzip"), ("deflate, gzip", "deflate,gzip"),
+        ):
+            with self.subTest(header=header):
+                self.reply["headers"] = {} if header is None else {"Content-Encoding": header}
+                answer = self.relay.fetch(
+                    "monitoring.googleapis.com", "/v3/projects/kagents-dev/timeSeries", "Bearer broker-token"
+                )
+                self.assertEqual((named, b'{"timeSeries":[]}'), (answer.content_coding, answer.body))
+
+    def test_an_answer_in_a_content_coding_reaches_the_shell_role_as_it_came(self):
+        # The relay decodes nothing. The shell is no caller of
+        # REDACTED_OUTPUT_ROLES: its status, headers and bytes are as before.
+        coded = gzip.compress(b'{"timeSeries":[]}')
+        self.reply.update(body=coded, headers={"Content-Encoding": "gzip"})
+        status, headers, body = self._request(self.ALLOWED)
+        self.assertEqual((200, coded), (status, body))
+        self.assertEqual("application/json; charset=UTF-8", headers["Content-Type"])
+        self.assertNotIn("Content-Encoding", headers)
+
     def test_an_upstream_response_with_no_content_type_still_passes(self):
         self.reply.update(content_type="", body=b"raw")
         status, headers, body = self._request(self.ALLOWED)
@@ -2507,7 +2532,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         # The design doc and the site's observability page list these words: a
         # new routed host adds one, and both pages then need it.
         self.assertEqual(
-            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling"},
+            {"monitoring", "cloudtrace", "container", "logging", "cloudbilling", "hypercomputecluster", "bigquery"},
             set(credential_proxy.API_RELAY_AUDIT_SUBCOMMANDS.values()),
         )
         self.assertNotIn(credential_proxy.API_RELAY_AUDIT_TOOL, CommandExecutor.ALLOWED_EXECUTABLES)
@@ -2526,6 +2551,27 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         audits = self._audits(logs)
         self.assertEqual(["started", "completed"], [a["status"] for a in audits])
         self.assertEqual(["cloudbilling", "cloudbilling"], [a["subcommand"] for a in audits])
+
+    def test_hypercomputecluster_mldiagnostics_read_is_forwarded_with_hypercomputecluster_audit_subcommand(self):
+        self.reply.update(body=b'{"machineLearningRuns":[{"name":"projects/acme-tpu/locations/us-central1/machineLearningRuns/run-1"}]}')
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, _, payload = self._json_request(
+                "/v1/gcp/hypercomputecluster.googleapis.com/v1alpha/projects/acme-tpu/locations/us-central1/machineLearningRuns?pageSize=20"
+            )
+        self.assertEqual(200, status)
+        self.assertEqual(
+            {"machineLearningRuns": [{"name": "projects/acme-tpu/locations/us-central1/machineLearningRuns/run-1"}]},
+            payload,
+        )
+        self.assertEqual(1, len(self.upstream_requests))
+        self.assertEqual(
+            "/v1alpha/projects/acme-tpu/locations/us-central1/machineLearningRuns?pageSize=20",
+            self.upstream_requests[0][0],
+        )
+        self.assertEqual(["hypercomputecluster.googleapis.com"], self.relay.hosts)
+        audits = self._audits(logs)
+        self.assertEqual(["started", "completed"], [a["status"] for a in audits])
+        self.assertEqual(["hypercomputecluster", "hypercomputecluster"], [a["subcommand"] for a in audits])
 
     def test_in_a_custom_universe_the_audit_subcommand_is_still_the_service_word(self):
         universe = "apis-tpczero.example"
@@ -2575,6 +2621,15 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         "pageSize": 1000,
     }
 
+    @staticmethod
+    def _sent_body(body):
+        """body as the broker sends it upstream: every caller's filter gets
+        the compute audit clause (instance_metadata), the clause alone when
+        there is none."""
+        sent = dict(body)
+        sent["filter"] = instance_metadata.filter_without_compute_audit_entries(body.get("filter", ""))
+        return sent
+
     def _entries_list(self, body, token="shell-token", path=None, headers=None):
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
         return self._json_request(
@@ -2592,10 +2647,11 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(scratch-)"'
             ' AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(scratch-)"'
         )
+        compute = instance_metadata.with_compute_audit_clause
         for caller_filter, sent_filter in (
-            (self.ENTRIES_BODY["filter"], f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}'),
-            ('resource.labels.cluster_name="scratch"', f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}'),
-            (None, clause),
+            (self.ENTRIES_BODY["filter"], compute(f'(\n{self.ENTRIES_BODY["filter"]}\n) AND {clause}')),
+            ('resource.labels.cluster_name="scratch"', compute(f'(\nresource.labels.cluster_name="scratch"\n) AND {clause}')),
+            (None, compute(clause)),
         ):
             with self.subTest(filter=caller_filter):
                 self.upstream_bodies.clear()
@@ -2614,6 +2670,17 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         status, _, payload = self._entries_list({**self.ENTRIES_BODY, "filter": 'x="open'})
         self.assertEqual(403, status)
         self.assertEqual(scope_exclude.RULE_EXCLUDED_CLUSTER, payload["rule"])
+        self.assertEqual([], self.upstream_bodies)
+
+    def test_a_shells_entries_list_filter_the_clause_cant_go_on_is_refused(self):
+        # The compute audit clause goes on every caller's relay Logging read
+        # (instance_metadata); a filter that could swallow it is refused and
+        # nothing is sent.
+        body = dict(self.ENTRIES_BODY, filter='resource.type="gce_instance" AND a="open')
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
+            status, _, payload = self._entries_list(body)
+        self.assertEqual(403, status, payload)
+        self.assertEqual(instance_metadata.RULE_METADATA_LOG_READ, payload["rule"])
         self.assertEqual([], self.upstream_bodies)
 
     def test_an_entries_list_reaches_the_upstream_as_the_brokers_own_post(self):
@@ -2635,7 +2702,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual("Bearer broker-token", upstream_headers["Authorization"])
         self.assertEqual("application/json", upstream_headers["Content-Type"])
         [sent] = self.upstream_bodies
-        self.assertEqual(self.ENTRIES_BODY, json.loads(sent))
+        self.assertEqual(self._sent_body(self.ENTRIES_BODY), json.loads(sent))
         started, completed = self._audits(logs)
         self.assertEqual(("gcp-api", "logging", "started"), (started["tool"], started["subcommand"], started["status"]))
         self.assertEqual(("completed", 200), (completed["status"], completed["upstream_status"]))
@@ -2759,7 +2826,10 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             status, _, _ = self._entries_list(raw)
         self.assertEqual(200, status)
         [sent] = self.upstream_bodies
-        self.assertEqual(b'{"resourceNames":["projects/kagents-dev"],"pageSize":5}', sent)
+        self.assertEqual(
+            json.dumps(self._sent_body({"resourceNames": ["projects/kagents-dev"], "pageSize": 5}), separators=(",", ":")).encode(),
+            sent,
+        )
 
     def test_the_collectors_helper_reads_through_the_client_and_this_handler(self):
         """`logging_reads.read_json` over `ApiSession.post`, this handler and the
@@ -2782,12 +2852,12 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         self.assertEqual(logged, json.loads(text))
         [sent] = self.upstream_bodies
         self.assertEqual(
-            {
+            self._sent_body({
                 "resourceNames": ["projects/kagents-dev"],
                 "filter": 'resource.type="k8s_cluster"',
                 "orderBy": "timestamp desc",
                 "pageSize": 1000,
-            },
+            }),
             json.loads(sent),
         )
 
@@ -2804,7 +2874,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
             )
         self.assertEqual(200, status)
         self.assertEqual([f"logging.{universe}"], self.relay.hosts)
-        self.assertEqual(self.ENTRIES_BODY, json.loads(self.upstream_bodies[0]))
+        self.assertEqual(self._sent_body(self.ENTRIES_BODY), json.loads(self.upstream_bodies[0]))
         # The commercial host is another universe's: refused, and nothing is sent.
         with self.assertLogs(credential_proxy.LOGGER, level="INFO"):
             status, _, payload = self._entries_list(self.ENTRIES_BODY)

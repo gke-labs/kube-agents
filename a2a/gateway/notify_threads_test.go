@@ -181,7 +181,7 @@ func TestAPendingThreadDeliveryRetryIsPublishedAgain(t *testing.T) {
 	if err != nil || rec == nil || len(rec.TriggerRuns) != 1 {
 		t.Fatalf("trigger record = %+v, %v", rec, err)
 	}
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], s)
 	if err := tr.g.reg.Put(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -461,9 +461,10 @@ func TestAnEventThreadDeliveryPostsIntoItsThread(t *testing.T) {
 	}
 }
 
-// pendingAgain marks the trigger's only run unpublished, as a publish that
-// failed leaves it, and applies edit to it.
-func pendingAgain(t *testing.T, tr *triggerRig, edit func(*TriggerRun)) {
+// pendingAgain marks the trigger's only run, of submission sub, unpublished
+// with the request its mint pinned, as a publish that failed leaves it, and
+// applies edit to it.
+func pendingAgain(t *testing.T, tr *triggerRig, sub lib.TriggerSubmit, edit func(*TriggerRun)) {
 	t.Helper()
 	ctx := context.Background()
 	rec, err := tr.g.reg.Get(ctx, "trigger:schedule/kubeagents-system/compliance-audit")
@@ -473,7 +474,7 @@ func pendingAgain(t *testing.T, tr *triggerRig, edit func(*TriggerRun)) {
 	// As a failed publish restores it: the run's task entry and active task
 	// gone, so the republish writes them again.
 	task := rec.TriggerRuns[0].Task
-	rec.TriggerRuns[0].Published = false
+	asStillPending(t, tr.g, &rec.TriggerRuns[0], sub)
 	rec.Tasks = slices.DeleteFunc(rec.Tasks, func(r TaskRef) bool { return r.ID == task })
 	rec.ActiveTask = nil
 	if edit != nil {
@@ -496,7 +497,7 @@ func TestAPendingRunKeepsItsFirstSubmissionsDelivery(t *testing.T) {
 		t.Fatalf("first reply = %+v, want a task", first)
 	}
 	waitFor(t, "the first publish", func() bool { return len(tr.submissions()) == 1 })
-	pendingAgain(t, tr, nil)
+	pendingAgain(t, tr, s, nil)
 
 	retry := threadSubmit(func(d *lib.ScheduleDelivery) { d.ThreadID = unrecordedTS })
 	retry.IdempotencyKey = s.IdempotencyKey
@@ -540,7 +541,7 @@ func TestAPendingRunWithNoPinnedDeliveryTakesTheThreadChecks(t *testing.T) {
 		t.Fatalf("first reply = %+v, want a task", first)
 	}
 	waitFor(t, "the first publish", func() bool { return len(tr.submissions()) == 1 })
-	pendingAgain(t, tr, func(r *TriggerRun) { r.Delivery = nil })
+	pendingAgain(t, tr, s, func(r *TriggerRun) { r.Delivery = nil })
 
 	retry := threadSubmit(nil)
 	retry.IdempotencyKey = s.IdempotencyKey

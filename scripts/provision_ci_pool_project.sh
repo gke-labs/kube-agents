@@ -31,6 +31,41 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PROJECT_ID=""
 REGION="us-central1"
 APP_ID="4675512"
+# The write half's App for the project: its row of the minter Apps' file
+# (MINTER_APP_SHARD_SIZE projects per App in number order, the rule
+# hack/ci-deploy.sh deploys by and the verifier probes by; a test holds the
+# sizes equal), read once PROJECT_ID is known (minter_app_for_project). The
+# line above is the first row's App, which a project past the last row gets
+# with a warning. --app-id overrides the row (APP_ID_FLAG says it was given).
+MINTER_APPS_FILE="${SCRIPT_DIR}/../hack/eval/minter-apps.txt"
+MINTER_APP_SHARD_SIZE=10
+APP_ID_FLAG=""
+# Sets APP_ID for <project id> from its row: (its number - 1) / the shard
+# size, the N of kube-agents-evals-N, 1 for the bare name. One row serves
+# the whole pool; with more, a project past the last gets the first row's
+# with a warning.
+minter_app_for_project() {
+  local -a apps=() fields=()
+  local line ordinal=1 shard
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    [[ "${line}" =~ [^[:space:]] ]] && apps+=("${line}")
+  done < "${MINTER_APPS_FILE}"
+  if [ "${#apps[@]}" -eq 0 ]; then
+    echo "ERROR: ${MINTER_APPS_FILE} names no token-minter App." >&2
+    return 1
+  fi
+  if [[ "$1" =~ -([0-9]+)$ ]]; then ordinal="${BASH_REMATCH[1]}"; fi
+  shard=$(( (10#${ordinal} - 1) / MINTER_APP_SHARD_SIZE ))
+  if [ "${#apps[@]}" -eq 1 ]; then
+    shard=0
+  elif [ "${shard}" -ge "${#apps[@]}" ]; then
+    echo "WARNING: ${1} is on minter App $((shard + 1)) (${MINTER_APP_SHARD_SIZE} projects per App, in number order) and ${MINTER_APPS_FILE} has ${#apps[@]} row(s), so a lease would deploy it as minter App 1. Register App $((shard + 1)), install it, and append its row before registering this project (docs/ci-pool-projects.md 5.2); the steps below name minter App 1 meanwhile." >&2
+    shard=0
+  fi
+  read -r -a fields <<< "${apps[${shard}]}"
+  APP_ID="${fields[0]}"
+}
 # The read half, and not settable by flag: verify_ci_pool_project.py fails a
 # project whose ledger issues its shard's installation cannot read, so a
 # different one here would only mis-address the warning in step 1.4. Which
@@ -288,7 +323,7 @@ Required:
 Options:
   --region=REGION           GCP region. Only us-central1 is supported today;
                             bench/tf/fleet is pinned to us-central1-a.
-  --app-id=APP_ID           GitHub App ID (default: 4675512)
+  --app-id=APP_ID           GitHub App ID (default: the project's row in hack/eval/minter-apps.txt)
   --pem-file=PATH           Path to GitHub App private key PEM file for KMS import
   --skip-host-cluster       Skip terraform/examples/full-install (if host cluster already exists).
                             The post-apply managed-OTel scope update still runs.
@@ -305,7 +340,10 @@ for arg in "$@"; do
   case "$arg" in
     --project-id=*) PROJECT_ID="${arg#*=}" ;;
     --region=*) REGION="${arg#*=}" ;;
-    --app-id=*) APP_ID="${arg#*=}" ;;
+    --app-id=*)
+      APP_ID="${arg#*=}"
+      APP_ID_FLAG="yes"
+      ;;
     --pem-file=*) PEM_FILE="${arg#*=}" ;;
     --skip-host-cluster) SKIP_HOST_CLUSTER="true" ;;
     --skip-fleet) SKIP_FLEET="true" ;;
@@ -320,6 +358,14 @@ if [ -z "${PROJECT_ID}" ]; then
   usage
 fi
 ledger_reader_for_project "${PROJECT_ID}"
+# The verifier reads the project's row itself, key version included; it is
+# handed an App only when the operator named one.
+VERIFY_APP_ARGS=()
+if [ -n "${APP_ID_FLAG}" ]; then
+  VERIFY_APP_ARGS=(--app-id="${APP_ID}")
+else
+  minter_app_for_project "${PROJECT_ID}"
+fi
 
 if [ -n "${PEM_FILE}" ]; then
   if [ ! -f "${PEM_FILE}" ]; then
@@ -481,6 +527,7 @@ gcloud services enable \
   anthosconfigmanagement.googleapis.com \
   iam.googleapis.com \
   cloudkms.googleapis.com \
+  bigquery.googleapis.com \
   dns.googleapis.com \
   apikeys.googleapis.com \
   secretmanager.googleapis.com \
@@ -609,11 +656,18 @@ done
 # gkehub.memberships.* and gkehub.features.*; editor, not admin, which adds
 # setIamPolicy.
 # iam.roleAdmin and serviceusage.serviceUsageAdmin: for the reconcile's
-# requirements backfill, not the stack (hack/fleet_reconcile.py creates the
-# platform GSA's calendar-mode advice role and enables a required API on a
-# project registered before either was required).
+# requirements backfill (hack/fleet_reconcile.py creates the platform GSA's
+# calendar-mode advice role and enables a required API on a project registered
+# before either was required); roleAdmin also for the stack, which creates the
+# billing export fixture's two custom roles.
+# bigquery.dataOwner and bigquery.jobUser: the stack plants the billing export
+# fixture (bench/tf/fleet/billing-export.tf): two datasets, a table and a view
+# (bigquery.datasets.* and bigquery.tables.*, dataOwner's) and the query job
+# that writes the table's rows (bigquery.jobs.create, jobUser's).
 echo "Granting the seeded-fleet reconciler access to ${PROJECT_ID}..."
 for role in \
+  roles/bigquery.dataOwner \
+  roles/bigquery.jobUser \
   roles/compute.instanceAdmin.v1 \
   roles/compute.loadBalancerAdmin \
   roles/compute.securityAdmin \
@@ -751,7 +805,7 @@ seed_gitops_file() {
 seed_gitops_file "${GITOPS_INTENT_NOTE_PATH}" "${GITOPS_INTENT_NOTE_MESSAGE}" "${GITOPS_INTENT_NOTE_CONTENT}" "the declared-intent note"
 seed_gitops_file "${GITOPS_WORKLOAD_MANIFEST_PATH}" "${GITOPS_WORKLOAD_MANIFEST_MESSAGE}" "${GITOPS_WORKLOAD_MANIFEST_CONTENT}" "checkout-gateway's declaration"
 
-INST_JSON="$(gh api /orgs/gke-agentic/installations --jq ".installations[] | select(.app_id==${APP_ID})" 2>/dev/null || echo "")"
+INST_JSON="$(gh api --paginate /orgs/gke-agentic/installations --jq ".installations[] | select(.app_id==${APP_ID})" 2>/dev/null || echo "")"
 if [ -n "${INST_JSON}" ]; then
   INST_ID="$(echo "${INST_JSON}" | jq -r .id)"
   echo "Found GitHub App installation ID: ${INST_ID}"
@@ -1121,8 +1175,9 @@ if [ -n "${PEM_FILE}" ] && [ -n "$(gcloud kms keys versions list \
   --keyring="github-token-minter-keyring" --key="github-token-minter-key" \
   --filter="state=ENABLED" --format='value(name)' 2>/dev/null)" ]; then
   echo -e "\n==> [Step 4/5] ✓ github-token-minter-key already has an ENABLED version; skipping import."
-  echo "    The chart pins cryptoKeyVersions/1 (values.yaml:305), so a second import would"
-  echo "    add a version the minter never uses but the verifier probes instead."
+  echo "    A lease deploys the key version the project's row of hack/eval/minter-apps.txt"
+  echo "    names; if the key does not hold that version, import it by hand"
+  echo "    (docs/ci-pool-projects.md 5.2)."
   PEM_FILE=""
   SKIP_PEM_IMPORT=true
 fi
@@ -1160,7 +1215,7 @@ if [ -n "${PEM_FILE}" ]; then
 elif [ "${SKIP_PEM_IMPORT:-false}" != "true" ]; then
   echo -e "\n==> [Step 4/5] ⚠️ Note: No --pem-file provided."
   echo "Cloud KMS key 'github-token-minter-key' is in PENDING_IMPORT state."
-  echo "You MUST run 'minty tools import-pk' to enable version 1 before setting EVAL_GITHUB_APP_ID in Prow."
+  echo "You MUST run 'minty tools import-pk' to enable the version the project's row of hack/eval/minter-apps.txt names before a lease can deploy the minter."
 fi
 
 # The sweep signs the same App's JWT with this project's copy of the key. The
@@ -1185,7 +1240,7 @@ echo -e "\n==> [Step 5/5] Running Pre-Flight Verification..."
 # abort the whole run on that, so the code is captured instead.
 VERIFY_RC=0
 python3 "${REPO_ROOT}/scripts/verify_ci_pool_project.py" \
-  --project-id="${PROJECT_ID}" --location="${REGION}" --app-id="${APP_ID}" || VERIFY_RC=$?
+  --project-id="${PROJECT_ID}" --location="${REGION}" ${VERIFY_APP_ARGS[@]+"${VERIFY_APP_ARGS[@]}"} || VERIFY_RC=$?
 
 if [ "${VERIFY_RC}" -eq 1 ]; then
   echo -e "\nFATAL: pre-flight verification failed for ${PROJECT_ID}." >&2
@@ -1240,7 +1295,7 @@ if [ "${VERIFY_RC}" -eq 2 ] && [ -t 0 ]; then
     echo
     VERIFY_RC=0
     python3 "${REPO_ROOT}/scripts/verify_ci_pool_project.py" \
-      --project-id="${PROJECT_ID}" --location="${REGION}" --app-id="${APP_ID}" \
+      --project-id="${PROJECT_ID}" --location="${REGION}" ${VERIFY_APP_ARGS[@]+"${VERIFY_APP_ARGS[@]}"} \
       --confirmed-repo-in-app-installation || VERIFY_RC=$?
   fi
 fi
@@ -1261,13 +1316,14 @@ if [ "${SKIP_FLEET}" != "true" ]; then
   echo "      (§3.4 unattached-disk 30d, §3.7 idle-nodepool 7d); add them to today."
   echo ""
 fi
-# --app-id and --location are spelled out even though the verifier defaults to
-# these same values: the operator may have passed --app-id or --region to this
-# script, and a hint that omits them silently verifies a different App or region
-# than the one just provisioned.
+# --location is spelled out even though the verifier defaults to the same
+# value, and --app-id when the operator passed one to this script: a hint that
+# omits them silently verifies a different App or region than the one just
+# provisioned. Without --app-id the verifier reads the project's row, as this
+# script did.
 reverify_hint() {
   echo "    python3 scripts/verify_ci_pool_project.py --project-id ${PROJECT_ID} \\"
-  echo "      --app-id ${APP_ID} --location ${REGION} \\"
+  echo "      ${VERIFY_APP_ARGS[*]:+${VERIFY_APP_ARGS[*]} }--location ${REGION} \\"
   echo "      --confirmed-repo-in-app-installation"
 }
 

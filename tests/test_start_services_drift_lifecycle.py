@@ -930,6 +930,76 @@ class TheDetectorIsToldTheInstallsOwnRelease(_ScriptCase):
             )
 
 
+class ANoPullExitCountsAsAFailedStart(_ScriptCase):
+    """#1936: exit 69 counts towards the ALERT however long the run was.
+
+    The detector exits with DRIFT_EXIT_NO_PULL when no pull has succeeded within
+    its first-pull deadline, which is minutes after start. The run-time rule alone
+    reads any run that long as healthy and resets the count, so a subscription
+    that does not exist, or a missing roles/pubsub.subscriber grant, could never
+    raise the one ALERT this feature has.
+    """
+
+    def _stderr_after_runs(self, status: int) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = shlex.quote(str(pathlib.Path(tmp) / "runs"))
+            script = "\n".join(
+                [
+                    "set -u",
+                    "KV_DAEMON_URL=http://127.0.0.1:8699",
+                    _interval_settings(
+                        DRIFT_RETRY_MIN_SECONDS=1,
+                        DRIFT_RETRY_MAX_SECONDS=1,
+                        DRIFT_HEALTHY_RUN_SECONDS=1,
+                        DRIFT_SHORT_EXIT_ALERT_COUNT=3,
+                    ),
+                    lift_constant("DRIFT_EXIT_NO_PULL", self.text, _SCRIPT),
+                    'drift_pid=""',
+                    "drift_detector_enabled() { return 0; }",
+                    "drift_detector_log_dropped() { return 1; }",
+                    "wait_for_drift_daemon() { :; }",
+                    # Every run outlasts DRIFT_HEALTHY_RUN_SECONDS, so only the
+                    # status can make it count as a failed start.
+                    f"function /usr/local/bin/drift-detector {{ echo run >> {runs}; sleep 1.2; return {status}; }}",
+                    self.lift("start_drift_detector"),
+                    "export DRIFT_DETECTOR_PROJECT_ID=example-project DRIFT_DETECTOR_CLUSTER_NAME=prod-a",
+                    "export DRIFT_DETECTOR_CLUSTER_LOCATION=us-central1 SESSION_KV_API_KEY=token-value",
+                    "start_drift_detector",
+                    # The fourth launch means the third run's verdict is printed.
+                    f"for _ in $(seq 400); do [ \"$(wc -l < {runs} 2>/dev/null || echo 0)\" -ge 4 ] && break; "
+                    f"sleep {_MARKER_POLL_SECONDS}; done",
+                    'kill -KILL "$drift_pid"',
+                ]
+            )
+            result = _run_bash(script)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stderr
+
+    def test_a_long_run_ending_in_the_no_pull_status_raises_the_alert(self) -> None:
+        stderr = self._stderr_after_runs(69)
+        self.assertIn("consecutive failed starts: 3", stderr)
+        self.assertIn("ALERT drift-detector has failed to start", stderr)
+
+    def test_a_long_run_ending_in_any_other_status_still_counts_as_healthy(self) -> None:
+        """The control: without it the test above passes on a supervisor that
+        counts every exit."""
+        stderr = self._stderr_after_runs(1)
+        self.assertIn("consecutive failed starts: 0", stderr)
+        self.assertNotIn("ALERT", stderr)
+
+    def test_the_script_and_the_binary_agree_on_the_status(self) -> None:
+        main_go = (_REPO_ROOT / "k8s-operator" / "cmd" / "drift-detector" / "main.go").read_text()
+        binary = re.search(r"^\s*exitNoPull\s*=\s*(\d+)\s*$", main_go, re.M)
+        script = re.search(r"^readonly DRIFT_EXIT_NO_PULL=(\d+)$", self.text, re.M)
+        self.assertIsNotNone(binary, "main.go no longer declares exitNoPull")
+        self.assertIsNotNone(script, "start-services.sh no longer declares DRIFT_EXIT_NO_PULL")
+        self.assertEqual(
+            binary.group(1),
+            script.group(1),
+            "the detector's no-pull status and the supervisor's differ, so the exit is read as healthy",
+        )
+
+
 class EveryTunableIsCorrectedBeforeAnythingReadsIt(_ScriptCase):
     """The settings all arrive from the environment, unfiltered.
 

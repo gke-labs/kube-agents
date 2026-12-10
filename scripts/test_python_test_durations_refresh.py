@@ -72,6 +72,13 @@ A_10 = ("==> tests/test_a.py", "Ran 1 test in 10.000s")
 B_50 = ("==> tests/test_b.py", "Ran 1 test in 50.000s")
 
 
+#: Whether the real git can show this checkout's HEAD: not in an image that holds the tree alone.
+IN_A_GIT_CHECKOUT = (
+    subprocess.run(["git", "-C", str(_REPO_ROOT), "rev-parse", "--verify", "-q", "HEAD"], capture_output=True).returncode
+    == 0
+)
+
+
 def log(*lines: str) -> str:
     return "".join(f"{LOG_PREFIX}{line}\n" for line in lines)
 
@@ -264,12 +271,14 @@ class RecordTest(unittest.TestCase):
 class CompareTest(unittest.TestCase):
     FILES = "tests/test_a.py\ntests/test_b.py\ntests/test_c.py\ntests/test_d.py\n"
 
-    def compare(self, checked_in: str, refreshed: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+    def compare(
+        self, checked_in: str, refreshed: str, workers: str = "1", ref: str = "HEAD"
+    ) -> tuple[subprocess.CompletedProcess, list[str]]:
         with stand_ins() as (fixtures, env):
             (fixtures / CHECKED_IN_FILE).write_text(checked_in)
             durations = fixtures / "durations.tsv"
             durations.write_text(refreshed)
-            done = run_script(env, "compare", "HEAD", str(durations), str(SHARDS), stdin=self.FILES)
+            done = run_script(env, "compare", ref, str(durations), str(SHARDS), workers, stdin=self.FILES)
             return done, calls(fixtures)
 
     def test_the_same_durations_are_not_a_refresh(self):
@@ -277,7 +286,9 @@ class CompareTest(unittest.TestCase):
         done, made = self.compare(text, text)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.splitlines()[-1], "refresh=false")
-        self.assertEqual(made, [f"git -C {_REPO_ROOT} show HEAD:scripts/python_test_durations.tsv"])
+        self.assertEqual(
+            made, [f"git -C {_REPO_ROOT} show --end-of-options HEAD:scripts/python_test_durations.tsv"]
+        )
 
     def test_a_split_the_new_durations_unbalance_is_a_refresh(self):
         # The checked-in file puts a alone and b with c and d. Re-recorded, c and d are long
@@ -289,14 +300,68 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         lines = done.stdout.splitlines()
         self.assertEqual(len(lines), SHARDS + 2)
-        self.assertIn("283 s with the checked-in durations, 192 s re-recorded", lines[-2])
+        self.assertIn("283 s wall on 1 worker with the checked-in durations, 192 s re-recorded", lines[-2])
         self.assertEqual(lines[-1], "refresh=true")
+
+    def test_the_prediction_is_for_the_workers_named(self):
+        # Four files on four workers: each split's shards take their longest file.
+        done, _ = self.compare(
+            "100\ttests/test_a.py\n90\ttests/test_b.py\n",
+            "100\ttests/test_a.py\n90\ttests/test_b.py\n100\ttests/test_c.py\n90\ttests/test_d.py\n",
+            workers="4",
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertIn("101 s wall on 4 workers with the checked-in durations, 101 s re-recorded", lines[-2])
+        self.assertEqual(lines[-1], "refresh=false")
+
+    def test_a_durations_file_with_no_entry_on_either_side_fails(self):
+        good = "100\ttests/test_a.py\n"
+        for hollow in ("", shards.DURATIONS_HEADER, "\n"):
+            for checked_in, refreshed, message in (
+                (hollow, good, "no entry in scripts/python_test_durations.tsv at HEAD"),
+                (good, hollow, "no entry in the durations file at"),
+            ):
+                with self.subTest(hollow=hollow, message=message):
+                    done, _ = self.compare(checked_in, refreshed)
+                    self.assertEqual(done.returncode, refresh.EXIT_FAILED)
+                    self.assertIn(message, done.stderr)
+                    self.assertEqual(done.stdout, "")
+
+    def test_a_ref_that_starts_with_a_dash_reaches_git_after_end_of_options(self):
+        text = "60\ttests/test_a.py\n"
+        for ref in ("--output=/tmp/x", "-p", "--"):
+            with self.subTest(ref=ref):
+                _, made = self.compare(text, text, ref=ref)
+                (shown,) = made
+                words = shown.split()
+                self.assertEqual(words[-2:], ["--end-of-options", f"{ref}:scripts/python_test_durations.tsv"])
+                self.assertEqual(words[:4], ["git", "-C", str(_REPO_ROOT), "show"])
+
+    @unittest.skipUnless(IN_A_GIT_CHECKOUT, "needs git and this checkout's history")
+    def test_git_itself_takes_such_a_ref_as_a_revision_it_does_not_have(self):
+        """With the real git: `--output=<file>` as the ref would make `git show` write the file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            durations = Path(tmp, "durations.tsv")
+            durations.write_text("60\ttests/test_a.py\n")
+            # `git show --output=<tmp>/out:scripts/python_test_durations.tsv` writes to that path.
+            Path(tmp, "out:scripts").mkdir()
+            written = Path(tmp, "out:scripts", "python_test_durations.tsv")
+            done = subprocess.run(
+                [sys.executable, str(SCRIPT), "compare", f"--output={tmp}/out", str(durations), "2", "4"],
+                input=self.FILES,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(done.returncode, refresh.EXIT_FAILED, done.stdout)
+            self.assertEqual(done.stdout, "")
+            self.assertFalse(written.exists())
 
     def test_a_ref_git_cannot_show_fails(self):
         with stand_ins() as (fixtures, env):
             durations = fixtures / "durations.tsv"
             durations.write_text("")
-            done = run_script(env, "compare", "no-such-ref", str(durations), str(SHARDS), stdin=self.FILES)
+            done = run_script(env, "compare", "no-such-ref", str(durations), str(SHARDS), "4", stdin=self.FILES)
         self.assertEqual(done.returncode, refresh.EXIT_FAILED)
         self.assertIn("no such ref", done.stderr)
         self.assertEqual(done.stdout, "")
@@ -307,7 +372,7 @@ class CompareTest(unittest.TestCase):
             durations.write_text("60\ttests/test_a.py\n")
             for stdin in ("", "\n"):
                 with self.subTest(stdin=stdin):
-                    done = run_script(env, "compare", "HEAD", str(durations), str(SHARDS), stdin=stdin)
+                    done = run_script(env, "compare", "HEAD", str(durations), str(SHARDS), "4", stdin=stdin)
                     self.assertEqual(done.returncode, refresh.EXIT_FAILED)
                     self.assertIn("no test file", done.stderr)
                     self.assertEqual(done.stdout, "")
@@ -316,7 +381,7 @@ class CompareTest(unittest.TestCase):
     def test_a_durations_file_that_is_not_there_fails(self):
         with stand_ins() as (fixtures, env):
             absent = fixtures / "absent.tsv"
-            done = run_script(env, "compare", "HEAD", str(absent), str(SHARDS), stdin=self.FILES)
+            done = run_script(env, "compare", "HEAD", str(absent), str(SHARDS), "4", stdin=self.FILES)
         self.assertEqual(done.returncode, refresh.EXIT_FAILED)
         self.assertIn(str(absent), done.stderr)
         self.assertEqual(done.stdout, "")
@@ -331,7 +396,13 @@ class UsageTest(unittest.TestCase):
             ("record", "x", "0", "5"),
             ("record", "x", "5", "0"),
             ("record", "x", "five", "5"),
-            ("compare", "HEAD", "x", "0"),
+            ("compare", "HEAD", "x", "2"),
+            ("compare", "HEAD", "x", "0", "4"),
+            ("compare", "HEAD", "x", "2", "0"),
+            ("compare", "HEAD", "x", "2", "four"),
+            ("compare", "HEAD", "x", "2", str(shards.MAX_WORKERS + 1)),
+            ("compare", "HEAD", "x", "2", "9" * 30),
+            ("record", "x", "5", "5", "4"),
             ("fetch", "x", "5", "5"),
         ):
             with self.subTest(args=args), stand_ins() as (fixtures, env):

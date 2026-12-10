@@ -526,12 +526,12 @@ func TestAProfileNamespaceRefusalDoesNotStopTheRender(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aSessionQuotaName(agent)}, &q); err != nil {
 		t.Errorf("the session quota, after the fences, was not rendered: %v", err)
 	}
-	// The console renders right after the fences, which the profile
-	// namespace's error used to stop. (The provision Job, later on, waits for
-	// a serving callout, which envtest never runs.)
-	var console appsv1.Deployment
-	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aConsoleName(agent)}, &console); err != nil {
-		t.Errorf("the console, after the fences, was not rendered: %v", err)
+	// The MCP server renders after the fences, which the profile namespace's
+	// error used to stop. (The provision Job, later on, waits for a serving
+	// callout, which envtest never runs.)
+	var mcp appsv1.Deployment
+	if err := c.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aMCPName(agent)}, &mcp); err != nil {
+		t.Errorf("the MCP server, after the fences, was not rendered: %v", err)
 	}
 }
 

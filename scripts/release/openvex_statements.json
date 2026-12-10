@@ -1,3 +1,52 @@
 {
-  "statements": []
+  "statements": [
+    {
+      "vulnerability": "CVE-2026-97040",
+      "images": ["agent-sandbox"],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The defect is in the Go build tools cmd/go and cmd/link, and it needs a build of a package that has a crafted .syso file. A scanner reports it for the yq binary because Go 1.27.3 built that binary. The binary has the Go standard library and has neither build tool. The image has no Go toolchain and no linker, and yq builds no Go code.",
+      "status_notes": "yq 4.54.3 is the newest upstream release, and no yq release from a Go that has the correction (1.26.11, or 1.27.4 and later) is available. Remove this statement when the yq pin moves to such a release.",
+      "subcomponents": ["pkg:golang/stdlib@v1.27.3"],
+      "assessed": "2026-12-08",
+      "applies_from": "0.54.0"
+    },
+    {
+      "vulnerability": "CVE-2026-78663",
+      "images": ["agent-sandbox"],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The defect is in the HTTP/2 server of golang.org/x/net/http2. A scanner reports it for the tofu binary because OpenTofu 1.13.11 is built with golang.org/x/net 0.57.0. The binary has the HTTP/2 client and frame code of that module and does not have its HTTP/2 server: the function table has no server connection, request body or ServeConn function from that module. The HTTP/2 server of the Go standard library in the binary is from Go 1.27.4, which has the correction.",
+      "status_notes": "This statement is for the tofu binary only. OpenTofu 1.13.11 is the newest upstream release, and no OpenTofu release with golang.org/x/net 0.60.0 or later is available. Remove this statement when the OpenTofu pin moves to such a release.",
+      "subcomponents": ["pkg:golang/golang.org/x/net@v0.57.0"],
+      "assessed": "2026-12-09",
+      "applies_from": "0.55.0"
+    },
+    {
+      "vulnerability": "CVE-2026-60002",
+      "images": ["agent-sandbox"],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "CVE-2026-60002 is an OpenSSH ssh client (before 10.4) use-after-free during host-key re-exchange. deploy/sandbox/Dockerfile deletes /usr/bin/ssh, scp, sftp, ssh-add, and ssh-agent and guards ssh, scp, and sftp at build time; entrypoint.sh uses ssh-keygen for host keys and starts sshd. Scanners still match the openssh-client dpkg dependency of openssh-server plus openssh-server and openssh-sftp-server.",
+      "status_notes": "Debian 13 (trixie) marks CVE-2026-60002 no-dsa (minor) at openssh 1:10.0p1-7+deb13u4; fixed upstream in OpenSSH 10.4 (Debian 1:10.4p1-1). Remove this statement when trixie ships an openssh fix (security update or backport) or openssh-client leaves the image.",
+      "subcomponents": [
+        "pkg:deb/debian/openssh-client",
+        "pkg:deb/debian/openssh-server",
+        "pkg:deb/debian/openssh-sftp-server"
+      ],
+      "assessed": "2026-12-09",
+      "applies_from": "0.55.0"
+    },
+    {
+      "vulnerability": "CVE-2026-60002",
+      "images": ["platform-agent"],
+      "status": "not_affected",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "CVE-2026-60002 needs a hostile SSH server swapping host keys on re-exchange. In operator-managed installs, no model code runs in platform-agent and SSH callers (Hermes, sandbox_exec.py, sandbox_mirror.py) use operator-pinned settings (/etc/hermes/config.yaml and .env) to reach only the paired agent-sandbox sshd (StrictHostKeyChecking=accept-new, root-owned keys in /var/lib/sandbox-sshd, default NetworkPolicy admits SSH only to it).",
+      "status_notes": "Debian 13 (trixie) marks CVE-2026-60002 no-dsa (minor) at openssh 1:10.0p1-7+deb13u4; fixed upstream in OpenSSH 10.4 (Debian 1:10.4p1-1). Remove this statement when DEBIAN_SNAPSHOT in deploy/docker/Dockerfile moves to a trixie openssh fix (security update or backport).",
+      "subcomponents": ["pkg:deb/debian/openssh-client"],
+      "assessed": "2026-12-09",
+      "applies_from": "0.55.0"
+    }
+  ]
 }
