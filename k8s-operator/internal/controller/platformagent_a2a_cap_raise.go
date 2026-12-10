@@ -417,6 +417,11 @@ func (r *PlatformAgentReconciler) reconcileA2ACapRaise(ctx context.Context, agen
 	job := &batchv1.Job{}
 	switch err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: name}, job); {
 	case apierrors.IsNotFound(err):
+		// A Job created this late would outlive its credential: the run
+		// closes instead, and the next one starts with a whole window.
+		if open.deadline().Sub(now) < capRaiseJobDeadline {
+			return closeRun(capRaiseOutcomeExpired)
+		}
 		want := buildCapRaiseJob(agent, *open)
 		if err := ctrl.SetControllerReference(agent, want, r.Scheme); err != nil {
 			log.Error(err, "could not own the cap bucket raise's Job")

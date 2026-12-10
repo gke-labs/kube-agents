@@ -389,8 +389,13 @@ func TestTheBusPollOpensACapRaiseUnderTheBound(t *testing.T) {
 		{"shorter", a2aCapBucketMinAge - time.Hour, true},
 		{"at the bound", a2aCapBucketMinAge, false},
 		{"longer", 2 * a2aCapBucketMinAge, false},
+		{"no age, without the exporter", 0, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			if strings.Contains(c.name, "without the exporter") {
+				t.Setenv(a2aNATSImageEnvVar, "example.test/nats:1")
+				t.Setenv(a2aNATSExporterImageEnvVar, "")
+			}
 			agent := busStreamsAgent(1)
 			rig := newBusStreamsRig(t, 1, busStreamsJob(agent, busStreamsTestNow.Add(-time.Hour), batchv1.JobComplete))
 			rig.poller.r.busStreamState = func(context.Context, *agentv1alpha1.PlatformAgent) (map[string]a2aBusStream, error) {
@@ -427,5 +432,23 @@ func TestTheCapRaisesBoundsAreTheOperatorsBounds(t *testing.T) {
 	}
 	if a2aCapBucketMinAge != busmigrate.CapRaiseMinAge {
 		t.Errorf("the floor is %s, the raise's %s", a2aCapBucketMinAge, busmigrate.CapRaiseMinAge)
+	}
+}
+
+// A run whose window has less left than the Job's deadline creates no Job:
+// it closes, so no Job outlives its credential.
+func TestALateCapRaiseRunCreatesNoJob(t *testing.T) {
+	r, cl, agent := capRaiseRig(t)
+	ctx := context.Background()
+	if err := r.openCapRaise(ctx, agent, capRaiseTestTarget, capRaiseTestNow); err != nil {
+		t.Fatal(err)
+	}
+	late := capRaiseTestNow.Add(capRaiseWindow - capRaiseJobDeadline + time.Second)
+	r.reconcileA2ACapRaise(ctx, agent, late)
+	if jobs := capRaiseJobs(t, cl); len(jobs) != 0 {
+		t.Errorf("%d Jobs created %s before the window's end, want none", len(jobs), capRaiseJobDeadline-time.Second)
+	}
+	if rec := capRaiseRecordOf(t, r, agent); rec.Attempts[0].Outcome != capRaiseOutcomeExpired {
+		t.Errorf("record %+v, want closed expired", rec)
 	}
 }

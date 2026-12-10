@@ -664,6 +664,11 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 		streak.missing, streak.misses, streak.unknown, streak.tasksMisses = nil, 0, 0, 0
 		return nil
 	}
+	// The cap bucket's age raise, on a settled, provisioned bus no migration
+	// holds, with or without the exporter (pollCapBucketAge).
+	if !migrating {
+		p.pollCapBucketAge(ctx, agent)
+	}
 	if exporterOmitted {
 		return nil
 	}

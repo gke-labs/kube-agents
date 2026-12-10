@@ -137,15 +137,32 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 	if err != nil {
 		return err
 	}
-	// A bucket with no age, or a shorter one than the bound, gets a raise
-	// run (platformagent_a2a_cap_raise.go). Best effort: the condition is
-	// written either way, and the next poll tries again.
-	if bucket.MaxAge < bound {
-		if err := p.r.openCapRaise(ctx, agent, bound, p.now()); err != nil {
-			logf.FromContext(ctx).Error(err, "could not open the cap bucket's age raise; the next poll tries again", "agent", agent.Name)
-		}
-	}
 	return p.setCondition(ctx, agent, capBucketCondition(held, limit, bucket.MaxAge, bound, driver))
+}
+
+// pollCapBucketAge opens a raise run (platformagent_a2a_cap_raise.go) when
+// the bus's stream report gives the bucket no max age or a shorter one than
+// the bound. It reads the monitor port, not the metrics exporter, so an
+// install without the exporter gets the raise too. Best effort: a read or
+// write that fails waits for the next poll.
+func (p *BusStreamPoller) pollCapBucketAge(ctx context.Context, agent *agentv1alpha1.PlatformAgent) {
+	log := logf.FromContext(ctx)
+	streams, err := p.r.a2aBusStreamState(ctx, agent)
+	if err != nil {
+		log.V(1).Info("could not read the cap bucket's max_age from the bus's stream report; no raise this poll", "agent", agent.Name, "error", err.Error())
+		return
+	}
+	bucket, listed := streams["KV_"+a2aCapBucket]
+	if !listed {
+		return
+	}
+	bound, _, err := p.r.a2aCapBucketAgeFor(ctx, agent)
+	if err != nil || bucket.MaxAge >= bound {
+		return
+	}
+	if err := p.r.openCapRaise(ctx, agent, bound, p.now()); err != nil {
+		log.Error(err, "could not open the cap bucket's age raise; the next poll tries again", "agent", agent.Name)
+	}
 }
 
 // capBucketFill is the fullest reading of the cap bucket among servers that

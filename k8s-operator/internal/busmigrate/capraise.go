@@ -56,56 +56,108 @@ type CapRaiseReport struct {
 // retried.
 var errCapRaiseReadBack = errors.New("the read-back disagrees with the update")
 
-// capRaiseComparable is cfg with the fields a server fills in on its own
-// cleared, so a read-back compares with what was sent: the server's own
-// metadata (the _nats. keys newer servers stamp on every create and update)
-// and an empty placement, which some servers drop on update.
-func capRaiseComparable(cfg nats.StreamConfig) nats.StreamConfig {
-	if cfg.Metadata != nil {
-		md := maps.Clone(cfg.Metadata)
-		maps.DeleteFunc(md, func(k, _ string) bool { return strings.HasPrefix(k, "_nats.") })
-		if len(md) == 0 {
-			md = nil
+// capRaiseConfig is a stream's config as the server sent it, every field
+// kept, including ones this client's StreamConfig doesn't know, so an update
+// built from it changes only what it sets.
+type capRaiseConfig map[string]json.RawMessage
+
+func readCapRaiseConfig(ctx context.Context, nc *nats.Conn) (capRaiseConfig, time.Duration, error) {
+	var info struct {
+		Config capRaiseConfig `json:"config"`
+	}
+	if err := request(ctx, nc, fmt.Sprintf(streamInfoSubject, CapRaiseStream), nil, &info); err != nil {
+		return nil, 0, err
+	}
+	var name string
+	if err := json.Unmarshal(info.Config["name"], &name); err != nil || name != CapRaiseStream {
+		return nil, 0, errors.New("stream info names another stream")
+	}
+	var age int64
+	if raw, ok := info.Config["max_age"]; ok {
+		if err := json.Unmarshal(raw, &age); err != nil {
+			return nil, 0, fmt.Errorf("max_age: %w", err)
 		}
-		cfg.Metadata = md
 	}
-	if cfg.Placement != nil && cfg.Placement.Cluster == "" && len(cfg.Placement.Tags) == 0 {
-		cfg.Placement = nil
+	return info.Config, time.Duration(age), nil
+}
+
+// capRaiseComparable is cfg without its max age, and with the fields a
+// server fills in on its own cleared, so a read-back compares with what was
+// sent: the server's own metadata (the _nats. keys newer servers stamp on
+// every create and update) and an empty placement, which some servers drop
+// on update.
+func capRaiseComparable(cfg capRaiseConfig) (map[string]any, error) {
+	out := map[string]any{}
+	for k, raw := range cfg {
+		if k == "max_age" {
+			continue
+		}
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, fmt.Errorf("%s: %w", k, err)
+		}
+		out[k] = v
 	}
-	return cfg
+	if md, ok := out["metadata"].(map[string]any); ok {
+		maps.DeleteFunc(md, func(k string, _ any) bool { return strings.HasPrefix(k, "_nats.") })
+		if len(md) == 0 {
+			delete(out, "metadata")
+		}
+	}
+	if pl, ok := out["placement"].(map[string]any); ok {
+		cluster, _ := pl["cluster"].(string)
+		tags, _ := pl["tags"].([]any)
+		if cluster == "" && len(tags) == 0 {
+			delete(out, "placement")
+		}
+	}
+	return out, nil
 }
 
 // RaiseCapBucketAge sets the bucket's max age to target when it has none or
-// a shorter one, and never lowers it. The update sends the config it read
-// with only max_age changed, and the result is read back: an age that didn't
-// take, or any other field that moved, is an error.
+// a shorter one, and never lowers it. The update sends the config it read,
+// every field as the server sent it, with only max_age changed, and the
+// result is read back: an age that didn't take, or any other field that
+// moved, is an error.
 func RaiseCapBucketAge(ctx context.Context, nc *nats.Conn, target time.Duration) (CapRaiseReport, error) {
 	if target < CapRaiseMinAge || target > CapRaiseMaxAge {
 		return CapRaiseReport{}, fmt.Errorf("target %s is outside %s..%s", target, CapRaiseMinAge, CapRaiseMaxAge)
 	}
-	info, err := streamInfo(ctx, nc, CapRaiseStream)
+	cfg, age, err := readCapRaiseConfig(ctx, nc)
 	if err != nil {
 		return CapRaiseReport{}, fmt.Errorf("read %s: %w", CapRaiseStream, err)
 	}
-	report := CapRaiseReport{FromSeconds: int64(info.Config.MaxAge / time.Second)}
-	if info.Config.MaxAge >= target {
+	report := CapRaiseReport{FromSeconds: int64(age / time.Second)}
+	if age >= target {
 		report.ToSeconds = report.FromSeconds
 		return report, nil
 	}
-	want := info.Config
-	want.MaxAge = target
-	if err := updateStream(ctx, nc, CapRaiseStream, want); err != nil {
+	want := maps.Clone(cfg)
+	want["max_age"] = json.RawMessage(strconv.FormatInt(int64(target), 10))
+	body, err := json.Marshal(want)
+	if err != nil {
+		return report, err
+	}
+	if err := request(ctx, nc, fmt.Sprintf(streamUpdateSubject, CapRaiseStream), body, nil); err != nil {
 		return report, fmt.Errorf("update %s: %w", CapRaiseStream, err)
 	}
-	got, err := streamInfo(ctx, nc, CapRaiseStream)
+	got, gotAge, err := readCapRaiseConfig(ctx, nc)
 	if err != nil {
 		return report, fmt.Errorf("read back %s: %w", CapRaiseStream, err)
 	}
-	report.ToSeconds = int64(got.Config.MaxAge / time.Second)
-	if got.Config.MaxAge != target {
-		return report, fmt.Errorf("%w: %s's max age is %s, want %s", errCapRaiseReadBack, CapRaiseStream, got.Config.MaxAge, target)
+	report.ToSeconds = int64(gotAge / time.Second)
+	if gotAge != target {
+		return report, fmt.Errorf("%w: %s's max age is %s, want %s", errCapRaiseReadBack, CapRaiseStream, gotAge, target)
 	}
-	if !reflect.DeepEqual(capRaiseComparable(got.Config), capRaiseComparable(want)) {
+	sent, err := capRaiseComparable(cfg)
+	if err != nil {
+		return report, err
+	}
+	back, err := capRaiseComparable(got)
+	if err != nil {
+		return report, err
+	}
+	if !reflect.DeepEqual(sent, back) {
 		return report, fmt.Errorf("%w: a field other than max_age changed on %s", errCapRaiseReadBack, CapRaiseStream)
 	}
 	report.Raised = true
