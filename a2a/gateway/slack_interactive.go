@@ -586,6 +586,7 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		// verdict, so the message is never drawn answered here. The action
 		// id and value are the payload's, so this is never authority: the
 		// gateway decides who may answer, and edits the message itself.
+		turn.GatewayPress = true
 		return turn, true
 	}
 	q := slackQuestion{channel: p.Channel.ID, thread: thread, ts: p.Message.TS, text: p.Message.Text,

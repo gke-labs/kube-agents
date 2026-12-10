@@ -416,6 +416,13 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		bound := a.clickConversationLocked(ev)
 		a.rememberUserLocked(click.User)
 		a.mu.Unlock()
+		// The clicker's user name travels beside the email, for the line a
+		// refused answer tells them alone (InboundMessage.Viewer), as a
+		// Stop press's does (gchat_stop.go).
+		viewer := click.User.Name
+		if !strings.HasPrefix(viewer, gchatUsersToken) {
+			viewer = ""
+		}
 		return InboundMessage{
 			Conversation: bound,
 			Kind:         kind,
@@ -423,6 +430,8 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 			MessageID:    id,
 			Text:         reply,
 			Click:        true,
+			GatewayPress: true,
+			Viewer:       viewer,
 		}, ""
 	}
 	if ux.answered[ev.Message.Name] {

@@ -308,7 +308,7 @@ func TestTheNewPromptIsPostedWithOrWithoutButtons(t *testing.T) {
 // End to end in the gateway (#9106): a press on the prompt by someone other
 // than the asker is refused. The prompt stays open and unedited, and nothing
 // edits it. The asker's press then settles it, and that edit is the only one.
-// A press after it is settled is an ordinary turn, as a typed stale reply is.
+// A press after it is settled is dropped: nobody typed it, so it is no turn.
 func TestABystandersPressIsRefusedAndTheAskersSettlesThePrompt(t *testing.T) {
 	t.Parallel()
 	r, spawn := startRigWithSpawnerRoute(t, RouteSession)
@@ -322,7 +322,7 @@ func TestABystandersPressIsRefusedAndTheAskersSettlesThePrompt(t *testing.T) {
 	prompt := freshPromptID(t, r, conv)
 	m := freshPromptMessage()
 	press := func(id, author string, choice int) {
-		r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: author, MessageID: id, Text: m.Chat.Choices[choice].Reply, Click: true}
+		r.adapter.inbox <- InboundMessage{Conversation: conv, Kind: "group", AuthorID: author, MessageID: id, Text: m.Chat.Choices[choice].Reply, Click: true, GatewayPress: true}
 	}
 	editsOfPrompt := func() int {
 		r.adapter.mu.Lock()
@@ -351,13 +351,13 @@ func TestABystandersPressIsRefusedAndTheAskersSettlesThePrompt(t *testing.T) {
 		t.Fatalf("the prompt was edited %d times, want the asker's one", n)
 	}
 
-	// A stale press on the settled prompt is an ordinary turn.
+	// A stale press on the settled prompt is dropped: no task starts.
 	before := len(spawn.calls())
 	press("p-5", "1001", 0)
-	waitFor(t, "the stale press runs as a turn", func() bool {
-		rec, _ := r.g.reg.Get(ctx, conv)
-		return rec != nil && (rec.ActiveTask != nil || len(spawn.calls()) > before)
-	})
+	waitFor(t, "the stale press dropped", loggedContaining(r, "dropping a press on a gateway prompt that is no longer open"))
+	if rec, _ := r.g.reg.Get(ctx, conv); rec == nil || rec.ActiveTask != nil || len(spawn.calls()) != before {
+		t.Fatalf("a stale press started something: %+v, spawns %d -> %d", rec, before, len(spawn.calls()))
+	}
 	if n := editsOfPrompt(); n != 1 {
 		t.Fatalf("a stale press edited the settled prompt: %d edits", n)
 	}

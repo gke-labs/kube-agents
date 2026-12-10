@@ -101,9 +101,9 @@ func (g *Gateway) promptFresh(rec *SessionRecord, asker TaskRequester) {
 func freshPromptMessage() OutMessage {
 	return OutMessage{Text: noticeFreshPrompt, Chat: &chatmsg.Message{
 		Schema:   chatmsg.Schema,
-		Headline: noticeFreshPrompt,
+		Headline: noticeFreshPromptButtons,
 		Choices: []chatmsg.Choice{
-			{Text: "Start fresh", Reply: freshYes, Primary: true, Gateway: true},
+			{Text: "Start fresh", Reply: freshYes, Gateway: true},
 			{Text: "Keep this conversation", Reply: freshNo, Gateway: true},
 		},
 	}}
@@ -281,12 +281,15 @@ const (
 	noticeFreshWhileRunning = "⚠️ a task is still running — `stop` it first, then `/new`"
 	noticeFreshFailed       = "⚠️ couldn't start a fresh conversation; nothing changed — send `/new` again in a moment"
 	// The prompt "/new" posts first, and what it is edited to.
-	noticeFreshPrompt       = "🆕 start a fresh conversation? reply yes to start fresh with no history here, or no to keep this one"
-	noticeFreshKept         = "↩️ kept this conversation; nothing changed"
-	noticeFreshExpired      = "⌛ `/new` wasn't confirmed within 5 minutes; nothing changed"
-	noticeFreshNotYours     = "ℹ️ only the person who sent `/new` can answer this one"
-	noticeFreshAlreadyAsked = "ℹ️ the `/new` above is still waiting for an answer"
-	noticeFreshSetAside     = "↩️ `/new` set aside: a new message started a task; nothing changed"
+	noticeFreshPrompt   = "🆕 start a fresh conversation? reply yes to start fresh with no history here, or no to keep this one"
+	noticeFreshKept     = "↩️ kept this conversation; nothing changed"
+	noticeFreshExpired  = "⌛ `/new` wasn't confirmed within 5 minutes; nothing changed"
+	noticeFreshNotYours = "ℹ️ only the person who sent `/new` can answer this one — ask them to answer it"
+	// The prompt's headline where its two answers are buttons; the text
+	// fallback (noticeFreshPrompt) names the typed answers instead.
+	noticeFreshPromptButtons = "🆕 start a fresh conversation here? it ends this conversation's session and its history"
+	noticeFreshAlreadyAsked  = "ℹ️ the `/new` above is still waiting for an answer"
+	noticeFreshSetAside      = "↩️ `/new` set aside: a new message started a task; nothing changed"
 )
 
 // freshPromptTTL is how long a "/new" prompt waits for its asker's answer
@@ -1877,6 +1880,15 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 	rec, err := g.reg.Get(ctx, msg.Conversation)
 	if err != nil {
 		g.log.Error("session lookup failed", "conversation", msg.Conversation, "err", err)
+		return
+	}
+	// A press on a choice the gateway owns answers the prompt it was drawn
+	// on, and the "/new" prompt is the only such prompt. With none open (it
+	// was answered, lapsed, set aside, or its record went with a fresh
+	// start), the press is dropped: nobody typed it, so it is no turn, and a
+	// double click or a late press must not start a task reading "yes".
+	if msg.GatewayPress && (rec == nil || rec.FreshPrompt == nil) {
+		g.log.Info("dropping a press on a gateway prompt that is no longer open", "conversation", msg.Conversation, "backend", backend)
 		return
 	}
 	if rec == nil {

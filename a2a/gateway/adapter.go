@@ -110,6 +110,12 @@ type InboundMessage struct {
 	// False for a typed message, and for every backend but Slack, Google
 	// Chat and Teams.
 	Click bool
+	// GatewayPress marks a Click on a choice the gateway owns
+	// (chatmsg.Choice.Gateway, #8959): the gateway, not the adapter, settles
+	// the message it was pressed on, and a press it finds no open prompt
+	// for is dropped rather than read as a turn, since nobody typed it.
+	// Set by the three adapters that draw such choices; never authority.
+	GatewayPress bool
 	// Answer marks a typed message that answers a question the conversation
 	// has open (one the adapter laid out with choices). Like a click, it
 	// continues that ask's work rather than starting an ask of its own, so
