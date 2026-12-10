@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/gke-labs/kube-agents/a2a/capability"
 	"io"
 	"net"
 	"net/http"
@@ -111,14 +112,33 @@ const a2aDoorRoutePrefix = "a2a:"
 
 // waitsForCardsInTurn reports whether a turn holds its task open while the
 // Kanban cards it filed run (waitForKanbanCards): a console or MCP turn, or
-// an A2A door turn (#5180). Those clients read the task's answer and have
-// no thread for a card's post. Every other turn ends at the acknowledgement,
+// an A2A door turn (#5180), or a task the gateway minted on another task's
+// delegation (#8909). Console and door clients read the task's answer and
+// have no thread for a card's post. A delegated child's answer is what the
+// gateway hands the session that delegated, as its wake: ended at its
+// acknowledgement, it handed over no result, and the session answered
+// before the cards reported. Every other turn ends at the acknowledgement,
 // as before the in-turn wait (#5170). On a chat turn with a recorded route a
 // card's answer comes back through the chat.notify route; on a turn whose
 // route was not recorded it cannot (routeLostNote says so); the eval inject
 // lane gets none from the bridge.
 func waitsForCardsInTurn(env *lib.Envelope) bool {
-	return isConsoleOrigin(env) || hasConversationPrefix(env, a2aDoorRoutePrefix)
+	return isConsoleOrigin(env) || hasConversationPrefix(env, a2aDoorRoutePrefix) || isDelegatedChild(env)
+}
+
+// isDelegatedChild reports whether env is a task the gateway minted on
+// another task's delegation: its authority's via names the parent task and
+// session (capability.Via). The gateway alone writes the via, on a child it
+// publishes to this bridge's submit subject, which no other principal may
+// publish to; a task runs only after its capability is verified
+// (capabilityRefusal), so the via read here came with a grant the verifier
+// accepted. A via missing either name is not one the gateway writes.
+func isDelegatedChild(env *lib.Envelope) bool {
+	if env == nil {
+		return false
+	}
+	via, err := capability.ViaFromAuthority(env.Authority)
+	return err == nil && via != nil && strings.TrimSpace(via.TaskID) != "" && strings.TrimSpace(via.Session) != ""
 }
 
 // hasConversationPrefix reports whether env's authority names a

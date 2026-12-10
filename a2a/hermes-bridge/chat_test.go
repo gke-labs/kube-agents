@@ -448,12 +448,12 @@ func TestCardsSettleTheAsk(t *testing.T) {
 func ptr(s string) *string { return &s }
 
 // A turn that files a card ends at its acknowledgement unless it came from
-// the console, MCP or the A2A door: neither a chat turn whose route the store
+// the console, MCP or the A2A door, or is a delegated child (#8909): neither a chat turn whose route the store
 // refused nor a turn with no chat conversation (the eval inject lane) holds
 // its task open while the card runs. Holding them dropped the agent's own
 // report of the card's result from the answer (#5170); the A2A door holds
 // again (#5180).
-func TestAPI_OnlyAConsoleOrA2ADoorTurnHoldsItsTaskWhileItsCardRuns(t *testing.T) {
+func TestAPI_OnlyAConsoleDoorOrDelegatedTurnHoldsItsTaskWhileItsCardRuns(t *testing.T) {
 	if _, err := exec.LookPath("python3"); err != nil {
 		t.Skip("python3 not on PATH; the kanban fixture needs it")
 	}
@@ -462,12 +462,17 @@ func TestAPI_OnlyAConsoleOrA2ADoorTurnHoldsItsTaskWhileItsCardRuns(t *testing.T)
 	for _, tc := range []struct {
 		name, conversation string
 		storeStatus        int
+		via                map[string]any
 		holds              bool
 	}{
-		{"no-conversation", "", http.StatusOK, false},
-		{"route-refused", "gchat:spaces/A/threads/B", http.StatusBadRequest, false},
-		{"console", "console:tab-1", http.StatusOK, true},
-		{"a2a-door", "a2a:caller-1:ctx-hold", http.StatusOK, true},
+		{"no-conversation", "", http.StatusOK, nil, false},
+		{"route-refused", "gchat:spaces/A/threads/B", http.StatusBadRequest, nil, false},
+		{"console", "console:tab-1", http.StatusOK, nil, true},
+		{"a2a-door", "a2a:caller-1:ctx-hold", http.StatusOK, nil, true},
+		// A session's delegated child holds on a chat route too (#8909):
+		// its answer is the session's wake.
+		{"delegated-child", "gchat:spaces/A/threads/B", http.StatusOK, map[string]any{"taskId": "task-parent", "session": "session-abc"}, true},
+		{"chat-turn", "gchat:spaces/A/threads/C", http.StatusOK, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			contextID := "ctx-hold-" + tc.name
@@ -508,7 +513,7 @@ c.commit()
 			})
 			door.Store(b.ActivityURL())
 			c := gatewayClient(t, url)
-			submitFrom(t, c, "task-"+tc.name, contextID, tc.conversation, "check prod-a")
+			submitFromVia(t, c, "task-"+tc.name, contextID, tc.conversation, "check prod-a", tc.via)
 			if tc.holds {
 				time.Sleep(3 * time.Second)
 				got, err := c.TasksGet(testCtx(t), "platform", "task-"+tc.name)
