@@ -24409,6 +24409,22 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
         self.end_headers()
 
+    def send_error(
+        self, code: int | HTTPStatus, message: str | None = None, explain: str | None = None
+    ) -> None:
+        """Drain any framed unread request body before flushing built-in error responses.
+
+        BaseHTTPRequestHandler.send_error calls end_headers() directly rather
+        than _end_headers(), so without draining first, a 501 (or other error)
+        is flushed to the peer while a split-write client is still sending its
+        request body, racing the client's body write against connection close.
+        """
+        if self._body_unread():
+            if self._body_length is not None:
+                drain_request_body(self, self._unread_body_drain_limit())
+            self.close_connection = True
+        super().send_error(code, message, explain)
+
     def handle_one_request(self) -> None:
         # The request is counted in flight by parse_request, once its request
         # line has arrived, and left in the finally below once its answer is
