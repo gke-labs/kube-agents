@@ -7482,6 +7482,25 @@ class CanaryCasePhraseTest(unittest.TestCase):
                             self.assertIn(phrase, fid)
 
 
+class SlicesNextStepTest(unittest.TestCase):
+    """The slices command's last line is the parent's next step (#8843); the
+    canary's prompt names the line by its prefix, so the two stay in step."""
+
+    PROMPT = Path(__file__).resolve().parents[5] / "k8s-operator/internal/controller/platformagent_builtin_schedules.go"
+
+    def test_the_prompt_names_the_next_step_lines_prefix(self):
+        if not self.PROMPT.is_file():
+            self.skipTest("the operator source is not beside these scripts")
+        self.assertIn(f"a last line starting {ur.SLICES_NEXT_STEP_PREFIX}, which is your next step.", self.PROMPT.read_text())
+
+    def test_the_next_step_delegates_before_any_read(self):
+        text = ur.SLICES_NEXT_STEP_FORMAT.format(count=5)
+        self.assertTrue(text.startswith(ur.SLICES_NEXT_STEP_PREFIX))
+        for part in ("delegate now", "5 cluster task(s)", "exactly as printed", "Read nothing and run nothing else until every result is in"):
+            self.assertIn(part, text)
+        self.assertNotIn("\n", text)
+
+
 class ClusterReviewMergeTest(unittest.TestCase):
     """Profile work (#5620): each cluster child reviews its one cluster over
     the parent's slice of the state (`cluster_review`), and the parent runs
@@ -7849,7 +7868,10 @@ class ClusterReviewMergeTest(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out), mock.patch.object(ur, "broker_state", return_value=None):
             self.assertEqual(ur.main(["--scope-projects", PROJECT, "--full", "--slices", SEEDED, GEMMA]), 0)
-        slices = dict(line.split(" ", 1) for line in out.getvalue().splitlines())
+        lines = out.getvalue().splitlines()
+        # The parent's next step comes last, after every slice line (#8843).
+        self.assertEqual(lines[-1], ur.SLICES_NEXT_STEP_FORMAT.format(count=2))
+        slices = dict(line.split(" ", 1) for line in lines[:-1])
         self.assertEqual(sorted(slices), sorted([SEEDED, GEMMA]))
         pairs = []
         for target in (SEEDED, GEMMA):

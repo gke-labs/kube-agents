@@ -7657,6 +7657,15 @@ MERGE_FAILED_TEXT = "the merge could not use the children's reviews ({error}); n
 # A slice travels in a delegate task's text, which lib.DelegateTextCap holds
 # to 16 KiB with the instructions around it.
 STATE_SLICE_MAX_BYTES = 12 * 1024
+# Printed after the slice lines: the step the parent takes next, so it is the
+# last thing in the parent's context when it chooses its next tool call.
+SLICES_NEXT_STEP_PREFIX = "NEXT STEP:"
+SLICES_NEXT_STEP_FORMAT = (
+    SLICES_NEXT_STEP_PREFIX + " delegate now, before you open any skill reference or read any file. "
+    "Call the delegate tool once, with {count} cluster task(s), one for each slice line above, "
+    "each task's text the cluster-review command your instructions give with that cluster's slice line exactly as printed. "
+    "Read nothing and run nothing else until every result is in; the findings-document reference is for after the merge."
+)
 REVIEW_TARGET = re.compile(r"\A[a-z][a-z0-9-]*/[a-z0-9-]+/[a-z][a-z0-9-]*\Z")
 REVIEW_CALLS = ("enumerate", "operations", "server_config", "review", "recheck", "reread_gate")
 REVIEW_KEYS = frozenset({"kind", "version", "checks_revision", "target", "slice_digest", "calls", "error"})
@@ -8224,6 +8233,10 @@ def _main_slices(args: argparse.Namespace) -> int:
         if len(line.encode()) > STATE_SLICE_MAX_BYTES:
             log(f"WARNING: {target}: the slice is {len(line.encode())} bytes, over {STATE_SLICE_MAX_BYTES}; its child can't be handed it")
         print(f"{target} {line}")
+    # The parent's next step, last in its context (#8843): a parent that
+    # read the prompt's order turns ago still opened a skill reference here
+    # instead of delegating.
+    print(SLICES_NEXT_STEP_FORMAT.format(count=len(args.slices)))
     return 0
 
 

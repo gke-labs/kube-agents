@@ -885,6 +885,14 @@ func TestTheRetrospectiveCanaryRunsItsFirstCommandBeforeAnyRead(t *testing.T) {
 	}
 }
 
+// The slices command ends its output with the parent's next step (SLICES_NEXT_STEP_PREFIX in
+// upgrade_retrospective.py, #8843), and the prompt tells the parent that line is its next step.
+func TestTheRetrospectiveCanaryPromptNamesTheSlicesNextStepLine(t *testing.T) {
+	if !strings.Contains(upgradeRetroCanaryPrompt, "a last line starting NEXT STEP:, which is your next step.") {
+		t.Errorf("the retrospective canary's prompt doesn't name the slices command's NEXT STEP: line")
+	}
+}
+
 // The drift canary's prompt names the two collector modes the split runs on, and a collector
 // path the worker image carries.
 func TestTheDriftCanaryRunsTheRecordAndTheVote(t *testing.T) {
