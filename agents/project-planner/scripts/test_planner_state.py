@@ -20,9 +20,11 @@ content, and its manifest covers every file in it.
 
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -154,6 +156,14 @@ class TheFingerprint(unittest.TestCase):
         self.assertRegex(ps.fingerprint(a), ps.FINGERPRINT_RE)
 
 
+    def test_items_that_are_not_json_are_a_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            items = Path(tmp) / "items.json"
+            items.write_text('[{"ref": "acme/infra#7",')
+            code, out = ps.run(["fingerprint", "--items", str(items)], store_factory=lambda: self.fail("no store"))
+        self.assertEqual(code, 2)
+        self.assertIn("is not JSON", out["error"])
+
 class TheCaps(unittest.TestCase):
     def test_one_candidate_named_in_the_digest_and_the_state_saves(self):
         out = ps.next_state({}, state(named={key(3): STAMP}), digest_naming(key(3)), NOW)
@@ -181,19 +191,35 @@ class TheCaps(unittest.TestCase):
         out = ps.next_state(state(named=old), state(named={**old, new: STAMP}), digest_naming(new), NOW)
         self.assertEqual(len(out["named"]), 5)
 
-    def test_a_closed_candidate_no_longer_counts_toward_the_cap(self):
+    def test_a_recorded_candidate_no_longer_counts_toward_the_cap(self):
         old = {key(3, base): "2026-12-01T07:00:00Z" for base in (1, 11, 21, 31, 41)}
-        closed = links(3, 1)
         new = key(3, 51)
-        out = ps.next_state(state(named=old), state(named={**old, new: STAMP}, closed_links=closed), digest_naming(new), NOW)
+        out = ps.next_state(state(named=old), state(named={**old, new: STAMP}, recorded=[key(3, 1)]), digest_naming(new), NOW)
         self.assertNotIn(key(3, 1), out["named"])
         self.assertIn(new, out["named"])
-        self.assertNotIn("closed_links", out)
+        self.assertNotIn("recorded", out)
 
-    def test_one_link_still_open_keeps_the_entry(self):
+    def test_closed_links_alone_keep_a_named_entry(self):
+        # A candidate's merged fix is closed when it's named; only a record covering it drops it.
         old = {key(3): "2026-12-01T07:00:00Z"}
-        out = ps.next_state(state(named=old), state(named=dict(old), closed_links=links(3)[:2]), None, NOW)
+        out = ps.next_state(state(named=old), state(named=dict(old), closed=links(3)), None, NOW)
         self.assertIn(key(3), out["named"])
+
+    def test_a_candidate_whose_links_are_all_closed_can_be_named(self):
+        new = key(3, 51)
+        out = ps.next_state(state(), state(named={new: STAMP}, closed=links(3, 51)), digest_naming(new), NOW)
+        self.assertIn(new, out["named"])
+
+    def test_only_an_earlier_named_candidate_can_be_recorded(self):
+        new = key(3, 51)
+        with self.assertRaisesRegex(ps.Refused, "only a candidate an earlier review named can be recorded"):
+            ps.next_state(state(), state(named={new: STAMP}, recorded=[new]), digest_naming(new), NOW)
+
+    def test_a_closed_reported_item_is_dropped(self):
+        reported = {"acme/infra#41": "2026-12-01T07:00:00Z", "acme/infra#42": "2026-12-01T07:00:00Z"}
+        out = ps.next_state(state(), state(reported=dict(reported), closed=["acme/infra#41"]), None, NOW)
+        self.assertEqual(out["reported"], {"acme/infra#42": "2026-12-01T07:00:00Z"})
+        self.assertNotIn("closed", out)
 
     def test_an_entry_older_than_ninety_days_is_dropped(self):
         old = {key(3): "2026-09-07T06:00:00Z", key(3, 11): "2026-09-08T08:00:00Z"}
@@ -222,6 +248,15 @@ class TheDigestRules(unittest.TestCase):
         for text in ("---\ntype: lesson\n", "status: proposed\n", "type: decision\n"):
             with self.subTest(text=text), self.assertRaisesRegex(ps.Refused, "proposed record text"):
                 ps.next_state({}, state(), digest_naming() + text, NOW)
+
+    def test_frontmatter_in_a_blockquote_is_refused(self):
+        for text in ("> ---\n> type: lesson\n", ">  status: proposed\n"):
+            with self.subTest(text=text), self.assertRaisesRegex(ps.Refused, "proposed record text"):
+                ps.next_state({}, state(), digest_naming() + text, NOW)
+
+    def test_a_rule_and_a_candidates_heading_are_ordinary_text(self):
+        digest = digest_naming() + "---\nCandidates: none\n- Candidates withheld while five are unrecorded\n"
+        ps.next_state({}, state(), digest, NOW)
 
     def test_silent_is_no_digest_and_names_nothing(self):
         with self.assertRaisesRegex(ps.Refused, "passes no --digest"):
@@ -271,6 +306,18 @@ class TheStore(unittest.TestCase):
         self.assertEqual(written, ["state-task-1", "20261207T070000.000000Z.json", "latest"])
         self.assertNotIn("report-task-1", client.records)
         self.assertTrue(json.loads(client.latest)["silent_ok"])
+
+    def test_a_dry_run_task_writes_a_shadow_envelope(self):
+        for value, shadow in (("true", True), ("TRUE", True), ("false", False), ("", False), (None, False)):
+            client = FakeClient()
+            env = {} if value is None else {ps.SHADOW_TASK_ENV: value}
+            with self.subTest(value=value), mock.patch.dict(os.environ, env, clear=False):
+                if value is None:
+                    os.environ.pop(ps.SHADOW_TASK_ENV, None)
+                store(client).save(state(), None, NOW)
+                latest = json.loads(client.latest)
+                self.assertEqual(latest.get(report_status.SHADOW_KEY) is True, shadow)
+                self.assertEqual(report_status.stream_is_shadow({"repos": {"acme/infra": {"latest": latest}}}), shadow)
 
     def test_the_shells_seed_is_read_when_no_run_has_published(self):
         client = FakeClient()
@@ -369,6 +416,10 @@ class TheProposal(unittest.TestCase):
         ):
             with self.subTest(over=over), self.assertRaisesRegex(ps.Refused, why):
                 self.make(**over)
+
+    def test_an_id_past_four_sequence_digits_is_taken(self):
+        out = self.make(record_id="LES-2026-10000")
+        self.assertEqual(out["path"], "knowledge/lesson/LES-2026-10000.md")
 
     def test_the_command_line_writes_nothing_and_prints_the_three(self):
         with tempfile.TemporaryDirectory() as tmp:

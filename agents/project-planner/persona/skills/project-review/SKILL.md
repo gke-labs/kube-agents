@@ -93,7 +93,8 @@ Write the state:
   "digest_fingerprint": "<step 4's>",
   "reported": { "<ref>": "<when first reported>" },
   "named": { "<sorted links joined by one space>": "<when first named>" },
-  "closed_links": ["<every link in a named key that is now closed or merged>"]
+  "recorded": ["<every named key that a record in the project repository now cites>"],
+  "closed": ["<every reported ref whose item is now closed or merged>"]
 }
 ```
 
@@ -104,4 +105,4 @@ python3 "$S" save --file state.json --digest digest.md   # a digest
 python3 "$S" save --file state.json                      # [SILENT]
 ```
 
-The script prunes `named` (all links closed, or older than 90 days) and `reported` (closed, or older than 90 days). It also checks the caps and the candidate lines. Once it exits 0, answer with the digest's text exactly as saved, or `[SILENT]`.
+The script prunes `named` (recorded, or older than 90 days) and `reported` (closed, or older than 90 days). A named candidate's links being closed doesn't make it recorded: its merged fix was closed when it was named. It also checks the caps and the candidate lines. Once it exits 0, answer with the digest's text exactly as saved, or `[SILENT]`.
