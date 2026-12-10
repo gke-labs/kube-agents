@@ -1013,6 +1013,15 @@ MUTATIONS: list[Mutation] = [
         "the check drops nothing",
     ),
     Mutation(
+        "A3-project-refusal-logs-free-text-id",
+        "a2a/memory/curator.go",
+        ("\tif reRecordID.MatchString(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn \"\"\n",
+         "\treturn r.Meta.ID\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "log the refused file's id as written, since it is only an id -- a "
+        "file's free text then reaches the curator's log",
+    ),
+    Mutation(
         "A3-project-snapshot-in-verified-tree",
         "a2a/memory/curator.go",
         ("\tvDir := filepath.Join(tmp, \"repo\")\n", "\tvDir := c.verifiedRepoDirFor(repoID)\n"),
