@@ -37,6 +37,7 @@ SITE_PACKAGES_WRITE = re.compile(
     r"^(?:COPY|ADD)\b.*site-packages|\b(?:cp|mv|install|ln|tee|tar|unzip)\b[^;&|]*site-packages|>>?\s*\S*site-packages"
 )
 REPLAY_PROXY = "examples/inference-replay/replay-proxy/Dockerfile"
+SANDBOX = "deploy/sandbox/Dockerfile"
 
 
 def instructions(text: str, stage: str | None = None) -> list[str]:
@@ -141,6 +142,29 @@ class ImagePythonNoticesTest(unittest.TestCase):
             "the save is before the removal": text.replace(uninstall_line, "").replace(save_line, save_line + uninstall_line),
             "the script stays": text.replace("    && rm /tmp/python_notices.py\n", "    && true\n"),
             "an install after the save": text + "RUN pip install more\n",
+        }
+        for name, changed in broken.items():
+            with self.subTest(name):
+                self.assertNotEqual(changed, text)
+                self.assertNotEqual(check(changed), [])
+
+    def test_sandbox(self):
+        text = (REPO_ROOT / SANDBOX).read_text()
+        check = lambda changed: faults(instructions(changed), "pip uninstall -y pip", None)  # noqa: E731
+        self.assertEqual(check(text), [])
+        run = next(line for line in instructions(text) if SAVE.search(line))
+        self.assertTrue(run.startswith("RUN --mount=type=bind,source=hack/licenses,target=/mnt pip install "), "the script is not mounted on /mnt")
+        self.assertFalse([line for line in instructions(text) if line.startswith(("COPY", "ADD")) and "python_notices.py" in line], "a COPY puts the script in a layer")
+        save_line = "    python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages\n"
+        uninstall_line = "    pip uninstall -y pip && \\\n"
+        self.assertIn(save_line, text)
+        self.assertIn(uninstall_line, text)
+        broken = {
+            "no save": text.replace(save_line, ""),
+            "another directory": text.replace(NOTICES_DIR, "/tmp/notices"),
+            "the installer stays": text.replace(uninstall_line, ""),
+            "an install after the save": text + "RUN pip install more\n",
+            "a file put into site-packages after the save": text + "COPY extra/ /usr/local/lib/python3.14/site-packages/extra/\n",
         }
         for name, changed in broken.items():
             with self.subTest(name):
