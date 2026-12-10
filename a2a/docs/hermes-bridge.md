@@ -848,7 +848,9 @@ a status message is the bridge's own text. There are two passes:
    - **Secret data.** Every `data` value (the base64 as given, and the decoded value when it is
      text) and every `stringData` value of an object whose kind is `Secret`. It reads JSON at any
      depth, including JSON text inside a result's strings (a terminal result is JSON whose output
-     is kubectl's JSON), and YAML documents and list items, each item for its own lines (a
+     is kubectl's JSON), JSON values that start on a line of their own after other output (a
+     warning, a step's echo, another command's output), read line by line so a line that isn't
+     JSON hides nothing after it, and YAML documents and list items, each item for its own lines (a
      `kubectl get secrets -o yaml` List), a comment on the kind line allowed. An item of a
      `SecretList`'s `items` is a Secret: the API server's list (`kubectl get --raw`, a curl through
      the API proxy) leaves kind off its items, whether the list's kind comes before its items or
