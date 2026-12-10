@@ -108,7 +108,8 @@ func noticeText(reason, detail string) string {
 	return noticeReasonPrefix + reason + noticeDetailSeparator + detail
 }
 
-// publishTerminal is the dispatcher's one write to a task: a final status
+// publishTerminal is the dispatcher's write of a task's terminal (the hold
+// notice, sayHeld, is its only other write to a task): a final status
 // update on its `.supervisor` subject, the five-token
 // lib.TaskSupervisorSubject or the six-token lib.ProfileSupervisorSubject as
 // the dispatch config says (DispatchConfig.SupervisorSubjectFor; contract

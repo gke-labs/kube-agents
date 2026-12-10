@@ -741,7 +741,7 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   draining profile or an unreachable verifier. It says the workers are busy, or for a breaker, a failed
   hand-off or a pool with no pod that they aren't starting, with no task id or reason code. It sends it at most once per hold
   (marked before the publish, since a timed-out publish may have been stored; kept in memory,
-  so a restart may repeat it), only while the task is noted waiting, so before it is dispatched
+  so a restart may repeat it, as may a later capacity hold after a long wait on something else), only while the task is noted waiting, so before it is dispatched
   or ended, and under an envelope id of its own prefix with random bits, never a terminal's; readers tolerate a repeat, and the
   gateway shows it on a chat or console turn's status line once per task (a gateway restart
   may show a repeat once more), never in a door conversation or for a batch's child. Readers take a stream holding only the notice as a

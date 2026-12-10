@@ -53,7 +53,7 @@ const ProfileLeaseRefusedPod = "_refused"
 
 // DispatcherSession is the `from.session` of the terminals the profile
 // dispatcher writes on a profile task's `…supervisor` subject (a refusal at
-// admission, a lease or deadline failure). A consumer that names its
+// admission, a lease or deadline failure), and of its hold notice there. A consumer that names its
 // supervisor (AgreementPolicy.Supervisor) lists it in OtherSupervisors to
 // read them.
 const DispatcherSession = "dispatcher"
