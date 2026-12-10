@@ -359,5 +359,5 @@
 
 # twin for #9064: the session-front-door cases
 ./tasks/upgrades-readiness-containerd-socket/task.yaml
-./tasks/agent-kanban-smoke/task.yaml
+./tasks/upgrades-fleet-readiness-cgroup-blind-runtime/task.yaml
 ./tasks/chat-answer-declares-next-step/task.yaml

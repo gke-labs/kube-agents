@@ -67,5 +67,5 @@
 
 # twin for #9064
 upgrades-readiness-containerd-socket
-agent-kanban-smoke
+upgrades-fleet-readiness-cgroup-blind-runtime
 chat-answer-declares-next-step

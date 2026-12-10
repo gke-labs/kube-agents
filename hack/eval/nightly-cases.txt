@@ -2336,7 +2336,6 @@
 # graded on one declared line per seeded cluster carrying the rule's own
 # entry as printed, none where it prints nothing. Nightly from its first
 # merge.
-./tasks/upgrades-fleet-readiness-cgroup-blind-runtime/task.yaml
 
 # Catalogue entry 18 through the readiness report's gpu-driver rule: cuda-
 # pinned-trainer on slot a (role cuda-pinned-gpu-job) requests a GPU with a
