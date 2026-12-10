@@ -4255,17 +4255,33 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 		c.log.Warn("curator: project snapshot failed", "repo", cleanRepo)
 		return refuse("the project snapshot could not be fetched")
 	}
-	var loaded []Record
+	// Each knowledge record must pass ValidateRecord, as the shared path's
+	// must. The shared loader also keeps an invalid project record so the
+	// shared sync can delete its old shared copy; nothing here needs that,
+	// so the project path loads on its own and drops it, logged by id like
+	// every other record it refuses.
+	var loaded, valid []Record
 	if st, sErr := os.Stat(vDir); sErr == nil && st.IsDir() {
-		loaded, err = loadSingleDirRecordsForIndex(vDir)
+		loaded, err = LoadRecords(vDir)
 		if err != nil {
 			resp := refuse("the project snapshot could not be read")
 			resp.Revision = rev
 			return resp
 		}
+		for _, r := range loaded {
+			if len(ValidateRecord(r)) != 0 {
+				c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", loggableRecordID(r), "refusal", "the record is not valid")
+				continue
+			}
+			valid = append(valid, r)
+		}
+		if ext, eErr := LoadSingleRepoExternalDocRecords(vDir); eErr == nil {
+			loaded = append(loaded, ext...)
+			valid = append(valid, ext...)
+		}
 	}
-	kept := make([]Record, 0, len(loaded))
-	for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, loaded) {
+	kept := make([]Record, 0, len(valid))
+	for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {
 		if why := SourcesRefusal(r.Meta.Sources); why != "" {
 			c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", r.Meta.ID, "refusal", why)
 			continue
@@ -4290,6 +4306,15 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 		Upserted: upserted,
 		Deleted:  deleted,
 	}
+}
+
+// loggableRecordID is r's id when it is a well-formed record id, and empty
+// otherwise, so a refused file's free-text id never reaches a log.
+func loggableRecordID(r Record) string {
+	if reRecordID.MatchString(r.Meta.ID) {
+		return r.Meta.ID
+	}
+	return ""
 }
 
 // repoIsConfiguredProject reports whether /etc/gitops/project_repos lists
