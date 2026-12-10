@@ -1041,6 +1041,10 @@ spec:
             # Replay mode refuses to start without it (hack/replay-proxy/README.md, "Modes").
             - name: REPLAY_ALLOW_SERVE
               value: "yes"
+            {{- with $replayShadow.serveCases }}
+            - name: REPLAY_SERVE_CASES
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- end }}
           ports:
             - containerPort: 8080
