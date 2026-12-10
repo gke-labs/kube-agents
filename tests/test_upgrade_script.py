@@ -1358,10 +1358,39 @@ if retag_keeps_redaction_off {shlex.quote(str(env_file))} {shlex.quote(values_js
             ('{"litellm": {"redaction": {"ip": {"action": "mask"}}}}', "KEEP-OFF"),
             ('{"litellm": {"redaction": {"enabled": true}}}', "LEAVE"),
             ('{"litellm": {"redaction": {"enabled": false}}}', "LEAVE"),
-            ("not json", "KEEP-OFF"),
+            # Only a clean "not set" adds the off; what can't be read leaves
+            # the release alone.
+            ("not json", "LEAVE"),
+            ('{"litellm": {"redaction": "x"}}', "KEEP-OFF"),
+            ("[]", "KEEP-OFF"),
         ):
             with self.subTest(values=values):
                 self.assertEqual(want, self._keeps_off(off, values))
+
+    def test_a_python3_that_fails_to_run_leaves_the_release_alone(self):
+        # The check runs in python3, which every mode requires; if it can't
+        # run (127) the retag adds nothing rather than turning redaction off.
+        off = "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=false\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            env_file = pathlib.Path(tmp) / "install.env"
+            env_file.write_text(off)
+            script = f"""
+KUBE_AGENTS_SOURCE_ONLY=true source "{_UPGRADE_SH}"
+source "{_REPO_ROOT}/scripts/installer/installer_common.sh"
+unset LITELLM_REDACTION_ENABLED
+load_install_env {shlex.quote(str(env_file))}
+python3() {{ cat >/dev/null; return 127; }}
+if retag_keeps_redaction_off {shlex.quote(str(env_file))} '{{}}'; then echo KEEP-OFF; else echo LEAVE; fi
+"""
+            proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=get_isolated_test_env())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual("LEAVE", proc.stdout.strip().splitlines()[-1])
+
+    def test_the_check_does_not_use_jq(self):
+        text = _UPGRADE_SH.read_text()
+        start = text.index("retag_keeps_redaction_off() {")
+        body = text[start : text.index("\n}\n", start)]
+        self.assertNotIn("jq", body)
 
     def test_nothing_is_set_where_install_env_does_not_record_it_off(self):
         for recorded in ("PROJECT_ID=p\n", "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=true\n", "PROJECT_ID=p\nLITELLM_REDACTION_ENABLED=\n"):

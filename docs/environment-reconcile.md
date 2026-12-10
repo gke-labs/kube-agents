@@ -132,7 +132,7 @@ on any install, keyed on the `install.env` names in the table's second column;
 states it for users.
 
 `ENABLE_DRIFT_DETECTOR`, `VERTEX_MANAGE_SERVING_PROJECT` and `LITELLM_REDACTION_ENABLED` are the exceptions to the
-paragraph above. Their shipped defaults are on, so an omission provisions rather
+paragraph above. Each is on when unset, so an omission provisions rather
 than destroys. For `ENABLE_DRIFT_DETECTOR` that is a
 Log Router sink exporting every GKE cluster in the project (one more per project a declared scope lists), a Pub/Sub topic and a
 subscription that retains a copy of those records for 31 days. For
@@ -171,7 +171,7 @@ the reason in the paragraph above.
 | `ENABLE_STOCKOUT_INVESTIGATOR`  | `ENABLE_STOCKOUT_INVESTIGATOR`  | Absent destroys log sink and stockout alerts topic/sub                                                                                              |
 | `ENABLE_DRIFT_DETECTOR`         | `ENABLE_DRIFT_DETECTOR`         | Runs the other way: absent **provisions** the drift Log Router sink, topic and subscription, because the shipped default is `true`                  |
 | `VERTEX_MANAGE_SERVING_PROJECT` | `VERTEX_MANAGE_SERVING_PROJECT` | Also runs the other way on a `vertex_ai` install: absent **enables** the Vertex AI API and grants the gateway's role on the serving project         |
-| `LITELLM_REDACTION_ENABLED`     | `LITELLM_REDACTION_ENABLED`     | Also runs the other way: absent turns the gateway's request redaction **on**, because the shipped default is `true` (#8467); `false` turns it off   |
+| `LITELLM_REDACTION_ENABLED`     | `LITELLM_REDACTION_ENABLED`     | Also runs the other way: absent turns the gateway's request redaction **on**, its default when unset (#8467); `false` turns it off                  |
 
 Required when the integration they belong to is switched on, because an empty
 allowlist is not "no opinion" — the operator reads an absent list as allow-all,
@@ -215,14 +215,11 @@ and forwards `--chat-project-id` and `--chat-manage-project` when set in its env
 `render_install_env.sh` and the workflow `env:` blocks do not map them yet.) `provision_environment.sh` folds the second list into
 the first, so an environment that deployed on `True` keeps deploying; a spelling
 neither list recognises is refused before the teardown rather than by
-`install.sh` after it. `HELM_UPGRADE_INSTALL` and `LITELLM_REDACTION_ENABLED` reach the
-installer's tfvars generator through `install.env` rather than as flags, and it
-refuses a value that is neither true nor false after the teardown, so
-`provision_environment.sh` refuses such a value before the teardown too. A variable holding nothing but a space or a tab is
+`install.sh` after it. A variable holding nothing but a space or a tab is
 refused the same way rather than read as `false`: unset means "say nothing about
 this setting", and guessing `false` from whitespace would rebuild the
 environment with the feature off and nothing in the log saying so.
-`HELM_UPGRADE_INSTALL` is checked there the same way, though it is no
+`HELM_UPGRADE_INSTALL` and `LITELLM_REDACTION_ENABLED` are checked there the same way, though neither is an
 `install.sh` flag: the installer's tfvars generator refuses a spelling it does
 not recognise, and that refusal would otherwise come after the teardown.
 `PLATFORM_AGENT_SIZING_PROFILE` is also validated against `small`, `medium`,

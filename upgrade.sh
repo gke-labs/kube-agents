@@ -1995,11 +1995,25 @@ install_env_records_redaction_off() {
 
 # retag_keeps_redaction_off <install.env> <release values JSON>: a chart-only
 # retag sets litellm.redaction.enabled=false only when install.env records it
-# off and the release's own values don't set it (#8467). Values that don't
-# parse count as not setting it, so the recorded off still applies.
+# off and the release's own values don't set it (#8467). Read with python3,
+# which every mode requires (jq is not required for --upgrade-mode=operator).
+# Only a clean "not set" adds the off: values that don't parse, or a python3
+# that fails to run, leave the release's own value (or the chart default, on)
+# in place rather than overriding it.
 retag_keeps_redaction_off() {
   install_env_records_redaction_off "$1" || return 1
-  ! jq -e '(.litellm.redaction | type) == "object" and (.litellm.redaction | has("enabled"))' <<<"$2" >/dev/null 2>&1
+  local rc=0
+  printf '%s' "$2" | python3 -c '
+import json, sys
+try:
+    values = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+litellm = values.get("litellm") if isinstance(values, dict) else None
+redaction = litellm.get("redaction") if isinstance(litellm, dict) else None
+sys.exit(0 if isinstance(redaction, dict) and "enabled" in redaction else 1)
+' 2>/dev/null || rc=$?
+  [ "$rc" -eq 1 ]
 }
 
 notice_recorded_redaction_off() {
