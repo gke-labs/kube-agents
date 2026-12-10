@@ -182,9 +182,28 @@ func TestIncidentApplyMirrorsTheHook(t *testing.T) {
 		`OPTION_LINE = re.compile(r"^\s*[-*]\s+[*_]*Option ([A-Z])\s*" + TITLE)`,
 		`PROPOSED_FIX_LINE = re.compile(r"^\s*[-*]\s+[*_]*Proposed fix\s*" + TITLE)`,
 		`RECOMMENDED_SUFFIX = " (recommended)"`,
+		`HEADING = re.compile(r"^ {0,3}#{1,6} +(.+?)[ #]*$")`,
+		`WHAT_TO_DO = re.compile(r"what to do", re.IGNORECASE)`,
+		`            choices.append((SINGLE_LABEL.format(title=title), SINGLE_REPLY.format(title=title), True))`,
+		`label = _presenter._clip(label, _presenter.BUTTON_TEXT_MAX - len(RECOMMENDED_SUFFIX)) + RECOMMENDED_SUFFIX`,
 	} {
 		if !strings.Contains(string(incident), line) {
-			t.Errorf("slack_ux_incident no longer carries %s; update triageOptionLine, triageProposedFixLine or triageTitleText to match", line)
+			t.Errorf("slack_ux_incident no longer carries %s; update triageTitles, triageOptionLine, triageProposedFixLine, triageTitleText or buttonClipMin to match", line)
+		}
+	}
+	presenter, err := os.ReadFile(filepath.Join("..", "..", "agents", "platform", "scripts", "slack_presenter.py"))
+	if err != nil {
+		t.Skipf("slack_presenter source not beside this module: %v", err)
+	}
+	for _, line := range []string{
+		"FENCE = re.compile(r\"^ {0,3}(`{3,}|~{3,})\")",
+		`BUTTON_TEXT_MAX = 75`,
+		`ELLIPSIS = "…"`,
+		`CLIP_MIN_SHARE = 2`,
+		`    if len(cut) * CLIP_MIN_SHARE < len(hard):`,
+	} {
+		if !strings.Contains(string(presenter), line) {
+			t.Errorf("slack_presenter no longer carries %s; update nextFence or buttonClipMin to match", line)
 		}
 	}
 }

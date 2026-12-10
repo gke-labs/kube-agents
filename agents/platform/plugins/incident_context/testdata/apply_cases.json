@@ -10,7 +10,11 @@
     "options": "## Triage\nOOMKilled at 64Mi.\n\n**Option A: Raise the memory limit to 128Mi** (recommended)\n**Option B: Restore the secret**\n**Option C: Scale & wait**\n",
     "buttons": "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- **Option A (Raise the memory limit to 128Mi):** edit the limit.\n- **Option B (Restore the secret):** restore it from the backup.\n- **Option C (Scale & wait):** scale to 4.\n- ✅ **Recommended: Option A**\n",
     "proposed_fix": "## What's wrong\nThe secret was deleted.\n\n## What to do\n- **Proposed fix (Restore the secret):** restore it from the backup.\n",
-    "cherokee": "## Triage\n**Option A: ᎠᏍᎦᏯ**\n"
+    "cherokee": "## Triage\n**Option A: ᎠᏍᎦᏯ**\n",
+    "long_titles": "## What's wrong\nOOMKilled at 64Mi.\n\n## What to do\n- **Option A (Raise the memory limit of the payments-api Deployment to 128Mi and roll it out):** edit the limit.\n- **Option B (Restore the secret the payments-api pods mount from the nightly backup in the vault):** restore it.\n- ✅ **Recommended: Option A**\n",
+    "decoys": "## What's wrong\nThe agent weighed this and refused it:\n- **Option A (Delete the namespace):** never.\n\n## What to do\n```\n- **Option B (Wipe the cluster):** no.\n```\n- **Option A (Raise the limit):** edit it.\n- **Option B (Restore the secret):** restore it.\n",
+    "fix_and_options": "## What to do\n- **Option A (Raise the limit):** edit it.\n- **Proposed fix (Restore the secret):** restore it.\n",
+    "two_sections": "## What to do\n- **Option A (Raise the limit):** edit it.\n\n## What to do next\n- **Option B (Restore the secret):** restore it.\n"
   },
   "cases": [
     {
@@ -321,10 +325,63 @@
       "gateway": true
     },
     {
-      "text": "Raise the memory limit to… — apply Option A",
-      "report": "buttons",
+      "text": "Raise the memory limit of the payments-api Deployment to… — apply Option A",
+      "report": "long_titles",
       "hook": false,
       "gateway": true
+    },
+    {
+      "text": "Restore the secret the payments-api pods mount from the nightly backup in… — apply Option B",
+      "report": "long_titles",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Raise the limit — apply Option A",
+      "report": "decoys",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Restore the secret — apply Option B",
+      "report": "decoys",
+      "hook": false,
+      "gateway": true
+    },
+    {
+      "text": "Raise the memory limit to… — apply Option A",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "R… — apply Option B",
+      "report": "buttons",
+      "hook": false
+    },
+    {
+      "text": "Restore the secret the payments-api pods… — apply Option A",
+      "report": "long_titles",
+      "hook": false
+    },
+    {
+      "text": "Delete the namespace — apply Option A",
+      "report": "decoys",
+      "hook": false
+    },
+    {
+      "text": "Wipe the cluster — apply Option B",
+      "report": "decoys",
+      "hook": false
+    },
+    {
+      "text": "Restore the secret — apply",
+      "report": "fix_and_options",
+      "hook": false
+    },
+    {
+      "text": "Raise the limit — apply Option A",
+      "report": "two_sections",
+      "hook": false
     },
     {
       "text": "Scale & wait — apply Option C",

@@ -25,17 +25,20 @@ import (
 // out; incidentapply_test.go holds them to the hook's text, and the cases
 // both copies answer are one table, testdata/apply_cases.json beside the hook.
 // The two can still differ on a character one side's Unicode tables have and
-// the other's lack: Go's are newer than CPython 3.13's, so a letter added
-// since is a word character here and unassigned there. Such a character
-// before `apply` ends the lead here, so the reply is refused where the hook
-// would record it: no fix is held, and the recurrence is announced as before.
+// the other's lack, since Go's are newer than CPython 3.13's. A letter added
+// since is a word character here and unassigned there, so before `apply` it
+// ends the lead here and the reply is refused where the hook records it
+// (fails closed). A case pair added since folds here and not there, so colon
+// text in one case matches a report in the other here and not in the hook
+// (records an apply the hook would not).
 //
 // One form is this gateway's own: an option button's reply,
 // "<label> — apply Option B" (chat_message.TRIAGE_REPLY), counts when its
-// label is the title of the option it names in report, read as
-// slack_ux_incident.parse_triage reads the option bullets the buttons are made
-// from, and "<label> — apply" when its label is the report's proposed fix.
-// Text of that shape whose label is neither ("yes — apply") is read as typed.
+// label is the title of the option it names in report, and "<label> — apply"
+// when its label is the report's single proposed fix, both read from report
+// as slack_ux_incident.parse_triage reads the bullets the buttons are made
+// from (triageTitles). Text of that shape whose label is neither ("yes —
+// apply") is read as typed.
 func IsIncidentApply(text, report string) bool {
 	if label, letter, clipped, ok := triageButton(text); ok && label != "" && triageButtonNamesOption(report, letter, label, clipped) {
 		return true
@@ -82,6 +85,14 @@ const (
 	triageButtonSep = " — "
 	// buttonClipMark is what the presenter's _clip ends a shortened label with.
 	buttonClipMark = "…"
+	// buttonClipMin is the fewest characters a clipped label keeps before
+	// buttonClipMark. _clip cuts a label to the limit less the mark and then
+	// back to a space, but never below 1/CLIP_MIN_SHARE of that, and the
+	// tightest limit is the recommended label's, BUTTON_TEXT_MAX less
+	// RECOMMENDED_SUFFIX (slack_ux_incident._option_choice):
+	// (75 - 14 - 1) / 2. A shorter "R… — apply Option B" is typed, not a
+	// button's, and is read as typed.
+	buttonClipMin = (75 - len(incidentApplyRecommendedSuffix) - 1) / 2
 
 	// pySpace is the body of a character class holding what Python's `\s`
 	// matches in a str pattern, and what str.split() splits on: Unicode's
@@ -130,6 +141,11 @@ var (
 	// `- **Proposed fix (<title>):** ...`.
 	triageOptionLine      = regexp.MustCompile(`^[` + pySpace + `]*[-*][` + pySpace + `]+[*_]*Option ([A-Z])[` + pySpace + `]*` + triageTitle)
 	triageProposedFixLine = regexp.MustCompile(`^[` + pySpace + `]*[-*][` + pySpace + `]+[*_]*Proposed fix[` + pySpace + `]*` + triageTitle)
+	// triageHeading and triageWhatToDo are slack_ux_incident's HEADING and
+	// WHAT_TO_DO; triageFence is slack_presenter.FENCE.
+	triageHeading  = regexp.MustCompile(`^ {0,3}#{1,6} +(.+?)[ #]*$`)
+	triageWhatToDo = regexp.MustCompile(`(?i)what to do`)
+	triageFence    = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})")
 	// incidentApplyEscapes are the hook's _APPLY_ESCAPES.
 	incidentApplyEscapes = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
 )
@@ -159,39 +175,107 @@ func triageButton(text string) (label, letter string, clipped, ok bool) {
 		return "", "", false, false
 	}
 	raw := strings.TrimSpace(text[:i])
-	clipped = strings.HasSuffix(raw, buttonClipMark)
-	return triageTitleText(strings.TrimSuffix(raw, buttonClipMark)), action[1], clipped, true
+	if strings.HasSuffix(raw, buttonClipMark) {
+		raw = strings.TrimSuffix(raw, buttonClipMark)
+		if utf8.RuneCountInString(raw) < buttonClipMin {
+			return "", "", false, false
+		}
+		clipped = true
+	}
+	return triageTitleText(raw), action[1], clipped, true
 }
 
 // triageButtonNamesOption reports whether label is the title of report's
-// option letter, or of its proposed fix when letter is "": equal as option
-// text, or its start when the presenter clipped the label. The first bullet
-// for a letter counts, as parse_triage keeps it. A title's markdown is
-// compared after the hook's markup is dropped, so a title the presenter's
-// _plain rewrites further (a link, say) fails to match and records nothing.
+// option letter, or of its single proposed fix when letter is "": equal as
+// option text, or its start when the presenter clipped the label. A title's
+// markdown is compared after the hook's markup is dropped, so a title the
+// presenter's _plain or _button_text rewrites further (a link, a soft
+// hyphen) fails to match and records nothing.
 func triageButtonNamesOption(report, letter, label string, clipped bool) bool {
-	for _, line := range strings.Split(report, "\n") {
-		var title string
-		if letter == "" {
-			m := triageProposedFixLine.FindStringSubmatch(line)
-			if m == nil {
-				continue
-			}
-			title = m[1]
-		} else {
-			m := triageOptionLine.FindStringSubmatch(line)
-			if m == nil || m[1] != letter {
-				continue
-			}
-			title = m[2]
+	options, fixes := triageTitles(report)
+	var title string
+	switch {
+	case letter != "":
+		t, ok := options[letter]
+		if !ok {
+			return false
 		}
-		title = triageTitleText(title)
-		if clipped {
-			return strings.HasPrefix(title, label)
-		}
-		return title == label
+		title = t
+	case len(options) == 0 && len(fixes) == 1:
+		title = fixes[0]
+	default:
+		return false
 	}
-	return false
+	title = triageTitleText(title)
+	if clipped {
+		return strings.HasPrefix(title, label)
+	}
+	return title == label
+}
+
+// triageTitles reads report's option and proposed-fix bullets where
+// parse_triage does: from the "What to do" heading to the end, outside code
+// fences, the first bullet for each letter. A report with no such heading,
+// or with two, has no buttons, so it has none here. parse_triage refuses a
+// few more reports than this (one that names an option it has no bullet
+// for, or a fix beside lettered options); a reply matching a title in one of
+// those is no button's, but it names the report's own option exactly.
+func triageTitles(report string) (options map[string]string, fixes []string) {
+	options = map[string]string{}
+	var fence string
+	inSection, sections := false, 0
+	for _, line := range strings.Split(report, "\n") {
+		was := fence
+		fence = nextFence(line, fence)
+		if was != "" || fence != "" {
+			continue
+		}
+		if m := triageHeading.FindStringSubmatch(line); m != nil {
+			if triageWhatToDo.MatchString(m[1]) {
+				sections++
+				inSection = true
+			}
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		if m := triageOptionLine.FindStringSubmatch(line); m != nil {
+			if _, seen := options[m[1]]; !seen {
+				options[m[1]] = m[2]
+			}
+		} else if m := triageProposedFixLine.FindStringSubmatch(line); m != nil {
+			fixes = append(fixes, m[1])
+		}
+	}
+	if sections != 1 {
+		return map[string]string{}, nil
+	}
+	return options, fixes
+}
+
+// nextFence is slack_presenter.next_fence: the code fence open after line,
+// given the one open before it ("" for none). As in CommonMark, only a line
+// of the opener's character, at least as long, closes it, an unclosed fence
+// runs to the end, and a backtick run followed by another backtick on its
+// line is a code span.
+func nextFence(line, fence string) string {
+	m := triageFence.FindStringSubmatchIndex(line)
+	if m == nil {
+		return fence
+	}
+	mark := line[m[2]:m[3]]
+	if fence == "" {
+		if mark[0] == '`' && strings.Contains(line[m[1]:], "`") {
+			return ""
+		}
+		return mark
+	}
+	rest := strings.Trim(strings.TrimFunc(line, isPySpace), mark[:1])
+	if mark[0] == fence[0] && len(mark) >= len(fence) && rest == "" {
+		return ""
+	}
+	return fence
 }
 
 // triageTitleText is a button label or an option's title as the two are
