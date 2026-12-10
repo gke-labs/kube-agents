@@ -361,6 +361,9 @@ readonly PLATFORM_AGENT_MODE_TODAY_PATCH="{\"spec\":{\"mode\":\"${PLATFORM_AGENT
 # One "<namespace> <name> <spec.mode>" line per PlatformAgent; kubectl prints
 # an absent field as nothing.
 readonly PLATFORM_AGENT_MODE_LIST_JSONPATH='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{" "}{.spec.mode}{"\n"}{end}'
+# Whether pin_unset_platform_agent_mode has finished this run. upgrade.sh runs
+# it before its apply gate, and apply_crd_upgrades then does not read again.
+PLATFORM_AGENT_MODE_PINNED="false"
 # The Slack app setup page's allowlist section, which says how to find a
 # member ID; refuse_slack_gateway_settings points at it.
 readonly SLACK_ALLOWLIST_DOC="https://gke-labs.github.io/kube-agents/install/slack-app/#allowed-users"
@@ -3872,9 +3875,13 @@ _scope_check_failed() {
 # as before. Every namespace, because the CRD is cluster-wide. A stored value is
 # left alone, and under a CRD that defaults the field none reads as empty. No
 # PlatformAgent type served is a first install: nothing to store. A read or a
-# patch that fails returns 1, and apply_crd_upgrades then applies no CRD.
+# patch that fails returns 1, and apply_crd_upgrades then applies no CRD. Once
+# per run: upgrade.sh calls it before its apply gate, because a failure here
+# has applied none of the new release, and the call in apply_crd_upgrades then
+# returns at once.
 pin_unset_platform_agent_mode() {
   local ctx err_file agent_modes namespace name mode
+  [ "$PLATFORM_AGENT_MODE_PINNED" != "true" ] || return 0
   ctx="$(gke_context_name)"
   err_file="$(trap - ERR; mktemp)" || return 1
   # `trap - ERR` for the bash 3.2 reason write_tfvars_from_state gives: a type
@@ -3883,6 +3890,7 @@ pin_unset_platform_agent_mode() {
     get "$PLATFORM_AGENT_CRD_NAME" --all-namespaces -o "jsonpath=${PLATFORM_AGENT_MODE_LIST_JSONPATH}" 2>"$err_file")"; then
     if grep -qiE "$KUBECTL_NO_RESOURCE_TYPE_PATTERN" "$err_file"; then
       rm -f "$err_file"
+      PLATFORM_AGENT_MODE_PINNED="true"
       return 0
     fi
     print_error "Could not read spec.mode from the cluster's PlatformAgents, so no CRD was applied: $(tr '\n' ' ' <"$err_file" | sed 's/[[:space:]]*$//')"
@@ -3903,6 +3911,7 @@ pin_unset_platform_agent_mode() {
     fi
     print_info "Set spec.mode to ${PLATFORM_AGENT_MODE_TODAY} on PlatformAgent ${namespace}/${name}: it had none, which the operator running now reads as ${PLATFORM_AGENT_MODE_TODAY} and the new CRD would default to next. The operator this run installs moves it to next."
   done <<<"$agent_modes"
+  PLATFORM_AGENT_MODE_PINNED="true"
 }
 
 # Helm never touches the crds/ directory on upgrade -- that is Helm's own

@@ -5136,7 +5136,7 @@ class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
     replaces it, and keep it when a later step fails (#8638). A stored mode is left
     alone, a cluster that serves no PlatformAgent type is a first install, and a
     read or a patch that fails applies no CRD. Only kubectl's own failure line
-    says the type is not served.
+    says the type is not served, and the pin reads once per run.
     """
 
     _CONTEXT = "gke_test-project_us-central1_test-cluster"
@@ -5151,11 +5151,12 @@ class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
         _DENIED: _KUBECTL_LIST_DENIED,
     }
 
-    def _run(self, listing, patch_rc=0, errexit=False, discovery_404=False):
+    def _run(self, listing, patch_rc=0, errexit=False, discovery_404=False, pinned_first=False):
         """listing: what kubectl prints for the list's jsonpath, one
         "<namespace> <name> <mode>" line per PlatformAgent, or a key of
         _LIST_ERRORS, printed after client-go's discovery 404 line with
-        discovery_404. Returns the process and kubectl's calls in order."""
+        discovery_404. pinned_first runs the pin before apply_crd_upgrades, as
+        upgrade.sh does. Returns the process and kubectl's calls in order."""
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = pathlib.Path(tmp) / "bin"
             bin_dir.mkdir()
@@ -5181,7 +5182,8 @@ class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
                 + 'print_error() { echo "ERROR: $*"; }; print_info() { echo "INFO: $*"; }\n'
                 'print_warning() { echo "WARN: $*"; }; print_success() { :; }\n'
                 f'source "{_INSTALLER_COMMON}"\n'
-                f'apply_crd_upgrades "{_REPO_ROOT}"\n'
+                + ("pin_unset_platform_agent_mode\n" if pinned_first else "")
+                + f'apply_crd_upgrades "{_REPO_ROOT}"\n'
                 'echo "rc=$?"\n'
             )
             env = {"PROJECT_ID": "test-project", "REGION": "us-central1", "CLUSTER_NAME": "test-cluster"}
@@ -5233,6 +5235,13 @@ class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
                 self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
                 self.assertEqual([_kubectl_verb(c) for c in calls], ["get"], calls)
                 self.assertIn("ERROR: Could not read spec.mode from the cluster's PlatformAgents", proc.stdout)
+
+    def test_a_pin_that_has_run_does_not_read_again(self):
+        # upgrade.sh runs the pin before its apply gate, so the call in
+        # apply_crd_upgrades makes no second read that could refuse after it.
+        proc, calls = self._run("kubeagents-system platform-agent \n", pinned_first=True)
+        self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
+        self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "patch", "apply"], calls)
 
     def test_each_unset_agent_is_patched_in_its_own_namespace(self):
         proc, calls = self._run("team-a agent-a \nteam-b agent-b next\nteam-c agent-c \n")
