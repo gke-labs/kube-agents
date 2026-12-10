@@ -221,6 +221,11 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 		return
 	}
 	cur := fresh.ActiveTask
+	if !cur.ProfileFullAt.IsZero() {
+		// The at-limit notice is on the line and says more (#8830): one
+		// notice per task.
+		return
+	}
 	rs, still := g.lineStillWaiting(cur.TaskID)
 	if !still {
 		return
@@ -275,7 +280,8 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 // The caller holds the session lock.
 func (g *Gateway) closeWaitingLine(rec *SessionRecord) bool {
 	active := rec.ActiveTask
-	if active == nil || active.WaitingNoticeAt.IsZero() || active.StatusMsgID == "" || active.Detached || active.LineClosed {
+	if active == nil || (active.WaitingNoticeAt.IsZero() && active.ProfileFullAt.IsZero()) ||
+		active.StatusMsgID == "" || active.Detached || active.LineClosed {
 		return false
 	}
 	ref, ok := rec.TaskRefFor(active.TaskID)

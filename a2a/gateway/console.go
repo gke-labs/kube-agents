@@ -210,7 +210,8 @@ type ConsoleOutFrame struct {
 	// notifier's mark, lib.NotifyRequest.Report): the one post under which
 	// the gateway keeps a report for a reply, so the console page offers a
 	// reply under that frame alone and never under a progress note. (The MCP
-	// server does not read it yet and labels every gathered frame a report.)
+	// server does not read it: it labels every gathered notify frame a report,
+	// and a result frame the chain's result.)
 	Report bool `json:"report,omitempty"`
 	// CardsPending, on a completed terminal frame, says the task handed
 	// work to kanban cards, whose reports follow as notify frames naming it
