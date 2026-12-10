@@ -1660,10 +1660,13 @@ class ProfileRouteTableTest(unittest.TestCase):
         # The MCP relay narrows a profile caller to PROFILE_SERVER_TOOLS inside
         # its handler (#3658), the version-control routes to the reads and the
         # permit-gated writes (#3993), the audit-report routes to the report
-        # rules (#5619), and the Cloud API relay to PROFILE_API_RELAY_RULES on
-        # the project of the task; every other route stays closed to the role.
+        # rules (#5619), the schedule tool's route to its fail-closed answer
+        # (schedule_tool), and the Cloud API relay to PROFILE_API_RELAY_RULES
+        # on the project of the task; every other route stays closed to the
+        # role.
         reached = {
             "/v1/exec",
+            credential_proxy.schedule_tool.SCHEDULE_ROUTE,
             credential_proxy.mcp_policy.MCP_RELAY_PREFIX,
             "/v1/vcs/",
             credential_proxy.AUDIT_REPORTS_PREFIX,

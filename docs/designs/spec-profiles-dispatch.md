@@ -387,6 +387,9 @@ leave open:
   write, so it expires a lease after that like any record. A renewal from the pod its key
   names has the dispatcher, the bucket's one writer, write it back readable. Answers a pod
   sends for tasks it doesn't hold are held to a small budget per pod.
+  An accept can carry `restartsAfterTask`: a worker that ends after each task that reached its
+  start, so that the kubelet starts its container again, sets it in each answer, each other
+  worker leaves it out, and no reader uses it yet.
 - **Task credentials.** With a task-signing key (a cluster seed, read from the file
   `A2A_TASK_SIGNING_SEED_FILE` names), the confirm carries two credentials the dispatcher
   mints for the pod that accepted, before the lease record is written (contract addendum 8, #3889).
@@ -731,15 +734,22 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   stop or not, is counted, whether the lease runs out first or the stop's grace does (the
   grace is never shorter than a renewal and two ticks, so one silent since before the stop is
   always past the count's threshold when it ends). The
-  state is in memory, and the dispatcher's health lists open and half-open breakers. A held
-  task's requester is to be told it is queued (#4362), by the dispatcher's hold notice on
+  state is in memory, and the dispatcher's health lists open and half-open breakers. A task
+  held for capacity tells its requester it is queued (#4362), by the dispatcher's hold notice on
   the task's `…supervisor` subject: a non-final `submitted` status from `DispatcherSession`,
   the one non-final status a supervisor subject carries (payload spec 22). The dispatcher
-  sends it once per hold, and a restart may repeat it; readers tolerate a repeat, and the
+  sends it from the holds that wait for capacity: a breaker holding the task back, a cap, no
+  worker taking it, or a hand-off that failed (`sayHeld`). It doesn't send one for a hold
+  that waits on something other than capacity: no config for the profile, an unread lease, a
+  draining profile or an unreachable verifier. It says, by the profile's name, that the agent is busy
+  with other requests, or for a breaker, a failed hand-off or a pool with no pod that it isn't
+  starting new work right now, with no task id, reason code or promise of when it starts. It sends it at most once per hold
+  (marked before the publish, since a timed-out publish may have been stored; kept in memory,
+  so a restart may repeat it, as may a later capacity hold after a long wait on something else), only while the task is noted waiting, so before it is dispatched
+  or ended, and under an envelope id of its own prefix with random bits, never a terminal's; readers tolerate a repeat, and the
   gateway shows it on a chat or console turn's status line once per task (a gateway restart
   may show a repeat once more), never in a door conversation or for a batch's child. Readers take a stream holding only the notice as a
-  task that hasn't started, so the gateway's never-started release is unchanged. The
-  readers ship first; until the dispatcher's sender ships after them, no notice is sent. The breaker guards the tier's runner: at an
+  task that hasn't started, so the gateway's never-started release is unchanged. The breaker guards the tier's runner: at an
   unattended tier that is Job mode, and at any other tier the warm pool. A permit-carrying
   task's own Job at a pool's tier (#5646) stays clear of that breaker: it doesn't wait on it,
   is never its probe, and its finish or lost worker neither opens nor closes it.
@@ -827,7 +837,26 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
 ### Results and stop
 
 - A top-level task's results and progress go back through the gateway relay to the asking
-  conversation, whichever door it came in on. A child's terminal goes to its parent task.
+  conversation, whichever door it came in on. A child's terminal goes to its parent task: a
+  child that completes while its profile parent waits open on it posts nothing to the
+  conversation, and the parent's answer, built from the child's result, is the one post. A child
+  that fails still posts its notice. A stop or a withdrawn batch cancels the children still
+  running, and a canceled child posts nothing, as before. A child that completes after its
+  parent's end was read but before that end canceled it posts its answer, since no parent will
+  read it. A parent that is ending, but whose end the gateway hasn't read yet, still counts as
+  waiting, so a child completing in that window is handed to a parent that won't answer with it.
+  The same holds for a parent that fails, is stopped or times out after its child completed:
+  the conversation sees the parent's notice, not the child's answer. A child whose result
+  couldn't be handed to its parent (the publish failed) posts its answer instead, except a batch
+  child, whose end the gateway sends the parent again later (the heal). The parent's executor
+  says when it stops waiting on a round (its children's results were delivered, or its
+  deadline reserve delivered without some), and from then a child of that round that completes
+  posts its answer, since the parent would drop it. A refused request minted no child, so its
+  wait closes without saying so. A result already on its way to the parent
+  when the wait closes is still dropped: a narrow window the gateway can't see. Only the
+  child's result is left to the parent; a turn answer the child posts before its result still
+  posts. While a profile task waits on its children, its waiting note isn't posted: the child's status
+  line, "(delegated to <profile>)", shows the wait (#7904).
 - Stop on a conversation cancels its task tree through the supervisor path: the dispatcher
   tells warm workers to abandon the task (and resets them) or deletes the Job. It learns of the
   stop from a stop record the gateway writes beside each profile task's cancel

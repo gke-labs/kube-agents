@@ -30,6 +30,8 @@
 # reference) or change a built-in's spec (spec.suspend excepted).
 # And templates/operator-rbac-admission-policy.yaml: the operator's own RBAC writes
 # are held to the names and labels it renders, bindings to its own roles.
+# And templates/teambinding-admission-policy.yaml: only a principal that
+# teamBindingPrincipals names may create or change a TeamBinding.
 #
 # What the policies do and do not enforce is in the header of
 # templates/agent-rbac-admission-policy.yaml. Read it before relying on them:
@@ -37,6 +39,19 @@
 # nothing the operator creates.
 admissionPolicy:
   enabled: true
+  # The user names that may create or change a TeamBinding, as the API server
+  # sees them (`kubectl auth whoami` prints yours): on GKE the email of a
+  # Google account or of a Google service account, or
+  # system:serviceaccount:<namespace>:<name> for a ServiceAccount. A name must
+  # match exactly, letter case included. The list is empty by default, and an
+  # empty list refuses each create and each change of a TeamBinding. The chart
+  # adds no name itself: the principal that applies the chart and the operator
+  # are refused unless the list names them. An identity that can act as a
+  # named principal (the impersonate verb, a token of a named ServiceAccount)
+  # writes under that name. A delete is not held, but a delete with foreground
+  # or orphan propagation finishes only when a named principal removes the
+  # finalizer. templates/teambinding-admission-policy.yaml has the details.
+  teamBindingPrincipals: []
 
 # Preflight ResourceQuota validation at chart render time (#749).
 # When enabled and running against a live cluster (`helm install` or `helm upgrade`),
@@ -1876,18 +1891,29 @@ platformAgent:
     enabled: true
     # Needs kubectl AND a shell: the `|| true` that keeps a wait timeout from
     # failing the hook (and with it the whole uninstall) needs `sh -c`, which
-    # rules out the distroless registry.k8s.io/kubectl. One pin serves the whole
-    # kubeVersion range rather than tracking the server, because the hook only
+    # rules out the distroless registry.k8s.io/kubectl and the operator image.
+    #
+    # Both keys empty, the default, runs the hook on the a2a-worker image the
+    # operator resolves for session pods, which has kubectl and a shell. In the
+    # common case that is the operator image with the trailing name swapped:
+    # under global.imageRegistry, or beside operator.image.repository, at
+    # operator.image.tag, else Chart.appVersion. A2A_WORKER_IMAGE,
+    # OPERATOR_IMAGE or PLATFORM_AGENT_IMAGE in operator.extraEnv change it as
+    # they change the operator's answer (docs/helpers.md,
+    # kube-agents.cleanupHookImage, has the order). The hook's kubectl is then
+    # the one the release ships, and a mirrored install already holds the image.
+    # One kubectl serves the whole kubeVersion range, because the hook only
     # deletes a CRD-backed object and waits on it — never the built-in API
     # surface kubectl's +/-1 skew policy governs.
     #
-    # Third-party, so it follows global.thirdPartyImageRegistry: an uninstall
-    # on an air-gapped cluster otherwise fails to pull the very hook that keeps
-    # the namespace from hanging in Terminating. The pin is mirrored from
-    # images.json like every other third-party image.
+    # Set repository and tag, both, to run the hook on another image with
+    # kubectl and /bin/sh. It is then a third-party image: it follows
+    # global.thirdPartyImageRegistry, not global.imageRegistry, and a mirrored
+    # install has to copy it to <prefix>/<trailing name>:<tag> itself. One key
+    # without the other fails the render.
     image:
-      repository: docker.io/alpine/k8s
-      tag: "1.36.7"
+      repository: ""
+      tag: ""
     # How long to wait for AgentProfile finalizers to clear before deleting
     # the PlatformAgent CR.
     agentProfileTimeout: 30s
@@ -2221,7 +2247,7 @@ platformAgent:
     # repositories:
     #   - forge: github
     #     repository: infra       # URL, scp remote, namespace/path, or bare name
-    #     role: gitops            # gitops (at most one), managed, or context
+    #     role: gitops            # gitops (at most one), managed, context or project
     #     baseBranch: release     # optional; see below
     #   - forge: github
     #     repository: my-org/app
@@ -2238,6 +2264,8 @@ platformAgent:
     #   managed  Any number. Read-write, with the same access as the gitops
     #            repository.
     #   context  Any number. Read-only: the agent never writes to it.
+    #   project  Any number. Project records, read only by the profile
+    #            spec.projectPlanner names; never written.
     # With more than one writable repository (gitops or managed), a pull
     # request that a person asks for outside the fleet audit has no default
     # repository: the agent uses the one that the request or the resource
@@ -2249,7 +2277,7 @@ platformAgent:
     # out. Unset means the repository's own default branch. Write the branch
     # name, or refs/heads/ and the name: a value starting with heads/, or
     # with refs/heads/ followed by refs/heads/ or heads/, is refused, since
-    # the broker would read it as another branch. A context
+    # the broker would read it as another branch. A context or project
     # repository may not set it: it is never written, and its branch pin is
     # the ref in the gitops-state ConfigMap. The `github` alias below has no
     # place for it, so a values file that sets one renders the lists. Needs
@@ -2738,6 +2766,48 @@ profiles:
       limits:
         cpu: 500m
         memory: 512Mi
+  # The helpers-cluster profile (#5622): the cluster-target sibling of
+  # helpers, for helper scripts that read one target cluster: meant for a
+  # helper that reads every cluster in scope, as one task per cluster, each
+  # confined to the cluster it names (project, cluster and location, all
+  # required). Nothing sends it those tasks yet.
+  # Its tier is read and it is always scriptsOnly, neither a value: the
+  # gateway refuses a prompt task on it, and no chat session sees it as a
+  # delegate target. It can't run anything yet: it ships with an empty
+  # allowlist. At read the dispatcher runs only a script child, in Job mode,
+  # on a cluster target (#8282), and nothing sends this profile one yet.
+  # Tool images mounted on this profile alone (leeway, #5622) assume every
+  # task here is a helper script run; revisit that before it takes any other
+  # task. Off until the first helper runs on it.
+  helpersCluster:
+    enabled: false
+    description: >-
+      Deterministic helper-script runner for one target cluster: each task runs
+      one script from the profile's allowlist against the cluster it names, with
+      no model turn.
+    persona:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/persona-helpers-cluster
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+    harness:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+      model: model-default
+      maxTurns: 1
+    # One cluster's read is short; the helper that fans out bounds its own run.
+    lifecycle:
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 600
+    # Tasks for different clusters run side by side.
+    concurrency: 4
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
   # Profiles of your own, one AgentProfile per entry. name is the profile's
   # name, its address on the bus. An entry sets what the cluster profile above
   # lets you set, plus parameters; only name, description and persona.image
@@ -2748,8 +2818,8 @@ profiles:
   # the design has the worker refuse a task when the profile's list and the
   # persona's differ, and nothing checks a custom profile's list for you.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
-  # tse, cluster, fleet-audit, helpers, platform or session. Off unless
-  # platformAgent.enabled, like the built-ins.
+  # tse, cluster, fleet-audit, helpers, helpers-cluster, platform or session.
+  # Off unless platformAgent.enabled, like the built-ins.
   #
   #   custom:
   #     - name: finops

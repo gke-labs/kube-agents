@@ -1000,6 +1000,10 @@ KUBECTL_RAW_COLLECTIONS: frozenset[str] = frozenset(
         "/apis/metrics.k8s.io/v1beta1/pods",
         "/apis/networking.k8s.io/v1/ingresses",
         "/apis/networking.k8s.io/v1/networkpolicies",
+        # Istio's ServiceEntries, for fleet-audit §2.19: `v1` from Istio 1.22,
+        # `v1beta1` before it. No other Istio kind is admitted.
+        "/apis/networking.istio.io/v1/serviceentries",
+        "/apis/networking.istio.io/v1beta1/serviceentries",
         "/apis/policy/v1/poddisruptionbudgets",
         "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
         "/apis/rbac.authorization.k8s.io/v1/clusterroles",
