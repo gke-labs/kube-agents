@@ -95,8 +95,9 @@ UPLOAD_METHOD = "POST"
 UPLOAD_BOUNDARY = "kube-agents-minter-budget"
 UPLOAD_CONTENT_TYPE = "multipart/related; boundary=%s" % UPLOAD_BOUNDARY
 # One part of the multipart body (the object's metadata, then the document)
-# and the line that closes it.
-UPLOAD_PART = "--" + UPLOAD_BOUNDARY + "\r\nContent-Type: %s; charset=UTF-8\r\n\r\n%s\r\n"
+# and the line that closes it. The document part's Content-Type must equal the
+# metadata's contentType, or Cloud Storage refuses the upload with a 400.
+UPLOAD_PART = "--" + UPLOAD_BOUNDARY + "\r\nContent-Type: %s\r\n\r\n%s\r\n"
 UPLOAD_END = "--" + UPLOAD_BOUNDARY + "--\r\n"
 DOCUMENT_CONTENT_TYPE = "application/json"
 # The object's metadata fields, as objects.insert names them.

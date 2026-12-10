@@ -184,6 +184,10 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual("Bearer " + _GCLOUD_TOKEN, headers["Authorization"])
         metadata, document = _parts(headers, body)
         self.assertEqual({"name": "evals/minter-budget.json", "cacheControl": "no-cache", "contentType": "application/json"}, metadata)
+        # Cloud Storage answers 400 when a part's Content-Type differs from
+        # the metadata's contentType, a charset parameter included.
+        message = email.message_from_bytes(b"Content-Type: " + headers["Content-Type"].encode() + b"\r\n\r\n" + body)
+        self.assertEqual([metadata["contentType"]] * 2, [part["Content-Type"] for part in message.get_payload()])
         self.assertEqual(self.published[0], document)
 
     def test_a_refused_upload_is_no_reading_and_says_why_without_the_token(self):
