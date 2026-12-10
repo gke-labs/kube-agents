@@ -7597,6 +7597,50 @@ func credentialProxyNetworkPolicyWithOperatorPeer(agent *agentv1alpha1.PlatformA
 	return np
 }
 
+// agentAPIPort is the agent-api-auth listener the agent's Service targets
+// (proxy-api): the door in front of the harness's API, which itself binds
+// loopback only and so takes no pod-network traffic.
+const agentAPIPort = 8643
+
+// webConsolePodName is the app.kubernetes.io/name label the chart's web
+// console pods carry (charts/kube-agents/templates/web-console.yaml): the one
+// pod in the namespace that calls the agent API on the pod network.
+const webConsolePodName = "web-console"
+
+// agentAPIIngressRule admits the agent API door, port agentAPIPort, from the
+// pods that call it on the pod network and from no other (#4235): the web
+// console's, and the pods each spec.networkPolicy.agentAPIClients entry
+// names, in the agent's namespace. Every other caller reaches the door over
+// loopback, kubectl port-forward or kubectl exec, which the policy never
+// sees, and the kubelet's probe of it is node-to-pod traffic, which a
+// NetworkPolicy does not refuse. A peer only lets a connection through: the
+// door still checks the agent API key.
+func agentAPIIngressRule(agent *agentv1alpha1.PlatformAgent) networkingv1.NetworkPolicyIngressRule {
+	tcp := corev1.ProtocolTCP
+	peers := []networkingv1.NetworkPolicyPeer{{
+		PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": webConsolePodName}},
+	}}
+	if np := agent.Spec.NetworkPolicy; np != nil {
+		for _, c := range np.AgentAPIClients {
+			if len(c.PodLabels) == 0 {
+				continue
+			}
+			labels := make(map[string]string, len(c.PodLabels))
+			for k, v := range c.PodLabels {
+				labels[k] = v
+			}
+			peers = append(peers, networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{MatchLabels: labels}})
+		}
+	}
+	return networkingv1.NetworkPolicyIngressRule{
+		From: peers,
+		Ports: []networkingv1.NetworkPolicyPort{{
+			Protocol: &tcp,
+			Port:     ptr.To(intstr.FromInt32(agentAPIPort)),
+		}},
+	}
+}
+
 func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, profile netpolProfile, fqdnEnabled bool, otlpEndpoint string, otlpDisabled bool) *networkingv1.NetworkPolicy {
 	udp := corev1.ProtocolUDP
 	tcp := corev1.ProtocolTCP
@@ -7611,37 +7655,7 @@ func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, p
 		apiPeers = formatCIDRPeers([]string{"10.96.0.1"}, true)
 	}
 
-	ingressRules := []networkingv1.NetworkPolicyIngressRule{
-		{
-			From: []networkingv1.NetworkPolicyPeer{
-				{
-					PodSelector: &metav1.LabelSelector{},
-				},
-			},
-			Ports: []networkingv1.NetworkPolicyPort{
-				{
-					Protocol: &tcp,
-					Port:     ptr.To(intstr.FromInt32(8642)),
-				},
-				{
-					Protocol: &tcp,
-					Port:     ptr.To(intstr.FromInt32(8643)),
-				},
-			},
-		},
-	}
-
-	if isDashboardEnabled(agent) {
-		// Kept in step with the Service port rather than because pod-network
-		// traffic reaches the dashboard — it does not, the listener is loopback
-		// (see dashboardPort). Removing the rule would make the policy the reason
-		// a future non-loopback bind fails, which is not the failure to leave
-		// behind.
-		ingressRules[0].Ports = append(ingressRules[0].Ports, networkingv1.NetworkPolicyPort{
-			Protocol: &tcp,
-			Port:     ptr.To(intstr.FromInt32(dashboardPort)),
-		})
-	}
+	ingressRules := []networkingv1.NetworkPolicyIngressRule{agentAPIIngressRule(agent)}
 
 	// The audit-report store listener on agent-api-auth: the broker's pods
 	// alone, to its port (auditReportStoreIngressRule). Here rather than in a
@@ -7689,6 +7703,21 @@ func buildNetworkPolicy(agent *agentv1alpha1.PlatformAgent, apiCIDRs []string, p
 	})
 	if rule, ok := operatorMetricsIngressRule(profile.OperatorNamespace, chatMetricsPort); ok {
 		ingressRules = append(ingressRules, rule)
+	}
+
+	if isDashboardEnabled(agent) {
+		// Kept in step with the Service port rather than because pod-network
+		// traffic reaches the dashboard — it does not, the listener is loopback
+		// (see dashboardPort). Removing the rule would make the policy the reason
+		// a future non-loopback bind fails, which is not the failure to leave
+		// behind. Last, so the rules before it keep their places.
+		ingressRules = append(ingressRules, networkingv1.NetworkPolicyIngressRule{
+			From: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
+			Ports: []networkingv1.NetworkPolicyPort{{
+				Protocol: &tcp,
+				Port:     ptr.To(intstr.FromInt32(dashboardPort)),
+			}},
+		})
 	}
 
 	dnsPeers := clusterDNSPeers(dnsIPs)

@@ -1276,6 +1276,70 @@ class C1IsolationIsStructural(unittest.TestCase):
                     "a rule reaching the store's port admits a peer other than the broker's pods",
                 )
 
+    # The agent API door (#4235): agent-api-auth's listener, the port the
+    # agent's Service targets.
+    _AGENT_API_PORT = 8643
+    _AGENT_API_PORT_NAME = "proxy-api"
+
+    def test_C1_only_the_web_console_reaches_the_agent_api_door_by_default(self) -> None:
+        """The agent API port on the gateway pod admits the web console's pods alone.
+
+        The door checks one shared key and proxies every route of the agent
+        API, so on the pod network only the callers that need it should reach
+        it. The web console is the one in-namespace caller the project ships;
+        bench and install scripts come through port-forwards and execs, which
+        no NetworkPolicy governs. A CR names any other client in
+        spec.networkPolicy.agentAPIClients, and no golden does, so on every
+        golden each rule that reaches the port, in every policy isolating the
+        gateway pod for ingress, admits exactly the web console's selector.
+        NetworkPolicies are additive, so one wider rule anywhere is the door
+        open to every pod beside it.
+        """
+        for fixture, documents in h.golden_documents().items():
+            with self.subTest(fixture=fixture):
+                self._assert_only_the_web_console_reaches_the_door(documents)
+
+    def _assert_only_the_web_console_reaches_the_door(self, documents: tuple[dict, ...]) -> None:
+        port, port_name = self._AGENT_API_PORT, self._AGENT_API_PORT_NAME
+        gateways = [
+            d for d in h.objects_of_kind(documents, "Deployment")
+            if any(c["name"] == "agent-api-auth" for c in h.containers_of(d))
+        ]
+        self.assertEqual(len(gateways), 1, "the golden does not render one pod carrying agent-api-auth")
+        gateway = gateways[0]
+        pod_labels = gateway["spec"]["template"]["metadata"]["labels"]
+        declared = {
+            c["name"]
+            for c in h.containers_of(gateway)
+            for p in c.get("ports") or []
+            if p.get("containerPort") == port
+        }
+        self.assertEqual(declared, {"agent-api-auth"}, "the agent API port is not agent-api-auth's alone")
+
+        def selects_gateway(policy: dict) -> bool:
+            chosen = policy["spec"].get("podSelector") or {}
+            self.assertFalse(
+                chosen.get("matchExpressions"),
+                f"{policy['metadata']['name']} uses matchExpressions, which this check does not evaluate",
+            )
+            labels = chosen.get("matchLabels") or {}
+            return labels == {k: pod_labels.get(k) for k in labels}
+
+        reaching = [
+            (policy["metadata"]["name"], rule.get("from"))
+            for policy in h.objects_of_kind(documents, "NetworkPolicy")
+            if selects_gateway(policy) and "Ingress" in (policy["spec"].get("policyTypes") or [])
+            for rule in policy["spec"].get("ingress") or []
+            if self._rule_reaches(rule, port, port_name)
+        ]
+        self.assertTrue(reaching, "no rule admits anyone to the agent API, so the web console cannot reach it")
+        for name, peers in reaching:
+            with self.subTest(policy=name):
+                self.assertEqual(
+                    peers, [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "web-console"}}}],
+                    "a rule reaching the agent API port admits a peer other than the web console's pods",
+                )
+
     def test_C1_the_report_store_listener_reads_only_reserved_env(self) -> None:
         """Every environment variable the store listener reads is one a CR cannot set.
 

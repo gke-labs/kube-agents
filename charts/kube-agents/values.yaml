@@ -2134,6 +2134,9 @@ platformAgent:
   #     additionalEgress:
   #       - to: [{ cidr: "10.200.0.0/16" }]
   #         ports: [{ protocol: TCP, port: 5432 }]
+  #     agentAPIClients:           # in-namespace pods, besides the web console,
+  #       - podLabels:             # admitted to the agent API on 8643; the API
+  #           app: my-client       # key is still required
   #
   # Reference: docs/site/src/content/docs/operator/platformagent-crd.md
   networkPolicy: {}
