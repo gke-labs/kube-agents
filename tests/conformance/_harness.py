@@ -938,7 +938,15 @@ SOURCES: dict[str, Source] = {
     # test can hold them equal.
     "a2a_worker_adapter_mcp": Source(
         "a2a/worker-adapter/mcp.go",
-        ("func delegateToolSchema(", 'required := []string{"addressee", "text"}'),
+        ("func delegateToolSchema(", 'required := []string{"addressee"}', "req, read, err := expandDelegateCall(p.Arguments, delegateTaskDir())"),
+    ),
+    # A delegate call's text_file (#9058): the one file the delegate tool
+    # reads, so a call can name a collector's task file and not some other
+    # file the pod can read. A4: it adds nothing the model could not have
+    # put in the call itself.
+    "a2a_worker_adapter_delegatetaskfile": Source(
+        "a2a/worker-adapter/delegatetaskfile.go",
+        ("func readDelegateTaskFile(", "func expandDelegateCall(", "var delegateTaskFileName = regexp.MustCompile("),
     ),
     # The gateway's side of the delegate artifact: the switch that routes it
     # off the ordinary chat-rendering path, and the gateway's own copy of the

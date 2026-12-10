@@ -115,7 +115,9 @@ const (
 // fleet-audit profile, beside the Hermes job. The collector keeps state (a ledger and guards) in the
 // report store, which only the parent reaches, and its review reads more of a cluster than a
 // child's result may carry, so the review runs in the child over the parent's slice of the state:
-// the parent prints each cluster's slice (`--slices`), each child reviews its cluster over its
+// the parent prints each cluster's slice (`--slices`), or, on a worker whose delegate tool takes
+// text_file, writes each cluster's task carrying it to a file the tool sends (#8843, #9058), and
+// the collector's NEXT STEP line names the form; each child reviews its cluster over its
 // slice and prints a sealed record (`--cluster-review`), and the parent runs again over the whole
 // state with every read answered from the records (`--merge-reviews`), reading no cluster. A
 // record that is missing, changed, misnamed or made over another slice leaves its cluster held,
@@ -128,8 +130,9 @@ const (
 	upgradeRetroCanaryPrompt   = "Run the upgrade-retrospective fleet audit (audit id upgrade-retrospective) on every cluster the delegate tool lists as in scope.\n\n" +
 		"Run the skill's `start` and then the slices command below before you open a skill reference or read any file, since neither needs anything they hold, and delegate as soon as the slices print: the findings-document reference is for after the merge. " +
 		"First run `python3 " + upgradeRetroCollector + " --full --scope-projects <every in-scope cluster's project, comma-separated> --slices <project>/<location>/<cluster> ...`, naming every in-scope cluster. " +
-		"It prints one line per cluster: the cluster, a space, and that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE; then a last line starting NEXT STEP:, which is your next step.\n\n" +
-		"Each cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
+		"It prints one line per cluster: the cluster, a space, and either the path of a file holding that cluster's whole task or that cluster's slice line, starting UPGRADE_RETROSPECTIVE_SLICE; " +
+		"then a last line starting NEXT STEP:, which is your next step: it says how to send each task.\n\n" +
+		"For a slice line, the cluster task's text: run `python3 " + upgradeRetroCollector + " --scope-projects <project> --cluster-review <project>/<location>/<cluster> --slice-file - <<'SLICE'`, " +
 		"then that cluster's slice line exactly as printed, then a line `SLICE`; and return the line it prints, starting UPGRADE_RETROSPECTIVE_REVIEW, exactly as printed: unchanged, whole, on one line.\n\n" +
 		"When every result is in, each child's report has a line `Saved verbatim to <path>`, the file its result was saved to. Never copy a child's quoted text into a file yourself. " +
 		"Run `python3 " + upgradeRetroCollector + " --full --scope-projects <the same projects> --merge-reviews <project>/<location>/<cluster>=<that child's saved path> ... --manifest-file <path>`, one pair for each cluster you delegated. " +

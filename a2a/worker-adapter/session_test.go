@@ -376,7 +376,9 @@ func TestTheDelegateToolIsDecidedPerTaskInAReusedPod(t *testing.T) {
 	sock := delegateSock(t)
 	// A reused pod's turn listens on a path of its own, which it is told in
 	// A2A_DELEGATE_SOCKET; a turn with the tool off is told nothing.
-	check := `if [ -n "$A2A_DELEGATE_SOCKET" ] && [ -S "$A2A_DELEGATE_SOCKET" ]; then echo listening > "$dir/sock.$n"; else echo absent > "$dir/sock.$n"; fi`
+	// The task directory is named with the tool (withDelegateTaskDirEnv),
+	// so a collector on a wake writes no task file the turn can't send.
+	check := `if [ -n "$A2A_DELEGATE_SOCKET" ] && [ -S "$A2A_DELEGATE_SOCKET" ]; then echo listening > "$dir/sock.$n"; else echo absent > "$dir/sock.$n"; fi; echo "${A2A_DELEGATE_TASK_DIR:-unnamed}" > "$dir/taskdir.$n"`
 	with := recordingStub(t, dir, "echo WITH > \"$dir/tool.$n\"\n"+check)
 	without := recordingStub(t, dir, "echo WITHOUT > \"$dir/tool.$n\"\n"+check)
 
@@ -401,6 +403,10 @@ func TestTheDelegateToolIsDecidedPerTaskInAReusedPod(t *testing.T) {
 		}
 		if got := strings.TrimSpace(readRun(t, dir, "sock", n)); got != want[1] {
 			t.Errorf("run %d saw the delegate socket %s, want %s", n, got, want[1])
+		}
+		wantDir := map[string]string{"WITH": DefaultDelegateTaskDir, "WITHOUT": "unnamed"}[want[0]]
+		if got := strings.TrimSpace(readRun(t, dir, "taskdir", n)); got != wantDir {
+			t.Errorf("run %d was told the task directory %s, want %s", n, got, wantDir)
 		}
 	}
 	cancel()

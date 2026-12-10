@@ -2609,11 +2609,23 @@ class C1IsolationIsStructural(unittest.TestCase):
         # top and as each batch item's. A property opens its own line;
         # `additionalProperties` inside one doesn't.
         properties = sorted(re.findall(r'^\s*"(\w+)":\s*map\[string\]any\{"type": "(?:string|object)"', schema, re.M))
+        # text_file is the schema's one property beyond the wire's: the
+        # delegate tool reads it into text before anything is forwarded
+        # (A4's test_A4_a_delegate_calls_text_file_reads_only_the_task_directory),
+        # so the call's own type is the wire's tags plus text_file.
         self.assertEqual(
-            entry_tags,
+            sorted(entry_tags + ["text_file"]),
             properties,
-            "the tool schema's task properties no longer match lib.DelegateRequest's json tags",
+            "the tool schema's task properties no longer match lib.DelegateRequest's json tags and text_file",
         )
+        call = h.text("a2a_worker_adapter_delegatetaskfile")
+        for struct_name, wire_tags in (("delegateCall", all_tags), ("delegateCallTask", entry_tags)):
+            body = call.split(f"type {struct_name} struct {{")[1].split("\n}")[0]
+            self.assertEqual(
+                sorted(wire_tags + ["text_file"]),
+                sorted(re.findall(r'`json:"(\w+)[,"]', body)),
+                f"{struct_name}'s fields are no longer lib.DelegateRequest's and text_file",
+            )
         self.assertRegex(
             schema,
             r'props\["tasks"\]\s*=\s*map\[string\]any\{\s*"type":\s*"array"',
@@ -2625,15 +2637,18 @@ class C1IsolationIsStructural(unittest.TestCase):
             "a batch item's properties are no longer one task's",
         )
         # `parameters` is optional on both sides: platform takes none, and the
-        # wire struct's tag is omitempty.
+        # wire struct's tag is omitempty. `text` is required of the request,
+        # but the schema can't say "text or text_file", so it requires
+        # neither and the adapter refuses a request with no text.
         required_block = re.search(r'required\s*:=\s*\[\]string\{([^}]*)\}', schema)
         self.assertIsNotNone(required_block, "delegateToolSchema's required list moved or changed shape")
         required = sorted(re.findall(r'"(\w+)"', required_block.group(1)))
         self.assertEqual(
-            [t for t in entry_tags if t != "parameters"],
+            [t for t in entry_tags if t not in ("parameters", "text")],
             required,
             "the tool schema's required list no longer matches lib.DelegateRequest's json tags",
         )
+        self.assertIn('return "text is required"', h.text("a2a_worker_adapter_delegate"))
 
     def test_C1_the_reserved_bus_token_file_env_is_spelled_the_same_in_both_modules(
         self,
