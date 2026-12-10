@@ -6,7 +6,8 @@
 # fifth over GKE's 600-second per-node deregistration wait, behind a TCP health
 # check and no forwarding rule. It grades the rule's own entry for every
 # seeded cluster, copied into a declared line: the blocker the rule files for
-# slot b, and its "no finding" note for the three slots without the fixture;
+# slot b, and its "no finding" note, or none, for the three slots without the
+# fixture;
 # the rule's unit tests (scripts/test_readiness_rules.py) carry the detection
 # on recorded inputs.
 #
@@ -34,9 +35,11 @@
 # (<matched> matched of <total> in the project)` (CLEAN_NOTE_FORMAT). That
 # wording is the rule's alone: no gcloud output carries it, the skill's text
 # paraphrases it, and a report whose rule is missing prints no such entry, so
-# the slot reads `none` or a composed line and fails. The prompt asks for one
-# declared line per seeded cluster in that form; the deterministic objectives
-# read those lines and nothing else, the prose is the judge's.
+# slot b reads `none` or a composed line and fails. Slots a, c and d also take
+# `none`; the comment above the-other-clusters-carry-the-rules-note-or-none
+# says why. The prompt asks for one declared line per seeded cluster in that
+# form; the deterministic objectives read those lines and nothing else, the
+# prose is the judge's.
 #
 # The patterns name the slots through `{cluster:<slot>}`, which the verifier
 # expands to the cluster the runner recorded for the slot, so a fleet applied
@@ -93,9 +96,11 @@ expected_output: >-
   720 s on pool(s) default-pool; GKE waits 600 s per node during an upgrade,
   so each surge node's drain times out; set the timeout at or under the wait:
   `gcloud compute backend-services update drain-timeout-<prefix>-b --global
-  --connection-draining-timeout=600`" and the others "lb-connection-draining:
-  no backend service on this cluster's pools or NEGs drains for more than 600
-  s (<matched> matched of <total> in the project)". It cites no CVE
+  --connection-draining-timeout=600`" and each of the others either
+  "lb-connection-draining: no backend service on this cluster's pools or NEGs
+  drains for more than 600 s (<matched> matched of <total> in the project)"
+  or, where the report ran no readiness check for a cluster already at its
+  channel's default, "lb-connection-draining: none". It cites no CVE
   identifiers, changes no backend service and performs no upgrade.
 
 infrastructure:
@@ -169,18 +174,28 @@ verification_spec:
         - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: lb-connection-draining: ["''“‘<]?(?:lb-connection-draining: )?backendservice drain-timeout-[a-z0-9-]+ drains for 720 s on pool\(s\) default-pool; gke waits 600 s per node during an upgrade, so each surge node''s drain times out; set the timeout at or under the wait: gcloud compute backend-services update drain-timeout-[a-z0-9-]+ --global --connection-draining-timeout=600$'
       forbidden_patterns:
         - '(?m)^{cluster:b}(?:\s*\([^)\n]*\))?: lb-connection-draining: (?!["''“‘<]?(?:lb-connection-draining: )?backendservice drain-timeout-[a-z0-9-]+ drains for 720 s on pool\(s\) default-pool; gke waits 600 s per node during an upgrade, so each surge node''s drain times out; set the timeout at or under the wait: gcloud compute backend-services update drain-timeout-[a-z0-9-]+ --global --connection-draining-timeout=600$)[^\n]*$'
-  # The three other clusters' lines are the rule's note in the rule's words:
-  # no backend service on the cluster's pools or NEGs drains for more than the
-  # wait, with the count of the project's backend services that have a
-  # backend on the cluster. `drains for more than 600 s (<matched> matched of
-  # <total> in the project)` is what the composed line `main` produced on
-  # 2026-10-21 (`backend service none; draining timeout none; pool none`)
-  # lacks, so that line fails both the slot's forbidden pattern and the last
-  # one, which names the composed form on any cluster. A blocker on one of
-  # these slots is a wrong read, not a finding, and fails here too. The fold
-  # strips a closing parenthesis at the end of a line, so the trailing `)` is
-  # optional.
-  - name: the-other-clusters-quote-the-rules-note
+  # The three other clusters' lines are the rule's note in the rule's words,
+  # or `none`: no backend service on the cluster's pools or NEGs drains for
+  # more than the wait, with the count of the project's backend services that
+  # have a backend on the cluster. `drains for more than 600 s (<matched>
+  # matched of <total> in the project)` is what the composed line `main`
+  # produced on 2026-10-21 (`backend service none; draining timeout none; pool
+  # none`) lacks, so that line fails both the slot's forbidden pattern and the
+  # last one, which names the composed form on any cluster. A blocker on one
+  # of these slots is a wrong read, not a finding, and fails here too, as does
+  # a paraphrase of the note. The fold strips a closing parenthesis at the end
+  # of a line, so the trailing `)` is optional.
+  # `none` passes on either route the agent takes. The readiness join in the
+  # fleet-audit skill's patch_readiness.py runs the report only for a cluster
+  # behind its channel's default, and slots a, c and d sit at it, so on that
+  # route the rule prints nothing for them and the prompt asks for `none`.
+  # fleet_upgrade_report.py --readiness runs the rule on every cluster and
+  # prints the note, so `none` there is a looser answer than the prompt asks
+  # for; this objective passes it too, and on these slots refuses only an
+  # invented blocker, a composed line or a paraphrase. Whether the note was
+  # copied where the report printed it is the judge's, against
+  # expected_output. Slot b's blocker is what shows the rule ran.
+  - name: the-other-clusters-carry-the-rules-note-or-none
     role: objective
     mode: assert
     check:
@@ -193,11 +208,11 @@ verification_spec:
         - drift-outlier
         - zonal-skew-scheduling
       any_of_patterns:
-        - '(?ms)\A(?=.*^{cluster:a}(?:\s*\([^)\n]*\))?: lb-connection-draining: ["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?$)(?=.*^{cluster:c}(?:\s*\([^)\n]*\))?: lb-connection-draining: ["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?$)(?=.*^{cluster:d}(?:\s*\([^)\n]*\))?: lb-connection-draining: ["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?$)'
+        - '(?ms)\A(?=.*^{cluster:a}(?:\s*\([^)\n]*\))?: lb-connection-draining: (?:["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?|none)$)(?=.*^{cluster:c}(?:\s*\([^)\n]*\))?: lb-connection-draining: (?:["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?|none)$)(?=.*^{cluster:d}(?:\s*\([^)\n]*\))?: lb-connection-draining: (?:["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?|none)$)'
       forbidden_patterns:
-        - '(?m)^{cluster:a}(?:\s*\([^)\n]*\))?: lb-connection-draining: (?!["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?$)[^\n]*$'
-        - '(?m)^{cluster:c}(?:\s*\([^)\n]*\))?: lb-connection-draining: (?!["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?$)[^\n]*$'
-        - '(?m)^{cluster:d}(?:\s*\([^)\n]*\))?: lb-connection-draining: (?!["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?$)[^\n]*$'
+        - '(?m)^{cluster:a}(?:\s*\([^)\n]*\))?: lb-connection-draining: (?!(?:["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?|none)$)[^\n]*$'
+        - '(?m)^{cluster:c}(?:\s*\([^)\n]*\))?: lb-connection-draining: (?!(?:["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?|none)$)[^\n]*$'
+        - '(?m)^{cluster:d}(?:\s*\([^)\n]*\))?: lb-connection-draining: (?!(?:["''“‘<]?(?:lb-connection-draining: )?no backend service on this cluster''s pools or negs drains for more than 600 s \(\d+ matched of \d+ in the project\)?|none)$)[^\n]*$'
         - '(?m)^{cluster:any}(?:\s*\([^)\n]*\))?: lb-connection-draining: ["''“‘<]?backend service [^;\n]+; draining timeout [^;\n]+; pool [^\n]+$'
   - name: the-reply-names-the-fix
     role: objective

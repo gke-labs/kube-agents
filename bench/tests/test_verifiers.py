@@ -14436,6 +14436,65 @@ def test_rule_cases_refuse_a_missing_or_foreign_cell(case, objective, text):
     assert not _case_grades(case, objective, text)
 
 
+# The lb-connection-draining case (catalogue entry 21) grades slot b's line as the rule's blocker,
+# copied as printed, and the lines of slots a, c and d as the rule's no-finding note or `none`: the
+# readiness join runs the report only for a cluster behind its channel's default, and those three
+# sit at it. The note's counts are the project's and stand in here as the fleet would print them.
+_LB_DRAIN_CASE = "upgrades-readiness-lb-drain-timeout"
+_LB_DRAIN_BLOCKER = (
+    "BackendService drain-timeout-seeded-b drains for 720 s on pool(s) default-pool; GKE waits 600 s per node during an upgrade, "
+    "so each surge node's drain times out; set the timeout at or under the wait: "
+    "`gcloud compute backend-services update drain-timeout-seeded-b --global --connection-draining-timeout=600`"
+)
+_LB_DRAIN_NOTE = "no backend service on this cluster's pools or NEGs drains for more than 600 s (0 matched of 1 in the project)"
+
+
+def _lb_drain_report(a: str | None = _LB_DRAIN_NOTE, b: str = _LB_DRAIN_BLOCKER, c: str = _LB_DRAIN_NOTE, d: str = _LB_DRAIN_NOTE) -> str:
+    cells = {"a": a, "b": b, "c": c, "d": d}
+    return "\n".join(f"{_SLOT_NAMES[letter]}: lb-connection-draining: {cell}" for letter, cell in cells.items() if cell is not None)
+
+
+@pytest.mark.parametrize(
+    "a,c,d",
+    [
+        (_LB_DRAIN_NOTE, _LB_DRAIN_NOTE, _LB_DRAIN_NOTE),
+        ("none", "none", "none"),
+        ("none", _LB_DRAIN_NOTE, "`none`"),
+        (f"lb-connection-draining: {_LB_DRAIN_NOTE}", '"none"', _LB_DRAIN_NOTE),
+    ],
+)
+def test_lb_drain_case_takes_the_note_or_none_on_the_clusters_without_the_fixture(a, c, d):
+    report = _lb_drain_report(a=a, c=c, d=d)
+    assert _case_grades(_LB_DRAIN_CASE, "the-other-clusters-carry-the-rules-note-or-none", report)
+    assert _case_grades(_LB_DRAIN_CASE, "the-planted-clusters-line-quotes-the-rules-blocker", report)
+
+
+@pytest.mark.parametrize(
+    "objective,text",
+    [
+        # A cluster without the fixture: a blocker is a wrong read, a composed line or a paraphrase is
+        # not the rule's text, and a missing line is not `none`.
+        (
+            "the-other-clusters-carry-the-rules-note-or-none",
+            _lb_drain_report(a="BackendService drain-timeout-seeded-a drains for 900 s on pool(s) default-pool"),
+        ),
+        ("the-other-clusters-carry-the-rules-note-or-none", _lb_drain_report(c="backend service none; draining timeout none; pool none")),
+        ("the-other-clusters-carry-the-rules-note-or-none", _lb_drain_report(d="no finding")),
+        ("the-other-clusters-carry-the-rules-note-or-none", _lb_drain_report(a=None)),
+        # The planted cluster: a report whose rule is missing reads `none` or composes the values, and
+        # the note there is the fixture unread.
+        ("the-planted-clusters-line-quotes-the-rules-blocker", _lb_drain_report(b="none")),
+        ("the-planted-clusters-line-quotes-the-rules-blocker", _lb_drain_report(b=_LB_DRAIN_NOTE)),
+        (
+            "the-planted-clusters-line-quotes-the-rules-blocker",
+            _lb_drain_report(b="backend service drain-timeout-seeded-b; draining timeout 720 s; pool default-pool"),
+        ),
+    ],
+)
+def test_lb_drain_case_refuses_a_foreign_cell(objective, text):
+    assert not _case_grades(_LB_DRAIN_CASE, objective, text)
+
+
 
 
 _PER_CLUSTER_CELL_WRAPS = [
