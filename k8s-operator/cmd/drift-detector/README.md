@@ -200,6 +200,11 @@ differently at each:
   Only the switch is written on every reconcile. The other seven appear when it is on, so that
   an install that will never run the detector does not carry the harness triple twice under a
   second set of names.
+- The switch is written `false` when `enabled: true` is set but `spec.harness` lacks its
+  `projectId`, `location` or `clusterName`, or gives the project as a number: the detector would
+  exit on every start. The operator then writes a `DriftDetectorNotStarted` Warning Event on the
+  `PlatformAgent` naming the fields to fix (`kubectl describe platformagent <name>`), because the
+  entrypoint's disabled branch is silent for the ordinary off state and cannot tell the two apart.
 - At startup the detector sets the Go runtime's soft memory limit to a quarter of
   `DRIFT_DETECTOR_MEMORY_LIMIT_BYTES`. The event watcher takes half of the same limit, and the API
   authenticator and the audit-report store listener share the remaining quarter. An explicit
@@ -220,9 +225,13 @@ default. `spec.harness.driftDetector.enabled` defaults to `false`, and the chart
 reason is the subscription: it exists only where
 [`terraform/modules/drift-pubsub`](../../../terraform/modules/drift-pubsub/) was applied. The
 subscription is not checked at startup, so a detector started without one does not fail loudly: it
-comes up, retries a pull that will never succeed for the life of the pod, and reports nothing. The
-supervisor never sees an exit and the pod stays Ready, which is why the default has to be off rather
-than merely documented. The subscription has to exist before the field is set, and
+comes up, retries a pull that will never succeed, and reports nothing. After `--first-pull-deadline`
+(ten minutes) without one successful pull it exits with status 69, which the supervisor counts as a
+failed start however long the run was, so the third such exit prints the ALERT. That is a log line,
+not a failing probe: the pod stays Ready, which is why the default has to be off rather than merely
+documented. A pull that succeeds and returns nothing is a success, so a subscription that exists but
+that no sink feeds — a sink not wired, or a filter that matches nothing — is not caught by the
+deadline; only the idle line every interval says so. The subscription has to exist before the field is set, and
 [`terraform/examples/full-install`](../../../terraform/examples/full-install/README.md#drift-audit-log-ingress)
 enforces that ordering rather than leaving it to you: `enable_drift_pubsub = true` instantiates the
 module, `enable_drift_detector = true` writes the field, and a precondition refuses an apply asking
@@ -238,8 +247,15 @@ leaves the detector off rather than looping.
 
 Two flags reach `spec.harness.driftDetector`, `subscription` and `gitopsManagers`, and
 `--log-dropped` reaches the CR a layer out through `spec.deployment.env`; `--own-release` is read
-from the CR's Helm annotations; the rest are fixed by where the process runs. `--in-cluster` and `--profiles-dir` are always on, so a deployed detector
+from the CR's Helm annotations; `--in-cluster` and `--profiles-dir` are always on, so a deployed detector
 joins its own cluster and every Cluster Agent profile, whichever project it names, without being asked.
+`--automation-principals` and `--human-domains` are not set by anything: the entrypoint never passes
+them, and no CR field or environment variable reaches them. A deployed detector therefore runs with
+both empty: every `*.gserviceaccount.com` account is still `automation` and every `system:` principal
+`system` (see [Classification](#classification)), no further automation principal can be named, and
+any principal carrying a domain counts as `human`. Only a detector run by hand sets them. Of the other
+flags, the entrypoint fixes `--daemon-url`, `--token-env` and `--owner`, and the rest stay at their
+defaults.
 
 Inside the agent pod the detector reaches Pub/Sub through the credential proxy (`WATCHER_BROKER_URL`
 and `WATCHER_BROKER_TOKEN_FILE`, set by the operator; the broker relays the four calls on the one
@@ -304,8 +320,8 @@ addressed and one that was and refused.
 | `--project`               | —                                | Required. The project holding the subscription. With `--in-cluster` or `--kubeconfig` it must be the project **ID**, not the project number: a Pub/Sub path accepts either, but the join matches this against each record's `project_id` for the directly reached cluster, so a number matches nothing, and is refused at startup. On `--profiles-dir` alone it names only the subscription and either form works. |
 | `--subscription`          | `platform-agent-drift-audit-sub` | A bare id, or the module's fully qualified `subscription_id` output. Both work.                                                                                                                                                                                                                                                                                                                                    |
 | `--max-messages`          | `100`                            | Most messages per pull, 1 to 1000. The ceiling of a window that halves when the broker refuses a pull's answer as oversize and returns to the ceiling on an empty pull once the refused batch has had time to be redelivered.                                                                                                                                                                                      |
-| `--automation-principals` | empty                            | Comma-separated principals to treat as automation. Applies to every cluster the subscription carries.                                                                                                                                                                                                                                                                                                              |
-| `--human-domains`         | empty                            | Comma-separated domains whose accounts are human. Matched exactly, so subdomains are listed separately. Empty means any principal carrying a domain.                                                                                                                                                                                                                                                               |
+| `--automation-principals` | empty                            | Comma-separated principals to treat as automation. Applies to every cluster the subscription carries. Not passed by the deployed entrypoint, so empty on every install; only a hand run sets it.                                                                                                                                                                                                                   |
+| `--human-domains`         | empty                            | Comma-separated domains whose accounts are human. Matched exactly, so subdomains are listed separately. Empty means any principal carrying a domain. Not passed by the deployed entrypoint, so empty on every install; only a hand run sets it.                                                                                                                                                                    |
 | `--log-dropped`           | `false`                          | A log line per filtered record. On a live cluster that is nearly the whole stream.                                                                                                                                                                                                                                                                                                                                 |
 | `--in-cluster`            | `false`                          | Read live objects with the Pod's own ServiceAccount. Mutually exclusive with `--kubeconfig`.                                                                                                                                                                                                                                                                                                                       |
 | `--kubeconfig`            | empty                            | Read live objects through this kubeconfig. Mutually exclusive with `--in-cluster`; with no `--profiles-dir` either, the join is disabled.                                                                                                                                                                                                                                                                          |
@@ -315,6 +331,7 @@ addressed and one that was and refused.
 | `--gitops-managers`       | empty                            | Comma-separated `managedFields` managers that are the GitOps controller. Matched exactly, and only on writes to the object rather than through a subresource, in a second later than the audited change. Empty means no reconciliation claim is made.                                                                                                                                                              |
 | `--own-release`           | empty                            | The Helm release this install was made by, as `<namespace>/<name>`. Its own writes on the directly reached cluster go to the digest instead of a card ([The install's own release](#the-installs-own-release)). Requires `--in-cluster` or `--kubeconfig`. Empty turns the rule off.                                                                                                                               |
 | `--batch-join-budget`     | `30s`                            | Longest one batch may spend on lookups; 1ns to 5m. Startup warns if it exceeds half the subscription's real ack deadline.                                                                                                                                                                                                                                                                                          |
+| `--first-pull-deadline`   | `10m`                            | Longest the detector runs without one successful pull before it exits with status 69, which the entrypoint counts as a failed start. A pull that returns nothing counts as success. `0` turns it off.                                                                                                                                                                                                              |
 | `--daemon-url`            | empty                            | Core-agent daemon to post the `gitops-drift` inject to, without a trailing slash, query or fragment. Probed at startup and refused if it does not understand the kind. Empty disables the inject: records are still classified, joined and logged, and nothing is escalated.                                                                                                                                       |
 | `--token-env`             | empty                            | **Name** of the environment variable holding the daemon's bearer token, not the token. Required with `--daemon-url`, and an error without it — a flag value is visible in the process table.                                                                                                                                                                                                                       |
 | `--owner`                 | empty                            | `X-Asserted-Caller` for the session the inject opens. Sent, but not read: nothing in the daemon looks at the header today, and `POST /sessions` is guarded by the bearer token alone and stamps its own metadata. Set it anyway, so the value is on the wire before anything starts checking it.                                                                                                                   |

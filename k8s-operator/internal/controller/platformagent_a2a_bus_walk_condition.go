@@ -84,6 +84,7 @@ func (r *PlatformAgentReconciler) busWalkProgressOf(agent *agentv1alpha1.Platfor
 // forgetA2ABusWalk drops a deleted PlatformAgent's walk memory.
 func (r *PlatformAgentReconciler) forgetA2ABusWalk(agent *agentv1alpha1.PlatformAgent) {
 	r.busWalkProgress.Delete(agent.UID)
+	r.busServersSeen.Delete(agent.UID)
 	prefix := string(agent.UID) + "/"
 	r.busWalkMigrationNoted.Range(func(k, _ any) bool {
 		if key, ok := k.(string); ok && strings.HasPrefix(key, prefix) {
@@ -112,8 +113,8 @@ func (r *PlatformAgentReconciler) a2aBusWalkDone(agent *agentv1alpha1.PlatformAg
 // running bus isn't rolled to a respelling of what it runs, and an image
 // edited into the StatefulSet isn't kept), else the operator's image when hop
 // is its version, else the hop table's. A version neither has (an older pin
-// the walk starts from) is kept from the operator's repository only. "" when
-// none has it.
+// the walk starts from) keeps the running image at that version from any
+// repository, since nothing else can render it. "" when none has it.
 func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusHop) string {
 	own := ""
 	if v, ok := a2aBusImageVersion(target); ok && v == hop {
@@ -126,7 +127,11 @@ func a2aBusHopImage(hop a2aBusServerVersion, live, target string, hops []a2aBusH
 	}
 	if v, ok := a2aBusImageVersion(live); ok && v == hop {
 		repo := a2aBusImageRepository(live)
-		if repo == a2aBusImageRepository(target) || (own != "" && repo == a2aBusImageRepository(own)) {
+		// With no image of its own for hop (a version below the first hop),
+		// the running image at the recorded version is the only one there is:
+		// the stores and the image agree, so it's kept and the walk steps on
+		// to the operator's own hop from it.
+		if own == "" || repo == a2aBusImageRepository(target) || repo == a2aBusImageRepository(own) {
 			return live
 		}
 	}
@@ -152,7 +157,7 @@ const a2aBusRecordAhead = "RecordNotRunning"
 // and never while a bus migration holds provisioning. The next step's
 // version is recorded before it is rendered, as the guard does. At target
 // the gate is read until it holds, and the walk is done.
-func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool) a2aBusWalkStep {
+func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, start a2aBusServerVersion, seeded *a2aBusVersionRecord, target a2aBusServerVersion, want, live string, configRolls bool, srv a2aBusServers) a2aBusWalkStep {
 	hops := a2aBusHops()
 	hop := start
 	keep := a2aBusHopImage(hop, live, want, hops)
@@ -160,17 +165,30 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 	progress := r.busWalkProgressOf(agent, hop)
 	now := a2aBusWalkNow()
 	if keep == "" {
-		if live != "" {
+		// The guard's one read of the servers decides here too.
+		if live != "" && !srv.read {
+			srv = r.readA2ABusServers(ctx, agent, sts)
+		}
+		if live != "" && !srv.allRun(hop) {
 			// The record names a version nothing renders, over a bus running
 			// an image that isn't it (another version, or one whose tag says
 			// none): stepping from the record could start a server lines
 			// away from the stores. The bus is held, as the guard holds it on
-			// a record it can't use.
-			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live}}
+			// a record it can't use. The guard has already raised the record
+			// to the newest server it could read, so the hold's advice (an
+			// image at the record) is never below a server that runs. If a
+			// server can't be read now, the newest isn't known, and the bus
+			// is held without advice until every server answers.
+			if !srv.known {
+				return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusServersUnread, Live: live, Record: seeded}}
+			}
+			return a2aBusWalkStep{decision: a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live, Record: seeded}}
 		}
-		// No bus runs (the StatefulSet is gone, the volumes kept): the stores
-		// were last written by the recorded version, so the next hop up is
-		// the one step a server may take from them.
+		// No bus runs (the StatefulSet is gone, the volumes kept), or every
+		// server runs the recorded version from an image the operator can't
+		// render again (its own newer image set by hand below the first
+		// step): the stores were last written by the recorded version, so the
+		// next hop up is the one step a server may take from them.
 		*progress = a2aBusWalkProgress{Hop: next.Version, Stepped: true, StepAt: now}
 		return a2aBusWalkStep{
 			decision: a2aBusImageDecision{Image: next.Image, Record: &a2aBusVersionRecord{Version: next.Version}},
@@ -194,7 +212,7 @@ func (r *PlatformAgentReconciler) walkA2ABus(ctx context.Context, agent *agentv1
 	if progress.StepAt.IsZero() {
 		progress.StepAt = now
 	}
-	gate := r.readA2ABusWalkGate(ctx, agent, sts, hop)
+	gate := r.readA2ABusWalkGateFrom(ctx, agent, sts, hop, srv)
 	if gate.Settled && progress.SettledAt.IsZero() {
 		progress.SettledAt = now
 	}

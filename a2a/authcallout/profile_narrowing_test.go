@@ -2,6 +2,8 @@ package authcallout
 
 import (
 	"context"
+	"encoding/json"
+	"log/slog"
 	"os"
 	"strings"
 	"testing"
@@ -10,6 +12,7 @@ import (
 	"github.com/nats-io/nats.go"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/taskcred"
 	workeradapter "github.com/gke-labs/kube-agents/a2a/worker-adapter"
 )
 
@@ -95,22 +98,27 @@ func profileTokens() map[string]Attested {
 	}
 }
 
-// Everything the worker adapter does for a profile task works: it publishes
-// as the profile, creates its pod-named consumers filtered on the profile's
-// subjects, and reads and writes exactly its profile's topics.
+// Everything a profile pod's own connection does works: the hand-off and the
+// lease of its own (profile, tier, pod), its inbox, and exactly its profile's
+// topics. It reaches no task subject: it is refused the profile's events and
+// input, and each consumer on TASKS under its pod name. A task's subjects are
+// the task connection's (TestATaskConnectionReachesItsTaskAndNoOther).
 func TestAProfilePodReachesEverythingItsOwnWorkNeeds(t *testing.T) {
 	h := startHarness(t, profileMap, profileTokens())
 	nc, violations := h.connectAs(t, auditorPod1, tokenAuditorPod1)
 
 	checkPublish(t, nc, violations, map[string]bool{
-		lib.TaskEventsSubject(auditor, "task-1"): false,
+		lib.TaskEventsSubject(auditor, "task-1"): true,
+		lib.TaskInSubject(auditor, "task-1"):     true,
 
-		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerOrigin)) + "." + lib.TaskInSubject(auditor, "*"):     false,
-		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerIn)) + "." + lib.TaskInSubject(auditor, "*"):         false,
-		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerEvents)) + "." + lib.TaskEventsSubject(auditor, "*"): false,
-		consumerSubject("MSG.NEXT", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerIn)):                                               false,
-		consumerSubject("INFO", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerOrigin)):                                               false,
-		consumerSubject("DELETE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerEvents)):                                             false,
+		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerOrigin)) + "." + lib.TaskInSubject(auditor, "*"):          true,
+		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerIn)) + "." + lib.TaskInSubject(auditor, "*"):              true,
+		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerEvents)) + "." + lib.TaskEventsSubject(auditor, "*"):      true,
+		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerEvents)) + "." + lib.TaskEventsSubject(auditor, "task-1"): true,
+		consumerSubject("CREATE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerIn)) + "." + lib.TaskInSubject(auditor, "task-1"):         true,
+		consumerSubject("MSG.NEXT", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerIn)):                                                    true,
+		consumerSubject("INFO", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerOrigin)):                                                    true,
+		consumerSubject("DELETE", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerEvents)):                                                  true,
 
 		// The dispatcher hand-off and the lease, at the entry's tier, for
 		// this pod alone (#3655).
@@ -202,9 +210,10 @@ func TestAProfilePodIsRefusedEverythingBeyondItsProfile(t *testing.T) {
 	}
 }
 
-// The consumer filter rides the CREATE subject, so a pod's own consumer name
-// cannot be pointed at another addressee's subjects.
-func TestAProfilePodCannotFilterItsOwnConsumerOntoAnotherAddressee(t *testing.T) {
+// A pod connection creates no consumer on TASKS under its pod name, whatever
+// the filter: another addressee's subjects, the whole task plane, or one task
+// of its own profile.
+func TestAProfilePodConnectionCreatesNoConsumerOnTasks(t *testing.T) {
 	h := startHarness(t, profileMap, profileTokens())
 	nc, violations := h.connectAs(t, auditorPod1, tokenAuditorPod1)
 
@@ -213,33 +222,43 @@ func TestAProfilePodCannotFilterItsOwnConsumerOntoAnotherAddressee(t *testing.T)
 		consumerSubject("CREATE", own) + "." + lib.TaskInSubject(cluster, "*"): true,
 		consumerSubject("CREATE", own) + "." + lib.TaskInSubject(podA, "*"):    true,
 		consumerSubject("CREATE", own) + ".a2a.tasks.>":                        true,
-		consumerSubject("CREATE", own) + "." + lib.TaskInSubject(auditor, "t"): false,
+		consumerSubject("CREATE", own) + "." + lib.TaskInSubject(auditor, "t"): true,
 	})
 }
 
-// Two pods of one profile both publish as the profile, and each is refused the
-// other's consumers: the collision the narrowing exists to prevent.
-func TestTwoPodsOfOneProfileShareTheAddresseeAndNothingElse(t *testing.T) {
+// Two pods of one profile hold their own hand-off each, and each is refused
+// the other's: its accept, its lease and its inbox. Neither reaches a task
+// subject of the profile on its pod connection.
+func TestTwoPodsOfOneProfileHoldTheirOwnHandOffAndNoTaskSubject(t *testing.T) {
 	h := startHarness(t, profileMap, profileTokens())
 	a, aViolations := h.connectAs(t, auditorPod1, tokenAuditorPod1)
 	b, bViolations := h.connectAs(t, auditorPod2, tokenAuditorPod2)
 
 	checkPublish(t, a, aViolations, map[string]bool{
-		lib.TaskEventsSubject(auditor, "t1"):                                                     false,
-		consumerSubject("INFO", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerOrigin)): false,
+		lib.DispatchAcceptSubject(auditor, "read", auditorPod1):                                  false,
+		lib.DispatchAcceptSubject(auditor, "read", auditorPod2):                                  true,
+		lib.DispatchLeaseSubject(auditor, "read", auditorPod2):                                   true,
+		"_INBOX." + auditorPod2 + ".r":                                                           true,
+		lib.TaskEventsSubject(auditor, "t1"):                                                     true,
+		consumerSubject("INFO", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerOrigin)): true,
 		consumerSubject("INFO", lib.SessionConsumerName(auditorPod2, lib.SessionConsumerOrigin)): true,
 	})
 	checkPublish(t, b, bViolations, map[string]bool{
-		lib.TaskEventsSubject(auditor, "t2"):                                                     false,
-		consumerSubject("INFO", lib.SessionConsumerName(auditorPod2, lib.SessionConsumerOrigin)): false,
+		lib.DispatchAcceptSubject(auditor, "read", auditorPod2):                                  false,
+		lib.DispatchAcceptSubject(auditor, "read", auditorPod1):                                  true,
+		lib.DispatchLeaseSubject(auditor, "read", auditorPod1):                                   true,
+		"_INBOX." + auditorPod1 + ".r":                                                           true,
+		lib.TaskEventsSubject(auditor, "t2"):                                                     true,
+		consumerSubject("INFO", lib.SessionConsumerName(auditorPod2, lib.SessionConsumerOrigin)): true,
 		consumerSubject("INFO", lib.SessionConsumerName(auditorPod1, lib.SessionConsumerOrigin)): true,
 	})
 }
 
-// A profile with no topics (`bus: {}`) gets the task plane and nothing on the
-// blackboard: no topic subject either way, and not the topic-stream info
-// grant that any profile with a topic gets. Both sides are still non-empty, which is
-// what keeps the mint from reading an empty side as unrestricted.
+// A profile with no topics (`bus: {}`) and no tier gets its inbox and nothing
+// else: no task subject, no topic subject either way, and not the topic-stream
+// info grant that any profile with a topic gets. Both sides are still
+// non-empty, which is what keeps the mint from reading an empty side as
+// unrestricted.
 func TestAProfileWithNoTopicsReachesNoTopic(t *testing.T) {
 	g, err := profileGrants(cluster, "", clusterPod, TopicGrants{})
 	if err != nil {
@@ -252,12 +271,16 @@ func TestAProfileWithNoTopicsReachesNoTopic(t *testing.T) {
 		if strings.Contains(s, "a2a.topics") || strings.Contains(s, "TOPICS") {
 			t.Errorf("a no-topics profile was granted %q", s)
 		}
+		if !strings.HasPrefix(s, "_INBOX."+clusterPod+".") {
+			t.Errorf("a profile with no topics and no tier was granted %q; want its inbox alone", s)
+		}
 	}
 
 	h := startHarness(t, profileMap, profileTokens())
 	nc, violations := h.connectAs(t, clusterPod, tokenClusterPod)
 	checkPublish(t, nc, violations, map[string]bool{
-		lib.TaskEventsSubject(cluster, "task-3"):             false,
+		"_INBOX." + clusterPod + ".r":                        false,
+		lib.TaskEventsSubject(cluster, "task-3"):             true,
 		"a2a.topics.shared.blueprint":                        true,
 		"a2a.topics.agent.cluster-a.findings":                true,
 		"$JS.API.STREAM.INFO." + lib.StreamTopicsState:       true,
@@ -322,64 +345,180 @@ func TestProfileGrantsRefusesANonTopicRatherThanMintingIt(t *testing.T) {
 	}
 }
 
-// The real worker adapter, as a profile pod, runs a whole task under nothing
-// but the grants the profile narrowing mints: the profile-shape counterpart of
+// The stage-prop dispatcher of the hand-off test below: a static principal
+// that sends the offer and the confirm on a pod's dispatch subject and reads
+// the pod's accept and its renewals.
+const (
+	itestDispatcherSA    = "system:serviceaccount:kubeagents-system:agent-a2a-dispatcher"
+	itestDispatcherUser  = "itest-dispatcher"
+	itestDispatcherToken = "token-for-the-dispatcher-serviceaccount-padded-to-a-real-length"
+	itestDispatcherEntry = `"identities": [
+    {
+      "serviceAccount": "` + itestDispatcherSA + `",
+      "user": "` + itestDispatcherUser + `",
+      "account": "APP",
+      "grants": {
+        "publish": ["a2a.dispatch.>", "_INBOX.` + itestDispatcherUser + `.>"],
+        "subscribe": ["a2a.dispatch.>", "_INBOX.` + itestDispatcherUser + `.>"]
+      }
+    },`
+)
+
+// The real profile worker runs a whole task under nothing but the grants the
+// profile narrowing mints: the hand-off and the lease on its pod connection,
+// and the task's events and input on the task connection that the confirm's
+// task credential opens. It is the profile-shape counterpart of
 // TestASessionAdapterRunsAWholeTaskUnderItsOwnGrants, and the check that the
-// enumeration in profileGrants is what the adapter actually asks for.
-//
-// CapabilityOptional is set because a profile pod holds no verifier grant (see
-// profile_narrowing.go): which name a profile task's capability is minted to,
-// and so which verify subject the pod asks on, is the dispatcher's to decide.
-// Until then a profile task runs only in the mixed-version window this flag
-// names.
-func TestAProfileAdapterRunsAWholeTaskUnderItsOwnGrants(t *testing.T) {
-	h := startHarness(t, profileMap, profileTokens())
+// enumerations in profileGrants and profileTaskGrants are what the worker
+// actually asks for.
+func TestAProfileWorkerRunsAWholeTaskUnderItsOwnGrants(t *testing.T) {
+	kp, pub := taskSigningKey(t)
+	tokens := profileTokens()
+	tokens[itestDispatcherToken] = Attested{ServiceAccount: itestDispatcherSA}
+	h := startHarness(t, strings.Replace(profileMap, `"identities": [`, itestDispatcherEntry, 1), tokens, withTaskSigningKeys(pub))
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	provisionTasksStream(t, h)
 
 	const taskID = "task-profile-1"
-	submitAs(t, h, auditor, taskID, "audit the thing", nil)
+	disp, _ := h.connectAs(t, itestDispatcherUser, itestDispatcherToken)
+	accepts, err := disp.SubscribeSync(lib.DispatchAcceptSubject(auditor, "read", auditorPod1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	renewals, err := disp.SubscribeSync(lib.DispatchLeaseSubject(auditor, "read", auditorPod1))
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	res, err := workeradapter.Run(ctx, workeradapter.Config{
-		Driver:             stubCoreAgentDriver(),
-		NATSURL:            h.url,
-		BusTokenFile:       tokenFile(t, tokenAuditorPod1),
-		PodName:            auditorPod1,
-		TaskID:             taskID,
-		Profile:            auditor,
-		ProfileExecutor:    true,
-		CapabilityOptional: true,
-		// The stub reads the opening prompt before answering: one that exits
-		// first fails the adapter's stdin write and the task ends spawn-failed.
-		HarnessCommand: harnessStub(t, `
+	// The worker's log: both of its connections report a refusal of the bus
+	// there, and nowhere else.
+	logs := &safeBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- workeradapter.RunProfileWorker(ctx, workeradapter.Config{
+			Driver:          stubCoreAgentDriver(),
+			NATSURL:         h.url,
+			BusTokenFile:    tokenFile(t, tokenAuditorPod1),
+			PodName:         auditorPod1,
+			Profile:         auditor,
+			ProfileExecutor: true,
+			// The stub reads the opening prompt before answering: one that exits
+			// first fails the adapter's stdin write and the task ends spawn-failed.
+			HarnessCommand: harnessStub(t, `
 read first || exit 1
 echo '{"type":"result","text":"audited"}'
 `),
-		HarnessEnv:   os.Environ(),
-		TaskDeadline: 30 * time.Second,
-		KillGrace:    time.Second,
+			HarnessEnv: os.Environ(),
+			KillGrace:  time.Second,
+			Logger:     slog.New(slog.NewTextHandler(logs, nil)),
+		}, workeradapter.ProfileWorkerConfig{Tier: "read", OneShot: true})
+	}()
+
+	payload, err := json.Marshal(lib.Message{
+		Role: "user", Parts: []lib.Part{{Kind: "text", Text: "audit the thing"}},
+		MessageID: "msg-" + taskID, TaskID: taskID, ContextID: "ctx-" + taskID,
 	})
 	if err != nil {
-		t.Fatalf("the adapter could not complete a task under its profile's grants: %v", err)
+		t.Fatal(err)
 	}
-	if res.State != lib.StateCompleted {
-		t.Fatalf("terminal state = %q, want completed", res.State)
+	env, err := lib.NewMessageEnvelope(
+		lib.Party{Session: "gateway", AgentType: "a2a-gateway"},
+		taskID, "ctx-"+taskID, "corr-"+taskID, payload, lib.WithTo(lib.Party{Session: auditor}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawEnv, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(m lib.DispatchMessage) {
+		t.Helper()
+		data, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := disp.Publish(lib.DispatchSubject(auditor, "read", auditorPod1), data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The worker has no readiness port here, so the offer is sent again
+	// until the worker, once subscribed, accepts it.
+	offer := lib.DispatchMessage{Type: lib.DispatchOffer, TaskID: taskID, Kind: lib.SubmitKindTop, Envelope: rawEnv,
+		Deadline: time.Now().Add(40 * time.Second), LeaseSeconds: 30, RenewSeconds: 5, AcceptSeconds: 10}
+	var accepted bool
+	for !accepted && ctx.Err() == nil {
+		send(offer)
+		msg, err := accepts.NextMsg(500 * time.Millisecond)
+		if err != nil {
+			continue
+		}
+		var a lib.DispatchAccept
+		if err := json.Unmarshal(msg.Data, &a); err != nil {
+			t.Fatalf("the worker's answer does not parse: %v", err)
+		}
+		if a.TaskID != taskID || !a.Accepted {
+			t.Fatalf("the worker answered %+v, want the offer accepted", a)
+		}
+		accepted = true
+	}
+	if !accepted {
+		t.Fatal("the worker never accepted the offer on its pod connection")
+	}
+	send(lib.DispatchMessage{Type: lib.DispatchConfirm, TaskID: taskID,
+		TaskCredential: taskToken(t, kp, func(c *taskcred.Claims) { c.Task = taskID })})
+
+	// The final renewal goes out on the pod connection after the terminal
+	// went out on the task connection.
+	var final bool
+	for !final {
+		msg, err := renewals.NextMsgWithContext(ctx)
+		if err != nil {
+			t.Fatalf("no final renewal from the worker: %v", err)
+		}
+		var r lib.LeaseRenewal
+		if err := json.Unmarshal(msg.Data, &r); err != nil {
+			t.Fatalf("a renewal does not parse: %v", err)
+		}
+		if r.TaskID != taskID {
+			t.Fatalf("a renewal for task %q, want %q", r.TaskID, taskID)
+		}
+		final = r.Final
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the worker ended with an error after its one task: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the one-shot worker did not end after its task")
 	}
 
 	var sawFinal bool
 	for _, e := range readEvents(t, h, auditor, taskID) {
-		if e.Kind == lib.KindStatusUpdate && strings.Contains(string(e.Payload), `"final":true`) {
-			sawFinal = true
+		if e.Kind != lib.KindStatusUpdate {
+			continue
+		}
+		var s lib.StatusUpdate
+		if err := json.Unmarshal(e.Payload, &s); err != nil || !s.Final {
+			continue
+		}
+		sawFinal = true
+		if s.Status.State != lib.StateCompleted {
+			t.Errorf("terminal state = %q, want completed", s.Status.State)
 		}
 	}
 	if !sawFinal {
 		t.Error("no final status event on the profile's subject")
 	}
+	if strings.Contains(logs.String(), "the bus refused this session") {
+		t.Errorf("the bus refused something the worker asked for on its pod connection or its task connection:\n%s", logs.String())
+	}
+	stem := taskcred.ConsumerStem(auditorPod1, taskID)
 	for _, n := range consumerNames(t, h) {
-		if !strings.HasPrefix(n, auditorPod1+"-") && n != testReaderName {
-			t.Errorf("consumer %q is not named for the pod; a profile pod created something outside its naming contract", n)
+		if !strings.HasPrefix(n, stem+"-") && n != testReaderName {
+			t.Errorf("consumer %q is not named for the task; a profile worker created something outside its naming contract", n)
 		}
 	}
 }

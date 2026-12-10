@@ -9396,11 +9396,12 @@ spec:
                             the opposite of EventWatcher, and the reason is a dependency rather than
                             caution: the detector reads a Pub/Sub subscription that exists only where the
                             drift-pubsub Terraform module was applied. An install without one that started
-                            the detector anyway would get a process that never exits and never reports a
-                            change — the subscription is not checked at startup, and a pull that fails
-                            because it does not exist is retried for the life of the pod. The pod stays
-                            Ready, so an install left on by accident is indistinguishable from a fleet
-                            nobody has touched.
+                            the detector anyway would get a process that never reports a change — the
+                            subscription is not checked at startup, and a pull that fails because it does
+                            not exist is retried until --first-pull-deadline (ten minutes) passes; the
+                            detector then exits and is restarted, and the third such exit logs the
+                            entrypoint's ALERT. The pod stays Ready, so an install left on by accident is
+                            otherwise indistinguishable from a fleet nobody has touched.
 
                             Setting it is necessary and not sufficient. The detector also needs
                             spec.harness.projectId, .location and .clusterName, because it verifies the
@@ -11569,15 +11570,36 @@ spec:
                           description: |-
                             Inbound is the receiver for the messages Microsoft delivers to the
                             bot. Without it the bot can post to Teams, but a message typed in
-                            Teams does not reach the agent: Bot Framework delivers each message
-                            by an HTTPS request to the address registered for the bot, and no
-                            component of the install listens for it. With it the operator runs a
-                            small pod that verifies Microsoft's signed token on each request,
-                            pins the tenant, and hands the message to the credential broker's
-                            Teams queue; the admin exposes its Service with their own Ingress and
-                            TLS certificate and registers that address with the bot. It needs
-                            tenantId. The receiver holds no credential of the install's own.
+                            Teams does not reach the agent: no component of the install takes
+                            what Microsoft delivers for the bot. With it the operator runs a
+                            small pod that checks each message, pins the tenant, and hands the
+                            message to the credential broker's Teams queue. Under the default
+                            delivery, "https", Bot Framework delivers each message by an HTTPS
+                            request to the address registered for the bot: the pod verifies
+                            Microsoft's signed token on each request, and the admin exposes its
+                            Service with their own Ingress and TLS certificate and registers that
+                            address with the bot. Under "socket" the pod opens connections to
+                            Microsoft and reads the messages from them, and no address is
+                            published. It needs tenantId. The receiver holds no credential of the
+                            install's own.
                           properties:
+                            delivery:
+                              default: https
+                              description: |-
+                                Delivery is how Microsoft hands the bot's activities to the receiver.
+                                With "https", the default, Microsoft posts each activity to the
+                                address the admin publishes for the receiver's Service. With "socket"
+                                the receiver opens connections outward to Microsoft and reads the
+                                activities from them: no address is published, and the operator
+                                renders no Service and no ingress rule for the public port. Socket
+                                mode is a preview at Microsoft. The bot's own delivery method is a
+                                setting at Microsoft and must be switched there to match; the install
+                                cannot change it. While the two differ, no Teams message reaches the
+                                agent.
+                              enum:
+                                - https
+                                - socket
+                              type: string
                             enabled:
                               default: false
                               description: |-
@@ -13681,7 +13703,7 @@ spec:
                         NegativeFeedbackTotal, PositiveFeedbackTotal, the two autonomous
                         feedback totals and the three inference totals (InputTokensTotal,
                         OutputTokensTotal, SpendMicrosUSDTotal) alone leave it where it was,
-                        and the six proposal readings never move it.
+                        and none of the readings or TopTools move it.
                         Scheduled maintenance jobs that run brokered commands move it too --
                         the Controller Stall Watch cron runs some every 30 minutes by default
                         -- so it marks agent activity of any origin, not human or operator use
@@ -13969,6 +13991,54 @@ spec:
                         InputTokensTotal is. A model LiteLLM has no price for adds nothing here
                         while its tokens still count above. Does not move LastActiveTime. Absent
                         while the served CRD predates it.
+                      format: int64
+                      type: integer
+                    stockoutProposalsAuthored:
+                      description: |-
+                        StockoutProposalsAuthored is the forge's count now of Stockout
+                        Investigator proposals (platform-agent/remediate-stockout-* source
+                        branches; scheduled stockout-prevention fleet-audit branches are not
+                        included) this install authored in its managed repositories across open,
+                        merged and closed: kubeagents_vcs_stockout_proposals summed over state.
+                        Part of the stockout proposals reading, served by the broker alongside
+                        the details reading: absent while the details reading is warming or
+                        stale (older than an hour), against a broker that does not export the
+                        series, after two polls in a row without a reading, and while the served
+                        CRD predates the field. A 0 is a reading. Moves neither LastActiveTime
+                        nor LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsClosed:
+                      description: |-
+                        StockoutProposalsClosed is the forge's count now of this install's
+                        Stockout Investigator proposals closed without a merge as the forge
+                        reports (every closer included, so StockoutProposalsAuthored equals
+                        open plus merged plus closed, unlike RemediationsClosedUnmergedTotal
+                        which excludes install-closed proposals):
+                        kubeagents_vcs_stockout_proposals under state closed. Part of the
+                        stockout proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsMerged:
+                      description: |-
+                        StockoutProposalsMerged is the forge's count now of this install's
+                        Stockout Investigator proposals that are merged:
+                        kubeagents_vcs_stockout_proposals under state merged. Part of the
+                        stockout proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
+                      format: int64
+                      type: integer
+                    stockoutProposalsOpen:
+                      description: |-
+                        StockoutProposalsOpen is the forge's count now of this install's
+                        Stockout Investigator proposals that are open:
+                        kubeagents_vcs_stockout_proposals under state open. Part of the stockout
+                        proposals reading, absent on the same terms as
+                        StockoutProposalsAuthored. Moves neither LastActiveTime nor
+                        LastHumanActiveTime.
                       format: int64
                       type: integer
                     toolExecutionsBlockedTotal:

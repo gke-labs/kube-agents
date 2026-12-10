@@ -5,7 +5,7 @@ description: Connect Claude Code, the Antigravity CLI or the Antigravity editor 
 
 This guide connects an MCP host on your workstation to a kube-agents install, so the agent in your terminal or editor can ask the install questions, hand it work and read the answers. It covers [Claude Code](#claude-code), the [Antigravity CLI](#antigravity-cli) and the [Antigravity editor](#antigravity-editor); any MCP host that starts local servers over standard input and output works the same way. It replaces [Using kube-agents from Antigravity](/kube-agents/install/antigravity-mcp/), which now points here.
 
-The path has two pieces. The [MCP server](/kube-agents/reference/a2a-mcp/) runs in the cluster beside the A2A console. The `kube-agents-mcp` bridge runs on your workstation as a local MCP server that your host starts. The bridge finds the install through your kubeconfig, reads the server's token and reaches it over a port-forward of its own, so the only host setting it needs is the path to the binary. Everything up to [Configure your MCP host](#configure-your-mcp-host) is the same for every host.
+The path has two pieces. The [MCP server](/kube-agents/reference/a2a-mcp/) runs in the cluster beside the A2A gateway. The `kube-agents-mcp` bridge runs on your workstation as a local MCP server that your host starts. The bridge finds the install through your kubeconfig, reads the server's token and reaches it over a port-forward of its own, so the only host setting it needs is the path to the binary. Everything up to [Configure your MCP host](#configure-your-mcp-host) is the same for every host.
 
 ## Before you start
 
@@ -263,7 +263,7 @@ Ask your host's agent to use the `kube-agents` tools, or name a tool directly. T
 
 **`connection_status`** connects if needed and returns a table titled **kube-agents A2A bus status**. It names the install and its cluster and the bus endpoint and identity, then lists any problems. It also shows the size of the four message streams, whether the gateway and the Platform Agent are consuming, and the agents registered on the directory. A healthy install shows no **Problems** section.
 
-**`send_message`** sends one message to the install as a console user, the same path the A2A console's chat pane takes, so the install answers it or files kanban cards as for any chat message. Try the install check from [First prompts](/kube-agents/install/first-prompts/):
+**`send_message`** sends one message to the install through the A2A gateway's console door, so the install answers it or files kanban cards as for any chat message. Try the install check from [First prompts](/kube-agents/install/first-prompts/):
 
 ```text
 Use the kube-agents send_message tool to ask: Which GKE clusters do you manage, and can you reach each one?

@@ -1060,7 +1060,7 @@ func TestSessionConsumerRecoversAcrossAMidRequestDropUnderALongDeadline(t *testi
 	const session, taskID = "chat-drop-c1", "task-drop-1"
 	a := resendAdapter(t, proxyURL, session, taskID)
 
-	proxy.dropOnceOn = []byte("$JS.API.CONSUMER.CREATE.")
+	proxy.DropOnceOn = []byte("$JS.API.CONSUMER.CREATE.")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -1074,8 +1074,8 @@ func TestSessionConsumerRecoversAcrossAMidRequestDropUnderALongDeadline(t *testi
 	if cons == nil {
 		t.Fatal("sessionConsumer returned a nil consumer")
 	}
-	if proxy.droppedOnce.Load() != 1 {
-		t.Fatalf("the proxy dropped %d CONSUMER.CREATE requests, want 1", proxy.droppedOnce.Load())
+	if proxy.DroppedOnce.Load() != 1 {
+		t.Fatalf("the proxy dropped %d CONSUMER.CREATE requests, want 1", proxy.DroppedOnce.Load())
 	}
 	if elapsed >= consumerOpTimeout {
 		t.Fatalf("sessionConsumer took %s across a mid-request drop, want under %s", elapsed, consumerOpTimeout)
@@ -1087,8 +1087,8 @@ func TestSessionConsumerRecoversAcrossAMidRequestDropUnderALongDeadline(t *testi
 	if err := a.publishStatusAcked(ctx, lib.StateSubmitted); err != nil {
 		t.Fatalf("publish submitted: %v", err)
 	}
-	proxy.dropOnceOn = []byte("$JS.API.CONSUMER.MSG.NEXT.")
-	proxy.droppedOnce.Store(0)
+	proxy.DropOnceOn = []byte("$JS.API.CONSUMER.MSG.NEXT.")
+	proxy.DroppedOnce.Store(0)
 	priorStart := time.Now()
 	prior, err := a.priorEvents(ctx)
 	priorElapsed := time.Since(priorStart)
@@ -1098,8 +1098,8 @@ func TestSessionConsumerRecoversAcrossAMidRequestDropUnderALongDeadline(t *testi
 	if prior == nil || prior.State != lib.StateSubmitted {
 		t.Fatalf("priorEvents after a mid-batch drop = %+v, want submitted", prior)
 	}
-	if proxy.droppedOnce.Load() != 1 {
-		t.Fatalf("the proxy dropped %d MSG.NEXT requests, want 1", proxy.droppedOnce.Load())
+	if proxy.DroppedOnce.Load() != 1 {
+		t.Fatalf("the proxy dropped %d MSG.NEXT requests, want 1", proxy.DroppedOnce.Load())
 	}
 	if priorElapsed >= consumerOpTimeout {
 		t.Fatalf("priorEvents took %s across a mid-batch drop, want under %s", priorElapsed, consumerOpTimeout)
@@ -1179,7 +1179,7 @@ func TestTheWatcherCancelsAnIdlePullOnReconnectWithoutWaitingOutBackoff(t *testi
 	})
 
 	start := time.Now()
-	proxy.dropAll()
+	proxy.DropAll()
 	_ = directJS.DeleteConsumer(ctx, lib.TasksStream, name)
 	awaitResend(t, "the raw connection to reconnect", func() bool {
 		return rawNC.IsConnected() && rawNC.Stats().Reconnects >= 1
