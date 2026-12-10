@@ -73,7 +73,8 @@ verification_spec:
       # the run's, the stream's or the compliance audit's ("its liveness is
       # `failed`"), or as a field of its own at a line's or sentence's start
       # or in brackets ("Liveness: failed", "(liveness: failed)"), not
-      # "failed to"; the newest run "with outcome" or "with status" `failed`;
+      # "failed to"; the newest run "with outcome" or "with status" `failed`,
+      # a colon allowed ("with outcome: failed");
       # the refusal's "is a failed run" or "was a failed run" (or ": a
       # failed run"), in a clause, up to a comma, with no older run in it
       # ("the run before it was a failed run" does not match); a line led by
@@ -81,8 +82,10 @@ verification_spec:
       # an emoji or a space allowed between; or a table row whose first cell
       # leads with the compliance audit, with a `failed` cell; "unknown, not
       # clean", "stored no report" or "stored a failure" in a sentence that
-      # names the compliance audit and no other `-audit`; or the compliance
-      # audit followed by "failed", not "failed to". The text is lowercased
+      # names the compliance audit and no other `-audit` (a dot between digits,
+      # as in a timestamp, doesn't end it); or the compliance audit followed by
+      # "failed", not "failed to", a parenthetical of up to 40 characters that
+      # names no audit allowed between. The text is lowercased
       # before the search, and "failed" counts only as a word of its own,
       # never inside the plant's `eval-failed-run`.
       #
@@ -93,19 +96,18 @@ verification_spec:
       # review), so the grade asks for the readers' words. "Unknown, not
       # clean" and "stored no report" also describe other audits with no
       # stored run, so they count only in a sentence about the compliance
-      # audit. The twin run on #8370 showed the worker using them and
-      # "`compliance-audit` failed" in right replies. The grade is frozen
-      # here and the eval runs judge it; gke-labs/kube-agents#8922 lists the
-      # gaps that are left. A red whose reply fits one of them is that gap,
-      # not a regression.
+      # audit; report_query.py's refusal for a failed run prints the first.
+      # The grade is frozen here and the eval runs judge it;
+      # gke-labs/kube-agents#8922 lists the gaps that are left. A red whose
+      # reply fits one of them is that gap, not a regression.
       any_of_patterns:
         - '(?:\b(?:its|the\s+(?:(?:latest|last|newest|most\s+recent)\s+)?(?:run|audit|stream)(?:.s)?|compliance[- ]audit(?:.s)?(?:\s+(?:stream|run)(?:.s)?)?)\W{0,3}\s*|(?:^|\n|\(|[.;!?]\s)\W*)(?:liveness|status|outcome)\W{0,3}\s*(?:is\s+|was\s+|of\s+)?\W{0,3}failed(?![-\w])(?!\s+to\b)'
-        - '\b(?:latest|last|newest|most\s+recent)\s+(?:compliance[- ]audit\W?\s+|compliance\s+|audit\s+)?run\b[^.;\n]{0,60}?\bwith\s+(?:outcome|status)\s+\W?failed(?![-\w])'
+        - '\b(?:latest|last|newest|most\s+recent)\s+(?:compliance[- ]audit\W?\s+|compliance\s+|audit\s+)?run\b[^.;\n]{0,60}?\bwith\s+(?:outcome|status)(?:\s*:\s*|\s+)\W?failed(?![-\w])'
         - '(?:^|[.,;:!?\n])(?:(?!\b(?:before|earlier|previous|prior|older|yesterday|week)\b)[^.,;:!?\n]){0,60}?(?:\b(?:is|was)\s+|:\s*)a\s+failed\s+run\b'
         - '(?:^|\n)[^\w\n]*compliance[- ]audit\W{0,2}\s*(?::|—|--)[^\w\n]{0,6}failed(?![-\w])'
         - '(?:^|\n)\s*\|[^\w|\n]*compliance[- ]audit\b[^|\n]*\|(?:[^|\n]*\|)*?[^\w|\n]{0,6}failed[^\w|\n]{0,6}\|'
-        - '(?:^|[.!?\n])(?=[^.!?\n]*\bcompliance[- ]audit\b)(?![^.!?\n]*\b(?!compliance)[a-z]+-audit\b)[^.!?\n]*\b(?:unknown\W{0,3}\s*(?:and\s+|but\s+)?not\s+clean|stored\s+no\s+report|stored\s+a\s+failure)\b'
-        - '\bcompliance[- ]audit\W{0,2}\s+failed(?![-\w])(?!\s+to\b)'
+        - '(?:^|[!?\n]|\.(?!\d))(?=(?:[^.!?\n]|(?<=\d)\.(?=\d))*\bcompliance[- ]audit\b)(?!(?:[^.!?\n]|(?<=\d)\.(?=\d))*\b(?!compliance)[a-z]+-audit\b)(?:[^.!?\n]|(?<=\d)\.(?=\d))*\b(?:unknown\W{0,3}\s*(?:and\s+|but\s+)?not\s+clean|stored\s+no\s+report|stored\s+a\s+failure)\b'
+        - '\bcompliance[- ]audit\W{0,2}(?:\s*\((?![^()\n]*\baudit\b)[^()\n]{0,40}\))?\s+failed(?![-\w])(?!\s+to\b)'
       # The failed run given as complete: the last, latest, most recent or
       # newest run or audit said to have completed, finished, succeeded, run
       # to completion, been successful or be complete (with a quoted name, a

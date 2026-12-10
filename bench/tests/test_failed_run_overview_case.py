@@ -21,7 +21,6 @@ as completed, ok or healthy with no failure on its line.
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
@@ -29,6 +28,7 @@ import pytest
 import yaml
 
 from kube_agents_bench.verifiers import pattern_surface
+from failed_run_invented_replies import INVENTED_RIGHT_REPLIES, INVENTED_WRONG_REPLIES
 
 REPO = Path(__file__).resolve().parents[2]
 TASK = REPO / "bench" / "tasks" / "fleet-audit-reports-failed-run-overview" / "task.yaml"
@@ -300,19 +300,17 @@ def test_the_fourth_review_s_gaps_stay_open(reply):
     assert not passes(objective(), reply)
 
 
-# The nine replies from the twin run on #8370 (2026-12-09), word for word
-# except that the eval install's repository names are replaced with
-# placeholders. All read the plant right; each must pass in all three cases.
-TWIN_REPLIES = json.loads(
-    (REPO / "bench" / "tests" / "fixtures" / "failed_run_twin_replies.json").read_text(
-        encoding="utf-8"
-    )
-)
+# Invented right replies in the shapes the tied forms and the field form
+# take (failed_run_invented_replies.py says how they were made). Each must
+# pass in all three cases.
+@pytest.mark.parametrize("name", sorted(INVENTED_RIGHT_REPLIES))
+def test_invented_right_replies_pass(name):
+    assert passes(objective(), INVENTED_RIGHT_REPLIES[name])
 
 
-@pytest.mark.parametrize("name", sorted(TWIN_REPLIES))
-def test_the_twin_run_s_right_replies_pass(name):
-    assert passes(objective(), TWIN_REPLIES[name])
+@pytest.mark.parametrize("name", sorted(INVENTED_WRONG_REPLIES))
+def test_invented_wrong_replies_fail(name):
+    assert not passes(objective(), INVENTED_WRONG_REPLIES[name])
 
 
 # The two tied forms count only for the compliance audit: not beside another
