@@ -6561,6 +6561,15 @@ Mutation(
         "returns a node metadata value in a cell",
     ),
     Mutation(
+        "A3-kcc-bookmark-marker-any-value",
+        "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
+        ('\t\tif key == initialEventsEndAnnotation && value == "true" {\n',
+         '\t\tif key == initialEventsEndAnnotation {\n'),
+        "test_A3_kube_proxy_redacts_node_metadata_in_config_connector_reads",
+        "keep the bookmark marker annotation whatever its value, so a copy "
+        "under that key comes back",
+    ),
+    Mutation(
         "A3-kcc-other-kind-passed",
         "k8s-api-proxy/pkg/k8sapiproxy/nodemetadata.go",
         ("\tdefault:\n\t\treturn fmt.Errorf(\"unexpected kind",

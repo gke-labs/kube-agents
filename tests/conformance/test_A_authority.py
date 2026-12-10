@@ -6354,11 +6354,12 @@ class A3ConfigConnectorReadsReturnNoNodeMetadataValues(unittest.TestCase):
         self.assertIn("redacted := redactAnnotations(obj)\n", redact)
         self.assertRegex(redact, r"\t+for key := range metadata \{\n\t+metadata\[key\] = redactedNodeMetadataValue\n")
         self.assertIn(
-            "\tfor key := range annotations {\n"
+            "\t\tif key == initialEventsEndAnnotation && value == \"true\" {\n\t\t\tcontinue\n\t\t}\n"
             "\t\tif !kccSettingAnnotations.Has(key) {\n"
             "\t\t\tannotations[key] = redactedNodeMetadataValue\n",
             h.go_function_body(source, "redactAnnotations"),
         )
+        self.assertIn('initialEventsEndAnnotation = "k8s.io/initial-events-end"', source)
         # A Table may carry only the printer columns, none of which reads spec.
         columns = re.search(r"var kccTableColumns = sets\.New\(([^)]*)\)\n", source)
         self.assertIsNotNone(columns)
