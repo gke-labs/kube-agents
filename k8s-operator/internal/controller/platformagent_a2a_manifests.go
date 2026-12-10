@@ -1452,6 +1452,19 @@ const (
 	// the provision Job reports it with the edit (a2aProvisionCapLowerBlock).
 	a2aTasksMaxBytes         int64 = 8 << 30
 	a2aTopicsJournalMaxBytes int64 = 1 << 30
+
+	// reasonA2ACredsSecretUnowned parks the CR Degraded on an
+	// a2aCredsSecretUnownedError.
+	reasonA2ACredsSecretUnowned = "A2ACredsSecretUnowned" // #nosec G101 -- Condition reason, not a credential
+	// a2aCredsSecretUnownedRequeue is how soon a pass parked on it looks
+	// again. Deleting a Secret the PlatformAgent does not control raises no
+	// event it watches, so the timer is what picks up the remedy.
+	a2aCredsSecretUnownedRequeue = 30 * time.Second
+	// a2aCredsSecretUnownedMessageFormat is that condition's text: namespace,
+	// name.
+	a2aCredsSecretUnownedMessageFormat = "refusing to adopt unowned Secret %s/%s as the A2A bus credentials: it is not controlled by this PlatformAgent, " +
+		"so its passwords are of unknown origin. The agent workload and its bus are not reconciled until it is gone; " +
+		"delete it and the operator creates a fresh one (a controller reference is not a remedy: it would adopt those passwords as they are)"
 )
 
 // a2aGatewayMetricsPort is the A2A gateway's metrics-only listener
@@ -2756,21 +2769,6 @@ func (r *PlatformAgentReconciler) a2aReader() client.Reader {
 	}
 	return r.Client
 }
-
-const (
-	// reasonA2ACredsSecretUnowned parks the CR Degraded on an
-	// a2aCredsSecretUnownedError.
-	reasonA2ACredsSecretUnowned = "A2ACredsSecretUnowned"
-	// a2aCredsSecretUnownedRequeue is how soon a pass parked on it looks
-	// again. Deleting a Secret the PlatformAgent does not control raises no
-	// event it watches, so the timer is what picks up the remedy.
-	a2aCredsSecretUnownedRequeue = 30 * time.Second
-	// a2aCredsSecretUnownedMessageFormat is that condition's text: namespace,
-	// name.
-	a2aCredsSecretUnownedMessageFormat = "refusing to adopt unowned Secret %s/%s as the A2A bus credentials: it is not controlled by this PlatformAgent, " +
-		"so its passwords are of unknown origin. The agent workload and its bus are not reconciled until it is gone; " +
-		"delete it and the operator creates a fresh one (a controller reference is not a remedy: it would adopt those passwords as they are)"
-)
 
 // a2aCredsSecretUnownedError is a Secret at the bus credentials' name that this
 // PlatformAgent does not control. It is neither adopted nor repaired, so the
