@@ -5350,6 +5350,107 @@ def test_a_transport_exhausted_run_floors_its_purge_too(
     assert purge.endswith(" ".join(harness._shell_quote(a) for a in harness._purge_argv([_TASK_ID], floor=_FLOOR)))
 
 
+def _fan_out_capture(monkeypatch: pytest.MonkeyPatch, root: str, child: str, child_status: str = "done") -> None:
+    """A worker capture in which ``root``'s worker fanned out ``child``, which is ``child_status``."""
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, cards, to: harness.worker_trajectory.WorkerCapture(
+        summary={"cards": [
+            {"task": root, "status": "done", "fanned_out": [child], "children": [child]},
+            {"task": child, "status": child_status, "fanned_out": [], "children": []},
+        ]},
+    ))
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: pytest.fail(f"archived {ids}"))
+
+
+def test_a_purge_without_a_settle_takes_the_fan_out_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#1730: the paths that end a run without settling it purged only their roots, so a child a
+    worker fanned out (a Cluster Agent profile's card) stayed in that profile's digest."""
+    _fan_out_capture(monkeypatch, "t_root", "t_kid")
+    calls: list[tuple[list[str], list[str], int | None]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned), floor)))
+    harness._purge_with_fan_out(["t_root"], 5.0, _FLOOR)
+    assert calls == [(["t_root"], ["t_kid"], _FLOOR)]
+
+
+@pytest.mark.parametrize("capture", [lambda shell, cards, to: None, "raises"])
+def test_a_fan_out_that_cannot_be_read_still_purges_the_roots(monkeypatch: pytest.MonkeyPatch, capture: object) -> None:
+    """No capture (or one that raises) is the roots-only purge these paths did before, never none."""
+    def boom(shell, cards, to):
+        raise RuntimeError("board gone")
+
+    monkeypatch.setattr(harness.worker_trajectory, "capture", boom if capture == "raises" else capture)
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+    harness._purge_with_fan_out(["t_root"], 5.0, None)
+    assert calls == [(["t_root"], [])]
+
+
+def test_a_fanned_out_child_still_running_is_archived_before_the_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A card that ended can have a child that has not; the purge keeps a running card, so it is
+    archived first, as the session-door path always did."""
+    _fan_out_capture(monkeypatch, "t_root", "t_kid", child_status="running")
+    order: list[str] = []
+    monkeypatch.setattr(harness, "_archive_stalled_cards", lambda ids, to, floor=None: order.append(f"archive {ids}"))
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: order.append(f"purge {ids} {list(fanned)}"))
+    harness._purge_with_fan_out(["t_root"], 5.0, _FLOOR)
+    assert order == ["archive ['t_kid']", "purge ['t_root'] ['t_kid']"]
+
+
+def test_a_path_whose_board_just_failed_skips_the_fan_out_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``read_fan_out=False``: no capture (it would most likely fail too), the roots-only purge."""
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda *a: pytest.fail("read the fan-out"))
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+    harness._purge_with_fan_out(["t_root"], 5.0, None, read_fan_out=False)
+    assert calls == [(["t_root"], [])]
+
+
+def test_no_cards_is_no_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(harness, "_purge_card_state", lambda *a, **k: pytest.fail("purged nothing"))
+    harness._purge_with_fan_out([], 5.0, None)
+
+
+def test_an_infra_status_turn_purges_the_cards_its_worker_fanned_out(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The status-turn infrastructure path ends the run unsettled; its purge follows the fan-out now."""
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset({2})
+    stub_agent.fail_on_status = 502
+    stub_agent.fail_headers = {"X-Hermes-Failure-Reason": "rate_limit"}
+    _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
+def test_a_transport_exhausted_run_purges_the_cards_its_worker_fanned_out(
+    stub_agent: _StubAgentServer,
+    instant_polls: None,
+    recorded_pf_resets: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clocked_pod(monkeypatch, stub_agent)
+    stub_agent.turns = [_create_turn(), _show_turn("done")]
+    stub_agent.fail_on = frozenset(range(2, 2 + harness._MAX_TRANSPORT_FAILURES))
+    stub_agent.fail_on_status = 429
+    _fan_out_capture(monkeypatch, _TASK_ID, "t_cluster_kid")
+    calls: list[tuple[list[str], list[str]]] = []
+    monkeypatch.setattr(harness, "_purge_card_state", lambda ids, to, fanned=(), floor=None: calls.append((list(ids), list(fanned))))
+
+    result = KubeAgentsHarness().run("Find the root cause.")
+
+    assert result.errors[0].startswith(harness.INFRA_FAILURE_MARKER)
+    assert calls == [([_TASK_ID], ["t_cluster_kid"])]
+
+
 def test_an_infra_status_turn_floors_its_purge_too(
     stub_agent: _StubAgentServer,
     instant_polls: None,
