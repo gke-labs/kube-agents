@@ -21,8 +21,8 @@ These tests read the Dockerfile as instructions and hold:
 - it does not list python3-venv among the packages the image needs;
 - the last `RUN` of `platform` looks for the three packages and the directory
   again;
-- no shipped stage installs one of the packages, or calls `python3 -m venv`,
-  ensurepip or `python3 -m pip`.
+- no shipped stage installs one of the packages, calls `python3 -m venv`,
+  ensurepip or pip, installs pip or setuptools with uv, or seeds a `uv venv`.
 
 Each check also runs against a changed copy of the Dockerfile that breaks it.
 """
@@ -46,13 +46,15 @@ _WHEELS = "/usr/share/python-wheels"
 _PURGE = re.compile(r"apt-get purge -y --auto-remove ([^;]*);")
 _PURGED = "python3-venv"
 _ARCHIVE_READ = "apt-get update;"
-_GONE_LOOP = re.compile(r"for package in ([^;]*); do if dpkg-query [^;]*; then echo \"still installed after the purge")
+_GONE_LOOP = re.compile(
+    r"for package in ([^;]*); do if dpkg-query [^;|]*\| grep -q '\^\.i'; then echo \"still installed after the purge[^;]*; exit 1; fi; done"
+)
 _NEEDED_LOOP = re.compile(r"for package in ([^;]*); do dpkg-query [^;]*\|\| \{ echo \"the purge took a package")
 _NO_DIRECTORY = f"test ! -e {_WHEELS};"
 _NO_WHEEL = "test -z \"$(find /usr \\( -iname 'pip-*.whl' -o -iname 'setuptools-*.whl' \\) -print -quit)\";"
 _NO_ENSUREPIP = "if python3 -m ensurepip --version >/dev/null 2>&1; then echo \"ensurepip still runs after the purge\" >&2; exit 1; fi;"
 _BACK_LOOP = re.compile(
-    r"for package in ([^;]*); do if dpkg-query [^;]*; then echo \"purged in hermes-cleaned and back in the image"
+    r"for package in ([^;]*); do if dpkg-query [^;|]*\| grep -q '\^\.i'; then echo \"purged in hermes-cleaned and back in the image[^;]*; exit 1; fi; done"
 )
 
 # What brings the wheel into a shipped stage, or needs it there. A check that a
@@ -60,6 +62,9 @@ _BACK_LOOP = re.compile(
 _BRINGS = re.compile(
     r"apt(?:-get)?\s[^;&|]*\binstall\b[^;&|]*\s(?:python3(?:\.\d+)?-venv|python3-pip(?:-whl)?|python3-setuptools-whl)\b"
     r"|\s-m\s+(?:venv|ensurepip|pip)\b"
+    r"|(?<!uv )\bpip3?\s+install\b"
+    r"|\buv pip install\b[^;&|]*\s(?:pip|setuptools)(?:[=<>~!\s]|$)"
+    r"|\buv venv\b[^;&|]*\s--seed\b"
 )
 
 
@@ -155,6 +160,17 @@ class AgentImageNoPipWheelTest(unittest.TestCase):
                     f"does not fail on {package} left installed",
                 )
 
+    def test_a_check_loop_that_cannot_fail_is_caught(self) -> None:
+        for message, problem in (
+            ('echo "still installed after the purge: ${package}" >&2; exit 1; \\\n', "does not fail on python3-venv left installed"),
+            (
+                'echo "purged in hermes-cleaned and back in the image: ${package}" >&2; exit 1; fi',
+                "the last RUN of platform does not look for python3-venv",
+            ),
+        ):
+            with self.subTest(message=message):
+                self._caught(self._changed(message, message.replace(" exit 1;", "")), problem)
+
     def test_python3_venv_named_as_needed_is_caught(self) -> None:
         self._caught(
             self._changed(
@@ -194,6 +210,11 @@ class AgentImageNoPipWheelTest(unittest.TestCase):
             "RUN python3 -m venv /opt/env",
             "RUN /opt/hermes/.venv/bin/python3 -m ensurepip --upgrade",
             "RUN python3 -m pip install requests",
+            "RUN pip install requests",
+            "RUN pip3 install requests",
+            "RUN /usr/local/bin/uv pip install --python /opt/hermes/.venv/bin/python pip",
+            "RUN /usr/local/bin/uv pip install --python /opt/hermes/.venv/bin/python requests setuptools==80.0.0",
+            "RUN /usr/local/bin/uv venv --seed /tmp/env",
         ):
             with self.subTest(line=line):
                 self._caught(

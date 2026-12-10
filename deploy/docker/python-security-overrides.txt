@@ -29,7 +29,8 @@
 # gateway-health export passes (agent/monitoring/gateway_health_export.py), and
 # LoggingHandler, which the hermes_otel plugin imports for capture_logs. The
 # hold goes when the Hermes pin and HERMES_OTEL_REF use opentelemetry.logs;
-# remove the ignore entries in .github/dependabot.yml with it.
+# remove the ignore entries in .github/dependabot.yml with it, except the
+# opentelemetry-api one, which the admin console also needs (see there).
 #
 # Hermes pins certifi, pillow and pyjwt exactly in its core requirements, and
 # aiohttp, brotlicffi, httpx2, mcp and pyasn1 in its extras, so `uv pip check`

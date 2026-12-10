@@ -279,7 +279,7 @@ Other tests stay. A Python package in the venv and a package under `mcp-remote`'
 
 One value changes in a running agent: Hermes takes `code_version` in `gateway_state.json` from `pyproject.toml`, so it is `null`. `hermes --version` still prints the version.
 
-Four things follow for an install. Voice messages and text-to-speech do not work, because they need `ffmpeg`. The `browser` toolset has no browser to drive, so Hermes does not offer its tools even when a profile enables the toolset. A Python package that has no prebuilt wheel cannot be installed into the image, because there is no compiler. `python3 -m venv` cannot make an environment with `pip` in it, because the image has no `ensurepip`; `uv venv` makes one, and the image installs every Python package with `uv`.
+Four things follow for an install. Voice messages and text-to-speech do not work, because they need `ffmpeg`. The `browser` toolset has no browser to drive, so Hermes does not offer its tools even when a profile enables the toolset. A Python package that has no prebuilt wheel cannot be installed into the image, because there is no compiler. `python3 -m venv` stops, because the image has no `ensurepip`. `python3 -m venv --without-pip` and `uv venv` still make an environment, without `pip`; the image installs every Python package with `uv`.
 
 The `ARG` has no default, so every build path has to pass it — the image-build workflows, `make docker-build-agents` and `make docker-build-credential-proxy`, and `dev_rebuild_agent.sh` all read it from `tags.env`. A build that omits it fails rather than falling back to `latest`.
 

@@ -123,6 +123,9 @@ updates:
     # packages of the agent image below 1.46 too (0.67b0 for the three on that
     # scheme); its header says what 1.46.0 breaks there and what lifts the hold.
     # Each package pins the others exactly, so the rules below move together.
+    # The opentelemetry-api rule stays until both holds lift. The seven rules
+    # after it go with the hold of the agent image; until then they also hold
+    # the credential proxy's lock in the same directory, which pins the same set.
     ignore:
       - dependency-name: "websockets"
         versions:

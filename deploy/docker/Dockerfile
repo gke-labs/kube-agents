@@ -301,7 +301,7 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # (python3-pip-whl and python3-setuptools-whl). A scanner reports the pip in
 # that wheel, and Debian has no fixed package for trixie: its tracker marks the
 # finding a minor issue. Nothing here runs it: uv made Hermes'
-# venv and does every install of this file, no environment has a pip, and
+# venv and does every install of the agent image's stages, no environment has a pip, and
 # nothing in the image calls `python3 -m venv` or ensurepip. uv and uvx make an
 # environment without either. After the purge `python3 -m venv` stops with
 # Debian's "ensurepip is not available" message, and `--without-pip` still
@@ -355,7 +355,8 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # The Python packages are the ones in python-security-overrides.txt; that file
 # says how it is read and which of them Hermes pins, and
 # patches/apply_python_overrides.py holds the rules, each with its tests. A line
-# names a package Hermes' venv holds and is only ever an upgrade: a line Hermes
+# raises a package Hermes' venv holds, or names a dependency that a raised
+# package adds: a line Hermes
 # has reached or passed fails the build, so a Hermes bump cannot be moved back
 # to an older package by a line nobody dropped. Versions are compared as Python
 # versions, not as text. The install may move the file's packages and no other;
@@ -383,7 +384,10 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # and fails on a pin of a raised package anywhere else in Hermes' Python. The
 # imports after it are every module the raised packages install, read from
 # their metadata, and Hermes' own entry modules, so a bump that breaks one
-# fails here. agent-base runs the last checks on the finished environment,
+# fails here. The opentelemetry modules are named there too: the packages share
+# one namespace with no code of its own, so the import of the top-level name
+# loads nothing, and Hermes and its plugin load these modules only when they
+# export. agent-base runs the last checks on the finished environment,
 # after its own install.
 #
 # The copy then leaves out what only Hermes' build used: uv's cache under
@@ -541,7 +545,9 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-after.txt; \
     overrides closed /tmp/python-security-overrides.txt /tmp/python-before.txt /tmp/python-after.txt; \
     overrides pins /tmp/python-security-overrides.txt /opt/hermes; \
-    overrides imports /tmp/python-security-overrides.txt /opt/hermes run_agent model_tools gateway.run hermes_cli.main tools.mcp_tool; \
+    overrides imports /tmp/python-security-overrides.txt /opt/hermes run_agent model_tools gateway.run hermes_cli.main tools.mcp_tool \
+      opentelemetry.trace opentelemetry.sdk.trace.export opentelemetry.sdk._logs.export \
+      opentelemetry.exporter.otlp.proto.http.trace_exporter opentelemetry.exporter.otlp.proto.http._log_exporter opentelemetry.exporter.otlp.proto.http.metric_exporter; \
     rm -f /tmp/python-before.txt /tmp/python-after.txt /tmp/python-present.txt; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"; \
     rm -rf /tmp/node-compile-cache; \
