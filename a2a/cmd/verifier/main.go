@@ -130,8 +130,8 @@ func run() int {
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
 		if errors.Is(err, errCapBucketLimits) {
-			log.Error("refusing to serve: "+err.Error()+"; exiting, and every restart checks again",
-				"stream", capability.Stream)
+			log.Error("refusing to serve; exiting, and every restart checks again",
+				"stream", capability.Stream, "err", err)
 			return 1
 		}
 		if errors.Is(err, errBusClosed) {
