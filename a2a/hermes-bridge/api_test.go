@@ -747,7 +747,8 @@ func TestAPI_CancelDuringARunCapWaitEndsIt(t *testing.T) {
 // A shutdown ends a wait between two refusals on the card-id restatement too.
 // Its run holds the turn's first answer (answerHeld), so shutdownTasks leaves
 // the request to the worker and sends it no cancel; only the bridge's
-// stopping ends the wait. The task ends bridge-shutdown at once, with no
+// stopping ends the wait. The server ran no restatement, so the first answer
+// is still the turn's: the task completes with it as the result, with no
 // attempt after the shutdown and no turn stop, and Run returns (the
 // cleanup's check).
 func TestAPI_ShutdownDuringARunCapWaitEndsIt(t *testing.T) {
@@ -762,14 +763,15 @@ func TestAPI_ShutdownDuringARunCapWaitEndsIt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const taskID, contextID = "task-runcap-shutdown", "ctx-runcap-shutdown"
+			// A card id where the prompt asks about no task, so the bridge
+			// asks the session for the reply again.
+			const answer = "Checked the cluster; see t_0123abcd for the details."
 			restateKey := taskID + cardIDRestateKeySuffix
 			_, url := startServer(t)
 			refused := make(chan struct{}, 1)
 			stub := newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
 				if c.idempotency != restateKey {
-					// A card id where the prompt asks about no task, so the
-					// bridge asks the session for the reply again.
-					writeCompletion(w, c.sessionID, "Checked the cluster; see t_0123abcd for the details.")
+					writeCompletion(w, c.sessionID, answer)
 					return
 				}
 				tc.refuse(w)
@@ -801,8 +803,11 @@ func TestAPI_ShutdownDuringARunCapWaitEndsIt(t *testing.T) {
 			atStop := restatements()
 			stop()
 			task := waitTerminalFor(t, c, taskID, 5*time.Second)
-			if task.State != lib.StateFailed || terminalReason(t, task) != shutdownReason {
-				t.Fatalf("state = %s reason = %q, want failed %q", task.State, terminalReason(t, task), shutdownReason)
+			if task.State != lib.StateCompleted {
+				t.Fatalf("state = %s (%q), want completed: the shutdown dropped the answer the worker held", task.State, terminalText(t, url, taskID))
+			}
+			if got := artifactsNamed(t, url, taskID, lib.ArtifactResult); !slices.Equal(got, []string{answer}) {
+				t.Fatalf("result %q, want the turn's first answer", got)
 			}
 			if n := restatements(); n != atStop {
 				t.Fatalf("restatement requests = %d, %d at the shutdown: the shutdown ended the wait before the next attempt", n, atStop)
@@ -811,6 +816,46 @@ func TestAPI_ShutdownDuringARunCapWaitEndsIt(t *testing.T) {
 				t.Fatalf("stops = %v, want none: the server refused the restatement before it started", stops)
 			}
 		})
+	}
+}
+
+// A shutdown ends the connect retry on the card-id restatement as well. The
+// server stops listening as it answers the turn, and the answer closes its
+// connection, so the restatement's dial is refused; the run holds the first
+// answer, so no cancel ends that request, and only the bridge's stopping can
+// end the retry inside the task. The shutdown starts while the answer is on
+// its way (closing, then stopping, in Run's order), and the task completes
+// with the first answer.
+func TestAPI_ShutdownDuringARestatementConnectRetryKeepsTheAnswer(t *testing.T) {
+	const taskID, contextID = "task-restate-connect-shutdown", "ctx-restate-connect-shutdown"
+	const answer = "Checked the cluster; see t_0123abcd for the details."
+	_, url := startServer(t)
+	var stub atomic.Pointer[apiStub]
+	var bridge atomic.Pointer[Bridge]
+	stub.Store(newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+		_ = stub.Load().srv.Listener.Close()
+		b := bridge.Load()
+		b.closing.Store(true)
+		b.stopStopping()
+		w.Header().Set("Connection", "close")
+		writeCompletion(w, c.sessionID, answer)
+	}))
+	b, _ := startAPIBridgeHooked(t, url, stub.Load(), func(cfg *Config) {
+		cfg.APIConnectRetry = time.Minute
+		cfg.TaskDeadline = 2 * time.Minute
+	}, nil, func(net.Addr) bool { return true })
+	bridge.Store(b)
+	c := gatewayClient(t, url)
+	submitIn(t, c, taskID, contextID, "how is the cluster doing")
+	task := waitTerminalFor(t, c, taskID, 10*time.Second)
+	if task.State != lib.StateCompleted {
+		t.Fatalf("state = %s (%q), want completed: the shutdown dropped the answer the worker held", task.State, terminalText(t, url, taskID))
+	}
+	if got := artifactsNamed(t, url, taskID, lib.ArtifactResult); !slices.Equal(got, []string{answer}) {
+		t.Fatalf("result %q, want the turn's first answer", got)
+	}
+	if n := len(stub.Load().seen()); n != 1 {
+		t.Fatalf("%d requests reached the server, want the turn's alone", n)
 	}
 }
 

@@ -319,11 +319,12 @@ takes the token up to the next space, so `bus-publish-failed at working` reads a
 reasons, the bridge's `bridge-shutdown`, `bridge-queue-overflow`, `bus-publish-failed`,
 `spawn-failed`, `bridge-died-without-terminal-event`, `hermes-rate-limited` (a turn that gave
 up on the provider's rate limit or billing, Hermes's exit 75 or the API server's
-`X-Hermes-Failure-Reason` header, or the API server's concurrent-run cap still answering 429
-once the bridge's retry runs out) and
+`X-Hermes-Failure-Reason` header, the API server's concurrent-run cap still answering 429
+once the bridge's retry runs out, or any other 429 the API server answered) and
 `hermes-api-unreachable` (the bridge never got a response from the pod's API server),
 `hermes-api-refused` (the API server refused the request before any turn ran: a 4xx other than
-429, or the gateway drain's 503 still answered once the bridge's retry runs out) and
+429, or the 503 the API server answers while the Hermes gateway drains, still answered once the
+bridge's retry runs out) and
 `session-busy` (the task's deadline passed while it waited for its session's previous turn, so
 no request was sent) and `internal-panic` (the bridge or the worker adapter recovered a panic
 while handling the task and ended it with no answer), and the worker adapter's `worker-evicted`

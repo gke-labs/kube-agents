@@ -464,7 +464,7 @@ trace. With no key the bridge is refused at start, whether `BRIDGE_EXECUTOR` is 
 unset.
 
 A 429 at the API server's concurrent-run cap, `gateway.api_server.max_concurrent_runs`, and a 503
-while the gateway drains its work refuse a request before the agent runs anything and ask the
+while the Hermes gateway drains its work refuse a request before the agent runs anything and ask the
 client to send it again. Neither names a failure reason (`X-Hermes-Failure-Reason`), and each
 names its own error code: `rate_limit_exceeded` and `gateway_draining`. The bridge sends such a
 request again for up to five minutes (`DefaultAPIRunCapRetry` in `api.go`): the first wait is a
@@ -627,7 +627,8 @@ or task id (`t_` and eight hex characters) when the turn's prompt, the user's wo
 card, board or kanban is asked for again, once, with a fixed user message in the same session under
 the turn's Idempotency-Key plus `/restate-card-id`, and the restated reply is the turn's answer; a
 restated reply that still names an id is delivered as it is, with a `card-id-restated` warning in
-the log. The chat UX rule keeps ids out of user text outside a board read, the Planning Agent's SOUL
+the log, and so is the first reply when a shutdown ends the restatement before the server runs it,
+in the wait after a refusal or in the connect retry. The chat UX rule keeps ids out of user text outside a board read, the Planning Agent's SOUL
 says so, and in a thread whose earlier replies carry an id the model copied them all the same
 (`card_id_leak.go`). The CLI executor has no such step. Output that never passes the bridge is not guarded: a kanban card's result
 posted by the notifier, a reply from Hermes's own gateway platform (Teams), and cron deliveries on every leg, `report_to_chat` included. The scheduled `deliver: "chat"` report of a
@@ -843,9 +844,10 @@ route gives every turn running in that session upstream's hard interrupt and pro
 pair `/v1/runs/{run_id}/stop` uses, interrupts a turn whose agent did not exist yet as soon as it
 does, and answers once they have ended or after 10 s; the bridge waits up to 15 s and holds the
 session's turn meanwhile. A stopped turn's `kanban_create` is refused. A server without the
-route answers 404, logged, and the turn runs on. A shutdown and the deadline send no stop, and
-neither does a cancel that ends the wait between two refused attempts ("Executors" above), since
-the server started no turn.
+route answers 404, logged, and the turn runs on. A shutdown sends no stop, and neither does a
+cancel that ends the wait between two refused attempts ("Executors" above), since the server
+started no turn. The deadline sends one only to the card synthesis turn ("Activity" below), as
+that turn's own four-minute limit does.
 Turns on one session run one at a time; a task still waiting for the previous turn
 when its deadline passes ends `reason: session-busy - waited <d> for the session's previous
 turn; no request was sent`, and one cancelled while waiting ends `canceled-before-start`. The

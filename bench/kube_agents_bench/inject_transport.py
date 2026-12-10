@@ -502,7 +502,7 @@ REASON_BUS_SUBSCRIBE_FAILED = "bus-subscribe-failed"
 # retries exhausted the 429 window; exit 75, EX_TEMPFAIL, the code Hermes
 # reserves for both, or the API server's X-Hermes-Failure-Reason header), or
 # the API server still refused the turn at its concurrent-run cap once the
-# bridge's retry ran out. A quota storm is the install's, not the persona's:
+# bridge's retry ran out, or answered any other 429. A quota storm is the install's, not the persona's:
 # the turn never got an answer to grade.
 REASON_HERMES_RATE_LIMITED = "hermes-rate-limited"
 # The bridge's api executor got no response from the pod's Hermes API server:

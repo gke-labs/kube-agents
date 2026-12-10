@@ -653,7 +653,10 @@ func apiTurnKey(taskID string, steer *lib.Envelope) string {
 // this finalized it - including a follow-up's turn that found the task
 // canceled, past its deadline or the bridge stopping, which sends nothing
 // and ends the task with prev still attached as the result
-// (finalizeTurnNotSent).
+// (finalizeTurnNotSent). A request sent while the worker holds the turn's
+// answer, the card-id restatement, which passes that answer as prev, returns
+// prev and true when the bridge's stopping ends it before a turn ran
+// (heldAnswerStands): the answer is still the turn's.
 // key is the turn's Idempotency-Key (apiTurnKey), or that key with a suffix
 // for a second request the same turn makes (card_id_leak.go).
 func (b *Bridge) apiTurn(run *taskRun, taskCtx context.Context, sessionID, prompt string, steer *lib.Envelope, turn int, prev, key string) (string, bool) {
@@ -712,6 +715,11 @@ func (b *Bridge) apiTurn(run *taskRun, taskCtx context.Context, sessionID, promp
 
 	resp, connectedAt, err := b.sendTurn(taskCtx, req, body, run.origin.TaskID, turn)
 	if err != nil {
+		if b.heldAnswerStands(run, err) {
+			b.cfg.Logger.Warn("the bridge stopped before the card-id restatement ran; the turn's answer is delivered as it is",
+				"task", run.origin.TaskID, "turn", turn, "reason", cardIDRestateLog)
+			return prev, true
+		}
 		b.finalizeAPIError(run, taskCtx, err, turn)
 		b.stopCanceledTurn(run, sessionID, err)
 		return "", false
@@ -817,11 +825,13 @@ func (b *Bridge) apiTurn(run *taskRun, taskCtx context.Context, sessionID, promp
 }
 
 // sendAPI sends req, retrying a refused connection every
-// apiConnectRetryInterval for up to Config.APIConnectRetry while ctx lasts.
+// apiConnectRetryInterval for up to Config.APIConnectRetry while ctx lasts
+// and stop is open: stop is the bridge's stopping, which ends the retry of a
+// request no cancelReq ends at a shutdown (sendTurn).
 // A response of any status is returned as it is; an error is wrapped in
 // errNeverConnected when no attempt got a connection, so no request was
 // sent.
-func (b *Bridge) sendAPI(ctx context.Context, req *http.Request, body []byte) (*http.Response, time.Time, error) {
+func (b *Bridge) sendAPI(ctx context.Context, stop <-chan struct{}, req *http.Request, body []byte) (*http.Response, time.Time, error) {
 	// connectedAt is when the attempt that got a connection got it, as
 	// UnixNano, so the turn's clock starts at the request the server
 	// received rather than at the first refused dial.
@@ -848,6 +858,8 @@ func (b *Bridge) sendAPI(ctx context.Context, req *http.Request, body []byte) (*
 		select {
 		case <-ctx.Done():
 			return nil, time.Time{}, neverConnected(err)
+		case <-stop:
+			return nil, time.Time{}, neverConnected(err)
 		case <-time.After(apiConnectRetryInterval):
 		}
 		req = req.Clone(ctx)
@@ -867,11 +879,12 @@ func (b *Bridge) sendAPI(ctx context.Context, req *http.Request, body []byte) (*
 // under it. A wait that would end past the window is not started, and the
 // last refusal is returned for the caller to read as the turn's answer. A
 // cancel or a shutdown that ends a wait returns its context's error wrapped
-// in errRefusedBeforeTurn. The bridge's stopping ends a wait as well as ctx
-// does: shutdownTasks leaves a run whose worker holds an answer (answerHeld)
-// to it, and the card-id restatement is sent with the turn's first answer
-// held, so no cancelReq ends that request's ctx. taskID and turn name the
-// turn in the log.
+// in errRefusedBeforeTurn. The bridge's stopping ends a wait, and sendAPI's
+// connect retry, as well as ctx does: shutdownTasks leaves a run whose worker
+// holds an answer (answerHeld) to it, and the card-id restatement is sent
+// with the turn's first answer held, so no cancelReq ends that request's ctx,
+// and apiTurn delivers that answer (heldAnswerStands). taskID and turn name
+// the turn in the log.
 func (b *Bridge) sendTurn(ctx context.Context, req *http.Request, body []byte, taskID string, turn int) (*http.Response, time.Time, error) {
 	var first, giveUp time.Time
 	wait := apiRunCapFirstWait
@@ -880,7 +893,7 @@ func (b *Bridge) sendTurn(ctx context.Context, req *http.Request, body []byte, t
 		stopping = context.Background() // a bridge New did not build: never stopping
 	}
 	for refusals := 0; ; refusals++ {
-		resp, connectedAt, err := b.sendAPI(ctx, req, body)
+		resp, connectedAt, err := b.sendAPI(ctx, stopping.Done(), req, body)
 		if err != nil || !b.readRefusal(resp) {
 			if err == nil && refusals > 0 {
 				// Logged when the answer arrives, which for a turn the
@@ -1050,6 +1063,22 @@ func (b *Bridge) finalizeAPIError(run *taskRun, reqCtx context.Context, err erro
 	default:
 		b.finalize(run, lib.StateFailed, fmt.Sprintf("reason: hermes-api-unreachable - %v%s", err, turnNote(turn)), nil)
 	}
+}
+
+// heldAnswerStands reports whether err ended, before a turn ran, a request the
+// worker sent while it held the turn's answer (answerHeld), and the bridge's
+// stopping is why. The card-id restatement is that request: it is sent with
+// the first answer held, and shutdownTasks leaves its run to this worker, so
+// the answer is still the turn's. It goes out as the result, as nextSteer
+// makes the current answer the deliverable at a shutdown. A cancel ends the
+// task canceled, as before.
+func (b *Bridge) heldAnswerStands(run *taskRun, err error) bool {
+	if !b.closing.Load() || run.canceled.Load() || !(errors.Is(err, errRefusedBeforeTurn) || errors.Is(err, errNeverConnected)) {
+		return false
+	}
+	run.mu.Lock()
+	defer run.mu.Unlock()
+	return run.state == stateRunning && run.answerHeld
 }
 
 // newAPIClient is the HTTP client the API executor uses: no client timeout
