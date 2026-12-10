@@ -225,6 +225,12 @@ func (g *Gateway) noticeChildWaiting(ctx context.Context, rec *SessionRecord) {
 	if !still {
 		return
 	}
+	// The dispatcher's hold notice already says the child is queued and why
+	// (applyHoldNotice, #4362); the waiting notice says only that it hasn't
+	// started, so it would replace the cause with less.
+	if rs.holdNoticeShown {
+		return
+	}
 	// The line names the agent, so the delegation note the relay appends
 	// (LineNote, "(delegated to …)") would only repeat it; the relay's next
 	// render past submitted puts the note back.

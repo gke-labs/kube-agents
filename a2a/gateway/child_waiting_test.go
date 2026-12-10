@@ -142,6 +142,23 @@ func TestTheWaitingNoticeSkipsDoorsAndStartedChildren(t *testing.T) {
 	}
 }
 
+// A child whose line shows the dispatcher's hold notice keeps it: the waiting
+// notice says less (that it hasn't started, not why) and would replace it
+// (#4362).
+func TestTheWaitingNoticeLeavesAHoldNoticeInPlace(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	seedWaitingChild(t, r, "discord:g1/held", "task-held", "msg-held", "read", "discord", waitingNoticeAfter+10*time.Second)
+	r.g.mu.Lock()
+	r.g.relays["task-held"].holdNoticeShown = true
+	r.g.mu.Unlock()
+	r.g.reapOnce(ctx)
+	if got := waitingEdits(r.adapter, "msg-held"); len(got) != 0 {
+		t.Fatalf("the waiting notice replaced the hold notice: %q", got)
+	}
+}
+
 // At the grace, a waiting child's line is closed in place (no ⏳ left, says
 // it didn't start and what the next message does) instead of the grace's
 // separate post; the grace itself is unchanged.
