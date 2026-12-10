@@ -133,15 +133,17 @@ func TestADelegatingTurnIsOneTaskToTheObserver(t *testing.T) {
 	for _, tc := range []struct {
 		name, backend, conv string
 		tweak               func(t *testing.T) func(*Config)
-		// The wake's closing guide: a door caller never saw the child's
-		// result, so its wake gives the whole answer; a chat room did.
+		// The wake's closing guide: an A2A caller never saw the child's
+		// result, so its wake gives the whole answer; the inject transcript
+		// carries the posted result, and its caller reads the wake's reply as
+		// the answer (#8908); a chat room saw it.
 		guide string
 	}{
-		{"the A2A door", a2aBackend, "a2a:agent-1001/ctx-one", doorDelegation, wakeReplyGuideFor(true, true)},
+		{"the A2A door", a2aBackend, "a2a:agent-1001/ctx-one", doorDelegation, wakeReplyGuideFor(wakeUnseen, true)},
 		{"the inject door", injectBackend, injectKeyPrefix + "case-one", func(t *testing.T) func(*Config) {
 			return func(c *Config) { armInjectMap(t, c) }
-		}, wakeReplyGuideFor(true, true)},
-		{"a chat backend", "", "discord:g1/t-one", func(*testing.T) func(*Config) { return nil }, wakeReplyGuideFor(false, true)},
+		}, wakeReplyGuideFor(wakeSawResult, true)},
+		{"a chat backend", "", "discord:g1/t-one", func(*testing.T) func(*Config) { return nil }, wakeReplyGuideFor(wakeInChat, true)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, spawn, obs := startObservedRig(t, tc.tweak(t))
