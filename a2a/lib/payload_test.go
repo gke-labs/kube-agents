@@ -1060,3 +1060,41 @@ func TestSessionTurnCredentialSizeCap(t *testing.T) {
 		t.Errorf("a token of %d bytes: read %v %v, want refused", len(over), ok, err)
 	}
 }
+
+// TestChildWaitRoundTripsAndSkipsWhatIsNotOne (#7904): the childWait part
+// reads back from the parts of a working status, beside its text; a data part
+// that isn't one, or one with no task outstanding, isn't taken for it.
+func TestChildWaitRoundTripsAndSkipsWhatIsNotOne(t *testing.T) {
+	part, err := ChildWaitPart(ChildWait{Outstanding: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := ChildWaitOf([]Part{{Kind: "text", Text: "waiting on 2 delegated tasks"}, part})
+	if !ok || got.Outstanding != 2 || got.Closed {
+		t.Fatalf("ChildWaitOf = %+v, %v; want outstanding 2, open", got, ok)
+	}
+	closed, err := ChildWaitPart(ChildWait{Closed: true, Round: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ChildWaitOf([]Part{closed}); !ok || !got.Closed || got.Round != 2 || got.Outstanding != 0 {
+		t.Fatalf("ChildWaitOf(closed) = %+v, %v; want closed, round 2", got, ok)
+	}
+	steer, err := SteerNoticePart(SteerNotice{Steer: SteerQueued, EnvelopeID: "e1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, parts := range map[string][]Part{
+		"no parts":          nil,
+		"text only":         {{Kind: "text", Text: "waiting on 1 delegated task"}},
+		"a steer notice":    {steer},
+		"none out":          {{Kind: "data", Data: []byte(`{"childWait":{"outstanding":0}}`)}},
+		"not an object":     {{Kind: "data", Data: []byte(`[1]`)}},
+		"wrong type":        {{Kind: "data", Data: []byte(`{"childWait":{"outstanding":"2"}}`)}},
+		"closed, bad round": {{Kind: "data", Data: []byte(`{"childWait":{"closed":true,"round":-1}}`)}},
+	} {
+		if w, ok := ChildWaitOf(parts); ok {
+			t.Errorf("%s: read as a child wait: %+v", name, w)
+		}
+	}
+}

@@ -372,6 +372,7 @@ AUDITS: dict[str, AuditSpec] = {
             "observability-agent-oom-or-crashloop",
             "fluentbit-cpu-throttling-backpressure",
             "hostpath-mount-propagation",
+            "pid-exhaustion",
         ),
         # §4a of the SOP: the four checks that judge a posture rather than a
         # fault, and so the only four a repository declaration may keep off the
@@ -1468,6 +1469,7 @@ CHECK_PHRASES = {
     "observability-agent-oom-or-crashloop": "{object} is OOM-killed, crash-looping, or unschedulable",
     "fluentbit-cpu-throttling-backpressure": "{object} is throttled at its CPU limit",
     "hostpath-mount-propagation": "{object} mounts a host path with mount propagation",
+    "pid-exhaustion": "{object} starts processes on a pool with no pod PID limit",
     # Fleet Waste Audit
     "overrequest": "{object} requests far more than it uses",
     "orphan-pv": "{object} is a volume nothing uses",

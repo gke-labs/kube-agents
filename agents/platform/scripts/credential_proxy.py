@@ -4130,6 +4130,37 @@ REPORT_DECLARED_PREFIX = "declared-"
 # held equal by test_audit_report_routes.py): a record over it is not stored, so
 # it is refused here before the store is asked.
 REPORT_DECLARED_MAX_BYTES = 256 * 1024
+# The refusal codes a failed declared-intent search names in the broker's log
+# line (#8487), so an operator can tell a repository over the snapshot ceiling
+# from a credential or git failure: the codes VcsBroker.declared_intent_record
+# can raise (_require_managed, then a managed `snapshot` of the default branch,
+# with no `paths`). A closed list: any other code, or a code
+# that is not one of these strings, is logged as `other`, because a
+# WorkspaceError's fields are not otherwise held to a vocabulary and the line
+# must never carry git's or a forge's own words (a URL can hold a token).
+DECLARED_INTENT_FAILURE_CODES = frozenset({
+    "BASE_BRANCH_MISSING",
+    "CLONE_TOO_LARGE",
+    "DECLARED_INTENT_NOT_MANAGED",
+    "FORGE_CREDENTIAL_UNAVAILABLE",
+    "FORGE_UNAUTHENTICATED",
+    "GIT_FAILED",
+    "SNAPSHOT_TOO_LARGE",
+})
+DECLARED_INTENT_OTHER_CODE = "other"
+
+
+def declared_intent_failure_code(exc: BaseException) -> str:
+    """The code a failed declared-intent search logs: one of DECLARED_INTENT_FAILURE_CODES, or `other`."""
+    fields = getattr(exc, "fields", None) if isinstance(exc, providers.WorkspaceError) else None
+    code = fields.get("code") if isinstance(fields, dict) else None
+    # The list's own string, never the caller's: a str subclass can equal a
+    # listed code and still print something else.
+    if type(code) is str:
+        for listed in DECLARED_INTENT_FAILURE_CODES:
+            if code == listed:
+                return listed
+    return DECLARED_INTENT_OTHER_CODE
 _declared_record_locks: dict[str, list] = {}
 _declared_record_locks_guard = threading.Lock()
 
@@ -20776,8 +20807,12 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 _route_declared_intent_log()
                 record = self.vcs.declared_intent_record(repo, audit_id, run_id)
             except Exception as exc:  # noqa: BLE001 - every failure writes nothing
-                # The type alone: git's and the forge's text can carry a URL.
-                LOGGER.warning("declared-intent search failed audit=%s type=%s", audit_id, type(exc).__name__)
+                # The type and a code from a closed list, never the message:
+                # git's and the forge's text can carry a URL.
+                LOGGER.warning(
+                    "declared-intent search failed audit=%s type=%s code=%s",
+                    audit_id, type(exc).__name__, declared_intent_failure_code(exc),
+                )
                 refusal = (HTTPStatus.BAD_GATEWAY, "DECLARED_INTENT_SEARCH_FAILED", "the declared-intent search failed")
         data = b""
         if refusal is None:
