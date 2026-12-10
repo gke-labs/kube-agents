@@ -239,6 +239,13 @@ type DispatchAccept struct {
 	Accepted bool   `json:"accepted"`
 	// Reason says why an offer is declined.
 	Reason string `json:"reason,omitempty"`
+	// RestartsAfterTask says that the worker ends after each task that
+	// reached its start, so that the kubelet starts its container again.
+	// Only a profile worker that runs this way sets it (the worker adapter's
+	// RestartAfterTask), on each answer; every other worker leaves the key
+	// out. No reader uses it yet: the dispatcher decodes it and does nothing
+	// with it.
+	RestartsAfterTask bool `json:"restartsAfterTask,omitempty"`
 }
 
 // Validate reports the first way a is malformed, or nil.

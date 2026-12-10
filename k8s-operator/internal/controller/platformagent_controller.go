@@ -90,11 +90,13 @@ const (
 	minIPv6CIDRPrefix           = 48
 	maxCIDRsPerAnnotation       = 50
 
-	// The two keys of the <agent>-gitops-state ConfigMap the minter policy is
-	// synced from: managed_repos renders write policies, context_repos read-only
-	// ones. gitops_workspace.py names the same two keys on the agent side.
+	// The three keys of the <agent>-gitops-state ConfigMap the minter policy is
+	// synced from: managed_repos renders write policies, context_repos and
+	// project_repos read-only ones. gitops_workspace.py names the same three
+	// keys on the agent side.
 	gitopsStateManagedReposKey = "managed_repos"
 	gitopsStateContextReposKey = "context_repos"
+	gitopsStateProjectReposKey = "project_repos"
 	// gitopsStateGitHubHostKey is the install's GitHub host, written only when
 	// it is a GitHub Enterprise Server host. The agent reads it, with
 	// github.com as the default, so a github.com install carries no key.
@@ -366,6 +368,7 @@ const (
 	hostPathDroppedReason        = "HostPathVolumeDropped"
 	watcherTokenDroppedReason    = "WatcherTokenVolumeDropped" // #nosec G101 -- Condition reason, not a credential
 	caBundleDroppedReason        = "A2ACABundleEntryDropped"
+	gatewayVolumeDroppedReason   = "OperatorVolumeEntryDropped"
 	// hostPathDroppedEntryFormat renders one dropped entry as the author would
 	// find it in the spec: field, index, name, and the host path it asked for.
 	hostPathDroppedEntryFormat = "%s[%d] %q (hostPath %s)"
@@ -432,6 +435,17 @@ const (
 		"name, or a mount at, under or above that path, is refused by the API server or replaces or hides the bundle. " +
 		"A container that mounts " + agentv1alpha1.A2ANATSCAVolumeName + " by name gets the operator's bundle. Remove " +
 		"the entries from the spec to clear this condition."
+	// gatewayVolumeDroppedMessageFormat is the same condition's report of the
+	// entries stripGatewayReservedVolumes and the credential mount strips
+	// take (#8853). The webhook refuses them, so a CR reaches the strip only
+	// when admission did not run, or for a credential mount the stored object
+	// already had (the webhook's ratchet).
+	gatewayVolumeDroppedMessageFormat = "Entries that shadow a volume the operator renders into the agent Pod, or mount " +
+		"one of its credential volumes, are left out of the Pod template the operator renders: %s. A second volume under " +
+		"one of those names is refused by the API server. The credential volumes are mounted only by the operator's " +
+		"own containers, and by the declared bridge sidecar for the two the rendered bridge carries (" +
+		agentCredentialProxyTokenVolume + ", " + shellSandboxClientKeyVolume + "). A container that mounts any other " +
+		"operator volume by name gets the operator's volume. Remove the entries from the spec to clear this condition."
 	hostPathDroppedEntrySeparator = ", "
 	// hostPathDroppedEntryBudget bounds the joined entries, and
 	// hostPathDroppedOverflowFormat counts whatever did not fit. Volume names
@@ -2484,7 +2498,7 @@ func parseManagedRepos(raw string) ([]string, error) {
 // reconcileGitopsStateConfigMap ensures the <agent-name>-gitops-state ConfigMap exists to track
 // the agent's repositories. The repositories declared in spec.integration.repositories (or the
 // deprecated spec.integration.github.gitRepo) are seeded into it — the GitOps and managed ones
-// into managed_repos, the context ones into context_repos — and kept present on subsequent
+// into managed_repos, the context ones into context_repos, the project ones into project_repos — and kept present on subsequent
 // reconciles without removing any additional repositories added to the ConfigMap.
 //
 // Repository lifecycle and removal:
@@ -2511,7 +2525,7 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 			if err := r.Create(ctx, cm); err != nil {
 				return err
 			}
-			return r.syncGithubTokenMinterConfigMap(ctx, agent, cm.Data[gitopsStateManagedReposKey], cm.Data[gitopsStateContextReposKey])
+			return r.syncGithubTokenMinterConfigMap(ctx, agent, cm.Data[gitopsStateManagedReposKey], cm.Data[gitopsStateContextReposKey], cm.Data[gitopsStateProjectReposKey])
 		}
 		return err
 	}
@@ -2523,7 +2537,7 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 	// understand would lose it.
 	updated := false
 	gitops := seededGitOpsEntry(agent)
-	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey} {
+	for _, key := range []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey} {
 		seeded := cm.Data[key]
 		if seeded == "" {
 			continue
@@ -2636,7 +2650,7 @@ func (r *PlatformAgentReconciler) reconcileGitopsStateConfigMap(ctx context.Cont
 		}
 	}
 
-	return r.syncGithubTokenMinterConfigMap(ctx, agent, found.Data[gitopsStateManagedReposKey], found.Data[gitopsStateContextReposKey])
+	return r.syncGithubTokenMinterConfigMap(ctx, agent, found.Data[gitopsStateManagedReposKey], found.Data[gitopsStateContextReposKey], found.Data[gitopsStateProjectReposKey])
 }
 
 // twoGitOpsLogged holds the PlatformAgents, as namespace/name, for which
@@ -3161,7 +3175,7 @@ func minterPrimaryOrg(agent *agentv1alpha1.PlatformAgent) (primaryOrg, skip stri
 // revocation that silently does not happen is what a condition reports. It is
 // nil where the sync would not run, or would have nothing to prune: no minter
 // ConfigMap, no base template, or no policy the operator tracks.
-func (r *PlatformAgentReconciler) minterHeldEntries(ctx context.Context, agent *agentv1alpha1.PlatformAgent, managedReposStr, contextReposStr string) []string {
+func (r *PlatformAgentReconciler) minterHeldEntries(ctx context.Context, agent *agentv1alpha1.PlatformAgent, managedReposStr, contextReposStr, projectReposStr string) []string {
 	minterCM := &corev1.ConfigMap{}
 	if err := r.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, minterCM); err != nil {
 		return nil
@@ -3177,10 +3191,11 @@ func (r *PlatformAgentReconciler) minterHeldEntries(ctx context.Context, agent *
 	githubHost := minterGitHubHost(agent)
 	_, managed, errManaged := minterBareRepos(logr.Discard(), managedReposStr, primaryOrg, githubHost, gitopsStateManagedReposKey)
 	_, contextHeld, errContext := minterBareRepos(logr.Discard(), contextReposStr, primaryOrg, githubHost, gitopsStateContextReposKey)
-	if errManaged != nil || errContext != nil {
+	_, projectHeld, errProject := minterBareRepos(logr.Discard(), projectReposStr, primaryOrg, githubHost, gitopsStateProjectReposKey)
+	if errManaged != nil || errContext != nil || errProject != nil {
 		return nil
 	}
-	return slices.Concat(managed, contextHeld)
+	return slices.Concat(managed, contextHeld, projectHeld)
 }
 
 // minterHeldMessage names at most minterHeldEntriesShown held entries, by the
@@ -3198,7 +3213,7 @@ func minterHeldMessage(cmName string, held []string) string {
 // syncGithubTokenMinterConfigMap ensures that for every repository in managed_repos that belongs
 // to the primary GitHub organization (minterPrimaryOrg, from the declaration), a corresponding <repo>.yaml
 // entry exists in github-token-minter-config ConfigMap, and that every same-organization
-// repository in context_repos has a <repo>.yaml carrying the read-only scope alone.
+// repository in context_repos or project_repos has a <repo>.yaml carrying the read-only scope alone.
 // Repositories belonging to a different organization are skipped because the minter instance is
 // bound to the primary organization directory (/etc/minty/<primary-org>/).
 //
@@ -3207,7 +3222,9 @@ func minterHeldMessage(cmName string, held []string) string {
 // minterReadScope, listing that one repository (renderReadOnlyPolicy): the broker mints from it
 // for its own clone and nothing else, so a private context repository is readable without a
 // write token ever covering it. A repository in both lists is managed and keeps the write
-// rendering. A default.yaml without the read scope renders no context policies.
+// rendering. A project repository's policy is a context one's: the broker mints it only for the
+// planner's and the curator's reads. A repository in project_repos is never managed, as the
+// broker's write gate has it, so it renders read-only whatever else lists it. A default.yaml without the read scope renders neither.
 //
 // One repository per key, not the whole list in every key. Each key used to carry every same-org
 // repository of its kind, which made the ConfigMap quadratic in the repository count: with the
@@ -3221,10 +3238,10 @@ func minterHeldMessage(cmName string, held []string) string {
 // adopting pre-rendered chart or template keys). Hand-editing <repo>.yaml keys for active
 // repositories is unsupported: custom edits will be overwritten with policy rendered from
 // default.yaml on reconcile, and the key will be pruned when the repository is unregistered from
-// both lists — unless a GitHub entry in either list cannot be read, which holds all pruning
+// every list — unless a GitHub entry in any list cannot be read, which holds all pruning
 // (Degraded/MinterPruningHeld) until it is fixed. Keys for repositories present in neither list
 // (and default.yaml itself) are never claimed or pruned.
-func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Context, agent *agentv1alpha1.PlatformAgent, managedReposStr, contextReposStr string) error {
+func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Context, agent *agentv1alpha1.PlatformAgent, managedReposStr, contextReposStr, projectReposStr string) error {
 	logger := logf.FromContext(ctx)
 	minterCM := &corev1.ConfigMap{}
 	err := r.Get(ctx, client.ObjectKey{Name: minterConfigMapName, Namespace: agent.Namespace}, minterCM)
@@ -3246,6 +3263,7 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 
 	managedReposStr = strings.TrimSpace(managedReposStr)
 	contextReposStr = strings.TrimSpace(contextReposStr)
+	projectReposStr = strings.TrimSpace(projectReposStr)
 
 	// Read operator-managed keys from annotation
 	existingAnn := ""
@@ -3254,8 +3272,8 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 	}
 	operatorManagedKeys := parseManagedKeysAnnotation(existingAnn)
 
-	// If both lists are empty and no keys are tracked as operator-managed, no-op to avoid touching unmanaged keys.
-	if managedReposStr == "" && contextReposStr == "" && len(operatorManagedKeys) == 0 {
+	// If every list is empty and no keys are tracked as operator-managed, no-op to avoid touching unmanaged keys.
+	if managedReposStr == "" && contextReposStr == "" && projectReposStr == "" && len(operatorManagedKeys) == 0 {
 		return nil
 	}
 
@@ -3265,7 +3283,7 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 		return nil
 	}
 
-	// Both lists are parsed before anything is computed from either: an
+	// Every list is parsed before anything is computed from any: an
 	// unparseable one skips the sync and leaves the ConfigMap as it is, as the
 	// managed-only sync always did. Treating it as empty would prune every
 	// tracked policy and break every write until the JSON was repaired.
@@ -3280,12 +3298,25 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateContextReposKey)
 		return nil
 	}
-	unreadable := slices.Concat(unreadableManaged, unreadableContext)
-	// Managed wins: a repository registered in both lists is written to, so its
-	// policy is the write one, and it is left out of the read-only list too.
+	projectCandidates, unreadableProject, err := minterBareRepos(logger, projectReposStr, primaryOrg, githubHost, gitopsStateProjectReposKey)
+	if err != nil {
+		logger.Error(err, "skipping minter policy sync due to unparseable repository list in ConfigMap", "list", gitopsStateProjectReposKey)
+		return nil
+	}
+	unreadable := slices.Concat(unreadableManaged, unreadableContext, unreadableProject)
+	// A project repository is never managed, whatever else lists it, in any
+	// letter case (GitHub's names are case-insensitive): the broker's write
+	// gate refuses it, so no write policy covers it either.
+	allBareRepos = slices.DeleteFunc(allBareRepos, func(bareRepo string) bool {
+		return slices.ContainsFunc(projectCandidates, func(p string) bool { return strings.EqualFold(p, bareRepo) })
+	})
+	// Otherwise managed wins: a repository registered in managed_repos and
+	// context_repos is written to, so its policy is the write one, and it is
+	// left out of the read-only list. Context and project repositories render
+	// alike.
 	var contextBareRepos []string
-	for _, bareRepo := range contextCandidates {
-		if !slices.Contains(allBareRepos, bareRepo) {
+	for _, bareRepo := range slices.Concat(contextCandidates, projectCandidates) {
+		if !slices.Contains(allBareRepos, bareRepo) && !slices.Contains(contextBareRepos, bareRepo) {
 			contextBareRepos = append(contextBareRepos, bareRepo)
 		}
 	}
@@ -3300,7 +3331,7 @@ func (r *PlatformAgentReconciler) syncGithubTokenMinterConfigMap(ctx context.Con
 	for _, bareRepo := range contextBareRepos {
 		readContent, ok := renderReadOnlyPolicy(baseTemplate, []string{bareRepo})
 		if !ok {
-			logger.Info("skipping context_repos in minter policy sync; default.yaml has no read-only scope",
+			logger.Info("skipping context_repos and project_repos in minter policy sync; default.yaml has no read-only scope",
 				"scope", minterReadScope, "repos", contextBareRepos)
 			break
 		}
@@ -5701,7 +5732,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 				}
 			}
 			if managedReposErr == nil {
-				minterHeld = r.minterHeldEntries(ctx, agent, cm.Data[gitopsStateManagedReposKey], cm.Data[gitopsStateContextReposKey])
+				minterHeld = r.minterHeldEntries(ctx, agent, cm.Data[gitopsStateManagedReposKey], cm.Data[gitopsStateContextReposKey], cm.Data[gitopsStateProjectReposKey])
 			}
 		}
 	}
@@ -6493,8 +6524,9 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 // volumesDroppedReason returns the VolumesDropped condition's Reason for the
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
 // is among them, WatcherTokenVolumeDropped when a watcher-token volume or
-// mount is and no hostPath is, and A2ACABundleEntryDropped when only entries
-// shadowing the bus CA bundle are dropped.
+// mount is and no hostPath is, A2ACABundleEntryDropped when entries
+// shadowing the bus CA bundle are among them, and OperatorVolumeEntryDropped
+// when only the entries gatewayVolumeDroppedEntries names are.
 func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	if len(hostPathVolumes(agent)) > 0 {
 		return hostPathDroppedReason
@@ -6502,7 +6534,10 @@ func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	if len(watcherTokenDroppedEntries(agent)) > 0 {
 		return watcherTokenDroppedReason
 	}
-	return caBundleDroppedReason
+	if len(caBundleDroppedEntries(agent)) > 0 {
+		return caBundleDroppedReason
+	}
+	return gatewayVolumeDroppedReason
 }
 
 // hostPathDroppedConditionCurrent reports whether the VolumesDropped condition
@@ -6663,6 +6698,9 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
+	if entries := gatewayVolumeDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(gatewayVolumeDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
 	return strings.Join(parts, " ")
 }
 
@@ -6698,6 +6736,55 @@ func caBundleDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
 	for i, st := range agent.Spec.Deployment.Storages {
 		if agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
 			entries = append(entries, fmt.Sprintf(caBundleDroppedMountEntryFormat, storagesField, i, st.Name, st.MountPath))
+		}
+	}
+	return entries
+}
+
+// gatewayVolumeDroppedEntries names, field and index, each user entry the
+// render strips under platformagent_gateway_volume_names.go: a volume on either
+// volume list under a reserved operator name, and a mount of one of the
+// operator's credential volumes on extraVolumeMounts, an init container, or a
+// sidecar other than the declared bridge (which keeps the executor volumes).
+// The same predicates as the strips, read back against the spec.
+func gatewayVolumeDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
+	if agent.Spec.Deployment == nil {
+		return nil
+	}
+	var entries []string
+	for _, list := range []struct {
+		field   string
+		volumes []corev1.Volume
+	}{
+		{hostPathExtraVolumesField, agent.Spec.Deployment.ExtraVolumes},
+		{hostPathSidecarVolumesField, agent.Spec.Deployment.SidecarVolumes},
+	} {
+		for i, v := range list.volumes {
+			if GatewayVolumeNameReserved(agent, v.Name) {
+				entries = append(entries, fmt.Sprintf(watcherAudienceDroppedEntryFormat, list.field, i, v.Name))
+			}
+		}
+	}
+	for i, m := range agent.Spec.Deployment.ExtraVolumeMounts {
+		if GatewayVolumeMountRefused(m.Name, false) {
+			entries = append(entries, fmt.Sprintf(watcherAudienceDroppedEntryFormat, extraVolumeMountsField, i, m.Name))
+		}
+	}
+	for _, list := range []struct {
+		field      string
+		containers []corev1.Container
+		sidecars   bool
+	}{
+		{initContainersField, agent.Spec.Deployment.InitContainers, false},
+		{sidecarsField, agent.Spec.Deployment.Sidecars, true},
+	} {
+		for ci, c := range list.containers {
+			onBridge := list.sidecars && a2aIsBridgeSidecar(c)
+			for mi, m := range c.VolumeMounts {
+				if GatewayVolumeMountRefused(m.Name, onBridge) {
+					entries = append(entries, fmt.Sprintf(watcherContainerMountDroppedEntryFormat, list.field, ci, mi, m.Name))
+				}
+			}
 		}
 	}
 	return entries

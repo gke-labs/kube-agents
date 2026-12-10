@@ -2332,6 +2332,9 @@ repository the operator registers: the `forge` it lives on, the `repository` its
 (`PlatformAgentIntegrationSpec` embeds it alongside `GoogleChat` and `Slack`, so version control
 is one integration among several.)
 
+A design for raising the limit on the `repositories` list, and for making the jobs that walk it
+share the forge's rate limit, is in [`repository-scale.md`](repository-scale.md).
+
 ```yaml
 integration:
   forges:
