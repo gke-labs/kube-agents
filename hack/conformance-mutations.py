@@ -1608,7 +1608,7 @@ MUTATIONS: list[Mutation] = [
         ('    return key.casefold().replace("_", "")\n',
          '    return key.casefold()\n'),
         'test_A3_every_spelling_of_the_two_kinds_reaches_the_rule',
-        'fold argument names by case alone, so a snake_case resource_type the server takes is not read',
+        'fold argument names by case alone, so a snake_case resource_type the server takes is not read. NOISY by construction against the refusal test, whose custom_columns row is the same spelling',
     ),
     Mutation(
         'A3-kcc-mcp-colliding-argument-names-admitted',
@@ -1648,7 +1648,7 @@ MUTATIONS: list[Mutation] = [
         ('    if not (by_arguments or names_the_group(body)):\n',
          '    if not by_arguments:\n'),
         'test_A3_each_reply_shape_comes_back_with_no_node_metadata_value',
-        'read only the calls whose resourceType the list knows, so a spelling it misses passes',
+        'read only the calls whose resourceType the list knows, so a spelling it misses passes. NOISY by construction against the refusal-of-unreadable test, whose describe row uses an unknown spelling',
     ),
     Mutation(
         'A3-kcc-mcp-table-columns-unchecked',
