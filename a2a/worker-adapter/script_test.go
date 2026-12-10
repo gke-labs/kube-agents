@@ -3,6 +3,7 @@ package workeradapter
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -330,6 +331,69 @@ func TestTheScriptCheckRefusesATargetWithANamespaceKey(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("the shared fixtures have no case %q", name)
+	}
+}
+
+// The script check refuses a namespace target whichever way the credential
+// names its script. TestTheScriptCheckRefusesATargetWithANamespaceKey has the
+// trigger; this one has the child-script claim (#8282). taskcred.Mint refuses
+// the namespace key until the release that mints it, so the test writes the
+// claims that Mint writes for a script child, with the target it wants, and
+// signs them. The same claims with a cluster target run the script, so the
+// refusal is the one of the namespace key.
+func TestTheScriptCheckRefusesANamespaceTargetThatNamesAChildScript(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	const task, script = "t1", "drift-record"
+	sign := func(target map[string]string) string {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{
+			"jti": "script-check-test",
+			"iat": now.Unix(),
+			"iss": pub,
+			"sub": "scriptchecktestnonce",
+			"aud": string(taskcred.AudienceCredentialProxy),
+			"exp": now.Add(10 * time.Minute).Unix(),
+			"nats": map[string]any{
+				"type":         taskcred.TokenType,
+				"version":      2,
+				"task":         task,
+				"profile":      pwProfile,
+				"tier":         taskcred.ChildScriptTier,
+				"pod":          pwPod,
+				"pod_uid":      "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
+				"child_script": script,
+				"target":       target,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		signed := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ed25519-nkey"}`)) + "." + base64.RawURLEncoding.EncodeToString(payload)
+		signature, err := kp.Sign([]byte(signed))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signed + "." + base64.RawURLEncoding.EncodeToString(signature)
+	}
+	cluster := map[string]string{"project": "proj-a", "location": "us-central1", "cluster": "cluster-a"}
+	bound := map[string]string{"project": "proj-a", "location": "us-central1", "cluster": "cluster-a", "namespace": "team-a"}
+
+	// The credential verifies, and it names its script by the claim: without
+	// this, the refusal below could be a refusal of the credential itself.
+	c, err := taskcred.Verify(sign(bound), []string{pub}, taskcred.AudienceCredentialProxy, now, taskcred.DefaultMaxLifetime, taskcred.Skew)
+	if err != nil {
+		t.Fatalf("the signed credential doesn't verify: %v", err)
+	}
+	if c.ChildScript != script || c.Trigger != nil || c.Target == nil || !c.Target.HasNamespace() {
+		t.Fatalf("the signed credential: child script %q, trigger %v, target %+v; want the child script, no trigger and a namespace target", c.ChildScript, c.Trigger, c.Target)
+	}
+	if err := verifyScriptCredential(sign(cluster), []string{pub}, now, task, pwPod, script); err != nil {
+		t.Errorf("the same claims with a cluster target: %v; want the script check to take them", err)
+	}
+	err = verifyScriptCredential(sign(bound), []string{pub}, now, task, pwPod, script)
+	if err == nil || !strings.Contains(err.Error(), "has a namespace target") {
+		t.Errorf("a namespace target that names a child script: %v; want the refusal of a namespace target", err)
 	}
 }
 
