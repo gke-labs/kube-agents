@@ -4875,6 +4875,10 @@ fi
 // safe (a2aProvisionCapLowerBlock, #4476). Migrating an
 // existing install is a manual `nats stream edit` — stage 1 accepts that and
 // says it here rather than implying the digest-rename re-provisions.
+//
+// This is the five-token form. reconcileA2A creates a2aProvisionJobForm with
+// the third filter a2aProfileSupervisorFormAndHold gives, so code that looks
+// up the current Job by name derives the form the same way (#8956).
 func buildA2AProvisionJob(agent *agentv1alpha1.PlatformAgent) *batchv1.Job {
 	return a2aProvisionJobForm(agent, false)
 }
