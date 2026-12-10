@@ -462,25 +462,25 @@ func TestTheWebCredentialCannotReachTheVerifyPlane(t *testing.T) {
 	}
 }
 
-// The console credential, the same hole and the same deny. consoleIdentity
-// copied web's `a2a.>` read surface and shipped without web's subtraction, and
-// its password is handed to a browser too (the PoC console server's
-// /config.json). It holds no publish under `a2a.cap.reply.>` either, so the
-// hazard is the same swallowed request, not a forged answer.
-func TestTheConsoleCredentialCannotReachTheVerifyPlane(t *testing.T) {
+// The MCP server's console-mcp credential, the same hole and the same deny: it
+// holds web's `a2a.>` read surface, so it carries web's subtraction too. It
+// holds no publish under `a2a.cap.reply.>` either, so the hazard is the same
+// swallowed request, not a forged answer. (The retired A2A console's own
+// login, which held the same surface, is no longer rendered.)
+func TestTheConsoleMCPCredentialCannotReachTheVerifyPlane(t *testing.T) {
 	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
-	nc, violations := connectStatic(t, h, "console", "pw-console")
+	nc, violations := connectStatic(t, h, "console-mcp", "pw-console-mcp")
 
 	if !queueSubscribeRefused(t, nc, violations, capability.VerifySubscribe, capability.VerifyQueue) {
-		t.Errorf("console joined queue group %q on %s; it can swallow verify requests and every swallowed one is a task rejected",
+		t.Errorf("console-mcp joined queue group %q on %s; it can swallow verify requests and every swallowed one is a task rejected",
 			capability.VerifyQueue, capability.VerifySubscribe)
 	}
 	if !subscribeRefused(t, nc, violations, capability.ReplyPrefix+">") {
-		t.Errorf("console may subscribe to %s>", capability.ReplyPrefix)
+		t.Errorf("console-mcp may subscribe to %s>", capability.ReplyPrefix)
 	}
-	// The control: the console still reads the task plane its page renders.
+	// The control: console-mcp still reads the task plane its tools report.
 	if subscribeRefused(t, nc, violations, "a2a.tasks.>") {
-		t.Error("console can no longer subscribe to the task plane; the deny is too wide")
+		t.Error("console-mcp can no longer subscribe to the task plane; the deny is too wide")
 	}
 }
 
