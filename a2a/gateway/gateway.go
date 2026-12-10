@@ -232,6 +232,11 @@ type Gateway struct {
 	// profiles is the AgentProfiles this gateway can address, kept from
 	// their cards on DIRECTORY (startProfileDirectory).
 	profiles *profileDirectory
+	// beforeProfileFullCount and profileFullDone are test hooks around the
+	// at-limit check (noticeProfileFull): called with the task id before
+	// its count and when it returns. Nil in production.
+	beforeProfileFullCount func(taskID string)
+	profileFullDone        func(taskID string)
 	// triggerLimits is the trigger ingress's per-trigger rate cap, made on
 	// first use (triggerLimiter).
 	triggerLimiterOnce sync.Once
@@ -279,6 +284,10 @@ type Gateway struct {
 	// resolvedScope reads the scope publisher's ConfigMap (SetResolvedScope);
 	// nil when none is configured.
 	resolvedScope resolvedScopeSource
+	// schedules is the AgentSchedule watch the schedule check reads
+	// (SetScheduleSource, Config.ScheduleCheck); nil until armed, which
+	// answers every schedule submission unavailable while the check is on.
+	schedules scheduleSource
 	// relayInFlight counts the relay batches rendering (relayBatch), which a
 	// stop waits for.
 	relayInFlight inFlight
@@ -412,6 +421,11 @@ type Gateway struct {
 	// consumer, but for a profile's five-token supervisor subject on a reader
 	// with a cutoff (lib.Client.LastEnvelopeOn) (#6646). Read under mu.
 	fanOutReplayHook func(taskID string)
+	// routeAuthorsHook is an optional test hook, called with the addressee,
+	// the kind and the authors of each route a call site asks for
+	// (profileRouteRunning), so a test can show which authors a call site
+	// passed.
+	routeAuthorsHook func(addressee, kind string, authors routeAuthors)
 	// fanOutSpotChecks is, per fan-out parent, the running child the heal
 	// replayed in full last (nextFanOutSpotCheck). Read under mu; in memory,
 	// so a restart starts each fan-out's turn over, and dropped once the
@@ -521,6 +535,10 @@ type Gateway struct {
 	// (sessionTurnEndHeartbeatLoop); zero is
 	// lib.SessionTurnEndHeartbeatInterval. Tests shorten it.
 	heartbeatEvery time.Duration
+	// reportPruneFirst is how long after the start the first report prune
+	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
+	// zero there is no early pass, only the interval's. Tests set it.
+	reportPruneFirst time.Duration
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -778,6 +796,12 @@ func New(o Options) (*Gateway, error) {
 		droppedNotices:   map[string]bool{},
 		relayDurable:     o.RelayDurable,
 		relayPrecreated:  o.Config.RelayPrecreated && o.RelayDurable == relayDurable,
+	}
+	// The relay's reports are also stored in the session-state bucket, so a
+	// reply under one outlives a restart (reports.go, reportstore.go).
+	g.reports.log = log
+	if o.Client != nil {
+		g.reports.durable = gatewayReports{g: g}
 	}
 	g.inbox = newKeyedQueue(func(_ string, batch []InboundMessage) {
 		for _, msg := range batch {
@@ -1116,7 +1140,13 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 
 	g.startProfileDirectory(ctx)
 	g.startTriggerIngress(ctx)
+	// Session pods' asks for the credential their turn's submission could
+	// not carry (#7878), answered by the elected gateway alone.
+	g.startSessionCredentialAsks(ctx)
 	go g.reapLoop(ctx)
+	if g.reports.durable != nil {
+		go g.reportPruneLoop(ctx)
+	}
 	go g.sweepDoorTasks(ctx)
 	if g.spawner != nil {
 		go g.sweepLoop(ctx)
@@ -1916,10 +1946,11 @@ func (g *Gateway) routeTurn(ctx context.Context, msg InboundMessage, backend, pr
 			requester := TaskRequester{Backend: backend, Subject: requesterSubject(g.ps, backend, msg.AuthorID)}
 			// Every author whose text reaches the task, this one included:
 			// a thread runs at its authors' common tier (tierFor).
-			authors, unknown, _ := delegateAuthors(rec, requester)
+			authors, unknown, approximate := delegateAuthors(rec, requester)
 			tier, err := g.tierFor(authors, unknown)
 			if err == nil {
-				route, err = g.profileRouteFor(msg.Profile, msg.Parameters, tier, lib.SubmitKindTop)
+				route, err = g.profileRouteFor(msg.Profile, msg.Parameters, tier, lib.SubmitKindTop,
+					routeAuthors{Authors: authors, Unknown: unknown, Approximate: approximate})
 			}
 			if err != nil {
 				g.log.Warn("profile task refused", "conversation", rec.Key, "profile", truncateRunes(msg.Profile, delegateAddresseeLogCap), "err", err)
@@ -3989,6 +4020,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// into its grant and onto its submission's authority block, which the
 	// verifier holds equal both ways. Whatever block the caller handed in
 	// is overwritten, so none is ever carried from another task.
+	// A script child's script (#8282) goes the same way, from the route
+	// alone: the block gets the value the grant is minted with, and a block
+	// handed in with another (a batch's shared one) is overwritten per task.
+	ts.Authority.ChildScript = routeChildScript(ts.Route)
 	claims := g.runClaimsFor(ts)
 	ts.Authority.RunClaims = authorityRunClaims(claims)
 	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)
@@ -4077,6 +4112,16 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			sessionCredential = &cred
 		}
 	}
+	// A qualifying turn whose pod is started after its submission had no pod
+	// UID to bind (#7878). It carries the due marker instead, and its worker
+	// asks for the credential once the pod runs
+	// (handleSessionCredentialAsk). Only that case: a turn whose mint failed
+	// for any other reason runs without one, as before.
+	credentialDue := false
+	if credentialed && sessionCredential == nil && sessionTurnCredentialPod(rec, addressee) == "" {
+		extra = append(extra, lib.SessionTurnCredentialDuePart())
+		credentialDue = true
+	}
 	// A profile task submitted on its own, neither a child nor a wake (no
 	// via), of a profile whose card says it delegates, carries the profiles
 	// it may delegate to and the width, which its worker's delegate tool
@@ -4108,13 +4153,15 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	}
 	// A human turn under a report the notify route posted carries that
 	// report, on every route (pushedReports); the replyTo part above stays
-	// its fallback. Every executor a human turn reaches reads text parts
-	// only and ignores a data part it does not know: the hermes-bridge
-	// (promptFromMessage) frames this one; the a2a-worker (textFromParts),
-	// which runs session pods and profile tasks, does not read it yet; the
-	// dispatcher reads taskParameters alone (dispatch/admission.go).
+	// its fallback. Every executor a human turn reaches ignores a data part
+	// it does not know: the hermes-bridge (attachPushedReport) and the
+	// a2a-worker (withPushedReport) frame this one ahead of the turn's text
+	// (lib.FrameReport); the dispatcher reads taskParameters alone
+	// (dispatch/admission.go).
 	// A chat thread's kept reports are forgotten once this turn is on the
 	// bus (below), not here: a publish that fails leaves them for the retry.
+	// A session-routed thread's are not forgotten at all (relayedReport
+	// returns no number): every opening turn there carries the newest.
 	var threadReportRead uint64
 	if ts.Role == "" {
 		if report, seq, ok := g.relayedReport(rec, ts.ReplyTo); ok {
@@ -4209,7 +4256,8 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
 		// The credential the submission carries, whose end the turn's
 		// terminal publishes (publishSessionTurnEnd).
-		SessionCredential: sessionCredential,
+		SessionCredential:    sessionCredential,
+		SessionCredentialDue: credentialDue,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -4357,6 +4405,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ts.Role == "" {
 		g.observeTaskAccepted(rec.Key, taskID)
 	}
+	// A profile already running as many tasks as it takes says so on the
+	// line, from a count that runs off this path (#8830).
+	g.queueProfileFullCheck(rec, taskID)
 
 	// Session-addressed routes get an incarnation; fixed addressees (the
 	// Hermes-first "platform") have their own executor and spawn nothing.
@@ -4582,7 +4633,9 @@ func (g *Gateway) steerTask(ctx context.Context, rec *SessionRecord, msg Inbound
 	// thread's kept reports are forgotten, so they do not ride a later,
 	// unrelated opening turn (pushedReports). A report kept since that task
 	// opened is not carried either; the executor's own lookup serves it.
-	if lib.ThreadKeyedConversation(rec.Key) {
+	// A session-routed thread keeps them: its every opening turn carries
+	// the newest, and the pod frames one it was already shown only once.
+	if lib.ThreadKeyedConversation(rec.Key) && !rec.SessionRouted {
 		g.reports.forget(rec.Key)
 	}
 	// The steer is on the stream, and what happens next is the route's

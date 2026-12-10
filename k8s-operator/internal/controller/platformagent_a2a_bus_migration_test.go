@@ -1413,6 +1413,11 @@ func TestTheStreamPoliciesAreTheProvisionScripts(t *testing.T) {
 		if s == "" {
 			return 0
 		}
+		// The cap bucket's age comes from the Job's env; its floor is the
+		// policy's, and the restore keeps a wider live one (#8910).
+		if s == "${"+a2aCapBucketMaxAgeEnv+"}s" {
+			return a2aCapBucketMinAge
+		}
 		d, err := time.ParseDuration(s)
 		if err != nil {
 			t.Fatalf("duration %q: %v", s, err)
@@ -1426,6 +1431,13 @@ func TestTheStreamPoliciesAreTheProvisionScripts(t *testing.T) {
 		n, err := strconv.ParseInt(s, 10, 64)
 		if err != nil {
 			t.Fatalf("number %q: %v", s, err)
+		}
+		return n
+	}
+	streamBytes := func(s string) int64 {
+		n, err := natsCLIStreamBytes(s)
+		if err != nil {
+			t.Fatalf("max-bytes: %v", err)
 		}
 		return n
 	}
@@ -1449,13 +1461,16 @@ func TestTheStreamPoliciesAreTheProvisionScripts(t *testing.T) {
 			}
 			_, direct := f["allow-direct"]
 			want = busmigrate.StreamPolicy{Name: p.Name, Subjects: strings.Split(f["subjects"], ","), Retention: nats.LimitsPolicy, Storage: nats.FileStorage,
-				MaxBytes: num(f["max-bytes"], -1), MaxAge: dur(f["max-age"]), Discard: nats.DiscardOld, MaxMsgsPerSubject: num(f["max-msgs-per-subject"], -1),
+				MaxBytes: streamBytes(f["max-bytes"]), MaxAge: dur(f["max-age"]), Discard: nats.DiscardOld, MaxMsgsPerSubject: num(f["max-msgs-per-subject"], -1),
 				AllowDirect: direct, Replicas: 1, MaxConsumers: int(num(f["max-consumers"], 0))}
 		case "kv":
 			bucket := strings.TrimPrefix(p.Name, "KV_")
 			want = busmigrate.StreamPolicy{Name: p.Name, Subjects: []string{"$KV." + bucket + ".>"}, Retention: nats.LimitsPolicy, Storage: nats.FileStorage,
 				MaxBytes: num(f["max-bucket-size"], -1), MaxAge: dur(f["ttl"]), Discard: nats.DiscardNew, MaxMsgsPerSubject: num(f["history"], 1),
 				AllowRollup: true, DenyDelete: true, AllowDirect: true, Replicas: 1}
+			// No script flag for it: the restore's rule for the capability
+			// bucket, whose age only rises (TestOnlyTheCapabilityBucketKeepsAWiderMaxAge).
+			want.KeepWiderMaxAge = p.Name == "KV_cap"
 		}
 		if !reflect.DeepEqual(p, want) {
 			t.Errorf("%s: policy\n %+v\nscript\n %+v", p.Name, p, want)

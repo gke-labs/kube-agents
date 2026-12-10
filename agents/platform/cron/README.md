@@ -438,12 +438,16 @@ job reports a check failure, once. A role bound to the ServiceAccount's own
 Workload Identity principal is not checked (#3450). Then `gcloud projects get-iam-policy` runs for the management project and
 each project in the resolved `spec.scope` (`fleet_scope_targets`), four at a
 time, and every role bound to one of those accounts that is not in the script's
-`READ_ONLY_ROLES` is a finding. `tests/test_agent_iam_ceiling.py` holds that
+`READ_ONLY_ROLES` is a finding, with one exception: on an install that sets
+`spec.integration.billingExport`, the custom role `kubeAgentsBillingExportJobs` is
+expected on that setting's `jobProject`, matched by its name, whether the project or an
+organisation owns the role. `tests/test_agent_iam_ceiling.py` holds that
 list equal to `read_only_roles` in the full-install composition.
 
 It keeps a ledger at `profiles/platform/cron/sa_role_watch.json`, the way
 `stall-watch` does, so chat hears a role on the tick it first appears and again
-when it goes. A role still held is said again once a day, on the first tick from
+when it goes. A reported job role that the billing setting then starts to expect leaves the ledger
+with no line. A role still held is said again once a day, on the first tick from
 12:00 UTC (`REMIND_HOUR_UTC`), for the reason `kanban-board-health` repeats a
 stuck card weekly: a grant said once in a busy channel can be missed, and nothing else would raise it
 again. Any other tick on an unchanged account prints nothing. That is why it can run
@@ -1237,6 +1241,21 @@ prompt's SOP, recomputes both numbers and rewrites only those digits in
 SOP itself, and `make docs-check` runs the generator's `--check`, so an edit
 that skips regenerating fails there rather than at 06:20 in production. Run
 `make docs-generate` after touching anything in `../governance/`.
+
+A prompt whose SOP many pull requests edit holds two placeholders in place of
+the numbers, `{sop-line-count}` and `{section-line-range}`: two branches that
+each add a line to the SOP then change no byte of `jobs.json`, and merge with
+no conflict there. `deploy/docker/Dockerfile` copies the roster and the SOPs
+into the image and runs the generator with `--fill` on that copy, so the agent
+gets the numbers of the SOP that the image ships. The build stops if a
+placeholder would stay, the generator's `--check` refuses a placeholder that
+the fill does not reach or that has another spelling, and the test above grades
+the filled text. `PLACEHOLDER_JOBS` in `scripts/test_generate_sop_geography.py`
+names the prompts in this form, and a test there fails when one of them states
+numbers again. A reader of the committed file that gives a prompt to an agent
+outside the image needs the fill before a prompt of this form: the manual
+install does it by hand (its page has the command), and
+`hack/eval/unstructured-reasoning-replay/build_fixture.py` reads another job.
 
 No prompt is quoted here on purpose. A copy in prose is one more place for the
 same numbers to go stale, and the test above checks the roster against the SOPs

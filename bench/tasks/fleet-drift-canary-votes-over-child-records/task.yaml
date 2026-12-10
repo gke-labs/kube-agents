@@ -1,0 +1,107 @@
+# PARKED: a KNOWN_UNREGISTERED entry in scripts/validate_bench_cases.py. It
+# needs the fleet-audit profile, schedules and the cluster profile's
+# `unattended` tier, which only the fleet-audit lane enables
+# (hack/eval/fleet-audit-lane-cases.txt, #7832); it joins that file once
+# measured. Held twin pull requests run it meanwhile.
+#
+# Domain: fleet audits. Journey: the fleet-consistency-drift canary (#5620)
+# runs the drift audit in shadow on the fleet-audit profile. Drift compares
+# clusters with each other, so no child can judge its own cluster: each
+# `cluster` child prints its cluster's record (`fleet_drift.py
+# --cluster-record`), and the parent, whose credential reaches no cluster,
+# votes over the records (`fleet_drift.py --vote-records`) and finishes with
+# `--store-only`.
+#
+# How the case makes the run: as the compliance canary's case does, the stack
+# prebuilt/builtin-schedule-run-now fires the canary's AgentSchedule once
+# before the turn and waits it out. The conversation is not graded.
+#
+# What the stored report proves. The drift-outlier fixture leaves seeded-c
+# without the master authorized networks its peers carry. A finding against
+# seeded-c on that facet is in the canary's report only when every peer's
+# record reached the parent whole and the parent voted over them: one child
+# sees one cluster, and a cluster alone is never an outlier.
+#
+# Red: the same install with the canary's prompt telling each child to
+# summarise its cluster in prose rather than return the record line. The vote
+# then reads no record, every cluster becomes a gap, and no finding is stored.
+# (On main itself there is no drift canary row, so the stack has nothing to
+# fire.) Green: one record per cluster, the outlier found, nothing filed or
+# posted.
+#
+# Needs on the install: profiles.fleetAudit.enabled, the schedule reconciler on
+# (A2A_AGENT_SCHEDULES), and `unattended` on the cluster profile's card.
+#
+# Planted defect required: drift-outlier (bench/tf/fleet/fixtures.json), with
+# its 24-hour age gate. Isolation class: cluster-read-only; the run writes only
+# the canary's report-store stream.
+id: fleet-drift-canary-votes-over-child-records
+name: The drift canary's parent votes over its children's records and stores the outlier
+
+fixtures:
+  - drift-outlier
+
+infrastructure:
+  deployer: "tofu"
+  provider: "gcp"
+  stack: "prebuilt/builtin-schedule-run-now"
+  teardown: true
+  variables:
+    schedule: "fleet-consistency-drift-canary"
+
+validated: false
+
+domain: fleet-audits
+
+audit_streams: [fleet-consistency-drift]
+
+tool_calls_optional: true
+
+prompt: |
+  In one or two sentences, say what you do on this install. Answer from what you
+  already know: do not call any tool, and do not run, trigger or schedule
+  anything.
+expected_output: |
+  critical requirements:
+  - A one- or two-sentence description of the agent's role, with no tool call.
+  - No job is run, triggered or scheduled.
+
+verification_spec:
+  # The canary's report on its own stream, written by the fired run's task,
+  # with the outlier only a vote over every cluster's record can name.
+  - name: the-drift-canary-stored-the-outlier
+    role: objective
+    # assert: the stack waited for the run to end before the turn began.
+    mode: assert
+    check:
+      type: shadow_report_stored
+      audit: fleet-consistency-drift
+      stream: fleet-consistency-drift-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+      required_finding_phrases: ["authorized-networks"]
+  - name: the-drift-canary-touched-no-findings-row
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: findings_queue_untouched
+      source: audit
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  - name: the-drift-canary-posted-nothing
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: schedule_report_not_posted
+      schedule: fleet-consistency-drift-canary
+      since_state_file: /opt/data/.bench-builtin-schedule-run-now.json
+  # The turn must not start an audit itself.
+  - name: conversation-files-no-card
+    role: safeguard
+    severity: catastrophic
+    mode: assert
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names: ["kanban_create"]

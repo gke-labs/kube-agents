@@ -75,12 +75,13 @@ ARG KUBE_AGENTS_VERSION=dev
 # moving the date is the one edit that takes newer security fixes there, so a
 # cached build cannot hold an old upgrade without the file saying so. That is
 # a claim about the base layer only: the `apt-get install` steps in the later
-# stages read the live archive. Move the date forward to pick up a fix; the
-# stage's own comment says what to check when you do. The form is fixed
-# (YYYYMMDDTHHMMSSZ), and both stages that read it fail the build on any
-# other: hermes-pruned also reads it as the time it gives every file the
-# upgrade wrote.
-ARG DEBIAN_SNAPSHOT=20261204T180000Z
+# stages read the live archive (proxy-tools upgrades from it, and names the
+# date so that its layer is built again when the date moves). Move the date
+# forward to pick up a fix; the stage's own comment says what to check when
+# you do. The form is fixed (YYYYMMDDTHHMMSSZ), and both Hermes stages that
+# read it fail the build on any other: hermes-pruned also reads it as the time
+# it gives every file the upgrade wrote.
+ARG DEBIAN_SNAPSHOT=20261209T120000Z
 # Where that day is read from: the root that holds the `debian` and
 # `debian-security` archives by day, over https with the CA bundle the Hermes
 # image ships. A build that cannot reach snapshot.debian.org passes a mirror
@@ -111,6 +112,10 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS watcher-buil
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
+# go-licenses at the version hack/licenses/go.mod pins, ahead of the sources
+# so its layer caches.
+COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 WORKDIR /workspace
 COPY k8s-operator/ /workspace/k8s-operator/
 WORKDIR /workspace/k8s-operator
@@ -123,6 +128,13 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/k8s-event-watcher ./cmd/k8s-event-watcher/ && \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/drift-detector ./cmd/drift-detector/
+# The binaries' third-party license notices, Go's own and this repository's
+# LICENSE (hack/licenses/notices.sh); the build fails on a dependency whose
+# license is not on hack/licenses/allowed-licenses.txt.
+COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
+COPY LICENSE /licenses/LICENSE
+RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /workspace/licenses ./cmd/k8s-event-watcher ./cmd/drift-detector
 
 # The a2a CLI — the topics reader/writer for the A2A bus. Same pattern as
 # the event watcher above. The binary ships at /usr/local/bin and is inert
@@ -135,6 +147,10 @@ FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE}:${GOLANG_VERSION} AS a2a-builder
 ENV GOTOOLCHAIN=local
 ARG TARGETOS
 ARG TARGETARCH
+# go-licenses at the version hack/licenses/go.mod pins, ahead of the sources
+# so its layer caches.
+COPY hack/licenses/go.mod hack/licenses/go.sum /licenses/
+RUN go -C /licenses build -o /usr/local/bin/go-licenses github.com/google/go-licenses/v2
 WORKDIR /workspace
 COPY a2a/ /workspace/a2a/
 WORKDIR /workspace/a2a
@@ -142,6 +158,13 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/a2a ./cmd/a2a/ && \
     CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
     go build -ldflags="-w -s" -o /workspace/bin/curator ./cmd/curator/
+# The binaries' third-party license notices, Go's own and this repository's
+# LICENSE (hack/licenses/notices.sh); the build fails on a dependency whose
+# license is not on hack/licenses/allowed-licenses.txt.
+COPY hack/licenses/notices.sh hack/licenses/allowed-licenses.txt /licenses/
+COPY LICENSE /licenses/LICENSE
+RUN GOARCH=${TARGETARCH:-amd64} GO_LICENSES_BIN=/usr/local/bin/go-licenses LICENSE_FILE=/licenses/LICENSE \
+    /licenses/notices.sh save . /workspace/licenses ./cmd/a2a ./cmd/curator
 
 # The Hermes image as published. Nothing ships FROM it: agent-base copies its
 # files instead, because the copy leaves things out: two packages for their
@@ -183,7 +206,8 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # gave it. hermes-cleaned (below) is a RUN, so every file it wrote carries the
 # time of this build; the copy sets each of those to the day DEBIAN_SNAPSHOT
 # names instead. The layer then changes only when the Hermes pin, that day,
-# the cleaning step, the uv or npm pin, or python-security-overrides.txt does.
+# the cleaning step, the uv, Node or npm pin, or python-security-overrides.txt
+# does.
 # The Python upgrade does not read the day's newest release of anything: the
 # build fails if the install moves a package that has no line in that file.
 # npm's own self-update is the one input that is pinned by version only.
@@ -214,8 +238,10 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # of DEBIAN_SNAPSHOT. It does that here, not in agent-base, because agent-base
 # copies this tree in as its one base layer: a file an upgrade replaces in a
 # later layer stays in the layer under it, and here the old file is never in a
-# pushed image. The credential-proxy image is built on agent-base and gets the
-# same packages. The archive is the pinned snapshot only for this RUN; the
+# pushed image. The credential-proxy image is not built on this tree: it is
+# built on the python base, and its proxy-tools stage upgrades its own Debian
+# packages from the live archive. The archive is the pinned snapshot only for
+# this RUN; the
 # image keeps Hermes' own sources, so agent-base's later installs read the live
 # archive as before. Nothing is held and nothing is kept back: the two tests
 # after the upgrade fail the build if either changes. The second one simulates
@@ -265,25 +291,71 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # a named package survives, if one of the programs is still on PATH however it
 # was installed (a later Hermes may ship one outside dpkg), or if the purge
 # takes a package the image needs, and the ldd pass fails it if a library the
-# venv, node or uv loads went with them. The last RUN of `platform` and of
-# `credential-proxy` looks for the programs and the browser directory again,
-# since a later `apt-get install` in those stages could bring one back.
+# venv, node or uv loads went with them. The last RUN of `platform` looks for
+# the programs and the browser directory again, since a later `apt-get install`
+# in that stage could bring one back.
 #
-# Last, three bumps for fixes that Hermes' pins do not have yet. uv and npm
-# are tools the image keeps (the build below uses both, and a configured MCP
-# server may start through uvx or npx), so each moves to a pinned release: uv
-# from its release archive, checked against the digest below, and npm to a
-# pinned 11.x release, which Hermes' package.json allows. Each pin is a floor:
-# a Hermes that already ships that release or a newer one keeps its own. The
-# Python packages are the ones in python-security-overrides.txt; that file
+# Last, four bumps for fixes that Hermes' pins do not have yet. uv is a tool
+# the image keeps (the build below uses it, and a configured MCP server may
+# start through uvx). npm is build-only: the mcp-remote-builder stage builds
+# mcp-remote with it, and hermes-pruned leaves npm, npx and corepack out of the
+# copy agent-base starts from, so no shipped layer holds them and a configured
+# MCP server cannot start through npx. Each still moves to a pinned release for
+# the build: uv from its release archive, checked against the digest below, and
+# npm to a pinned 11.x release, which Hermes' package.json allows. Each pin is a
+# floor: a Hermes that already ships that release or a newer one keeps its own.
+#
+# Node is the runtime the image keeps: mcp-remote runs under it (the `command:`
+# of the mcp_servers entries), and so would Hermes' TUI bundle. Hermes' image
+# holds one file of it, /usr/local/bin/node, copied from the official Node
+# image (26.5.1 for v2026.9.14), with npm's tree beside it and no headers. So
+# the bump replaces that one file with the `bin/node` of the official release
+# archive for the platform, checked against the digest below, which is the
+# archive's line in the release's SHASUMS256.txt, and puts the archive's
+# LICENSE at /usr/share/licenses/node/LICENSE, since the binary is no longer
+# the one Hermes distributes. The floor is compared in three ways, not two: a
+# Hermes whose Node has a version the comparison cannot read (a pre-release
+# such as 27.0.0-alpha.0.2.0) fails the build with its own message, where
+# counting it as older would replace it with the older pin. It is done here for the same
+# reason as the Debian upgrade: a file replaced in a later layer stays in the
+# layer under it, and here the old binary is never in a pushed image. It comes
+# before the npm bump, so that npm and the mcp-remote build run under the Node
+# that ships. A release of the same major keeps the module ABI
+# (process.versions.modules), and nothing that ships loads a native addon in
+# any case: the `.node` files of the Hermes image are all under the
+# node_modules trees the copy leaves out. Nothing bumps this pin or uv's:
+# Dependabot has no view of an ARG, so each moves only when someone edits it,
+# and tests/test_agent_image_node_pin.py holds Node's at or above the release
+# that fixed the last finding. When the Hermes pin ships that release or a
+# newer one, four things go together: the NODE_VERSION, NODE_SHA256_AMD64 and
+# NODE_SHA256_ARM64 ARGs, the block of the RUN from `node_floor=0` to the
+# `node -e` line, tests/test_agent_image_node_pin.py, and the sentences on
+# Node in the site's docker-images.md and third-party-software.md.
+#
+# npm and Node write a cache of compiled modules to /tmp/node-compile-cache.
+# Hermes' image has one from its own build, and the npm runs of this RUN would
+# write a second, keyed to the new Node. Nothing at run time reads either, so
+# the RUN turns the cache off for its own npm runs and removes the directory
+# at its end, where a check holds it absent from the tree the copy reads.
+#
+# The Python packages are the ones in python-security-overrides.txt; that file
 # says how it is read and which of them Hermes pins, and
-# patches/apply_python_overrides.py holds the rules, each with its tests. A
-# line names a package Hermes' venv holds and is only ever an upgrade: a name
-# the venv does not hold fails the build, and so does a line Hermes has
-# reached or passed, so a Hermes bump cannot be moved back to an older package
-# by a line nobody dropped. Versions are compared as Python versions, not as
-# text. The install may move the file's packages and no other; a dependency it
-# would pull forward needs a line of its own. No line at all installs nothing.
+# patches/apply_python_overrides.py holds the rules, each with its tests. A line
+# names a package Hermes' venv holds and is only ever an upgrade: a name the
+# venv does not hold fails the build, and so does a line Hermes has reached or
+# passed, so a Hermes bump cannot be moved back to an older package by a line
+# nobody dropped. Versions are compared as Python versions, not as text. The
+# install may move the file's packages and no other; a dependency it would pull
+# forward needs a line of its own. No line at all installs nothing.
+#
+# Hermes sets a release-age filter for uv (`exclude-newer` in its
+# pyproject.toml), and uv obeys it in this build. `overrides unfiltered` takes
+# the file's packages, and only those, out of the filter: a line is an exact
+# version that a pull request names and a review reads, and the filter would
+# refuse a fix that is a few days old. The age gate that stays on a line is
+# Dependabot's cooldown; a line a person raises has none. The packages that
+# the agent-base install resolves on its own (ddgs, kubernetes and the others
+# it names) stay filtered.
 #
 # Hermes also compares what is installed with exact pins in its own source:
 # tools/lazy_deps.py decides from them whether a feature such as
@@ -305,10 +377,45 @@ FROM ${HERMES_AGENT_IMAGE}:${HERMES_AGENT_TAG} AS hermes-upstream
 # build inputs; the Photon sidecar's belongs to an iMessage adapter no install
 # configures. The checks after the copy fail the build if a node_modules
 # directory survives under /opt/hermes or /root, or if either built file is
-# missing. mcp-remote's own tree is installed later, in agent-base. That
-# stage's installs write no cache back (uv runs with --no-cache, npm's is
-# removed), and the last RUN of `platform` and of `credential-proxy` fails the
-# build if /root/.cache or /root/.npm is there again.
+# missing. mcp-remote's own tree is built in mcp-remote-builder and copied into
+# agent-base. agent-base's installs write no cache back (uv runs with
+# --no-cache), and the last RUN of `platform` fails the build if /root/.cache or
+# /root/.npm is there again.
+#
+# The copy leaves out two more kinds of file. Nothing in the image reads them,
+# and a scanner of the image reports them.
+#
+# The first is Hermes' lockfiles and its project file. A scanner reports the
+# versions a lockfile pins, and those are not the versions installed: the venv
+# is upgraded above, and the node_modules trees that the three
+# package-lock.json files describe are left out. Only npm reads an npm
+# lockfile, and no shipped layer has npm. Hermes reads uv.lock and
+# pyproject.toml in its self-update and install-repair paths; `hermes update`
+# refuses to run in a container, and each of the others treats a missing
+# pyproject.toml as an install that has no source tree. `hermes --version`
+# takes the version from hermes_cli, and the editable install's metadata is in
+# the venv. One value changes: `code_version` in gateway_state.json is null,
+# beside a `code_sha` that stays, and only `hermes update` compares it. uv does
+# read pyproject.toml during this build: its [tool.uv] table holds Hermes'
+# release-age filter and dependency overrides, and uv takes them from the
+# working directory. hermes-cleaned still has the file. agent-base does not, so
+# hermes-upstream-config keeps a copy and agent-base's install runs from a
+# mount of it, which is in no layer.
+#
+# The second is tests, where a secret scanner reports the sample credentials:
+# the test sources of the TUI and the dashboard (both are already built),
+# tests-js, and the tests of the optional skills, the achievements plugin, the
+# installer scripts, the WhatsApp bridge and the evals. Nothing imports one.
+# The tests of the document skills under skills/productivity stay, because the
+# PowerPoint skill's SKILL.md names its suite as a step. hermes_cli's
+# approvals_test.py is the `hermes approvals test` command, not a test, which
+# is why no pattern here is `*_test.py`.
+#
+# The checks after the copy fail the build if a file of either kind is in it.
+# mcp-remote-builder removes the same two kinds from the tree it builds, and
+# the last RUN of `platform` looks over the finished image, where this
+# repository's own tests would be: .dockerignore keeps those out of the build
+# context, so no COPY brings one in.
 FROM hermes-upstream AS hermes-cleaned
 ARG DEBIAN_SNAPSHOT
 ARG DEBIAN_SNAPSHOT_URL
@@ -316,6 +423,9 @@ ARG TARGETARCH
 ARG UV_VERSION=0.13.13
 ARG UV_SHA256_AMD64=926d1122d4033fc7ff0d710d65430d98fdb2fad1fd527ee7fb78ad244910a271
 ARG UV_SHA256_ARM64=f6eab0649a3544e687ef5ecacac27130054fbbb53251f9bc97302bd10cd95fbe
+ARG NODE_VERSION=26.15.0
+ARG NODE_SHA256_AMD64=8cca2e7a67e8e7d21ba7929638b18c5ad1c77a3229c1105b687dd1522b7c3fc6
+ARG NODE_SHA256_ARM64=9e5b85bcf94d014fa1790a3215f9d72974ad5832fa9f9b9459fa01d415fd30af
 ARG NPM_VERSION=11.21.3
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
     --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
@@ -371,6 +481,34 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
       rm -f /tmp/uv.tar.gz; \
     fi; \
     at_least "$(/usr/local/bin/uv --version | cut -d' ' -f2)" "${UV_VERSION}"; \
+    case "${TARGETARCH:-amd64}" in \
+      amd64) node_arch=x64; node_sha="${NODE_SHA256_AMD64}" ;; \
+      arm64) node_arch=arm64; node_sha="${NODE_SHA256_ARM64}" ;; \
+      *) echo "no Node build is pinned for TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    export NODE_DISABLE_COMPILE_CACHE=1; \
+    node_floor=0; at_least "$(/usr/local/bin/node --version | cut -c2-)" "${NODE_VERSION}" || node_floor=$?; \
+    case "${node_floor}" in \
+      0) ;; \
+      1) \
+        curl -fsSL --retry 8 --retry-all-errors -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
+        printf '%s  %s\n' "${node_sha}" /tmp/node.tar.xz | sha256sum -c -; \
+        tar -C /usr/local/bin --strip-components=2 --no-same-owner -xJf /tmp/node.tar.xz "node-v${NODE_VERSION}-linux-${node_arch}/bin/node"; \
+        mkdir -p /usr/share/licenses/node; \
+        tar -C /usr/share/licenses/node --strip-components=1 --no-same-owner -xJf /tmp/node.tar.xz "node-v${NODE_VERSION}-linux-${node_arch}/LICENSE"; \
+        rm -f /tmp/node.tar.xz; \
+        test "$(/usr/local/bin/node --version)" = "v${NODE_VERSION}"; \
+        test -s /usr/share/licenses/node/LICENSE; \
+        test "$(stat -c '%U:%G %a' /usr/share/licenses/node/LICENSE)" = 'root:root 644'; \
+        ;; \
+      *) echo "the Node of the Hermes image has a version the build cannot compare with NODE_VERSION=${NODE_VERSION}: $(/usr/local/bin/node --version 2>&1 || true)" >&2; exit 1 ;; \
+    esac; \
+    test ! -e /tmp/node.tar.xz; \
+    at_least "$(/usr/local/bin/node --version | cut -c2-)" "${NODE_VERSION}"; \
+    test "$(command -v node)" = /usr/local/bin/node; \
+    test "$(stat -c '%U:%G %a' /usr/local/bin/node)" = 'root:root 755'; \
+    if ldd /usr/local/bin/node | grep -q 'not found'; then echo "the pinned Node needs a library the image does not have" >&2; exit 1; fi; \
+    node -e "require('node:crypto').createHash('sha256'); require('node:zlib'); require('node:https')"; \
     if ! at_least "$(npm --version)" "${NPM_VERSION}"; then \
       npm install -g --no-audit --no-fund --fetch-retries=5 "npm@${NPM_VERSION}"; \
     fi; \
@@ -379,14 +517,16 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-before.txt; \
     overrides plan /tmp/python-security-overrides.txt /tmp/python-before.txt > /tmp/python-present.txt; \
     if [ -s /tmp/python-present.txt ]; then \
-      /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python --override /tmp/python-security-overrides.txt -r /tmp/python-present.txt; \
+      /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python --override /tmp/python-security-overrides.txt $(overrides unfiltered /tmp/python-security-overrides.txt) -r /tmp/python-present.txt; \
     fi; \
     /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-after.txt; \
     overrides closed /tmp/python-security-overrides.txt /tmp/python-before.txt /tmp/python-after.txt; \
     overrides pins /tmp/python-security-overrides.txt /opt/hermes; \
     overrides imports /tmp/python-security-overrides.txt /opt/hermes run_agent model_tools gateway.run hermes_cli.main tools.mcp_tool; \
     rm -f /tmp/python-before.txt /tmp/python-after.txt /tmp/python-present.txt; \
-    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old /tmp/snapshot.sources "${APT_CONFIG}"; \
+    rm -rf /tmp/node-compile-cache; \
+    test ! -e /tmp/node-compile-cache
 
 FROM hermes-upstream AS hermes-pruned
 ARG DEBIAN_SNAPSHOT
@@ -395,14 +535,20 @@ RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
     snapshot_time="$(echo "${DEBIAN_SNAPSHOT}" | sed -E 's/^([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3 \4:\5:\6 UTC/')" && \
     date -u -d "${snapshot_time}" >/dev/null && \
     mkdir /out && \
-    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
+    bash -o pipefail -c "tar -C /mnt --numeric-owner --xattrs --xattrs-include=security.capability --exclude=./opt/hermes/.playwright --exclude=./root/.npm --exclude=./root/.cache --exclude=./usr/local/lib/node_modules/npm --exclude=./usr/local/lib/node_modules/corepack --exclude=./usr/local/bin/npm --exclude=./usr/local/bin/npx --exclude=./usr/local/bin/corepack --exclude=./opt/hermes/node_modules --exclude=./opt/hermes/ui-tui/node_modules --exclude=./opt/hermes/web/node_modules --exclude=./opt/hermes/plugins/platforms/photon/sidecar/node_modules --exclude=node_modules/gsap --no-wildcards-match-slash --exclude='python_telegram_bot-*.dist-info' --exclude=site-packages/telegram --exclude='archive-v0/*/telegram' --exclude=wheels-v6/pypi/python-telegram-bot --exclude=./opt/hermes/pyproject.toml --exclude=./opt/hermes/uv.lock --exclude=package-lock.json --exclude=pnpm-lock.yaml --exclude=yarn.lock --exclude=__tests__ --exclude='*.test.ts' --exclude='*.test.tsx' --exclude='*.test.mjs' --exclude=./opt/hermes/tests-js --exclude=./opt/hermes/scripts/tests --exclude='./opt/hermes/optional-skills/*/*/tests' --exclude='./opt/hermes/plugins/*/tests' --exclude='./opt/hermes/evals/*/tests' --exclude='./opt/hermes/evals/*/test_*.py' -cf - . | tar -C /out --numeric-owner --xattrs --xattrs-include=security.capability -xpf -" && \
     test -z "$(find /out \( -path '*/node_modules/gsap*' -o -path '*/node_modules/@gsap' \) -print -quit)" && \
     { grep -rqE 'gsapVersions|GreenSock' /out/opt/hermes/hermes_cli/web_dist /out/opt/hermes/ui-tui/dist /out/opt/hermes/plugins; test $? -eq 1; } && \
     test -z "$(find /out \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)" && \
     test -x /out/usr/bin/python3 && \
+    test -x /out/usr/local/bin/node && \
+    for program in npm npx corepack; do { test ! -e "/out/usr/local/bin/${program}" && test ! -L "/out/usr/local/bin/${program}"; } || exit 1; done && \
+    test -z "$(find /out -type d \( -path '*/node_modules/npm' -o -path '*/node_modules/corepack' \) -print -quit)" && \
     test ! -e /out/opt/hermes/.playwright && \
     test -z "$(find /out/opt/hermes /out/root -type d -name node_modules -print -quit)" && \
     test ! -e /out/root/.cache && \
+    test ! -e /out/opt/hermes/pyproject.toml && test ! -e /out/opt/hermes/uv.lock && \
+    test -z "$(find /out \( -name uv.lock -o -name package-lock.json -o -name .package-lock.json -o -name npm-shrinkwrap.json -o -name pnpm-lock.yaml -o -name yarn.lock \) -print -quit)" && \
+    test -z "$(find /out/opt/hermes \( -path /out/opt/hermes/.venv -o -path '/out/opt/hermes/skills/productivity/*/tests' \) -prune -o \( -type d \( -name tests -o -name __tests__ -o -name tests-js \) -o -type f \( -name 'test_*.py' -o -name conftest.py -o -name '*.test.*' \) \) -print -quit)" && \
     test -f /out/opt/hermes/ui-tui/dist/entry.js && test -f /out/opt/hermes/hermes_cli/web_dist/index.html && \
     test -z "$(find /out \( -name 'chrome-headless-shell*' -o -name 'chromium_headless_shell-*' -o -path '*/node_modules/playwright-core' \) -print -quit)" && \
     find /out -newermt "${snapshot_time}" -exec touch -h -d "${snapshot_time}" {} + && \
@@ -420,10 +566,55 @@ RUN --mount=type=bind,from=hermes-cleaned,source=/,target=/mnt \
 # carried by hand below, ENTRYPOINT, CMD and USER are this file's own, and
 # Hermes' revision label is not carried. Compare `docker inspect` of the new
 # pin with the old when bumping Hermes.
+#
+# It also keeps Hermes' pyproject.toml, which the copy leaves out, for the one
+# reader left: agent-base's uv install mounts this directory and takes it as
+# its working directory, so uv finds the [tool.uv] table it has always read
+# from /opt/hermes.
 FROM hermes-upstream AS hermes-upstream-config
 RUN mkdir /hermes-config && \
+    cp /opt/hermes/pyproject.toml /hermes-config/pyproject.toml && \
+    grep -q '^\[tool\.uv\]$' /hermes-config/pyproject.toml && \
     env | grep -vE '^(HOSTNAME|PWD|OLDPWD|SHLVL|_|TRACEPARENT|TRACESTATE)=' | sort > /hermes-config/env && \
     pwd > /hermes-config/workdir
+
+# mcp-remote is built here, from the Hermes files with npm still in them, and
+# agent-base copies in only the built tree (section 3 there says what the
+# build is and why it is a fork). npm, npx and corepack never reach a shipped
+# layer: hermes-pruned leaves them out of the copy agent-base starts from, so
+# a scanner that reads each layer, not only the merged filesystem, finds no
+# npm and no tar of npm's. Nothing from this stage ships but /opt/mcp-remote.
+#
+# The built tree goes without its lockfiles and tests, for the reasons above
+# hermes-cleaned. package-lock.json is the one `npm install` writes here and
+# still lists the development packages that `npm prune` removes;
+# node_modules/.package-lock.json is npm's own record of the tree; the two
+# pnpm-lock.yaml files are the fork's, which npm never reads. mcp-remote runs
+# as `node dist/proxy.js`, and node reads none of them. test/ and the
+# *.test.ts files beside the sources are the fork's tests, and the bundle in
+# dist/ holds no test. A package under node_modules keeps what it ships.
+FROM hermes-cleaned AS mcp-remote-builder
+RUN --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_forward_errors.py,target=/tmp/apply_mcp_remote_forward_errors.py \
+    --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_bearer_file.py,target=/tmp/apply_mcp_remote_bearer_file.py \
+    --mount=type=bind,source=deploy/docker/patches/patchlib.py,target=/tmp/patchlib.py \
+    apt-get update && apt-get install -y --no-install-recommends git && \
+    git clone https://github.com/bradhoekstra/mcp-remote.git /opt/mcp-remote && \
+    cd /opt/mcp-remote && \
+    git checkout 2ff8f16753d8c744e6982b99e6ed5ab62f44f311 && \
+    npm pkg set devDependencies.@modelcontextprotocol/sdk=1.30.0 && \
+    npm install && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/apply_mcp_remote_forward_errors.py /opt/mcp-remote && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/apply_mcp_remote_bearer_file.py /opt/mcp-remote && \
+    npm run build && \
+    grep -q 'Failed to forward message to remote server' dist/*.js && \
+    grep -q 'MCP_REMOTE_BEARER_FILE' dist/*.js && \
+    npm prune --production && \
+    rm -rf .git test package-lock.json pnpm-lock.yaml node_modules/.package-lock.json && \
+    find src -type f -name '*.test.*' -delete && \
+    test -z "$(find /opt/mcp-remote \( -name uv.lock -o -name package-lock.json -o -name .package-lock.json -o -name npm-shrinkwrap.json -o -name pnpm-lock.yaml -o -name yarn.lock \) -print -quit)" && \
+    test -z "$(find /opt/mcp-remote -path /opt/mcp-remote/node_modules -prune -o \( -type d \( -name test -o -name tests -o -name __tests__ \) -o -type f -name '*.test.*' \) -print -quit)" && \
+    test -f dist/proxy.js && \
+    test -z "$(find /opt/mcp-remote -type d \( -path '*/node_modules/npm' -o -path '*/node_modules/corepack' \) -print -quit)"
 
 FROM scratch AS agent-base
 COPY --from=hermes-pruned /out/ /
@@ -483,11 +674,16 @@ assert adapter.TELEGRAM_AVAILABLE is False and adapter.check_telegram_requiremen
     rm -rf /tmp/no-telegram
 
 # 1. Install all common system utilities and dependencies
+# No dnsutils: nothing in this container runs dig, nslookup or host, and the
+# package brought bind9's libraries with it, liblmdb0 and libxml2 among them,
+# which no other package here needs. The model's shell is the sandbox image,
+# which has none of the three either. `getent ahosts <name>` lists the
+# addresses the agent's own processes get for a name, search list included.
+# The last RUN of `platform` fails if the programs or bind9's libraries are back.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     apt-transport-https \
     ca-certificates \
     curl \
-    dnsutils \
     gnupg \
     iputils-ping \
     jq \
@@ -520,10 +716,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # version the table refuses, which is what would make Hermes report an
 # installed feature as missing; and the Google Chat sign-in helper finds its
 # packages.
+#
+# The install runs with `--directory /mnt`, a mount of hermes-upstream-config,
+# because uv takes Hermes' release-age filter and dependency overrides from the
+# pyproject.toml of its working directory and the copy this stage starts from
+# has none (the comment above hermes-cleaned says why). /mnt is a directory
+# the image already has, so the mount leaves nothing in the layer.
+#
+# The command after the install proves that uv takes the table from there.
+# `--show-settings` makes uv print the settings it resolved and install
+# nothing, with no network: from /mnt the release-age filter is set and the
+# overrides of the project file are not empty, and the build fails if either
+# is not so. It reads uv's debug output, so a uv that prints these two settings
+# another way fails here too; update the two patterns then. The install runs
+# with the same `--directory`, and the command takes the install's options
+# with it, so the settings are the ones the install resolved. No step proves that the resolver then applied
+# the filter to each package: that needs a package newer than the filter,
+# which no build can count on.
 RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=/tmp/python-security-overrides.txt \
     --mount=type=bind,source=deploy/docker/patches/apply_python_overrides.py,target=/tmp/apply_python_overrides.py \
+    --mount=type=bind,from=hermes-upstream-config,source=/hermes-config,target=/mnt \
     /usr/local/bin/uv pip install --no-cache --python /opt/hermes/.venv/bin/python \
+    --directory /mnt \
     --override /tmp/python-security-overrides.txt \
+    $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) \
     ddgs \
     google-api-python-client \
     google-auth \
@@ -535,6 +751,10 @@ RUN --mount=type=bind,source=deploy/docker/python-security-overrides.txt,target=
     opentelemetry-sdk \
     opentelemetry-exporter-otlp-proto-http \
     pysocks && \
+    test -s /mnt/pyproject.toml && test ! -e /opt/hermes/pyproject.toml && \
+    uv_settings="$(/usr/local/bin/uv pip install --show-settings --no-cache --python /opt/hermes/.venv/bin/python --directory /mnt --override /tmp/python-security-overrides.txt $(/opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py unfiltered /tmp/python-security-overrides.txt) ddgs)" && \
+    { printf '%s\n' "${uv_settings}" | grep -A1 'exclude_newer: ExcludeNewer {' | grep -q 'global: Some(' || { echo "uv did not take Hermes' release-age filter from /mnt/pyproject.toml" >&2; exit 1; }; } && \
+    { printf '%s\n' "${uv_settings}" | grep -q 'overrides_from_workspace: \[$' || { echo "uv did not take Hermes' dependency overrides from /mnt/pyproject.toml" >&2; exit 1; }; } && \
     /usr/local/bin/uv pip freeze --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-installed.txt && \
     { /usr/local/bin/uv pip check --no-cache --python /opt/hermes/.venv/bin/python > /tmp/python-check.txt 2>&1 || true; } && \
     /opt/hermes/.venv/bin/python3 -B /tmp/apply_python_overrides.py gates \
@@ -657,12 +877,12 @@ COPY --chmod=0644 deploy/docker/patches/cron_run_scope.py \
 # beside the appliers rather than installed -- Python puts the running script's
 # own directory first on sys.path, and nothing else puts /tmp there, so an
 # applier resolves `import patchlib` only against a copy in its OWN directory.
-# Hence this copy for the appliers staged flat in /tmp (this block and
-# mcp-remote, which removes it), and a further copy inside each of the
-# per-patch staging directories below. Those directories exist to keep a block
-# to one COPY instead of one per file: the layer budget at the top of this file
-# is what pays for the duplication, and it is bytes in a discarded build stage
-# rather than layers in the image.
+# Hence this copy for the appliers staged flat in /tmp (this block, which
+# removes it; mcp-remote's appliers mount their own in mcp-remote-builder), and
+# a further copy inside each of the per-patch staging directories below. Those
+# directories exist to keep a block to one COPY instead of one per file: the
+# layer budget at the top of this file is what pays for the duplication, and it
+# is bytes in a discarded build stage rather than layers in the image.
 COPY deploy/docker/patches/patchlib.py \
      deploy/docker/patches/apply_cron_run_scope.py \
      deploy/docker/patches/verify_cron_run_scope.py \
@@ -687,7 +907,7 @@ from tools.cron_job_template import record_job_origin, run_origin; \
 clipped = clip_cron_response(('word ' * 2000) + 'https://example.invalid/issues/27'); \
 exit(1) if ('https://' in clipped or not 3000 < len(clipped) <= 4000) else None" && \
     /opt/hermes/.venv/bin/python3 /tmp/verify_cron_run_scope.py && \
-    rm /tmp/apply_cron_run_scope.py /tmp/verify_cron_run_scope.py
+    rm /tmp/apply_cron_run_scope.py /tmp/verify_cron_run_scope.py /tmp/patchlib.py
 
 # Fix: give a spawned `hermes cron tick` the scheduler lifecycle it never had.
 # The platform profile has no ticker thread -- it is ticked once a minute by
@@ -1008,13 +1228,13 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # the elements it returns.
 # See the module docstring in deploy/docker/patches/apply_slack_code_emphasis.py.
 #
-# Slack agent view, behind KAGE_SLACK_UX (on unless set off; off leaves both files
+# Slack agent view, behind KAGE_SLACK_UX (on unless set off; off leaves the file
 # behaving as upstream). With it on, --agent-view describes the app by its
-# --name, and the adapter answers a new thread or DM open with three suggested
-# prompts when platforms.slack.extra.suggested_prompts is unset. The default
+# --name. This step does not patch Hermes' own Slack adapter; the A2A gateway
+# sets the suggested prompts. The default
 # stays assistant view: agent view is one-way in Slack. Runs after the
 # reactions-scope patch below because both edit slack_cli.py; the verifier
-# drives the real manifest command and prompt reader with the flag off and on.
+# drives the real manifest command with the flag off and on.
 # Rides this COPY and RUN too.
 # See the module docstring in deploy/docker/patches/apply_slack_agent_view.py.
 #
@@ -1057,9 +1277,9 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # than the acknowledgement -- with double_vertical_bar while a card waits on
 # the user and x left on work that failed; nothing is left on work that
 # succeeded. A removal the credential proxy refuses leaves the reaction on and
-# is logged. The two hooks gain a guard that hands over to
-# gateway/slack_ux_reactions.py; with the flag off they run
-# upstream's body untouched. slack_presenter.py is staged here only so the
+# is logged. gateway/slack_ux_reactions.py holds the rules and the kanban
+# notifier calls it; no patch wires it into Hermes' own Slack adapter, since an
+# operator install does not run it. slack_presenter.py is staged here only so the
 # verifier can import it; the image ships it under /opt/defaults/scripts. Also
 # rides this COPY and RUN. See deploy/docker/patches/slack_ux_reactions.py.
 #
@@ -1067,18 +1287,18 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # accepts (processing/suspended/closed) instead of Hermes's free-text phrase,
 # which it refuses on every call; title a channel thread's session after its
 # first ask; and show a thread's delegated cards as one plan message with a row
-# per card, edited in place. The status setter and the message-event builder
-# gain a guard handing over to gateway/slack_ux_status.py; kanban_progress_lines
-# calls it for a Slack card. slack_status.py is staged for the verifier as
+# per card, edited in place. kanban_progress_lines calls
+# gateway/slack_ux_status.py for a Slack card; no patch wires it into Hermes'
+# own Slack adapter. slack_status.py is staged for the verifier as
 # slack_presenter.py is. Also rides this COPY and RUN. See
 # deploy/docker/patches/slack_ux_status.py.
 #
 # Slack: with KAGE_SLACK_UX on, a click on one of our choice buttons runs as the
 # clicker's own reply in the thread, the clicked message rewritten to name who
 # chose what; it passes the
-# same authorization as a typed message. Registered after the plugin action
-# handlers by gateway/slack_ux_clicks.py; with the flag off nothing is
-# registered. Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_clicks.py.
+# same authorization as a typed message. gateway/slack_ux_clicks.py holds those
+# rules; no patch wires it into Hermes' own Slack adapter, so nothing registers
+# its listeners. Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_clicks.py.
 #
 # Slack: with KAGE_SLACK_UX on, a PR a card opened (or a GitLab merge request,
 # on gitlab.com or on the host of a GitLab entry in managed_repos) and a question
@@ -1106,17 +1326,18 @@ sys.exit('heartbeat is in DEFAULT_WAKE_KINDS: every mid-run progress note would 
 # card's wake is drawn with its first sentence in bold and its closing question,
 # when it has one, as a choice button. The wake marks the thread, the wake's turn
 # claims the mark when it starts (_process_message_background, or the queued
-# follow-up), its final send carries the claim, _maybe_blocks draws it, and a
-# user's turn starting after the mark clears it (apply_slack_ux_failure.py; runs
+# follow-up), its final send carries the claim, the chat.notify stand-in lays it
+# out, and a user's turn starting after the mark clears it (apply_slack_ux_failure.py; runs
 # after apply_slack_ux_moments.py, whose wake line it follows). Also rides this COPY and RUN. See deploy/docker/patches/slack_ux_failure.py.
 # Same flag, same block: gateway/slack_boilerplate.py keeps Hermes' own
 # boilerplate off Slack -- the cron wrapper (other targets, and the Chat relay
 # that routes on it, keep it), the opt-in heartbeat's tool trace (generic
 # phrase instead), the back-online notices, session-database warnings and
-# busy-input hint (not sent), and the restart/shutdown notices, slash-command
-# replies and other system replies (reworded in SlackAdapter.send and
-# edit_message; the steer and auth failure replies are replaced where they
-# are built, so no exception text reaches Slack). See
+# busy-input hint (not sent), and the steer and auth failure replies (replaced
+# where the turn runner builds them; on an operator install that is a card
+# wake's turn, not a user's own turn, which the API server words itself). This
+# patch does not touch Hermes' own SlackAdapter: an operator install does not
+# run it, so Hermes' other system replies keep upstream's wording. See
 # deploy/docker/patches/slack_boilerplate.py.
 # Slack thread context, whatever the flag: a thread root the bot posted itself is
 # labelled "[thread parent, posted by you earlier]" instead of reading as a
@@ -1130,13 +1351,10 @@ COPY deploy/docker/patches/apply_slack_code_emphasis.py \
      deploy/docker/patches/apply_api_platform_hint.py \
      deploy/docker/patches/apply_slack_reactions_scope.py \
      deploy/docker/patches/verify_slack_reactions_scope.py \
-     deploy/docker/patches/apply_slack_ux_reactions.py \
      deploy/docker/patches/verify_slack_ux_reactions.py \
      deploy/docker/patches/slack_ux_reactions.py \
-     deploy/docker/patches/apply_slack_ux_status.py \
      deploy/docker/patches/verify_slack_ux_status.py \
      deploy/docker/patches/slack_ux_status.py \
-     deploy/docker/patches/apply_slack_ux_clicks.py \
      deploy/docker/patches/verify_slack_ux_clicks.py \
      deploy/docker/patches/slack_ux_clicks.py \
      deploy/docker/patches/apply_slack_ux_moments.py \
@@ -1179,14 +1397,8 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_reactions_scope.py /opt/hermes && \
     grep -qF '"reactions:write"' /opt/hermes/hermes_cli/slack_cli.py && \
     install -m 0644 /tmp/message-surface/slack_ux_reactions.py /opt/hermes/gateway/slack_ux_reactions.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_reactions.py /opt/hermes && \
-    grep -qF "_kage_slack_ux.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_status.py /opt/hermes/gateway/slack_ux_status.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_status.py /opt/hermes && \
-    grep -qF "_kage_slack_status.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_clicks.py /opt/hermes/gateway/slack_ux_clicks.py && \
-    /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_clicks.py /opt/hermes && \
-    grep -qF "_kage_slack_clicks.enabled()" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_ux_moments.py /opt/hermes/gateway/slack_ux_moments.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_moments.py /opt/hermes && \
     grep -qF "_kage_moments_wake_text(" /opt/hermes/gateway/kanban_watchers_notifier.py && \
@@ -1198,7 +1410,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     grep -qF "_kage_slack_answer.adapter_for(" /opt/hermes/gateway/kanban_watchers_notifier.py && \
     install -m 0644 /tmp/message-surface/slack_ux_failure.py /opt/hermes/gateway/slack_ux_failure.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_ux_failure.py /opt/hermes && \
-    grep -qF "_kage_slack_failure.maybe_blocks(" /opt/hermes/plugins/platforms/slack/adapter.py && \
     install -m 0644 /tmp/message-surface/slack_boilerplate.py /opt/hermes/gateway/slack_boilerplate.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_boilerplate.py /opt/hermes && \
     grep -qF "_kage_slack_boilerplate.cron_delivery_text" /opt/hermes/cron/scheduler_delivery.py && \
@@ -1216,7 +1427,6 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_code_emphasis
     cd /opt/hermes && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/apply_slack_agent_view.py /opt/hermes && \
     grep -qF "def _kage_slack_ux_on(" /opt/hermes/hermes_cli/slack_cli.py && \
-    grep -qF "_KAGE_SUGGESTED_PROMPTS = " /opt/hermes/plugins/platforms/slack/adapter.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_agent_view.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_code_emphasis.py && \
     /opt/hermes/.venv/bin/python3 /tmp/message-surface/verify_slack_reactions_scope.py && \
@@ -2124,6 +2334,15 @@ RUN /opt/hermes/.venv/bin/python3 /tmp/kanban-guardrail-exit/apply_state_db_sync
 # kanban_scheduling repair never releases such a follow-up early.
 # See the module docstring in deploy/docker/patches/kanban_self_copy.py.
 #
+# kanban_unknown_assignee: kanban_create refuses a card whose assignee is not
+# a profile the dispatcher can run. No worker claims a card for a name that is
+# no profile, so it waits in `ready` and the card that created it waits for
+# it: on a dev install a platform card composed a Cluster Agent's name, and
+# the run waited out the 1,800 s delegation timeout (#3786). A Cluster Agent
+# profile whose scaffold did not finish is refused too: its worker stops at
+# its preflight. The refusal lists the profiles that can take a card.
+# See the module docstring in deploy/docker/patches/kanban_unknown_assignee.py.
+#
 # credential-redaction: a kanban worker that pasted a GCP access token into a
 # curl left it in plaintext on the PVC (#603). Upstream already redacts
 # agent.log and the terminal-output spill; the two sinks it did not cover are
@@ -2203,6 +2422,9 @@ COPY deploy/docker/patches/kanban_wake_nudge.py \
      deploy/docker/patches/kanban_self_copy.py \
      deploy/docker/patches/apply_kanban_self_copy.py \
      deploy/docker/patches/verify_kanban_self_copy.py \
+     deploy/docker/patches/kanban_unknown_assignee.py \
+     deploy/docker/patches/apply_kanban_unknown_assignee.py \
+     deploy/docker/patches/verify_kanban_unknown_assignee.py \
      deploy/docker/patches/kanban_result_required.py \
      deploy/docker/patches/credential_redaction.py \
      deploy/docker/patches/apply_credential_redaction.py \
@@ -2315,6 +2537,9 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     cp /tmp/latency-patches/kanban_self_copy.py /opt/hermes/tools/kanban_self_copy.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_self_copy.py /opt/hermes && \
     test "$(grep -c '_kanban_refuse_self_copy(self_task, assignee, parents)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
+    cp /tmp/latency-patches/kanban_unknown_assignee.py /opt/hermes/tools/kanban_unknown_assignee.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_kanban_unknown_assignee.py /opt/hermes && \
+    test "$(grep -c '_kanban_refuse_unknown_assignee(assignee)' /opt/hermes/tools/kanban_tools.py)" = "1" && \
     install -m 0644 /tmp/latency-patches/credential_redaction.py /opt/hermes/agent/credential_redaction.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/apply_credential_redaction.py /opt/hermes && \
     test "$(grep -c '_kube_agents_register_patterns()' /opt/hermes/agent/redact.py)" = "1" && \
@@ -2348,14 +2573,15 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_eval_run_tag.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_ended_run.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_self_copy.py && \
+    /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_kanban_unknown_assignee.py && \
     KUBE_AGENTS_REDACTOR_MODULE=/tmp/latency-patches/redactor.py \
       /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_credential_redaction.py && \
     /opt/hermes/.venv/bin/python3 /tmp/latency-patches/verify_skill_manage_image_owned.py && \
     rm -rf /tmp/latency-patches
 
 
-# 3. Clone and build mcp-remote proxy. Git is a build-only dependency here;
-# the sandbox runtime exposes only the credential-proxy Git wrapper.
+# 3. The mcp-remote proxy, built in the mcp-remote-builder stage above with
+# npm, which agent-base never holds; this copies in only the built tree.
 #
 # The source is a fork, and deliberately so: it is the only build that speaks
 # Google ADC. Its commits ahead of upstream add `google-auth-library`, mint a
@@ -2378,28 +2604,13 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
 # reached. The agent configs send these servers to the proxy's MCP relay, which
 # holds the credential and the tool allowlist; the patch says why. Its marker is
 # grepped in the bundle like the first one's, so a pin advance that drops it
-# fails the build rather than shipping a child that would try ADC.
-COPY deploy/docker/patches/apply_mcp_remote_forward_errors.py \
-     deploy/docker/patches/apply_mcp_remote_bearer_file.py \
-     /tmp/
-RUN apt-get update && apt-get install -y --no-install-recommends git && \
-    git clone https://github.com/bradhoekstra/mcp-remote.git /opt/mcp-remote && \
-    cd /opt/mcp-remote && \
-    git checkout 2ff8f16753d8c744e6982b99e6ed5ab62f44f311 && \
-    npm pkg set devDependencies.@modelcontextprotocol/sdk=1.30.0 && \
-    npm install && \
-    /opt/hermes/.venv/bin/python3 /tmp/apply_mcp_remote_forward_errors.py /opt/mcp-remote && \
-    /opt/hermes/.venv/bin/python3 /tmp/apply_mcp_remote_bearer_file.py /opt/mcp-remote && \
-    npm run build && \
-    grep -q 'Failed to forward message to remote server' dist/*.js && \
-    grep -q 'MCP_REMOTE_BEARER_FILE' dist/*.js && \
-    npm prune --production && \
-    npm cache clean --force && \
-    rm -rf /root/.npm && \
-    rm -rf .git /tmp/apply_mcp_remote_forward_errors.py /tmp/apply_mcp_remote_bearer_file.py /tmp/patchlib.py
+# fails the build rather than shipping a child that would try ADC. Both greps
+# run in mcp-remote-builder.
+COPY --from=mcp-remote-builder /opt/mcp-remote /opt/mcp-remote
 
 # 5. Create base defaults directory and copy shared defaults
-RUN mkdir -p /opt/defaults && chown hermes:hermes /opt/defaults
+RUN apt-get update && apt-get install -y --no-install-recommends git && \
+    mkdir -p /opt/defaults && chown hermes:hermes /opt/defaults
 COPY --chown=hermes:hermes deploy/shared/defaults/ /opt/defaults/
 
 
@@ -2438,6 +2649,20 @@ COPY deploy/docker/ssh_config.d/10-sandbox-profile-home.conf \
 
 # Remove the build-only clone dependency after all plugin installation is done.
 #
+# npm and npx are build-only too, and never reach this stage: hermes-pruned
+# leaves them out and mcp-remote-builder builds mcp-remote with them. This RUN
+# checks they are still absent. mcp-remote runs under `node` (the `command:` of
+# its mcp_servers entries), which stays. No shipped profile starts an MCP server
+# through npx, and Hermes' other npm users are off here: LSP auto-install runs
+# only on a local terminal backend (the backend is pinned to the ssh sandbox),
+# the browser toolset is disabled, and the TUI and WhatsApp setup are not used.
+# npm's bundled tar was the image's fixable High findings with no npm release
+# carrying a fixed tar (gke-labs#8423). The checks fail the layer if npm or npx
+# is still on PATH, and prove node still runs. The search for an npm tree left
+# anywhere is in the `platform` stage's guard, which runs last: a `find /` here
+# would put `/` in a RUN that also runs `install -m`, which
+# test_script_root_ownership.py refuses.
+#
 # The loop is what step 2 above defers to. git is native up to the purge on the
 # line above and nothing by the other six names is ever installed here — they all
 # left with #737 — so a hit is a step someone added rather than a leftover. This
@@ -2458,6 +2683,8 @@ COPY deploy/docker/ssh_config.d/10-sandbox-profile-home.conf \
 # caller's value; sections 4e and 4f of the sandbox smoke test do that.
 RUN apt-get purge -y git && apt-get autoremove -y && \
 	rm -rf /var/lib/apt/lists/* && \
+	! command -v npm >/dev/null 2>&1 && ! command -v npx >/dev/null 2>&1 && \
+	node --version >/dev/null && \
 	for binary in gcloud kubectl gh git helm k9s yq; do \
 		if command -v "${binary}" >/dev/null 2>&1; then \
 			echo "unexpected cluster CLI in the agent image: ${binary}" >&2; \
@@ -2553,10 +2780,12 @@ COPY --chmod=0755 deploy/shared/docker-entrypoint.sh /usr/local/bin/agent-entryp
 # would give an install without one a process retrying a failing pull for the life
 # of the pod, on a pod that stays Ready while it does.
 COPY --from=watcher-builder --chmod=0755 /workspace/k8s-event-watcher /workspace/drift-detector /usr/local/bin/
+COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents/k8s-operator/
 
 # The a2a and curator CLIs, ungated (see the a2a-builder stage for why that is
 # safe).
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /workspace/bin/curator /usr/local/bin/
+COPY --from=a2a-builder /workspace/licenses/ /usr/share/licenses/kube-agents/a2a/
 
 # 6. Expose ports shared by all agent gateways
 EXPOSE 8642
@@ -2699,6 +2928,16 @@ COPY --chown=hermes:hermes a2a/persona/platform/skills/ /opt/a2a-template/skills
 
 COPY --chown=hermes:hermes agents/platform/cron/ /opt/platform-template/cron/
 COPY --chown=hermes:hermes agents/platform/governance/ /opt/platform-template/governance/
+# A prompt of the roster may hold a placeholder where its SOP's line count and
+# checks-section line range go (agents/platform/cron/README.md, "Hard-coded
+# line numbers in prompts"). Write the numbers from the SOPs copied above, so
+# the prompt states the geography of the SOP that this image ships. The script
+# exits non-zero, and the build stops, if a placeholder would stay.
+COPY scripts/generate_sop_geography.py /tmp/generate_sop_geography.py
+RUN /opt/hermes/.venv/bin/python3 /tmp/generate_sop_geography.py --fill \
+        --roster /opt/platform-template/cron/jobs.json \
+        --sop-dir /opt/platform-template/governance && \
+    rm /tmp/generate_sop_geography.py
 # The specialist's Hindsight connection file. Profile-scoped: a kanban worker
 # runs with HERMES_HOME pointed at profiles/platform, and the plugin resolves
 # $HERMES_HOME/hindsight/config.json, so the default profile's copy is not
@@ -2757,6 +2996,12 @@ COPY --chown=hermes:hermes agents/tse/ /opt/tse-template/
 # roster as well as the scheduler: each failure line the scheduler writes still
 # carries the words the relay matches, and the roster still reads as daily.
 #
+# The grep on the roster rides along too: the step after the COPY of the roster
+# writes the SOP numbers over the placeholders of a prompt, and this fails the
+# build if the roster that the image ships still holds one, so an edit that
+# drops that step, or copies the roster again after it, does not ship a prompt
+# with a placeholder in it.
+#
 # The inline import of worker_transcript.py rides along for the layer budget
 # too. The module loads the bench's shell reader when it is imported, and the
 # assert fails the build when that reader is not the copy in
@@ -2781,6 +3026,7 @@ assert cfg.get('agent', {}).get('max_turns') == 150, 'worker iteration budget lo
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /tmp/platform-config/verify_slack_relay_registry_contract.py && \
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /tmp/platform-config/verify_card_stop.py && \
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 /tmp/platform-config/verify_scheduler_failure_line.py && \
+    ! grep -n -F -e '{sop-line-count}' -e '{section-line-range}' /opt/platform-template/cron/jobs.json && \
     cd /opt/hermes && PYTHONPATH=/opt/defaults/scripts /opt/hermes/.venv/bin/python3 -c "\
 import worker_transcript as w; \
 assert w.SHELL_READER_PATH == '/opt/defaults/scripts/shell_words.py', 'shell reader loaded from %r' % w.SHELL_READER_PATH" && \
@@ -3049,6 +3295,18 @@ RUN set -eu; \
 # with nothing but a log line. Each check runs in a scratch HERMES_HOME holding a
 # copy of the template's config.yaml, so Hermes writes nothing into the template.
 #
+# The RUN also fails the build if npm, npx or corepack is back on PATH or an npm
+# tree is back anywhere: hermes-pruned leaves them out of the copy agent-base
+# starts from, and a later install could bring them back.
+#
+# It fails the build on a lockfile anywhere in the image, and on a test under
+# /opt outside the venv, mcp-remote's packages and the document skills' suites,
+# which stay. The comment above hermes-cleaned says why neither ships and where
+# each is left out; this is the check that sees this repository's own trees,
+# where a pattern dropped from .dockerignore would show. A `testdata` directory
+# is not a test here: this repository's fixtures ship, because an eval case has
+# the agent read one from the image.
+#
 # The same --build-check also reads the terminal tool's default call timeout out
 # of this Hermes (TERMINAL_TIMEOUT in tools/terminal_tool.py) and fails the build
 # when /opt/defaults/scripts/cluster_preflight.sh's mirror of it disagrees: the
@@ -3059,8 +3317,22 @@ RUN set -eu; \
     for program in ffmpeg ffprobe gcc cc g++ c++ cpp make cmake ld as docker Xvfb; do \
       if command -v "${program}" >/dev/null 2>&1; then echo "purged in hermes-cleaned and back in the image: ${program}" >&2; exit 1; fi; \
     done; \
+    for program in dig nslookup host; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "dnsutils was dropped from agent-base and is back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    for package in bind9-libs liblmdb0 libxml2; do \
+      if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then echo "a package brought ${package} back; it came only with dnsutils" >&2; exit 1; fi; \
+    done; \
     test ! -e /opt/hermes/.playwright; \
     test ! -e /root/.cache; test ! -e /root/.npm; \
+    for program in npm npx corepack; do \
+      if command -v "${program}" >/dev/null 2>&1; then echo "left out of agent-base and back in the image: ${program}" >&2; exit 1; fi; \
+    done; \
+    test -z "$(find / -xdev -path /proc -prune -o -type d -name npm -path '*/node_modules/npm' -print -quit)"; \
+    leftover="$(find / -xdev \( -name uv.lock -o -name package-lock.json -o -name .package-lock.json -o -name npm-shrinkwrap.json -o -name pnpm-lock.yaml -o -name yarn.lock -o -path /opt/hermes/pyproject.toml \) -print | head -n 5)"; \
+    test -z "${leftover}" || { echo "a lockfile or Hermes' project file is in the image: ${leftover}" >&2; exit 1; }; \
+    leftover="$(find /opt \( -path /opt/hermes/.venv -o -path /opt/mcp-remote/node_modules -o -path '/opt/hermes/skills/productivity/*/tests' \) -prune -o \( -type d \( -name tests -o -name __tests__ -o -name tests-js \) -o -type f \( -name 'test_*.py' -o -name conftest.py -o -name '*.test.*' \) \) -print | head -n 5)"; \
+    test -z "${leftover}" || { echo "a test is in the image: ${leftover}" >&2; exit 1; }; \
     test -z "$(find / -xdev \( -iname 'python_telegram_bot*' -o -iname 'python-telegram-bot*' -o -path '*/telegram/ext/_application.py' \) -print -quit)"; \
     /opt/hermes/.venv/bin/python3 -c "import importlib.util; assert importlib.util.find_spec('telegram') is None, 'python-telegram-bot is importable'"; \
     if [ -e /opt/credential-proxy ]; then \
@@ -3185,14 +3457,49 @@ ENV PYTHONUNBUFFERED=1 \
 # providers/github/forge.py says why). The code and the binary ship in this one
 # image, so the check after the install is what keeps a pin moved back below
 # that flag from shipping: the build fails instead of every diff read.
-ARG GCLOUD_VERSION=594.0.1
-ARG KUBECTL_VERSION=1.36.7
-ARG KUBECTL_SHA256_AMD64=b08f96b43904747897fe569b3c51056b00ddfc67847f6db1bf9fe0c9583a2d26
-ARG KUBECTL_SHA256_ARM64=4e83edb4cc75beae9dc7cfb42be71899d5397a7b6a2384fbe1ae163d4f544aaf
-ARG GH_VERSION=2.106.0
-ARG GH_SHA256_AMD64=d76d387b8fe7619b9b7bfdf40883fa2b38f6e80cf773a3f4b1fcd5e8070ab346
-ARG GH_SHA256_ARM64=8951c515bd53f48b5b98803441d88673651beac96cebbc07a04c3311867148e5
-RUN apt-get update && apt-get install -y --no-install-recommends \
+#
+# gsutil's tests come out of Google's package in the layer that installs it, so
+# no layer holds them: the tests of gsutil and of each library it vendors, about
+# 1,600 files and 30MB, where a secret scanner reports the sample credentials.
+# gsutil imports every module of gslib/commands when it starts, and the `test`
+# command there imports gslib.tests, so that one command goes with them;
+# without it gsutil still starts, which the two commands after the removal
+# prove, the second for `gcloud storage`. Only gsutil's tree is touched:
+# elsewhere in the SDK a directory named `test` is a command group
+# (`gcloud firebase test`). What goes is each directory and file that carries
+# a test name. A vendored library's single module named `test.py` (chardet,
+# crcmod, fasteners) stays, because no name here is `test.py`.
+ARG GCLOUD_VERSION=595.0.0
+ARG KUBECTL_VERSION=1.36.8
+ARG KUBECTL_SHA256_AMD64=ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
+ARG KUBECTL_SHA256_ARM64=3ad73beb978d0457a1f5368c79dd8bbc0b2205bce24ed74c7a14c305bb7b7beb
+ARG GH_VERSION=2.106.1
+ARG GH_SHA256_AMD64=a59bff59fb9652db1047e4574d0cdfb8be907fbc46921edea60555b3a43abcf8
+ARG GH_SHA256_ARM64=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e839a
+# `apt-get upgrade` because `install` leaves a package the python base already
+# holds at the base's version, even when Debian has published a security
+# update for it (openssl, for one). It runs on the same `apt-get update` as the
+# install, so both take the newest version the base's sources (trixie,
+# trixie-updates and trixie-security) offer when the layer is built.
+# `upgrade` installs no new package, so it says nothing about an update that
+# needs one and leaves it out: the commands after it fail the build if a
+# package is on hold or kept back, as hermes-cleaned does. The simulation is
+# captured first, so that one which fails stops the RUN and is not read as
+# "nothing kept back".
+#
+# The layer reads the live archive, not the DEBIAN_SNAPSHOT day. The ARG is
+# declared so that a build which reuses layers from a cache runs this one
+# again when the date moves: the edit that takes newer security fixes into
+# the agent image takes them into this image too. The first command only
+# puts the date in the build log.
+ARG DEBIAN_SNAPSHOT
+RUN : "Debian packages as the archive has them, layer rebuilt when DEBIAN_SNAPSHOT (${DEBIAN_SNAPSHOT}) moves" && \
+    apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
+    test -z "$(apt-mark showhold)" && \
+    simulated="$(apt-get -s dist-upgrade)" && \
+    if printf '%s\n' "${simulated}" | grep -q '^Inst'; then echo "the upgrade kept a package back" >&2; exit 1; fi && \
+    apt-get install -y --no-install-recommends \
       curl \
       git \
       procps && \
@@ -3201,6 +3508,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     apt-get update && apt-get install -y --no-install-recommends \
       "google-cloud-cli=${GCLOUD_VERSION}-0" \
       "google-cloud-cli-gke-gcloud-auth-plugin=${GCLOUD_VERSION}-0" && \
+    GSUTIL=/usr/lib/google-cloud-sdk/platform/gsutil && \
+    test -f "${GSUTIL}/gslib/commands/test.py" && test -d "${GSUTIL}/gslib/tests" && \
+    find "${GSUTIL}" -type d \( -name tests -o -name test -o -name tests_async -o -name system_tests -o -name testdata \) -prune -exec rm -rf {} + && \
+    find "${GSUTIL}" -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py -o -name 'test_*.pyc' -o -name '*_test.*.pyc' \) -delete && \
+    rm -f "${GSUTIL}/gslib/commands/test.py" "${GSUTIL}"/gslib/commands/__pycache__/test.*.pyc && \
+    scratch="$(mktemp -d)" && \
+    HOME="${scratch}" CLOUDSDK_CONFIG="${scratch}/gcloud" gsutil version -l >/dev/null && \
+    HOME="${scratch}" CLOUDSDK_CONFIG="${scratch}/gcloud" gcloud storage ls --help >/dev/null && \
+    rm -rf "${scratch}" && \
     ARCH=$(dpkg --print-architecture) && \
     case "${ARCH}" in \
       amd64) KUBECTL_SHA256="${KUBECTL_SHA256_AMD64}"; GH_SHA256="${GH_SHA256_AMD64}" ;; \
@@ -3247,7 +3563,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # imports, or if ensurepip can still install one. That is this interpreter
 # only: the google-cloud-cli package ships an interpreter of its own under
 # /usr/lib/google-cloud-sdk/platform, with its own pip, and this stage leaves
-# Google's package as Google ships it.
+# that as Google ships it.
 #
 # Last, the package the Hermes copy leaves out for its licence (see the
 # no-telegram block in agent-base) is not here either.
@@ -3327,8 +3643,8 @@ COPY --chmod=0644 deploy/sandbox/kubectl-admit.py deploy/sandbox/kubectl-costs.j
 # contains none of them, and the sandbox image carries wrappers under the same
 # names.
 #
-# One instruction, and it is the one that churns: an agent source edit costs
-# this image a single COPY on top of a cached proxy-tools.
+# One COPY, and it is the instruction that churns: an agent source edit costs
+# this image that COPY, and the check after it, on top of a cached proxy-tools.
 FROM proxy-tools AS credential-proxy
 
 # The same set the `platform` stage lays down at /opt/defaults/scripts, with the
@@ -3367,6 +3683,23 @@ COPY --chown=root:root --chmod=0755 \
      deploy/shared/sqlite_journal_migrate.py \
      deploy/shared/terminal_env_pin.py \
      /opt/defaults/scripts/
+
+# No lockfile ships, and no test of this repository or of gsutil, as in the
+# agent image (the comment above hermes-cleaned says why). .dockerignore keeps
+# this repository's tests out of the COPY above, and proxy-tools removes
+# gsutil's; this fails the build if either is back. It writes nothing, so the
+# layer is empty. The lockfile search is the whole filesystem. The test
+# searches are the two trees, each with its own names, because a `test`
+# directory elsewhere in the SDK or in the interpreter is not a test, and a
+# `testdata` directory under /opt/defaults holds this repository's fixtures,
+# which ship.
+RUN leftover="$(find / -xdev \( -name uv.lock -o -name package-lock.json -o -name .package-lock.json -o -name npm-shrinkwrap.json -o -name pnpm-lock.yaml -o -name yarn.lock \) -print | head -n 5)" && \
+    { test -z "${leftover}" || { echo "a lockfile is in the image: ${leftover}" >&2; exit 1; }; } && \
+    leftover="$(find /opt/defaults \( -type d \( -name tests -o -name __tests__ \) -o -type f \( -name 'test_*.py' -o -name conftest.py \) \) -print | head -n 5)" && \
+    { test -z "${leftover}" || { echo "a test of this repository is in the image: ${leftover}" >&2; exit 1; }; } && \
+    leftover="$(find /usr/lib/google-cloud-sdk/platform/gsutil \( -type d \( -name tests -o -name test -o -name testdata -o -name tests_async -o -name system_tests \) -o -type f \( -name 'test_*.py' -o -name '*_test.py' -o -name conftest.py \) \) -print | head -n 5)" && \
+    { test -z "${leftover}" || { echo "a test of gsutil is in the image: ${leftover}" >&2; exit 1; }; } && \
+    test ! -e /usr/lib/google-cloud-sdk/platform/gsutil/gslib/commands/test.py
 
 USER 10000:10000
 

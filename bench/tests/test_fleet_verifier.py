@@ -1056,6 +1056,15 @@ def test_every_probe_the_catalog_declares_is_something_the_terraform_plants():
             for probe in entry["probes"]:
                 seen += 1
                 kind, prefix = probe.split("/", 1)
+                if kind == "bigquery-table":
+                    # Named whole, `<dataset>.<table>`: the stack declares each
+                    # half as a local's value (billing-export.tf).
+                    for part in prefix.split("."):
+                        assert re.search(rf'=\s*"{re.escape(part)}"\n', main), (
+                            f"project-scoped role {role!r} probes for {probe!r}, but no stack "
+                            f"file outside the defects files declares {part!r}"
+                        )
+                    continue
                 prefix = prefix.removesuffix("*")
                 prefixed = rf'name\s*=\s*"{re.escape(prefix)}\$\{{var\.cluster_prefix\}}"'
                 whole = rf'name\s*=\s*"{re.escape(prefix)}"|global/networks/{re.escape(prefix)}"'
@@ -1533,10 +1542,17 @@ users:
 YAML
     ;;
   "auth print-access-token "*)
-    # STUB_TOKEN_FAIL fails every mint; with STUB_TOKEN_FAIL_TIMES it fails
-    # only that many, counted off the calls already logged above.
+    # With no further argument this is the BigQuery probe's token, minted as
+    # whoever gcloud runs as; STUB_BIGQUERY_TOKEN_FAIL fails it.
+    if [ -z "${3:-}" ]; then
+      [ -n "${STUB_BIGQUERY_TOKEN_FAIL:-}" ] && { echo "$STUB_BIGQUERY_TOKEN_FAIL" >&2; exit 1; }
+      printf '%s\\n' "${STUB_TOKEN:-ya29.a0AfB_byTOKEN}"
+      exit 0
+    fi
+    # STUB_TOKEN_FAIL fails every mint of the reader; with STUB_TOKEN_FAIL_TIMES
+    # it fails only that many, counted off the calls already logged above.
     if [ -n "${STUB_TOKEN_FAIL:-}" ]; then
-      prior=$(( $(grep -c '^auth print-access-token' "$STUB_LOG") - 1 ))
+      prior=$(( $(grep -c '^auth print-access-token --impersonate-service-account' "$STUB_LOG") - 1 ))
       if [ -z "${STUB_TOKEN_FAIL_TIMES:-}" ] || [ "$prior" -lt "$STUB_TOKEN_FAIL_TIMES" ]; then
         echo "$STUB_TOKEN_FAIL" >&2; exit 1
       fi
@@ -1615,6 +1631,23 @@ exit 0
 """
 
 
+# The curl stub: the BigQuery tables.get the runner sends for a
+# `bigquery-table/<dataset>.<table>` probe, of which it reads the status alone.
+# Present by default. STUB_BIGQUERY_ABSENT lists `<dataset>.<table>` names the
+# API answers 404 for; STUB_BIGQUERY_FAIL is the status of every read.
+_STUB_CURL = """#!/usr/bin/env bash
+printf 'curl %s\\n' "$*" >>"$STUB_LOG"
+url=""
+for arg in "$@"; do url="$arg"; done
+name="${url#*/datasets/}"
+name="${name%%\\?*}"
+name="${name/\\/tables\\//.}"
+[ -n "${STUB_BIGQUERY_FAIL:-}" ] && { printf '%s' "$STUB_BIGQUERY_FAIL"; exit 0; }
+case " ${STUB_BIGQUERY_ABSENT:-} " in *" ${name} "*) printf '404'; exit 0 ;; esac
+printf '200'
+"""
+
+
 @pytest.fixture
 def shell(tmp_path):
     """Run a snippet of hack/fleet-kubeconfigs.sh with gcloud and kubectl stubbed.
@@ -1628,7 +1661,7 @@ def shell(tmp_path):
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, body in (("gcloud", _STUB_GCLOUD), ("kubectl", _STUB_KUBECTL)):
+    for name, body in (("gcloud", _STUB_GCLOUD), ("kubectl", _STUB_KUBECTL), ("curl", _STUB_CURL)):
         stub = bin_dir / name
         stub.write_text(body)
         stub.chmod(0o755)
@@ -1926,7 +1959,7 @@ def _provision(shell, tmp_path, **env) -> Path:
         "STUB_NAMESPACES": (
             "seeded-debug seeded-reliability seeded-security seeded-capacity seeded-deprecation seeded-intent"
             " seeded-token seeded-headroom seeded-family seeded-long-name seeded-cpu-cycle seeded-reservation seeded-qos seeded-stall seeded-upgrade seeded-topology seeded-shapes seeded-defaults"
-            " seeded-scaled-zero seeded-compute-class seeded-post-merge"
+            " seeded-scaled-zero seeded-compute-class seeded-post-merge seeded-build"
         ),
         # Most tests are about discovery and presence, not the credential, so
         # they run the way a laptop does; the credential tests override this.
@@ -1999,6 +2032,10 @@ def test_the_runner_publishes_a_project_role_as_its_confirmed_list_alone(shell, 
         assert not any(line.startswith(f"slot.{role}=") for line in context), role
         for probe in entry["probes"]:
             kind, prefix = probe.split("/", 1)
+            if kind == "bigquery-table":
+                dataset, table = prefix.split(".")
+                assert f"/projects/kube-agents-evals/datasets/{dataset}/tables/{table}?fields=id" in log
+                continue
             collection = {"instance": "instances", "firewall": "firewall-rules", "network": "networks", "snapshot": "snapshots", "forwarding-rule": "forwarding-rules"}[kind]
             assert f"compute {collection} list --project kube-agents-evals --filter=name ~ ^{prefix[:-1]} --format=value(name)" in log
 
@@ -2013,14 +2050,40 @@ def test_a_missing_project_object_leaves_its_role_unplanted(shell, tmp_path):
     assert ", 1 whose fixtures were not present" in done.stderr
 
 
+def test_a_missing_bigquery_table_leaves_its_role_unplanted(shell, tmp_path):
+    out = _provision(shell, tmp_path, STUB_BIGQUERY_ABSENT="billing_export_fixture_rows.rows")
+    done = _provision.last
+    assert done.returncode == 0, done.stderr
+    assert not (out / "billing-export-table.confirmed").exists()
+    assert "absent from project kube-agents-evals, so fixture role 'billing-export-table' was never planted" in done.stderr
+    assert ", 1 whose fixtures were not present" in done.stderr
+    # The token reaches curl on standard input, never on its command line.
+    assert "ya29" not in "".join(line for line in shell.log.read_text().splitlines() if line.startswith("curl "))
+
+
+def test_a_bigquery_token_that_cannot_be_minted_leaves_the_role_unchecked(shell, tmp_path):
+    out = _provision(shell, tmp_path, STUB_BIGQUERY_TOKEN_FAIL="ERROR: (gcloud.auth.print-access-token) no credential")
+    done = _provision.last
+    assert done.returncode == 0, done.stderr
+    assert not (out / "billing-export-table.confirmed").exists()
+    assert "so fixture role 'billing-export-table' could not be checked" in done.stderr
+    assert not any(line.startswith("curl ") for line in shell.log.read_text().splitlines())
+
+
 def test_a_refused_project_list_leaves_the_role_unchecked_not_unplanted(shell, tmp_path):
-    out = _provision(shell, tmp_path, STUB_COMPUTE_FAIL="ERROR: Required 'compute.instances.list' permission")
+    out = _provision(
+        shell,
+        tmp_path,
+        STUB_COMPUTE_FAIL="ERROR: Required 'compute.instances.list' permission",
+        STUB_BIGQUERY_FAIL="403",
+    )
     done = _provision.last
     assert done.returncode == 0, done.stderr
     for role in _project_roles():
         assert not (out / f"{role}.confirmed").exists()
         assert f"so fixture role '{role}' could not be checked" in done.stderr
     assert "could not be read from project kube-agents-evals (ERROR: Required 'compute.instances.list' permission)" in done.stderr
+    assert "could not be read from project kube-agents-evals (BigQuery tables.get billing_export_fixture_rows.rows answered HTTP 403)" in done.stderr
     assert f"{len(_project_roles())} on clusters that could not be resolved or reached, 0 whose fixtures were not present" in done.stderr
 
 
@@ -2089,7 +2152,11 @@ def test_a_reader_that_cannot_be_minted_stops_the_runner_before_any_file(shell, 
 
 
 def _mints(shell) -> int:
-    return sum(1 for line in shell.log.read_text().splitlines() if line.startswith("auth print-access-token"))
+    return sum(
+        1
+        for line in shell.log.read_text().splitlines()
+        if line.startswith("auth print-access-token --impersonate-service-account")
+    )
 
 
 def test_a_transient_mint_failure_is_retried_and_the_run_goes_on(shell, tmp_path):

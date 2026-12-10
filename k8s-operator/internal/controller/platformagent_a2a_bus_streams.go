@@ -57,9 +57,8 @@ import (
 // hold a TASKS durable need a restart. The operator has no bus identity that may read stream
 // info, so the read goes through the exporter, which reads 8222 over loopback
 // inside the NATS pod (a2aNATSExporterContainer). The bus fence admits the
-// operator to the exporter's port for this, and to 8222 only for confirming a
-// config reload (planA2ABusReload), which this check doesn't use
-// (buildA2ANATSNetworkPolicy).
+// operator to the exporter's port for this, and to 8222 for its own monitor
+// reads, which this check doesn't use (buildA2ANATSNetworkPolicy lists them).
 //
 // Every scrape of the exporter makes it fetch /jsz?all from its server again,
 // whose cost grows with the bus's consumer count (#5339; about 12 s of CPU at
@@ -132,8 +131,12 @@ const (
 	busStreamsServerStreamsSeries  = "jetstream_server_total_streams"
 	busStreamsServerDisabledSeries = "jetstream_server_jetstream_disabled"
 	busStreamsStreamBytesSeries    = "jetstream_stream_total_bytes"
-	busStreamsStreamNameLabel      = "stream_name"
-	busStreamsMetaLeaderLabel      = "meta_leader"
+	// busStreamsStreamLimitBytesSeries is a stream's max_bytes, which the
+	// exporter writes from the config its /jsz read asks for; read for the
+	// cap bucket's fill (pollCapBucketFill).
+	busStreamsStreamLimitBytesSeries = "jetstream_stream_limit_bytes"
+	busStreamsStreamNameLabel        = "stream_name"
+	busStreamsMetaLeaderLabel        = "meta_leader"
 )
 
 // busServerReading is what one scrape of one server's exporter says.
@@ -148,6 +151,10 @@ type busServerReading struct {
 	metaLeader string
 	// streams is every stream the server lists, in any account.
 	streams map[string]bool
+	// capHeld and capLimit are the cap bucket's bytes and max_bytes as this
+	// server reports them, each read only when its flag is set.
+	capHeld, capLimit         int64
+	capHeldRead, capLimitRead bool
 }
 
 // busStreamSource reads one exporter. The pod scraper is its one
@@ -193,7 +200,7 @@ func (s *podBusStreamSource) Scrape(ctx context.Context, addr string) (busServer
 	return foldBusStreamsBody(resp.Body)
 }
 
-// foldBusStreamsBody reads the exporter's body line by line for the three
+// foldBusStreamsBody reads the exporter's body line by line for the four
 // series busServerReading needs and skips the rest unread. A candidate line is
 // parsed on its own with expfmt, so the parser, not a hand-read, names the
 // metric and its labels. A candidate line that is too long or doesn't parse
@@ -250,7 +257,7 @@ func readBusStreamsLine(reader *bufio.Reader) (line []byte, tooLong bool, err er
 // any other line (comments included).
 func busStreamsCandidate(line []byte) string {
 	switch name := usageLeadingName(string(line)); name {
-	case busStreamsServerStreamsSeries, busStreamsServerDisabledSeries, busStreamsStreamBytesSeries:
+	case busStreamsServerStreamsSeries, busStreamsServerDisabledSeries, busStreamsStreamBytesSeries, busStreamsStreamLimitBytesSeries:
 		if len(name) < len(line) {
 			return name
 		}
@@ -285,6 +292,13 @@ func foldBusStreamsLine(reading *busServerReading, want string, line []byte) err
 		case busStreamsStreamBytesSeries:
 			if name := labels[busStreamsStreamNameLabel]; name != "" {
 				reading.streams[name] = true
+			}
+			if labels[busStreamsStreamNameLabel] == "KV_"+a2aCapBucket {
+				reading.capHeld, reading.capHeldRead = int64(value), true
+			}
+		case busStreamsStreamLimitBytesSeries:
+			if labels[busStreamsStreamNameLabel] == "KV_"+a2aCapBucket {
+				reading.capLimit, reading.capLimitRead = int64(value), true
 			}
 		}
 	}
@@ -546,13 +560,16 @@ func (p *BusStreamPoller) streak(agent *agentv1alpha1.PlatformAgent) *busStreamS
 }
 
 // pollAgent is one CR's poll. It writes BusStreamsPresent and, through
-// pollBusMeta, A2ABusServersCurrent, and nothing else of
-// the status, re-runs the provision Job when a loss is confirmed, and
+// pollBusMeta and pollCapBucketFill, A2ABusServersCurrent and
+// A2ACapBucketHealthy, and nothing else of the status, re-runs the provision Job when a loss is confirmed, and
 // restarts TASKS' clients once TASKS is back after a loss (restartTasksClients).
 func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
 	if agent.DeletionTimestamp != nil || !busProvisioned(agent) {
 		delete(p.streaks, agent.UID)
 		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
+			return err
+		}
+		if err := p.removeConditionOf(ctx, agent, capBucketConditionType); err != nil {
 			return err
 		}
 		return p.removeCondition(ctx, agent)
@@ -567,6 +584,11 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 		// Degraded.
 		delete(p.streaks, agent.UID)
 		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
+			return err
+		}
+		// Nor can the cap bucket's fill be read: an old one is removed
+		// rather than left standing over byte counts that no longer move.
+		if err := p.removeConditionOf(ctx, agent, capBucketConditionType); err != nil {
 			return err
 		}
 		return p.writeCondition(ctx, agent, metav1.ConditionUnknown, busStreamsReasonDetectionUnavailable,
@@ -585,6 +607,10 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 				a2aNATSImageEnvVar, a2aNATSExporterImageEnvVar, a2aNATSExporterImageEnvVar)); err != nil {
 			return err
 		}
+		// The cap bucket's fill is read off the exporter too.
+		if err := p.removeConditionOf(ctx, agent, capBucketConditionType); err != nil {
+			return err
+		}
 	}
 
 	sts, settled, err := p.busSettled(ctx, agent)
@@ -594,6 +620,25 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 	job, jobState, err := p.provisionJob(ctx, agent)
 	if err != nil {
 		return err
+	}
+	// A bus migration's streams are cleared or mid-restore for much of its
+	// run, and the meta condition's message and advice are for a serving bus,
+	// so the meta check doesn't run while a migration holds provisioning (the
+	// whole run, and a Failed run that keeps its freeze). A report standing
+	// from before can't be kept fresh meanwhile, so it goes with its outside
+	// record rather than stay False, Degraded with it, for a run that may wait
+	// for a person; the migration reports itself (A2ABusMigrating). The
+	// removal doesn't wait for a settled bus: the migration's own steps leave
+	// the bus unsettled for stretches, and a Failed run can stop with a server
+	// never Ready.
+	migrating := busMigrationHoldsProvision(agent)
+	if migrating {
+		streak.metaOutside, streak.metaLag, streak.metaUnlistedPrev, streak.metaRepairHeld = nil, nil, nil, ""
+		if err := p.removeConditionOf(ctx, agent, busMetaCurrentConditionType); err != nil {
+			logf.FromContext(ctx).Error(err, "removing the A2A bus meta-group condition during a bus migration; trying again next poll", "agent", agent.Name)
+		} else if err := p.writeBusMetaOutside(ctx, agent, nil); err != nil {
+			logf.FromContext(ctx).Error(err, "removing the A2A bus meta-group record during a bus migration; trying again next poll", "agent", agent.Name)
+		}
 	}
 	if !settled {
 		// No verdict while the bus rolls or converts: a server still joining
@@ -608,13 +653,10 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 	// forms, which is exactly when a server stuck outside must be named
 	// (#7907). Its own failure (a read error, or a status write that lost its
 	// retries) waits for the next poll and doesn't hold the stream check back.
-	// A bus migration holds the Job for its whole run while its streams are
-	// cleared or mid-restore, so the meta check waits for it as it always
-	// has: its message and advice are for a serving bus.
-	if busMigrationHoldsProvision(agent) {
-		streak.metaOutside = nil
-	} else if err := p.pollBusMeta(ctx, agent, sts, streak, now); err != nil {
-		logf.FromContext(ctx).Error(err, "the A2A bus meta-group check failed; trying again next poll", "agent", agent.Name)
+	if !migrating {
+		if err := p.pollBusMeta(ctx, agent, sts, streak, now); err != nil {
+			logf.FromContext(ctx).Error(err, "the A2A bus meta-group check failed; trying again next poll", "agent", agent.Name)
+		}
 	}
 	if jobState == busJobAbsent || jobState == busJobRunning {
 		// No stream verdict while the provision Job is held or running: a
@@ -639,6 +681,11 @@ func (p *BusStreamPoller) pollAgent(ctx context.Context, agent *agentv1alpha1.Pl
 			"No usable answer from the A2A bus's metrics exporter on the last polls (too few servers answered with their JetStream stream list), so whether the provisioned streams are on the bus is not known.")
 	}
 	streak.unknown = 0
+	// The cap bucket's fill rides on the same reading. Its own failure (a
+	// status write that lost its retries) waits for the next poll.
+	if err := p.pollCapBucketFill(ctx, agent, readings); err != nil {
+		logf.FromContext(ctx).Error(err, "the A2A cap bucket check failed; trying again next poll", "agent", agent.Name)
+	}
 
 	// The attempt in flight, if any, is settled on the first poll that judges
 	// the bus after its re-run, the provision Job that replaced the one the
@@ -1198,21 +1245,12 @@ func (p *BusStreamPoller) busSettled(ctx context.Context, agent *agentv1alpha1.P
 	if owner := metav1.GetControllerOf(sts); owner == nil || owner.UID != agent.UID {
 		return nil, false, nil
 	}
-	replicas := busServers(sts)
-	// The count the CR records for the running bus, when it records one. A
-	// CRD that predates status.busReplicas prunes it, and a2aNATSReplicas
-	// would then answer its default for a new bus, not the running one; the
-	// StatefulSet is the count then.
-	want := replicas
-	if recorded := agent.Status.BusReplicas; recorded == 1 || recorded == 3 {
-		want = recorded
-	}
-	return sts, sts.Status.ObservedGeneration >= sts.Generation &&
-		replicas == want &&
-		sts.Status.Replicas == replicas &&
-		sts.Status.ReadyReplicas == replicas &&
-		sts.Status.UpdatedReplicas == replicas &&
-		sts.Status.CurrentRevision == sts.Status.UpdateRevision, nil
+	// The count the CR records for the running bus, when it records one, is
+	// the one to settle at (a2aBusSettledFor). A CRD that predates
+	// status.busReplicas prunes it, and a2aNATSReplicas would then answer its
+	// default for a new bus, not the running one; the StatefulSet is the
+	// count then.
+	return sts, a2aBusSettledFor(sts, agent), nil
 }
 
 // scrapeServers reads each bus server's exporter. The pods are read by the

@@ -705,7 +705,7 @@ func TestHeldDeliveryOutlastingAckWaitIsRedelivered(t *testing.T) {
 	h := &heldHarness{t: t, ctx: ctx, req: op, profile: "rebuild"}
 	h.ensure(1, 2*time.Second)
 	worker, err := Connect(ctx, clientURL(s1), WithName("worker"),
-		WithNATSOptions(nats.MaxReconnects(-1), nats.ReconnectWait(100*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(-1)))
 	if err != nil {
 		t.Fatalf("Connect worker: %v", err)
 	}
@@ -730,7 +730,10 @@ func TestHeldDeliveryOutlastingAckWaitIsRedelivered(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	release := holdPort(t, port)
 	time.Sleep(3 * time.Second) // longer than AckWait
+	release()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	select {
@@ -790,7 +793,7 @@ func TestHeldDeliverySurvivesTheLibsRebuild(t *testing.T) {
 	h.ensure(1, 10*time.Second)
 	capture := &logCapture{}
 	worker, err := Connect(ctx, clientURL(s1), WithName("worker"), WithLogger(slog.New(capture)),
-		WithNATSOptions(nats.MaxReconnects(1), nats.ReconnectWait(50*time.Millisecond)))
+		WithNATSOptions(nats.MaxReconnects(1)))
 	if err != nil {
 		t.Fatalf("Connect worker: %v", err)
 	}
@@ -816,7 +819,10 @@ func TestHeldDeliverySurvivesTheLibsRebuild(t *testing.T) {
 
 	s1.Shutdown()
 	s1.WaitForShutdown()
+	// Hold the port while the server is down, so no other server takes it (#8931).
+	releasePort := holdPort(t, port)
 	waitFor(t, 10e9, "the terminal close", func() bool { return capture.contains("nats connection closed") })
+	releasePort()
 	s2 := runJetStreamServer(t, port, dir, nil)
 	t.Cleanup(s2.Shutdown)
 	waitFor(t, 20e9, "the lib's rebuild", func() bool { return capture.contains("nats rebuild complete") })

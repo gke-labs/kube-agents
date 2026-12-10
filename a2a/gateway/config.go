@@ -199,6 +199,12 @@ const envGoogleCloudUniverseDomain = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
 // file names one: the shell sandbox's name for it, on the session pod.
 const envKubectlCostTier = "KUBEAGENTS_KUBECTL_COST_TIER"
 
+// envSandboxMemoryLimitBytes is the session pod's memory limit in bytes, set
+// from the container's own limit through the Downward API beside
+// envKubectlCostTier, for the kubectl admission and its memory guard
+// (deploy/sandbox/shell-memory-guard.py LIMIT_ENV).
+const envSandboxMemoryLimitBytes = "SANDBOX_MEMORY_LIMIT_BYTES"
+
 // defaultKubectlCostTier is the tier the admission charges when none is
 // named; spawn names it rather than leave the variable unset.
 const defaultKubectlCostTier = "default"
@@ -1012,6 +1018,13 @@ type Config struct {
 	// reaches. Empty leaves such a target unconfirmed.
 	ResolvedScopeConfigMap string
 
+	// ScheduleCheck arms the schedule check (A2A_SCHEDULE_CHECK, which the
+	// operator sets with the Role's AgentSchedules read): the trigger
+	// ingress holds each schedule submission to the AgentSchedule it names,
+	// from a watch of the install's namespace (schedule_check.go). Off, as
+	// from an operator that predates it, a submission is checked as before.
+	ScheduleCheck bool
+
 	// BusyNoticeAt is how many tasks have to be ahead of a new fixed-route
 	// turn before the gateway marks the turn's status line queued
 	// (A2A_BUSY_NOTICE_AT). The count is the fixed addressee's outstanding
@@ -1193,6 +1206,7 @@ func FromEnv() (*Config, error) {
 		ScopeFile:              envOr("A2A_SCOPE_FILE", defaultScopeFile),
 		ManagementProject:      os.Getenv("A2A_MANAGEMENT_PROJECT"),
 		ResolvedScopeConfigMap: os.Getenv("A2A_RESOLVED_SCOPE_CONFIGMAP"),
+		ScheduleCheck:          strings.EqualFold(strings.TrimSpace(os.Getenv("A2A_SCHEDULE_CHECK")), "true"),
 	}
 	cfg.GchatRelayURL = os.Getenv("A2A_GCHAT_RELAY_URL")
 	cfg.GchatTokenPath = envOr("A2A_GCHAT_TOKEN_PATH", defaultGchatTokenPath)

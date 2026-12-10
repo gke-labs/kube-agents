@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Wire gateway/slack_ux_failure.py into the wake, the final send and Slack's blocks.
+"""Wire gateway/slack_ux_failure.py into the wake and the final send.
 
 Run by ``deploy/docker/Dockerfile`` against the Hermes tree, after
 ``slack_ux_failure.py`` has been copied to ``gateway/`` and after
 ``apply_slack_ux_moments.py``, whose wake-text line the first anchor follows.
-Four files:
+Three files:
 
 ``gateway/kanban_watchers_notifier.py``: ``build_wake_text`` ends with
 ``note_wake(self.sub, self.wake_kinds, self.synth)``, so a Slack failure wake
@@ -15,10 +15,9 @@ marks its thread before the wake is delivered.
 thread's mark; ``send_final_ledgered`` brackets its ``_send_with_retry`` with
 ``begin(event)`` and ``end(token)``, so the send of that turn's reply runs marked.
 
-``plugins/platforms/slack/adapter.py``: upstream's ``_maybe_blocks`` is renamed
-``_kage_upstream_maybe_blocks`` and a ``_maybe_blocks`` that hands it to
-``maybe_blocks`` takes its place, so the normal post and the stream finalize
-both draw a marked reply.
+This script does not patch Hermes' own Slack adapter: an operator install does
+not run it, and the kanban notifier's chat.notify stand-in asks ``chat_for``
+for a marked reply's layout.
 
 ``gateway/run_turn.py``: ``_run_agent_queued_followup`` calls
 ``drop(turn_ctx.source, pending_event)`` just before it runs the follow-up: the
@@ -87,18 +86,6 @@ START_PATCHED = START_ANCHOR + (
     "            _kage_slack_failure.start(event)\n"
 )
 
-SLACK_ADAPTER = "plugins/platforms/slack/adapter.py"
-
-BLOCKS_ANCHOR = "    def _maybe_blocks(self, content: str) -> Optional[list]:\n"
-BLOCKS_PATCHED = (
-    "    def _maybe_blocks(self, content: str) -> Optional[list]:\n"
-    "        # kube-agents patch: a marked failure reply gets its bold lead and offer;\n"
-    "        # see gateway/slack_ux_failure.py. Unmarked, this is upstream's.\n"
-    "        return _kage_slack_failure.maybe_blocks(content, self._kage_upstream_maybe_blocks)\n"
-    "\n"
-    "    def _kage_upstream_maybe_blocks(self, content: str) -> Optional[list]:\n"
-)
-
 RUN_TURN = "gateway/run_turn.py"
 
 FOLLOWUP_ANCHOR = '        await _run_followup_processing_hook(_hook_adapter, pending_event, "on_processing_start")\n'
@@ -123,11 +110,6 @@ def apply(root: Path) -> None:
     base.substitute(START_ANCHOR, START_PATCHED, label="_process_message_background processing hook")
     base.append(GATEWAY_IMPORT)
 
-    slack_adapter = patchlib.Patch(root, SLACK_ADAPTER, prefix=PREFIX)
-    slack_adapter.refuse_if_patched(BUILD_MARKER)
-    slack_adapter.substitute(BLOCKS_ANCHOR, BLOCKS_PATCHED, label="SlackAdapter._maybe_blocks")
-    slack_adapter.append(GATEWAY_IMPORT)
-
     run_turn = patchlib.Patch(root, RUN_TURN, prefix=PREFIX)
     run_turn.refuse_if_patched(BUILD_MARKER)
     run_turn.substitute(FOLLOWUP_ANCHOR, FOLLOWUP_PATCHED, label="_run_agent_queued_followup processing hook")
@@ -135,7 +117,6 @@ def apply(root: Path) -> None:
 
     notifier.commit("1 anchor, 1 import")
     base.commit("2 anchors, 1 import")
-    slack_adapter.commit("1 anchor, 1 import")
     run_turn.commit("1 anchor, 1 import")
 
 

@@ -9,7 +9,12 @@
 # there. replay-proxy/ joins them because its normalizer decides which
 # requests match a recorded answer, so whoever changes it controls what replay
 # serves (eval-design.md in examples/inference-replay/, "The proxy can't come
-# from the pull request"). Everything else under hack/ --
+# from the pull request"). fleet_reconcile.py joins them because its
+# requirements backfill enables APIs and binds roles to the agent under test
+# on every registered pool project, from the lists in
+# scripts/pool_requirements.py (scripts/OWNERS), so whoever changes it
+# controls what that backfill grants. What the fleet stack itself declares
+# under bench/tf/fleet/ is not fenced here. Everything else under hack/ --
 # hack/eval/nightly-cases.txt, ci-eval-pr.sh and the scripts it runs, the
 # subprocess helpers that reset the
 # environment or mint tokens -- matches no filter and falls through to the
@@ -28,6 +33,9 @@ filters:
     approvers:
     - eval-crew
   '^replay-proxy/':
+    approvers:
+    - eval-crew
+  '^fleet_reconcile\.py$':
     approvers:
     - eval-crew
   # A flaky security or conformance test is fixed, not skipped, unless a

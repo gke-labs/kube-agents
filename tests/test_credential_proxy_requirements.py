@@ -81,7 +81,14 @@ NAMESPACE_PACKAGES = frozenset({"google.cloud"})
 # Hermes is; the broker takes the fallback. Not a requirement of this image.
 GUARDED_ABSENT_IMPORTS = frozenset({"hermes_cli.kanban_db"})
 
-PIN_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==(\S+)", re.MULTILINE)
+# A pinned requirement: the name, then the version. pip-compile, which Dependabot
+# recompiles the lock with, writes the extras a package was resolved with between
+# the two (`google-api-core[grpc]==2.44.0`); uv writes the bare name. Both pin
+# the same package, so the extras are matched and left out of the name.
+PIN_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*\])?==(\S+)",
+    re.MULTILINE,
+)
 HASH_RE = re.compile(r"--hash=sha256:[0-9a-f]{64}")
 RUN_RE = re.compile(r"^RUN (?:.*\\\n)*.*$", re.MULTILINE)
 COPY_RE = re.compile(r"^COPY (?:.*\\\n)*.*$", re.MULTILINE)
@@ -361,6 +368,30 @@ class LockTest(unittest.TestCase):
                 self.assertRegex(entry, HASH_RE)
 
 
+class PinTest(unittest.TestCase):
+    """A pin reads the same with and without the extras pip-compile writes."""
+
+    def test_a_pin_with_extras_is_read_by_its_bare_name(self) -> None:
+        self.assertEqual(
+            PIN_RE.findall("google-api-core[grpc]==2.44.0 \\\npkg[a,b_c]==1.0\n"),
+            [("google-api-core", "2.44.0"), ("pkg", "1.0")],
+        )
+
+    def test_a_pin_without_extras_reads_as_before(self) -> None:
+        self.assertEqual(PIN_RE.findall("pkg==1.0 \\\n"), [("pkg", "1.0")])
+
+    def test_a_line_that_is_not_a_pin_is_not_read(self) -> None:
+        for line in (
+            "pkg[]==1.0",
+            "pkg[grpc==1.0",
+            "pkg[a,]==1.0",
+            "pkg[grpc]>=1.0",
+            "pkg[grpc] ==1.0",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(PIN_RE.findall(line + "\n"), [])
+
+
 class LockEntriesTest(unittest.TestCase):
     """The lock reader takes a header comment, which a recompile can add."""
 
@@ -557,6 +588,142 @@ class KubectlPinTest(unittest.TestCase):
         for name in KUBECTL_ARGS:
             with self.subTest(arg=name):
                 self.assertEqual(_arg(proxy, name), _arg(sandbox, name))
+
+
+# The first Google Cloud CLI release whose Go binaries (gke-gcloud-auth-plugin,
+# gcloud-crc32c) come from a Go release that has the correction for
+# CVE-2026-97040. No scan in this repository reports that CVE, so this floor
+# is the only check that fails when the pin moves back.
+GCLOUD_VERSION_ARG = "GCLOUD_VERSION"
+GCLOUD_VERSION_FLOOR = (595, 0, 0)
+
+
+class GcloudPinTest(unittest.TestCase):
+    def test_the_pin_is_at_or_above_the_go_toolchain_floor(self) -> None:
+        proxy = _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE)
+        pin = tuple(int(part) for part in _arg(proxy, GCLOUD_VERSION_ARG).split("."))
+        self.assertGreaterEqual(pin, GCLOUD_VERSION_FLOOR)
+
+
+# The Debian packages of the tools stage. `apt-get install` does not move a
+# package the base already holds, so the RUN that installs must upgrade first,
+# on the same package lists. It names the snapshot date so that a build which
+# reuses cached layers runs it again when the date moves.
+APT_UPDATE = "apt-get update"
+APT_UPGRADE = "apt-get upgrade"
+APT_INSTALL = "apt-get install"
+# An install however its options are placed, an option with its argument as a
+# second word included: `apt-get -o Key=Value install` is one too.
+APT_INSTALL_RE = re.compile(r"apt-get(?:\s+[^&|;\s]+)*\s+install(?=\s|$)")
+STEP_END = " && \\\n"
+# The upgrade as the RUN must write it: answered yes, and the next command
+# only on its success.
+APT_UPGRADE_STEP = "apt-get upgrade -y --no-install-recommends" + STEP_END
+# `upgrade` leaves out a package on hold, and an update that needs a new
+# package. The two commands after it fail the RUN on either, each in full: a
+# guard that prints and does not exit holds nothing.
+HOLD_CHECK = 'test -z "$(apt-mark showhold)"' + STEP_END
+KEPT_BACK_CHECK = (
+    'simulated="$(apt-get -s dist-upgrade)"' + STEP_END + "    "
+    "if printf '%s\\n' \"${simulated}\" | grep -q '^Inst'; "
+    'then echo "the upgrade kept a package back" >&2; exit 1; fi' + STEP_END
+)
+KEPT_BACK_EXIT = "exit 1; "
+SNAPSHOT_ARG = "DEBIAN_SNAPSHOT"
+SNAPSHOT_REFERENCE = "${" + SNAPSHOT_ARG + "}"
+NOT_FOUND = -1
+LAST_COMMAND = "mkdir -p /etc/envoy"
+# The update before the RUN's second install, of the Google Cloud CLI.
+SECOND_UPDATE = "apt-get update && apt-get install"
+
+
+def _apt_layer_problems(stage: str) -> list[str]:
+    """What is wrong with the stage's apt RUNs; empty when each upgrades first."""
+    runs = [run for run in RUN_RE.findall(stage) if APT_INSTALL_RE.search(run)]
+    if not runs:
+        return ["the stage has no RUN that installs packages with apt-get"]
+    problems = []
+    for run in runs:
+        install = APT_INSTALL_RE.search(run).start()
+        steps = [
+            run.find(step)
+            for step in (APT_UPDATE, APT_UPGRADE_STEP, HOLD_CHECK, KEPT_BACK_CHECK)
+        ]
+        if NOT_FOUND in steps or steps != sorted(steps) or steps[-1] > install:
+            problems.append(
+                "an apt-get install RUN does not update, upgrade, and fail on a"
+                " held or kept-back package, in that order, before its first install"
+            )
+        if SNAPSHOT_REFERENCE not in run:
+            problems.append(
+                f"an apt-get install RUN does not name {SNAPSHOT_REFERENCE}"
+            )
+        declared = re.search(rf"^ARG {SNAPSHOT_ARG}$", stage, re.MULTILINE)
+        if not declared or declared.start() > stage.find(run):
+            problems.append(
+                f"the stage does not declare ARG {SNAPSHOT_ARG} before the RUN"
+            )
+    return problems
+
+
+class DebianUpgradeTest(unittest.TestCase):
+    def _stage(self) -> str:
+        return _stage_body(DOCKERFILE.read_text(encoding="utf-8"), PROXY_TOOLS_STAGE)
+
+    def test_the_tools_stage_upgrades_before_it_installs(self) -> None:
+        self.assertEqual(_apt_layer_problems(self._stage()), [])
+
+    def test_the_check_fails_on_a_stage_that_breaks_it(self) -> None:
+        stage = self._stage()
+        guarded_upgrade = (
+            APT_UPGRADE_STEP + "    " + HOLD_CHECK + "    " + KEPT_BACK_CHECK
+        )
+        self.assertIn(guarded_upgrade, stage)
+        without_upgrade = stage.replace(guarded_upgrade + "    ", "")
+        moved_to_the_end = without_upgrade.replace(
+            LAST_COMMAND, guarded_upgrade + "    " + LAST_COMMAND
+        )
+        # After the first install, written with its options first, and before
+        # the second: only a search that reads `apt-get -y install` as an
+        # install sees that the upgrade is late.
+        self.assertIn(SECOND_UPDATE, without_upgrade)
+        moved_between_the_installs = without_upgrade.replace(
+            APT_INSTALL + " -y", "apt-get -y install", 1
+        ).replace(SECOND_UPDATE, guarded_upgrade + "    " + SECOND_UPDATE)
+        broken = {
+            "no upgrade": stage.replace(APT_UPGRADE, "apt-get check"),
+            "upgrade after install": moved_to_the_end,
+            "upgrade after a first install with its options first": moved_between_the_installs,
+            "upgrade after a first install with a two-word option first": without_upgrade.replace(
+                APT_INSTALL + " -y", "apt-get -o APT::Get::Assume-Yes=true install", 1
+            ).replace(SECOND_UPDATE, guarded_upgrade + "    " + SECOND_UPDATE),
+            "upgrade before the update": stage.replace(
+                APT_UPDATE + STEP_END + "    " + APT_UPGRADE_STEP,
+                APT_UPGRADE_STEP + "    " + APT_UPDATE + STEP_END,
+            ),
+            "hold check after the kept-back check": stage.replace(
+                HOLD_CHECK + "    " + KEPT_BACK_CHECK,
+                KEPT_BACK_CHECK + "    " + HOLD_CHECK,
+            ),
+            "upgrade that cannot fail the RUN": stage.replace(
+                APT_UPGRADE_STEP, "{ apt-get upgrade -y || true; }" + STEP_END
+            ),
+            "simulated upgrade": stage.replace(
+                APT_UPGRADE_STEP, "apt-get upgrade -s" + STEP_END
+            ),
+            "no hold check": stage.replace("    " + HOLD_CHECK, ""),
+            "no kept-back check": stage.replace("    " + KEPT_BACK_CHECK, ""),
+            "kept-back check that does not exit": stage.replace(KEPT_BACK_EXIT, ""),
+            "no date in the RUN": stage.replace(SNAPSHOT_REFERENCE, "today"),
+            "no ARG": stage.replace(f"ARG {SNAPSHOT_ARG}\n", ""),
+            "ARG after the RUN": stage.replace(f"ARG {SNAPSHOT_ARG}\n", "")
+            + f"ARG {SNAPSHOT_ARG}\n",
+            "no install": stage.replace(APT_INSTALL, "apt-get check"),
+        }
+        for name, text in broken.items():
+            with self.subTest(name):
+                self.assertNotEqual(stage, text)
+                self.assertNotEqual(_apt_layer_problems(text), [])
 
 
 # A download in the image's stages, as curl writes it, and the check that must

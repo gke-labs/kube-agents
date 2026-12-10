@@ -1,0 +1,186 @@
+{{- if and .Values.admissionPolicy.enabled (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) }}
+# GENERATED from k8s-operator/config/admission/operator-rbac-policy.yaml — do not edit by hand; run `make chart-sync`.
+# See values.yaml (admissionPolicy) for the gate. The semverCompare half keeps a 1.29 cluster,
+# where ValidatingAdmissionPolicy is not v1 yet, installable; NOTES.txt says when it is skipped.
+# Admission control on the operator's own RBAC writes: one ValidatingAdmissionPolicy and its binding.
+#
+# This file is the source of truth. charts/kube-agents/templates/operator-rbac-admission-policy.yaml
+# holds a generated copy (`make chart-sync`, verified by `make chart-check`), and the chart is what
+# the install engine applies. Edit it here. Like the other policies beside it, it is not in
+# config/default's kustomization, so the manual install path (INSTALL.md Method 2) applies it by
+# hand.
+#
+# WHY. The operator's ClusterRole grants create, update, patch and delete on ClusterRoles and
+# ClusterRoleBindings, and its Role grants the same on Roles and RoleBindings in the install and
+# profile namespaces. It needs them to render and remove each PlatformAgent's RBAC, whose names
+# are derived from the agent and so cannot be listed in resourceNames. The API server's escalation
+# check bounds what any role or binding it writes can grant, but not which objects it may change
+# or remove. This policy holds the operator's RBAC writes to the objects it manages.
+#
+# WHAT IT CHECKS, for a create, update or delete of a Role, RoleBinding, ClusterRole or
+# ClusterRoleBinding whose requester is the operator's ServiceAccount:
+#
+#   1. A created or updated object carries `app.kubernetes.io/managed-by: platformagent-controller`,
+#      the label applyManaged stamps on everything the operator writes (commonLabels).
+#   2. An updated or deleted object was already the operator's: its name starts with `kubeagents:`
+#      (every cluster-scoped name the operator has written, and its local and leader bindings,
+#      current or legacy), or it carries that label. A delete also passes for a legacy
+#      ClusterRoleBinding the operator's sweep removes (cleanupAgentRBAC, on every reconcile and in
+#      the finalizer): a `kubeagents-` name, the agent-name and agent-namespace labels, and a
+#      `kubeagents:` role. So an upgraded install's reconcile and finalizer aren't held on one, and
+#      no other `kubeagents-` object is reachable. A ClusterRole or binding that someone else wrote
+#      is refused.
+#   3. A created or updated binding refers to the operator's own role of the same name: a
+#      RoleBinding to the Role of its own name in its namespace, a ClusterRoleBinding to the
+#      `kubeagents:` ClusterRole of its own name. A ClusterRoleBinding may instead refer to the
+#      built-in system:auth-delegator ClusterRole (the A2A callout's TokenReview binding). Every
+#      binding the operator renders has one of these shapes; a binding to `view`, `edit`, `admin`
+#      or another built-in role is refused whatever it is named.
+#   4. A created or updated binding names ServiceAccounts only, never a User or a Group.
+#   5. A created or updated ClusterRole has no aggregationRule, and no label but the ones the
+#      operator sets, each with the value it sets: `app.kubernetes.io/name` as `platform-agent`,
+#      `app.kubernetes.io/part-of` as `kube-agents`, `managed-by` (check 1 pins it), and `instance`
+#      as the `<namespace>-<name>` its own `kubeagents:<role>:<namespace>:<name>` name carries,
+#      cut as instanceLabel cuts it past 63 characters (trailing `-`, `_` and `.` dropped). An aggregating role
+#      selects its sources by label (`rbac.authorization.k8s.io/aggregate-to-*` for `view`, `edit`
+#      and `admin`, or any label a custom aggregating role names), so another label could merge the
+#      operator's rules into a role it does not manage, and an aggregationRule could pull another
+#      role's rules into one it does, past checks 2 and 3. No role the operator renders aggregates.
+#      On update, a label the object already had, with the same value, also passes, unless it is an
+#      `aggregate-to-` label: server-side apply keeps labels other managers set, and refusing them
+#      would fail the agent's reconcile on every pass. A custom aggregating role that selects on
+#      such a label merges the operator's rules; whoever added the label can write ClusterRoles.
+#   6. A created or updated object has a name the operator renders: `kubeagents:` for every
+#      ClusterRole and ClusterRoleBinding (the system:auth-delegator binding included), and for
+#      a Role or RoleBinding either that or the agent's name with one of its A2A component
+#      suffixes. Without it, check 3 would admit a RoleBinding to a foreign Role that happens to
+#      share the binding's name, and a labelled ClusterRole could be created under any name.
+#
+# What it does not check: what a role grants (the escalation check bounds that to what the operator
+# holds), or which ServiceAccount a binding names.
+#
+# The operator holds only `get` on ValidatingAdmissionPolicies and their bindings, pinned by
+# resourceNames to another policy (config/rbac/role.yaml), so it cannot edit or remove this one.
+#
+# Two usernames because the two install paths run the controller as different ServiceAccounts: the
+# kustomize path (`kubeagents-controller` in `kubeagents-system`) and the chart
+# (`<release>-operator-sa` in the release namespace). hack/sync-chart-manifests.sh rewrites the
+# second entry to the rendered names, as for the agent RBAC policy.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kube-agents-operator-rbac
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["rbac.authorization.k8s.io"]
+        apiVersions: ["*"]
+        operations: ["CREATE", "UPDATE", "DELETE"]
+        resources:
+          ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+  matchConditions:
+    - name: is-the-operator
+      expression: >-
+        request.userInfo.username in [
+          'system:serviceaccount:kubeagents-system:kubeagents-controller',
+          'system:serviceaccount:{{ .Release.Namespace }}:{{ .Release.Name }}-operator-sa']
+  variables:
+    - name: managedBy
+      expression: "'platformagent-controller'"
+    - name: isBinding
+      expression: "request.resource.resource in ['rolebindings', 'clusterrolebindings']"
+    # The suffixes of the namespaced Roles and RoleBindings the operator renders
+    # for an agent's A2A components, after the agent's name.
+    # A ClusterRole's labels the operator may not write: any but the ones it
+    # sets, with the values it sets (check 5). On an UPDATE, a label the object
+    # already had with the same value passes, so a label another manager added
+    # (server-side apply keeps it) doesn't fail every reconcile; a label new to
+    # the object is still refused, and so is an rbac.authorization.k8s.io/
+    # aggregate-to- label whoever added it, since it merges the role's rules
+    # into a built-in one.
+    - name: refusedClusterRoleLabels
+      expression: >-
+        request.operation == 'DELETE' || request.resource.resource != 'clusterroles' || !has(object.metadata.labels) ? [] :
+          object.metadata.labels.filter(k, !(
+            (k == 'app.kubernetes.io/managed-by' ||
+              (k == 'app.kubernetes.io/name' && object.metadata.labels[k] == 'platform-agent') ||
+              (k == 'app.kubernetes.io/part-of' && object.metadata.labels[k] == 'kube-agents') ||
+              (k == 'app.kubernetes.io/instance' && size(object.metadata.name.split(':')) == 4 &&
+                (size((object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3])) <= 63 ? object.metadata.labels[k] == (object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]) :
+                  ((object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]).substring(0, 63).startsWith(object.metadata.labels[k]) &&
+                    (object.metadata.name.split(':')[2] + '-' + object.metadata.name.split(':')[3]).substring(0, 63).substring(size(object.metadata.labels[k])).matches('^[-_.]*$') &&
+                    !object.metadata.labels[k].matches('[-_.]$'))))) ||
+            (request.operation == 'UPDATE' && !k.startsWith('rbac.authorization.k8s.io/aggregate-to-') &&
+              has(oldObject.metadata.labels) && k in oldObject.metadata.labels &&
+              oldObject.metadata.labels[k] == object.metadata.labels[k])))
+    - name: componentSuffixes
+      expression: >-
+        ['-a2a-callout', '-a2a-gateway', '-a2a-dispatcher', '-a2a-dispatcher-jobs',
+          '-credential-proxy-pod-read', '-kube-proxy-pod-read', '-scope-publisher']
+  validations:
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (has(object.metadata.labels) && 'app.kubernetes.io/managed-by' in object.metadata.labels &&
+          object.metadata.labels['app.kubernetes.io/managed-by'] == variables.managedBy)
+      message: "the operator may write only RBAC objects labelled app.kubernetes.io/managed-by: platformagent-controller"
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'CREATE' ||
+        oldObject.metadata.name.startsWith('kubeagents:') ||
+        (request.operation == 'DELETE' && request.resource.resource == 'clusterrolebindings' &&
+          oldObject.metadata.name.startsWith('kubeagents-') && has(oldObject.metadata.labels) &&
+          'kubeagents.x-k8s.io/agent-name' in oldObject.metadata.labels &&
+          'kubeagents.x-k8s.io/agent-namespace' in oldObject.metadata.labels &&
+          oldObject.roleRef.name.startsWith('kubeagents:')) ||
+        (has(oldObject.metadata.labels) && 'app.kubernetes.io/managed-by' in oldObject.metadata.labels &&
+          oldObject.metadata.labels['app.kubernetes.io/managed-by'] == variables.managedBy)
+      message: "the operator may change or delete only RBAC objects it manages (a kubeagents: name, or its managed-by label)"
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'DELETE' || !variables.isBinding ||
+        (request.resource.resource == 'rolebindings' &&
+          object.roleRef.kind == 'Role' && object.roleRef.name == object.metadata.name) ||
+        (request.resource.resource == 'clusterrolebindings' && object.roleRef.kind == 'ClusterRole' &&
+          ((object.roleRef.name == object.metadata.name && object.roleRef.name.startsWith('kubeagents:')) ||
+            object.roleRef.name == 'system:auth-delegator'))
+      message: "a binding the operator writes may refer only to its own role of the same name (a Role, or a kubeagents: ClusterRole), or to system:auth-delegator"
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'DELETE' || !variables.isBinding || !has(object.subjects) ||
+        object.subjects.all(s, s.kind == 'ServiceAccount')
+      message: "a binding the operator writes may name ServiceAccounts only"
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'DELETE' || request.resource.resource != 'clusterroles' ||
+        (!has(object.aggregationRule) && size(variables.refusedClusterRoleLabels) == 0)
+      messageExpression: >-
+        has(object.aggregationRule) ?
+          'a ClusterRole the operator writes may not aggregate other roles' :
+          'a ClusterRole the operator writes may carry only the labels it sets, or ones it already had: refused ' +
+          variables.refusedClusterRoleLabels.join(', ')
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'DELETE' ||
+        object.metadata.name.startsWith('kubeagents:') ||
+        (request.resource.resource in ['roles', 'rolebindings'] &&
+          variables.componentSuffixes.exists(sfx, object.metadata.name.endsWith(sfx)))
+      message: "the operator may write RBAC objects only under the names it renders (kubeagents:..., or an agent's component Role and RoleBinding)"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kube-agents-operator-rbac
+  labels:
+    app.kubernetes.io/name: kube-agents
+    app.kubernetes.io/part-of: kube-agents
+spec:
+  policyName: kube-agents-operator-rbac
+  validationActions: ["Deny"]
+  # No paramRef / matchResources selector: every namespace and the cluster scope; the
+  # matchCondition selects the requester.
+{{- end }}

@@ -33,8 +33,10 @@ import (
 // (platformagent_home_channel_record.go) with two differences: it is mounted
 // for any chat backend on the gateway, the gateway's Teams backend included,
 // and in the agent pod only the bridge mounts it, never the agent container.
-// Nothing but the operator writes it. No API field fills it yet and no reader
-// opens it, so the table is always the empty document.
+// Nothing but the operator writes it. The Hermes bridge's incident route
+// reads it (a2a/hermes-bridge/report_incident_destinations.go, which a test
+// holds to the directory and key below); no API field fills it yet, so the
+// table is always the empty document.
 const (
 	// scheduleDestinationsSuffix names the ConfigMap after the agent.
 	scheduleDestinationsSuffix = "-schedule-destinations"

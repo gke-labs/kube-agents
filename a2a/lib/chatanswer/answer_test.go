@@ -176,25 +176,34 @@ func TestVisibleText(t *testing.T) {
 func TestHeldStepTail(t *testing.T) {
 	type split struct{ head, tail string }
 	for in, want := range map[string]split{
-		"Up.\n\n[":                      {"Up.\n\n", "["},
-		"Up.\n\n[ne":                    {"Up.\n\n", "[ne"},
-		"Up.\n\n[NEXT:":                 {"Up.\n\n", "[NEXT:"},
-		"Up.\n\n[next: raise the li":    {"Up.\n\n", "[next: raise the li"},
-		"Up.\n\n  [next: raise":         {"Up.\n\n", "  [next: raise"},
-		"[next: raise":                  {"", "[next: raise"},
-		"Up.\n\n[next: raise it]":       {"Up.\n\n", "[next: raise it]"},
-		"Up.\r\n\r\n[next: raise":       {"Up.\r\n\r\n", "[next: raise"},
-		"Up.\n\n[next: raise it] now":   {"Up.\n\n[next: raise it] now", ""},
-		"Up.\n\n[next: a]\nMore.":       {"Up.\n\n[next: a]\nMore.", ""},
-		"Up.\n\n[next: raise it]\n":     {"Up.\n\n", "[next: raise it]\n"},
-		"Up.\n\n[next: raise it]\r\n\n": {"Up.\n\n", "[next: raise it]\r\n\n"},
-		"[next: raise it]\n":            {"", "[next: raise it]\n"},
-		"Up.\n\n[ne\n":                  {"Up.\n\n[ne\n", ""},
-		"Up.\n\n[see the docs":          {"Up.\n\n[see the docs", ""},
-		"Up. [next":                     {"Up. [next", ""},
-		"Up.\n":                         {"Up.\n", ""},
-		"Up.":                           {"Up.", ""},
-		"":                              {"", ""},
+		"Up.\n\n[":                         {"Up.\n\n", "["},
+		"Up.\n\n[ne":                       {"Up.\n\n", "[ne"},
+		"Up.\n\n[NEXT:":                    {"Up.\n\n", "[NEXT:"},
+		"Up.\n\n[next: raise the li":       {"Up.\n\n", "[next: raise the li"},
+		"Up.\n\n  [next: raise":            {"Up.\n\n", "  [next: raise"},
+		"[next: raise":                     {"", "[next: raise"},
+		"Up.\n\n[next: raise it]":          {"Up.\n\n", "[next: raise it]"},
+		"Up.\r\n\r\n[next: raise":          {"Up.\r\n\r\n", "[next: raise"},
+		"Up.\n\n[next: raise it] now":      {"Up.\n\n[next: raise it] now", ""},
+		"Up.\n\n[next: a]\nMore.":          {"Up.\n\n[next: a]\nMore.", ""},
+		"Up.\n\n[next: raise it]\n":        {"Up.\n\n", "[next: raise it]\n"},
+		"Up.\n\n[next: raise it]\r\n\n":    {"Up.\n\n", "[next: raise it]\r\n\n"},
+		"[next: raise it]\n":               {"", "[next: raise it]\n"},
+		"Up.\n\n[ne\n":                     {"Up.\n\n[ne\n", ""},
+		"Up.\n\n[see the docs":             {"Up.\n\n[see the docs", ""},
+		"Up.\n\n[next: rotate [redacted":   {"Up.\n\n", "[next: rotate [redacted"},
+		"Up.\n\n[next: rotate [redacted]":  {"Up.\n\n", "[next: rotate [redacted]"},
+		"Up.\n\n[next: rotate [redacted]]": {"Up.\n\n", "[next: rotate [redacted]]"},
+		"Up.\n\n[next: a] b":               {"Up.\n\n[next: a] b", ""},
+		"Up.\n\n[next: a] [b":              {"Up.\n\n[next: a] [b", ""},
+		"Up. [next":                        {"Up. [next", ""},
+		"Up.\n[next: a]\n[":                {"Up.\n", "[next: a]\n["},
+		"Up.\n[next: a]\n\n[next: b":       {"Up.\n", "[next: a]\n\n[next: b"},
+		"Up.\n[next: a]\n[next: b]\n":      {"Up.\n", "[next: a]\n[next: b]\n"},
+		"Up.\n\n[next: a]\r\n[ne":          {"Up.\n\n", "[next: a]\r\n[ne"},
+		"Up.\n":                            {"Up.\n", ""},
+		"Up.":                              {"Up.", ""},
+		"":                                 {"", ""},
 	} {
 		head, tail := heldStepTail(in)
 		if head != want.head || tail != want.tail {
@@ -202,6 +211,70 @@ func TestHeldStepTail(t *testing.T) {
 		}
 		if head+tail != in {
 			t.Errorf("heldStepTail(%q) loses text: %q + %q", in, head, tail)
+		}
+	}
+}
+
+// A step line held above an open one stays with it: the head would drop it
+// at its end (visibleText), and the next piece can still show it isn't the
+// answer's last line. Progress joined from the two pieces keeps both lines.
+func TestHeldStepTailKeepsAStepLineAboveTheHeldLine(t *testing.T) {
+	var progress string
+	tail := ""
+	for _, piece := range []string{"Up.\n[next: a]\n[", "next: b]\nMore."} {
+		var head string
+		head, tail = heldStepTail(tail + piece)
+		progress += visibleText(head)
+	}
+	progress += visibleText(tail)
+	if want := "Up.\n[next: a]\n[next: b]\nMore."; progress != want {
+		t.Errorf("progress %q, want %q", progress, want)
+	}
+}
+
+// An open line longer than heldStepTailMax goes out as text, so a line that
+// never closes is not joined and rescanned on every delta.
+func TestHeldStepTailReleasesALongOpenLine(t *testing.T) {
+	short := "Up.\n[next: " + strings.Repeat("x", heldStepTailMax-len("[next: "))
+	if head, tail := heldStepTail(short); head != "Up.\n" || tail != short[len("Up.\n"):] {
+		t.Errorf("an open line of %d bytes: (%q, %d-byte tail), want it held", heldStepTailMax, head, len(tail))
+	}
+	long := short + "x"
+	if head, tail := heldStepTail(long); head != long || tail != "" {
+		t.Errorf("an open line of %d bytes: %d-byte tail, want none", heldStepTailMax+1, len(tail))
+	}
+}
+
+// A long run of step lines above a held line is held only up to
+// heldStepTailMax, so it isn't joined and rescanned whole on every delta.
+func TestHeldStepTailBoundsAHeldRunOfStepLines(t *testing.T) {
+	text := "Up.\n" + strings.Repeat("[next: check the pods]\n", 200) + "[ne"
+	head, tail := heldStepTail(text)
+	if head+tail != text {
+		t.Fatalf("heldStepTail loses text: %d + %d bytes of %d", len(head), len(tail), len(text))
+	}
+	if len(tail) > heldStepTailMax {
+		t.Errorf("tail of %d bytes, want at most %d", len(tail), heldStepTailMax)
+	}
+	if !strings.HasSuffix(tail, "[next: check the pods]\n[ne") {
+		t.Errorf("tail %q, want the step lines nearest the held line", tail)
+	}
+}
+
+// A whole step line holds its tail only up to heldStepTailMax too: neither
+// a step line followed by a long run of blank space nor a step line longer
+// than the cap is held and joined to every later delta.
+func TestHeldStepTailBoundsAHeldWholeStepLine(t *testing.T) {
+	for name, text := range map[string]string{
+		"blank space after it": "Up.\n[next: a]\n" + strings.Repeat("\n", heldStepTailMax),
+		"a long label":         "Up.\n[next: " + strings.Repeat("x", heldStepTailMax) + "]",
+	} {
+		head, tail := heldStepTail(text)
+		if head+tail != text {
+			t.Fatalf("%s: heldStepTail loses text", name)
+		}
+		if len(tail) > heldStepTailMax {
+			t.Errorf("%s: tail of %d bytes, want at most %d", name, len(tail), heldStepTailMax)
 		}
 	}
 }
@@ -259,6 +332,52 @@ func TestTheLayoutsButtonsCarryNoFormatCharacter(t *testing.T) {
 	for _, a := range []string{offer, step} {
 		if _, ok := resultChatPart(a); !ok {
 			t.Errorf("resultChatPart(%.40q) refused: the cleaned message should validate", a)
+		}
+	}
+}
+
+// A step line whose label holds a bracketed run, such as the scrub's
+// "[redacted]", is still a step line: it comes off the text, and its label,
+// which no button can carry, is what refusedStep says. Two steps on one line
+// or a deeper bracket is no step line, and refusedStep says nothing for a
+// link or a mention.
+func TestARedactedStepIsAStepLineItsLabelRefuses(t *testing.T) {
+	for _, line := range []string{"[next: rotate [redacted]]", "[next: [x] check]", "[NEXT: a [b] c [d]]"} {
+		answer := "Up.\n\n" + line
+		if got := visibleText(answer); got != "Up." {
+			t.Errorf("visibleText(%q) = %q, want Up.", answer, got)
+		}
+		if rest, step := nextStep(answer); rest != answer || step != "" {
+			t.Errorf("nextStep(%q) = (%q, %q), want none", answer, rest, step)
+		}
+	}
+	for _, answer := range []string{"Up.\n[next: open [the runbook](https://x.example/r)]", "Up.\n[next: [link](https://x/?q=<@U1>)]"} {
+		if rest, step := nextStep(answer); rest != answer || step != "" {
+			t.Errorf("nextStep(%q) = (%q, %q), want none: a link is no button", answer, rest, step)
+		}
+	}
+	for _, line := range []string{"[next: a] or [next: b]", "[next: a [b [c]]]", "[next: a [b]", "[next: a] b]"} {
+		answer := "Up.\n" + line
+		if got := visibleText(answer); got != answer {
+			t.Errorf("visibleText(%q) = %q, want it whole", answer, got)
+		}
+	}
+	long := strings.Repeat("x", buttonTextMax+1)
+	for answer, want := range map[string]string{
+		"Up.\n[next: rotate [redacted]]":     "rotate [redacted]",
+		"Up.\n[next: **rotate** [redacted]]": "rotate [redacted]",
+		"Up.\n[next: " + long + "]":          long,
+		"Up.\n[next: check seeded-a]":        "",
+		"Up.":                                "",
+		"Up.\n[next: ask <@U1> [x]]":         "",
+		"Up.\n[next: a [x]]\n[next: b [y]]":  "",
+		"Up.\n[next: [**]]":                  "",
+		"Up.\n[next: [x]]\nAnything else?":   "",
+		"Up.\n[next: [redacted]]":            "",
+		"Up.\n[next: open [the runbook](https://x.example/r) " + long + "]": "",
+	} {
+		if got := refusedStep(answer); got != want {
+			t.Errorf("refusedStep(%q) = %q, want %q", answer, got, want)
 		}
 	}
 }

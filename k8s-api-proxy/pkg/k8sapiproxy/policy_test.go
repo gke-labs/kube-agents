@@ -1,11 +1,14 @@
 package k8sapiproxy
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+
+	"k8s.io/apiserver/pkg/endpoints/request"
 )
 
 const (
@@ -320,6 +323,92 @@ func TestPolicyEvaluate(t *testing.T) {
 				}
 				if req.URL.String() != before {
 					t.Errorf("Evaluate rewrote the URL: %q -> %q", before, req.URL.String())
+				}
+			})
+		}
+	}
+}
+
+func TestPolicyReadVerbNeedsAReadMethod(t *testing.T) {
+	const wantMsg = "must use GET or HEAD"
+	policies := []struct {
+		name   string
+		policy Policy
+	}{
+		{"read-only", Policy{Mode: ModeReadOnly, RedactSecrets: true}},
+		{"read-only-dry-run", Policy{Mode: ModeReadOnlyWithDryRun, RedactSecrets: true}},
+		{"read-write", Policy{Mode: ModeReadWrite, RedactSecrets: true}},
+		{"read-write with upgrades, no redaction", Policy{Mode: ModeReadWrite, AllowUpgradeSubresources: true}},
+		{"read-only-dry-run, no streaming", Policy{Mode: ModeReadOnlyWithDryRun, RedactSecrets: true, DenyStreaming: true}},
+	}
+	targets := []string{
+		"/api/v1/watch/namespaces/default/pods",
+		"/api/v1/watch/namespaces/default/configmaps/settings",
+		"/api/v1/watch/pods",
+		"/api/v1/watch/nodes/n",
+		"/api/v1/watch/namespaces/default/secrets",
+		"/api/v1/watch/namespaces/default/secrets/s/status",
+		"/api/v1/watch/namespaces/default/pods/p/status",
+		"/api/v1/watch/namespaces/default/pods/p/eviction",
+		"/api/v1/watch/namespaces/default/pods/p/exec",
+		"/api/v1/watch/namespaces/default/bindings",
+		"/apis/authentication.k8s.io/v1/watch/tokenreviews",
+		"/apis/apps/v1/watch/namespaces/default/deployments",
+		"/apis/apps/v1/watch/namespaces/default/deployments?dryRun=All",
+		"/apis/example.com/v1/watch/namespaces/default/widgets/w",
+	}
+	methods := []string{
+		http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions, http.MethodTrace,
+		http.MethodConnect, "PROPFIND", "get",
+	}
+	factory := NewRequestInfoFactory()
+	evaluate := func(t *testing.T, p Policy, method, target string) (*request.RequestInfo, *PolicyError) {
+		t.Helper()
+		req := httptest.NewRequest(method, target, nil)
+		info, err := factory.NewRequestInfo(req)
+		if err != nil {
+			t.Fatalf("NewRequestInfo(%q): %v", target, err)
+		}
+		return info, p.Evaluate(req, info)
+	}
+	for _, p := range policies {
+		for _, target := range targets {
+			for _, method := range methods {
+				t.Run(p.name+"/"+method+" "+target, func(t *testing.T) {
+					info, perr := evaluate(t, p.policy, method, target)
+					if info.Verb != verbWatch {
+						t.Fatalf("verb = %q, want %q: the case does not test a read verb", info.Verb, verbWatch)
+					}
+					if perr == nil {
+						t.Fatalf("admitted, want %q", ReasonVerbBlocked)
+					}
+					wantStart := fmt.Sprintf("HTTP method %q with verb %q on resource %q", method, info.Verb, info.Resource)
+					if perr.RejectionReason != ReasonVerbBlocked || !strings.Contains(perr.Message, wantStart) || !strings.Contains(perr.Message, wantMsg) {
+						t.Errorf("got %q (%s), want %q with %q and %q", perr.RejectionReason, perr.Message, ReasonVerbBlocked, wantStart, wantMsg)
+					}
+				})
+			}
+		}
+		if p.policy.DenyStreaming {
+			continue
+		}
+		for _, tc := range []struct{ method, target, verb string }{
+			{http.MethodGet, "/api/v1/namespaces/default/pods/p", verbGet},
+			{http.MethodGet, "/api/v1/namespaces/default/pods", verbList},
+			{http.MethodGet, "/api/v1/watch/namespaces/default/pods", verbWatch},
+			{http.MethodGet, "/apis/example.com/v1/watch/namespaces/default/widgets/w", verbWatch},
+			{http.MethodHead, "/api/v1/namespaces/default/pods/p", verbGet},
+			{http.MethodHead, "/api/v1/namespaces/default/pods", verbList},
+			{http.MethodHead, "/api/v1/namespaces/default/pods?watch=true", verbWatch},
+			{http.MethodHead, "/api/v1/watch/namespaces/default/pods", verbWatch},
+		} {
+			t.Run(p.name+"/"+tc.method+" "+tc.target, func(t *testing.T) {
+				info, perr := evaluate(t, p.policy, tc.method, tc.target)
+				if info.Verb != tc.verb {
+					t.Fatalf("verb = %q, want %q", info.Verb, tc.verb)
+				}
+				if perr != nil {
+					t.Errorf("refused with %q (%s), want admitted", perr.RejectionReason, perr.Message)
 				}
 			})
 		}
