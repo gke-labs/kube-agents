@@ -839,7 +839,14 @@ func (b *Bridge) storeRestartTolerated(since *time.Time) bool {
 	return time.Since(*since) < b.cfg.CardWaitStoreRestart
 }
 
-func (b *Bridge) waitForKanbanCards(run *taskRun, taskCtx context.Context, act *activityState, sessionID string, turnStartUnix int64, turn int, ackText string) (string, bool) {
+// waitForKanbanCards holds a console, MCP or A2A door turn's answer while the
+// session's cards run, and returns the answer to send. settled says a board
+// read found none of the session's cards left running: every card the wait
+// saw settled, or there was none to see. A wait that ended any other way (no
+// board, an unreadable or refusing store, a queued follow-up, a shutdown, the
+// deadline) leaves settled false, whatever cardsFiled reads. false for ok
+// means the task is final.
+func (b *Bridge) waitForKanbanCards(run *taskRun, taskCtx context.Context, act *activityState, sessionID string, turnStartUnix int64, turn int, ackText string) (text string, settled bool, ok bool) {
 	var trackedIDs []string
 	turnFiledCards := act != nil && act.cardsFiled.Load()
 	b.beginKanbanWait(sessionID)
@@ -863,13 +870,13 @@ func (b *Bridge) waitForKanbanCards(run *taskRun, taskCtx context.Context, act *
 	// read there are no cards, and the turn ends with its own text.
 	cards, err := kanbanCardsReader(b, taskCtx, sessionID, turnStartUnix, trackedIDs)
 	if errors.Is(err, errKanbanNoBoard) {
-		return ackText, true
+		return ackText, false, true
 	}
 
 	run.mu.Lock()
 	if run.state != stateRunning {
 		run.mu.Unlock()
-		return "", false
+		return "", false, false
 	}
 	// The turn's answer is finished and stays held while its cards run, so a
 	// shutdown leaves the run to this worker (shutdownTasks), which sees
@@ -947,6 +954,7 @@ poll:
 			}
 			if len(relevant) == 0 {
 				if act == nil || !act.cardsFiled.Load() {
+					settled = true
 					break
 				}
 				emptyPolls++
@@ -987,6 +995,7 @@ poll:
 				}
 
 				if settledCount == totalCount {
+					settled = true
 					var parts []string
 					for _, c := range relevant {
 						b.markKanbanCardDeliveredForStatus(c.ID, c.Status, c.BlockEventID)
@@ -1022,7 +1031,7 @@ poll:
 							// synthesis did not finish); a cancel ends canceled.
 							if taskCtx.Err() != nil && run.canceled.Load() {
 								endCanceled(taskCtx.Err())
-								return "", false
+								return "", false, false
 							}
 							if trimmedAck := strings.TrimSpace(ackText); trimmedAck != "" && !isSilentAnswer(trimmedAck) {
 								if trimmedReport := strings.TrimSpace(cardReport); trimmedReport != "" {
@@ -1040,7 +1049,7 @@ poll:
 							}
 							if taskCtx.Err() != nil && run.canceled.Load() {
 								endCanceled(taskCtx.Err())
-								return "", false
+								return "", false, false
 							}
 						}
 					} else if act != nil {
@@ -1054,7 +1063,7 @@ poll:
 				break
 			}
 			endCanceled(taskCtx.Err())
-			return "", false
+			return "", false, false
 		} else if errors.Is(err, errKanbanNoBoard) {
 			// No board, learned on a later poll because the first one failed:
 			// the same answer as on the first, and as ordinary. Nothing to
@@ -1102,7 +1111,7 @@ poll:
 				break poll
 			}
 			endCanceled(taskCtx.Err())
-			return "", false
+			return "", false, false
 		case <-ticker.C:
 		}
 	}
@@ -1110,10 +1119,10 @@ poll:
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	if run.state != stateRunning {
-		return "", false
+		return "", false, false
 	}
 	run.answerHeld = true
-	return ackText, true
+	return ackText, settled, true
 }
 
 // cardSynthesisRuns reports whether synthesizeCardAnswer will run a

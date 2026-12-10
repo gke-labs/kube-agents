@@ -27,7 +27,11 @@ import re
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
 from unittest import mock
 
 from pathlib import Path
@@ -1184,6 +1188,175 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertIs(bound, admitted, replies)
 
+    def test_A3_the_task_gate_holds_a_credential_to_its_signature_its_expiry_and_its_caller(self) -> None:
+        # The handler row above drives the handler with a stand-in gate. This
+        # one drives the real gate with signed credentials: the fixtures that
+        # the two verifiers share, with their keys and their clock. The gate
+        # binds the valid credential to the caller that it names, with its task
+        # and its target. It refuses a credential whose signature does not fit
+        # its claims, one from a key that it does not trust and one at its
+        # expiry, and it refuses the valid one for a caller with another pod,
+        # pod UID, profile or tier, with no pod or pod UID, or with no profile
+        # identity. The handler answers each refusal with the rule of the task
+        # credential.
+        cp = h.credential_proxy
+        doc = json.loads(h.text("task_credential_fixtures"))
+        cases = {case["name"]: case for case in doc["cases"]}
+        valid = cases["valid"]
+        claims = valid["claims"]
+        workload = self.PROFILE_CALLER
+        principal = cp.Principal(
+            workload=workload, uid="u", role=cp.CALLER_ROLE_PROFILE, pod=claims["pod"], pod_uid=claims["pod_uid"]
+        )
+
+        def identities(profile: str = claims["profile"], tier: str = claims["tier"]) -> dict:
+            return {workload: h.task_credential.ProfileIdentity(profile, tier)}
+
+        def gate(now: int = valid["now"], known: dict | None = None) -> object:
+            return cp.ProfileTaskGate(
+                trusted=tuple(doc["trusted"]),
+                identities=identities() if known is None else known,
+                max_lifetime_raw=f"{doc['max_lifetime_seconds']}s",
+                clock=lambda: now,
+            )
+
+        def authenticated(task_gate: object, caller: object, token: str) -> tuple[object, list]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.authenticator = types.SimpleNamespace(authenticate=lambda headers: caller)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = token
+            handler.command, handler.path, handler.profile_gate = "POST", "/v1/exec", task_gate
+            replies: list = []
+            handler._json = lambda status, payload: replies.append((int(status), payload))
+            return handler._authenticated(), replies
+
+        target = claims["target"]
+        expected = (target["project"], target["location"], target["cluster"])
+        self.assertEqual(("proj-a", "us-central1", "cluster-a"), expected)
+        # The credential is good until its expiry and the skew: one second
+        # before that limit the gate still binds it.
+        limit = claims["exp"] + doc["skew_seconds"]
+        for case, bound in (
+            ("the gate", gate().admit(principal, valid["token"])),
+            ("the handler", authenticated(gate(), principal, valid["token"])[0]),
+            ("the gate, one second before the limit", gate(now=limit - 1).admit(principal, valid["token"])),
+        ):
+            with self.subTest(bound_by=case):
+                self.assertIsNotNone(bound)
+                self.assertEqual(
+                    (claims["task"], claims["profile"], claims["tier"], claims["pod"], claims["pod_uid"]),
+                    (bound.task.task, bound.task.profile, bound.task.tier, bound.task.pod, bound.task.pod_uid),
+                )
+                bound_to = bound.task_target
+                self.assertEqual(expected, (bound_to.project, bound_to.location, bound_to.cluster))
+
+        for case, task_gate, caller, token in (
+            ("a signature that does not fit the claims", gate(), principal, cases["tampered after signing"]["token"]),
+            ("a key that the gate does not trust", gate(), principal, cases["signed by an untrusted key, naming it"]["token"]),
+            ("at its expiry and the skew", gate(now=limit), principal, valid["token"]),
+            ("another pod", gate(), dataclasses.replace(principal, pod="auditor-read-other"), valid["token"]),
+            ("no pod", gate(), dataclasses.replace(principal, pod=""), valid["token"]),
+            ("another pod UID", gate(), dataclasses.replace(principal, pod_uid="another-uid"), valid["token"]),
+            ("no pod UID", gate(), dataclasses.replace(principal, pod_uid=""), valid["token"]),
+            ("another profile", gate(known=identities(profile="another")), principal, valid["token"]),
+            ("another tier", gate(known=identities(tier="another")), principal, valid["token"]),
+            ("no profile identity", gate(known={}), principal, valid["token"]),
+        ):
+            with self.subTest(refused=case):
+                with self.assertRaises(cp.TaskCredentialRefused):
+                    task_gate.admit(caller, token)
+                with self.assertLogs(cp.LOGGER, level="WARNING"):
+                    admitted, replies = authenticated(task_gate, caller, token)
+                self.assertIsNone(admitted)
+                self.assertEqual((403, cp.RULE_TASK_CREDENTIAL), (replies[0][0], replies[0][1]["rule"]), replies)
+
+    def test_A3_the_exec_handler_confines_a_profile_call_to_the_target_of_its_credential(self) -> None:
+        # The rows above read the order of the exec route's calls in its
+        # source. This one runs the route: a broker on loopback with the real
+        # task gate, a signed credential of the shared fixtures, and an
+        # executor that records a command and runs nothing. The command that
+        # reaches the executor is the confined one, with the context of the
+        # credential's target, and a command for another cluster reaches no
+        # executor.
+        cp = h.credential_proxy
+        doc = json.loads(h.text("task_credential_fixtures"))
+        valid = next(case for case in doc["cases"] if case["name"] == "valid")
+        claims = valid["claims"]
+        # The context of the target, written out: gke_<project>_<location>_<cluster>.
+        context = "gke_proj-a_us-central1_cluster-a"
+        self.assertEqual(
+            context, "gke_{project}_{location}_{cluster}".format(**claims["target"]), "the fixture names another target"
+        )
+        principal = cp.Principal(
+            workload=self.PROFILE_CALLER, uid="u", role=cp.CALLER_ROLE_PROFILE, pod=claims["pod"], pod_uid=claims["pod_uid"]
+        )
+        calls: list = []
+
+        class Executor:
+            ALLOWED_EXECUTABLES = cp.CommandExecutor.ALLOWED_EXECUTABLES
+
+            def git_lease_violation(self, argv: list, cwd: object) -> None:
+                return None
+
+            def execute(self, argv: list, **kwargs: object) -> object:
+                calls.append((list(argv), kwargs))
+                return cp.ExecutionResult(exit_code=0, stdout="ran", stderr="", duration_ms=0, truncated=False, timed_out=False)
+
+        settings = {
+            "policy": cp.Policy(rules=[], blocked_message="blocked"),
+            "executor": Executor(),
+            "enforce_read_only": True,
+            "max_request_bytes": 1 << 20,
+            "authenticator": types.SimpleNamespace(authenticates=True, authenticate=lambda headers: principal),
+            "profile_gate": cp.ProfileTaskGate(
+                trusted=tuple(doc["trusted"]),
+                identities={self.PROFILE_CALLER: h.task_credential.ProfileIdentity(claims["profile"], claims["tier"])},
+                max_lifetime_raw=f"{doc['max_lifetime_seconds']}s",
+                clock=lambda: valid["now"],
+            ),
+        }
+
+        with contextlib.ExitStack() as stack:
+            for name, value in settings.items():
+                stack.enter_context(mock.patch.object(cp.CredentialProxyHandler, name, value, create=True))
+            server = ThreadingHTTPServer(("127.0.0.1", 0), cp.CredentialProxyHandler)
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+
+            # The call goes to loopback: no proxy of the environment, and a time limit.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+            def post(argv: list) -> tuple[int, dict]:
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}/v1/exec",
+                    data=json.dumps({"argv": argv}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", cp.TASK_CREDENTIAL_HEADER: valid["token"]},
+                    method="POST",
+                )
+                try:
+                    with opener.open(request, timeout=60) as response:
+                        return response.status, json.loads(response.read())
+                except urllib.error.HTTPError as error:
+                    with error:
+                        return error.code, json.loads(error.read())
+
+            with self.assertLogs(cp.LOGGER, level="INFO"):
+                status, answer = post(["kubectl", "get", "pods"])
+            self.assertEqual(200, status, answer)
+            ((argv, kwargs),) = calls
+            self.assertEqual(["kubectl", "get", "pods", f"--context={context}"], argv)
+            self.assertEqual(context, kwargs["kubeconfig_context"])
+            self.assertEqual(argv, kwargs["confined"].argv)
+            self.assertFalse(kwargs["confined"].isolated)
+
+            calls.clear()
+            with self.assertLogs(cp.LOGGER, level="WARNING"):
+                status, answer = post(["kubectl", "get", "pods", "--context=gke_proj-b_us-central1_cluster-b"])
+            self.assertEqual(403, status, answer)
+            self.assertEqual("SECURITY_POLICY_BLOCKED", answer.get("code"), answer)
+            self.assertEqual([], calls, "a refused call reached the executor")
+
     def test_A3_only_the_chat_role_reports_the_dial(self) -> None:
         # The handler row holds that the role table refuses a profile caller on
         # the dial route. This row names the dial. The table gives the route to
@@ -1411,8 +1584,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
     def test_A3_only_the_matching_schedules_grant_writes_a_builtin_audits_baseline(self) -> None:
         # The broker's write rule for the audit-report store (#5619), driven
         # with stand-in claims: the verdict on a real credential's shape is
-        # task_credential's, pinned by the golden fixtures in the Python suite
-        # (that module needs `cryptography`, which this suite doesn't import).
+        # task_credential's, pinned by the golden fixtures in the Python suite.
         cp = h.credential_proxy
         audit, key = "compliance-audit", "acme%2Fgitops"
         allowlist = frozenset({"fleet-audit", "platform"})
@@ -1646,8 +1818,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # target that a task route takes; the other targetless shape, a
         # claims-only credential (#5624), is admitted as no task (the row
         # below). Its verdict is task_credential's, pinned by the golden
-        # fixtures in the Python suite (that module needs `cryptography`, which
-        # this suite doesn't import); this is the handler's gate on what an
+        # fixtures in the Python suite; this is the handler's gate on what an
         # admitted one may reach, driven through _admit_task with a gate that
         # admits a stand-in for it.
         cp = h.credential_proxy
@@ -1697,7 +1868,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # A repository-read credential (#8290): no target, the seven
         # version-control read verbs and nothing else. Its verdict, the permit
         # refusal included, is task_credential's, pinned by the golden fixtures
-        # in the Python suite (that module needs `cryptography`); this is the
+        # in the Python suite; this is the
         # handler's gate on what an admitted one may reach, driven through
         # _admit_task with a gate that admits a stand-in for it. The stand-in
         # carries a write permit the verifier would never pass, so the gate is
@@ -1762,7 +1933,7 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         # task, so its holder gets what a profile caller with no credential
         # gets: no report, MCP, version-control or exec-on-cluster route, and
         # local-only /v1/exec. Its verdict is task_credential's (golden
-        # fixtures, Python suite; that module needs `cryptography`), so the
+        # fixtures, Python suite), so the
         # gate here is built bare with a verifier that returns a stand-in.
         cp = h.credential_proxy
         principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
@@ -3977,6 +4148,16 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
             if any(self._subject_matches(g, self.CONSOLE_CONFIRM_PROBE) for g in allow)
         )
         self.assertEqual(["console"], writers)
+        # That one writer is the retired A2A console's login (#8701), which
+        # the rendered bus no longer admits: the settled golden's nats.conf has
+        # no user block for it, so nobody can write `.confirm` at all.
+        settled = h.text("golden_settled")
+        self.assertIn("user: console-mcp\n", settled, "the settled golden renders no console-mcp; the check below goes vacuous")
+        self.assertNotIn(
+            "user: console\n",
+            settled,
+            "the rendered nats.conf admits the retired console login, the confirm door's one writer",
+        )
         # Not vacuous: console-mcp is rendered, and does reach the `.in` door.
         in_writers = sorted(
             builder
@@ -4103,11 +4284,11 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
         Session pods read their own answer namespace alone, spelled from the
         attested pod, so another pod cannot subscribe to it. No static user
         but the gateway, which reads the asks, may subscribe to anything that
-        reaches an answer or an ask: web and console hold `a2a.>`, and the
+        reaches an answer or an ask: web holds `a2a.>`, and the
         subjects are outside `a2a.*` so that grant never reaches them.
         """
         subscribe = self._conf_subscribe_grants()
-        for user in ("web", "console", "gateway"):
+        for user in ("web", "gateway"):
             self.assertIn(user, subscribe, f"the rendered nats.conf carries no {user} user to check")
         for user, allow in subscribe.items():
             reached = [g for g in allow if self._subject_matches(g, self.TURN_CREDENTIAL_REPLY_PROBE)]
