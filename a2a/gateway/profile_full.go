@@ -30,19 +30,15 @@ import (
 //
 // Plain words (.agents/rules/chat_ux.md): the profile is named as the agent
 // the person asked for, and the limit is the one number the count supports.
-// No place in a line and no time promise: admission isn't first in, first
-// out, and the count includes the running tasks.
-const (
-	profileFullNoticeOne  = "⏳ **queued** — the %s agent is already working on a request, the most it takes at once; this one starts when that one finishes"
-	profileFullNoticeMany = "⏳ **queued** — the %s agent is already working on %d requests, the most it takes at once; this one starts when one of them finishes"
-)
+// The count includes requests waiting as well as running ones, so the line
+// says the agent "has" that many, not that it is working on them. No place
+// in a line and no promise of which slot: admission isn't first in, first
+// out, so "when there's room", as the busy notice says it.
+const profileFullNoticeText = "⏳ **queued** — the %s agent already has as many requests as it takes at once (%d); this one starts when there's room"
 
 // profileFullNotice renders the notice for profile at its limit.
 func profileFullNotice(profile string, limit int) string {
-	if limit == 1 {
-		return fmt.Sprintf(profileFullNoticeOne, profile)
-	}
-	return fmt.Sprintf(profileFullNoticeMany, profile, limit)
+	return fmt.Sprintf(profileFullNoticeText, profile, limit)
 }
 
 // profileFullReadCap bounds the TASKS reads one check makes. A check that

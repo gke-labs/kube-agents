@@ -74,9 +74,10 @@ func TestAProfileAtItsLimitSaysSoOnTheNewTasksLine(t *testing.T) {
 	r.g.noticeProfileFull("console:full/new", "task-new", "cluster", false, 1)
 	got := queuedEdits(r.adapter, "msg-new")
 	if len(got) != 1 || got[0] != profileFullNotice("cluster", 1) {
-		t.Fatalf("edits = %q, want the one-request at-limit notice", got)
+		t.Fatalf("edits = %q, want the at-limit notice", got)
 	}
-	if !strings.Contains(got[0], "the cluster agent is already working on a request") || strings.Contains(got[0], "task-") {
+	if !strings.Contains(got[0], "the cluster agent already has as many requests as it takes at once (1)") ||
+		!strings.Contains(got[0], "when there's room") || strings.Contains(got[0], "task-") {
 		t.Fatalf("notice = %q, want plain words naming the agent and no id", got[0])
 	}
 	rec, _ := r.g.reg.Get(ctx, "console:full/new")
@@ -92,7 +93,7 @@ func TestAProfileAtItsLimitSaysSoOnTheNewTasksLine(t *testing.T) {
 	if len(r.adapter.postTexts()) != 0 {
 		t.Fatalf("the notice was posted: %q", r.adapter.postTexts())
 	}
-	if got := profileFullNotice("cluster", 3); !strings.Contains(got, "already working on 3 requests") {
+	if got := profileFullNotice("cluster", 3); !strings.Contains(got, "as it takes at once (3)") {
 		t.Fatalf("plural notice = %q", got)
 	}
 }
