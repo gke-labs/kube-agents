@@ -425,6 +425,11 @@ func TestARefusalEndsTheWholeWait(t *testing.T) {
 	if !strings.Contains(got, childRefusalHeader+"\n> ⚠️ delegation refused: auditor-refused isn't set up to hand tasks on") || strings.Contains(got, "No report arrived") {
 		t.Errorf("the delivery for a refusal:\n%s", got)
 	}
+	// A refused request minted no child, so its wait closes without telling
+	// the gateway: there is no child answer to post (#7904).
+	if w := waitClosedParts(t, url, addressee, taskID); len(w) != 0 {
+		t.Errorf("wait-closed parts = %+v, want none for a refusal", w)
+	}
 }
 
 // A refusal tagged round 2 (the gateway refusing a request made after the

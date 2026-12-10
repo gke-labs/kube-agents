@@ -818,7 +818,8 @@ resource.labels.container_name="dispatcher" jsonPayload.msg:"ALERT dispatcher_te
   child, whose end the gateway sends the parent again later (the heal). The parent's executor
   says when it stops waiting on a round (its children's results were delivered, or its
   deadline reserve delivered without some), and from then a child of that round that completes
-  posts its answer, since the parent would drop it. A result already on its way to the parent
+  posts its answer, since the parent would drop it. A refused request minted no child, so its
+  wait closes without saying so. A result already on its way to the parent
   when the wait closes is still dropped: a narrow window the gateway can't see. Only the
   child's result is left to the parent; a turn answer the child posts before its result still
   posts. While a profile task waits on its children, its waiting note isn't posted: the child's status

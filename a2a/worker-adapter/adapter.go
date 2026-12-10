@@ -1509,8 +1509,13 @@ func (a *adapter) supervise(ctx context.Context, proc *harnessProc, steerCh <-ch
 		}
 		// From here a child's result is dropped (no open wait), so the
 		// gateway is told: it posts a later child's answer to the room
-		// instead of leaving it to this task (#7904).
-		a.publishWaitClosed(wait.round)
+		// instead of leaving it to this task (#7904). A refused request
+		// minted no child, so there is nothing to post; and a busy refusal
+		// gives its round back, which the next request reuses, so closing
+		// that round would post the retried round's answers too.
+		if wait.refusal == nil {
+			a.publishWaitClosed(wait.round)
+		}
 		log.Info("delegated tasks' wait settled", "task", a.taskID, "why", why,
 			"results", len(wait.got), "asked", len(wait.asked), "refused", wait.refusal != nil)
 		// A steer already taken for the next process (respawn mode) runs

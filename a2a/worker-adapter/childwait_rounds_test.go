@@ -432,6 +432,14 @@ func TestABusyRefusalEndsItsRoundsWaitAndUsesNoRound(t *testing.T) {
 	if r := artifactText(foldTask(t, c, addressee, taskID), lib.ArtifactResult); r != "the report" {
 		t.Fatalf("result %q, want the answer after the last delivery", r)
 	}
+	// The busy refusal closed no round: round two was given back and
+	// retried under the same number, so closing it would have told the
+	// gateway to post the retried round's answers as well as the parent's
+	// (#7904). Round one's delivery and the retried round two's close theirs.
+	w := waitClosedParts(t, url, addressee, taskID)
+	if len(w) != 2 || w[0].Round != 0 || w[1].Round != 2 {
+		t.Errorf("wait-closed parts = %+v, want round one's, then the retried round two's", w)
+	}
 }
 
 // A refusal for the round the wait is on that isn't busy (the request was
