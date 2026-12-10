@@ -1065,7 +1065,7 @@ a2aBus:
       tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
     natsBox:
       repository: docker.io/natsio/nats-box
-      tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
+      tag: "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
     configReloader:
       repository: docker.io/natsio/nats-server-config-reloader
       tag: "0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c"
@@ -1203,8 +1203,7 @@ platformAgent:
   # entry that is not a namespace name (a lowercase RFC 1123 label) fails the
   # render too.
   # kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted records an
-  # install onto a cluster that enforces no NetworkPolicy; the operator then runs
-  # no A2A console, which requires NetworkPolicy enforcement.
+  # install onto a cluster that enforces no NetworkPolicy.
   annotations: {}
   # GKE managed-Prometheus PodMonitorings for the agent's pods: the gateway,
   # where the k8s-event-watcher serves its metrics on the agent-api-auth
@@ -1877,18 +1876,29 @@ platformAgent:
     enabled: true
     # Needs kubectl AND a shell: the `|| true` that keeps a wait timeout from
     # failing the hook (and with it the whole uninstall) needs `sh -c`, which
-    # rules out the distroless registry.k8s.io/kubectl. One pin serves the whole
-    # kubeVersion range rather than tracking the server, because the hook only
+    # rules out the distroless registry.k8s.io/kubectl and the operator image.
+    #
+    # Both keys empty, the default, runs the hook on the a2a-worker image the
+    # operator resolves for session pods, which has kubectl and a shell. In the
+    # common case that is the operator image with the trailing name swapped:
+    # under global.imageRegistry, or beside operator.image.repository, at
+    # operator.image.tag, else Chart.appVersion. A2A_WORKER_IMAGE,
+    # OPERATOR_IMAGE or PLATFORM_AGENT_IMAGE in operator.extraEnv change it as
+    # they change the operator's answer (docs/helpers.md,
+    # kube-agents.cleanupHookImage, has the order). The hook's kubectl is then
+    # the one the release ships, and a mirrored install already holds the image.
+    # One kubectl serves the whole kubeVersion range, because the hook only
     # deletes a CRD-backed object and waits on it — never the built-in API
     # surface kubectl's +/-1 skew policy governs.
     #
-    # Third-party, so it follows global.thirdPartyImageRegistry: an uninstall
-    # on an air-gapped cluster otherwise fails to pull the very hook that keeps
-    # the namespace from hanging in Terminating. The pin is mirrored from
-    # images.json like every other third-party image.
+    # Set repository and tag, both, to run the hook on another image with
+    # kubectl and /bin/sh. It is then a third-party image: it follows
+    # global.thirdPartyImageRegistry, not global.imageRegistry, and a mirrored
+    # install has to copy it to <prefix>/<trailing name>:<tag> itself. One key
+    # without the other fails the render.
     image:
-      repository: docker.io/alpine/k8s
-      tag: "1.36.7"
+      repository: ""
+      tag: ""
     # How long to wait for AgentProfile finalizers to clear before deleting
     # the PlatformAgent CR.
     agentProfileTimeout: 30s
@@ -2365,6 +2375,41 @@ platformAgent:
       # certificate and register that address as the bot's messaging endpoint.
       inbound:
         enabled: false
+        # How Microsoft hands the bot's activities to the receiver: "https"
+        # posts each one to the address you publish for the Service above;
+        # "socket" has the receiver open connections outward to Microsoft, so
+        # no address is published and the operator renders no Service and no
+        # ingress rule for port 8100. Socket mode is a preview at Microsoft.
+        # Switch the bot's own delivery method at Microsoft to match: while
+        # the two differ, no Teams message reaches the agent. Empty names
+        # neither, which the operator reads as "https". Read only while
+        # enabled is true.
+        delivery: ""
+    # Read-only queries on the install's Cloud Billing export, run by the
+    # credential broker from its own catalogue; the agent writes no SQL. Empty
+    # (the default) relays nothing to BigQuery. Set every key below to turn it
+    # on; the broker's Google service account also needs the two custom roles
+    # the install's Terraform creates from the same input. A table named
+    # without viewSources is the raw export, which holds every project on the
+    # billing account, and needs acknowledgeWholeAccount: true; naming views
+    # over the export is the recommended setup.
+    billingExport: {}
+    # billingExport:
+    #   jobProject: finops-queries          # the project the query jobs run in and are billed to
+    #   location: EU                        # the BigQuery location of the tables
+    #   standardTable:
+    #     table: finops-views.agent.billing_standard
+    #     viewSources:
+    #       - finops-prod.billing.gcp_billing_export_v1_0123AB_456CDE_789F01
+    #     partitionColumn: export_partition_time
+    #   detailedTable:                      # optional; the GKE queries need it
+    #     table: finops-views.agent.billing_detailed
+    #     viewSources:
+    #       - finops-prod.billing.gcp_billing_export_resource_v1_0123AB_456CDE_789F01
+    #     partitionColumn: export_partition_time
+    #   maxBytesBilledPerQuery: 10Gi        # the most one query may be billed for
+    #   maxBytesBilledPerDay: 200Gi         # the most the broker's queries may be billed for in a UTC day
+    #   acknowledgeWholeAccount: false      # true is required when a table has no viewSources
 
 # AgentPlugins deployed into the cluster.
 plugins:
@@ -2446,6 +2491,41 @@ webConsole:
   releaseCheck:
     enabled: true
     repo: gke-labs/kube-agents
+  # Reaching the console through an internal ingress gateway the install runs,
+  # as well as through kubectl port-forward. Unset (the default) the console is
+  # port-forward only. The console has no login of its own: with this set, the
+  # ingress gateway is the access control, and it must authenticate every
+  # request. The block must be whole:
+  #
+  # gateway:
+  #   # The exact names the console answers through the ingress gateway, served
+  #   # on port 443: lowercase, no port, no wildcard, no IP address. At most 4.
+  #   hosts:
+  #     - console.agents.internal.example
+  #   # The namespaces the ingress gateway's pods run in. At most 4. Only pods
+  #   # there that carry the label kubeagents.x-k8s.io/console-ingress: "true"
+  #   # may connect; add it to the ingress gateway's pod template.
+  #   ingressFrom:
+  #     - namespace: istio-ingress
+  #   # States that the ingress gateway signs every person in. Required.
+  #   gatewayAuthenticates: true
+  #   # Optional. The console checks the ingress gateway's signed login token
+  #   # on each request to a listed host itself, and refuses a request without
+  #   # a valid one. The ingress gateway must pass the token on in the named
+  #   # header. Set exactly one of jwksUri (the console fetches the issuer's
+  #   # keys) and jwks (the issuer's key set document, written in as one JSON
+  #   # string: jwks: '{"keys":[...]}'). Where the
+  #   # issuer is a general login system, set requiredClaims to what marks the
+  #   # install's own people: each named claim must equal one listed value.
+  #   identityToken:
+  #     header: Authorization
+  #     issuer: https://login.example.com
+  #     audiences:
+  #       - kube-agents-console
+  #     jwksUri: https://login.example.com/.well-known/jwks.json
+  #     requiredClaims:
+  #       hd:
+  #         - example.com
   image:
     repository: ghcr.io/gke-labs/kube-agents/web-console
     tag: "" # defaults to platformAgent.deployment.image.tag, then Chart.appVersion
@@ -2631,8 +2711,10 @@ profiles:
   # The helpers profile (#5622): runs the install's deterministic helper
   # scripts as script-run tasks, each one script from the profile's allowlist,
   # with no model turn (`agents/helpers/persona` grants no tools). It ships
-  # with an empty allowlist, so it runs nothing yet. Off until the first
-  # helper schedule runs on it.
+  # with an empty allowlist, so it runs nothing yet. It always sets
+  # scriptsOnly (not a value), so the gateway refuses a prompt task on it.
+  # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
+  # helm upgrade doesn't. Off until the first helper schedule runs on it.
   helpers:
     enabled: false
     description: >-

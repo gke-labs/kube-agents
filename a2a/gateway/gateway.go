@@ -232,6 +232,11 @@ type Gateway struct {
 	// profiles is the AgentProfiles this gateway can address, kept from
 	// their cards on DIRECTORY (startProfileDirectory).
 	profiles *profileDirectory
+	// beforeProfileFullCount and profileFullDone are test hooks around the
+	// at-limit check (noticeProfileFull): called with the task id before
+	// its count and when it returns. Nil in production.
+	beforeProfileFullCount func(taskID string)
+	profileFullDone        func(taskID string)
 	// triggerLimits is the trigger ingress's per-trigger rate cap, made on
 	// first use (triggerLimiter).
 	triggerLimiterOnce sync.Once
@@ -530,6 +535,10 @@ type Gateway struct {
 	// (sessionTurnEndHeartbeatLoop); zero is
 	// lib.SessionTurnEndHeartbeatInterval. Tests shorten it.
 	heartbeatEvery time.Duration
+	// reportPruneFirst is how long after the start the first report prune
+	// pass runs (reportPruneLoop); zero is reportPruneFirstDelay, and below
+	// zero there is no early pass, only the interval's. Tests set it.
+	reportPruneFirst time.Duration
 }
 
 // Options are the injectable pieces; tests provide fakes.
@@ -1131,6 +1140,9 @@ func (g *Gateway) RunWith(ctx context.Context, o RunOptions) error {
 
 	g.startProfileDirectory(ctx)
 	g.startTriggerIngress(ctx)
+	// Session pods' asks for the credential their turn's submission could
+	// not carry (#7878), answered by the elected gateway alone.
+	g.startSessionCredentialAsks(ctx)
 	go g.reapLoop(ctx)
 	if g.reports.durable != nil {
 		go g.reportPruneLoop(ctx)
@@ -4008,6 +4020,10 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	// into its grant and onto its submission's authority block, which the
 	// verifier holds equal both ways. Whatever block the caller handed in
 	// is overwritten, so none is ever carried from another task.
+	// A script child's script (#8282) goes the same way, from the route
+	// alone: the block gets the value the grant is minted with, and a block
+	// handed in with another (a batch's shared one) is overwritten per task.
+	ts.Authority.ChildScript = routeChildScript(ts.Route)
 	claims := g.runClaimsFor(ts)
 	ts.Authority.RunClaims = authorityRunClaims(claims)
 	capRef, err := g.mintTaskCapability(ctx, taskID, addressee, ts.Route, claims)
@@ -4095,6 +4111,16 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 			extra = append(extra, part)
 			sessionCredential = &cred
 		}
+	}
+	// A qualifying turn whose pod is started after its submission had no pod
+	// UID to bind (#7878). It carries the due marker instead, and its worker
+	// asks for the credential once the pod runs
+	// (handleSessionCredentialAsk). Only that case: a turn whose mint failed
+	// for any other reason runs without one, as before.
+	credentialDue := false
+	if credentialed && sessionCredential == nil && sessionTurnCredentialPod(rec, addressee) == "" {
+		extra = append(extra, lib.SessionTurnCredentialDuePart())
+		credentialDue = true
 	}
 	// A profile task submitted on its own, neither a child nor a wake (no
 	// via), of a profile whose card says it delegates, carries the profiles
@@ -4230,7 +4256,8 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 		Interactive: (ts.Authority.RunClaims != nil && ts.Authority.RunClaims.Interactive) || credentialed,
 		// The credential the submission carries, whose end the turn's
 		// terminal publishes (publishSessionTurnEnd).
-		SessionCredential: sessionCredential,
+		SessionCredential:    sessionCredential,
+		SessionCredentialDue: credentialDue,
 	}
 	if ref.RootTaskID == "" {
 		ref.RootTaskID = taskID
@@ -4378,6 +4405,9 @@ func (g *Gateway) startTaskWith(ctx context.Context, rec *SessionRecord, ts task
 	if ts.Role == "" {
 		g.observeTaskAccepted(rec.Key, taskID)
 	}
+	// A profile already running as many tasks as it takes says so on the
+	// line, from a count that runs off this path (#8830).
+	g.queueProfileFullCheck(rec, taskID)
 
 	// Session-addressed routes get an incarnation; fixed addressees (the
 	// Hermes-first "platform") have their own executor and spawn nothing.

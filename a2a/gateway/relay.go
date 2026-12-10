@@ -806,7 +806,16 @@ func (g *Gateway) relayBatch(sessionKey string, batch []relayItem) {
 			}
 			return
 		}
-		g.log.Error("relay: session record write failed", "session", rec.Key, "err", err)
+		if errors.Is(err, ErrRecordChanged) {
+			// The record changed after this batch read it (#8831): another
+			// writer, or a copy older than this process's last write. The
+			// newer record stands; this batch's changes to it are not
+			// stored. The batch can't render again on the newer record: its
+			// posts are out, and a terminal has retired its task's route.
+			g.log.Error("relay: record changed since the batch read it; the newer record kept, this batch's changes to it not stored", "session", rec.Key, "err", err)
+		} else {
+			g.log.Error("relay: session record write failed", "session", rec.Key, "err", err)
+		}
 	}
 	// Rendered, so acked whatever the write did: the posts are out, and a
 	// redelivery would make them again.
@@ -1038,6 +1047,21 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 		if s.Status.Message != nil {
 			if n, ok := lib.SteerNoticeOf(s.Status.Message.Parts); ok {
 				g.applySteerNotice(rec, rs, taskID, n)
+			} else if w, ok := lib.ChildWaitOf(s.Status.Message.Parts); ok && w.Closed {
+				// The task stopped waiting on that round: a child of it that
+				// ends later is one it drops, so its answer posts to the room
+				// (profileParentWaitsOn). The status has no text to post.
+				rec.markWaitClosed(taskID, roundOf(w.Round))
+				g.log.Info("profile task closed its wait on its delegated tasks", "taskId", taskID, "round", roundOf(w.Round))
+			} else if ok {
+				// A task waiting open on its delegated tasks is not posted
+				// (#7904): the wait shows on the status line of the task it
+				// waits on, the child's, which holds the conversation and reads
+				// "(delegated to <profile>)" while it runs. A post saying
+				// "waiting" would read as stale once the answer lands. Nothing
+				// is put on the waiting task's own line either: it is not drawn
+				// while the child holds the conversation, and it would come
+				// back stale after the hand-over.
 			} else if note := joinTextParts(s.Status.Message.Parts); note != "" {
 				g.post(rec.Key, "ℹ️ "+note)
 			}
@@ -1404,6 +1428,10 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	// leaves it be, and any other completed task ends it as lineDoneMark.
 	doneLine := g.answerLineFor(rec, taskID)
 	lineAnswered := false
+	// A completed child's answer held back for its waiting profile parent,
+	// posted below after all if the parent isn't sent it.
+	var heldForParent *OutMessage
+	var heldChat chatmsg.Reading
 	switch s.Status.State {
 	case lib.StateCompleted:
 		// Whole, to the adapter whose caller is a program, before the chunked
@@ -1440,6 +1468,18 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// post IS the answer.
 		if muted {
 			g.logCanceledDrop(rec, taskID, droppedResult)
+			answerChat = chatmsg.Reading{}
+		} else if forParent := g.profileParentWaitsOn(ctx, rec, ref); forParent {
+			// A profile parent waiting open on this child answers with its
+			// result (deliverChildResult hands it over below), so the room
+			// gets that answer once, from the parent, and not the child's
+			// as well (#7904; spec-profiles-dispatch.md, "Results and
+			// stop": a child's terminal goes to its parent task). A parent
+			// that already ended or was stopped reads nothing, so the
+			// child's answer posts as any task's does, and so does one the
+			// hand-over below fails to send.
+			g.log.Info("child result left to its waiting profile parent", "taskId", taskID, "parent", ref.ParentTaskID)
+			heldForParent, heldChat = &answer, answerChat
 			answerChat = chatmsg.Reading{}
 		} else if !isConsoleConversation(rec.Key) {
 			if ref.TerminalObserved && result == completedNonTextResult {
@@ -1653,7 +1693,21 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	}
 	// A delegated child's end wakes the session that asked, or reaches a
 	// parent addressed to an AgentProfile, which waits open, on its .in.
-	if ref, ok := rec.TaskRefFor(taskID); ok && ref.Role == taskRoleChild && !g.deliverChildResult(ctx, rec, ref, s.Status.State, result, reason) {
+	if ref, ok := rec.TaskRefFor(taskID); ok && ref.Role == taskRoleChild {
+		handled, sent := g.handChildResult(ctx, rec, ref, s.Status.State, result, reason)
+		if heldForParent != nil && !sent {
+			// The answer was held back for a parent that didn't get it (it
+			// stopped reading, or the publish failed), so the room is shown
+			// it, as before #7904, instead of nobody.
+			g.log.Info("child result posted: its waiting profile parent was not sent it", "taskId", taskID, "parent", ref.ParentTaskID)
+			if !isConsoleConversation(rec.Key) {
+				g.postMessage(rec.Key, *heldForParent)
+			}
+			g.markFrom(rec, taskID, heldChat)
+		}
+		if handled {
+			return false
+		}
 		// Only the wake's copy carries the stand-in: the room and the
 		// observers have the result and the reason as they are.
 		wakeResult, wakeReason := result, reason
@@ -2040,11 +2094,13 @@ func (g *Gateway) retireTaskRoute(ctx context.Context, taskID string) {
 	}
 }
 
-// withRetry runs f up to n times with a short linear-backoff pause.
+// withRetry runs f up to n times with a short linear-backoff pause. A
+// refusal another try can't change (ErrFenced, ErrRecordChanged) returns at
+// once.
 func withRetry(n int, f func() error) error {
 	var err error
 	for i := 0; i < n; i++ {
-		if err = f(); err == nil || errors.Is(err, ErrFenced) {
+		if err = f(); err == nil || errors.Is(err, ErrFenced) || errors.Is(err, ErrRecordChanged) {
 			return err
 		}
 		time.Sleep(time.Duration(i+1) * kvRetryPause)

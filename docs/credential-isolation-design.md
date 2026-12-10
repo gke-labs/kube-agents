@@ -274,7 +274,7 @@ alone (the event watcher and drift detector, whose fleet and Pub/Sub calls go th
 broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A gateway's
 audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
-for that receiver, which reaches one route by one method) as a bearer header, and the
+for that receiver, which reaches two routes, both by POST) as a bearer header, and the
 runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`, or, for the profile audience, against the profile identity map's keys.
 That list names the gateway's ServiceAccount and the sandbox's, the A2A gateway's on every
 install (bound to the `kubeagents-credential-proxy-a2a-reports` and `-a2a-chat` audiences), the Teams inbound receiver's while it runs (bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`), and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), the session pods' (bound to the audience `kubeagents-credential-proxy-session`; see
@@ -1077,10 +1077,18 @@ Consequences:
   (`AuditRedactor._redact_wrapped_tokens`, applied by
   `deploy/docker/patches/credential_redaction.py` whenever Hermes masks). So a
   token wrapped once past a line break goes whole there too; one wrapped
-  across three or more lines can still keep its last line (#8321).
+  across three or more lines can still keep its last line (#8321). On a line
+  where a `ya29.` token runs straight into `=` or `:`, Hermes's assignment
+  pass runs before its masking too, so the token's mask can't take the
+  credential key and leave its value (#8561). There each glued token is
+  first masked up to its key with Hermes's own token mask, and the pass runs
+  on the text from each key on, so the value is masked whatever the token's
+  body (#8828).
   The same redaction, on every string value and object key of the JSON
-  answer, applies to these roles' MCP relay replies, their audit-report reads
-  and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
+  answer, applies to the MCP relay replies of these roles and of the
+  gateway's `chat` role (`REDACTED_MCP_RELAY_ROLES`): Hermes's patch masks
+  terminal output, but not an MCP tool's result. It applies to these roles'
+  audit-report reads and the `a2a-reports` role's (the A2A gateway's relay, which posts a report
   to chat; `REDACTED_REPORT_READ_ROLES`), and the version-control reads whose answer is a forge's text
   (`REDACTED_VCS_READ_VERBS`: proposal and issue views and lists, proposal
   commits, branch view), and to the A2A MCP server's one verb,
@@ -1102,7 +1110,11 @@ Consequences:
   ([`fleet-audit-report-store.md`](designs/fleet-audit-report-store.md)). The
   listener checks the writer stamp's sha256 against the stored bytes before
   it answers; the broker redacts after that, passes `X-Report-Writer` on
-  unchanged, and passes a report with nothing to replace byte for byte.
+  unchanged, and passes a UTF-8 report with nothing to replace byte for byte.
+  The redaction of an MCP relay reply and of an audit-report read takes the
+  body as UTF-8 text and decodes no other encoding: a body that is not valid
+  UTF-8, or that has a zero byte, is the route's 502 with no content of the
+  body.
   What the redaction is: a guard against a credential the model reads by
   accident in output. It is not an exfiltration control against a model that
   reshapes output on purpose; the broker's read-only gates and the
@@ -1225,14 +1237,16 @@ Consequences:
 make itself. The credential runtime holds the request to normal form, checks the
 host, method and path against the code allowlist in
 `agents/platform/scripts/api_policy.py` (Cloud Monitoring, Managed Prometheus,
-Cloud Trace, Cloud Billing Catalog public `services` and `skus` lists, and GKE cluster reads), forwards it on its own identity with
+Cloud Trace, Cloud Billing Catalog public `services` and `skus` lists, Cluster Director ML Diagnostics `machineLearningRuns`, `monitoredEvents`, `profilerTargets`, and `profilerSessions` list and get reads, and GKE cluster reads), forwards it on its own identity with
 only its own `Authorization` and `Accept` headers and the credential-substituting
 query keys removed, and returns the upstream status, `Content-Type` and body
 unchanged under a response cap and a deadline (a route with a projection, the GKE
 cluster list and get, returns its 2xx body cut down to the fields it names). One read is a
 `POST`, Logging `entries:list`: its JSON body is read under a size cap, held to the
 table's body check (one `projects/<project>`, no other resource), and forwarded as the
-runtime's own serialisation. The shell role alone may call it;
+runtime's own serialisation. Two BigQuery entries are not forwarded: on an install that
+sets `billingExport` the runtime builds and runs a named query over the billing export
+itself ([`designs/billing-export-queries.md`](designs/billing-export-queries.md)). The shell role alone may call the relay;
 token-issuing hosts are refused before the table, redirects are not followed, and
 a refusal is a 403 naming a `gcp.api.*` rule. Widening the table is a pull request.
 [`designs/gcp-api-relay.md`](designs/gcp-api-relay.md) is canonical.

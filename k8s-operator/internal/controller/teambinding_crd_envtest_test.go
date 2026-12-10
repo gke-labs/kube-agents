@@ -85,6 +85,7 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 		{"8 clusters", func(b *agentv1alpha1.TeamBinding) { b.Spec.Clusters = teamBindingClusters(8) }},
 		{"32 namespaces", func(b *agentv1alpha1.TeamBinding) { b.Spec.Clusters[0].Namespaces = teamBindingNamespaces(32) }},
 		{"a user of 128 characters", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = strings.Repeat("u", 128) }},
+		{"a user with a letter that is not ASCII", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "zo\u00eb@example.com" }},
 		{"one member on each backend of the list", func(b *agentv1alpha1.TeamBinding) {
 			b.Spec.Members = nil
 			for _, backend := range []string{"gchat", "slack", "discord", "a2a-google", "a2a-entra"} {
@@ -100,6 +101,21 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 		}},
 		{"a namespace whose name only starts with a refused name", func(b *agentv1alpha1.TeamBinding) {
 			b.Spec.Clusters[0].Namespaces = []agentv1alpha1.TeamBindingNamespace{"default-team", "kube-system-2"}
+		}},
+		// The three cases below hold what the CRD does today, so that a
+		// change of it shows here. The API server compares the two keys of a
+		// member as text: two ids that differ only in case are two members.
+		// The lists of clusters and of namespaces are atomic, and no rule
+		// compares their items.
+		{"two members whose ids differ only in case", func(b *agentv1alpha1.TeamBinding) {
+			b.Spec.Members = []agentv1alpha1.TeamBindingMember{{Backend: "gchat", User: "Ana@example.com"}, {Backend: "gchat", User: "ana@example.com"}}
+		}},
+		{"one namespace two times in one cluster", func(b *agentv1alpha1.TeamBinding) {
+			b.Spec.Clusters[0].Namespaces = []agentv1alpha1.TeamBindingNamespace{"payments", "payments"}
+		}},
+		{"two clusters with one name", func(b *agentv1alpha1.TeamBinding) {
+			b.Spec.Clusters = teamBindingClusters(2)
+			b.Spec.Clusters[1].Name = b.Spec.Clusters[0].Name
 		}},
 	}
 	for i, tc := range accepted {
@@ -133,6 +149,26 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 		{"a user with an equals sign", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana=ben" },
 			"spec.members[0].user", "should match"},
 		{"a user with a space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a tab", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\tben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a newline", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\nben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a vertical tab", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\vben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a next line character", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u0085ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a no-break space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u00a0ben" },
+			"spec.members[0].user", "should match"},
+		{"a user that is one no-break space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "\u00a0" },
+			"spec.members[0].user", "should match"},
+		{"a user with an em space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u2003ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a line separator", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u2028ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with a paragraph separator", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u2029ben" },
+			"spec.members[0].user", "should match"},
+		{"a user with an ideographic space", func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].User = "ana\u3000ben" },
 			"spec.members[0].user", "should match"},
 		{"one person two times", func(b *agentv1alpha1.TeamBinding) {
 			b.Spec.Members = []agentv1alpha1.TeamBindingMember{{Backend: "slack", User: "ana"}, {Backend: "slack", User: "ana"}}
@@ -205,6 +241,55 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 			b.Spec.Clusters[0].Namespaces = []agentv1alpha1.TeamBindingNamespace{"payments", agentv1alpha1.TeamBindingNamespace(name)}
 		}, "spec.clusters[0].namespaces[1]", teamBindingRefusedNamespaceMessage})
 	}
+	// Backends the enum does not list, and a listed one in another letter
+	// case. A backend below that is added to the enum makes its case fail.
+	for _, backend := range []string{"a2a", "console", "teams", "inject", "trigger", "Slack"} {
+		refused = append(refused, struct {
+			name         string
+			change       func(*agentv1alpha1.TeamBinding)
+			field, words string
+		}{"the backend " + backend, func(b *agentv1alpha1.TeamBinding) { b.Spec.Members[0].Backend = backend },
+			"spec.members[0].backend", "Unsupported value"})
+	}
+	// The pattern of each field below refuses a dot and an upper case letter
+	// at the start, in the middle and at the end of the value. Each value has
+	// one flaw.
+	type patternField struct {
+		name, field string
+		set         func(*agentv1alpha1.TeamBinding, string)
+	}
+	patternFields := []patternField{
+		{"a cluster name", "spec.clusters[0].name",
+			func(b *agentv1alpha1.TeamBinding, v string) { b.Spec.Clusters[0].Name = v }},
+		{"a namespace name", "spec.clusters[0].namespaces[0]",
+			func(b *agentv1alpha1.TeamBinding, v string) {
+				b.Spec.Clusters[0].Namespaces = []agentv1alpha1.TeamBindingNamespace{agentv1alpha1.TeamBindingNamespace(v)}
+			}},
+		{"a project id", "spec.clusters[0].cluster.projectId",
+			func(b *agentv1alpha1.TeamBinding, v string) { b.Spec.Clusters[0].Cluster.ProjectID = v }},
+		{"a location", "spec.clusters[0].cluster.location",
+			func(b *agentv1alpha1.TeamBinding, v string) { b.Spec.Clusters[0].Cluster.Location = v }},
+		{"a cluster name of the cluster", "spec.clusters[0].cluster.clusterName",
+			func(b *agentv1alpha1.TeamBinding, v string) { b.Spec.Clusters[0].Cluster.ClusterName = v }},
+	}
+	patternForms := []struct{ name, value string }{
+		{"a dot at the start", ".team-one"},
+		{"an upper case letter at the start", "Team-one"},
+		{"a dot in the middle", "team.one"},
+		{"a dot at the end", "team-one."},
+		{"an upper case letter in the middle", "teAm-one"},
+		{"an upper case letter at the end", "team-onE"},
+	}
+	for _, f := range patternFields {
+		for _, form := range patternForms {
+			refused = append(refused, struct {
+				name         string
+				change       func(*agentv1alpha1.TeamBinding)
+				field, words string
+			}{f.name + " with " + form.name, func(b *agentv1alpha1.TeamBinding) { f.set(b, form.value) },
+				f.field, "should match"})
+		}
+	}
 	for i, tc := range refused {
 		t.Run("refused: "+tc.name, func(t *testing.T) {
 			b := validTeamBinding(fmt.Sprintf("refused-%d", i))
@@ -273,6 +358,18 @@ func TestTheTeamBindingCRDRules(t *testing.T) {
 			}
 		})
 	}
+
+	// The kind is namespaced. Each create above sets a namespace, so no case
+	// there fails if the CRD becomes cluster-scoped; this one does.
+	t.Run("the kind is namespaced", func(t *testing.T) {
+		namespaced, err := c.IsObjectNamespaced(&agentv1alpha1.TeamBinding{})
+		if err != nil {
+			t.Fatalf("the scope of the kind: %v", err)
+		}
+		if !namespaced {
+			t.Fatal("the API server serves TeamBinding as a cluster-scoped kind")
+		}
+	})
 
 	// A binding has no status: the CRD has no status subresource, so a
 	// status write has no endpoint.
