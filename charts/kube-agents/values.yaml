@@ -2364,6 +2364,16 @@ platformAgent:
       # certificate and register that address as the bot's messaging endpoint.
       inbound:
         enabled: false
+        # How Microsoft hands the bot's activities to the receiver: "https"
+        # posts each one to the address you publish for the Service above;
+        # "socket" has the receiver open connections outward to Microsoft, so
+        # no address is published and the operator renders no Service and no
+        # ingress rule for port 8100. Socket mode is a preview at Microsoft.
+        # Switch the bot's own delivery method at Microsoft to match: while
+        # the two differ, no Teams message reaches the agent. Empty names
+        # neither, which the operator reads as "https". Read only while
+        # enabled is true.
+        delivery: ""
 
 # AgentPlugins deployed into the cluster.
 plugins:

@@ -145,7 +145,7 @@
       "tagPolicy": "release",
       "override": "A2A_TEAMS_INBOUND_IMAGE",
       "pulledBy": "The Teams inbound receiver Deployment the operator renders when spec.integration.teams.inbound is enabled.",
-      "description": "The Microsoft Teams inbound receiver: the address Bot Framework delivers Teams messages to, which verifies Microsoft's signed token, pins the tenant and hands the activity to the credential broker's Teams queue (a2a/Dockerfile.teams-inbound)."
+      "description": "The Microsoft Teams inbound receiver: it takes the Teams messages Bot Framework delivers, over HTTPS or over socket mode, checks each one, pins the tenant and hands the activity to the credential broker's Teams queue (a2a/Dockerfile.teams-inbound)."
     },
     {
       "name": "a2a-verifier",
