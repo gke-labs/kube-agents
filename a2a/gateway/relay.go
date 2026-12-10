@@ -1430,6 +1430,13 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 	toCards := cardsPending(s.Status.State, terminal) || handedOff(s.Status.State, rs.handoff)
 	if toCards {
 		rec.markCardsAnswer(taskID)
+		// A HandOffObserver (the inject door) is told at the chain's end
+		// (observeTaskTerminal) for either sign of cards; a console chain
+		// is marked below, for the hand-off artifact alone, as before.
+		if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) {
+			root, _ := rec.observedAs(taskID)
+			rec.markCardsPending(root)
+		}
 	}
 
 	// doneLine is the task's live message on a backend that answers on the
@@ -1684,7 +1691,7 @@ func (g *Gateway) relayTerminal(ctx context.Context, rec *SessionRecord, rs *rel
 		// does), so the mark goes on the chain's root whichever task this
 		// is, and the chain's end (the wake, or the child's own end when no
 		// wake runs) takes it in consoleFrame.
-		if g.marksHandOffs(rec.Key) && handedOff(s.Status.State, rs.handoff) {
+		if isConsoleConversation(rec.Key) && handedOff(s.Status.State, rs.handoff) {
 			root, _ := rec.observedAs(taskID)
 			rec.markCardsPending(root)
 		}

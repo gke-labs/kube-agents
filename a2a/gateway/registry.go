@@ -967,7 +967,7 @@ func (ref *TaskRef) clearBatchText() {
 }
 
 // markCardsPending marks a chain's root (CardsPending): a console chain's,
-// or one whose backend takes the mark (Gateway.marksHandOffs).
+// or one whose backend takes the mark (Gateway.observesHandOffs).
 func (rec *SessionRecord) markCardsPending(rootID string) {
 	for i := range rec.Tasks {
 		if rec.Tasks[i].ID == rootID {

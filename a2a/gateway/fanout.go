@@ -540,7 +540,10 @@ func (g *Gateway) healBatchChild(ctx context.Context, rec *SessionRecord, kid Ta
 		toCards := cardsPending(task.State, terminal) || handedOff(task.State, foldHandedOff(task))
 		if toCards {
 			rec.markCardsAnswer(kid.ID)
-			if g.marksHandOffs(rec.Key) && handedOff(task.State, foldHandedOff(task)) {
+			if isConsoleConversation(rec.Key) && handedOff(task.State, foldHandedOff(task)) {
+				rec.markCardsPending(kid.rootID())
+			}
+			if !isConsoleConversation(rec.Key) && g.observesHandOffs(rec.Key) {
 				rec.markCardsPending(kid.rootID())
 			}
 		}

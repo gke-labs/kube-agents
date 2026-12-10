@@ -2,10 +2,13 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gke-labs/kube-agents/a2a/lib"
+	"github.com/gke-labs/kube-agents/a2a/lib/chatmsg"
 )
 
 // A turn that hands the ask to cards ends with its terminal entry marked
@@ -17,23 +20,53 @@ func TestInjectMarksTheTerminalOfATurnThatHandedTheAskToCards(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		handOff bool
+		// byMark signals the cards by the executor's terminal mark (an
+		// ask with no settle, cardsPending), as the platform agent does,
+		// rather than by lib.ArtifactHandoff.
+		byMark bool
 	}{
-		{"handed off", true},
-		{"answered", false},
+		{"handed off", true, false},
+		{"cards pending by the terminal mark", true, true},
+		{"answered", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := startInjectRig(t)
-			key := "case-handoff-" + map[bool]string{true: "cards", false: "answer"}[tc.handOff]
+			key := strings.ReplaceAll("case-handoff-"+tc.name, " ", "-")
 			reply := r.inject(t, key, injectTestAuthor, "why is inference-gpu pending?")
 			origin := r.awaitTask(t, "platform")
 			exec := r.execFor(t, origin, "platform")
 			ctx := context.Background()
-			if tc.handOff {
+			switch {
+			case tc.byMark:
+				if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactResult, Parts: []lib.Part{{Kind: "text", Text: "reviewing inference-gpu."}}}); err != nil {
+					t.Fatal(err)
+				}
+				markPart, err := chatmsg.MarkPart(chatmsg.Mark{Ask: "diagnose"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload, err := json.Marshal(lib.StatusUpdate{TaskID: origin.TaskID, ContextID: origin.ContextID,
+					Status: lib.TaskStatus{State: lib.StateCompleted, Message: &lib.Message{Role: "agent", MessageID: "msg-final-" + origin.TaskID, Parts: []lib.Part{markPart}}},
+					Final:  true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				env, err := lib.NewStatusUpdateEnvelope(lib.Party{Session: "platform", AgentType: "test-executor"},
+					origin.TaskID, origin.ContextID, origin.CorrelationID, payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := r.bus.Publish(ctx, lib.TaskEventsSubject("platform", origin.TaskID), env); err != nil {
+					t.Fatal(err)
+				}
+			case tc.handOff:
 				if err := exec.PublishArtifact(ctx, lib.Artifact{Name: lib.ArtifactHandoff, Parts: []lib.Part{{Kind: "text", Text: lib.HandoffCards}}}); err != nil {
 					t.Fatal(err)
 				}
+				completeTask(t, exec, "reviewing inference-gpu.")
+			default:
+				completeTask(t, exec, "reviewing inference-gpu.")
 			}
-			completeTask(t, exec, "reviewing inference-gpu.")
 
 			var entries []InjectEntry
 			after := 0
@@ -70,15 +103,16 @@ func TestInjectMarksTheTerminalOfATurnThatHandedTheAskToCards(t *testing.T) {
 	}
 }
 
-// Only a backend that takes the mark gets it: a chat conversation's record
-// is not marked, and its adapter is told nothing.
+// Only a backend that takes the mark gets it: a chat conversation's backend
+// takes none, and the inject door does.
 func TestAChatConversationTakesNoHandOffMark(t *testing.T) {
 	t.Parallel()
 	r := startLineAnsweringRig(t)
-	if r.g.marksHandOffs("discord:g1/handoff-mark") {
-		t.Fatal("a chat conversation is marked for hand-offs")
+	if r.g.observesHandOffs("discord:g1/handoff-mark") {
+		t.Fatal("a chat conversation's backend takes the hand-off mark")
 	}
-	if !r.g.marksHandOffs(consoleKeyPrefix + "handoff-mark") {
-		t.Fatal("a console conversation is not marked for hand-offs")
+	inj := startInjectRig(t)
+	if !inj.g.observesHandOffs(injectKeyPrefix + "handoff-mark") {
+		t.Fatal("the inject door does not take the hand-off mark")
 	}
 }
