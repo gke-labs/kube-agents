@@ -45,6 +45,9 @@ VERSION_IN_URL = re.compile(r"v?\$\{\w+_VERSION\}")
 SANDBOX = "deploy/sandbox/Dockerfile"
 AGENT = "deploy/docker/Dockerfile"
 KUBERNETES_TAR_ARG = "KUBERNETES_TAR_SHA256"
+NODE_LICENSE = f"{LICENSES_ROOT}/node/LICENSE"
+#: The license files of the agent image that an earlier step put in place, which its notices RUN proves are there.
+STAY_IN_PLACE = (NODE_LICENSE, "/opt/hermes/LICENSE", "/opt/mcp-remote/LICENSE", "/opt/defaults/plugins/hermes_otel/LICENSE")
 
 
 class Download(typing.NamedTuple):
@@ -278,10 +281,71 @@ class ImageToolNoticesTest(unittest.TestCase):
         self.assertIn("ARG ENVOY_VERSION", found[stage:download])
         self.assertFalse([line for line in found[stage:download] if line.startswith("FROM ") and line != found[stage]])
 
+    def test_uv_in_the_agent_image(self):
+        """uv's pin is a floor, so its license comes from the tag of the uv that ships, not from an ARG."""
+        text = (REPO_ROOT / AGENT).read_text()
+
+        def wrong(changed: str) -> list[str]:
+            found = instructions(changed)
+            runs = [line + " " for line in found if line.startswith("RUN ") and "/usr/share/licenses/uv/" in line]
+            if len(runs) != 1:
+                return [f"{len(runs)} RUN instructions write uv's license, expected 1"]
+            run, faults_found = runs[0], []
+            if 'uv_version="$(/usr/local/bin/uv --version | cut -d\' \' -f2)" && ' not in run:
+                faults_found.append("the tag is not the version of the uv in the image")
+            for name, arg in (("LICENSE-APACHE", "UV_LICENSE_APACHE_SHA256"), ("LICENSE-MIT", "UV_LICENSE_MIT_SHA256")):
+                file = f"{LICENSES_ROOT}/uv/{name}"
+                if f'-o {file} "https://raw.githubusercontent.com/astral-sh/uv/${{uv_version}}/{name}" ' not in run:
+                    faults_found.append(f"{name} is not downloaded from the release tag")
+                if not stops_the_run(run, f'echo "${{{arg}}} {file}" | sha256sum -c -') or digest(found, arg) is None:
+                    faults_found.append(f"{name} is not checked against a pinned {arg}")
+                if f"test -s {file} " not in run:
+                    faults_found.append(f"the RUN does not prove {file} is there")
+            return faults_found
+
+        self.assertEqual(wrong(text), [])
+        broken = {
+            "a branch": text.replace("astral-sh/uv/${uv_version}/LICENSE-MIT", "astral-sh/uv/main/LICENSE-MIT"),
+            "the pinned version, not the one that ships": text.replace("/usr/local/bin/uv --version | cut -d' ' -f2", "echo 0.0.0"),
+            "no digest check": text.replace('echo "${UV_LICENSE_APACHE_SHA256}  /usr/share/licenses/uv/LICENSE-APACHE" | sha256sum -c - && ', ""),
+            "a digest check whose failure passes": text.replace('LICENSE-MIT" | sha256sum -c - && ', 'LICENSE-MIT" | sha256sum -c - || true && '),
+            "a digest check in a group whose failure passes": text.replace(
+                'echo "${UV_LICENSE_MIT_SHA256}  /usr/share/licenses/uv/LICENSE-MIT" | sha256sum -c - && ',
+                '{ echo "${UV_LICENSE_MIT_SHA256}  /usr/share/licenses/uv/LICENSE-MIT" | sha256sum -c - || true; } && ',
+            ),
+            "no pinned digest": re.sub(r"(?m)^ARG UV_LICENSE_MIT_SHA256=.*$", "ARG UV_LICENSE_MIT_SHA256", text),
+            "no proof": text.replace("test -s /usr/share/licenses/uv/LICENSE-APACHE", "true"),
+        }
+        for name, changed in broken.items():
+            with self.subTest(name):
+                self.assertNotEqual(changed, text)
+                self.assertNotEqual(wrong(changed), [])
+
+    def test_the_agent_image_proves_the_licenses_that_stay_in_place(self):
+        """Node's is there only when hermes-cleaned replaced Hermes' binary: this check is what fails the build when it did not."""
+        text = (REPO_ROOT / AGENT).read_text()
+
+        def unproved(changed: str) -> list[str]:
+            run = next(line for line in instructions(changed) if "/usr/share/licenses/uv/" in line)
+            return [path for path in STAY_IN_PLACE if not stops_the_run(run, f"test -s {path}")]
+
+        self.assertEqual(unproved(text), [])
+        for path in STAY_IN_PLACE:
+            with self.subTest(path=path):
+                self.assertIn(f"`{path}`", DOCS_PAGE.read_text())
+                check = f"test -s {path}"
+                self.assertEqual(text.count(check), 2 if path == NODE_LICENSE else 1)
+                # The last one of the file: the one of the notices RUN.
+                before, _, after = text.rpartition(check)
+                for name, changed in {"no check": before + "true" + after, "a check whose failure passes": before + check + " || true" + after}.items():
+                    with self.subTest(name):
+                        self.assertEqual(unproved(changed), [path])
+
     def test_the_docs_name_each_directory(self):
         docs = DOCS_PAGE.read_text()
         self.assertIn(f"`{LICENSES_ROOT}/kubectl/`", docs)
         self.assertIn(f"`{LICENSES_ROOT}/<tool>/LICENSE`", docs)
+        self.assertIn(f"`{LICENSES_ROOT}/uv/`", docs)
         for tool in (*SANDBOX_TOOLS, *CREDENTIAL_PROXY_TOOLS):
             with self.subTest(tool=tool.name):
                 self.assertTrue(f"`{tool.name}`" in docs or f"`{LICENSES_ROOT}/{tool.name}/`" in docs, f"the docs page does not name {tool.name}")

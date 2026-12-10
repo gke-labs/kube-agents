@@ -639,8 +639,25 @@ RUN mkdir /hermes-config && \
 # as `node dist/proxy.js`, and node reads none of them. test/ and the
 # *.test.ts files beside the sources are the fork's tests, and the bundle in
 # dist/ holds no test. A package under node_modules keeps what it ships.
+#
+# The stage also writes /out/npm-notices, which agent-base copies to
+# /usr/share/licenses/npm-packages: the license files of each npm package
+# whose code ships with mcp-remote (hack/licenses/npm_notices.py). That is two
+# sets, so the script runs twice. tsup bundles the development dependencies
+# the sources import into dist/ (the MCP SDK and what it needs), and
+# `npm prune` then removes those packages, so the first run reads the bundle's
+# module comments while they are still on disk. The second run, after the
+# prune, takes every package left in node_modules, which is what `node` loads
+# at run time. The build fails on a package with no license text. For a
+# package of node_modules, a line of hack/licenses/npm-notice-exceptions.txt
+# names the file to ship instead; `--strict` also fails the build on a line of
+# that list for a package or a version that node_modules no longer has. Each
+# bundled package carries its own text today, so the first run takes no list;
+# one that carries none needs a list of its own, because `--strict` would
+# refuse its line in the second run.
 FROM hermes-cleaned AS mcp-remote-builder
 RUN --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_forward_errors.py,target=/tmp/apply_mcp_remote_forward_errors.py \
+    --mount=type=bind,source=hack/licenses,target=/tmp/licenses \
     --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_bearer_file.py,target=/tmp/apply_mcp_remote_bearer_file.py \
     --mount=type=bind,source=deploy/docker/patches/patchlib.py,target=/tmp/patchlib.py \
     apt-get update && apt-get install -y --no-install-recommends git && \
@@ -654,7 +671,9 @@ RUN --mount=type=bind,source=deploy/docker/patches/apply_mcp_remote_forward_erro
     npm run build && \
     grep -q 'Failed to forward message to remote server' dist/*.js && \
     grep -q 'MCP_REMOTE_BEARER_FILE' dist/*.js && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/licenses/npm_notices.py save /out/npm-notices $(printf ' --bundle %s' dist/*.js) && \
     npm prune --production && \
+    /opt/hermes/.venv/bin/python3 -B /tmp/licenses/npm_notices.py save /out/npm-notices --exceptions /tmp/licenses/npm-notice-exceptions.txt --strict --tree node_modules && \
     rm -rf .git test package-lock.json pnpm-lock.yaml node_modules/.package-lock.json && \
     find src -type f -name '*.test.*' -delete && \
     test -z "$(find /opt/mcp-remote \( -name uv.lock -o -name package-lock.json -o -name .package-lock.json -o -name npm-shrinkwrap.json -o -name pnpm-lock.yaml -o -name yarn.lock \) -print -quit)" && \
@@ -2666,6 +2685,7 @@ RUN install -m 0644 /tmp/latency-patches/kanban_wake_nudge.py /opt/hermes/hermes
 # fails the build rather than shipping a child that would try ADC. Both greps
 # run in mcp-remote-builder.
 COPY --from=mcp-remote-builder /opt/mcp-remote /opt/mcp-remote
+COPY --from=mcp-remote-builder /out/npm-notices/ /usr/share/licenses/npm-packages/
 
 # 5. Create base defaults directory and copy shared defaults
 RUN apt-get update && apt-get install -y --no-install-recommends git && \
@@ -2845,6 +2865,54 @@ COPY --from=watcher-builder /workspace/licenses/ /usr/share/licenses/kube-agents
 # safe).
 COPY --from=a2a-builder --chmod=0755 /workspace/bin/a2a /workspace/bin/curator /usr/local/bin/
 COPY --from=a2a-builder /workspace/licenses/ /usr/share/licenses/kube-agents/a2a/
+
+# The license files of the software from outside Debian that is not built from
+# this repository. Node's are in /usr/share/licenses/node (hermes-cleaned) and
+# mcp-remote's npm packages' in /usr/share/licenses/npm-packages (above).
+# hermes-cleaned writes Node's only when it replaces Hermes' binary, so the
+# check here fails the build on a Hermes whose own Node meets the NODE_VERSION
+# floor: that binary would ship with no license file. Move NODE_VERSION and
+# its digests past it.
+#
+# The Python packages of the Hermes venv go to
+# /usr/share/licenses/python-packages (hack/licenses/python_notices.py): the
+# files each installed distribution carries, or, for the few that carry none,
+# the text hack/licenses/python-notice-exceptions.txt names. The build fails on
+# a distribution with neither, and (`--strict`) on a line of that list for a
+# distribution or a version the venv no longer has. It runs here, after this stage's last install
+# into the venv; `platform` installs nothing, which
+# tests/test_image_python_notices.py holds.
+#
+# uv's two license files are the files at the release tag of its repository,
+# each checked against a digest here. The tag is the version of the uv that
+# ships, read from the binary: UV_VERSION in hermes-cleaned is a floor, and a
+# Hermes with a newer uv keeps its own. A release that changes either text
+# fails the check until the digest moves. uv publishes no license files for
+# the Rust crates it links.
+#
+# Three more are where their projects put them, and the checks hold them
+# there: Hermes' own license, mcp-remote's, and the hermes-otel plugin's.
+#
+# The script comes from a mount on /mnt, a directory the image already has, so
+# nothing of it is in the layer. The `chmod` names uv's directory only: the
+# script sets the modes of what it writes, and a `chmod` of the whole of
+# /usr/share/licenses would copy the notices of the earlier layers into this
+# one.
+ARG UV_LICENSE_APACHE_SHA256=c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4
+ARG UV_LICENSE_MIT_SHA256=1cc45f0d9906624c92d834f7890c75f1f6fc6e5216743a8a26cb089dd0ca72b3
+RUN --mount=type=bind,source=hack/licenses,target=/mnt \
+    /opt/hermes/.venv/bin/python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages --exceptions /mnt/python-notice-exceptions.txt --strict && \
+    uv_version="$(/usr/local/bin/uv --version | cut -d' ' -f2)" && \
+    mkdir -p /usr/share/licenses/uv && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/uv/LICENSE-APACHE "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/LICENSE-APACHE" && \
+    echo "${UV_LICENSE_APACHE_SHA256}  /usr/share/licenses/uv/LICENSE-APACHE" | sha256sum -c - && \
+    curl -fsSL --retry 8 --retry-all-errors -o /usr/share/licenses/uv/LICENSE-MIT "https://raw.githubusercontent.com/astral-sh/uv/${uv_version}/LICENSE-MIT" && \
+    echo "${UV_LICENSE_MIT_SHA256}  /usr/share/licenses/uv/LICENSE-MIT" | sha256sum -c - && \
+    chmod -R u=rwX,go=rX /usr/share/licenses/uv && \
+    test -s /usr/share/licenses/uv/LICENSE-APACHE && test -s /usr/share/licenses/uv/LICENSE-MIT && \
+    test -s /usr/share/licenses/node/LICENSE && \
+    test -s /usr/share/licenses/npm-packages/README && test -s /usr/share/licenses/python-packages/README && \
+    test -s /opt/hermes/LICENSE && test -s /opt/mcp-remote/LICENSE && test -s /opt/defaults/plugins/hermes_otel/LICENSE
 
 # 6. Expose ports shared by all agent gateways
 EXPOSE 8642

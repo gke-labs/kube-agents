@@ -228,6 +228,33 @@ class ImagePythonNoticesTest(unittest.TestCase):
             "the credential-proxy stage installs a package after proxy-tools saved the notices",
         )
 
+    def test_platform_agent(self):
+        text = (REPO_ROOT / AGENT).read_text()
+        check = lambda changed: faults(instructions(changed, "agent-base"), None, None)  # noqa: E731
+        self.assertEqual(check(text), [])
+        save = "/opt/hermes/.venv/bin/python3 -B /mnt/python_notices.py save /usr/share/licenses/python-packages --exceptions /mnt/python-notice-exceptions.txt --strict"
+        self.assertEqual(text.count(save), 1, "the Hermes venv's interpreter does not run the save with the exceptions list, strictly")
+        run = next(line for line in instructions(text, "agent-base") if SAVE.search(line))
+        self.assertTrue(run.startswith("RUN " + MOUNT), "the script is not mounted on /mnt")
+        platform = "FROM agent-base AS platform\n"
+        broken = {
+            "no save": text.replace(save, "true"),
+            "another directory": text.replace(save, save.replace(NOTICES_DIR, "/tmp/notices")),
+            "an install after the save": text.replace(platform, "RUN /usr/local/bin/uv pip install more\n" + platform),
+            "a save whose failure passes": text.replace(save + " && \\\n", save + " || true && \\\n"),
+            "a save in a group whose failure passes": text.replace(save, "{ " + save + " || true; }"),
+            "a save whose output goes to a pipe": text.replace(save + " && \\\n", save + " | cat && \\\n"),
+        }
+        for name, changed in broken.items():
+            with self.subTest(name):
+                self.assertNotEqual(changed, text)
+                self.assertNotEqual(check(changed), [])
+        self.assertFalse(
+            [line for line in instructions(text, "platform") if changes_packages(line)],
+            "the platform stage installs a package after agent-base saved the notices",
+        )
+        self.assertTrue([line for line in instructions(text.replace(platform, platform + "RUN uv pip install more\n"), "platform") if changes_packages(line)])
+
     def test_the_docs_name_the_directory(self):
         self.assertIn(f"`{NOTICES_DIR}/<distribution>-<version>/`", DOCS_PAGE.read_text())
 
