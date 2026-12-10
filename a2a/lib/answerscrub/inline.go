@@ -278,7 +278,8 @@ func markerPrefix(s string) bool {
 
 // markerGluedEnd returns, for s starting with a marker (markerPrefix), the
 // length of the marker and the text glued straight onto it: the run up to a
-// blank, a line end, a quote, a backtick or a , ; ) } ] >, less the sentence
+// blank, a line end, a quote, a backtick, the "[" of a marker or placeholder
+// after it, the "&" of a query's next parameter or a , ; ) } ] >, less the sentence
 // punctuation that ends it (#9090). A run with no letter or digit in it is
 // not glued text, so the marker's own length comes back.
 func markerGluedEnd(s string) int {
@@ -295,7 +296,7 @@ func markerGluedEnd(s string) int {
 }
 
 // markerGlueStops are the bytes that end text glued onto a marker.
-const markerGlueStops = " \t\r\n\"'`,;)}]>"
+const markerGlueStops = " \t\r\n\"'`,;)}]>[&"
 
 // markerIsWholeValue says whether rest, the text after a key and its
 // separator, starts with a marker that is the whole value: after it the line

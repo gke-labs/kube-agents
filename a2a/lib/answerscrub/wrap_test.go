@@ -540,3 +540,28 @@ func TestScrubLeavesAMarkerWithNothingGluedOn(t *testing.T) {
 		}
 	}
 }
+
+// Glued text ends at a second marker or an earlier rule's placeholder, so
+// neither is read as part of the value and no "]" is left behind; a value
+// after a doubled marker on an Authorization line is still redacted, as on
+// main. It ends at a query's "&" as well, and sentence punctuation after the
+// value stays.
+func TestScrubEndsGluedTextAtAMarkerAQueryParameterOrPunctuation(t *testing.T) {
+	const v = "SYNTHETICa8f3k2j9x7q1w5e4r6tZ"
+	for in, want := range map[string]string{
+		"Authorization: Bearer [REDACTED][REDACTED]" + v: "Authorization: Bearer [redacted]",
+		"the token is [REDACTED][redacted]":              "the token is [REDACTED][redacted]",
+		"password=[REDACTED]&user=bob":                   "password=[REDACTED]&user=bob",
+		"api_key=[REDACTED]" + v + ".":                   "api_key=[redacted].",
+		"Bearer [REDACTED] " + v + ".":                   "Bearer [REDACTED] [redacted].",
+		"Bearer [REDACTED]-- then":                       "Bearer [REDACTED]-- then",
+	} {
+		got := Scrub(in, nil)
+		if got != want {
+			t.Errorf("Scrub(%q) = %q, want %q", in, got, want)
+		}
+		if strings.Contains(got, "]]") {
+			t.Errorf("Scrub(%q) = %q, a stray bracket", in, got)
+		}
+	}
+}
