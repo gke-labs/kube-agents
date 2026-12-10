@@ -394,6 +394,7 @@ CRON_CADENCE = {
     "0 * * * *": "Hourly",
     "11 * * * *": "Hourly at :11",
     "25 * * * *": "Hourly at :25",
+    "*/2 * * * *": "Every 2 minutes",
     "*/5 * * * *": "Every 5 minutes",
     "*/10 * * * *": "Every 10 minutes",
     "7,22,37,52 * * * *": "Four times an hour (:07, :22, :37, :52)",

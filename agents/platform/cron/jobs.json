@@ -295,6 +295,22 @@
       "deliver": "chat"
     },
     {
+      "id": "pr-deploy-watch",
+      "name": "PR Merge & Deployment Verifier",
+      "schedule": {
+        "kind": "cron",
+        "expr": "*/2 * * * *",
+        "display": "*/2 * * * *"
+      },
+      "prompt": "",
+      "skills": [],
+      "no_agent": true,
+      "script": "pr_deploy_watch.py",
+      "risk": "high",
+      "enabled": true,
+      "deliver": "local"
+    },
+    {
       "id": "post-merge-check",
       "name": "Post-Merge Check",
       "schedule": {
