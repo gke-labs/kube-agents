@@ -100,7 +100,7 @@ func (r *PlatformAgentReconciler) ensureProfileIdentitiesSecret(ctx context.Cont
 		if err := ctrl.SetControllerReference(agent, secret, r.Scheme); err != nil {
 			return err
 		}
-		return r.Create(ctx, secret)
+		return r.Create(ctx, secret, client.FieldOwner(fieldOwner))
 	}
 	if err != nil {
 		return fmt.Errorf("failed to get the profile identity Secret %s/%s: %w", agent.Namespace, name, err)
@@ -112,5 +112,5 @@ func (r *PlatformAgentReconciler) ensureProfileIdentitiesSecret(ctx context.Cont
 		return nil
 	}
 	existing.Data = data
-	return r.Update(ctx, existing)
+	return r.Update(ctx, existing, client.FieldOwner(fieldOwner))
 }
