@@ -30,14 +30,20 @@ func gatewayVolumeGuarded(agent *agentv1alpha1.PlatformAgent, name string) bool 
 // the other way: every name the reservation lists is one the render emits, so
 // the list cannot keep a name the pod has stopped using.
 func TestEveryGatewayVolumeNameIsReserved(t *testing.T) {
-	plain := a2aTestAgent()
-	chat := slackTestAgent("next", true)
+	// One agent per chat shape the conditional names follow, so a volume
+	// rendered under only one of them is still checked against the classifier.
 	rendered := map[string]bool{}
-	for _, agent := range []*agentv1alpha1.PlatformAgent{plain, chat} {
-		for _, v := range renderGatewayPod(agent).Volumes {
+	for shape, tc := range scheduleDestinationsAgents() {
+		for _, v := range renderGatewayPod(tc.agent).Volumes {
 			rendered[v.Name] = true
-			if !gatewayVolumeGuarded(agent, v.Name) {
-				t.Errorf("the gateway pod renders volume %q with no reservation: add it to platformagent_gateway_volume_names.go", v.Name)
+			if !gatewayVolumeGuarded(tc.agent, v.Name) {
+				t.Errorf("%s: the gateway pod renders volume %q with no reservation: add it to platformagent_gateway_volume_names.go", shape, v.Name)
+			}
+		}
+		for _, name := range []string{homeChannelProjectionVolumeName, scheduleDestinationsVolumeName} {
+			renders := slices.ContainsFunc(renderGatewayPod(tc.agent).Volumes, func(v corev1.Volume) bool { return v.Name == name })
+			if got := GatewayVolumeNameReserved(tc.agent, name); got != renders {
+				t.Errorf("%s: %q reserved = %v, but the pod renders it = %v", shape, name, got, renders)
 			}
 		}
 	}
@@ -50,9 +56,10 @@ func TestEveryGatewayVolumeNameIsReserved(t *testing.T) {
 	}
 }
 
-// chat-home and schedule-destinations are rendered only under a chat backend,
-// so they are reserved only then: a CR volume under either name on an agent
-// without one collides with nothing and is kept.
+// chat-home and schedule-destinations are rendered only under a chat backend
+// (TestEveryGatewayVolumeNameIsReserved checks which, shape by shape), so they
+// are reserved only then: a CR volume under either name on an agent without
+// one collides with nothing and is kept.
 func TestGatewayChatVolumeNamesAreReservedOnlyUnderChat(t *testing.T) {
 	plain := a2aTestAgent()
 	chat := slackTestAgent("next", true)
@@ -198,7 +205,8 @@ func TestTheRenderStripsCREntriesThatCollideWithGatewayVolumes(t *testing.T) {
 	for _, name := range []string{a2aAgentContainerName, "platform-agent-dashboard"} {
 		c := gatewayTestContainer(pod.Containers, name)
 		if c == nil {
-			continue
+			// extraVolumeMounts lands in both; a missing one would skip the check.
+			t.Fatalf("container %s is not in the pod", name)
 		}
 		for _, m := range c.VolumeMounts {
 			if m.MountPath == "/c/extra-ssh" || m.MountPath == "/c/extra-kubeconfig" {

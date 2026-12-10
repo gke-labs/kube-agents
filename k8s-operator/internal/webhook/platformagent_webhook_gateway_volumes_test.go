@@ -106,6 +106,25 @@ func TestGatewayVolumeNamesAreReserved(t *testing.T) {
 		_, err := val.ValidateCreate(ctx, agent)
 		assertFieldError(t, err, "spec.deployment.extraVolumes[0].name")
 	})
+
+	// The refusal says what to do: an executor volume names the declared
+	// bridge as the one container that may mount it; a single-container
+	// volume does not.
+	t.Run("the executor refusal names the bridge exception", func(t *testing.T) {
+		_, err := val.ValidateCreate(ctx, gatewayVolumesTestAgent(&agentv1alpha1.DeploymentSpec{
+			Sidecars: []corev1.Container{sidecarMounting("logger", "sandbox-ssh", "event-watcher-ksa-token")},
+		}))
+		if err == nil {
+			t.Fatal("admitted")
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, `volume "sandbox-ssh" is rendered by the operator for the containers that run the agent's tasks; only the declared bridge sidecar may mount it`) {
+			t.Errorf("the sandbox-ssh refusal does not name the bridge exception: %s", msg)
+		}
+		if !strings.Contains(msg, `volume "event-watcher-ksa-token" is rendered by the operator for a single container`) {
+			t.Errorf("the event-watcher-ksa-token refusal changed: %s", msg)
+		}
+	})
 }
 
 // The ratchet. A CR container could mount the operator's credential volumes

@@ -604,13 +604,24 @@ func validateReservedVolumeMounts(mounts []corev1.VolumeMount, onBridge bool, st
 				continue
 			}
 		}
-		errs = append(errs, field.Forbidden(
-			path.Index(i).Child("name"),
-			fmt.Sprintf("volume %q is rendered by the operator for a single container and may not be mounted here", m.Name),
-		))
+		msg := fmt.Sprintf(reservedVolumeMountFmt, m.Name)
+		if !reserved && !agentv1alpha1.IsForgeCredentialVolumeName(m.Name) && !controller.GatewayVolumeMountRefused(m.Name, true) {
+			// An executor volume: refused here, mountable on the declared bridge.
+			msg = fmt.Sprintf(executorVolumeMountFmt, m.Name)
+		}
+		errs = append(errs, field.Forbidden(path.Index(i).Child("name"), msg))
 	}
 	return errs, warnings
 }
+
+// reservedVolumeMountFmt refuses a mount of a credential volume the operator
+// renders for one container of its own; executorVolumeMountFmt refuses one of
+// the two the declared bridge sidecar may mount, and says so.
+const (
+	reservedVolumeMountFmt = "volume %q is rendered by the operator for a single container and may not be mounted here"
+	executorVolumeMountFmt = "volume %q is rendered by the operator for the containers that run the agent's tasks; " +
+		"only the declared bridge sidecar may mount it"
+)
 
 // reservedVolumeMountKeptFmt is the warning an update gets for a mount of one
 // of the gateway pod's credential volumes that the stored object already had.

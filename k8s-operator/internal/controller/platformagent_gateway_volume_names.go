@@ -18,9 +18,10 @@ import (
 //
 // Three classes, by what a container mounting the volume by name holds.
 //
-//   - gatewayPublicVolumeNames hold nothing secret. Reserved on shadowing only,
-//     as the CA bundle is: a CR container mounting one by name is admitted and
-//     gets the operator's volume.
+//   - gatewayPublicVolumeNames are reserved on shadowing only, as the CA
+//     bundle is: a CR container mounting one by name is admitted and gets the
+//     operator's volume. That mount was allowed before and stays so; this
+//     change does not decide whether any of them should be narrowed.
 //   - gatewaySingleContainerVolumeNames hold a credential that one operator
 //     container uses. Reserved as a2a-bus-token is: a CR mount naming one is
 //     refused on every user-authored mount surface and stripped at render.
@@ -38,9 +39,16 @@ import (
 // by name before, and that mount applied, so an update that keeps one the
 // stored object had is admitted with a warning. The render strips it either way.
 //
-// chat-home and schedule-destinations are rendered only under a chat backend,
-// so they are reserved only when the render emits them; a CR volume under
-// either name on an agent without one collides with nothing.
+// chat-home is rendered only under Slack or Google Chat
+// (a2aHomeChannelProjected), and schedule-destinations only under Slack,
+// Google Chat, or Microsoft Teams served by the gateway
+// (scheduleDestinationsMounted). Each is reserved only when the render emits
+// it; a CR volume under either name on another agent collides with nothing.
+//
+// spec.deployment.storages is not covered here: each storage renders a volume
+// named <name>-vol, and in StatefulSet mode a RWO one becomes a claim template
+// the StatefulSet controller substitutes for a same-named pod volume rather
+// than refusing. That is #9045.
 //
 // TestEveryGatewayVolumeNameIsReserved renders the pod and fails on an
 // operator volume none of these, ReservedVolumeNames, or the CA name covers.

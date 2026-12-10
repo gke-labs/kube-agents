@@ -2363,7 +2363,7 @@ The render leaves the named `hostPath` or watcher-token entries and every mount 
 
 It leaves out the entries that collide with the agent Pod's other operator volumes too:
 
-- A volume on `extraVolumes` or `sidecarVolumes` under the name of a volume the operator renders into the agent Pod. `chat-home` and `schedule-destinations` count only when the agent has a chat backend, since only then does the Pod carry them.
+- A volume on `extraVolumes` or `sidecarVolumes` under the name of a volume the operator renders into the agent Pod. `chat-home` counts only under Slack or Google Chat, and `schedule-destinations` only under Slack, Google Chat or Microsoft Teams served by the gateway, since only then does the Pod carry them.
 - A mount of one of the operator's credential volumes on `extraVolumeMounts`, an init container, or a sidecar. These are `event-watcher-ksa-token`, `event-watcher-kubeconfig` and `sandbox-ssh-secret`, and also `agent-credential-proxy-token` and `sandbox-ssh`, except on the declared bridge sidecar. The declared bridge keeps those two, which the bridge the operator renders carries too.
 
 A container that mounts any other operator volume by name keeps that mount and gets the operator's volume.
