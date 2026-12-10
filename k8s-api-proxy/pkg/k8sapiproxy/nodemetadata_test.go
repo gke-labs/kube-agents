@@ -155,6 +155,17 @@ func TestRedactNodeMetadataObject(t *testing.T) {
 		}
 	})
 
+	t.Run("the bookmark marker with another value is redacted", func(t *testing.T) {
+		obj, err := redactedNodeMetadataJSON(t, `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerCluster",
+			"metadata":{"annotations":{"k8s.io/initial-events-end":"planted-node-metadata-value"}}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := obj[fieldMetadata].(map[string]any)[fieldAnnotations].(map[string]any)[initialEventsEndAnnotation]; got != redactedNodeMetadataValue {
+			t.Errorf("the marker kept %v", got)
+		}
+	})
+
 	t.Run("partial metadata loses its annotation values", func(t *testing.T) {
 		partial := `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
 			"metadata":{"name":"c","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{\"spec\":{\"nodeConfig\":{\"metadata\":{\"k\":\"planted-node-metadata-value\"}}}}"}}}]}`

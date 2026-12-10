@@ -155,9 +155,6 @@ var kccSettingAnnotations = sets.New(
 	"cnrm.cloud.google.com/management-conflict-prevention-policy",
 	"cnrm.cloud.google.com/reconcile-interval-in-seconds",
 	"cnrm.cloud.google.com/remove-default-node-pool",
-	// Not a setting: the API server's marker on a watch-list bookmark, whose value a client
-	// reads to know the initial events are over.
-	initialEventsEndAnnotation,
 )
 
 // redactAnnotations replaces the value of every annotation but kccSettingAnnotations, keeping
@@ -169,7 +166,12 @@ func redactAnnotations(obj map[string]any) bool {
 	meta, _ := obj[fieldMetadata].(map[string]any)
 	annotations, _ := meta[fieldAnnotations].(map[string]any)
 	redacted := false
-	for key := range annotations {
+	for key, value := range annotations {
+		// The API server marks a watch-list bookmark with initial-events-end "true", and a
+		// client reads it to know its initial list is complete; any other value is redacted.
+		if key == initialEventsEndAnnotation && value == "true" {
+			continue
+		}
 		if !kccSettingAnnotations.Has(key) {
 			annotations[key] = redactedNodeMetadataValue
 			redacted = true

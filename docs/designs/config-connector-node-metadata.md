@@ -32,7 +32,7 @@ For a read of a `ContainerCluster` or `ContainerNodePool`, at any version:
   `state-into-spec`, `management-conflict-prevention-policy`, `reconcile-interval-in-seconds` and
   `remove-default-node-pool`.  Nothing else under that prefix is kept.  The one other kept
   annotation is the API server's `k8s.io/initial-events-end` on a watch-list bookmark, which a
-  client reads to know its initial list is complete.
+  client reads to know its initial list is complete, and only with the value `"true"`.
 - An object that had something redacted gets
   `kubeagents.x-k8s.io/redacted: "true (node metadata values are redacted by kube-proxy)"`, the
   same annotation key the Secret redaction uses.
