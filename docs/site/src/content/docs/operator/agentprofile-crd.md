@@ -74,7 +74,7 @@ Topic grants are written without the `a2a.topics.` prefix, as `shared.{topic}` o
 
 ## From the chart's values
 
-The chart renders an `AgentProfile` for each entry of `profiles.custom`, beside its built-in `tse`, `cluster`, `fleet-audit` and `helpers` profiles:
+The chart renders an `AgentProfile` for each entry of `profiles.custom`, beside its built-in `tse`, `cluster`, `fleet-audit`, `helpers` and `helpers-cluster` profiles:
 
 ```yaml
 profiles:
@@ -88,7 +88,7 @@ profiles:
 
 An entry needs `name`, `description` and `persona.image`. It may also set `harness.image`, `harness.model`, `harness.maxTurns`, `allowedTiers` (`read`, `unattended` or both), `parameters`, `lifecycle`, `concurrency` and `resources`; the chart's `values.yaml` lists the defaults. `persona.image` is your image's full reference, with a tag or a digest, and is used as written; `harness.image` is `{repository, tag}`, as for the chart's other images. Any other field of the spec, such as a ServiceAccount, topic grants, tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`, needs an `AgentProfile` manifest applied beside the release.
 
-The chart refuses some entries the resource would take: a name longer than 44 characters, a `persona.image` with no tag or digest, an empty `harness.model`, and more than 32 entries. It also refuses the built-in names `tse`, `cluster`, `fleet-audit` and `helpers`, beside `platform` and `session`. The entries render only while `platformAgent.enabled` is set.
+The chart refuses some entries the resource would take: a name longer than 44 characters, a `persona.image` with no tag or digest, an empty `harness.model`, and more than 32 entries. It also refuses the built-in names `tse`, `cluster`, `fleet-audit`, `helpers` and `helpers-cluster`, beside `platform` and `session`. The entries render only while `platformAgent.enabled` is set.
 
 ## What the operator renders
 
@@ -164,6 +164,8 @@ There are at most 16, each with a unique `name` that is a DNS-1123 label. Each `
 `scriptsOnly`, set to `true`, makes the profile take script-run tasks alone. It's an opt-in, never inferred from `scripts`, so a profile with no scripts listed yet can still refuse model turns. Absent or `false`, the profile takes both.
 
 The gateway refuses a scriptsOnly profile a chat turn, a delegation, and a schedule run with a prompt. A schedule's run is answered `invalid`, "accepts scripts only", which the operator doesn't retry. The profile is on no delegate target list: not a session's, a wake's or a delegating task's. Pinned to a cluster, it doesn't take the generic cluster agent's turns for that cluster, which stay with the generic agent. Its `allowedTiers` still bound the cluster's other profiles, as any pin's do, so it lists every tier the cluster's turns use: a scriptsOnly profile pinned with `unattended` alone refuses each `read` turn to the generic agent for that cluster. The dispatcher refuses a task that reaches it anyway, as `scripts-only`.
+
+A profile named `helpers` or `helpers-cluster`, the chart's helper profiles, may list the `unattended` tier only with `scriptsOnly` set: the API server refuses it otherwise, so a scheduled run can hand it a script but never a prompt. The rule refuses a create, or an update that newly breaks it, but not an update to a profile that already did, so one created before the rule keeps taking writes. It goes by the names and by the tier's name: it doesn't hold a profile under another name, or a `Tier` in unattended mode that has another name.
 
 `targetShape`, set to `namespace`, marks a profile for tasks whose target is one namespace of a cluster. The API server then holds the profile to these fields: `description`, `persona`, `harness`, `tools`, `lifecycle`, `queueTimeoutSeconds`, `concurrency`, `allowedTiers`, `parameters` and `resources`. It refuses `clusterRef`, `yieldToPinned`, `delegates`, `repositoryReads`, `scripts`, `scriptsOnly`, `identity.serviceAccountName` and a topic in `bus`. It also refuses the built-in `unattended` tier and a parameter named `project`, `location` or `cluster`, and the profile must declare the parameter `namespace` as required. The tier rule goes by the name: it does not refuse a `Tier` in unattended mode that has another name.
 
