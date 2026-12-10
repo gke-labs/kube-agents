@@ -7388,8 +7388,9 @@ class ProfileTaskWrites:
 # binding reaches the broker without a restart.
 PROFILE_IDENTITIES_FILE_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_FILE"
 # When set beside the file, the hex SHA-256 the file must have to be loaded.
-# The operator renders it from the map it wrote, so a file edited in place of
-# the operator's is a bad file and the broker keeps the map it runs with.
+# The operator renders it, from the map it wrote, only on a broker in rollout
+# fallback; there a file edited in place of the operator's is a bad file and
+# the broker keeps the map it runs with.
 PROFILE_IDENTITIES_SHA256_ENV = "CREDENTIAL_PROXY_PROFILE_IDENTITIES_SHA256"
 PROFILE_IDENTITIES_CHECK_SECONDS = 1.0
 # 1 for the map the profile role is bound to, labelled with its generation:

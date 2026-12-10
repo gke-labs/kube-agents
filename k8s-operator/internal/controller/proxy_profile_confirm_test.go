@@ -188,8 +188,8 @@ func TestConfirmProxyProfileMapSkipsPodsThatServeNothingNew(t *testing.T) {
 		}
 		return got
 	}
-	if got := confirm(t, terminating, evicted, starting, serving); !got.Confirmed || len(got.running) != 1 {
-		t.Errorf("one replica on the map beside the others: got %+v; want confirmed with only kp-serving read", got)
+	if got := confirm(t, terminating, evicted, starting, serving); !got.Confirmed || !got.allReported {
+		t.Errorf("one replica on the map beside the others: got %+v; want confirmed, every running replica reporting", got)
 	}
 	if got := confirm(t, terminating, evicted, starting); got.Confirmed || len(got.Pending) != 1 || got.Pending[0].Seen != "no replica running yet" {
 		t.Errorf("no replica running, one terminating and one starting: got %+v; want one pending, no replica running yet", got)
@@ -266,6 +266,20 @@ func confirmTestDeployment(agent *agentv1alpha1.PlatformAgent, pin string, repli
 	}
 }
 
+// terminatingPod marks pod terminating since at.
+func terminatingPod(pod *corev1.Pod, at time.Time) *corev1.Pod {
+	gone := metav1.NewTime(at)
+	pod.DeletionTimestamp = &gone
+	pod.Finalizers = []string{"test/hold"}
+	return pod
+}
+
+// pendingPod marks pod not yet running.
+func pendingPod(pod *corev1.Pod) *corev1.Pod {
+	pod.Status.Phase = corev1.PodPending
+	return pod
+}
+
 // readySince marks pod Ready since at.
 func readySince(pod *corev1.Pod, at time.Time) *corev1.Pod {
 	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(at)}}
@@ -288,6 +302,8 @@ func TestProxyProfileMapHolds(t *testing.T) {
 	for name, tc := range map[string]struct {
 		script     answers
 		other      *corev1.Pod // a second replica, on the map
+		created    time.Time   // kp-a's creation, before the write unless set
+		pinned     bool        // the proxy is in rollout fallback
 		operatorNS string
 		rollout    *rollout
 		now        time.Time
@@ -304,14 +320,38 @@ func TestProxyProfileMapHolds(t *testing.T) {
 		},
 		"a replica on the old map, past the bound, is restarted": {
 			script: answers{"kp-a": {on(old)}}, operatorNS: "op", now: past, restart: "kp-a",
+			rollout: &rollout{"", 1},
 		},
 		"past the bound, beside a replica Ready for long enough: restarted": {
 			script: answers{"kp-a": {on(old)}, "kp-b": {on(want)}}, operatorNS: "op", now: past, restart: "kp-a",
-			other: readySince(confirmTestPod(a2aTestAgent(), "kp-b", before), before),
+			other: readySince(confirmTestPod(a2aTestAgent(), "kp-b", before), before), rollout: &rollout{"", 1},
 		},
 		"past the bound, beside a replica just Ready: waits": {
 			script: answers{"kp-a": {on(old)}, "kp-b": {on(want)}}, operatorNS: "op", now: past, waiting: true,
-			other: readySince(confirmTestPod(a2aTestAgent(), "kp-b", before), past.Add(-time.Second)),
+			other: readySince(confirmTestPod(a2aTestAgent(), "kp-b", before), past.Add(-time.Second)), rollout: &rollout{"", 1},
+		},
+		"past the bound, beside a replica terminating: waits": {
+			script: answers{"kp-a": {on(old)}}, operatorNS: "op", now: past, waiting: true,
+			other: terminatingPod(readySince(confirmTestPod(a2aTestAgent(), "kp-b", before), before), past), rollout: &rollout{"", 1},
+		},
+		"past the bound, beside a replacement not yet running: waits": {
+			script: answers{"kp-a": {on(old)}}, operatorNS: "op", now: past, waiting: true,
+			other: pendingPod(confirmTestPod(a2aTestAgent(), "kp-b", past.Add(-time.Second))), rollout: &rollout{"", 1},
+		},
+		"past the bound, while the Deployment rolls: waits": {
+			script: answers{"kp-a": {on(old)}}, operatorNS: "op", now: past, waiting: true,
+			rollout: &rollout{"", 0},
+		},
+		"past the bound, no Deployment: waits": {
+			script: answers{"kp-a": {on(old)}}, operatorNS: "op", now: past, waiting: true,
+		},
+		"past the bound, in rollout fallback: the rollout decides, no restart": {
+			script: answers{"kp-a": {on(old)}}, operatorNS: "op", now: past, pinned: true,
+			rollout: &rollout{want, 0}, fallback: true,
+		},
+		"past its own bound, a replica started after the write: no restart": {
+			script: answers{"kp-a": {on(old)}}, operatorNS: "op", now: past.Add(2 * time.Minute), created: written.Add(time.Minute),
+			rollout: &rollout{"", 1}, fallback: true,
 		},
 		"an unreadable replica, within the bound": {
 			script: answers{"kp-a": {unreachable}}, operatorNS: "op", now: within,
@@ -343,7 +383,11 @@ func TestProxyProfileMapHolds(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			agent := a2aTestAgent()
-			objs := []client.Object{agent, confirmTestPod(agent, "kp-a", before)}
+			created := before
+			if !tc.created.IsZero() {
+				created = tc.created
+			}
+			objs := []client.Object{agent, confirmTestPod(agent, "kp-a", created)}
 			if tc.other != nil {
 				objs = append(objs, tc.other)
 			}
@@ -352,7 +396,7 @@ func TestProxyProfileMapHolds(t *testing.T) {
 			}
 			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).Build()
 			r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: tc.operatorNS, proxyGeneration: tc.script.reader(t)}
-			got, err := r.proxyProfileMapHolds(context.Background(), agent, proxyProfileTargets(agent)[0], want, written, true, tc.now)
+			got, err := r.proxyProfileMapHolds(context.Background(), agent, proxyProfileTargets(agent)[0], want, written, true, tc.pinned, tc.now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -365,6 +409,26 @@ func TestProxyProfileMapHolds(t *testing.T) {
 					got.holds, got.fallback, restart, got.waiting, tc.holds, tc.fallback, tc.restart, tc.waiting)
 			}
 		})
+	}
+}
+
+// The broker's Recreate roll, long after the write: the old pod terminating,
+// the new one created and not running yet. No replica runs, so nothing is
+// confirmed, and nothing is restarted or rolled either: the proxy waits for
+// its new pod, rather than falling back and rolling again.
+func TestARecreateGapWaitsWithoutFallingBack(t *testing.T) {
+	agent := a2aTestAgent()
+	written := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	now := written.Add(9 * 24 * time.Hour)
+	old := terminatingPod(confirmTestPod(agent, "kp-a-old", written.Add(-time.Hour)), now.Add(-time.Second))
+	replacement := pendingPod(confirmTestPod(agent, "kp-b-new", now.Add(-time.Second)))
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, old, replacement, confirmTestDeployment(agent, "", 1, 0)).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op", proxyGeneration: answers{}.reader(t)}
+	for _, known := range []bool{true, false} {
+		got, err := r.proxyProfileMapHolds(context.Background(), agent, proxyProfileTargets(agent)[0], "want", written, known, false, now)
+		if err != nil || got.holds || got.fallback != "" || got.restart != nil {
+			t.Errorf("write time known %v: got holds %v, fallback %q, restart %v, %v; want it to wait, neither falling back nor restarting", known, got.holds, got.fallback, got.restart, err)
+		}
 	}
 }
 
@@ -389,7 +453,7 @@ func TestProxyProfileMapHoldsWithoutAWriteTime(t *testing.T) {
 			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, confirmTestPod(agent, "kp-a", tc.created),
 				confirmTestDeployment(agent, "want", 1, 1)).Build()
 			r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op", proxyGeneration: answers{"kp-a": {tc.answer}}.reader(t)}
-			got, err := r.proxyProfileMapHolds(context.Background(), agent, proxyProfileTargets(agent)[0], "want", time.Time{}, false, now)
+			got, err := r.proxyProfileMapHolds(context.Background(), agent, proxyProfileTargets(agent)[0], "want", time.Time{}, false, false, now)
 			if err != nil || (got.restart != nil) != tc.restart || (got.fallback != "") != tc.fallback {
 				t.Errorf("got %+v, %v; want restart %v, fallback %v", got, err, tc.restart, tc.fallback)
 			}
@@ -420,7 +484,7 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 	}}
 	want := profileIdentitiesSHA256(config)
 	kubeProxyHolds := kubeProxyProfileState{gate: config, mapHeld: &proxyProfileMapHeld{target: proxyProfileTarget{name: proxyNameKubeProxy, rollout: proxyNameKubeProxy},
-		holds: true, confirmation: proxyProfileConfirmation{Proxy: proxyNameKubeProxy, Confirmed: true}}}
+		holds: true, confirmation: proxyProfileConfirmation{Proxy: proxyNameKubeProxy, Confirmed: true, allReported: true}}}
 	kubeProxyOld := kubeProxyProfileState{gate: config, mapHeld: &proxyProfileMapHeld{target: proxyProfileTarget{name: proxyNameKubeProxy, rollout: proxyNameKubeProxy},
 		confirmation: proxyProfileConfirmation{Proxy: proxyNameKubeProxy, Pending: []proxyReplicaPending{{Proxy: proxyNameKubeProxy, Pod: "kp-a", Seen: "old"}}}}}
 	for name, tc := range map[string]struct {
@@ -429,6 +493,8 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 		broker      func() (proxyGenerationReading, error)
 		rolledOut   bool
 		owned       bool   // a ReplicaSet of the broker's Deployment controls its pod
+		foreignRS   bool   // a ReplicaSet of another Deployment controls its pod
+		brokerAfter bool   // the broker pod was created after the write
 		was         string // the rollout record before the pass
 		now         time.Time
 		reason      string
@@ -462,8 +528,12 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			reason: reasonProxyProfileMapNotConfirmed, requeue: true, restarted: true,
 		},
 		"past the bound, a broker pod no ReplicaSet of its Deployment controls is left": {
-			kubeProxy: kubeProxyHolds, broker: on("old"), now: written.Add(proxyProfileMapBound),
+			kubeProxy: kubeProxyHolds, broker: on("old"), foreignRS: true, now: written.Add(proxyProfileMapBound),
 			reason: reasonProxyProfileMapNotConfirmed, requeue: true,
+		},
+		"an unreadable broker started after the write holds, but stays on the rollout record": {
+			kubeProxy: kubeProxyHolds, broker: unreachable, brokerAfter: true, was: "credential-proxy", now: written.Add(time.Minute),
+			reason: reasonProxyProfileMapAllReplicas, stamped: true, rollout: "credential-proxy",
 		},
 		"past the bound, an unreadable broker falls back, its rollout not pinned yet": {
 			kubeProxy: kubeProxyHolds, broker: unreachable, now: written.Add(proxyProfileMapBound),
@@ -486,7 +556,11 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			agent := a2aTestAgent()
-			broker := confirmTestPod(agent, "cp-a", written.Add(-time.Hour))
+			brokerCreated := written.Add(-time.Hour)
+			if tc.brokerAfter {
+				brokerCreated = written.Add(time.Second)
+			}
+			broker := confirmTestPod(agent, "cp-a", brokerCreated)
 			broker.Labels = credentialProxySelector(agent)
 			broker.UID = "cp-a-uid"
 			secret := identitiesSecretFor(agent, config, "")
@@ -497,7 +571,7 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			if tc.kubeProxyAt {
 				objs = append(objs, confirmTestPod(agent, "kp-a", written.Add(-time.Hour)))
 			}
-			if tc.rolledOut || tc.owned {
+			if tc.rolledOut || tc.owned || tc.foreignRS {
 				pin := ""
 				if tc.rolledOut {
 					pin = want
@@ -506,15 +580,20 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 				dep.Name = credentialProxyName(agent)
 				dep.UID = "cp-deployment-uid"
 				objs = append(objs, dep)
-				if tc.owned {
+				if tc.owned || tc.foreignRS {
+					owner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: dep.Name, UID: dep.UID, Controller: ptr.To(true)}
+					if tc.foreignRS {
+						owner.Name, owner.UID = "another-deployment", "another-deployment-uid"
+					}
 					rs := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Name: dep.Name + "-abc", Namespace: agent.Namespace, UID: "cp-rs-uid",
-						OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: dep.Name, UID: dep.UID, Controller: ptr.To(true)}}}}
+						OwnerReferences: []metav1.OwnerReference{owner}}}
 					broker.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: rs.Name, UID: rs.UID, Controller: ptr.To(true)}}
 					objs = append(objs, rs)
 				}
 			}
 			objs = append(objs, broker)
 			var manager client.FieldOwner
+			var deleteUID string
 			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).
 				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 					for _, o := range opts {
@@ -523,6 +602,13 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 						}
 					}
 					return c.Patch(ctx, obj, patch, opts...)
+				}, Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					do := &client.DeleteOptions{}
+					do.ApplyOptions(opts)
+					if do.Preconditions != nil && do.Preconditions.UID != nil {
+						deleteUID = string(*do.Preconditions.UID)
+					}
+					return c.Delete(ctx, obj, opts...)
 				}}).Build()
 			recorder := record.NewFakeRecorder(16)
 			r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op", Recorder: recorder,
@@ -559,6 +645,9 @@ func TestReconcileProxyProfileMap(t *testing.T) {
 			err = cl.Get(context.Background(), client.ObjectKeyFromObject(broker), &corev1.Pod{})
 			if restarted := apierrors.IsNotFound(err); restarted != tc.restarted {
 				t.Errorf("broker pod deleted: %v (%v), want %v", restarted, err, tc.restarted)
+			}
+			if tc.restarted && deleteUID != string(broker.UID) {
+				t.Errorf("the restart's delete names UID %q, want the pod's %q", deleteUID, broker.UID)
 			}
 			if tc.restarted && !strings.Contains(strings.Join(drainEvents(recorder), "\n"), reasonProxyProfileMapRestarted) {
 				t.Errorf("no %s Event for the restart", reasonProxyProfileMapRestarted)

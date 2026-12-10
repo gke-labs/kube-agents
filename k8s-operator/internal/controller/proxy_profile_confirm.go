@@ -212,6 +212,10 @@ type proxyReplicaPending struct {
 	Reported bool
 	// pod is the replica, for a restart (proxyProfileMapStraggler).
 	pod *corev1.Pod
+	// noneRunning: the proxy has pods but none running, and pod is one of
+	// them. Nothing is restarted or rolled for it: the proxy waits for a
+	// replica to run.
+	noneRunning bool
 }
 
 // proxyProfileConfirmation is one proxy's verdict for a pass.
@@ -224,9 +228,15 @@ type proxyProfileConfirmation struct {
 	Fallback string
 	// Pending are the replicas holding confirmation up.
 	Pending []proxyReplicaPending
-	// running are the replicas read, for a restart's check that the others
-	// are up (proxyProfileMapStraggler).
-	running []*corev1.Pod
+	// pods are the proxy's pods that aren't finished, terminating and not
+	// yet running ones included, for a restart's check that every other one
+	// is up (proxyProfileMapStraggler).
+	pods []*corev1.Pod
+	// allReported: at least one replica runs, and every running replica
+	// was read and reported the wanted map. Only that takes a proxy off the
+	// rollout record (proxyProfileMapRollout); a replica that can't be read
+	// confirms nothing about the proxy's reports.
+	allReported bool
 }
 
 // proxyGenerationReader reads one pod; r.proxyGeneration replaces it in tests.
@@ -258,15 +268,17 @@ func (r *PlatformAgentReconciler) confirmProxyProfileMap(ctx context.Context, ag
 		return out, fmt.Errorf("listing %s pods: %w", target.name, err)
 	}
 	read := r.proxyGenerationReader()
-	running := false
+	running, reported := 0, 0
 	var idle *corev1.Pod
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		switch {
-		case pod.Status.Phase == corev1.PodFailed, pod.Status.Phase == corev1.PodSucceeded:
+		if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 			// Takes no new connection, and can outlast its replacement and
 			// even a scale to zero, so it says nothing of a roll under way.
 			continue
+		}
+		out.pods = append(out.pods, pod)
+		switch {
 		case pod.DeletionTimestamp != nil:
 			// Takes no new connection.
 			if idle == nil {
@@ -285,8 +297,7 @@ func (r *PlatformAgentReconciler) confirmProxyProfileMap(ctx context.Context, ag
 			}
 			continue
 		}
-		running = true
-		out.running = append(out.running, pod)
+		running++
 		reading, err := read(ctx, pod, target.port, target.family)
 		if err == nil && !reading.Reports {
 			reading, err = read(ctx, pod, target.port, target.family)
@@ -303,11 +314,14 @@ func (r *PlatformAgentReconciler) confirmProxyProfileMap(ctx context.Context, ag
 			}
 		case reading.Generation != want:
 			out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: pod.Name, Seen: reading.Generation, Reported: true, pod: pod})
+		default:
+			reported++
 		}
 	}
-	if !running && idle != nil && len(out.Pending) == 0 {
-		out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: idle.Name, Seen: "no replica running yet", pod: idle})
+	if running == 0 && idle != nil && len(out.Pending) == 0 {
+		out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: idle.Name, Seen: "no replica running yet", pod: idle, noneRunning: true})
 	}
+	out.allReported = running > 0 && reported == running
 	// By name, so the replica the condition names doesn't move with the
 	// list order and rewrite the status every pass.
 	slices.SortFunc(out.Pending, func(a, b proxyReplicaPending) int { return strings.Compare(a.Pod, b.Pod) })
@@ -403,12 +417,27 @@ type proxyProfileMapHeld struct {
 // loaded. Otherwise the proxy falls back to its rollout (the map's hash on the
 // template, every replica on the template) when it can't report: a replica
 // without the gauge, or no read possible. Within the bound a replica on
-// another map holds it. Past the bound (proxyProfileMapPastBound) a replica
-// that still reports an older map is restarted, one at a time, and one that
-// can't be read falls the proxy back to its rollout.
-func (r *PlatformAgentReconciler) proxyProfileMapHolds(ctx context.Context, agent *agentv1alpha1.PlatformAgent, target proxyProfileTarget, want string, writtenAt time.Time, known bool, now time.Time) (proxyProfileMapHeld, error) {
+// another map holds it. Past the bound (proxyProfileMapPastBound):
+//   - one that can't be read, or isn't running yet, falls the proxy back to
+//     its rollout;
+//   - one that reports an older map falls it back too when a restart can't
+//     help: the proxy is already in rollout fallback (pinned), where its
+//     rollout decides, or the pod started after the write and so mounted
+//     the current map already;
+//   - otherwise it is restarted, one at a time (proxyProfileMapStraggler).
+//
+// A proxy with pods but none running waits for one, however long: no restart
+// or rollout brings up a replica sooner.
+func (r *PlatformAgentReconciler) proxyProfileMapHolds(ctx context.Context, agent *agentv1alpha1.PlatformAgent, target proxyProfileTarget, want string, writtenAt time.Time, known, pinned bool, now time.Time) (proxyProfileMapHeld, error) {
 	log := logf.FromContext(ctx)
 	held := proxyProfileMapHeld{target: target, confirmation: proxyProfileConfirmation{Proxy: target.name}}
+	dep := &appsv1.Deployment{}
+	readDeployment := func() (bool, error) {
+		if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: target.deployment}, dep); err != nil {
+			return false, client.IgnoreNotFound(err)
+		}
+		return true, nil
+	}
 	if why := r.proxyProfileMapUnreadable(target); why != "" {
 		held.fallback = why
 	} else {
@@ -426,32 +455,51 @@ func (r *PlatformAgentReconciler) proxyProfileMapHolds(ctx context.Context, agen
 		default:
 			var late []proxyReplicaPending
 			for _, p := range confirmation.Pending {
-				if proxyProfileMapPastBound(p.pod, writtenAt, known, now) {
+				switch {
+				case p.noneRunning || !proxyProfileMapPastBound(p.pod, writtenAt, known, now):
+				case !p.Reported:
+					held.fallback = fmt.Sprintf("replica %s has not reported the map within %s (%s)", p.Pod, proxyProfileMapBound, p.Seen)
+				case pinned:
+					held.fallback = fmt.Sprintf("replica %s still reports another map past %s, and %s is in rollout fallback, so its rollout decides", p.Pod, proxyProfileMapBound, target.name)
+				case known && a2aBusCreatedAfter(p.pod, writtenAt, known):
+					held.fallback = fmt.Sprintf("replica %s started after the map's write and still reports another map past %s, so a restart would not help", p.Pod, proxyProfileMapBound)
+				default:
 					late = append(late, p)
 				}
-			}
-			for _, p := range late {
-				if !p.Reported {
-					held.fallback = fmt.Sprintf("replica %s has not reported the map within %s (%s)", p.Pod, proxyProfileMapBound, p.Seen)
+				if held.fallback != "" {
 					break
 				}
 			}
 			if held.fallback == "" {
 				if len(late) > 0 {
-					held.restart, held.waiting = proxyProfileMapStraggler(late, confirmation.running, now)
+					found, err := readDeployment()
+					if err != nil {
+						return held, err
+					}
+					held.restart, held.waiting = proxyProfileMapStraggler(late, confirmation.pods, found && deploymentSettled(dep), now)
 				}
 				return held, nil
 			}
 		}
 	}
-	dep := &appsv1.Deployment{}
-	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: target.deployment}, dep); err != nil {
-		return held, client.IgnoreNotFound(err)
+	if found, err := readDeployment(); err != nil || !found {
+		return held, err
 	}
 	held.holds = deploymentRolledOutOnProfileMap(dep, want)
 	log.Info("a proxy's loaded profile map can't be confirmed from its replicas; falling back to its rollout",
 		"name", agent.Name, "namespace", agent.Namespace, "proxy", target.name, "why", held.fallback, "rolledOut", held.holds)
 	return held, nil
+}
+
+// deploymentSettled reports whether dep has finished rolling: its current
+// generation observed, and every replica updated and available.
+func deploymentSettled(dep *appsv1.Deployment) bool {
+	replicas := int32(1)
+	if dep.Spec.Replicas != nil {
+		replicas = *dep.Spec.Replicas
+	}
+	s := dep.Status
+	return s.ObservedGeneration == dep.Generation && s.UpdatedReplicas == replicas && s.AvailableReplicas >= replicas && s.Replicas == replicas
 }
 
 // proxyProfileMapPastBound reports whether pod has had proxyProfileMapBound
@@ -466,14 +514,22 @@ func proxyProfileMapPastBound(pod *corev1.Pod, writtenAt time.Time, known bool, 
 }
 
 // proxyProfileMapStraggler picks the replica to restart: the first of late,
-// each past the bound on an older map, and only while every other running
-// replica of the proxy has been Ready for a2aBusReadyBeforeRestart, so one
-// restart at a time and none while another replica is down or just back.
-// Otherwise it says why it waits.
-func proxyProfileMapStraggler(late []proxyReplicaPending, running []*corev1.Pod, now time.Time) (*proxyReplicaPending, string) {
+// each past the bound on an older map. It restarts only while the proxy's
+// Deployment has settled (settled) and every other pod of the proxy is
+// running, not terminating, and has been Ready for a2aBusReadyBeforeRestart:
+// one restart at a time, and none while another replica is down, starting,
+// terminating or just back, or while a roll is under way. Otherwise it says
+// why it waits.
+func proxyProfileMapStraggler(late []proxyReplicaPending, pods []*corev1.Pod, settled bool, now time.Time) (*proxyReplicaPending, string) {
 	p := late[0]
-	for _, o := range running {
-		if o.Name != p.Pod && !a2aBusReadyFor(o, a2aBusReadyBeforeRestart, now) {
+	if !settled {
+		return nil, "restarting it once its Deployment has every replica updated and available"
+	}
+	for _, o := range pods {
+		if o.Name == p.Pod {
+			continue
+		}
+		if o.DeletionTimestamp != nil || o.Status.Phase != corev1.PodRunning || !a2aBusReadyFor(o, a2aBusReadyBeforeRestart, now) {
 			return nil, fmt.Sprintf("restarting it once replica %s has been Ready for %s", o.Name, a2aBusReadyBeforeRestart)
 		}
 	}
@@ -529,7 +585,8 @@ func (r *PlatformAgentReconciler) kubeProxyHoldsProfileMap(ctx context.Context, 
 	if proxyProfileMapSettled(live, read.config) {
 		return proxyProfileMapHeld{target: proxyProfileTargets(agent)[0], holds: true, confirmation: proxyProfileConfirmation{Proxy: proxyNameKubeProxy, Confirmed: true}}, nil
 	}
-	return r.proxyProfileMapHolds(ctx, agent, proxyProfileTargets(agent)[0], profileIdentitiesSHA256(read.config), writtenAt, known, now)
+	target := proxyProfileTargets(agent)[0]
+	return r.proxyProfileMapHolds(ctx, agent, target, profileIdentitiesSHA256(read.config), writtenAt, known, profileIdentitiesRollout(live)[target.rollout], now)
 }
 
 // reconcileProxyProfileMap decides the pass's verdict once both proxies have
@@ -562,20 +619,21 @@ func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, 
 	}
 	want := profileIdentitiesSHA256(read.config)
 	targets := proxyProfileTargets(agent)
+	rollout := profileIdentitiesRollout(live)
 	var answers []proxyProfileMapHeld
 	switch {
 	case !kubeProxy.gate.enabled():
 	case kubeProxy.mapHeld != nil:
 		answers = append(answers, *kubeProxy.mapHeld)
 	default:
-		held, err := r.proxyProfileMapHolds(ctx, agent, targets[0], want, writtenAt, known, now)
+		held, err := r.proxyProfileMapHolds(ctx, agent, targets[0], want, writtenAt, known, rollout[targets[0].rollout], now)
 		if err != nil {
 			return proxyProfileMapPass{}, err
 		}
 		answers = append(answers, held)
 	}
 	for _, target := range targets[1:] {
-		held, err := r.proxyProfileMapHolds(ctx, agent, target, want, writtenAt, known, now)
+		held, err := r.proxyProfileMapHolds(ctx, agent, target, want, writtenAt, known, rollout[target.rollout], now)
 		if err != nil {
 			return proxyProfileMapPass{}, err
 		}
@@ -590,7 +648,7 @@ func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, 
 			r.recordEvent(agent, corev1.EventTypeWarning, reasonProxyProfileMapNotConfirmed, pass.verdict.Message)
 		}
 	}
-	if err := r.stampProxyProfileMap(ctx, live, read.config, confirmed, proxyProfileMapRollout(profileIdentitiesRollout(live), answers)); err != nil {
+	if err := r.stampProxyProfileMap(ctx, live, read.config, confirmed, proxyProfileMapRollout(rollout, answers)); err != nil {
 		return pass, err
 	}
 	for _, a := range answers {
@@ -605,7 +663,8 @@ func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, 
 
 // proxyProfileMapRollout is the rollout fallback record after a pass's
 // answers: a proxy one of whose Deployments fell back is on it, and one whose
-// every Deployment was confirmed by its replicas comes off (its template drops
+// every Deployment had every running replica read and report the map comes
+// off (allReported; a replica that can't be read proves nothing). Its template drops
 // the map's hash, a roll of its own, after which a binding rolls it no more).
 // A proxy still pending, or not asked, keeps what it had.
 func proxyProfileMapRollout(was map[string]bool, answers []proxyProfileMapHeld) map[string]bool {
@@ -622,7 +681,7 @@ func proxyProfileMapRollout(was map[string]bool, answers []proxyProfileMapHeld) 
 		if a.fallback != "" {
 			fell[name] = true
 		}
-		if !a.confirmation.Confirmed {
+		if !a.confirmation.allReported {
 			confirmed[name] = false
 		}
 	}

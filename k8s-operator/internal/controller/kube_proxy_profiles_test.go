@@ -716,8 +716,8 @@ func TestTheKubeProxyRouteIsOnOffOrKeep(t *testing.T) {
 }
 
 // kube-proxy has rolled out when every replica runs the current template and
-// that template carries the gate. It rolls on every profile change, so a
-// Deployment mid-roll is not rolled out.
+// that template carries the gate. It rolls on a gate change (and on a map
+// change in rollout fallback), so a Deployment mid-roll is not rolled out.
 func TestKubeProxyMidRolloutIsNotRolledOut(t *testing.T) {
 	agent := a2aTestAgent()
 	rolled := func(mutate func(*appsv1.Deployment)) *appsv1.Deployment {

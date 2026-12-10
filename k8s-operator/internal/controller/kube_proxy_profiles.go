@@ -54,8 +54,9 @@ import (
 //     profile identity, or a withheld gate), so kube-proxy admits no worker.
 //   - Keep: anything not settled or transient (an unreadable profile
 //     configuration, no fence yet, a failed write in the profile namespace,
-//     kube-proxy still rolling, which it does on every profile change, or a
-//     pass that never reached kube-proxy). Each object keeps what its live
+//     kube-proxy still rolling (on a change to the gate's settings, or on any
+//     map change in rollout fallback), a replica not yet reporting the map,
+//     or a pass that never reached kube-proxy). Each object keeps what its live
 //     copy has, so a fault neither rolls the warm pools nor closes the path.
 //
 // A routed worker pod gets KUBE_PROXY_URL, the CA copy's mount and the
