@@ -1119,7 +1119,7 @@ API_RELAY_REPLY_CODED_LOG = "api reply coded request_id=%s host=%s rule=%s statu
 API_RELAY_REPLY_CODED_MESSAGE = "the upstream answered with a content coding, which the relay does not ask for"
 API_RELAY_REPLY_CODED_CODE = "UPSTREAM_UNEXPECTED"
 # The MCP relay's refusal for a reply with a body in a content coding, for a
-# caller of REDACTED_OUTPUT_ROLES.
+# caller of REDACTED_MCP_RELAY_ROLES.
 MCP_RELAY_REPLY_CODED = (
     "UPSTREAM_CONTENT_CODING",
     "the upstream answered in a content coding, which the relay does not ask for",
@@ -2907,15 +2907,26 @@ CURATOR_CALLERS_ENV = "CREDENTIAL_PROXY_CURATOR_CALLERS"
 # (#6090). The operator renders it beside CREDENTIAL_PROXY_A2A_CHAT_AUDIENCE,
 # only while Google Chat is armed on the A2A stack.
 A2A_CHAT_CALLERS_ENV = "CREDENTIAL_PROXY_A2A_CHAT_CALLERS"
-# The Teams inbound receiver (#1034): the one component the internet reaches,
-# which hands a verified Bot Framework activity to this broker. Its audience
-# confers a role that reaches one route by one method, POST on
-# TEAMS_INBOUND_ROUTE (the Teams queue intake), and nothing else under
-# /v1/chat/: not the pull, not the receipts, not the outbound API. Bound
-# like the mcp audience: callers unset confers the role on nobody.
+# The Teams inbound receiver (#1034): under https delivery the one component
+# the internet reaches; under socket delivery it opens its connections to
+# Microsoft itself. It hands each Bot Framework activity that passed its
+# checks to this broker. Its audience
+# confers a role that reaches two exact routes by one method, POST on
+# TEAMS_INBOUND_ROUTE (the Teams queue intake) and POST on TEAMS_SOCKET_ROUTE
+# (the socket-mode connect call), and nothing else under /v1/chat/: not the
+# pull, not the receipts, not the outbound API. Bound like the mcp audience:
+# callers unset confers the role on nobody.
 TEAMS_INBOUND_AUDIENCE_ENV = "CREDENTIAL_PROXY_TEAMS_INBOUND_AUDIENCE"
 TEAMS_INBOUND_CALLERS_ENV = "CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS"
 TEAMS_INBOUND_ROUTE = "/v1/chat/teams/events"
+# The socket-mode connect call: the broker asks Microsoft, under the bot's
+# token, for one socket's address and one-socket access token, and hands back
+# that answer alone (TeamsRelay.socket_connect). The receiver opens the socket.
+TEAMS_SOCKET_ROUTE = "/v1/chat/teams/socket"
+# What the teams-inbound role reaches: these exact paths, by this method
+# (_role_permits).
+TEAMS_INBOUND_ROLE_ROUTES = frozenset({TEAMS_INBOUND_ROUTE, TEAMS_SOCKET_ROUTE})
+TEAMS_INBOUND_ROLE_METHOD = "POST"
 # The profile workers' audience (#3889). An AgentProfile's worker pod runs
 # model output and reaches this broker the way a session pod does, over the
 # ClusterIP with a projected token, and gets a role of its own: the exec route,
@@ -3016,12 +3027,13 @@ CALLER_ROLES = (
     CALLER_ROLE_TEAMS_INBOUND,
 )
 
-# The roles whose `/v1/exec` output and MCP relay replies the broker passes
-# through `redact_tool_output` before answering: the callers whose model reads
-# the answer with nothing between it and the broker. The shell is not one: the
-# Hermes runtime behind it redacts tool results on its own side
-# (deploy/docker/patches/credential_redaction.py), and its answers reach the
-# model through that. The scope Job's answers feed scope_policy, not a model.
+# The roles whose `/v1/exec` output the broker passes through
+# `redact_tool_output` before answering: the callers whose model reads the
+# answer with nothing between it and the broker. The shell is not one: its
+# commands run for the gateway's Hermes runtime, whose terminal-output
+# redaction, with the patterns deploy/docker/patches/credential_redaction.py
+# adds, masks them before the model reads them. The scope Job's answers feed
+# scope_policy, not a model.
 REDACTED_OUTPUT_ROLES: frozenset[str] = frozenset({CALLER_ROLE_PROFILE, CALLER_ROLE_SESSION})
 # The version-control verbs whose answers those roles get redacted: the reads
 # whose answer is a forge's text. Left out: `clone`, whose answer is a git
@@ -3048,6 +3060,12 @@ REDACTED_VCS_READ_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_M
 # header is passed on unchanged. A UTF-8 body with nothing to redact passes as
 # it came; a body that is not UTF-8 text is the routes' 502 (`_redacted_report`).
 REDACTED_REPORT_READ_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_A2A_REPORTS}
+# The roles whose MCP relay replies are redacted: REDACTED_OUTPUT_ROLES's
+# two, and the gateway's chat role, the token mcp-remote presents for the
+# gateway's Hermes runtime. Hermes's terminal-output redaction doesn't see an
+# MCP tool's result, so the relay redacts the reply for both roles the route
+# admits.
+REDACTED_MCP_RELAY_ROLES: frozenset[str] = REDACTED_OUTPUT_ROLES | {CALLER_ROLE_CHAT}
 
 # Which executables a role may hand to /v1/exec. A role absent here keeps
 # whatever the route carries (`EXEC_ROUTE_EXECUTABLES`); the profile role keeps
@@ -3799,15 +3817,22 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # No trailing slash: the passthrough is one exact path, and the handler
     # 404s anything else under it, so the prefix admits nothing extra today.
     ("/v1/chat/api", (CALLER_ROLE_CHAT, CALLER_ROLE_A2A_CHAT)),
-    # The Teams queue intake is the one route the inbound receiver reaches,
-    # and by POST alone. It sits before the Teams prefix below so the exact
+    # The Teams queue intake is one of the two routes the inbound receiver
+    # reaches, and by POST alone. It sits before the Teams prefix below so the exact
     # path wins: the install's Teams consumer (TEAMS_ROUTE_ROLES: the chat
     # role, or the a2a-chat role where the A2A gateway serves Teams) plus the
     # receiver.
     # As a prefix the entry below also covers the pull (GET on the same path)
     # and the receipts under it, so _role_permits holds the teams-inbound
-    # role to the exact path and method on top of this table.
+    # role to its exact paths and method on top of this table.
     (TEAMS_INBOUND_ROUTE, TEAMS_ROUTE_ROLES + (CALLER_ROLE_TEAMS_INBOUND,)),
+    # The socket-mode connect call is the receiver's second route, by POST
+    # alone, and the receiver's alone: only the receiver opens sockets, so
+    # the Teams consumer's roles, which the other Teams routes admit, are
+    # refused here. Ahead of the Teams prefix so the exact path wins; as a
+    # prefix it also covers a longer path that starts with it, which
+    # _role_permits refuses the teams-inbound role and this entry every other.
+    (TEAMS_SOCKET_ROUTE, (CALLER_ROLE_TEAMS_INBOUND,)),
     # The Teams relay serves whichever gateway the install arms on it: the
     # Hermes consumer (chat role), or the A2A gateway's teams backend
     # (a2a-chat role) when the operator makes it the consumer
@@ -3910,6 +3935,10 @@ BROKER_FAILURE_KIND_BY_ROUTE: dict[str, str | None] = {
     # label is its own; a relay 5xx there belongs to the caller as under
     # /v1/chat, and a pull failure is recorded at its site.
     TEAMS_INBOUND_ROUTE: None,
+    # The socket-mode connect call has its own label for the same reason. Its
+    # 502 and 503 are Microsoft's answer or Microsoft out of reach, which the
+    # request counter shows under this label.
+    TEAMS_SOCKET_ROUTE: None,
     "/v1/chat": None,
 }
 
@@ -10673,6 +10702,80 @@ TEAMS_UPSTREAM_CODE_MAX_CHARS = 128
 TEAMS_UPSTREAM_MESSAGE_MAX_CHARS = 256
 # What the identity provider's answer is taken to mean when it names no expiry.
 TEAMS_TOKEN_DEFAULT_EXPIRES_IN_SECONDS = 3600
+# Socket mode (TEAMS_SOCKET_ROUTE). Microsoft's connect endpoint, one per geo;
+# the geo is one of Microsoft's three names and the only variable part of the
+# URL. The host is used for this one call and is not a service URL the relay
+# accepts for activities (TEAMS_TRUSTED_SERVICE_HOSTS).
+TEAMS_SOCKET_GEOS = ("amer", "emea", "apac")
+TEAMS_SOCKET_CONNECT_URL_TEMPLATE = "https://{geo}.botapi.skype.com/v3/websockets/connect"
+TEAMS_SOCKET_CONNECT_METHOD = "POST"
+# The same bound as a relayed Bot Framework call.
+TEAMS_SOCKET_CONNECT_TIMEOUT_SECONDS = 30
+TEAMS_SOCKET_GEO_KEY = "geo"
+TEAMS_SOCKET_REPLACES_KEY = "replaces"
+TEAMS_SOCKET_REQUEST_KEYS = frozenset({TEAMS_SOCKET_GEO_KEY, TEAMS_SOCKET_REPLACES_KEY})
+# The connection id of the socket a new one replaces, sent to Microsoft as a
+# header value: a SignalR connection id is URL-safe base64, 22 characters
+# today, so letters, digits, "_" and "-" with room to grow. Matched whole.
+TEAMS_SOCKET_REPLACES_MAX_CHARS = 128
+TEAMS_SOCKET_REPLACES_RE = re.compile(r"[A-Za-z0-9_-]{1,%d}" % TEAMS_SOCKET_REPLACES_MAX_CHARS)
+TEAMS_SOCKET_REPLACES_HEADER = "x-ms-socket-replaces-connection-id"
+# Microsoft's answer and the broker's: these four fields and nothing else.
+TEAMS_SOCKET_URL_KEY = "url"
+TEAMS_SOCKET_ACCESS_TOKEN_KEY = "accessToken"
+TEAMS_SOCKET_EXPIRES_IN_KEY = "expiresIn"
+TEAMS_SOCKET_PROTOCOL_VERSION_KEY = "protocolVersion"
+# How much of the connect answer is read: a URL and one token, with headroom.
+TEAMS_SOCKET_ANSWER_MAX_BYTES = 65536
+# The socket's address is an https URL on Azure SignalR Service: this host or
+# a name under it, no userinfo, and no character outside printable ASCII or a
+# backslash, which URL parsers disagree on.
+TEAMS_SOCKET_URL_SCHEME = "https"
+TEAMS_SOCKET_SIGNALR_HOST = "service.signalr.net"
+TEAMS_SOCKET_URL_REFUSED_CHARS_RE = re.compile(r"[^\x21-\x7e]|\\")
+TEAMS_SOCKET_PROTOCOL_VERSION_MAX_CHARS = 32
+# Microsoft's statuses the route answers as themselves, so the receiver can
+# act on each: a refusal (socket mode off for the bot, the token refused), a
+# rate limit with its Retry-After when that is a whole number of seconds, and
+# a temporary outage. Any other status is a 502.
+TEAMS_SOCKET_REFUSED_STATUSES = frozenset({int(HTTPStatus.UNAUTHORIZED), int(HTTPStatus.FORBIDDEN)})
+TEAMS_SOCKET_RETRY_AFTER_RE = re.compile(r"[0-9]{1,6}")
+# The route's log line names one of these outcomes, and its error bodies one
+# of these messages.
+TEAMS_SOCKET_OUTCOME_CONNECTED = "connected"
+TEAMS_SOCKET_OUTCOME_BAD_REQUEST = "bad_request"
+TEAMS_SOCKET_OUTCOME_REFUSED = "refused"
+TEAMS_SOCKET_OUTCOME_RATE_LIMITED = "rate_limited"
+TEAMS_SOCKET_OUTCOME_UNAVAILABLE = "unavailable"
+TEAMS_SOCKET_OUTCOME_UPSTREAM_FAILED = "upstream_failed"
+TEAMS_SOCKET_OUTCOME_MALFORMED = "malformed_answer"
+TEAMS_SOCKET_OUTCOME_TOKEN_FAILED = "token_failed"
+TEAMS_SOCKET_ERROR_REFUSED = "Teams socket connect refused"
+TEAMS_SOCKET_ERROR_RATE_LIMITED = "Teams socket connect rate limited"
+TEAMS_SOCKET_ERROR_UNAVAILABLE = "Teams socket connect unavailable"
+TEAMS_SOCKET_ERROR_UPSTREAM_FAILED = "Teams socket connect failed"
+TEAMS_SOCKET_ERROR_MALFORMED = "Teams socket connect answer is malformed"
+TEAMS_SOCKET_ERROR_TOKEN_FAILED = "Teams bot token request failed"
+# What a 400 says of a ``replaces`` that is null or not a connection id.
+TEAMS_SOCKET_ERROR_REPLACES = "Teams socket replaces must be a connection id"
+# The route's error body: the plain message, and under "teams" Microsoft's
+# status and, on a refusal, its message, as the outbound API route shapes them.
+TEAMS_SOCKET_BODY_ERROR_KEY = "error"
+TEAMS_SOCKET_BODY_TEAMS_KEY = "teams"
+TEAMS_SOCKET_BODY_STATUS_KEY = "status"
+TEAMS_SOCKET_BODY_MESSAGE_KEY = "message"
+# Where Microsoft's error body may carry its message, and the field a
+# TeamsUpstreamError carries the identity provider's status under.
+TEAMS_SOCKET_UPSTREAM_ERROR_KEY = "error"
+TEAMS_SOCKET_UPSTREAM_MESSAGE_KEY = "message"
+TEAMS_UPSTREAM_STATUS_FIELD = "status"
+# The connect request's headers: the bot's token, and no body.
+TEAMS_SOCKET_BEARER_HEADER = "Authorization"
+TEAMS_SOCKET_BEARER_TEMPLATE = "Bearer {token}"
+TEAMS_SOCKET_LENGTH_HEADER = "Content-Length"
+TEAMS_SOCKET_EMPTY_LENGTH = "0"
+# What a log line reads for a geo the request did not validly name.
+TEAMS_SOCKET_GEO_UNKNOWN = "-"
 # Case-insensitive, and percent-escapes and backslashes are refused in a
 # segment, because the Bot Connector routes case-insensitively on the decoded
 # path: `/activities/History` or `/activities/%68istory` would otherwise reach
@@ -10881,6 +10984,203 @@ class _TeamsNoRedirectHandler(urllib.request.HTTPRedirectHandler):
 # Built once at import so refusing redirects does not depend on what
 # ``urllib.request.urlopen`` is bound to; a test stands in for ``.open``.
 _TEAMS_OPENER = urllib.request.build_opener(_TeamsNoRedirectHandler())
+
+
+class TeamsSocketConnectError(RuntimeError):
+    """The socket-mode connect call produced no usable answer.
+
+    ``status`` is what the route answers, ``outcome`` what its log line reads
+    and ``error`` its plain message. ``upstream_status`` is Microsoft's status
+    when Microsoft answered. ``message`` is Microsoft's own error text on a
+    refusal, already redacted and bounded, or empty. ``retry_after`` is the
+    Retry-After of a rate limit as whole seconds, or None. Nothing here holds
+    a token, a socket URL or an upstream body.
+    """
+
+    def __init__(
+        self,
+        status: HTTPStatus,
+        outcome: str,
+        error: str,
+        *,
+        upstream_status: int | None = None,
+        message: str = "",
+        retry_after: str | None = None,
+    ) -> None:
+        super().__init__(error)
+        self.status = status
+        self.outcome = outcome
+        self.error = error
+        self.upstream_status = upstream_status
+        self.message = message
+        self.retry_after = retry_after
+
+
+def _validate_teams_socket_fields(geo: Any, replaces: Any) -> None:
+    """Refuse a geo outside Microsoft's three names, and a ``replaces`` that is
+    not a connection id's characters within the bound. The messages carry no
+    caller text."""
+    if not isinstance(geo, str) or geo not in TEAMS_SOCKET_GEOS:
+        raise ValueError("Teams socket geo must be one of: " + ", ".join(TEAMS_SOCKET_GEOS))
+    if replaces is not None and (
+        not isinstance(replaces, str) or not TEAMS_SOCKET_REPLACES_RE.fullmatch(replaces)
+    ):
+        raise ValueError(TEAMS_SOCKET_ERROR_REPLACES)
+
+
+def teams_socket_request(payload: Any) -> tuple[str, str | None]:
+    """The geo and the replaced connection id a socket-connect request names.
+
+    The body is an object with ``geo`` and, optionally, ``replaces``; any
+    other key is refused, as is a ``replaces`` given as null.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("request body must be an object")
+    if not set(payload) <= TEAMS_SOCKET_REQUEST_KEYS:
+        raise ValueError("Teams socket request takes geo and replaces only")
+    geo = payload.get(TEAMS_SOCKET_GEO_KEY)
+    if TEAMS_SOCKET_REPLACES_KEY in payload and payload[TEAMS_SOCKET_REPLACES_KEY] is None:
+        raise ValueError(TEAMS_SOCKET_ERROR_REPLACES)
+    replaces = payload.get(TEAMS_SOCKET_REPLACES_KEY)
+    _validate_teams_socket_fields(geo, replaces)
+    return geo, replaces
+
+
+def is_teams_socket_url(url: Any) -> bool:
+    """Whether ``url`` is an https URL on Azure SignalR Service with no userinfo.
+
+    The host is TEAMS_SOCKET_SIGNALR_HOST or a name under it, compared on the
+    whole label, so ``xservice.signalr.net`` and
+    ``service.signalr.net.example.com`` are refused.
+    """
+    if not isinstance(url, str) or not url or TEAMS_SOCKET_URL_REFUSED_CHARS_RE.search(url):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        # Reading the port raises on one that is not a number.
+        parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme != TEAMS_SOCKET_URL_SCHEME or parsed.username is not None or parsed.password is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host == TEAMS_SOCKET_SIGNALR_HOST or host.endswith("." + TEAMS_SOCKET_SIGNALR_HOST)
+
+
+def _teams_socket_answer(raw: bytes) -> dict[str, Any]:
+    """Microsoft's connect answer, checked and cut down to its four fields.
+
+    A JSON object whose ``url`` passes ``is_teams_socket_url``, whose
+    ``accessToken`` is a non-empty string and whose ``expiresIn`` is a positive
+    finite number. ``protocolVersion`` passes through when it is an integer or
+    a short string and reads null when Microsoft sent none. Anything else is a
+    malformed answer, which the route answers 502 without echoing any of it.
+    """
+    malformed = TeamsSocketConnectError(
+        HTTPStatus.BAD_GATEWAY, TEAMS_SOCKET_OUTCOME_MALFORMED, TEAMS_SOCKET_ERROR_MALFORMED
+    )
+    if len(raw) > TEAMS_SOCKET_ANSWER_MAX_BYTES:
+        raise malformed
+    try:
+        answer = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        raise malformed from None
+    if not isinstance(answer, dict):
+        raise malformed
+    url = answer.get(TEAMS_SOCKET_URL_KEY)
+    access_token = answer.get(TEAMS_SOCKET_ACCESS_TOKEN_KEY)
+    expires_in = answer.get(TEAMS_SOCKET_EXPIRES_IN_KEY)
+    version = answer.get(TEAMS_SOCKET_PROTOCOL_VERSION_KEY)
+    if not is_teams_socket_url(url):
+        raise malformed
+    if not isinstance(access_token, str) or not access_token:
+        raise malformed
+    # bool is an int in Python; NaN and Infinity parse as floats.
+    if (
+        isinstance(expires_in, bool)
+        or not isinstance(expires_in, (int, float))
+        or not math.isfinite(expires_in)
+        or expires_in <= 0
+    ):
+        raise malformed
+    if version is not None and (
+        isinstance(version, bool)
+        or not isinstance(version, (int, str))
+        or (isinstance(version, str) and len(version) > TEAMS_SOCKET_PROTOCOL_VERSION_MAX_CHARS)
+    ):
+        raise malformed
+    return {
+        TEAMS_SOCKET_URL_KEY: url,
+        TEAMS_SOCKET_ACCESS_TOKEN_KEY: access_token,
+        TEAMS_SOCKET_EXPIRES_IN_KEY: expires_in,
+        TEAMS_SOCKET_PROTOCOL_VERSION_KEY: version,
+    }
+
+
+def _teams_socket_refusal_message(exc: urllib.error.HTTPError) -> str:
+    """Microsoft's own words for a refused connect call, or empty.
+
+    Read from a bounded error body when it is a plain string: ``error.message``
+    (the Bot Framework shape), a top-level ``message``, ``error`` as a string,
+    or a body that is one JSON string. Redacted before it is cut, so a cut
+    cannot leave part of a credential's shape behind, then stripped of control
+    characters and bounded.
+    """
+    try:
+        raw = exc.read(TEAMS_UPSTREAM_BODY_MAX_BYTES)
+        body = json.loads(raw.decode("utf-8", errors="replace")) if raw else None
+    except Exception:
+        return ""
+    candidates: list[Any] = []
+    if isinstance(body, dict):
+        err = body.get(TEAMS_SOCKET_UPSTREAM_ERROR_KEY)
+        if isinstance(err, dict):
+            candidates.append(err.get(TEAMS_SOCKET_UPSTREAM_MESSAGE_KEY))
+        candidates.append(body.get(TEAMS_SOCKET_UPSTREAM_MESSAGE_KEY))
+        candidates.append(err)
+    else:
+        candidates.append(body)
+    for text in candidates:
+        if isinstance(text, str) and text.strip():
+            return _sanitize_for_logging(
+                redact_credentials(text.strip()), max_length=TEAMS_UPSTREAM_MESSAGE_MAX_CHARS
+            )
+    return ""
+
+
+def _teams_socket_http_failure(exc: urllib.error.HTTPError) -> TeamsSocketConnectError:
+    """Microsoft's error status on the connect call as the answer the route gives."""
+    status = exc.code
+    if status in TEAMS_SOCKET_REFUSED_STATUSES:
+        return TeamsSocketConnectError(
+            HTTPStatus(status),
+            TEAMS_SOCKET_OUTCOME_REFUSED,
+            TEAMS_SOCKET_ERROR_REFUSED,
+            upstream_status=status,
+            message=_teams_socket_refusal_message(exc),
+        )
+    if status == HTTPStatus.TOO_MANY_REQUESTS:
+        retry_after = str((exc.headers.get(RETRY_AFTER_HEADER) if exc.headers else None) or "").strip()
+        return TeamsSocketConnectError(
+            HTTPStatus.TOO_MANY_REQUESTS,
+            TEAMS_SOCKET_OUTCOME_RATE_LIMITED,
+            TEAMS_SOCKET_ERROR_RATE_LIMITED,
+            upstream_status=status,
+            retry_after=retry_after if TEAMS_SOCKET_RETRY_AFTER_RE.fullmatch(retry_after) else None,
+        )
+    if status == HTTPStatus.SERVICE_UNAVAILABLE:
+        return TeamsSocketConnectError(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            TEAMS_SOCKET_OUTCOME_UNAVAILABLE,
+            TEAMS_SOCKET_ERROR_UNAVAILABLE,
+            upstream_status=status,
+        )
+    return TeamsSocketConnectError(
+        HTTPStatus.BAD_GATEWAY,
+        TEAMS_SOCKET_OUTCOME_UPSTREAM_FAILED,
+        TEAMS_SOCKET_ERROR_UPSTREAM_FAILED,
+        upstream_status=status,
+    )
 
 
 class TeamsRelay:
@@ -11213,6 +11513,65 @@ class TeamsRelay:
                 except Exception:
                     pass
             return {"status": "ok", "statusCode": resp.status}
+
+    def socket_connect(self, geo: str, replaces: str | None = None) -> dict[str, Any]:
+        """Ask Microsoft for one socket in ``geo`` and answer its four fields.
+
+        The one socket-mode call that needs the bot's token: POST to the geo's
+        connect endpoint with the cached Bot Framework token and no body,
+        naming the connection the new socket replaces when there is one. The
+        URL is the template and a geo from TEAMS_SOCKET_GEOS, never caller
+        text, and redirects are refused. The answer is checked and cut
+        (``_teams_socket_answer``); every failure is a
+        ``TeamsSocketConnectError`` that says what the route answers. A bad
+        ``geo`` or ``replaces`` is a ``ValueError``.
+        """
+        _validate_teams_socket_fields(geo, replaces)
+        try:
+            token = self._get_access_token()
+        except OSError as exc:
+            # The identity provider out of reach: temporary, like the connect
+            # endpoint out of reach below.
+            raise TeamsSocketConnectError(
+                HTTPStatus.SERVICE_UNAVAILABLE, TEAMS_SOCKET_OUTCOME_UNAVAILABLE, TEAMS_SOCKET_ERROR_UNAVAILABLE
+            ) from exc
+        except Exception as exc:
+            upstream_status = (getattr(exc, "fields", None) or {}).get(TEAMS_UPSTREAM_STATUS_FIELD)
+            raise TeamsSocketConnectError(
+                HTTPStatus.BAD_GATEWAY,
+                TEAMS_SOCKET_OUTCOME_TOKEN_FAILED,
+                TEAMS_SOCKET_ERROR_TOKEN_FAILED,
+                upstream_status=upstream_status if isinstance(upstream_status, int) else None,
+            ) from exc
+        headers = {
+            TEAMS_SOCKET_BEARER_HEADER: TEAMS_SOCKET_BEARER_TEMPLATE.format(token=token),
+            TEAMS_SOCKET_LENGTH_HEADER: TEAMS_SOCKET_EMPTY_LENGTH,
+        }
+        if replaces is not None:
+            headers[TEAMS_SOCKET_REPLACES_HEADER] = replaces
+        req = urllib.request.Request(
+            TEAMS_SOCKET_CONNECT_URL_TEMPLATE.format(geo=geo),
+            headers=headers,
+            method=TEAMS_SOCKET_CONNECT_METHOD,
+        )
+        try:
+            with _TEAMS_OPENER.open(req, timeout=TEAMS_SOCKET_CONNECT_TIMEOUT_SECONDS) as resp:
+                # One byte past the bound, so an answer over it is told from one at it.
+                raw = resp.read(TEAMS_SOCKET_ANSWER_MAX_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            raise _teams_socket_http_failure(exc) from None
+        except TeamsUpstreamError:
+            # A redirect, refused by the opener.
+            raise TeamsSocketConnectError(
+                HTTPStatus.BAD_GATEWAY, TEAMS_SOCKET_OUTCOME_UPSTREAM_FAILED, TEAMS_SOCKET_ERROR_UPSTREAM_FAILED
+            ) from None
+        except (OSError, http.client.HTTPException):
+            # No answer: a name that did not resolve, a refused or reset
+            # connection, a timeout, a response cut short.
+            raise TeamsSocketConnectError(
+                HTTPStatus.SERVICE_UNAVAILABLE, TEAMS_SOCKET_OUTCOME_UNAVAILABLE, TEAMS_SOCKET_ERROR_UNAVAILABLE
+            ) from None
+        return _teams_socket_answer(raw)
 
 
 @dataclass(frozen=True)
@@ -19528,12 +19887,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         audience.
         """
         if principal.role == CALLER_ROLE_TEAMS_INBOUND and (
-            self.command != "POST" or self.path != TEAMS_INBOUND_ROUTE
+            self.command != TEAMS_INBOUND_ROLE_METHOD or self.path not in TEAMS_INBOUND_ROLE_ROUTES
         ):
-            # The receiver reaches one route by one method; ROUTE_ROLES
-            # cannot say "POST alone", so this does.
+            # The receiver reaches two exact routes by one method, the intake
+            # and the socket-mode connect call; ROUTE_ROLES cannot say "POST
+            # alone" or "this path and nothing under it", so this does.
             LOGGER.warning(
-                "refused the Teams inbound receiver a route that is not its intake method=%s path=%s",
+                "refused the Teams inbound receiver a route that is not its intake or its socket connect method=%s path=%s",
                 self.command,
                 _sanitize_for_logging(self.path),
             )
@@ -21848,7 +22208,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             upstream.body
             and upstream.content_coding
             and principal is not None
-            and principal.role in REDACTED_OUTPUT_ROLES
+            and principal.role in REDACTED_MCP_RELAY_ROLES
         ):
             # The relay asks the upstream for no content coding and decodes
             # none. For the callers whose model reads the reply, a reply with
@@ -21891,11 +22251,13 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 refused = ("UPSTREAM_UNREADABLE", "the install's scope file can't be read, so the listing isn't relayed")
         redacted = 0
         if refused is None:
-            # A profile caller's reply loses its credential shapes here
-            # (REDACTED_OUTPUT_ROLES); the log carries the count alone. A reply
-            # that the function cannot process is refused, not relayed.
+            # A chat or profile caller's reply loses its credential shapes
+            # here (REDACTED_MCP_RELAY_ROLES); the log carries the count alone.
+            # A reply that the function cannot process is refused, not relayed.
             try:
-                reply_body, redacted = redact_reply_body(reply_body, principal.role if principal else None)
+                reply_body, redacted = redact_reply_body(
+                    reply_body, principal.role if principal else None, REDACTED_MCP_RELAY_ROLES
+                )
             except Exception as exc:  # noqa: BLE001 - every failure is the one answer
                 # The type alone: the message can carry text of the reply.
                 LOGGER.warning(MCP_RELAY_REPLY_UNREADABLE_LOG, request_id, type(exc).__name__)
@@ -23619,6 +23981,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Teams relay disabled"}
             )
             return
+        if self.path == TEAMS_SOCKET_ROUTE:
+            self._handle_teams_socket()
+            return
         try:
             payload = self._read_json_body()
             if self.path == "/v1/chat/teams/events":
@@ -23674,6 +24039,67 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     for key, value in exc.fields.items()
                 }
             self._json(HTTPStatus.BAD_GATEWAY, answer)
+
+    def _handle_teams_socket(self) -> None:
+        """Serve TEAMS_SOCKET_ROUTE: one socket-mode connect call for the receiver.
+
+        Answers 200 with ``url``, ``accessToken``, ``expiresIn`` and
+        ``protocolVersion`` and nothing else. A request that names no valid
+        geo, a bad ``replaces`` or any other key is a 400. Microsoft's 401 and
+        403 come back as themselves with Microsoft's message under ``teams``,
+        its 429 as a 429 with the Retry-After, its 503 or no answer at all as
+        a 503, and anything else, a malformed answer included, as a 502. One
+        log line per call names the geo and the outcome; the access token, the
+        bot's token and the socket URL are never logged, and no error body
+        carries any of Microsoft's answer but its status and refusal message.
+        """
+        geo = TEAMS_SOCKET_GEO_UNKNOWN
+        try:
+            geo, replaces = teams_socket_request(self._read_json_body())
+        except (TypeError, ValueError) as exc:
+            LOGGER.warning("Teams socket connect geo=%s outcome=%s", geo, TEAMS_SOCKET_OUTCOME_BAD_REQUEST)
+            self._json(HTTPStatus.BAD_REQUEST, {TEAMS_SOCKET_BODY_ERROR_KEY: str(exc)})
+            return
+        replacing = replaces is not None
+        try:
+            answer = self.teams_relay.socket_connect(geo, replaces)
+        except TeamsSocketConnectError as exc:
+            LOGGER.warning(
+                "Teams socket connect geo=%s outcome=%s replacing=%s upstream_status=%s message=%s",
+                geo,
+                exc.outcome,
+                replacing,
+                exc.upstream_status,
+                exc.message,
+            )
+            body: dict[str, Any] = {TEAMS_SOCKET_BODY_ERROR_KEY: exc.error}
+            if exc.upstream_status is not None:
+                teams: dict[str, Any] = {TEAMS_SOCKET_BODY_STATUS_KEY: exc.upstream_status}
+                if exc.message:
+                    teams[TEAMS_SOCKET_BODY_MESSAGE_KEY] = exc.message
+                body[TEAMS_SOCKET_BODY_TEAMS_KEY] = teams
+            headers = {RETRY_AFTER_HEADER: exc.retry_after} if exc.retry_after is not None else None
+            self._json(exc.status, body, headers=headers)
+            return
+        except Exception as exc:
+            # Only the type: the text of an unexpected error is not known to
+            # be free of the token or the URL.
+            LOGGER.warning(
+                "Teams socket connect geo=%s outcome=%s replacing=%s type=%s",
+                geo,
+                TEAMS_SOCKET_OUTCOME_UPSTREAM_FAILED,
+                replacing,
+                type(exc).__name__,
+            )
+            self._json(HTTPStatus.BAD_GATEWAY, {TEAMS_SOCKET_BODY_ERROR_KEY: TEAMS_SOCKET_ERROR_UPSTREAM_FAILED})
+            return
+        LOGGER.info(
+            "Teams socket connect geo=%s outcome=%s replacing=%s",
+            geo,
+            TEAMS_SOCKET_OUTCOME_CONNECTED,
+            replacing,
+        )
+        self._json(HTTPStatus.OK, answer)
 
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
         # send_response calls this for every response this listener writes --

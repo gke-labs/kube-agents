@@ -6562,7 +6562,7 @@ metadata:
     app.kubernetes.io/name: platform-agent
     app.kubernetes.io/part-of: a2a-next
     kubeagents.x-k8s.io/a2a-component: provision
-  name: platformagent-a2a-provision-943830db
+  name: platformagent-a2a-provision-99b277cc
   namespace: kubeagents-system
   ownerReferences:
     - apiVersion: kubeagents.x-k8s.io/v1alpha1
@@ -6697,7 +6697,7 @@ spec:
               fetchOriginAtSeq and docs/designs/spec-nats-deployment.md.\n$NATS stream
               info TASKS >/dev/null 2>&1 || $NATS stream add TASKS --allow-direct \\\n
               \ --subjects='a2a.tasks.>' --storage=file --retention=limits \\\n  --max-age=72h
-              --max-bytes=8589934592 --discard=old --replicas=\"${STREAM_REPLICAS}\" \\\n
+              --max-bytes=8388608K --discard=old --replicas=\"${STREAM_REPLICAS}\" \\\n
               \ --max-msgs-per-subject=4096 \\\n  --max-consumers=110 --defaults\n\n#
               The TASKS durables whose name and filter are fixed (#4173): the gateway's\n#
               event relay and the bridge's intake. Made here, so their readers bind to
@@ -6976,7 +6976,7 @@ spec:
               above this render's 8589934592. It holds ${cap_held} bytes, half the\" >&2\n
               \   echo \"  new cap or more, and a lower that close to what it holds could
               evict. Once it holds less:\" >&2\n  fi\n  echo \"    nats stream edit TASKS
-              --max-bytes=8589934592\" >&2\n  report_findings=\"${report_findings}${report_findings:+,}\\\"tasks_max_bytes\\\":{\\\"live\\\":${cap_live},\\\"held\\\":${cap_held},\\\"want\\\":8589934592,\\\"safe\\\":${cap_safe}}\"\nfi\ncap_check
+              --max-bytes=8388608K\" >&2\n  report_findings=\"${report_findings}${report_findings:+,}\\\"tasks_max_bytes\\\":{\\\"live\\\":${cap_live},\\\"held\\\":${cap_held},\\\"want\\\":8589934592,\\\"safe\\\":${cap_safe}}\"\nfi\ncap_check
               TOPICS-JOURNAL 1073741824\nif [ \"${cap_over}\" = \"1\" ]; then\n  cap_safe=0\n
               \ if [ \"${cap_held}\" -lt $((1073741824 / 2)) ]; then\n    cap_safe=1\n
               \   echo \"NOTE: TOPICS-JOURNAL carries max_bytes=${cap_live}, above this
@@ -7096,7 +7096,7 @@ spec:
               value: system:serviceaccount:kubeagents-system:platformagent-a2a-provision
             - name: STREAM_REPLICAS
               value: "3"
-          image: natsio/nats-box:0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375
+          image: natsio/nats-box:0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f
           name: provision
           resources:
             limits:

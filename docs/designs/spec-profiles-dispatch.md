@@ -53,7 +53,8 @@ The persona is built into the profile's `persona.image` and mounted read-only at
 
 ```
 persona.yaml            apiVersion, name, description, model hint,
-                        declared task parameters, tool allowlist, harness hints
+                        declared task parameters, tool allowlist, harness hints,
+                        an optional answer contract (answer.opensWith)
 instructions.md         the profile's instructions; plain markdown, AGENTS.md-compatible
 skills/<name>/SKILL.md  one directory per skill, Agent Skills format
                         (frontmatter name + description, body, optional scripts/)
@@ -475,13 +476,18 @@ leave open:
   or holds another key type stops the dispatcher at startup. The dispatcher logs a
   credential's `jti`, never the token.
 - **Script-run tasks.** A script must run in Job mode: admission refuses `script-not-allowed` where the
-  profile has no Job template at an unattended tier. The dispatcher resolves the script from the config
+  profile has no Job template at an unattended tier. A script child (#8282) is the one exception: a
+  child submission whose authority block names a `childScript` runs that script at `read`, on its own
+  Job, which needs per-tier Job templates. Admission refuses it beside a trigger, at another tier,
+  without a cluster or without a Job runner, and copies it into the credential-proxy credential only
+  when the verifier's answer says it compared it with the grant's. The dispatcher resolves the script from the config
   snapshot it admitted the task on, and the confirm carries `script` (`{name, path, timeoutSeconds}`).
   Only the dispatcher may publish on a dispatch subject (`TestOnlyTheDispatcherPublishesAConfirm`). The
   one-shot worker runs the script in place of the harness when all of these hold:
   - its task credential verifies against `A2A_TASK_SIGNING_PUBLIC_KEYS`, which the operator renders into
     each Job template from the key the callout and the proxy use;
-  - the credential names this task and pod, and a trigger whose `script` is the confirm's;
+  - the credential names this task and pod, and the confirm's script: its trigger's `script`, or with
+    no trigger its `child_script`;
   - the path resolves to a regular file under the script root, owned by root, writable by no group
     or other, and neither setuid nor setgid, in directories that are the same on both the named path
     and the resolved one, and the worker isn't its owner. The file itself may be one symlink within
@@ -659,9 +665,10 @@ leave open:
   `tier-not-allowed`, `tier-withdrawn` (queued at a tier its profile now drains, #3659),
   `no-worker` (an unattended task with no runner, under Job mode below),
   `change-needs-job` (a confirmed change whose tier has no Job runner), `verifier-refused`, `parameters-invalid`,
-  `queue-timeout`, `script-not-allowed` (the trigger names a script its profile's `spec.scripts` doesn't list, or one
-  where the profile has no Job mode at an unattended tier, #5622), `scripts-only` (the submission names no script
-  and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
+  `queue-timeout`, `script-not-allowed` (the trigger or the child script names a script its profile's `spec.scripts`
+  doesn't list, or one where the profile has no Job mode for it: an unattended tier for a trigger's,
+  #5622, or the `read` tier on a cluster target for a child script's, #8282), `scripts-only` (the submission names no
+  script, neither a trigger's nor a child script, and its profile sets `spec.scriptsOnly`, #5622; the gateway refuses the same from the card first), and for a child of an AgentProfile task
   `parent-unchecked`, `parent-cycle` and `outside-parent-scope` (the dispatcher's re-check of the
   gateway's chain and scope rules, from the parent's chain and scope in the child's `via`) at
   admission, and `lease-expired`

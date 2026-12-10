@@ -306,7 +306,7 @@ jobs:
         if: steps.filter.outputs.a2a == 'true'
         run: |
           attempts=4; delay=5; attempt=1
-          until go install github.com/nats-io/natscli/nats@v0.4.0; do
+          until go install github.com/nats-io/natscli/nats@v0.5.1; do
             if [ "$attempt" -ge "$attempts" ]; then
               echo "::error::go install of the nats CLI failed after $attempts attempts"
               exit 1

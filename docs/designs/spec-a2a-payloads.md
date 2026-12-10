@@ -282,9 +282,12 @@ them out, so the verifier's comparison holds. Unarmed, the block has no `runClai
 `authority.childScript` (#8282) names the one profile script a script child's `read` grant runs: a
 string, the name of an entry in the child profile's `spec.scripts`. It is read as strictly as
 `trigger` (`capability.ChildScriptFromAuthority`): a key twice, a case-folded match, a null or an
-empty or malformed name is refused, never read as none. The dispatcher's admission doesn't call
-that reader yet. It is a claim: the verifier permits `profile.run` only when the request's
-`childScript` equals the grant's, both ways, so while no dispatcher sends one, a grant binding a
+empty or malformed name is refused, never read as none. The dispatcher's admission reads it, and
+admits a script child only at the `read` tier, on a child submission with a cluster target, in Job
+mode, and never beside a trigger. It puts the script on the credential-proxy credential only when
+the verifier's answer says it compared it (`childScriptChecked`), and refuses the child otherwise. A
+`read` script run without the claim stays refused. It is a claim: the verifier permits `profile.run` only when the request's
+`childScript` equals the grant's, both ways, so while nothing writes the claim, a grant binding a
 child script is refused. The credential-proxy credential's readers accept it as `child_script`, at
 the `read` tier only and never beside a trigger or `interactive`. Nothing writes the
 block key, the grant field or the claim yet; a delegation's child, a fresh root, never inherits

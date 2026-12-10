@@ -203,6 +203,12 @@ func (r *PlatformAgentReconciler) busReshapeRefusal(ctx context.Context, agent *
 // refuses the narrow TASKS, so the condition would never come back and no
 // reshape could start (#6598). A Job failed any other way (its backoff
 // spent: the bus down, a stream missing) is not this, and refuses as before.
+//
+// "This render's name" is the one reconcileA2A creates: the relay's third
+// filter is in the script once a2aProfileSupervisorFormAndHold says so, and
+// the script is in the digested name. buildA2AProvisionJob is the five-token
+// form only, so it misses the current Job on such an install, and the
+// deadlock above comes back there (#8956).
 func (r *PlatformAgentReconciler) busProvisionRefusedOnlyForWidth(ctx context.Context, agent *agentv1alpha1.PlatformAgent) bool {
 	var jobs batchv1.JobList
 	if err := r.a2aReader().List(ctx, &jobs, client.InNamespace(agent.Namespace), client.MatchingLabels{
@@ -211,7 +217,11 @@ func (r *PlatformAgentReconciler) busProvisionRefusedOnlyForWidth(ctx context.Co
 	}); err != nil {
 		return false
 	}
-	current := buildA2AProvisionJob(agent).Name
+	thirdFilter, _, err := r.a2aProfileSupervisorFormFor(ctx, agent)
+	if err != nil {
+		return false
+	}
+	current := a2aProvisionJobForm(agent, thirdFilter).Name
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
 		if job.Name != current || !metav1.IsControlledBy(job, agent) || job.DeletionTimestamp != nil {

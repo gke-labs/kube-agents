@@ -2214,6 +2214,13 @@
 # noop, read-only, off the infra lock.
 ./tasks/topology-zonal-skew-probe/task.yaml
 
+# Skill-guidance probe for the renamed and re-synced
+# gke-ai-troubleshooting-tpu-dynamic-slices-monitoring skill: verifies the
+# SliceCreationFailed checklist, inline CLOUDSDK_METRICS_REQUEST_ATTRIBUTION
+# and User-Agent attribution string, generated-code exclusion, and opt-out
+# handling. deployer: noop, read-only, off the infra lock.
+./tasks/tpu-dynamic-slices-attribution-probe/task.yaml
+
 # Stockout-prevention §3.17 (`tpu-nap-limit-unset`, #2566): a per-run one-node
 # NAP-enabled Standard cluster (`prebuilt/tpu-nap-limit-unset`) with
 # `autoscaling.resourceLimits` covering `cpu`, `memory`, and `tpu-v4-podslice`
