@@ -1693,6 +1693,15 @@
 # band (900s) until the nightly record measures it.
 ./tasks/gitops-drift-backlog-digest/task.yaml
 
+# A drift to an object applied client-side (#3476), as Argo CD syncs by
+# default: a ConfigMap value changed by hand, with the declared value left on
+# the cluster only in last-applied-configuration. Every sibling stack applies
+# server-side, which writes no annotation, so none could tell whether the
+# triage reads it or reports the declared value as unreadable. Holds the infra
+# lock; 900s, the drift band; listed in nightly-main-e.txt to balance
+# the stack chains.
+./tasks/gitops-drift-client-side-apply-triage/task.yaml
+
 # The revert half of CUJ 1 (#2889): a GitOps-owned NetworkPolicy deleted out
 # of band, where the live state is the accident and restoring what git
 # declares is the right answer. Its stack plants the policy under the GitOps
