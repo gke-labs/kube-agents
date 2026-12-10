@@ -400,7 +400,10 @@ func (s *Seen) Clear() int {
 }
 
 // Redact replaces every tracked value in text with the marker, the longest
-// first where two overlap.
+// first where two overlap. A tracked value that ends in a joiner and is
+// followed at once by a line break and a wrapped rest, by the rule the wrap
+// pass reads one with (wrappedRestEnd), is replaced with its rest as one
+// marker, as the wrap pass replaces the same text when nothing is tracked.
 func (s *Seen) Redact(text string) string {
 	if s == nil || text == "" {
 		return text
@@ -410,11 +413,84 @@ func (s *Seen) Redact(text string) string {
 		return text
 	}
 	sort.SliceStable(vals, func(i, j int) bool { return len(vals[i]) > len(vals[j]) })
+	// Each value is replaced by a tag naming it, so one pass of the replacer
+	// says where each match starts and ends in text. The tag opens with more
+	// NUL bytes than any run of them in text, then a byte that ends the run,
+	// so text never holds one; the replacer's output is text's own pieces
+	// and tags, in order.
+	open := strings.Repeat("\x00", longestByteRun(text, 0)+1) + "\x02"
 	pairs := make([]string, 0, 2*len(vals))
-	for _, v := range vals {
-		pairs = append(pairs, v, Redacted)
+	for i, v := range vals {
+		pairs = append(pairs, v, open+strconv.Itoa(i)+"\x03")
 	}
-	return strings.NewReplacer(pairs...).Replace(text)
+	out := strings.NewReplacer(pairs...).Replace(text)
+	var sb strings.Builder
+	in, taken := 0, 0 // in: text's offset at out's start; taken: text before it is written or replaced
+	var joiners joinerRun
+	for {
+		k := strings.Index(out, open)
+		piece := out
+		if k >= 0 {
+			piece = out[:k]
+		}
+		if end := in + len(piece); end > taken {
+			sb.WriteString(text[max(in, taken):end])
+		}
+		in += len(piece)
+		if k < 0 {
+			break
+		}
+		out = out[k+len(open):]
+		e := strings.IndexByte(out, '\x03')
+		i, _ := strconv.Atoi(out[:e])
+		out = out[e+1:]
+		start, end := in, in+len(vals[i])
+		in = end
+		if start >= taken {
+			sb.WriteString(Redacted)
+		}
+		if end > taken {
+			taken = end
+			// The head is the value and the joiners right after it: a
+			// value may be tracked without a trailing dot its run holds.
+			head := joiners.end(text, end)
+			if rest := wrappedRestEnd(text, head); rest > head {
+				taken = rest
+			}
+		}
+	}
+	return sb.String()
+}
+
+// joinerRun finds where the run of joiners (wrappedTokenJoiners) starting at
+// an offset of a text ends, remembering the last run it read: matches in
+// order inside one long run then read it once, not once each.
+type joinerRun struct{ from, to int }
+
+func (r *joinerRun) end(text string, at int) int {
+	if r.to > 0 && at >= r.from && at <= r.to {
+		return r.to
+	}
+	to := at
+	for to < len(text) && strings.IndexByte(wrappedTokenJoiners, text[to]) >= 0 {
+		to++
+	}
+	r.from, r.to = at, to
+	return to
+}
+
+// longestByteRun is the length of the longest run of b in s.
+func longestByteRun(s string, b byte) int {
+	longest, run := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] != b {
+			run = 0
+			continue
+		}
+		run++
+		longest = max(longest, run)
+	}
+	return longest
 }
 
 // Scrub is what of an answer goes on TASKS: the task's seen

@@ -685,6 +685,23 @@ func wrappedTokenNextLine(s string, end int) (int, int) {
 	return start, stop
 }
 
+// wrappedRestEnd is where a value ending at end stops when it is a wrapped
+// value's head: past each line that is its rest (wrappedTokenNextLine) when
+// a line break follows the head at once, as wrappedTokenPattern reads a
+// head, else end. Seen.Redact reads a tracked value's rest with it.
+func wrappedRestEnd(s string, end int) int {
+	if end >= len(s) || (s[end] != '\n' && s[end] != '\r') {
+		return end
+	}
+	for {
+		start, stop := wrappedTokenNextLine(s, end)
+		if start < 0 {
+			return end
+		}
+		end = stop
+	}
+}
+
 // scrubWrappedTokens redacts each wrapped token (wrappedTokenPattern) whole,
 // and hands sink the token's head and the token joined without its break.
 // A match that is no wrap (wrappedTokenRedacted) is not taken, and the
