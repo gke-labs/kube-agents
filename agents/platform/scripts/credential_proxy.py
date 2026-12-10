@@ -979,6 +979,13 @@ API_RELAY_STRIPPED_QUERY_KEYS = frozenset({"key", "access_token", "oauth_token",
 # separator or a key in another letter case; the strip holds in each case.
 API_RELAY_QUERY_PAIR_SEPARATOR = "&"
 API_RELAY_QUERY_PIECE_SEPARATOR = ";"
+# Google API partial-response query key enforced on projected Container API
+# routes so responses omit unprojected fields (such as `nodePools`) before the
+# broker's 8 MiB response cap is evaluated.
+API_RELAY_FIELDS_QUERY_KEY = "fields"
+API_RELAY_FIELDS_QUERY_KEYS = frozenset({API_RELAY_FIELDS_QUERY_KEY, f"${API_RELAY_FIELDS_QUERY_KEY}"})
+API_RELAY_QUERY_KEY_BOM = "\ufeff"
+API_RELAY_FIELDS_QUERY_SAFE_CHARS = ",/()"
 # The two headers the upstream request carries beyond `Host`, and the only
 # two. Every header the caller sent is dropped.
 API_RELAY_ACCEPT = "application/json"
@@ -18304,10 +18311,22 @@ def api_relay_query_key(pair: str) -> str:
     return urllib.parse.unquote_plus(pair.partition("=")[0])
 
 
-def _is_stripped_query_key(pair: str) -> bool:
-    """True when the key of ``pair`` is one of API_RELAY_STRIPPED_QUERY_KEYS,
-    decoded once and in any letter case."""
-    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS
+def _strip_query_keys(query: str, keys: frozenset[str], *, strip_bom: bool = False) -> str:
+    """Split `query` on `&` and `;`, drop pieces whose decoded key is in `keys`, and rejoin."""
+    kept = []
+    for pair in query.split(API_RELAY_QUERY_PAIR_SEPARATOR):
+        staying = []
+        for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR):
+            decoded_key = api_relay_query_key(piece)
+            if strip_bom:
+                decoded_key = decoded_key.lstrip(API_RELAY_QUERY_KEY_BOM)
+            if decoded_key.lower() not in keys:
+                staying.append(piece)
+        rest = API_RELAY_QUERY_PIECE_SEPARATOR.join(staying)
+        if rest:
+            # An empty pair is dropped, also one that is empty after the strip.
+            kept.append(rest)
+    return API_RELAY_QUERY_PAIR_SEPARATOR.join(kept)
 
 
 def strip_credential_query_keys(query: str) -> str:
@@ -18325,14 +18344,21 @@ def strip_credential_query_keys(query: str) -> str:
     split at `;`; a read that needs such a value encodes the `;`. An encoded
     `;` is a part of a value.
     """
-    kept = []
-    for pair in query.split(API_RELAY_QUERY_PAIR_SEPARATOR):
-        staying = [piece for piece in pair.split(API_RELAY_QUERY_PIECE_SEPARATOR) if not _is_stripped_query_key(piece)]
-        rest = API_RELAY_QUERY_PIECE_SEPARATOR.join(staying)
-        if rest:
-            # An empty pair is dropped, also one that is empty after the strip.
-            kept.append(rest)
-    return API_RELAY_QUERY_PAIR_SEPARATOR.join(kept)
+    return _strip_query_keys(query, API_RELAY_STRIPPED_QUERY_KEYS)
+
+
+def with_enforced_fields_query(query: str, fields: str) -> str:
+    """Return `query` with any caller `fields` or `$fields` parameter replaced by `fields`.
+
+    Preserves every other query pair byte-for-byte, applying the same `&`/`;`
+    splitting semantics as `strip_credential_query_keys` plus stripping leading
+    UTF-8 BOM characters so a caller cannot smuggle a wider `fields` or
+    `$fields` mask alongside the broker's projection.
+    """
+    stripped = _strip_query_keys(query, API_RELAY_FIELDS_QUERY_KEYS, strip_bom=True)
+    encoded = urllib.parse.quote(fields, safe=API_RELAY_FIELDS_QUERY_SAFE_CHARS)
+    enforced = f"{API_RELAY_FIELDS_QUERY_KEY}={encoded}"
+    return f"{stripped}{API_RELAY_QUERY_PAIR_SEPARATOR}{enforced}" if stripped else enforced
 
 
 def _vcs_verb_label(verb: str) -> str:
@@ -22083,6 +22109,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         if authorization is None:
             return
         query = strip_credential_query_keys(parts.query)
+        enforced_fields = api_policy.upstream_fields(decision.rule_id)
+        if enforced_fields is not None:
+            query = with_enforced_fields_query(query, enforced_fields)
         target = f"/{path}?{query}" if query else f"/{path}"
         started = time.monotonic()
         upstream = self._relay_fetch(
@@ -22944,7 +22973,10 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         authorization = self._relay_authorization(label, request_id)
         if authorization is None:
             return
-        target = f"/{path}?{parts.query}" if parts.query else f"/{path}"
+        query_str = parts.query
+        if decision.rule_id == watcher_policy.RULE_GCP_CLUSTER_GET:
+            query_str = with_enforced_fields_query(query_str, watcher_policy.GKE_CLUSTER_UPSTREAM_FIELDS)
+        target = f"/{path}?{query_str}" if query_str else f"/{path}"
         extra: dict[str, Any] = {}
         if self.command == watcher_policy.METHOD_POST:
             extra = {"body": body, "headers": (("Content-Type", WATCHER_GCP_CONTENT_TYPE),)}
@@ -23014,7 +23046,8 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         authorization = self._relay_authorization("watcher k8s", request_id)
         if authorization is None:
             return None
-        describe = f"/v1/projects/{key[0]}/locations/{key[1]}/clusters/{key[2]}"
+        describe_query = with_enforced_fields_query("", watcher_policy.WATCHER_ENDPOINT_UPSTREAM_FIELDS)
+        describe = f"/v1/projects/{key[0]}/locations/{key[1]}/clusters/{key[2]}?{describe_query}"
         upstream = self._relay_fetch(
             "watcher k8s",
             request_id,

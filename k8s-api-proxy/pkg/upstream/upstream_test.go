@@ -2181,3 +2181,31 @@ func TestTransportsKeepTheirConnectTimeouts(t *testing.T) {
 		check(url+" upgrades", st.upgrade.(*http.Transport))
 	}
 }
+
+func TestDiscoverSendsFieldsProjectionAndAvoidsOversizeNodePools(t *testing.T) {
+	gke := newFakeAPIServer(t, nil)
+	inCluster := newFakeAPIServer(t, nil)
+	var gotFields string
+	api := &fakeContainerAPI{}
+	api.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		api.calls.Add(1)
+		gotFields = r.URL.Query().Get("fields")
+		if gotFields == "" {
+			// Unprojected payload simulates a high node-pool cluster exceeding maxClusterResponse (4 MiB).
+			padding := strings.Repeat("x", maxClusterResponse+1024)
+			_, _ = w.Write([]byte(`{"endpoint":"10.0.0.1","nodePools":[{"name":"` + padding + `"}]}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(ipEndpoint(gke)())
+	}))
+	t.Cleanup(api.Close)
+
+	tr := newTestTransport(t, inCluster, nil, api, nil)
+	if _, err := tr.cluster(context.Background(), testClusterID); err != nil {
+		t.Fatalf("discover failed with fields projection: %v", err)
+	}
+	wantFields := "endpoint,masterAuth/clusterCaCertificate,controlPlaneEndpointsConfig"
+	if gotFields != wantFields {
+		t.Errorf("Container API fields query = %q, want %q", gotFields, wantFields)
+	}
+}

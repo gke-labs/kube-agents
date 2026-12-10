@@ -130,7 +130,11 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    Google front end takes `;` as a separator or a key in another letter case, and the strip
    holds in each case. Each piece whose key is one of the four goes, and no other piece. So
    a value that holds a raw `;` and then one of these keys is cut there, with no message; a
-   read that needs such a value encodes the `;`. Everything else in the query is
+   read that needs such a value encodes the `;`. Routes declaring `upstream_fields` (the two
+   projected GKE cluster routes) also replace any caller-supplied `fields` or `$fields`
+   parameter (including UTF-8 BOM-prefixed spellings) with the route's partial-response mask
+   (`with_enforced_fields_query`) so oversized unprojected payloads such as `nodePools` stay
+   under `API_RELAY_MAX_RESPONSE_BYTES`. Everything else in the query is
    forwarded byte-for-byte (`strip_credential_query_keys` splits and rejoins rather
    than parsing and re-encoding); the filter grammar is Google's to validate.
 5. Forwards with a connect timeout and a total deadline, reads at most the response cap, and
@@ -217,6 +221,7 @@ Named constants, declared at the top of `credential_proxy.py` per the engineerin
 | `API_RELAY_MAX_RESPONSE_BYTES`  | `8 MiB`       | A full `timeSeries` page at the API's maximum `pageSize` is under 4 MiB                                                                                                                                                                                                                                             |
 | `API_RELAY_READ_CHUNK_BYTES`    | `64 KiB`      | The body is read in chunks up to the cap, so the cap bounds memory as well as the wire                                                                                                                                                                                                                              |
 | `API_RELAY_STRIPPED_QUERY_KEYS` | see above     | Credential substitution; `bearer_token` is the deprecated spelling                                                                                                                                                                                                                                                  |
+| `API_RELAY_FIELDS_QUERY_KEY`    | `fields`      | Google API partial-response parameter enforced upstream on projected routes (`API_RELAY_FIELDS_QUERY_KEYS` also strips `$fields`, `API_RELAY_QUERY_KEY_BOM` strips leading `\ufeff`, `API_RELAY_FIELDS_QUERY_SAFE_CHARS` preserves `, / ( )`)                                                                       |
 | `API_RELAY_ACCEPT`              | see above     | The second of the two headers                                                                                                                                                                                                                                                                                       |
 | `API_RELAY_UPSTREAM_PORT`       | `443`         | TLS only; the host segment cannot carry a port                                                                                                                                                                                                                                                                      |
 | `API_RELAY_QUERY_SHAPE`         | URL query set | What the query may contain, checked before the policy so nothing the upstream request line cannot carry reaches `http.client`: RFC 3986's query characters plus `[` and `]`, per `http.client`'s own rule rather than the RFC's gen-delims split, because `match[]=` and `[5m]` are what the Prometheus routes take |
@@ -331,6 +336,7 @@ class ApiRoute:
     rule_id: str         # what the audit line and the 403 name
     project: Callable[[bytes], bytes | None] | None = None  # 2xx body -> what is relayed
     body: Callable[[object], str | None] | None = None      # parsed request body -> what is wrong with it
+    upstream_fields: str | None = None                      # Google API `fields` mask enforced upstream
 
 # One entry, as an example of the shape; the table is in api_policy.py.
 ApiRoute("monitoring.googleapis.com", API_READ_METHOD,
@@ -347,8 +353,10 @@ holds the Monitoring `timeSeries` and `metricDescriptors` lists, the Managed Pro
 also the shim's check that a cluster exists before it answers a `get-credentials`, #5447, sent with
 the `X-Kube-Agents-Get-Credentials-Check` header, on which the broker refuses the get for a cluster
 `spec.scope.exclude.clusters` names; the header only narrows, and a read without it is unchanged; location
-`-` or a region or zone, cluster name in GKE's grammar, both answers projected to each
-cluster's `name`, `location`, `status` and `id`, so `masterAuth` is never relayed), and the two
+`-` or a region or zone, cluster name in GKE's grammar, both requests enforcing a matching
+upstream `fields` selector (`clusters(name,location,status,id),missingZones` / `name,location,status,id`)
+and both answers projected to each cluster's `name`, `location`, `status` and `id`, so `masterAuth`
+is never relayed and large `nodePools` lists stay well under `API_RELAY_MAX_RESPONSE_BYTES`), and the two
 billing export entries ([A read the broker runs itself](#a-read-the-broker-runs-itself)), each with a comment saying
 which consumer needs it. `REFUSED_HOSTS` beside it names the hosts whose responses are credentials
 or that turn a read into a write elsewhere — the token, STS, OAuth, IAM, Secret Manager, KMS
