@@ -207,8 +207,9 @@ const relayStopDrainTimeout = 15 * time.Second
 // is cache: a gateway restart loses it, and the terminal path falls back to
 // a stream replay to recover the result — the stream is the record.
 type relayState struct {
-	// holdNoticeShown is the dispatcher's hold notice already posted for
-	// the task (#4362), so a repeat after its restart isn't posted again.
+	// holdNoticeShown is the dispatcher's hold notice already shown for
+	// the task (#4362), so a repeat (the dispatcher restarting, or holding
+	// the task again later) isn't shown again.
 	holdNoticeShown bool
 	state           lib.TaskState
 	progress        string
@@ -1079,8 +1080,9 @@ func (g *Gateway) applyStatus(ctx context.Context, rec *SessionRecord, rs *relay
 // relayState.busyShown then keeps the relay's own submitted render from
 // replacing, and a post only for a turn with no line to edit. The task's
 // start replaces it as it replaces the placeholder. It is shown once per
-// task for this gateway process: a dispatcher that restarts mid-hold may
-// send it again, and the room has already been told. The mark is in memory,
+// task for this gateway process: a dispatcher that restarts mid-hold, or
+// holds the task again later, may send it again, and the room has already
+// been told. The mark is in memory,
 // so a repeat after a gateway restart is shown once more. One that trails
 // the task's start is stale and isn't shown. A door conversation doesn't get
 // it, for the reasons busyNoticeBackend gives: its caller reads a line edit
@@ -1114,6 +1116,14 @@ func (g *Gateway) applyHoldNotice(rec *SessionRecord, rs *relayState, taskID str
 	if g.editLine(rec.Key, active.StatusMsgID, line, stop) {
 		rs.lastLine = line
 		rs.busyShown = true
+		// Recorded as a waiting line, as the waiting notice records one, so
+		// at FirstEventGrace the line is closed in place (closeWaitingLine,
+		// direct turn or delegated child alike) rather than left on ⏳ with
+		// the never-started notice posted beside it. The relay saves rec
+		// after the batch, so the mark outlives this process.
+		if active.WaitingNoticeAt.IsZero() {
+			active.WaitingNoticeAt = time.Now().UTC()
+		}
 	}
 }
 
@@ -2049,12 +2059,22 @@ func (g *Gateway) post(conversation, text string) {
 	if strings.TrimSpace(text) == "" || g.unpostableTrigger(conversation) {
 		return
 	}
-	for _, chunk := range chatChunks(text, pieceSizeOf(g.adapter, conversation)) {
-		if _, err := g.adapter.Post(conversation, chunk); err != nil {
+	for i, chunk := range chatChunks(text, pieceSizeOf(g.adapter, conversation)) {
+		if _, err := g.postChunk(conversation, chunk, i > 0); err != nil {
 			g.log.Error("post failed", "conversation", conversation, "err", err)
 			return
 		}
 	}
+}
+
+// postChunk posts one chunk of a message: as a continuation of the post
+// before it when continues is set and the backend records that
+// (ContinuationPoster), otherwise as a post.
+func (g *Gateway) postChunk(conversation, chunk string, continues bool) (string, error) {
+	if cp, ok := g.adapter.(ContinuationPoster); ok && continues {
+		return cp.PostContinuation(conversation, chunk)
+	}
+	return g.adapter.Post(conversation, chunk)
 }
 
 // sessionForTask resolves a task to its conversation: the in-memory cache

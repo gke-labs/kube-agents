@@ -351,7 +351,8 @@ func (g *Gateway) batchChildAsks(ctx context.Context, rec *SessionRecord, child 
 // the dispatcher's default queue timeout (a profile's queueTimeoutSeconds,
 // 3600). A fan-out wider than its profile's concurrency leaves children
 // queued at the dispatcher, which publishes nothing for a queued submission
-// (it naks it until a slot frees) and ends one itself, with a queue-timeout
+// but its hold notice, which the heal reads past as no event (it naks it
+// until a slot frees), and ends one itself, with a queue-timeout
 // terminal the heal reads, once it has waited past that timeout. So until
 // then an empty stream is a child waiting its turn, not one that never
 // started (spec-chatops-gateway.md, "A fan-out's wake").

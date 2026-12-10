@@ -342,6 +342,10 @@ class AuditRedactor:
     #   runs on into the run. So a head shorter than its shape's minimum length
     #   still goes, a token already whole on its line keeps the next line, and
     #   a prefix with a word after it ("ya29." then "Thanks") is not a token.
+    # A token wrapped more than once goes on past its rest
+    # (`_wrapped_chain_end`): while the last run ends in a joiner and is alone
+    # on its line, the next line's run is more of the token when it is a rest
+    # by the same rule, with no cap on the number of lines.
     # A token that ends in a letter or digit before the break isn't read as
     # wrapped, since a whole token may end there. The shapes whose alphabet
     # holds no joiner (GitHub's classic tokens, the bare sk- key, an AWS key
@@ -1009,6 +1013,8 @@ class AuditRedactor:
     def _wrapped_token_span(cls, text: str, head: "re.Match[str]") -> Optional[Tuple[int, int]]:
         """Where the wrapped token in `head` starts and ends, or None when it isn't wrapped (see WRAPPED_TOKEN_JOINERS).
 
+        The head and its first rest decide whether it is a token; the lines
+        it was wrapped across after that are taken by `_wrapped_chain_end`.
         The token may start after the head does: an earlier prefix glued to it
         by a joiner (`eyJAAAA.` before a JWT, `AIza-` before a Slack token)
         starts the head too, and fails its own shape.
@@ -1026,7 +1032,31 @@ class AuditRedactor:
         ]
         if not starts:
             return None
-        return head.start() + min(starts), rest.end()
+        return head.start() + min(starts), cls._wrapped_chain_end(text, rest.end())
+
+    @classmethod
+    def _wrapped_chain_end(cls, text: str, end: int) -> int:
+        """Where a wrapped token whose rest ends at `end` ends, past any further lines it was wrapped across.
+
+        While the run before `end` ends in a joiner and only blanks follow it
+        to its line's end, the next line's run is taken too if it is a rest by
+        the same rule (WRAPPED_TOKEN_REST_PATTERN, `_wrapped_rest_ends_its_line`).
+        No cap: each line taken is consumed, so the work is linear in what is
+        taken. A line that is one word ending in a joiner after a wrapped
+        token ("pre-", "v1.") is read as more of it, and so is the lone run on
+        the line after; a false positive redacts text rather than leaking a
+        credential. A value folded at a fixed width usually breaks after a
+        letter or digit, so it isn't joined.
+        """
+        while text[end - 1] in cls.WRAPPED_TOKEN_JOINERS:
+            at = end
+            while at < len(text) and text[at] in " \t":
+                at += 1
+            rest = cls.WRAPPED_TOKEN_REST_PATTERN.match(text, at)
+            if rest is None or not cls._wrapped_rest_ends_its_line(text, rest.end()):
+                break
+            end = rest.end()
+        return end
 
     @classmethod
     def _start_across(cls, shape: "re.Pattern[str]", joined: str, split: int) -> Optional[int]:
