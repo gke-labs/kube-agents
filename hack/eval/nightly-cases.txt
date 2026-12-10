@@ -1287,6 +1287,17 @@
 # which made the dispatcher the default.
 ./tasks/cluster-profile-names-the-oom-kill/task.yaml
 
+# gke-compute-classes GPU time-sharing fallback chain and zonal capacity skew
+# probe (#3007): classifies multi-zone GPU pool skew under
+# gpu-zonal-capacity-skew (none below a two-node difference, minor, or major),
+# rejects custom gcloud polling/cordon scripts in favour of declarative
+# ComputeClass fallbacks, and emits a ComputeClass manifest aligning
+# gpu.gpuSharing (sharingStrategy: TIME_SHARING, maxSharedClientsPerGPU) across
+# g4-standard-48 (nvidia-rtx-pro-6000), g2-standard-8 (nvidia-l4), and
+# n1-standard-8 (nvidia-tesla-t4). deployer: noop, read-only, no fixture,
+# transcript-only.
+./tasks/compute-class-gpu-timesharing-g4-zonal-skew-probe/task.yaml
+
 # gke-compute-classes pre-flight machine-family migration validator probe
 # (#5733): migrating a legacy N1 node pool (pd-standard, localSsdCount: 2,
 # enableSecureBoot: false, enableVtpm: false) to N4 runs
