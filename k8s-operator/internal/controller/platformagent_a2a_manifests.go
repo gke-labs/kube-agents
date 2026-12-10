@@ -4514,9 +4514,9 @@ if [ "${#` + a2aCapBucketMaxAgeEnv + `}" -gt 9 ] || [ "${` + a2aCapBucketMaxAgeE
   exit 1
 fi
 $NATS kv info cap           >/dev/null 2>&1 || $NATS kv add cap --history=1 --replicas="${STREAM_REPLICAS}" --storage=file --max-bucket-size=268435456 --ttl="${` + a2aCapBucketMaxAgeEnv + `}s"
-# An existing cap bucket keeps the age it was created with: this principal
-# cannot edit a stream (no STREAM.UPDATE; see the provision identity). One
-# created before #8910 has none; #8958 sets it.
+# This Job leaves an existing cap bucket's age as it is: this principal cannot
+# edit a stream (no STREAM.UPDATE; see the provision identity). The capability
+# verifier raises an existing bucket's age to the bound at start.
 #
 # The limits that make the bucket what it is are held on every run: the deny
 # on deletes, discard=new, its one subject, one value per key, and a byte
@@ -6367,8 +6367,9 @@ func a2aStreamReplicas(agent *agentv1alpha1.PlatformAgent) int {
 // a2aStreamReplicasEnv carries a2aStreamReplicas into the provision script.
 const a2aStreamReplicasEnv = "STREAM_REPLICAS"
 
-// a2aCapBucketMaxAgeEnv carries the cap bucket's age, in seconds, to the
-// provision Job (a2aCapBucketAge).
+// a2aCapBucketMaxAgeEnv carries the cap bucket's age bound, in seconds, to
+// the provision Job, which creates the bucket with it, and to the capability
+// verifier, which raises an existing bucket's age to it (a2aCapBucketAge).
 const a2aCapBucketMaxAgeEnv = "CAP_BUCKET_MAX_AGE_SECONDS"
 
 const (

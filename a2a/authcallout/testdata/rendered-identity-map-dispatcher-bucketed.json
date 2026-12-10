@@ -1,5 +1,5 @@
 {
-  "version": "a04eb81961919c5c",
+  "version": "7cb45b28d2d69dbc",
   "shard": 0,
   "shards": 1,
   "identities": [
@@ -123,6 +123,7 @@
           "$JS.API.STREAM.INFO.KV_cap",
           "$JS.API.DIRECT.GET.KV_cap",
           "$JS.API.STREAM.MSG.GET.KV_cap",
+          "$JS.API.STREAM.UPDATE.KV_cap",
           "_INBOX.verifier.>"
         ],
         "subscribe": [

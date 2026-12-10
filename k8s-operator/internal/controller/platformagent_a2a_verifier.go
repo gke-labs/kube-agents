@@ -19,6 +19,8 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -171,8 +173,17 @@ func a2aVerifierPodSelector(agent *agentv1alpha1.PlatformAgent) map[string]strin
 	return map[string]string{"app": a2aVerifierName(agent)}
 }
 
-// buildA2AVerifierDeployment renders the service.
+// buildA2AVerifierDeployment renders the service with the capability
+// bucket's floor age, which is the bound on an install no profile raises
+// past it. reconcileA2AVerifier renders it with the computed bound.
 func buildA2AVerifierDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Deployment {
+	return buildA2AVerifierDeploymentWithCapAge(agent, a2aCapBucketMinAge)
+}
+
+// buildA2AVerifierDeploymentWithCapAge renders the service, passing capAge,
+// the capability bucket's age bound (a2aCapBucketAge), to the verifier: at
+// start it raises an existing bucket's max age to it (#8958).
+func buildA2AVerifierDeploymentWithCapAge(agent *agentv1alpha1.PlatformAgent, capAge time.Duration) *appsv1.Deployment {
 	name := a2aVerifierName(agent)
 	labels := a2aLabels(agent, "verifier")
 	selector := a2aVerifierPodSelector(agent)
@@ -258,6 +269,10 @@ func buildA2AVerifierDeployment(agent *agentv1alpha1.PlatformAgent) *appsv1.Depl
 							{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
 								FieldPath: "metadata.namespace",
 							}}},
+							// The bucket's age bound, in whole seconds. A
+							// change rolls the verifier, whose start raises
+							// the bucket's age to it.
+							{Name: a2aCapBucketMaxAgeEnv, Value: strconv.Itoa(int(capAge / time.Second))},
 						},
 						VolumeMounts: []corev1.VolumeMount{a2aBusTokenVolumeMount(), a2aNATSCABundleMount()},
 						Ports:        []corev1.ContainerPort{{Name: "status", ContainerPort: a2aVerifierStatusPort}},
@@ -416,9 +431,13 @@ func buildA2AVerifierNetworkPolicy(agent *agentv1alpha1.PlatformAgent, dnsCluste
 // reconcile of the CR from then on — the fences and the provision Job after
 // this step included.
 func (r *PlatformAgentReconciler) reconcileA2AVerifier(ctx context.Context, agent *agentv1alpha1.PlatformAgent) error {
+	capAge, _, err := r.a2aCapBucketAgeFor(ctx, agent)
+	if err != nil {
+		return err
+	}
 	owned := []client.Object{
 		buildA2AVerifierServiceAccount(agent),
-		buildA2AVerifierDeployment(agent),
+		buildA2AVerifierDeploymentWithCapAge(agent, capAge),
 		buildA2AVerifierPDB(agent),
 	}
 	for _, obj := range owned {

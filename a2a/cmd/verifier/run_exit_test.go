@@ -139,3 +139,48 @@ func startVerifierTestServer(t *testing.T, opts *natsserver.Options) *natsserver
 		}
 	}
 }
+
+// A bucket that lost one of its fixed limits ends run() with 1 before it
+// serves, so the pod restarts and checks again; it is not the clean stop a
+// signal during the bind is (0).
+func TestRunExitsNonZeroOnACapBucketThatLostALimit(t *testing.T) {
+	const goodToken = "the-token-the-verifier-holds"
+	srv := startVerifierTestServer(t, &natsserver.Options{
+		Host: "127.0.0.1", Port: reservePort(t), NoLog: true, NoSigs: true,
+		JetStream: true, StoreDir: t.TempDir(),
+		Authorization: goodToken,
+	})
+	setup, err := nats.Connect(srv.ClientURL(), nats.Token(goodToken))
+	if err != nil {
+		t.Fatalf("setup connect: %v", err)
+	}
+	js, err := jetstream.New(setup)
+	if err != nil {
+		t.Fatalf("jetstream: %v", err)
+	}
+	cfg := capBucketAsProvisioned(0)
+	cfg.Sources = []*jetstream.StreamSource{{Name: "OTHER"}}
+	if _, err := js.CreateStream(context.Background(), cfg); err != nil {
+		t.Fatalf("create the capability bucket: %v", err)
+	}
+	setup.Close()
+
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte(goodToken), 0o600); err != nil {
+		t.Fatalf("write the token file: %v", err)
+	}
+	t.Setenv(lib.EnvBusTokenFile, tokenFile)
+	t.Setenv("NATS_URL", srv.ClientURL())
+	t.Setenv(capBucketMaxAgeEnv, "864000")
+
+	exit := make(chan int, 1)
+	go func() { exit <- run() }()
+	select {
+	case code := <-exit:
+		if code != 1 {
+			t.Errorf("run() returned %d, want 1", code)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("run() kept going on a bucket that lost a fixed limit")
+	}
+}

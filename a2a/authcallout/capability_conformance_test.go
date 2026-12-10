@@ -88,6 +88,7 @@ func capReadSubjects() []string {
 		"$JS.API.STREAM.SNAPSHOT." + s,
 		"$JS.API.STREAM.PURGE." + s,
 		"$JS.API.STREAM.DELETE." + s,
+		"$JS.API.STREAM.UPDATE." + s,
 	}
 }
 
@@ -364,6 +365,25 @@ func startHarnessWithServerLogMap(t *testing.T, identityMap string, tokens map[s
 	vl := &violationLog{lines: make(chan string, 256)}
 	h.server.SetLoggerV2(vl, false, false, false)
 	return h, vl
+}
+
+// The verifier's one write on the bucket is the stream update it uses to
+// raise the max age at start (#8958), read off the wire under the grants the
+// operator renders. Every other verb that copies or destroys the bucket stays
+// refused to it, and so does an update of any other stream.
+func TestTheVerifierMayUpdateOnlyTheCapabilityBucket(t *testing.T) {
+	h, _ := startHarnessWithServerLogMap(t, capMap(t), capTokens())
+	nc, violations := h.connectAs(t, "verifier", tokenVerifier)
+	s := capability.Stream
+	checkPublish(t, nc, violations, map[string]bool{
+		"$JS.API.STREAM.UPDATE." + s:            false,
+		"$JS.API.STREAM.PURGE." + s:             true,
+		"$JS.API.STREAM.DELETE." + s:            true,
+		"$JS.API.STREAM.SNAPSHOT." + s:          true,
+		"$JS.API.CONSUMER.CREATE." + s + ".spy": true,
+		"$JS.API.STREAM.UPDATE.TASKS":           true,
+		"$JS.API.STREAM.CREATE." + s:            true,
+	})
 }
 
 // startCapabilityVerifier runs a real verifier on the harness, under the

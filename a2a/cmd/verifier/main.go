@@ -117,11 +117,23 @@ func run() int {
 	var serving atomic.Bool
 	srv := serveReady(log, nc, &serving)
 
-	store, err := bindStore(ctx, log, js, busClosed)
+	// A bad bound is no bound: the limits are still held, and the age is
+	// left as it is.
+	capAge, err := capBucketTarget(os.Getenv)
+	if err != nil {
+		log.Error("ignoring the cap bucket's bound; its age is left as it is", "err", err)
+		capAge = 0
+	}
+	store, err := bindStore(ctx, log, js, busClosed, capAge)
 	if err != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), readyTimeout)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+		if errors.Is(err, errCapBucketLimits) {
+			log.Error("refusing to serve; exiting, and every restart checks again",
+				"stream", capability.Stream, "err", err)
+			return 1
+		}
 		if errors.Is(err, errBusClosed) {
 			log.Error("the bus connection ended while waiting for the capability bucket; " +
 				"exiting so the pod restarts")
@@ -159,6 +171,9 @@ func run() int {
 	log.Info("verifying", "subject", capability.VerifySubscribe, "queue", capability.VerifyQueue,
 		"bucket", capability.Bucket)
 	serving.Store(true)
+	// A raise the bind could not make (capbucket.go) is retried while the
+	// verifier serves.
+	go keepRaisingCapBucket(ctx, log, js, capAge)
 
 	select {
 	case <-ctx.Done():
@@ -209,15 +224,28 @@ func run() int {
 // the outage that triggered it, with every task in the install refused for the
 // whole of it once both replicas are in the window.
 //
+// Once bound, the bucket's fixed limits are checked and its age raised to
+// capAge (holdCapBucket). A bucket that lost a limit ends the wait with
+// errCapBucketLimits, which run turns into an exit.
+//
 // What the old single-shot bind was for is kept: a grant that is wrong rather
 // than a dependency that is late still shows here, at boot and in the log,
 // instead of as every task being refused one at a time. It is just no longer
 // spelled as an exit. Readiness stays false for the whole wait, so a verifier
 // that never binds never joins the Service and the Deployment never reports it
 // Available.
-func bindStore(ctx context.Context, log *slog.Logger, js jetstream.JetStream, busClosed <-chan struct{}) (capability.Store, error) {
+func bindStore(ctx context.Context, log *slog.Logger, js jetstream.JetStream, busClosed <-chan struct{}, capAge time.Duration) (capability.Store, error) {
 	for attempt := 1; ; attempt++ {
 		store, err := capability.NewStore(ctx, js)
+		if err == nil {
+			// The bucket's limits and age, before the first answer
+			// (capbucket.go). A lost limit ends the bind; a read that
+			// fails is retried with the bind.
+			err = holdCapBucket(ctx, log, js, capAge)
+			if errors.Is(err, errCapBucketLimits) {
+				return nil, err
+			}
+		}
 		if err == nil {
 			if attempt > 1 {
 				log.Info("bound the capability bucket", "bucket", capability.Bucket, "attempts", attempt)

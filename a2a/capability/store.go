@@ -36,9 +36,12 @@ const (
 // Subject is the wire subject a key lives at.
 func Subject(key string) string { return SubjectPrefix + key }
 
-// JetStream API subjects the verifier needs, and the only ones. A get by
-// revision is stream.GetMsg, which rides DIRECT.GET on a direct-enabled stream
-// and STREAM.MSG.GET otherwise; binding the bucket reads STREAM.INFO.
+// JetStream API subjects the verifier needs to read the bucket, and the only
+// ones. A get by revision is stream.GetMsg, which rides DIRECT.GET on a
+// direct-enabled stream and STREAM.MSG.GET otherwise; binding the bucket reads
+// STREAM.INFO. Its one other JetStream grant, STREAM.UPDATE on this stream, is
+// for raising the bucket's max age at start, and the operator renders it
+// beside these (platformagent_a2a_identities.go).
 //
 // Deliberately absent: subscribe on `$KV.cap.>`. 09 §4 names that subject
 // alongside the API ones, and it is right to name it — as something no broker
