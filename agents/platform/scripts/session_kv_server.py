@@ -1224,6 +1224,18 @@ INJECT_KIND_DRIFT = "gitops-drift"
 # skips the check has its record taken down the event path as a Pod alert with
 # reason `Unknown`.
 INJECT_KIND_STALL = "controller-stall"
+# A stall producer's note on an open episode (#8868): an object that stopped
+# making progress in a namespace whose alert is already out, or one whose
+# workload's event incident is open. One line in the alert's chat thread, and
+# nowhere a model reads: never the card, so no text of it reaches a triage
+# agent. With no thread, a ledger row alone. No quota, no agent turn.
+INJECT_KIND_STALL_UPDATE = "controller-stall-update"
+# What `_inject_stall` answers for a record whose every object folded into its
+# workload's open event incident, and what the update answers; stall_watch.py
+# reads both (FOLDED_STATUS, UPDATED_STATUS there).
+STALL_FOLDED_STATUS = "folded"
+STALL_UPDATED_STATUS = "updated"
+STALL_UPDATE_EMOJI = "↳"
 
 # What `GET /healthz` advertises, so a producer can find out whether this daemon
 # understands its kind before it sends one.
@@ -1261,7 +1273,7 @@ INJECT_KIND_STALL = "controller-stall"
 INJECT_KIND_FOLLOWUP = "k8s-event-followup"
 # The watcher's incident kind, which POST /v1/excluded-events also takes.
 INJECT_KIND_EVENT = "k8s-event"
-INJECT_KINDS_SUPPORTED = [INJECT_KIND_EVENT, INJECT_KIND_FOLLOWUP, INJECT_KIND_DRIFT, INJECT_KIND_STALL]
+INJECT_KINDS_SUPPORTED = [INJECT_KIND_EVENT, INJECT_KIND_FOLLOWUP, INJECT_KIND_DRIFT, INJECT_KIND_STALL, INJECT_KIND_STALL_UPDATE]
 # What this daemon does with an event's session beyond posting the alert,
 # advertised twice: on the event path's `injected` answer, which the watcher
 # records per session (injectResponse.Features in injector.go), and under
@@ -8247,6 +8259,32 @@ def _inject_stall(
             status_code=400,
             detail="a controller-stall record needs `cluster`, `namespace` and at least one entry in `objects`",
         )
+    # A stalled workload whose event incident is open is that incident (#8868):
+    # the event watcher has announced it and its triage is running. The stall
+    # is said in that incident's thread, and the alert names only the objects
+    # no open incident covers; with none left, no alert and no turn.
+    folded = _stall_folds(cluster, namespace, names)
+    if folded:
+        for anchor_session, anchor_names in _stall_fold_threads(folded).items():
+            background_tasks.add_task(_post_stall_update, anchor_session, namespace, anchor_names)
+        names = [name for name in names if name not in folded]
+        if not names:
+            record_intercepted_event(
+                cluster=cluster,
+                namespace=namespace,
+                workload=_stall_names_text(sorted(folded)),
+                object_uid=session_id,
+                object_kind=STALL_LEDGER_OBJECT_KIND,
+                reason=STALL_LEDGER_REASON,
+                message=f"stopped making progress: {_stall_names_text(sorted(folded))}; folded into the open event incident",
+                severity=STALL_SEVERITY_LABEL,
+                occurrences=len(folded),
+                notified=False,
+                session_id=session_id,
+                duplicate_of=min(anchor for anchor, _ in folded.values()),
+            )
+            return {"status": STALL_FOLDED_STATUS}
+        payload = {**payload, "objects": [item for item in payload.get("objects") or [] if not (isinstance(item, dict) and _defang_drift_field(item.get("object")).strip() in folded)]}
     names_text = _stall_names_text(names)
 
     event_row_id = record_intercepted_event(
@@ -8275,6 +8313,126 @@ def _inject_stall(
     return {"status": "injected"}
 
 
+def _stall_fold_key(obj: str) -> tuple[str, str, str] | None:
+    """(kind, a Pod's fold key, the object's own fold key) of a stall object
+    `<Kind>/<name>`, as the event side folds them (_fold_key): a Pod on its
+    controller, a Deployment by its bare name and any other controller as
+    `<Kind>/<name>`; an event on the object itself on its own name. None for a
+    name with no kind."""
+    kind, sep, name = obj.partition("/")
+    if not sep or not kind or not name:
+        return None
+    return kind, (name if kind == DEPLOYMENT_KIND else obj), name
+
+
+def _stall_folds(cluster: str, namespace: str, names: list[str]) -> dict[str, tuple[int, str]]:
+    """The stall objects whose workload has an open event incident (#8868), as
+    {object: (anchor id, anchor session)}.
+
+    An anchor is what `_workload_incident_anchor` takes for one, inside the
+    same window: a row the route admitted, with a `fold_key`: a Pod's that
+    folds on the object as its controller, or an event on the object itself. A stall is a Warning, so it folds into a Warning or a
+    Critical incident alike. Best-effort: a failed read folds nothing, and the
+    stall is alerted as before.
+    """
+    if INCIDENT_WORKLOAD_DEDUP_SECONDS <= 0:
+        return {}
+    folded: dict[str, tuple[int, str]] = {}
+    try:
+        with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=INCIDENT_FOLD_DB_TIMEOUT_S)) as conn:
+            for name in names:
+                key = _stall_fold_key(name)
+                if key is None:
+                    continue
+                kind, pod_key, own_key = key
+                row = conn.execute(
+                    "SELECT id, session_id FROM intercepted_events "
+                    "WHERE cluster = ? AND namespace = ? "
+                    "AND ((object_kind = 'Pod' AND fold_key = ?) OR (object_kind = ? AND fold_key = ?)) "
+                    "AND fold_key != '' "
+                    "AND (notified != 0 OR delivery_error != '') "
+                    "AND created_at >= datetime('now', ?) "
+                    "ORDER BY id DESC LIMIT 1",
+                    (cluster, namespace, pod_key, kind, own_key, f"-{INCIDENT_WORKLOAD_DEDUP_SECONDS} seconds"),
+                ).fetchone()
+                if row:
+                    folded[name] = (int(row[0]), str(row[1] or ""))
+    except Exception as exc:
+        logger.error(f"Failed to look up open incidents for the stall in {namespace}: {exc}")
+        return {}
+    return folded
+
+
+def _stall_fold_threads(folded: dict[str, tuple[int, str]]) -> dict[str, list[str]]:
+    """The folded objects grouped by the session of the incident they folded into."""
+    threads: dict[str, list[str]] = {}
+    for name, (_, session) in sorted(folded.items()):
+        if session:
+            threads.setdefault(session, []).append(name)
+    return threads
+
+
+def _stall_update_text(namespace: str, names: list[str]) -> str:
+    return f"{STALL_UPDATE_EMOJI} Also stopped making progress in `{namespace}`: {_stall_names_text(sorted(names))}"
+
+
+def _post_stall_update(session_id: str, namespace: str, names: list[str], routing: tuple[str, str, str] | None = None) -> None:
+    """One line in the alert's chat thread, in the background; nothing else.
+
+    A reply, never an edit of the alert, for the reason `_inject_followup`
+    gives: the triage holds the alert's update key. Never a card comment: the
+    card is what a triage agent reads, and this line is for people (#8868).
+    `routing` is the session's when the caller has read it already.
+    """
+    text = _stall_update_text(namespace, names)
+    platform, chat_id, thread_id = routing if routing is not None else _lookup_session_routing(session_id)
+    if platform and thread_id and _send_to_chat(platform, text, chat_id, thread_id) is None:
+        logger.error(f"Stall update for session {session_id} did not reach {platform} thread {thread_id}")
+
+
+def _inject_stall_update(
+    session_id: str,
+    payload: Dict[str, Any],
+    background_tasks: BackgroundTasks,
+) -> Dict[str, str]:
+    """The `controller-stall-update` half of `inject_message` (#8868).
+
+    The stall watch sends one on an open episode's session when another object
+    in the namespace stops making progress: the namespace's alert is out, so
+    the object is a line in its thread, not a second alert. No quota, no agent
+    turn, and no text where a model reads it (never the card). With a thread
+    the line goes there in the background, as a follow-up's does; with none (an
+    install with no chat surface), the object is recorded as an unnotified
+    ledger row and nothing else, so the watch is answered and stops retrying.
+    """
+    typed = _stall_raw_name(payload.get("namespace")) and _stall_raw_name(payload.get("cluster"))
+    namespace = _stall_field(payload, "namespace")
+    names = _stall_object_names(_stall_rows(payload))
+    if not (typed and namespace and names):
+        raise HTTPException(
+            status_code=400,
+            detail="a controller-stall-update record needs `cluster`, `namespace` and at least one entry in `objects`",
+        )
+    routing = _lookup_session_routing(session_id)
+    if routing[0] and routing[2]:
+        background_tasks.add_task(_post_stall_update, session_id, namespace, names, routing)
+        return {"status": STALL_UPDATED_STATUS}
+    record_intercepted_event(
+        cluster=_stall_field(payload, "cluster"),
+        namespace=namespace,
+        workload=_stall_names_text(names),
+        object_uid=session_id,
+        object_kind=STALL_LEDGER_OBJECT_KIND,
+        reason=STALL_LEDGER_REASON,
+        message=f"also stopped making progress: {_stall_names_text(names)}; no chat thread to say it in",
+        severity=STALL_SEVERITY_LABEL,
+        occurrences=len(names),
+        notified=False,
+        session_id=session_id,
+    )
+    return {"status": STALL_UPDATED_STATUS}
+
+
 @app.post("/sessions/{session_id}/inject", dependencies=[Depends(verify_api_key)])
 def inject_message(
     session_id: str,
@@ -8290,7 +8448,8 @@ def inject_message(
     audit-log record of a change someone made; a stall producer
     (docs/designs/stall-watch-inject.md) sends `kind: controller-stall` and the
     objects it saw stop making progress. The
-    dispatch is an equality test against `INJECT_KIND_DRIFT`, `INJECT_KIND_STALL`
+    dispatch is an equality test against `INJECT_KIND_DRIFT`, `INJECT_KIND_STALL`,
+    `INJECT_KIND_STALL_UPDATE` (a stall episode's note, #8868)
     and `INJECT_KIND_FOLLOWUP` (the watcher's quiet follow-up, `_inject_followup`),
     so everything else — `k8s-event`, a kind a future producer invents, or no
     kind at all — takes the event path.
@@ -8330,6 +8489,8 @@ def _dispatch_inject(
         return _inject_drift(session_id, payload, background_tasks)
     if payload.get("kind") == INJECT_KIND_STALL:
         return _inject_stall(session_id, payload, background_tasks)
+    if payload.get("kind") == INJECT_KIND_STALL_UPDATE:
+        return _inject_stall_update(session_id, payload, background_tasks)
     if payload.get("kind") == INJECT_KIND_FOLLOWUP:
         return _inject_followup(session_id, payload, background_tasks)
 

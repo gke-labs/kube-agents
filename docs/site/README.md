@@ -36,7 +36,7 @@ docs/site/
 
 ## Dependency overrides
 
-`package.json` carries two npm `overrides` entries.
+`package.json` carries three npm `overrides` entries.
 
 The first pins `postcss-selector-parser` to `^7.1.6` under `postcss-nested`. Versions below 7.1.6
 parse flat selectors in quadratic time (GHSA-rj75-hqrm-r3gf). `postcss-nested` 7, which
@@ -54,6 +54,17 @@ The second pins `dom-serializer` to `^3.1.2` under `domutils`, for GHSA-q2fm-67v
 `dom-serializer` has the fix. This entry crosses a major version, so it is the conflict the
 paragraph above describes. Drop it once `svgo` asks for `css-select` 7, whose
 `domutils` 4 declares `^3.2.0` on its own.
+
+The third pins `css-what` to `^8.1.0` for GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff and
+GHSA-4x64-245j-54h4. `svgo` 4, which `astro` pulls in, and its `css-select` 6 both declare `^7.0.0`,
+and no 7.x release has the fixes. This entry also crosses a major version. `css-what` 8 is
+ESM-only and keeps the exports of 7 (`parse`, `stringify`, `isTraversal` and the token types).
+The site build does not load `svgo`: `astro` imports it only when `experimental.svgOptimizer` is
+set, and `astro.config.mjs` does not set it. So the build does not test this entry. `css-what`
+8.1.0 also parses and writes some selectors differently from 7 (it rejects a name that starts
+with an unescaped `{`, `@` or `(`, and `stringify` escapes more characters). Check the SVG output
+before you turn the optimizer on. Revisit the entry on every `astro` or `svgo` bump, and drop it
+once both `svgo` and its `css-select` declare `^8.1.0` or later.
 
 ## Adding a page
 

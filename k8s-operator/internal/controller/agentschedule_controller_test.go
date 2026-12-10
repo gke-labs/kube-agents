@@ -1297,6 +1297,141 @@ func TestAgentScheduleALongerScheduleDeadlineIsLostAtTheProfiles(t *testing.T) {
 	}
 }
 
+// clearRecordedDeadline drops the run's recorded deadline from status, as a
+// run accepted by an operator without the field has it, and as an older
+// operator's full status write leaves it.
+func (f *scheduleFixture) clearRecordedDeadline(t *testing.T) {
+	t.Helper()
+	s := f.get(t)
+	s.Status.ActiveTaskDeadlineSeconds = nil
+	if err := f.c.Status().Update(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A profile's deadline lowered while a run is in flight doesn't get the run
+// recorded Lost: the dispatcher set the task's deadline at the offer, so the
+// run still has two hours, and Forbid holds (#8284).
+func TestAgentScheduleALoweredProfileDeadlineDoesNotLoseARunInFlight(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want the queue, Job start and the profile's 7200", d)
+	}
+	f.at(t, hourAt(6, 20))
+	f.setProfileDeadline(t, 900)
+	for _, when := range []time.Time{hourAt(6, 21), hourAt(6, 40), hourAt(8, 19)} {
+		f.at(t, when)
+		if s := f.get(t); s.Status.ActiveTaskID == "" {
+			t.Fatalf("at %s the run was Lost against the lowered profile; it was given two hours", when.Format("15:04"))
+		}
+	}
+	f.at(t, hourAt(8, 21))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost || s.Status.ActiveTaskDeadlineSeconds != nil {
+		t.Fatalf("status = %+v; want Lost past the deadline it was given, and the deadline cleared", s.Status)
+	}
+}
+
+// A profile's deadline raised while a run is in flight doesn't keep the run
+// alive past the deadline it was given, when the dispatcher has ended it.
+func TestAgentScheduleARaisedProfileDeadlineIsLostAtTheGivenDeadline(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.at(t, hourAt(6, 20))
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(6, 49))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the deadline it was given, plus queue, Job start and grace")
+	}
+	f.at(t, hourAt(6, 51))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the 30 minutes it was given", s.Status)
+	}
+}
+
+// A profile's deadline raised while the run may still be queued is taken up:
+// the dispatcher's offer, which may come after the edit, gives the run the
+// raised deadline, so the run isn't recorded Lost before it ends.
+func TestAgentScheduleADeadlineRaisedWhileQueuedIsTakenUp(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(6, 5))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want the raised profile's, taken up inside the queue and Job start", d)
+	}
+	f.at(t, hourAt(8, 19))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the deadline the offer could have given it")
+	}
+	f.at(t, hourAt(8, 21))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the raised deadline plus grace", s.Status)
+	}
+}
+
+// A profile's deadline lowered while the run may still be queued doesn't
+// shorten the recorded one: the run is at worst recorded Lost late.
+func TestAgentScheduleADeadlineLoweredWhileQueuedKeepsTheRecorded(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.setProfileDeadline(t, 900)
+	f.at(t, hourAt(6, 5))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+7200 {
+		t.Fatalf("recorded deadline = %v; want it kept", d)
+	}
+}
+
+// A run with no recorded deadline, accepted by an operator that doesn't
+// record one (an upgrade mid-run) or left without it by one (a rollback, whose
+// status write drops the field), is judged as before: against the profile's
+// current deadline.
+func TestAgentScheduleARunWithNoRecordedDeadlineUsesTheProfiles(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.clearRecordedDeadline(t)
+	f.setProfileDeadline(t, 900)
+	f.at(t, hourAt(6, 34))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the profile's current deadline, plus queue, Job start and grace")
+	}
+	f.at(t, hourAt(6, 36))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the profile's current 15 minutes", s.Status)
+	}
+	// The next run records its deadline again.
+	f.at(t, hourAt(6, 37))
+	f.at(t, hourAt(6, 0).Add(24*time.Hour))
+	if d := f.get(t).Status.ActiveTaskDeadlineSeconds; d == nil || *d != 600+300+900 {
+		t.Fatalf("recorded deadline = %v; want the next run's own", d)
+	}
+}
+
 // The Accepted condition says when a schedule's deadline or turn cap isn't
 // what its runs get, and says nothing when it is.
 func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) {
