@@ -54,3 +54,37 @@ func TestTheInjectDoorMarksAMessagesLaterChunksAsContinuing(t *testing.T) {
 		t.Errorf("PostMessage with Continues recorded %+v", tail)
 	}
 }
+
+// Through the side-door composite, as cmd/gateway wires the inject door
+// beside a primary backend, the continuation reaches the door (#9076): the
+// composite forwards PostContinuation to the ingress that owns the
+// conversation.
+func TestAContinuationReachesTheInjectDoorThroughTheSideDoors(t *testing.T) {
+	door, err := NewInjectAdapter("127.0.0.1:0", injectTestToken, injectTestGrace, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary := newFakeAdapter()
+	composite := WithSideDoors(primary, []DoorSpec{InjectDoorSpec(door)}, nil)
+	if _, ok := composite.(ContinuationPoster); !ok {
+		t.Fatal("the side-door composite does not forward continuations")
+	}
+	g := &Gateway{adapter: composite, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	const conv = injectKeyPrefix + "through-doors"
+	g.post(conv, strings.Repeat("a line of a long answer\n", 200))
+	entries, _, _ := door.snapshot(conv, 0, "")
+	var marked int
+	for _, e := range entries {
+		if e.Kind == InjectEntryPost && e.Continues {
+			marked++
+		}
+	}
+	if marked == 0 {
+		t.Fatalf("no chunk reached the door marked as continuing: %+v", entries)
+	}
+	// A conversation the primary owns gets plain posts: it records nothing.
+	g.post("slack:C1/x", strings.Repeat("a line of a long answer\n", 200))
+	if len(primary.postTexts()) < 2 {
+		t.Fatalf("the primary got %d posts, want the message in chunks", len(primary.postTexts()))
+	}
+}
