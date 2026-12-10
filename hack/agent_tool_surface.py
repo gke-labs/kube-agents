@@ -56,10 +56,14 @@ def tool_names(definitions: list) -> list[str]:
 
 
 def env_file_keys(path: str) -> list[str]:
-    """The keys an env file assigns, without their values."""
+    """The keys an env file assigns, without their values.
+
+    Read with errors="replace": only key names are kept, and a byte that isn't
+    UTF-8 (which deploy/shared/terminal_env_pin.py also allows for) must not
+    stop the report."""
     keys = []
     try:
-        with open(path, encoding="utf-8") as handle:
+        with open(path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
@@ -68,7 +72,7 @@ def env_file_keys(path: str) -> list[str]:
                 if key.startswith("export "):
                     key = key[len("export "):].strip()
                 keys.append(key)
-    except OSError:
+    except (OSError, ValueError):
         return []
     return keys
 

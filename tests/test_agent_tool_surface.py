@@ -26,17 +26,17 @@ surface = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(surface)
 
 # Synthetic values only; none may appear in the report.
-SECRET_LIKE = "synthetic-terminal-value-0001"
+SENTINEL = "sentinel-terminal-value-0001"
 
 
 def _fn(name):
-    return {"type": "function", "function": {"name": name, "description": "d", "parameters": {"x": SECRET_LIKE}}}
+    return {"type": "function", "function": {"name": name, "description": "d", "parameters": {"x": SENTINEL}}}
 
 
 def _stub_hermes(route_tools, env_config, requirements=True, raise_in=None, config=None):
     """sys.modules entries standing in for the four Hermes modules the script imports."""
     mods = {}
-    config = {"secret": SECRET_LIKE} if config is None else config
+    config = {"setting": SENTINEL} if config is None else config
     run = types.ModuleType("gateway.run")
     run._load_gateway_config = lambda: config
     tools_config = types.ModuleType("hermes_cli.tools_config")
@@ -44,9 +44,9 @@ def _stub_hermes(route_tools, env_config, requirements=True, raise_in=None, conf
     model_tools = types.ModuleType("model_tools")
 
     def get_tool_definitions(enabled_toolsets=None, quiet_mode=False):
-        print("noise from hermes startup " + SECRET_LIKE)  # must be kept off stdout
+        print("noise from hermes startup " + SENTINEL)  # must be kept off stdout
         if raise_in == "definitions":
-            raise RuntimeError("boom " + SECRET_LIKE)
+            raise RuntimeError("boom " + SENTINEL)
         route = enabled_toolsets[0].split("-", 1)[1]
         return [_fn(n) for n in route_tools[route]]
 
@@ -88,23 +88,29 @@ class ToolNamesTest(unittest.TestCase):
     def test_env_file_keys_carry_no_values(self):
         with tempfile.TemporaryDirectory() as d:
             p = pathlib.Path(d, ".env")
-            p.write_text(f"# c\nTERMINAL_ENV=ssh\nexport TERMINAL_SSH_KEY={SECRET_LIKE}\nnot a line\n\n")
+            p.write_text(f"# c\nTERMINAL_ENV=ssh\nexport TERMINAL_SSH_KEY={SENTINEL}\nnot a line\n\n")
             self.assertEqual(["TERMINAL_ENV", "TERMINAL_SSH_KEY"], surface.env_file_keys(str(p)))
         self.assertEqual([], surface.env_file_keys("/nonexistent/.env"))
 
+    def test_an_env_file_with_bytes_that_are_not_utf8_still_gives_its_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d, ".env")
+            p.write_bytes(b"# caf\xe9\nTERMINAL_ENV=ssh\nTERMINAL_NOTE=\xff\xfe\n")
+            self.assertEqual(["TERMINAL_ENV", "TERMINAL_NOTE"], surface.env_file_keys(str(p)))
+
     def test_a_backend_type_outside_the_known_set_is_other(self):
         self.assertEqual("ssh", surface.backend_type("ssh"))
-        self.assertEqual("other", surface.backend_type(SECRET_LIKE))
+        self.assertEqual("other", surface.backend_type(SENTINEL))
         self.assertEqual("other", surface.backend_type(None))
 
 
 class ReportTest(unittest.TestCase):
-    ENV = {"TERMINAL_CWD": "/opt/data", "OTHER": SECRET_LIKE}
-    HOME_ENV = f"TERMINAL_ENV=ssh\nTERMINAL_SSH_HOST=h\nTERMINAL_SSH_KEY={SECRET_LIKE}\nAPI_KEY={SECRET_LIKE}\n"
+    ENV = {"TERMINAL_CWD": "/opt/data", "OTHER": SENTINEL}
+    HOME_ENV = f"TERMINAL_ENV=ssh\nTERMINAL_SSH_HOST=h\nTERMINAL_SSH_KEY={SENTINEL}\nAPI_KEY={SENTINEL}\n"
 
     def test_the_report_is_one_json_line_of_names(self):
         mods = _stub_hermes({"api_server": ["terminal", "read_file"], "cli": ["clarify", "terminal"]},
-                            {"env_type": "ssh", "ssh_host": SECRET_LIKE, "ssh_user": "agent"})
+                            {"env_type": "ssh", "ssh_host": SENTINEL, "ssh_user": "agent"})
         rc, lines = _run(mods, self.ENV, self.HOME_ENV)
         self.assertEqual(0, rc)
         self.assertEqual(1, len(lines), lines)  # Hermes's own output is kept off stdout
@@ -118,7 +124,7 @@ class ReportTest(unittest.TestCase):
         self.assertTrue(report["config_loaded"])
         self.assertEqual(["TERMINAL_CWD"], report["terminal_keys"]["process"])
         self.assertEqual(["TERMINAL_ENV", "TERMINAL_SSH_HOST", "TERMINAL_SSH_KEY"], report["terminal_keys"]["home_env"])
-        self.assertNotIn(SECRET_LIKE, lines[0])
+        self.assertNotIn(SENTINEL, lines[0])
         self.assertNotIn("parameters", lines[0])
 
     def test_a_route_without_terminal_says_so(self):
@@ -144,7 +150,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(0, rc)
         report = _report(lines[-1])
         self.assertEqual("RuntimeError", report["error"])
-        self.assertNotIn(SECRET_LIKE, lines[-1])
+        self.assertNotIn(SENTINEL, lines[-1])
         self.assertNotIn("boom", lines[-1])
 
 
