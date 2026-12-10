@@ -2278,6 +2278,9 @@ func TestTheAgentAPIDoorAdmitsTheWebConsoleAndTheNamedClientsAlone(t *testing.T)
 	agent.Spec.NetworkPolicy = &agentv1alpha1.NetworkPolicySpec{AgentAPIClients: []agentv1alpha1.AgentAPIClient{
 		{PodLabels: map[string]string{"app": "chat-bridge", "tier": "integration"}},
 		{PodLabels: map[string]string{}},
+		// Refused by the API server; kept, it would fail the whole policy's apply.
+		{PodLabels: map[string]string{"my app": "x"}},
+		{PodLabels: map[string]string{"app": "not a value"}},
 	}}
 	want = append(want, map[string]string{"app": "chat-bridge", "tier": "integration"})
 	if g := got(agentAPIIngressRule(agent)); !reflect.DeepEqual(g, want) {

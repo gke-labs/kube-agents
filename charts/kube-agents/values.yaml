@@ -1304,7 +1304,8 @@ platformAgent:
   # Namespace where Prometheus Operator or VictoriaMetrics scrapers run.
   # When set, the chart renders NetworkPolicies admitting ingress on the agent's
   # metrics ports (9095, 9097, 8766, 9096) from this namespace. The gateway
-  # admitting policy also carries baseline rules for the agent API (8642/8643),
+  # admitting policy also carries baseline rules for the agent API door (8643,
+  # from the web console and networkPolicy.agentAPIClients below),
   # the GMP collector in gke-gmp-system (9095/9097), and the operator poller
   # (9095/9097 assuming operator.enabled: true in the chart release namespace),
   # isolating inbound traffic on the gateway pod to this explicit peer set when

@@ -699,6 +699,23 @@ class MonitoringRenderTest(unittest.TestCase):
         cr = next(d for d in docs if d.get("kind") == "PlatformAgent")
         self.assertEqual(cr["spec"]["networkPolicy"]["agentAPIClients"], [{"podLabels": {"app": "my-client"}}])
 
+    def test_an_agent_api_client_without_labels_fails_the_render(self):
+        # Rendered, any of these is an empty pod selector: every pod in the
+        # namespace admitted to the agent API.
+        for entry in ('{"podLabels":{}}', '{"podLabels":null}', '{"podLabel":{"app":"x"}}', '"app=x"'):
+            with self.subTest(entry=entry):
+                proc = subprocess.run(
+                    [
+                        "helm", "template", "test-release", str(_CHART),
+                        *_REQUIRED, *_ON_PROMETHEUS,
+                        "--set", "platformAgent.monitoringScraperNamespace=monitoring",
+                        "--set-json", f'platformAgent.networkPolicy={{"agentAPIClients":[{entry}]}}',
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(proc.returncode, 0, proc.stdout[-500:])
+                self.assertIn("non-empty podLabels", proc.stderr)
+
     def test_monitoring_scraper_namespace_pattern_validation(self):
         # Valid DNS-1123 labels succeed
         for ns in ["monitoring", "openshift-user-workload-monitoring", "vm", "123", "on", "yes", "true"]:

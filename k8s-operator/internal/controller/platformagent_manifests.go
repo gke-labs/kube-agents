@@ -38,8 +38,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/yaml"
@@ -7621,8 +7623,16 @@ func agentAPIIngressRule(agent *agentv1alpha1.PlatformAgent) networkingv1.Networ
 		PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app.kubernetes.io/name": webConsolePodName}},
 	}}
 	if np := agent.Spec.NetworkPolicy; np != nil {
-		for _, c := range np.AgentAPIClients {
+		for i, c := range np.AgentAPIClients {
 			if len(c.PodLabels) == 0 {
+				continue
+			}
+			// A label the API server refuses would fail the whole policy's
+			// apply, leaving the previous (possibly every-pod) policy in
+			// place and stopping the reconcile there. Drop the entry instead,
+			// and say so.
+			if errs := metav1validation.ValidateLabels(c.PodLabels, field.NewPath("spec", "networkPolicy", "agentAPIClients").Index(i).Child("podLabels")); len(errs) > 0 {
+				manifestsLog.Info("dropping an agentAPIClients entry the API server would refuse", "agent", agent.Name, "namespace", agent.Namespace, "error", errs.ToAggregate().Error())
 				continue
 			}
 			labels := make(map[string]string, len(c.PodLabels))

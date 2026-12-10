@@ -697,6 +697,9 @@ spec:
             matchLabels:
               app.kubernetes.io/name: web-console
         {{- range (dig "agentAPIClients" list (.Values.platformAgent.networkPolicy | default dict)) }}
+        {{- if not (and (kindIs "map" .) (kindIs "map" .podLabels) .podLabels) }}
+        {{- fail "platformAgent.networkPolicy.agentAPIClients: every entry needs a non-empty podLabels map; an empty selector would admit every pod in the namespace to the agent API" }}
+        {{- end }}
         - podSelector:
             matchLabels:
               {{- toYaml .podLabels | nindent 14 }}
