@@ -75,8 +75,8 @@ don't file it straight away: it's the one reply you compose yourself.
    typed them.
 2. Open with a whole sentence saying it becomes a public issue on `gke-labs/kube-agents`, then
    show it as it will be filed, offer in one line to add the usage summary (the install's
-   versions and counters, with no names in it), ask the person who sent `/feedback` for a yes,
-   and end your turn there.
+   versions and counters, with no names in it), end with a question asking the person who sent
+   `/feedback` for a yes, and end your turn there.
 3. Only a yes from that person, to a draft you have shown, files. On it, delegate to `platform` a
    task whose text carries the shown submission verbatim and the line `user-confirmed: yes`; the
    platform's filing skill refuses one without it. After the yes you change nothing. On a
