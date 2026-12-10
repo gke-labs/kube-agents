@@ -112,5 +112,6 @@ func (r *PlatformAgentReconciler) ensureProfileIdentitiesSecret(ctx context.Cont
 		return nil
 	}
 	existing.Data = data
+	pruneProfileIdentitiesRecord(existing, c)
 	return r.Update(ctx, existing, client.FieldOwner(fieldOwner))
 }

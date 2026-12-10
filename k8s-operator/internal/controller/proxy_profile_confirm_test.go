@@ -26,6 +26,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -490,6 +491,7 @@ func TestReconcileProxyProfileMapWithoutAMap(t *testing.T) {
 // says every proxy held it, and a replica started since mounts it.
 func TestASettledMapReadsNoReplica(t *testing.T) {
 	agent := a2aTestAgent()
+	agent.Status.Conditions = []metav1.Condition{{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionTrue, Reason: reasonProxyProfileMapAllReplicas}}
 	config := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{{ServiceAccount: "sa-a", Profile: "a", Tier: "read"}}}
 	settled := identitiesSecretFor(agent, config, encodeProfileIdentityDigests(profileIdentityDigests(config)))
 	kp := confirmTestPod(agent, "kp-a", time.Now().Add(-time.Hour))
@@ -509,5 +511,65 @@ func TestASettledMapReadsNoReplica(t *testing.T) {
 	grown := credentialProxyProfileConfig{Identities: append(slices.Clone(config.Identities), credentialProxyProfileIdentity{ServiceAccount: "sa-b", Profile: "b", Tier: "read"})}
 	if proxyProfileMapSettled(settled, grown) {
 		t.Error("a grown map reads as settled")
+	}
+}
+
+// Unbind and bind again inside one roll: the map comes back byte for byte to
+// the one recorded, but a replica may still hold the map in between, which
+// refuses the profile. The write in between cut it from the record, so it is
+// held until confirmed afresh. One whose tier changes and changes back is
+// the same.
+func TestARebindWithinARollIsConfirmedAfresh(t *testing.T) {
+	agent := a2aTestAgent()
+	ab := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{
+		{ServiceAccount: "sa-a", Profile: "a", Tier: "read"},
+		{ServiceAccount: "sa-b", Profile: "b", Tier: "read"},
+	}}
+	a := credentialProxyProfileConfig{Identities: ab.Identities[:1]}
+	bWrite := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{ab.Identities[0], {ServiceAccount: "sa-b", Profile: "b", Tier: "write"}}}
+	for name, between := range map[string]credentialProxyProfileConfig{"unbound": a, "tier changed": bWrite} {
+		t.Run(name, func(t *testing.T) {
+			secret := identitiesSecretFor(agent, ab, encodeProfileIdentityDigests(profileIdentityDigests(ab)))
+			if err := ctrl.SetControllerReference(agent, secret, setupScheme()); err != nil {
+				t.Fatal(err)
+			}
+			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, secret).Build()
+			r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme()}
+			ctx := context.Background()
+			for _, c := range []credentialProxyProfileConfig{between, ab} {
+				if err := r.ensureProfileIdentitiesSecret(ctx, agent, c); err != nil {
+					t.Fatal(err)
+				}
+			}
+			held, err := proxyHeldProfiles(ctx, cl, agent, []string{"a", "b"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(held, map[string]bool{"b": true}) {
+				t.Errorf("held %v, want b alone: a's entries never changed", held)
+			}
+			live := &corev1.Secret{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(secret), live); err != nil {
+				t.Fatal(err)
+			}
+			if proxyProfileMapSettled(live, ab) {
+				t.Error("the map reads as settled, so kube-proxy's route reads no replica")
+			}
+		})
+	}
+}
+
+// A settled map whose True condition never landed (the exit write failed
+// after the record did) gets it back without a read.
+func TestASettledMapRestoresItsCondition(t *testing.T) {
+	agent := a2aTestAgent()
+	config := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{{ServiceAccount: "sa-a", Profile: "a", Tier: "read"}}}
+	agent.Status.Conditions = []metav1.Condition{{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionFalse, Reason: reasonProxyProfileMapPending}}
+	settled := identitiesSecretFor(agent, config, encodeProfileIdentityDigests(profileIdentityDigests(config)))
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, settled).Build()
+	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op", proxyGeneration: answers{}.anyPort(t)}
+	pass, err := r.reconcileProxyProfileMap(context.Background(), agent, credentialProxyProfileRead{config: config}, kubeProxyProfileState{gate: config}, time.Now())
+	if err != nil || pass.verdict == nil || pass.verdict.Status != metav1.ConditionTrue {
+		t.Errorf("got %+v, %v; want True back", pass, err)
 	}
 }

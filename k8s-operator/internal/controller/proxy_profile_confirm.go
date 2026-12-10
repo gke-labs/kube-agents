@@ -49,9 +49,12 @@ import (
 // once confirmed (profileIdentitiesConfirmedAnnotation): each profile with a
 // digest of its entries. A profile counts as loaded while its digest there
 // matches the current map's, so a profile already loaded stays loaded while
-// a later binding of another one waits. Every replica holds either the
-// recorded map or the current one, since a replica started later mounts the
-// current one.
+// a later binding of another one waits. Each write of a new map cuts the
+// record to the profiles whose entries the new map leaves unchanged
+// (pruneProfileIdentitiesRecord), in the same write: a profile unbound and
+// bound again, or whose tier changes and changes back, while a replica still
+// holds the map in between, is confirmed afresh rather than matching a record
+// from before.
 
 const (
 	// profileIdentitiesConfirmedAnnotation is on the identities Secret: the
@@ -228,6 +231,9 @@ func (r *PlatformAgentReconciler) confirmProxyProfileMap(ctx context.Context, ag
 			out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: pod.Name, Seen: reading.Generation})
 		}
 	}
+	// By name, so the replica the condition names doesn't move with the
+	// list order and rewrite the status every pass.
+	slices.SortFunc(out.Pending, func(a, b proxyReplicaPending) int { return strings.Compare(a.Pod, b.Pod) })
 	out.Confirmed = len(out.Pending) == 0 && out.Fallback == ""
 	return out, nil
 }
@@ -418,7 +424,13 @@ func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, 
 		return proxyProfileMapPass{}, err
 	}
 	if proxyProfileMapSettled(live, read.config) {
-		// Confirmed by an earlier pass, which wrote the condition.
+		// Confirmed by an earlier pass. Its condition write can have failed
+		// after the record landed, so a condition still not True is set
+		// here, with no replica read.
+		if c := meta.FindStatusCondition(agent.Status.Conditions, proxyProfileMapLoadedCondition); c == nil || c.Status != metav1.ConditionTrue {
+			return proxyProfileMapPass{verdict: &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionTrue,
+				Reason: reasonProxyProfileMapAllReplicas, Message: "every kube-proxy and broker replica holds the recorded map"}}, nil
+		}
 		return proxyProfileMapPass{}, nil
 	}
 	want := profileIdentitiesSHA256(read.config)
@@ -445,7 +457,8 @@ func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, 
 	pass := proxyProfileMapPass{verdict: proxyProfileMapVerdict(answers, want)}
 	if pass.verdict.Status != metav1.ConditionTrue {
 		pass.requeue = proxyProfileMapRecheck
-		if pass.verdict.Reason == reasonProxyProfileMapNotConfirmed {
+		if c := meta.FindStatusCondition(agent.Status.Conditions, proxyProfileMapLoadedCondition); pass.verdict.Reason == reasonProxyProfileMapNotConfirmed &&
+			(c == nil || c.Reason != reasonProxyProfileMapNotConfirmed) {
 			r.recordEvent(agent, corev1.EventTypeWarning, reasonProxyProfileMapNotConfirmed, pass.verdict.Message)
 		}
 		return pass, nil
@@ -587,4 +600,26 @@ func proxyProfileMapSettled(live *corev1.Secret, c credentialProxyProfileConfig)
 	}
 	record, ok := live.Annotations[profileIdentitiesConfirmedAnnotation]
 	return ok && record == encodeProfileIdentityDigests(profileIdentityDigests(c))
+}
+
+// pruneProfileIdentitiesRecord cuts the record on secret to the profiles
+// whose digest in c, the map about to be written, is the one recorded, and
+// drops the annotation when none is left.
+func pruneProfileIdentitiesRecord(secret *corev1.Secret, c credentialProxyProfileConfig) {
+	record, ok := secret.Annotations[profileIdentitiesConfirmedAnnotation]
+	if !ok {
+		return
+	}
+	kept := map[string]string{}
+	current := profileIdentityDigests(c)
+	for profile, digest := range decodeProfileIdentityDigests(record) {
+		if current[profile] == digest {
+			kept[profile] = digest
+		}
+	}
+	if len(kept) == 0 {
+		delete(secret.Annotations, profileIdentitiesConfirmedAnnotation)
+		return
+	}
+	secret.Annotations[profileIdentitiesConfirmedAnnotation] = encodeProfileIdentityDigests(kept)
 }
