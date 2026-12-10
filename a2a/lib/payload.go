@@ -1478,11 +1478,12 @@ type AgentCard struct {
 	// profile's own list. A card from an operator that predates the field
 	// names none, so such a check refuses every script.
 	Scripts []string `json:"scripts,omitempty"`
-	// Concurrency is the most of the profile's tasks that run at once
-	// (AgentProfile spec.concurrency, #8830). The gateway reads it to tell a
-	// requester, at submit, that the profile is already running that many
-	// and the new task waits for one to finish. A card from an operator that
-	// predates the field has none (0), and no such notice is shown.
+	// Concurrency is the most of the profile's tasks of one kind, top-level
+	// or delegated, that run at once (AgentProfile spec.concurrency, #8830).
+	// The gateway reads it to tell a requester, at submit, that the profile
+	// already has that many of the new task's kind, so the task is queued. A
+	// card from an operator that predates the field has none (0), and no such
+	// notice is shown.
 	Concurrency int `json:"concurrency,omitempty"`
 }
 

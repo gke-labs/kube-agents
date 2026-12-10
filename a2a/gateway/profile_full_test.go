@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -351,5 +354,124 @@ func TestTheHoldNoticeAndTheAtLimitNoticeDontFlap(t *testing.T) {
 			got := last()
 			return got != "" && !strings.Contains(got, "⏳")
 		})
+	}
+}
+
+// The reread under the lock: a record that moved on to another task, or a
+// line already past submitted, takes no at-limit edit.
+func TestTheAtLimitEditNeedsTheTaskStillOnItsSubmittedLine(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	running := seedProfileTask(t, r, "console:reread/running", "task-running", "msg-running", consoleBackend, time.Minute)
+	publishProfileStatus(t, r, running, "task-running", lib.StateWorking, false)
+
+	moved := seedProfileTask(t, r, "console:reread/moved", "task-moved", "msg-moved", consoleBackend, 0)
+	moved.ActiveTask.TaskID = "task-later"
+	if err := r.g.reg.Put(ctx, moved); err != nil {
+		t.Fatal(err)
+	}
+	r.g.noticeProfileFull("console:reread/moved", "task-moved", "cluster", false, 1)
+	if got := queuedEdits(r.adapter, "msg-moved"); len(got) != 0 {
+		t.Fatalf("a record that moved on to another task got the notice: %q", got)
+	}
+
+	seedProfileTask(t, r, "console:reread/working", "task-working", "msg-working", consoleBackend, 0)
+	r.g.mu.Lock()
+	r.g.relays["task-working"].state = lib.StateWorking
+	r.g.mu.Unlock()
+	r.g.noticeProfileFull("console:reread/working", "task-working", "cluster", false, 1)
+	if got := queuedEdits(r.adapter, "msg-working"); len(got) != 0 {
+		t.Fatalf("a line already past submitted got the notice: %q", got)
+	}
+}
+
+// The count reads the newest entries first and stops at the limit, so a
+// week of older history behind a running task never spends the read cap.
+func TestTheAtLimitCountReadsNewestFirstAndStopsAtTheLimit(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	for i := range profileFullReadCap + 5 {
+		// Old and never started: each costs a read, and none counts.
+		seedProfileTask(t, r, fmt.Sprintf("console:aa-old-%02d", i), fmt.Sprintf("task-old-%02d", i), "",
+			consoleBackend, defaultFirstEventGrace+time.Hour)
+	}
+	// Last in key order, newest by submission.
+	running := seedProfileTask(t, r, "console:zz-running", "task-zz-running", "", consoleBackend, time.Second)
+	publishProfileStatus(t, r, running, "task-zz-running", lib.StateWorking, false)
+	n, err := r.g.profileOutstanding(ctx, "cluster", "task-new", false, 1)
+	if err != nil || n != 1 {
+		t.Fatalf("outstanding = %d, %v; want 1 from the newest entry, read first", n, err)
+	}
+}
+
+// A line edit that fails takes the mark off again, so the waiting notice
+// isn't kept off a line that never got the at-limit notice.
+func TestAFailedAtLimitEditTakesItsMarkOff(t *testing.T) {
+	t.Parallel()
+	r := startRig(t)
+	ctx := context.Background()
+	running := seedProfileTask(t, r, "console:fail/running", "task-running", "msg-running", consoleBackend, time.Minute)
+	publishProfileStatus(t, r, running, "task-running", lib.StateWorking, false)
+	seedProfileTask(t, r, "console:fail/new", "task-new", "msg-new", consoleBackend, 0)
+	r.adapter.mu.Lock()
+	r.adapter.failEdits = 1
+	r.adapter.mu.Unlock()
+	r.g.noticeProfileFull("console:fail/new", "task-new", "cluster", false, 1)
+	rec, _ := r.g.reg.Get(ctx, "console:fail/new")
+	if !rec.ActiveTask.ProfileFullAt.IsZero() {
+		t.Fatal("the mark stayed after the edit failed, so the waiting notice would skip this line")
+	}
+}
+
+// A profile turn whose submission never reached the bus is over: its entry
+// is marked ended, so the at-limit count doesn't take it for a request
+// waiting ahead of the next one.
+func TestAProfileTurnThatNeverReachedTheBusIsNotCounted(t *testing.T) {
+	t.Parallel()
+	r := startProfileRigWithLogs(t)
+	ctx := context.Background()
+	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Concurrency: 1})
+	narrowProfileSubmits(t, r.url)
+	conv := "console:tab-nobus"
+	turn := profileTurn(conv, "chat", nil)
+	turn.Backend, turn.AuthorID = consoleBackend, consoleAuthor
+	r.adapter.inbox <- turn
+	waitFor(t, "the publish failure", loggedContaining(r, "task publish failed"))
+	rec := waitForRecord(t, r, conv, "the failed turn's entry", func(rec *SessionRecord) bool {
+		return len(rec.Tasks) > 0
+	})
+	if !rec.Tasks[len(rec.Tasks)-1].TerminalObserved {
+		t.Fatalf("the failed turn's entry isn't marked ended: %+v", rec.Tasks[len(rec.Tasks)-1])
+	}
+	if n, err := r.g.profileOutstanding(ctx, "chat", "task-next", false, 1); err != nil || n != 0 {
+		t.Fatalf("outstanding = %d, %v; want 0", n, err)
+	}
+}
+
+// narrowProfileSubmits makes PROFILE_SUBMITS take no submission, so a
+// profile task's publish fails.
+func narrowProfileSubmits(t *testing.T, url string) {
+	t.Helper()
+	nc, err := nats.Connect(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := js.Stream(ctx, lib.ProfileSubmitStream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := stream.CachedInfo().Config
+	cfg.Subjects = []string{"a2a.submit.nobody.>"}
+	if _, err := js.UpdateStream(ctx, cfg); err != nil {
+		t.Fatal(err)
 	}
 }

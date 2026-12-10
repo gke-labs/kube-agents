@@ -158,6 +158,13 @@ func (g *Gateway) noticeProfileFull(key, taskID, profile string, child bool, lim
 		return
 	}
 	if !g.editLine(key, cur.StatusMsgID, line, taskID) {
+		// The line still shows what it showed before, so the mark comes off:
+		// left on, it would keep the waiting notice off a line that never
+		// got this one.
+		cur.ProfileFullAt = time.Time{}
+		if err := g.reg.Put(ctx, fresh); err != nil {
+			g.log.Error("at-limit notice: record write failed after the edit failed", "conversation", key, "err", err)
+		}
 		return
 	}
 	rs.lastLine = line
