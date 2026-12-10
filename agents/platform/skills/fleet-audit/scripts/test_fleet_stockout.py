@@ -1867,6 +1867,9 @@ class SharedReservationReferenceTest(unittest.TestCase):
     def reference(self, name: str = SHARED_RES) -> str:
         return fs.SHARED_RESERVATION_REFERENCE.format(owner=self.OWNER, name=name)
 
+    def consumer_side(self, name, agents):
+        return fs.SHARED_RESERVATION_CONSUMER_SIDE.format(owner=self.OWNER, name=name, agents=agents)
+
     def excerpt(self, reservation: dict, owner: str | None = OWNER) -> str:
         return fs.check_reservation(reservation, frozenset({self.OWNER}), owner=owner)["excerpt"]
 
@@ -1877,7 +1880,10 @@ class SharedReservationReferenceTest(unittest.TestCase):
 
     def test_an_organization_share_names_it_too(self):
         excerpt = self.excerpt(v1_reservation(ORG_RES))
-        self.assertEqual(excerpt.split(fs.EXCERPT_SEPARATOR)[1:], [self.reference(ORG_RES), fs.SHARED_WITH_ORGANIZATION])
+        self.assertEqual(
+            excerpt.split(fs.EXCERPT_SEPARATOR)[1:],
+            [self.reference(ORG_RES), self.consumer_side(ORG_RES, fs.SHARED_RESERVATION_SERVICE_AGENT_ANY), fs.SHARED_WITH_ORGANIZATION],
+        )
 
     def test_no_reference_where_only_the_owner_consumes_it(self):
         """A local reservation, or a share that names no consumer besides the
@@ -1913,6 +1919,10 @@ class SharedReservationReferenceTest(unittest.TestCase):
         self.assertEqual(
             hit["excerpt"],
             f"inUseCount=0/4 (0% used, 4 idle); a project besides the owner may consume it as projects/{self.OWNER}/reservations/{SHARED_RES}; "
+            f"a consumer project names it as --reservation-affinity=specific --reservation=projects/{self.OWNER}/reservations/{SHARED_RES} "
+            f"on a node pool, or name: {SHARED_RES} with project: {self.OWNER} in a ComputeClass, and finds it only once the owner "
+            "project grants a custom role holding compute.reservations.list to the consumer's GKE service agent: "
+            f"service-{CAPTURED_CONSUMER_NUMBER}@container-engine-robot.iam.gserviceaccount.com; "
             "shareType=SPECIFIC_PROJECTS with 1 consumer project(s) besides the owner; "
             f"in the declared scope (0): none; outside the declared scope (1): {CAPTURED_CONSUMER_NUMBER}",
         )
@@ -2378,7 +2388,11 @@ class SharedReservationScopeTest(unittest.TestCase):
         self.assertEqual(
             excerpts["Reservation/us-east4-b:prod-org-res"],
             "inUseCount=1/8 (12% used, 7 idle); a project besides the owner may consume it as "
-            f"projects/capacity-host/reservations/capacity-host-prod-org-res; {fs.SHARED_WITH_ORGANIZATION}",
+            "projects/capacity-host/reservations/capacity-host-prod-org-res; "
+            + fs.SHARED_RESERVATION_CONSUMER_SIDE.format(
+                owner="capacity-host", name="capacity-host-prod-org-res", agents=fs.SHARED_RESERVATION_SERVICE_AGENT_ANY
+            )
+            + f"; {fs.SHARED_WITH_ORGANIZATION}",
         )
 
     def test_the_shared_excerpt_carries_the_owner_qualified_reference(self):
@@ -2389,7 +2403,7 @@ class SharedReservationScopeTest(unittest.TestCase):
         self.assertTrue(
             shared.startswith(
                 "inUseCount=1/8 (12% used, 7 idle); a project besides the owner may consume it as "
-                "projects/capacity-host/reservations/capacity-host-prod-shared-res; shareType=SPECIFIC_PROJECTS"
+                "projects/capacity-host/reservations/capacity-host-prod-shared-res; a consumer project names it as "
             ),
             shared,
         )
@@ -9874,6 +9888,68 @@ class TpuNapLimitUnsetTest(unittest.TestCase):
         self.assertIn(audit_report.CHECK_PHRASES[fs.TPU_NAP_LIMIT_UNSET].format(object="<object>"), section)
         self.assertIn("--autoprovisioning-config-file", section)
         self.assertNotIn("--autoprovisioning-resource-limits", section)
+
+
+class SharedReservationConsumerSideTest(unittest.TestCase):
+    """#8343: the (c) excerpt tells a consumer project how to use a reservation
+    another project owns: the reference it writes and the grant it needs."""
+
+    OWNER = "owner-project"
+
+    def side(self, share):
+        return fs.shared_reservation_consumer_side(self.OWNER, SHARED_RES, share)
+
+    def test_each_numbered_consumer_gets_its_own_service_agent(self):
+        side = self.side(fs.ReservationShare(fs.SHARE_TYPE_SPECIFIC_PROJECTS, ("100000000002", "100000000003")))
+        self.assertIn(f"--reservation=projects/{self.OWNER}/reservations/{SHARED_RES} on a node pool", side)
+        self.assertIn(f"name: {SHARED_RES} with project: {self.OWNER} in a ComputeClass", side)
+        self.assertIn("compute.reservations.list", side)
+        self.assertTrue(
+            side.endswith(
+                "service-100000000002@container-engine-robot.iam.gserviceaccount.com, "
+                "service-100000000003@container-engine-robot.iam.gserviceaccount.com"
+            ),
+            side,
+        )
+
+    def test_a_consumer_named_by_id_leaves_its_number_to_the_reader(self):
+        side = self.side(fs.ReservationShare(fs.SHARE_TYPE_SPECIFIC_PROJECTS, ("consumer-proj",)))
+        self.assertTrue(side.endswith("service-<project number of consumer-proj>@container-engine-robot.iam.gserviceaccount.com"), side)
+
+    def test_an_organization_share_names_no_consumer(self):
+        side = self.side(fs.ReservationShare(fs.SHARE_TYPE_ORGANIZATION, ()))
+        self.assertTrue(side.endswith(fs.SHARED_RESERVATION_SERVICE_AGENT_ANY), side)
+
+    def test_past_the_cap_the_rest_are_counted(self):
+        consumers = tuple(f"1000000000{i:02d}" for i in range(fs.SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX + 3))
+        side = self.side(fs.ReservationShare(fs.SHARE_TYPE_SPECIFIC_PROJECTS, consumers))
+        self.assertEqual(side.count("container-engine-robot"), fs.SHARED_RESERVATION_SERVICE_AGENTS_NAMED_MAX)
+        self.assertTrue(side.endswith("and 3 more"), side)
+
+    def test_only_a_reservation_consumed_elsewhere_carries_it(self):
+        for share in (None, {"shareType": "LOCAL"}, project_map()):
+            with self.subTest(share=share):
+                hit = fs.check_reservation(v1_reservation(SHARED_RES, shareSettings=share), owner=self.OWNER)
+                self.assertNotIn("container-engine-robot", hit["excerpt"])
+        hit = fs.check_reservation(v1_reservation(SHARED_RES, shareSettings=project_map(OUT_OF_SCOPE_CONSUMER)), owner=None)
+        self.assertNotIn("container-engine-robot", hit["excerpt"])
+
+    def test_a_long_share_keeps_the_excerpt_under_the_clip(self):
+        """Twelve numbered consumers and ten declared projects whose number was
+        not read: the longest split §3.10 asks for still fits audit_report's clip."""
+        import audit_report
+        consumers = {f"1000000000{i:02d}": {"projectId": f"1000000000{i:02d}"} for i in range(12)}
+        declared = frozenset(f"declared-project-{i:02d}" for i in range(10))
+        numbers = fs.ScopeNumbers({}, False, tuple((p, "the read failed") for p in sorted(declared)))
+        res = v1_reservation(SHARED_RES, shareSettings={"shareType": "SPECIFIC_PROJECTS", "projectMap": consumers})
+        hit = fs.check_reservation(res, declared, lambda wanted: numbers, owner=self.OWNER)
+        self.assertLessEqual(len(hit["excerpt"]), audit_report.MAX_EXCERPT_CHARS, hit["excerpt"])
+
+    def test_the_procedure_points_at_the_excerpt(self):
+        """§3.10 says the consumer side is in the excerpt, to be stated as given."""
+        sop = Path(__file__).resolve().parents[3] / "governance" / "stockout_prevention_sop.md"
+        section = sop.read_text().split("(`reservation-mismatch-risk`)")[1].split("\n#### ")[0]
+        self.assertIn("a consumer project names it as", section)
 
 
 if __name__ == "__main__":
