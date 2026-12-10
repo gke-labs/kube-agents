@@ -382,7 +382,14 @@ func cardFilingStub(t *testing.T, b **Bridge, hold map[int]<-chan struct{}, file
 // marks filed is one the bridge knows of.
 func startLostRouteBridge(t *testing.T, url string, b **Bridge, hold map[int]<-chan struct{}, files ...int) *apiStub {
 	t.Helper()
-	store := newRouteStore(t, http.StatusInternalServerError)
+	return startCardRouteBridge(t, url, b, http.StatusInternalServerError, hold, files...)
+}
+
+// startCardRouteBridge is startLostRouteBridge with a route store that
+// answers every PUT with storeStatus.
+func startCardRouteBridge(t *testing.T, url string, b **Bridge, storeStatus int, hold map[int]<-chan struct{}, files ...int) *apiStub {
+	t.Helper()
+	store := newRouteStore(t, storeStatus)
 	stub := cardFilingStub(t, b, hold, files...)
 	*b = startAPIBridge(t, url, stub, func(c *Config) {
 		c.RouteURL, c.RouteKey = store.srv.URL, "kv-key"
@@ -601,6 +608,55 @@ func TestAPI_AConsoleTurnDropsTheNoteForACarriedCardItsWaitSettles(t *testing.T)
 	}
 	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; strings.Contains(got, routeLostNote) {
 		t.Fatalf("answer = %q, want no route-lost note: the carried card settled in this turn", got)
+	}
+}
+
+// On a recorded route, a console task whose final wait gives up on the board
+// while turn 1's card is carried still hands off: that card is running and
+// will report into the conversation, though the turn's start cleared
+// cardsFiled (#8913). A carried card the final wait settles hands off nothing.
+func TestAPI_AConsoleTaskHandsOffACardCarriedPastItsLastWait(t *testing.T) {
+	running := []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}
+	for _, tc := range []struct {
+		name  string
+		final func() ([]kanbanCardRow, error)
+		want  bool
+	}{
+		{"board gone", func() ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, true},
+		{"board unreadable", func() ([]kanbanCardRow, error) { return nil, errors.New("board unreadable") }, true},
+		{"carried card settled", func() ([]kanbanCardRow, error) {
+			return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "done", Result: "3 pods"}}, nil
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastCardPolls(t)
+			_, url := startServer(t)
+			var b *Bridge
+			release := make(chan struct{})
+			stub := startCardRouteBridge(t, url, &b, http.StatusOK, map[int]<-chan struct{}{1: release}, 1)
+			readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+				if len(stub.seen()) >= 2 {
+					return tc.final()
+				}
+				return running, nil
+			})
+			c := gatewayClient(t, url)
+
+			origin := submitFrom(t, c, "task-console-handoff", "ctx-console-handoff", "console:tab-handoff", "check the fleet")
+			waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+			sendSteer(t, c, origin, "thanks")
+			waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+			close(release)
+			task := waitTerminal(t, c, origin.TaskID)
+			if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+				t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+			}
+			art := task.Artifact(lib.ArtifactHandoff)
+			got := art != nil && len(art.Parts) == 1 && art.Parts[0].Text == lib.HandoffCards
+			if got != tc.want {
+				t.Fatalf("handoff artifact = %+v, want present=%v", art, tc.want)
+			}
+		})
 	}
 }
 
