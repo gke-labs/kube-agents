@@ -529,8 +529,12 @@ readonly SCOPE_PROBE_DENIED=1
 readonly SCOPE_PROBE_UNDECIDED=2
 # kubectl's answers for a cluster that serves no PlatformAgent type at all, and
 # helm's for a release that does not exist: on a first adoption both mean there
-# is nothing live to protect, not that the read failed.
-readonly KUBECTL_NO_RESOURCE_TYPE_PATTERN="the server doesn't have a resource type|could not find the requested resource"
+# is nothing live to protect, not that the read failed. kubectl's are anchored
+# to the start of its own failure line: when client-go's discovery meets
+# another API group that answers 404, it logs "couldn't get resource list for
+# <group>: the server could not find the requested resource" to the same
+# stderr, whatever became of the read.
+readonly KUBECTL_NO_RESOURCE_TYPE_PATTERN="^(error: the server doesn't have a resource type|Error from server \\(NotFound\\): .*the server could not find the requested resource)"
 readonly HELM_RELEASE_NOT_FOUND_PATTERN="release: not found"
 # gcloud's answer for a cluster that does not exist. Any other describe failure
 # (auth expiry, a 403, a network blip) is a cluster that could not be read.

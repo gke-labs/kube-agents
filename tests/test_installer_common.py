@@ -4710,6 +4710,20 @@ class ScopeKeysReachTheTfvarsTest(unittest.TestCase):
                 self.assertFalse(dest.exists())
 
 
+# What kubectl prints to stderr for a PlatformAgent list that fails.
+# client-go's discovery line for another API group that answers 404, which
+# comes before kubectl's own line whenever discovery meets such a group:
+_KUBECTL_DISCOVERY_404 = ('E1209 10:15:07.529902   78671 memcache.go:287] "Unhandled Error" err="couldn\'t get '
+                          'resource list for external.metrics.k8s.io/v1beta1: the server could not find the '
+                          'requested resource"\n')
+# A discovery cache that still lists the type after its CRD went:
+_KUBECTL_STALE_DISCOVERY = ('Error from server (NotFound): Unable to list "kubeagents.x-k8s.io/v1alpha1, '
+                            'Resource=platformagents": the server could not find the requested resource '
+                            "(get platformagents.kubeagents.x-k8s.io)\n")
+# RBAC refuses the list:
+_KUBECTL_LIST_DENIED = ('Error from server (Forbidden): platformagents.kubeagents.x-k8s.io is forbidden: User "x" '
+                        'cannot list resource "platformagents" in API group "kubeagents.x-k8s.io" at the cluster scope\n')
+
 _LIVE_SCOPE_CR = (
     '{"items":[{"metadata":{"name":"platform-agent"},"spec":{"scope":{"projects":["p3-project","p2-project"],'
     '"exclude":{"clusters":[{"projectId":"p2-project","location":"us-central1","clusterName":"c1"}]}}}}]}'
@@ -4735,7 +4749,8 @@ class PreApplyScopeCheckTest(unittest.TestCase):
     def _run(self, cr, record, keys=None, mode="", context_present=True, served=None, latest_failed=True,
              python_noise=False):
         """cr / record: a JSON string the stub prints, or one of the failure
-        spellings: 'notype', 'norelease', 'err'. served: the values of the
+        spellings: 'notype', 'norelease', 'err', and for the CR 'stale' and
+        'denied', each after client-go's discovery 404 line. served: the values of the
         previous revision; with latest_failed the history reads deployed then
         failed, otherwise superseded then deployed."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -4745,6 +4760,8 @@ class PreApplyScopeCheckTest(unittest.TestCase):
             cr_case = {
                 "notype": 'echo "error: the server doesn\x27t have a resource type \\"platformagents\\"" >&2; exit 1',
                 "err": 'echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1',
+                "stale": f"printf '%s' {shlex.quote(_KUBECTL_DISCOVERY_404 + _KUBECTL_STALE_DISCOVERY)} >&2; exit 1",
+                "denied": f"printf '%s' {shlex.quote(_KUBECTL_DISCOVERY_404 + _KUBECTL_LIST_DENIED)} >&2; exit 1",
             }.get(cr, f"printf '%s\\n' '{cr}'; exit 0")
             record_case = {
                 "norelease": 'echo "Error: release: not found" >&2; exit 1',
@@ -4810,6 +4827,7 @@ class PreApplyScopeCheckTest(unittest.TestCase):
     def test_nothing_live_to_protect_passes_silently(self):
         for label, cr in (
             ("no PlatformAgent type served", "notype"),
+            ("a type the discovery cache still lists", "stale"),
             ("no PlatformAgent", '{"items":[]}'),
             ("a CR without a scope block", '{"items":[{"metadata":{"name":"platform-agent"},"spec":{}}]}'),
             ("a present but empty block", '{"items":[{"metadata":{"name":"platform-agent"},"spec":{"scope":{}}}]}'),
@@ -5087,6 +5105,8 @@ class PreApplyScopeCheckTest(unittest.TestCase):
     def test_a_read_that_cannot_decide_fails_closed_unless_warning(self):
         for label, cr, record in (
             ("the CR", "err", "norelease"),
+            # The discovery line carries the 404 text of a type not served.
+            ("the CR, refused beside a discovery 404", "denied", "norelease"),
             ("the record", _LIVE_SCOPE_CR, "err"),
             ("two PlatformAgents",
              '{"items":[{"metadata":{"name":"a"},"spec":{"scope":{"projects":["p2-project"]}}},{"metadata":{"name":"b"},"spec":{}}]}',
@@ -5115,25 +5135,36 @@ class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
     as "today", would deploy the A2A stack at its own tag for it before the run
     replaces it, and keep it when a later step fails (#8638). A stored mode is left
     alone, a cluster that serves no PlatformAgent type is a first install, and a
-    read or a patch that fails applies no CRD.
+    read or a patch that fails applies no CRD. Only kubectl's own failure line
+    says the type is not served.
     """
 
     _CONTEXT = "gke_test-project_us-central1_test-cluster"
     _NOT_SERVED = "not-served"
+    _STALE_DISCOVERY = "stale-discovery"
     _UNREACHABLE = "unreachable"
+    _DENIED = "denied"
+    _LIST_ERRORS = {
+        _NOT_SERVED: 'error: the server doesn\'t have a resource type "platformagents"\n',
+        _STALE_DISCOVERY: _KUBECTL_STALE_DISCOVERY,
+        _UNREACHABLE: "Unable to connect to the server: dial tcp: i/o timeout\n",
+        _DENIED: _KUBECTL_LIST_DENIED,
+    }
 
-    def _run(self, listing, patch_rc=0, errexit=False):
+    def _run(self, listing, patch_rc=0, errexit=False, discovery_404=False):
         """listing: what kubectl prints for the list's jsonpath, one
-        "<namespace> <name> <mode>" line per PlatformAgent, or _NOT_SERVED or
-        _UNREACHABLE. Returns the process and kubectl's calls in order."""
+        "<namespace> <name> <mode>" line per PlatformAgent, or a key of
+        _LIST_ERRORS, printed after client-go's discovery 404 line with
+        discovery_404. Returns the process and kubectl's calls in order."""
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = pathlib.Path(tmp) / "bin"
             bin_dir.mkdir()
             calls = pathlib.Path(tmp) / "kubectl-calls"
-            list_case = {
-                self._NOT_SERVED: 'echo "error: the server doesn\x27t have a resource type \\"platformagents\\"" >&2; exit 1',
-                self._UNREACHABLE: 'echo "Unable to connect to the server: dial tcp: i/o timeout" >&2; exit 1',
-            }.get(listing, f"printf '%s' {shlex.quote(listing)}; exit 0")
+            list_case = f"printf '%s' {shlex.quote(listing)}; exit 0"
+            if listing in self._LIST_ERRORS:
+                list_stderr = pathlib.Path(tmp) / "list-stderr"
+                list_stderr.write_text((_KUBECTL_DISCOVERY_404 if discovery_404 else "") + self._LIST_ERRORS[listing])
+                list_case = f"cat {shlex.quote(str(list_stderr))} >&2; exit 1"
             kubectl = bin_dir / "kubectl"
             kubectl.write_text(
                 "#!/usr/bin/env bash\n"
@@ -5181,12 +5212,27 @@ class CrdApplyPinsAnUnsetModeTest(unittest.TestCase):
                 self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "apply"], calls)
 
     def test_no_type_served_or_no_agent_applies_the_crds_alone(self):
-        for label, listing in (("no PlatformAgent type served", self._NOT_SERVED), ("no PlatformAgent", "")):
+        for label, listing, discovery_404 in (
+            ("no PlatformAgent type served", self._NOT_SERVED, False),
+            ("no PlatformAgent type served, beside a discovery 404", self._NOT_SERVED, True),
+            ("a type the discovery cache still lists", self._STALE_DISCOVERY, False),
+            ("no PlatformAgent", "", False),
+        ):
             with self.subTest(case=label):
-                proc, calls = self._run(listing)
+                proc, calls = self._run(listing, discovery_404=discovery_404)
                 self.assertIn("rc=0", proc.stdout, proc.stdout + proc.stderr)
                 self.assertEqual([_kubectl_verb(c) for c in calls], ["get", "apply"], calls)
                 self.assertNotIn("ERROR", proc.stdout)
+
+    def test_a_failed_read_beside_a_discovery_404_applies_no_crd(self):
+        # The discovery line carries the 404 text of a type that is not served,
+        # so only kubectl's own failure line may decide.
+        for label, listing in (("denied", self._DENIED), ("unreachable", self._UNREACHABLE)):
+            with self.subTest(failed=label):
+                proc, calls = self._run(listing, discovery_404=True)
+                self.assertIn("rc=1", proc.stdout, proc.stdout + proc.stderr)
+                self.assertEqual([_kubectl_verb(c) for c in calls], ["get"], calls)
+                self.assertIn("ERROR: Could not read spec.mode from the cluster's PlatformAgents", proc.stdout)
 
     def test_each_unset_agent_is_patched_in_its_own_namespace(self):
         proc, calls = self._run("team-a agent-a \nteam-b agent-b next\nteam-c agent-c \n")
