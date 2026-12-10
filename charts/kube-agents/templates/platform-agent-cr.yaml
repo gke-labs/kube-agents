@@ -1139,6 +1139,16 @@ spec:
   schedules:
     {{- toYaml . | nindent 4 }}
   {{- end }}
+  {{- /*
+    The project planner is the one profile the broker and the gateway let
+    reach a project repository. Named only while that profile is enabled, so
+    an install without it renders no field and its pods don't roll.
+  */}}
+  {{- if and .Values.profiles .Values.profiles.projectPlanner .Values.profiles.projectPlanner.enabled }}
+  {{- include "kube-agents.crdFieldGuard" (dict "value" "profiles.projectPlanner.enabled" "path" (list) "field" "projectPlanner") }}
+  projectPlanner:
+    profile: project-planner
+  {{- end }}
   {{- $integ := .Values.platformAgent.integration }}
   {{- /* Runs the forge checks, and fails, before anything is written. */}}
   {{- $providers := include "kube-agents.forgeProviders" . }}

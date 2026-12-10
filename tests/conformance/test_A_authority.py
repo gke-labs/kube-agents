@@ -2004,6 +2004,105 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         )
         self.assertFalse(decision.allowed)
 
+    def test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs(self) -> None:
+        # I-145: a report credential also reaches the seven read verbs a
+        # repository-read credential reaches, but only for a built-in run of a
+        # schedule REPORT_VCS_READ_SCHEDULES lists, on the profile listed for
+        # it. The table ships empty, so the readers are inert until a later
+        # release names a schedule. Driven through _admit_task with a gate
+        # that admits a stand-in, with one schedule listed for the test.
+        cp = h.credential_proxy
+        self.assertEqual({}, dict(cp.REPORT_VCS_READ_SCHEDULES), "the readers ship before any schedule is listed")
+        principal = cp.Principal(workload="w", uid="u", role=cp.CALLER_ROLE_PROFILE, pod="p", pod_uid="u")
+
+        def tick(**over):
+            # The stand-in carries a write permit the verifier would never
+            # pass on a report credential, so the gate is seen holding the
+            # writes on its own.
+            trigger = dict(name="schedule/project-review", origin="builtin", stream="project-review")
+            changes = over.pop("trigger", {})
+            trigger.update(changes or {})
+            fields = dict(
+                report_only=True, repo_read_only=False, claims_only=False, profile="project-planner",
+                trigger=None if changes is None else types.SimpleNamespace(**trigger),
+                permits=frozenset({cp.VCS_PROPOSAL_CREATE_PERMIT}),
+            )
+            fields.update(over)
+            return types.SimpleNamespace(**fields)
+
+        def admit(task, method: str, path: str) -> tuple[bool, list]:
+            class Admits:
+                def admit(self, principal, token):
+                    return dataclasses.replace(principal, task=task, task_target=None)
+
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.headers = email.message.Message()
+            handler.headers[cp.TASK_CREDENTIAL_HEADER] = "a-report-credential"
+            handler.command, handler.path = method, path
+            handler.profile_gate = Admits()
+            replies: list = []
+            handler._json = lambda status, body: replies.append((status, body))
+            return handler._admit_task(principal), replies
+
+        reads = [("POST", f"/v1/vcs/{verb}") for verb in sorted(cp.REPO_READ_VCS_VERBS)]
+        self.assertEqual(7, len(reads))
+        # Shipped empty: a tick of any schedule keeps the audit-report routes alone.
+        for method, path in reads:
+            with self.subTest(table="shipped", path=path):
+                admitted, replies = admit(tick(), method, path)
+                self.assertFalse(admitted)
+                self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        original = cp.REPORT_VCS_READ_SCHEDULES
+        cp.REPORT_VCS_READ_SCHEDULES = types.MappingProxyType({"project-review": "project-planner"})
+        try:
+            for method, path in reads + [("GET", "/v1/audit-reports/project-review/acme%2Fgitops/latest")]:
+                with self.subTest(listed=path):
+                    admitted, replies = admit(tick(), method, path)
+                    self.assertTrue(admitted, replies)
+            refused = [
+                ("POST", "/v1/exec"),
+                ("POST", h.mcp_policy.MCP_RELAY_PREFIX + "gke"),
+                ("GET", cp.API_RELAY_PREFIX + "projects/proj-a"),
+                ("GET", "/v1/a-route-added-later"),
+                ("GET", "/v1/vcs/clone"),
+                ("POST", "/v1/vcs/clone?x=1"),
+                ("POST", "/v1/vcs/issue_list"),
+                ("POST", "/v1/vcs/capabilities"),
+            ]
+            refused += [("POST", f"/v1/vcs/{verb}") for verb in sorted(
+                cp.ROLE_VCS_VERBS[cp.CALLER_ROLE_PROFILE] - cp.REPO_READ_VCS_VERBS
+            )]
+            self.assertIn(("POST", "/v1/vcs/proposal-create"), refused)
+            self.assertIn(("POST", "/v1/vcs/publish"), refused)
+            for method, path in refused:
+                with self.subTest(listed_refused=path):
+                    admitted, replies = admit(tick(), method, path)
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+            # Only that schedule, as a built-in run, on that profile.
+            for name, task in (
+                ("another schedule", tick(trigger=dict(name="schedule/other", stream="other"))),
+                ("another profile", tick(profile="fleet-audit")),
+                ("a padded profile", tick(profile=" project-planner")),
+                ("not a built-in", tick(trigger=dict(origin="user"))),
+                ("a name the stream doesn't make", tick(trigger=dict(name="schedule/other"))),
+                ("no stream", tick(trigger=dict(name="schedule/", stream=""))),
+                ("no trigger", tick(trigger=None)),
+            ):
+                with self.subTest(refused=name):
+                    admitted, replies = admit(task, "POST", "/v1/vcs/clone")
+                    self.assertFalse(admitted)
+                    self.assertEqual(cp.RULE_REPORT_CREDENTIAL_ROUTE, replies[0][1]["rule"])
+        finally:
+            cp.REPORT_VCS_READ_SCHEDULES = original
+        # On a project repository the planner-only gate still decides: the
+        # tick's profile reads one with clone alone, and only as the planner.
+        role = cp.CALLER_ROLE_PROFILE
+        self.assertIsNone(cp.project_read_refusal(role, "project-planner", "project-planner", "clone"))
+        self.assertEqual(cp.RULE_PROJECT_VERB, cp.project_read_refusal(role, "project-planner", "project-planner", "issue-list"))
+        self.assertEqual(cp.RULE_PROJECT_NOT_PLANNER, cp.project_read_refusal(role, "fleet-audit", "project-planner", "clone"))
+        self.assertEqual(cp.RULE_PROJECT_NO_PLANNER, cp.project_read_refusal(role, "project-planner", "", "clone"))
+
     def test_A3_a_claims_only_credential_is_admitted_as_no_task(self) -> None:
         # A claims-only credential (#5624): no target, a requester and
         # interactive, nothing else. The real ProfileTaskGate admits it as no
@@ -4970,6 +5069,36 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         # And a broker snapshot the broker labels project is never unpacked,
         # whatever role the caller asked to index it under.
         self.assertIn("if strings.EqualFold(strings.TrimSpace(parsed.Role), RoleProject) {", curator)
+        # And a repository the install lists in project_repos is refused
+        # before any snapshot, whatever role the caller asserts, managed
+        # included: the configured role is checked ahead of the asserted one.
+        index = curator[curator.index("func (c *Curator) IndexRepo("):]
+        index = index[: index.index("\n}\n")]
+        refusal = index.index("if repoIsConfiguredProject(repoID) {")
+        self.assertLess(refusal, index.index("resolveConfiguredRepoRole(repoID)"))
+        # The operator mounts that list alone, so the managed and context
+        # role checks stay as they were on an install with no project
+        # repository; the project list stays in the mount.
+        curator_go = (h.REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_curator.go").read_text()
+        self.assertIn("items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}", curator_go)
+        # A dream upserts what it reads: the same refusal, ahead of its snapshot.
+        dream = curator[curator.index("func (c *Curator) RunDreamForRepo("):]
+        dream = dream[: dream.index("\n}\n")]
+        self.assertLess(dream.index("if repoIsConfiguredProject(cleanRepo) {"), dream.index("syncAndCaptureDreamSnapshot("))
+
+    def test_A3_a_profile_worker_never_holds_the_project_repository_list(self) -> None:
+        # The broker answers a refused profile as if a project repository were
+        # unregistered; the worker's copy of the gitops-state ConfigMap naming
+        # them would undo that. The copy is an allowlist of keys.
+        pool = (h.REPO_ROOT / "k8s-operator/internal/controller/agentprofile_pool.go").read_text()
+        line = next(l for l in pool.splitlines() if l.startswith("var profileGitopsStateKeys = "))
+        self.assertNotIn("Project", line)
+        self.assertNotIn("project_repos", line)
+        # Nor an entry of the copied lists that names a project repository
+        # (one moved to the project role keeps its old entry); an unreadable
+        # project list makes both lists unusable.
+        self.assertIn("clean, ok := profileWorkerRepoList(v, hidden)", pool)
+        self.assertIn("if !ok || !projectReadable {", pool)
 
 
 class A4DelegationAttenuates(unittest.TestCase):

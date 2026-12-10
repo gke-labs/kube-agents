@@ -2221,7 +2221,7 @@ platformAgent:
     # repositories:
     #   - forge: github
     #     repository: infra       # URL, scp remote, namespace/path, or bare name
-    #     role: gitops            # gitops (at most one), managed, or context
+    #     role: gitops            # gitops (at most one), managed, context or project
     #     baseBranch: release     # optional; see below
     #   - forge: github
     #     repository: my-org/app
@@ -2238,6 +2238,8 @@ platformAgent:
     #   managed  Any number. Read-write, with the same access as the gitops
     #            repository.
     #   context  Any number. Read-only: the agent never writes to it.
+    #   project  Any number. Project records, read only by the profile
+    #            spec.projectPlanner names; never written.
     # With more than one writable repository (gitops or managed), a pull
     # request that a person asks for outside the fleet audit has no default
     # repository: the agent uses the one that the request or the resource
@@ -2249,7 +2251,7 @@ platformAgent:
     # out. Unset means the repository's own default branch. Write the branch
     # name, or refs/heads/ and the name: a value starting with heads/, or
     # with refs/heads/ followed by refs/heads/ or heads/, is refused, since
-    # the broker would read it as another branch. A context
+    # the broker would read it as another branch. A context or project
     # repository may not set it: it is never written, and its branch pin is
     # the ref in the gitops-state ConfigMap. The `github` alias below has no
     # place for it, so a values file that sets one renders the lists. Needs

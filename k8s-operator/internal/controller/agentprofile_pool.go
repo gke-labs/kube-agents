@@ -182,6 +182,12 @@ func profileGitopsStateName(agent *agentv1alpha1.PlatformAgent) string {
 // that isn't a hostname, which the reader ignores, is left out.
 func profileWorkerGitopsStateData(src map[string]string) map[string]string {
 	out := map[string]string{}
+	// project_repos is never copied, and neither is an entry of the other
+	// lists that names a project repository (one an administrator moved to
+	// the project role: seeding only adds, so the old entry stays). A
+	// project_repos that doesn't parse could name any of them, so both lists
+	// are unusable then.
+	hidden, projectReadable := profileWorkerProjectURLs(src[gitopsStateProjectReposKey])
 	for _, key := range profileGitopsStateKeys {
 		v, ok := src[key]
 		if !ok {
@@ -189,8 +195,8 @@ func profileWorkerGitopsStateData(src map[string]string) map[string]string {
 		}
 		switch key {
 		case gitopsStateManagedReposKey, gitopsStateContextReposKey:
-			clean, ok := profileWorkerRepoList(v)
-			if !ok {
+			clean, ok := profileWorkerRepoList(v, hidden)
+			if !ok || !projectReadable {
 				clean = profileWorkerUnusableRepos
 			}
 			out[key] = clean
@@ -259,7 +265,7 @@ func (r *PlatformAgentReconciler) deleteProfileGitopsState(ctx context.Context, 
 // the caller then copies profileWorkerUnusableRepos, which the reader
 // refuses as it refuses the source's value, rather than an empty list it
 // would read as none.
-func profileWorkerRepoList(raw string) (string, bool) {
+func profileWorkerRepoList(raw string, hidden map[string]bool) (string, bool) {
 	text := strings.TrimSpace(raw)
 	if text == "" {
 		return "", true
@@ -275,6 +281,7 @@ func profileWorkerRepoList(raw string) (string, bool) {
 		return "", false
 	}
 	out := make([]map[string]string, 0, len(items))
+	dropped := 0
 	for _, item := range items {
 		var obj map[string]json.RawMessage
 		if err := json.Unmarshal(item, &obj); err != nil || obj == nil {
@@ -287,9 +294,13 @@ func profileWorkerRepoList(raw string) (string, bool) {
 			// unusable rather than copied with it, or shorter.
 			return "", false
 		}
+		if hidden[profileWorkerRepoKey(e["url"])] {
+			dropped++
+			continue
+		}
 		out = append(out, e)
 	}
-	if len(items) > 0 && len(out) == 0 {
+	if len(items) > 0 && len(out)+dropped == 0 {
 		return "", false
 	}
 	b, err := json.Marshal(out)
@@ -297,6 +308,65 @@ func profileWorkerRepoList(raw string) (string, bool) {
 		return "", false
 	}
 	return string(b), true
+}
+
+// profileWorkerProjectURLs reads project_repos as the worker copy's filter:
+// the comparison key of each entry's url, and false when the list exists but
+// can't be read.
+func profileWorkerProjectURLs(raw string) (map[string]bool, bool) {
+	clean, ok := profileWorkerRepoList(raw, nil)
+	if !ok {
+		return nil, false
+	}
+	hidden := map[string]bool{}
+	if clean == "" {
+		return hidden, true
+	}
+	var entries []map[string]string
+	if err := json.Unmarshal([]byte(clean), &entries); err != nil {
+		return nil, false
+	}
+	for _, e := range entries {
+		if k := profileWorkerRepoKey(e["url"]); k != "" {
+			hidden[k] = true
+		}
+	}
+	return hidden, true
+}
+
+// profileWorkerRepoKey reduces a repository's url to host/path, lowercased,
+// so the spellings a reader resolves to one repository compare equal: any
+// scheme, userinfo, an scp remote's ":", a www. prefix, runs of "/", a
+// trailing "/" or ".git", and a bare owner/name, which names github.com.
+func profileWorkerRepoKey(url string) string {
+	k := strings.ToLower(strings.TrimSpace(url))
+	if i := strings.Index(k, "://"); i >= 0 {
+		k = k[i+3:]
+	}
+	if at, slash := strings.Index(k, "@"), strings.Index(k, "/"); at >= 0 && (slash < 0 || at < slash) {
+		k = k[at+1:]
+	}
+	if colon, slash := strings.Index(k, ":"), strings.Index(k, "/"); colon >= 0 && (slash < 0 || colon < slash) {
+		// An scp remote (host:owner/name); a numeric port stays.
+		if rest := k[colon+1:]; rest == "" || rest[0] < '0' || rest[0] > '9' {
+			k = k[:colon] + "/" + rest
+		}
+	}
+	parts := strings.FieldsFunc(k, func(r rune) bool { return r == '/' })
+	if len(parts) == 0 {
+		return ""
+	}
+	parts[len(parts)-1] = strings.TrimSuffix(parts[len(parts)-1], ".git")
+	if len(parts) == 2 && !strings.Contains(parts[0], ".") {
+		parts = append([]string{"github.com"}, parts...)
+	}
+	// Over-matching only hides more from a worker, so github.com's other
+	// names count as github.com.
+	parts[0] = strings.TrimPrefix(parts[0], "www.")
+	if parts[0] == "ssh.github.com" {
+		parts[0] = "github.com"
+	}
+	return strings.Join(parts, "/")
 }
 
 // profileWorkerRepoEntry is one {type, url, ref} entry with its url's

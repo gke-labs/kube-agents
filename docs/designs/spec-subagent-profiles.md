@@ -466,8 +466,9 @@ What the operator renders per profile, as built (amended 10/6):
     `capabilities`, which skip the managed list, and every other write, `branch-delete`
     among them. The shim sends the credential on these calls as it does on an exec. Known
     limits: a task that names no cluster gets no targeted `proxyToken` (at most a report
-    credential, which the broker refuses here, or a repository-read one, below), so it reaches
-    no version-control verb unless its profile sets `spec.repositoryReads`; and `submit-suggestion` deletes a spent branch with
+    credential, which the broker refuses here unless its table lists the run's schedule on its
+    profile, or a repository-read one, below), so it reaches no version-control verb unless its
+    profile sets `spec.repositoryReads` or the broker lists its schedule; and `submit-suggestion` deletes a spent branch with
     `branch-delete`, so on a profile worker that one path is refused.
   - A report credential (no target, the `unattended` tier and a trigger; #5619) is refused on
     `/v1/exec` and the MCP relay before any of this runs.

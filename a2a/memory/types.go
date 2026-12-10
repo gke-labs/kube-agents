@@ -89,6 +89,7 @@ const (
 	defaultPodStateDir      = "/etc/gitops"
 	defaultManagedReposFile = "managed_repos"
 	defaultContextReposFile = "context_repos"
+	defaultProjectReposFile = "project_repos"
 	gitSuffix               = ".git"
 	schemeDelimiter         = "://"
 	githubHost              = "github.com"

@@ -917,7 +917,7 @@ kubectl patch configmap platform-agent-gitops-state -n kubeagents-system --type 
   -p '{"data":{"managed_repos":"[{\"type\":\"github\",\"url\":\"https://ghe.example.com/acme/infra\"}]","context_repos":"[]"}}'
 ```
 
-Keep the GitOps repository first in `managed_repos`, and keep each context repository on the new host in `context_repos`.
+Keep the GitOps repository first in `managed_repos`, and keep each context repository on the new host in `context_repos`. A `project_repos` list, on an install that has one, takes the same edit.
 
 #### Terraform + Helm, without `install.sh`
 

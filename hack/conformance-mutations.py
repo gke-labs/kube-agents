@@ -534,12 +534,68 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "A3-report-credential-any-route",
         "agents/platform/scripts/credential_proxy.py",
-        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path):\n",
+        ("        if task is not None and getattr(task, \"report_only\", False) and not report_credential_permits(self.command, self.path) and not report_vcs_read_permits(task, self.command, self.path):\n",
          "        if False:\n"),
         "test_A3_a_report_credential_reaches_the_audit_report_routes_alone",
         "let a report credential reach every route, since a fleet audit only "
         "ever calls the store -- until its model output calls /v1/exec with "
         "no target to confine it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-any-schedule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    profile = REPORT_VCS_READ_SCHEDULES.get(stream)\n",
+         "    profile = getattr(task, \"profile\", None)\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "let every scheduled run read repositories, since the reads are "
+        "read-only anyway -- until a fleet audit's model output clones every "
+        "managed repository under a credential nobody listed for it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-any-profile",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not profile or (getattr(task, \"profile\", None) or \"\") != profile:\n",
+         "    if not profile:\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "key the table on the schedule name alone, since names are unique -- "
+        "until a run on another profile carries the listed name",
+    ),
+    Mutation(
+        "A3-report-vcs-read-any-origin",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if trigger is None or getattr(trigger, \"origin\", \"\") != REPORT_TRIGGER_ORIGIN:\n",
+         "    if trigger is None:\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "drop the built-in check, since only built-ins run at the report tier "
+        "today -- until a trigger of another origin reaches it",
+    ),
+    Mutation(
+        "A3-report-vcs-read-name-unchecked",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not stream or getattr(trigger, \"name\", \"\") != f\"{REPORT_TRIGGER_SCHEDULE_SOURCE}/{stream}\":\n",
+         "    if not stream:\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "trust the stream claim alone, since the verifier checks it -- until a "
+        "trigger names one schedule and claims another's stream",
+    ),
+    Mutation(
+        "A3-report-vcs-read-takes-a-write",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    return repo_read_credential_permits(method, path)\n",
+         "    return True\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "admit a listed schedule on every route, since its table entry was "
+        "reviewed -- until its model output publishes a branch or calls /v1/exec",
+    ),
+    Mutation(
+        "A3-report-vcs-read-table-ships-a-schedule",
+        "agents/platform/scripts/credential_proxy.py",
+        ("REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({})\n",
+         "REPORT_VCS_READ_SCHEDULES: Mapping[str, str] = types.MappingProxyType({\"project-review\": \"project-planner\"})\n"),
+        "test_A3_a_listed_schedules_report_credential_also_reaches_the_version_control_read_verbs",
+        "list the schedule in the same release as the readers, to save one -- "
+        "so a rollback of the broker alone leaves a table entry the older "
+        "client and verifiers never shipped beside",
     ),
     Mutation(
         "A3-repo-read-credential-any-route",
@@ -747,6 +803,54 @@ MUTATIONS: list[Mutation] = [
         "unpack whatever the broker returns, since the broker admitted the "
         "curator -- a caller that names a project repository managed then has "
         "its records indexed into the shared bank",
+    ),
+    Mutation(
+        "A3-configured-project-indexed",
+        "a2a/memory/curator.go",
+        ("\tif repoIsConfiguredProject(repoID) {\n",
+         "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "leave a configured project repository to the role match and the "
+        "broker's label -- the curator then asks the broker for a snapshot of "
+        "a repository it must never index, on a caller's assertion alone",
+    ),
+    Mutation(
+        "A3-project-list-in-worker-copy",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, ",
+         "var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey, "),
+        "test_A3_a_profile_worker_never_holds_the_project_repository_list",
+        "copy every repository list to the worker, as the managed and context "
+        "ones are -- every profile then reads which project repositories the "
+        "broker answers it as unregistered",
+    ),
+    Mutation(
+        "A3-worker-copy-keeps-moved-project-entry",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("clean, ok := profileWorkerRepoList(v, hidden)", "clean, ok := profileWorkerRepoList(v, nil)"),
+        "test_A3_a_profile_worker_never_holds_the_project_repository_list",
+        "copy the managed and context lists whole, since project_repos itself "
+        "is never copied -- a repository moved to the project role keeps its "
+        "old entry, and every profile reads its name",
+    ),
+    Mutation(
+        "A3-project-dreamed",
+        "a2a/memory/curator.go",
+        ("\tif repoIsConfiguredProject(cleanRepo) {\n", "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "leave the dream path to the broker's project label, since IndexRepo "
+        "already refuses -- a dream request then snapshots a project repository "
+        "and upserts on the label alone",
+    ),
+    Mutation(
+        "A3-curator-mount-drops-project-list",
+        "k8s-operator/internal/controller/platformagent_a2a_curator.go",
+        ("items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}",
+         "items := []corev1.KeyToPath{{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey}}"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "mount the list the curator already resolves roles from -- the project "
+        "refusal then reads no file and a caller's assertion indexes a project "
+        "repository",
     ),
     Mutation(
         "A3-report-read-any-role",
