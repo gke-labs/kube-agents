@@ -23,6 +23,7 @@ const (
 
 	a2aBusVersionReasonCurrent    = "Current"             // True: the bus is on the operator's version
 	a2aBusVersionReasonStepping   = "Stepping"            // False: the walk is under way
+	a2aBusVersionReasonRollPaused = "RollPaused"          // False: the operator paused the bus roll and can't yet release it (#8688)
 	a2aBusVersionReasonHopStuck   = "HopStuck"            // False: a hop hasn't passed its gate in a2aBusWalkStuckAfter
 	a2aBusVersionReasonPinned     = "Pinned"              // True: A2A_NATS_IMAGE sets another version; not walked
 	a2aBusVersionReasonBelowFloor = "BelowSupportedFloor" // False: pinned below a2aBusSupportedFloor

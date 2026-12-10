@@ -3,8 +3,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -59,14 +62,16 @@ func a2aBusSpecImageMovesUnsafely(spec string, floor a2aBusServerVersion, hasFlo
 // a2aBusRollFrozenAnnotation marks, on the bus StatefulSet's own metadata
 // (not its pod template, so it rolls nothing), a partition this operator set
 // to freeze the roll. Only a freeze so marked is released, so a partition a
-// person set for their own reasons is never undone; and a marked freeze
-// isn't raised again, so a person lowering it to move servers forward keeps
-// their value.
+// person set for their own reasons is never undone.
 const a2aBusRollFrozenAnnotation = "kubeagents.x-k8s.io/a2a-bus-roll-frozen"
 
-// a2aBusRollFreezeNote is what the hold adds while the roll is frozen: the
-// StatefulSet's name.
-const a2aBusRollFreezeNote = "Meanwhile the operator has paused the roll of StatefulSet %s (its rollingUpdate partition is set to its replicas, and the StatefulSet is annotated " + a2aBusRollFrozenAnnotation + "), so no further server moves onto an image that would move it unsafely. It releases the partition once every server answers and the image is safe for each. Lowering the partition rolls the next server onto the StatefulSet's image as it stands, so set an image that is safe for that server first."
+// The notes the hold carries about the freeze: the StatefulSet's name, then
+// the partition.
+const (
+	a2aBusRollFreezeNote      = "Meanwhile the operator has paused the roll of StatefulSet %s at partition %d (annotated " + a2aBusRollFrozenAnnotation + "): no further server moves onto that image, and a recreated pod comes back on the revision it ran. It releases the partition once every server answers and the StatefulSet's image is safe for each; until then it sets the partition again on every reconcile."
+	a2aBusRollFreezeWholeNote = " The pods on the new revision aren't the top ordinals, so no partition keeps every pod where it is: it holds them all, and a pod on the new revision below it that is recreated comes back on the older one."
+	a2aBusRollOnDeleteNote    = "The operator can't pause the roll of StatefulSet %s: its update strategy is OnDelete, so any pod deleted comes back on the StatefulSet's image."
+)
 
 // a2aBusRollPartition is the bus StatefulSet's rollingUpdate partition, 0
 // when unset.
@@ -82,6 +87,73 @@ func a2aBusRollFrozen(sts *appsv1.StatefulSet) bool {
 	return sts != nil && sts.Annotations[a2aBusRollFrozenAnnotation] != ""
 }
 
+// a2aBusRollPending reports whether the StatefulSet has a roll its
+// controller would carry on: an update revision other than the current one.
+func a2aBusRollPending(sts *appsv1.StatefulSet) bool {
+	st := sts.Status
+	return st.UpdateRevision != "" && st.UpdateRevision != st.CurrentRevision
+}
+
+// a2aBusFreezePartition is the partition that stops the bus roll where it
+// stands, read from the live pods and the StatefulSet's update revision on
+// every call: the lowest ordinal on the update revision, so every pod keeps
+// the revision it ran when recreated (a RollingUpdate moves the top ordinals
+// first). With none on it, the replicas. When the pods on it aren't the top
+// ordinals (deleted by hand, or an earlier partition), no partition keeps
+// them all, and it is the replicas with whole set.
+func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) (partition int32, whole bool, err error) {
+	replicas := int32(1)
+	if sts.Spec.Replicas != nil {
+		replicas = *sts.Spec.Replicas
+	}
+	pods := &corev1.PodList{}
+	if err := r.podReader().List(ctx, pods, client.InNamespace(agent.Namespace), client.MatchingLabels{"app": sts.Name}); err != nil {
+		return 0, false, fmt.Errorf("listing the A2A bus pods for the roll freeze: %w", err)
+	}
+	updated := map[int32]bool{}
+	for _, p := range pods.Items {
+		ord, ok := a2aBusPodOrdinal(sts.Name, p.Name)
+		if !ok || ord >= replicas || p.DeletionTimestamp != nil {
+			continue
+		}
+		if p.Labels[appsv1.ControllerRevisionHashLabelKey] == sts.Status.UpdateRevision {
+			updated[ord] = true
+		}
+	}
+	lowest := replicas
+	for ord := range updated {
+		lowest = min(lowest, ord)
+	}
+	for ord := lowest; ord < replicas; ord++ {
+		if !updated[ord] && podExists(pods, sts.Name, ord) {
+			return replicas, true, nil
+		}
+	}
+	return lowest, false, nil
+}
+
+// a2aBusPodOrdinal is the ordinal of a pod of StatefulSet name.
+func a2aBusPodOrdinal(name, pod string) (int32, bool) {
+	rest, ok := strings.CutPrefix(pod, name+"-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return int32(n), true // #nosec G115 -- a StatefulSet ordinal
+}
+
+func podExists(pods *corev1.PodList, name string, ord int32) bool {
+	for _, p := range pods.Items {
+		if o, ok := a2aBusPodOrdinal(name, p.Name); ok && o == ord && p.DeletionTimestamp == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // a2aBusRollFreezeAction is what one pass does to the freeze.
 type a2aBusRollFreezeAction int
 
@@ -92,42 +164,38 @@ const (
 )
 
 // setA2ABusRollFreeze applies action to the bus StatefulSet with
-// a2aBusRollFreezeOwner. A freeze sets the partition to the replicas and
-// marks the StatefulSet, unless it is already marked (a partition a person
-// lowered is left) or its strategy is OnDelete (nothing rolls by itself). A
-// release sets the partition to 0 and drops the mark, only on a marked
-// StatefulSet; it takes the field back (ForceOwnership) from a person who
-// edited it meanwhile.
-func (r *PlatformAgentReconciler) setA2ABusRollFreeze(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, action a2aBusRollFreezeAction) error {
-	var partition int32
+// a2aBusRollFreezeOwner. A freeze sets partition and the mark unless both
+// already stand. A release, only on a marked StatefulSet, sets the partition
+// to 0 and drops the mark, taking the field back from a person who edited it
+// (ForceOwnership); under an OnDelete strategy a person set meanwhile it only
+// drops the mark and its own fields, leaving the strategy as it is.
+func (r *PlatformAgentReconciler) setA2ABusRollFreeze(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, action a2aBusRollFreezeAction, partition int32) error {
 	metadata := map[string]any{"name": sts.Name, "namespace": sts.Namespace}
+	obj := map[string]any{"apiVersion": "apps/v1", "kind": "StatefulSet", "metadata": metadata}
+	strategy := map[string]any{
+		"type":          string(appsv1.RollingUpdateStatefulSetStrategyType),
+		"rollingUpdate": map[string]any{"partition": int64(partition)},
+	}
 	switch action {
 	case a2aBusRollFreeze:
-		if a2aBusRollFrozen(sts) || sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType {
+		if a2aBusRollFrozen(sts) && a2aBusRollPartition(sts) == partition {
 			return nil
 		}
-		partition = 1
-		if sts.Spec.Replicas != nil {
-			partition = *sts.Spec.Replicas
-		}
 		metadata["annotations"] = map[string]any{a2aBusRollFrozenAnnotation: "true"}
+		obj["spec"] = map[string]any{"updateStrategy": strategy}
 	case a2aBusRollRelease:
 		if !a2aBusRollFrozen(sts) {
 			return nil
 		}
+		partition = 0
+		if sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
+			strategy["rollingUpdate"] = map[string]any{"partition": int64(0)}
+			obj["spec"] = map[string]any{"updateStrategy": strategy}
+		}
 	default:
 		return nil
 	}
-	patch := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "apps/v1",
-		"kind":       "StatefulSet",
-		"metadata":   metadata,
-		"spec": map[string]any{"updateStrategy": map[string]any{
-			"type":          string(appsv1.RollingUpdateStatefulSetStrategyType),
-			"rollingUpdate": map[string]any{"partition": int64(partition)},
-		}},
-	}}
-	if err := r.Patch(ctx, patch, client.Apply, client.ForceOwnership, client.FieldOwner(a2aBusRollFreezeOwner)); err != nil {
+	if err := r.Patch(ctx, &unstructured.Unstructured{Object: obj}, client.Apply, client.ForceOwnership, client.FieldOwner(a2aBusRollFreezeOwner)); err != nil {
 		return fmt.Errorf("setting the A2A bus StatefulSet's roll partition to %d: %w", partition, err)
 	}
 	return nil

@@ -511,31 +511,42 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			}
 		}
 	}
-	// The roll freeze (#8688): while the guard holds over a spec image that
-	// would move a server against the hold rule, the StatefulSet controller
-	// is kept from rolling it; it is released once the image is safe. Only on
-	// a pass that read the servers: without a read it stays as it stands.
-	// The roll freeze (#8688), on the image the StatefulSet carries after this
-	// pass (the one applied, or the one held in place): frozen while it would
-	// move a server that answered against the hold rule; released only when
-	// every server answered and it is safe for each; otherwise left as it is.
-	frozen := false
+	// The roll freeze (#8688), judged on the image in the StatefulSet's spec
+	// now, never on one this pass may apply: frozen at the lowest ordinal on
+	// the new revision while that image would move a server that answered
+	// against the hold rule and a roll is pending; released only once every
+	// server answers and it is safe for each; otherwise left as it is.
+	freezeNote := ""
 	if stsRead != nil && srv.read && srv.anyRead {
-		spec := live
-		if d.Image != "" {
-			spec = d.Image
-		}
 		floor, hasFloor := a2aBusFloor(rec, srv)
-		action := a2aBusRollLeave
+		unsafeLive := a2aBusSpecImageMovesUnsafely(live, floor, hasFloor, srv)
 		switch {
-		case a2aBusSpecImageMovesUnsafely(spec, floor, hasFloor, srv):
-			action, frozen = a2aBusRollFreeze, true
-		case srv.known:
-			action = a2aBusRollRelease
+		case unsafeLive && stsRead.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType:
+			freezeNote = fmt.Sprintf(a2aBusRollOnDeleteNote, stsRead.Name)
+		case unsafeLive && a2aBusRollPending(stsRead):
+			partition, whole, err := r.a2aBusFreezePartition(ctx, agent, stsRead)
+			if err != nil {
+				return a2aBusGuard{}, err
+			}
+			if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, a2aBusRollFreeze, partition); err != nil {
+				return a2aBusGuard{}, err
+			}
+			freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, partition)
+			if whole {
+				freezeNote += a2aBusRollFreezeWholeNote
+			}
+		case !unsafeLive && srv.known:
+			if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, a2aBusRollRelease, 0); err != nil {
+				return a2aBusGuard{}, err
+			}
+		case a2aBusRollFrozen(stsRead):
+			freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, a2aBusRollPartition(stsRead))
 		}
-		if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, action); err != nil {
-			return a2aBusGuard{}, err
-		}
+	}
+	// A freeze that stands with no hold to report it (a server that doesn't
+	// answer keeps it from being released) is reported here.
+	if freezeNote != "" && d.Refused == "" {
+		version = a2aBusVersionState{status: metav1.ConditionFalse, reason: a2aBusVersionReasonRollPaused, message: freezeNote}
 	}
 	r.warnA2ABusVersion(agent, version)
 	if d.Record != nil {
@@ -570,8 +581,8 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		rec = d.Record
 	}
 	msg := a2aBusImageHeldMessage(want, d, rec, recErr)
-	if frozen {
-		msg += " " + fmt.Sprintf(a2aBusRollFreezeNote, a2aNATSName(agent))
+	if freezeNote != "" {
+		msg += " " + freezeNote
 	}
 	if existing := meta.FindStatusCondition(agent.Status.Conditions, a2aBusImageHeldConditionType); existing == nil || existing.Message != msg {
 		r.recordEvent(agent, corev1.EventTypeWarning, a2aBusImageHeldReason, msg)

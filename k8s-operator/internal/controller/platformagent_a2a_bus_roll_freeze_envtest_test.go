@@ -41,7 +41,7 @@ func TestTheRollFreezeSurvivesTheOperatorsOwnApplyEnvtest(t *testing.T) {
 	apply()
 	sts := read()
 	replicas := *sts.Spec.Replicas
-	if err := r.setA2ABusRollFreeze(ctx, agent, sts, a2aBusRollFreeze); err != nil {
+	if err := r.setA2ABusRollFreeze(ctx, agent, sts, a2aBusRollFreeze, replicas); err != nil {
 		t.Fatal(err)
 	}
 	if p := a2aBusRollPartition(read()); p != replicas {
@@ -69,7 +69,7 @@ func TestTheRollFreezeSurvivesTheOperatorsOwnApplyEnvtest(t *testing.T) {
 		t.Fatal(err)
 	}
 	sts = read()
-	if err := r.setA2ABusRollFreeze(ctx, agent, sts, a2aBusRollRelease); err != nil {
+	if err := r.setA2ABusRollFreeze(ctx, agent, sts, a2aBusRollRelease, 0); err != nil {
 		t.Fatalf("release after a person edited the partition: %v", err)
 	}
 	if a2aBusRollFrozen(read()) {
