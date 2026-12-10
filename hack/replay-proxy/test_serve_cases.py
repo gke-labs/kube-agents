@@ -1,6 +1,7 @@
 """REPLAY_SERVE_CASES: replay serves only the listed cases' requests; everything else goes live."""
 
 import dataclasses
+import json
 import os
 import subprocess
 import sys
@@ -17,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 COMPLETIONS = "/v1/chat/completions"
 EVAL_RUN = "X-Kube-Agents-Eval-Run"
 SUBPROCESS_TIMEOUT_SECONDS = 30
+CHART_SCHEMA = "charts/kube-agents/values.schema.json"
 
 
 class ConfigTest(unittest.TestCase):
@@ -33,6 +35,11 @@ class ConfigTest(unittest.TestCase):
                     replay_proxy.ShadowProxy(replay_proxy.Config(
                         mode=mode, allow_serve=mode == "replay", serve_cases=("good-case", bad)))
                 self.assertIn("REPLAY_SERVE_CASES", str(caught.exception))
+
+    def test_the_chart_schema_takes_exactly_the_ids_the_proxy_takes(self):
+        schema = json.loads((HERE.parent.parent / CHART_SCHEMA).read_text())
+        pattern = schema["properties"]["litellm"]["properties"]["replayShadow"]["properties"]["serveCases"]["items"]["pattern"]
+        self.assertEqual(pattern, "^" + replay_proxy.CASE_ID_RE.pattern + "$")
 
     def test_main_exits_non_zero_on_a_bad_id(self):
         env = dict(os.environ, REPLAY_MODE="replay", REPLAY_ALLOW_SERVE="yes", REPLAY_LISTEN_PORT="0",

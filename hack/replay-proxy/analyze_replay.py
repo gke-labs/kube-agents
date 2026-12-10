@@ -23,6 +23,9 @@ Reported:
 - lost requests: replay lines whose analysis was dropped or failed, so they
   carry no hashes and join no conversation. They are counted, served or not;
   a conversation that lost a request not served may show its first miss late.
+- not served by case: lines whose case REPLAY_SERVE_CASES leaves out (miss role
+  `case_not_served`) went live by design, so they are counted apart and left
+  out of every rate and first-miss table above.
 
 Usage: python3 analyze_replay.py LOG [LOG ...] [--verdicts VERDICTS.json] [--top N] [--json]
 VERDICTS.json maps a build ID to "pass" or "fail".
@@ -209,9 +212,15 @@ def verdict_join(convs: List[Conversation], verdicts: Dict[str, str]) -> Dict[st
     return counts
 
 
+def outside_serve_cases(line: Line) -> bool:
+    """Whether REPLAY_SERVE_CASES sent `line` live: its case is not on the list."""
+    return line.miss.get(F.MISS_ROLE) == F.MISS_ROLE_CASE_NOT_SERVED
+
+
 def summarize(lines: List[Line], verdicts: Optional[Dict[str, str]] = None, top: int = DEFAULT_TOP) -> Dict[str, Any]:
     lost_lines = [line for line in lines if line.lost]
-    lines = [line for line in lines if not line.lost]
+    not_served_by_case = [line for line in lines if not line.lost and outside_serve_cases(line)]
+    lines = [line for line in lines if not line.lost and not outside_serve_cases(line)]
     convs = conversations(lines)
     total = sum(line.prompt_tokens for line in lines)
     served = sum(line.prompt_tokens for line in lines if line.served)
@@ -252,6 +261,8 @@ def summarize(lines: List[Line], verdicts: Optional[Dict[str, str]] = None, top:
         "lost_requests": len(lost_lines),
         "lost_requests_served": sum(1 for line in lost_lines if line.served),
         "lost_requests_not_served": sum(1 for line in lost_lines if not line.served),
+        "case_not_served_requests": len(not_served_by_case),
+        "case_not_served_prompt_tokens": sum(line.prompt_tokens for line in not_served_by_case),
         "prompt_tokens": total,
         "served_token_percent": percent(served, total),
         "served_via_answer_slots_token_percent": percent(via_slots, total),
