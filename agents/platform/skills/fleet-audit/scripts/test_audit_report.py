@@ -3007,10 +3007,14 @@ class TestAuditCatalogue(unittest.TestCase):
         defaults to *true* in the scheduler, so an entry that merely drops the
         key still fires.
         """
+        # Opt-in jobs ship disabled until an operator enables them; unlike
+        # tombstones, they intentionally carry their skills. Named here so
+        # adding one stays a deliberate act.
+        opt_in_disabled = {"upgrade-preflight-check"}
         tombstones = {
             job_id: job
             for job_id, job in self.platform_roster().items()
-            if job.get("enabled") is not True
+            if job.get("enabled") is not True and job_id not in opt_in_disabled
         }
         for job_id, job in sorted(tombstones.items()):
             with self.subTest(job=job_id):
