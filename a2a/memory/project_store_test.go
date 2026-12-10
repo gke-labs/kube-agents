@@ -232,6 +232,57 @@ func TestAProjectRecordThatFailsValidationIsNeverIndexed(t *testing.T) {
 	}
 }
 
+// The project path takes an external doc only as a full record: one parsed
+// as a valid record keeps its sources and is indexed, and one that takes the
+// frontmatter fallback (an ADR here) is not a valid record, so it is refused
+// and logged like any other. A refused file's id reaches the log only when it
+// is a well-formed record id.
+func TestAProjectExternalDocIsIndexedOnlyAsAValidRecord(t *testing.T) {
+	const repo = "acme/plans"
+	listProject(t, repo)
+	full := projectRecord("LES-2026-310", goodPR)
+	full.Meta.Repo = repo
+	raw := t.TempDir()
+	if err := SaveRecord(raw, &full); err != nil {
+		t.Fatal(err)
+	}
+	text, err := os.ReadFile(filepath.Join(raw, full.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeText := "knowledge/lessons/LES-2026-311.md"
+	broker := projectBroker(t, makeSnapshotTarBase64(t, map[string]string{
+		"docs/decisions/LES-2026-310.md": string(text),
+		"docs/adr/ADR-0001.md": "---\nid: ADR-0001\ntype: adr\nrole: project\ntitle: Pick a queue\n" +
+			"sources:\n  - type: pr\n    ref: acme/gitops#297\n---\nBody.\n",
+		freeText: "---\nid: \"see https://x.example/a b\"\ntype: lesson\nrole: project\ntitle: T\n---\nBody.\n",
+	}), "project")
+	hs := &projectHindsight{}
+	hsSrv := httptest.NewServer(http.HandlerFunc(hs.serve))
+	defer hsSrv.Close()
+	cur, err := NewCurator(CuratorConfig{
+		RepoDir: t.TempDir(), VerifiedRepoDir: t.TempDir(), BrokerURL: broker.URL, RepoID: "acme/gitops",
+		Hindsight: NewHindsightClient(hsSrv.URL, DefaultBankID),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	cur.log = slog.New(slog.NewTextHandler(&logs, nil))
+
+	resp := cur.IndexRepo(context.Background(), MemoryQueryRequest{Action: "index", Repo: repo})
+	if !resp.OK || !slices.Equal(resp.Upserted, []string{full.Meta.ID}) {
+		t.Fatalf("IndexRepo: %+v, want only the external doc parsed as a full record\n%s", resp, logs.String())
+	}
+	out := logs.String()
+	if strings.Contains(out, "x.example") || strings.Contains(out, "ADR-0001") {
+		t.Errorf("a refused file's free-text or non-record id reached the log:\n%s", out)
+	}
+	if strings.Count(out, `id="" refusal="the record is not valid"`) != 2 || !strings.Contains(out, "dropped=2") {
+		t.Errorf("want both invalid files refused with an empty id and counted:\n%s", out)
+	}
+}
+
 // The curator's list and the broker's must agree: a snapshot of a listed
 // repository the broker doesn't label project indexes nothing.
 func TestAProjectIndexRefusesASnapshotTheBrokerDoesNotLabelProject(t *testing.T) {
