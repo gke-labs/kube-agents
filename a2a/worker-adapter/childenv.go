@@ -132,8 +132,8 @@ var (
 		// store directory's override, a path like FLEET_AUDIT_REPORTS_DIR
 		"UPGRADE_RETROSPECTIVE_HOME",
 		// and the delegate tool's task directory, set on a delegating turn
-		// (withDelegateTaskDirEnv): where it writes each child's task text
-		// for text_file, and the sign that the tool takes it
+		// (withDelegateTaskDirEnv): where a collector writes each child's
+		// task text for text_file, and the sign that the tool takes it
 		EnvDelegateTaskDir,
 		// read by credential_proxy_client.kubeconfig_dir and the fleet-audit
 		// collectors: the per-cluster kubeconfig directory, on a profile

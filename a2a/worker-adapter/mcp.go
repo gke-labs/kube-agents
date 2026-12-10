@@ -20,8 +20,10 @@ import (
 // speaks MCP to this process over stdio; this process speaks one JSON object
 // to the adapter over a unix socket in the pod's scratch volume. The adapter
 // is the party that validates, publishes the `delegate` artifact and ends the
-// turn (spec-chatops-gateway.md, "Sessions by default"); this server only
-// carries the call and reports the adapter's answer.
+// turn (spec-chatops-gateway.md, "Sessions by default"); this server
+// carries the call and reports the adapter's answer, after reading a call's
+// text_file into its text and refusing a bad one before anything is forwarded
+// (delegatetaskfile.go).
 const (
 	DelegateToolName = "delegate"
 	// DelegateMCPCommand is the subcommand that serves the tool

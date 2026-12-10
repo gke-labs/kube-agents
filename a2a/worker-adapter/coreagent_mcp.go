@@ -57,7 +57,7 @@ func withTurnMCP(d Driver, servers []coreagentwire.MCPServer) Driver {
 }
 
 // turnDelegateServer is one turn's delegate server: tmpl with the turn's
-// socket, and the submission's delegateTargets part (with any scopeClusters
+// socket, its task directory (turnDelegateTaskDir), and the submission's delegateTargets part (with any scopeClusters
 // part beside it) as JSON when it has one that parses, in its env. Nil when there is no template or the turn may not
 // delegate (a task with a via, a wake, a pod with the tool off). tmpl is not
 // modified.

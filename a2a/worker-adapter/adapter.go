@@ -1107,6 +1107,9 @@ func (a *adapter) run(ctx context.Context, origin *lib.Envelope, originSeq uint6
 	if delegate {
 		taskDir, err = turnDelegateTaskDir(cfg.SessionReuse)
 		if err != nil {
+			// The same token as the socket's name above: both fail only
+			// when the random suffix can't be read, and the gateway already
+			// renders this one (relay.go).
 			state := lib.StateFailed
 			ferr := a.finalize(state, "reason: delegate-socket-failed - "+err.Error(), "")
 			return broken(Result{State: state}, ferr)

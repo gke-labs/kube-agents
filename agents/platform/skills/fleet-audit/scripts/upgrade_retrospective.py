@@ -7679,9 +7679,11 @@ SLICES_NEXT_STEP_FORMAT = (
 # gets the same task; the parent's call shrinks from kilobytes per cluster,
 # which it would otherwise copy token by token, to a path. The directory and
 # its rules are the worker adapter's (a2a/worker-adapter/delegatetaskfile.go):
-# DELEGATE_TASK_DIR_DEFAULT is the adapter's default, and only a file
-# directly inside it, named by DELEGATE_TASK_FILE_NAME, owned by the worker
-# and at most DELEGATE_TEXT_CAP bytes, is read.
+# only a file directly inside the directory DELEGATE_TASK_DIR_ENV names
+# (DELEGATE_TASK_DIR_DEFAULT, the adapter's default, on a pod that runs one
+# task; a sibling of it per turn on a reused pod), named by
+# DELEGATE_TASK_FILE_NAME, owned by the worker and at most DELEGATE_TEXT_CAP
+# bytes, is read.
 DELEGATE_TASK_DIR_ENV = "A2A_DELEGATE_TASK_DIR"
 DELEGATE_TASK_DIR_DEFAULT = "/scratch/delegate-tasks"
 DELEGATE_TASK_FILE_NAME = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.task\Z")
