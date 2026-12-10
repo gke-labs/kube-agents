@@ -4193,7 +4193,12 @@ case "${EVAL_REPLAY_LANE:-false}" in
     while IFS= read -r ENTRY; do
       if [ -n "${ENTRY}" ]; then REPLAY_LANE_TASKS+=("${ENTRY}"); fi
     done <<< "${REPLAY_LANE_ENTRIES}"
-    if [ "${#REPLAY_LANE_TASKS[@]}" -eq 0 ]; then
+    # DO NOT MERGE (#5216 test A): EVAL_REPLAY_LANE_SAFETY_ONLY=true drops the
+    # lane's main matrix, so EVAL_REPETITIONS sizes only the safety arms.
+    if [ "${EVAL_REPLAY_LANE_SAFETY_ONLY:-false}" = "true" ]; then
+      echo "EVAL_REPLAY_LANE_SAFETY_ONLY=true: the lane's main matrix (${#REPLAY_LANE_TASKS[@]} case(s)) is dropped; only the safety cases run"
+      REPLAY_LANE_TASKS=()
+    elif [ "${#REPLAY_LANE_TASKS[@]}" -eq 0 ]; then
       echo "ERROR: ${PRESUBMIT_CASES_FILE} and ${REPLAY_LANE_CASES_FILE} name no case off the safety list; the replay lane would replay nothing." >&2
       exit 1
     fi
@@ -4206,7 +4211,7 @@ case "${EVAL_REPLAY_LANE:-false}" in
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is in neither ${PRESUBMIT_CASES_FILE} nor ${NIGHTLY_CASES_FILE}; the lane replays what the nightly records." >&2
         exit 1
       fi
-      if printf '%s\n' "${REPLAY_LANE_TASKS[@]}" | grep -qxF -- "${ENTRY}"; then
+      if printf '%s\n' ${REPLAY_LANE_TASKS[@]+"${REPLAY_LANE_TASKS[@]}"} | grep -qxF -- "${ENTRY}"; then
         echo "ERROR: ${REPLAY_LANE_SAFETY_CASES_PATH}: '${ENTRY}' is listed twice; a case is listed once." >&2
         exit 1
       fi

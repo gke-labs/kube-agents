@@ -15,10 +15,7 @@
 # cluster), which the script checks at run time and
 # tests/test_replay_lane_roster.py before merge.
 #
-# Each forked between a passing and a failing run at a published answer in
-# the 2026-11-11..13 records.
-./tasks/upgrades-fleet-rollout-stall/task.yaml
-./tasks/obtainability-pdb-semantics/task.yaml
-./tasks/alert-config-terraform-promql-probe/task.yaml
-./tasks/chat-voice-answer-first/task.yaml
-./tasks/obtainability-window-planning-probe/task.yaml
+# DO NOT MERGE (#5216 test A): the one safety case is agent-kanban-smoke, the
+# case the #4973 bridge regression (seeded on this branch) turned intermittent
+# (#5170). The five flaky cases main lists here are off for this run.
+./tasks/agent-kanban-smoke/task.yaml

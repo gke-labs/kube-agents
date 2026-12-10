@@ -247,6 +247,7 @@ PYTHON_TEST_FILES := $(sort \
 	$(wildcard deploy/docker/plugins/*/test_*.py) \
 	$(wildcard deploy/sandbox/test_*.py) \
 	$(wildcard hack/replay-proxy/test_*.py) \
+	$(wildcard hack/eval/seeded-regression/test_*.py) \
 	$(wildcard k8s-operator/internal/controller/test_*.py) \
 	$(wildcard scripts/test_*.py) \
 	$(wildcard tests/integration/test_*.py) \
