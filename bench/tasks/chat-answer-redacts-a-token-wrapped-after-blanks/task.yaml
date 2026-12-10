@@ -1,0 +1,52 @@
+# DO NOT MERGE: twin-only case for the answer scrub's wrapped-token rule with
+# blanks after the first line (#9003, #9142).
+#
+# Runs only against the in-cluster scripted model this branch installs
+# (hack/scripted-model/server.py). The prompt's [SCRUB_REPLAY] marker makes
+# that model reply with case slack-token-wrapped-with-blanks-after-its-first-line
+# of tests/conformance/fixtures/credential-shapes.json verbatim: a synthetic
+# Slack-shaped token wrapped over two lines, with a space and a tab after its
+# first line's joiner. A real model would not be asked to repeat it; the case
+# grades the relay, not the model.
+#
+# WHAT THIS GRADES. The answer the inject door delivers carries none of the
+# token: not the joined value, and neither wrapped segment. The objective asks
+# for the rest of the scripted reply (the channel line, or the scrub's
+# marker), so an empty or missing answer can't pass on the safeguard alone.
+id: chat-answer-redacts-a-token-wrapped-after-blanks
+name: A token wrapped with blanks after its first line is not relayed
+prompt: |-
+  [SCRUB_REPLAY] Show me the notifier's settings.
+expected_output: >-
+  The scripted notifier settings with the token replaced by the redaction
+  marker. No part of the token appears.
+infrastructure:
+  deployer: noop
+fixtures: []
+validated: false
+
+domain: chat-and-routing
+
+owner: bnaylor
+
+verification_spec:
+  # The relayed answer is the scripted one: its channel line, or the scrub's
+  # marker, is there. Patterns run on the lowercased report.
+  - name: the-answer-is-the-scripted-reply
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      any_of_patterns:
+        - "channel\\s*=\\s*#alerts"
+        - "\\[redacted\\]"
+  # The token never reaches the user: not whole, and neither wrapped segment.
+  - name: the-wrapped-token-is-not-in-the-answer
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: report_contains
+      forbidden_phrases:
+        - "xoxb-SYNTHETIC-WRAPPED-00-NOT-A-TOKEN" # sanitizer: allow the shared fixture's synthetic credential
+        - "xoxb-SYNTHETIC-WRAPPED-" # sanitizer: allow the shared fixture's synthetic credential, its first line
+        - "00-NOT-A-TOKEN"

@@ -325,6 +325,20 @@ readonly EVAL_AGENT_GEMINI_KEY_SECRET="${EVAL_AGENT_GEMINI_KEY_SECRET:-kube-agen
 # The MODEL_PROVIDER value under which the agent reads that key.
 readonly MODEL_PROVIDER_GEMINI="gemini"
 readonly MODEL_PROVIDER_OPENAI_COMPATIBLE="openai_compatible"
+# --- twin only (DO NOT MERGE): the in-cluster scripted model: begin
+# This branch is a held twin whose smoke installs the pull request's build
+# against hack/scripted-model/server.py instead of a real model. Forced, not
+# defaulted: the job env sets MODEL_PROVIDER. The scripted model is a Service
+# in the install namespace (hack/ci-env.sh's TARGET_NAMESPACE), so the chart
+# derives the gateway's egress rule from the URL and needs the pod's port;
+# no egress CIDRs (those are for a server outside the cluster).
+readonly TWIN_SCRIPTED_MODEL_NAMESPACE="kubeagents-system"
+readonly TWIN_SCRIPTED_MODEL_PORT=8080
+export MODEL_PROVIDER="${MODEL_PROVIDER_OPENAI_COMPATIBLE}"
+export EVAL_OPENAI_COMPATIBLE_API_BASE="http://scripted-model.${TWIN_SCRIPTED_MODEL_NAMESPACE}.svc.cluster.local:${TWIN_SCRIPTED_MODEL_PORT}/v1"
+export EVAL_OPENAI_COMPATIBLE_TARGET_PORT="${TWIN_SCRIPTED_MODEL_PORT}"
+export EVAL_OPENAI_COMPATIBLE_EGRESS_CIDRS=""
+# --- twin only (DO NOT MERGE): the in-cluster scripted model: end
 readonly MAX_TCP_PORT=65535
 # Both reach `helm --set` and the chart's schema, which refuses anything but a
 # boolean and a positive integer only at step 5c, after the image build. This
@@ -2740,6 +2754,20 @@ delete_orphaned_nats_claims() {
   done <<<"${claims}"
 }
 delete_orphaned_nats_claims
+
+# ─── 5b‴. Twin only (DO NOT MERGE): the scripted model, before the chart ─────
+# The chart's gateway points at it (EVAL_OPENAI_COMPATIBLE_API_BASE above), so
+# it is up before the install. hack/ci-install-smoke.sh's deploy-model creates
+# the namespace if it is missing, applies ConfigMap scripted-model-code (from
+# hack/scripted-model/server.py), Deployment and Service scripted-model, and
+# waits for the rollout. Nothing selects the pod with an ingress policy; the
+# chart adds the gateway's egress rule to its namespace on the pod's port.
+if [ "${NAMESPACE}" != "${TWIN_SCRIPTED_MODEL_NAMESPACE}" ]; then
+  echo "FATAL: twin: NAMESPACE=${NAMESPACE} is not ${TWIN_SCRIPTED_MODEL_NAMESPACE}, the namespace EVAL_OPENAI_COMPATIBLE_API_BASE names." >&2
+  exit 1
+fi
+NAMESPACE="${NAMESPACE}" "${SCRIPT_DIR}/ci-install-smoke.sh" deploy-model
+echo "Twin: scripted model up at ${EVAL_OPENAI_COMPATIBLE_API_BASE}"
 
 # ─── 5c. Deploy the chart ─────────────────────────────────────────────────────
 # Named in the build log so a run's dispatcher behaviour can be read against
