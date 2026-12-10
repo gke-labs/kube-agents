@@ -44,8 +44,9 @@ import (
 //     profile task's deadline is clamped to (resolveProfileMaxTaskDeadline).
 //
 // The bound is the longest of those plus an hour, and never below the floor.
-// The provision Job creates the bucket with it. It doesn't edit an existing
-// bucket, so one created before #8910 keeps no age until #8958 sets it.
+// The provision Job creates the bucket with it, and edits no existing bucket.
+// The capability verifier raises an existing bucket's age to it at start, and
+// never lowers it (a2a/cmd/verifier capbucket.go).
 
 // a2aCapBucketAgeMargin is what the bound adds to the longest use.
 const a2aCapBucketAgeMargin = time.Hour
@@ -112,10 +113,12 @@ const (
 // and its max_bytes, or no max_age read off the bus, it writes nothing, and a
 // condition from an earlier poll stands.
 //
-// The max_age comes from the bus's stream report (/jsz), not from the bound:
-// the provision Job creates the bucket with the bound but leaves an existing
-// bucket's age as it is, so a bucket created before the bound existed has
-// none, and one created under another bound keeps that bound.
+// The max_age comes from the bus's stream report (/jsz), not from the bound.
+// The two differ for a while and can stay apart: a bucket created before the
+// bound existed has none until the verifier raises it at start, a raise the
+// verifier couldn't make leaves it under the bound until a retry does, and a
+// bound that falls leaves the bucket at the longer age, since nothing lowers
+// it.
 func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1alpha1.PlatformAgent, readings []busServerReading) error {
 	held, limit, ok := capBucketFill(readings)
 	if !ok {
@@ -185,13 +188,13 @@ func capBucketAges(age, bound time.Duration, driver string) string {
 	}
 	switch {
 	case age <= 0:
-		return fmt.Sprintf("Its entries never age out: the bucket has no max age, as one created before the operator gave it one has. The operator's bound for its age is %s.", boundText)
+		return fmt.Sprintf("Its entries never age out: the bucket has no max age yet. The capability verifier raises it to the operator's bound, %s, at start.", boundText)
 	case age == bound && driver == "":
 		return fmt.Sprintf("New entries age out after %s.", boundText)
 	case age == bound:
 		return fmt.Sprintf("New entries age out after %s; a longer age keeps more entries, which costs only the bucket's bytes.", boundText)
 	default:
-		return fmt.Sprintf("New entries age out after %s, the age the bucket was created with. The operator's bound for its age is %s.", capAgeText(age), boundText)
+		return fmt.Sprintf("New entries age out after %s, the bucket's max age. The operator's bound for its age is %s: the capability verifier raises a shorter age to it, and nothing lowers a longer one.", capAgeText(age), boundText)
 	}
 }
 
