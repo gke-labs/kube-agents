@@ -5121,8 +5121,12 @@ class A3TheTaskPlaneSubjectSaysWhoWroteIt(unittest.TestCase):
                     self.assertIn("a2aScheduleAskWildcard", text, "the gateway no longer subscribes to the schedule asks")
                     continue
                 self.assertNotIn("a2aScheduleAskWildcard", text, f"{builder} subscribes to the schedule asks")
-                self.assertNotIn("a2aSessionRevocationsInbox", text, f"{builder} subscribes to the broker's inbox")
-                self.assertNotIn("session-revocations", text, f"{builder} subscribes to the broker's inbox")
+                # The whole builder, not its subscribe field alone: a static
+                # principal's publish list is assembled above its struct and
+                # read from the served config, which a source edit doesn't
+                # move. Nothing but the gateway names the broker's inbox.
+                self.assertNotIn("a2aSessionRevocationsInbox", body, f"{builder} names the broker's inbox")
+                self.assertNotIn("session-revocations", body, f"{builder} names the broker's inbox")
 
     def test_A3_the_gateway_mints_a_turn_credential_once_for_the_asking_pods_own_turn(self) -> None:
         """The gateway's side of the turn-credential ask (#7878).
