@@ -361,15 +361,19 @@ class ModesTest(unittest.TestCase):
         env = _proxy_env(_REPLAY)
         self.assertEqual((env["REPLAY_MODE"], env["REPLAY_ALLOW_SERVE"], env["REPLAY_JOB_KIND"]),
                          ("replay", "yes", "replay-lane"))
-        self.assertEqual(env["REPLAY_DATA_MAX_BYTES"], "805306368", "the seeded cache sits outside the budget")
+        self.assertEqual(env["REPLAY_DATA_MAX_BYTES"], "268435456", "the seeded cache sits outside the budget")
 
     def test_the_lanes_cache_and_replays_budget_fit_the_volume_together(self):
-        # The lane's cache limit as CI sets it, not a copy that could drift.
-        match = re.search(r"REPLAY_LANE_CACHE_MAX_BYTES=\$\(\((\d+(?: \* \d+)*)\)\)", _CI_ENV.read_text())
-        self.assertIsNotNone(match, "hack/ci-env.sh sets REPLAY_LANE_CACHE_MAX_BYTES=$((a * b * ...)), which this reads")
-        cache = 1
-        for factor in match.group(1).split(" * "):
-            cache *= int(factor)
+        # The lane's two cache limits as CI sets them (served and stored messages, #7036), not
+        # copies that could drift: both are seeded into every pod beside the logs and store.
+        cache = 0
+        for name in ("REPLAY_LANE_CACHE_MAX_BYTES", "REPLAY_LANE_MESSAGE_MAX_BYTES"):
+            match = re.search(rf"{name}=\$\(\((\d+(?: \* \d+)*)\)\)", _CI_ENV.read_text())
+            self.assertIsNotNone(match, f"hack/ci-env.sh sets {name}=$((a * b * ...)), which this reads")
+            limit = 1
+            for factor in match.group(1).split(" * "):
+                limit *= int(factor)
+            cache += limit
         template = _proxy_pod_template(_REPLAY)
         size = template["spec"]["volumes"][0]["emptyDir"]["sizeLimit"]
         self.assertTrue(size.endswith("Gi"), size)

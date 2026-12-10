@@ -569,7 +569,7 @@ chatter.
 | ------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `result`      | The deliverable, chunked per A2A chunking rules                                           | harness output                                         | posted to the requester, laid out as a chat message where it has one (payload spec, Chat messages), with the step line left out of the text |
 | `thinking`    | Thinking/reasoning deltas                                                                 | adapter, from the harness stream                       | debug views only                                                                                                                            |
-| `activity`    | Tool-call trace: one entry per tool invocation                                            | adapter                                                | debug views; always in the audit replay                                                                                                     |
+| `activity`    | Tool-call trace: one entry per tool invocation; a live view that can lose an entry        | adapter                                                | debug views; for a profile task, the [per-tool record](profile-worker-hooks.md#the-per-tool-record) is the adapter's log line               |
 | `progress`    | Agent-authored milestones - the heartbeat-note replacement                                | an explicit progress tool exposed to the agent         | rendered to chat at zero model cost                                                                                                         |
 | `delegate`    | A session's request to hand a task on: one data part (`lib.DelegateRequest`)              | adapter, from the harness's delegate tool              | the gateway, which mints the child or refuses; never rendered to chat                                                                       |
 | `turn`        | One finished turn's answer on a task with more turns queued, chunked like `result`        | an executor that queues follow-ups (the hermes-bridge) | renderers post it as it completes; never the deliverable - the last turn's answer is `result`                                               |
@@ -785,7 +785,7 @@ spec:
   persona:
     image: <registry>/kube-agents/persona-platform:2026.08
     # /files: persona.yaml, instructions.md (with the governance SOPs), the platform skills, mcp.yaml
-    # (toolsets: mcp-platform_control, mcp-gke, mcp-developer_knowledge, memory read-only)
+    # (toolsets: mcp-gke, mcp-developer_knowledge, memory read-only)
   harness:
     image: <registry>/kube-agents/agent-worker:2026.08
     model: model-default

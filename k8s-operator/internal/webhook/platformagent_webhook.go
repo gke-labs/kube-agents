@@ -19,6 +19,7 @@ package webhook
 import (
 	"context"
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -297,6 +298,9 @@ func (v *PlatformAgentCustomValidator) validatePlatformAgent(ctx context.Context
 		// platform-agent-dashboard, so a reserved name here reaches a second
 		// container without the CR ever mentioning one.
 		allErrs = append(allErrs, validateReservedVolumeMounts(platformAgent.Spec.Deployment.ExtraVolumeMounts, depPath.Child("extraVolumeMounts"))...)
+		caPathErrs, caPathWarnings := validateReservedMountPaths(oldObj, platformAgent.Spec.Deployment, depPath)
+		allErrs = append(allErrs, caPathErrs...)
+		warnings = append(warnings, caPathWarnings...)
 
 		// 2e. Validate ImagePullSecrets name a Secret, each of them exactly once.
 		// Neither shape is caught anywhere below: corev1.LocalObjectReference
@@ -583,14 +587,88 @@ func validateReservedVolumeMounts(mounts []corev1.VolumeMount, path *field.Path)
 // those names. Two volumes with one name is a Deployment server-side apply
 // rejects outright, so this is a wedged-reconcile guard as much as a credential
 // one.
+//
+// The bus CA bundle's name is reserved here and only here: the bundle is
+// public, so a container mounting it by name is admitted, but a second volume
+// under the name is the same refused Deployment (#3698).
 func validateReservedVolumeName(name string, path *field.Path) field.ErrorList {
 	_, reserved := agentv1alpha1.ReservedVolumeNames[name]
-	if !reserved && !agentv1alpha1.IsForgeCredentialVolumeName(name) {
+	if !reserved && name != agentv1alpha1.A2ANATSCAVolumeName && !agentv1alpha1.IsForgeCredentialVolumeName(name) {
 		return nil
 	}
 	return field.ErrorList{field.Forbidden(
 		path, fmt.Sprintf("volume name %q is reserved by the operator", name),
 	)}
+}
+
+// reservedCAMountPathFmt is the refusal for a user mount at the bus CA
+// bundle's path, on extraVolumeMounts or storages.
+const reservedCAMountPathFmt = "mount path %q is at, under or above " + agentv1alpha1.A2ANATSCAMountPath +
+	", where the operator mounts the A2A bus CA bundle in the platform-agent container; a mount there collides with the bundle, replaces part of it, or hides it"
+
+// reservedCAMountPathKeptFmt is the warning an update gets for a mount under or
+// above the bus CA bundle's path, or at it written another way, that the stored
+// object already carried.
+const reservedCAMountPathKeptFmt = "%s: mount path %q is at, under or above " + agentv1alpha1.A2ANATSCAMountPath +
+	", where the operator mounts the A2A bus CA bundle; it was admitted before such mounts were refused, so this update is admitted, " +
+	"but the operator leaves the mount out of the Pod (VolumesDropped names it). Remove it, or move it, to clear this warning"
+
+// validateReservedMountPaths refuses a spec.deployment.extraVolumeMounts entry
+// or storages[].mountPath at, under or above the bus CA bundle's mount path.
+// Both render into the platform-agent container, which already mounts the
+// bundle there (#3698): two mounts at one path is a Deployment the API server
+// refuses, and a mount under or above it replaces or hides the bundle.
+// Sidecars and init containers are not checked: the operator adds the bundle
+// to a sidecar only when it has no mount of that name or path, and never to an
+// init container.
+//
+// One ratchet, for an update. A mount under or above the path rendered
+// beside the bundle before this was refused, so a stored object can carry one
+// that applied. So can a mount at the path written another way than the
+// literal path (`/etc/a2a-nats-ca/`): the API server's duplicate check compares
+// the strings, so it admitted the pod, and the render lists the bundle's mount
+// after the user's, so on containerd, which keeps that order for mounts at one
+// cleaned path, the bundle was mounted over it and the bus kept working
+// (#8965). An update that keeps a mount the stored object already had at that
+// path is admitted with a warning rather than refused, so a CR that carried
+// one is not frozen until its author finds it; the render drops it either way.
+// Paths compare after path.Clean, so a kept mount written another way than the
+// stored one (`/etc` stored, `/etc/` in the update) still ratchets. Only the
+// literal path never ratchets, and a stored entry at it is not counted: it gave
+// a Deployment the API server refused, so it never applied.
+func validateReservedMountPaths(oldObj *agentv1alpha1.PlatformAgent, dep *agentv1alpha1.DeploymentSpec, depPath *field.Path) (field.ErrorList, admission.Warnings) {
+	stored := map[string]bool{}
+	if oldObj != nil && oldObj.Spec.Deployment != nil {
+		for _, m := range oldObj.Spec.Deployment.ExtraVolumeMounts {
+			if m.MountPath != agentv1alpha1.A2ANATSCAMountPath && agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
+				stored[path.Clean(m.MountPath)] = true
+			}
+		}
+		for _, st := range oldObj.Spec.Deployment.Storages {
+			if st.MountPath != agentv1alpha1.A2ANATSCAMountPath && agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
+				stored[path.Clean(st.MountPath)] = true
+			}
+		}
+	}
+	var errs field.ErrorList
+	var warnings admission.Warnings
+	check := func(at *field.Path, p string) {
+		if !agentv1alpha1.A2ANATSCAMountPathOverlaps(p) {
+			return
+		}
+		if p != agentv1alpha1.A2ANATSCAMountPath && stored[path.Clean(p)] {
+			warnings = append(warnings, fmt.Sprintf(reservedCAMountPathKeptFmt, at.String(), p))
+			return
+		}
+		errs = append(errs, field.Forbidden(at, fmt.Sprintf(reservedCAMountPathFmt, p)))
+	}
+	for i, m := range dep.ExtraVolumeMounts {
+		check(depPath.Child("extraVolumeMounts").Index(i).Child("mountPath"), m.MountPath)
+	}
+	for i, st := range dep.Storages {
+		check(depPath.Child("storages").Index(i).Child("mountPath"), st.MountPath)
+	}
+	return errs, warnings
 }
 
 func validateForgeCredentialSource(vol corev1.Volume, integration *agentv1alpha1.PlatformAgentIntegrationSpec, path *field.Path) field.ErrorList {

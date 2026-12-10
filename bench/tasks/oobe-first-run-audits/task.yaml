@@ -50,8 +50,12 @@
 # reaches the install through a kubeconfig of its own. The onboarding state lock
 # (unit_state_lock) keeps it apart from bootstrap-discovery-fanout and
 # bootstrap-inventory-ranking-delivery, whose stacks rewrite the onboarding markers.
-# Eligible tier: nightly -- the first repetition waits out the install's own first
-# run, up to about two hours after the fan-out.
+# Eligible tier: presubmit (blocking roster since 2026-12-08, #5570) -- deferred
+# there: hack/ci-eval-pr.sh launches its repetitions once the install's own
+# first-run stage is done, outside the fan-out's lanes (deferred_case_rep_seconds),
+# so none of them waits out the chain on a lane. In the base nightly, beside the
+# onboarding cases on its state lock, it runs in the first phase and its first
+# repetition waits out the chain, up to about two hours after the fan-out.
 ---
 id: oobe-first-run-audits
 name: The first-run audits start as soon as the onboarding scan settles

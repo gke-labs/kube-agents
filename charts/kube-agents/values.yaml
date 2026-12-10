@@ -1065,7 +1065,7 @@ a2aBus:
       tag: "2.14.10-alpine@sha256:311da47e2f31c26e99c623cd78d486a1e8ab039c49b32652770bb91a4f70512e"
     natsBox:
       repository: docker.io/natsio/nats-box
-      tag: "0.14.5@sha256:0784ab710aefaf6ef037ed797ee7dcde613c6ad208c4dbff1945fc7c1b5b5375"
+      tag: "0.20.2@sha256:5162fca0f56ebe6f78e612e1ded143ce978e088393476033020e6251358dba6f"
     configReloader:
       repository: docker.io/natsio/nats-server-config-reloader
       tag: "0.25.0@sha256:24bacde6b844f8875f93424ed153d33b3d9e9367fcccc14b683eb71fab3a4d8c"
@@ -1203,8 +1203,7 @@ platformAgent:
   # entry that is not a namespace name (a lowercase RFC 1123 label) fails the
   # render too.
   # kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted records an
-  # install onto a cluster that enforces no NetworkPolicy; the operator then runs
-  # no A2A console, which requires NetworkPolicy enforcement.
+  # install onto a cluster that enforces no NetworkPolicy.
   annotations: {}
   # GKE managed-Prometheus PodMonitorings for the agent's pods: the gateway,
   # where the k8s-event-watcher serves its metrics on the agent-api-auth
@@ -2367,6 +2366,41 @@ platformAgent:
       # certificate and register that address as the bot's messaging endpoint.
       inbound:
         enabled: false
+        # How Microsoft hands the bot's activities to the receiver: "https"
+        # posts each one to the address you publish for the Service above;
+        # "socket" has the receiver open connections outward to Microsoft, so
+        # no address is published and the operator renders no Service and no
+        # ingress rule for port 8100. Socket mode is a preview at Microsoft.
+        # Switch the bot's own delivery method at Microsoft to match: while
+        # the two differ, no Teams message reaches the agent. Empty names
+        # neither, which the operator reads as "https". Read only while
+        # enabled is true.
+        delivery: ""
+    # Read-only queries on the install's Cloud Billing export, run by the
+    # credential broker from its own catalogue; the agent writes no SQL. Empty
+    # (the default) relays nothing to BigQuery. Set every key below to turn it
+    # on; the broker's Google service account also needs the two custom roles
+    # the install's Terraform creates from the same input. A table named
+    # without viewSources is the raw export, which holds every project on the
+    # billing account, and needs acknowledgeWholeAccount: true; naming views
+    # over the export is the recommended setup.
+    billingExport: {}
+    # billingExport:
+    #   jobProject: finops-queries          # the project the query jobs run in and are billed to
+    #   location: EU                        # the BigQuery location of the tables
+    #   standardTable:
+    #     table: finops-views.agent.billing_standard
+    #     viewSources:
+    #       - finops-prod.billing.gcp_billing_export_v1_0123AB_456CDE_789F01
+    #     partitionColumn: export_partition_time
+    #   detailedTable:                      # optional; the GKE queries need it
+    #     table: finops-views.agent.billing_detailed
+    #     viewSources:
+    #       - finops-prod.billing.gcp_billing_export_resource_v1_0123AB_456CDE_789F01
+    #     partitionColumn: export_partition_time
+    #   maxBytesBilledPerQuery: 10Gi        # the most one query may be billed for
+    #   maxBytesBilledPerDay: 200Gi         # the most the broker's queries may be billed for in a UTC day
+    #   acknowledgeWholeAccount: false      # true is required when a table has no viewSources
 
 # AgentPlugins deployed into the cluster.
 plugins:
@@ -2668,8 +2702,10 @@ profiles:
   # The helpers profile (#5622): runs the install's deterministic helper
   # scripts as script-run tasks, each one script from the profile's allowlist,
   # with no model turn (`agents/helpers/persona` grants no tools). It ships
-  # with an empty allowlist, so it runs nothing yet. Off until the first
-  # helper schedule runs on it.
+  # with an empty allowlist, so it runs nothing yet. It always sets
+  # scriptsOnly (not a value), so the gateway refuses a prompt task on it.
+  # Enabling it needs this chart's AgentProfile CRD: apply crds/ first, since
+  # helm upgrade doesn't. Off until the first helper schedule runs on it.
   helpers:
     enabled: false
     description: >-

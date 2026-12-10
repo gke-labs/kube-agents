@@ -106,8 +106,9 @@ FORMAT_MARKER = "## Report format"
 #: brief. Everything the detector below measures is stated here, so the card,
 #: the schema wording and the delivery log never describe different contracts.
 #: The reverse does not hold: the lead-with-the-answer, `###`, length and link
-#: rules are stated and not measured, because they came from ``SOUL.md`` §0/§7 and
-#: this stanza travels *in* the task text, where the persona does not. Measuring
+#: rules are stated and not measured, because they came from ``SOUL.md`` §0/§7 (the
+#: counting of healthy things, #6155, is this stanza's own, under its "count the
+#: rest") and this stanza travels *in* the task text, where the persona does not. Measuring
 #: them would mean new defect classes and a louder delivery log for something no
 #: reader has yet called wrong — the WARNING tier stays where the evidence is.
 REPORT_FORMAT_STANZA = """\
@@ -158,7 +159,12 @@ written), and splits anything past 4000 characters across messages:
   request for a fix, a report, claims or a Sources list, so a yes-or-no or
   status card that carries it still gets the short answer. This rule outranks the link,
   backtick and table rules below: name the cluster once, name only the pod or
-  node that is not healthy, and count the rest. On a yes-or-no question or a
+  node that is not healthy, and count the rest. A pod a finished Job left in
+  `Succeeded` is healthy, unless the card asks about that pod or Job. Count
+  what is healthy rather than list it: past two healthy things of one kind,
+  give the count and where they are ("6 finished Job pods in
+  kubeagents-system"). That count never covers what is unhealthy or what the
+  card asked you to list: name every one of those. On a yes-or-no question or a
   status check, leave `verified_claims` empty and call nothing verified, unless
   the card asks for verified claims: the evidence the gate adds under each
   claim is a report's shape, not an answer's. The one

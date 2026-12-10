@@ -690,24 +690,22 @@ NO_CLUSTER_QUOTA_REASON = (
 # otherwise read as a region with headroom.
 FAMILY_QUOTA_UNMEASURED_NOTE = (
     "quota-exhaustion-risk did not measure the per-family CPU quota of {families} in {region}: "
-    "`gcloud compute regions describe` lists no {metrics} metric there, and the Service Usage "
-    "read that holds those limits (`compute.googleapis.com/cpus_per_vm_family`) reports no usage"
+    + collector_run.FAMILY_QUOTA_UNMEASURED_REASON
+)
+# The DR parity pre-check's note for a pool whose failover vCPUs it could not
+# check against its family's quota in the DR region, so the region does not
+# read as matching on a quota nobody measured. In the report's `notes`, not
+# `limitations`: no `regions describe` read will ever list the metric. It
+# carries no node or vCPU count, which change run to run and would defeat
+# `manifest_delta`'s precheck on an unchanged fleet.
+DR_FAMILY_QUOTA_UNMEASURED_NOTE = (
+    "DR regional parity did not measure the per-family CPU quota of NodePool/{pool} ({machine_type}) "
+    "in {region}: " + collector_run.FAMILY_QUOTA_UNMEASURED_REASON
 )
 FAMILY_LIST_SEPARATOR = ", "
-# The `vm_family` buckets Service Usage's `cpus_per_vm_family` metric carries,
-# lower case as `_pool_family` spells them: read live on two projects on
-# 2026-12-07 (`gcloud alpha services quota list --service=compute.googleapis.com
-# --consumer=projects/<project> --filter=metric=compute.googleapis.com/cpus_per_vm_family`). Only these are
-# noted: a family with no bucket there (Autopilot's `ek`, the GPU-bound
-# g2/a3/a4/g4, the TPU hosts) has no per-family CPU limit to measure. A family
-# Google adds later is missed until it is listed here, which errs towards
-# saying nothing rather than a false note.
-PER_FAMILY_CPU_QUOTA_FAMILIES = frozenset(
-    {
-        "c3a", "c3d", "c4", "c4a", "c4d", "c4n", "e4", "e4a", "h3", "h4d", "m4", "n4", "n4a",
-        "n4d", "n5d", "u4c", "u4p", "u4s", "x4", "x5", "z3", "z4d", "z4m",
-    }
-)
+# The families with a Service Usage per-family CPU bucket and no `regions
+# describe` metric; owned by `collector_run`, which §3.12's reader shares.
+PER_FAMILY_CPU_QUOTA_FAMILIES = collector_run.PER_FAMILY_CPU_QUOTA_FAMILIES
 # A target's non-gap collector note (`findings-document.md`, `notes`).
 NOTES_KEY = "notes"
 # The fields `pool_families_by_region` reads off a discovery listing.
@@ -1234,6 +1232,7 @@ index_region_quotas = collector_run.index_region_quotas
 machine_type_vcpus = collector_run.machine_type_vcpus
 format_quota_number = collector_run._format_quota_number
 select_cpu_quota_metric = collector_run._select_cpu_quota_metric
+cpu_family_quota_unmeasured = collector_run.cpu_family_quota_unmeasured
 select_quota_metric = collector_run._select_quota_metric
 LISTED_NODE_POOLS_KEY = collector_run.LISTED_NODE_POOLS_KEY
 FAMILY_CPU_QUOTA_SUFFIX = collector_run.FAMILY_CPU_QUOTA_SUFFIX
@@ -4293,6 +4292,7 @@ def check_dr_region_capacity_gap(
     machine_types_readable: bool = True,
     quotas_readable: bool = True,
     unevaluated_out: list[dict] | None = None,
+    notes_out: list[str] | None = None,
 ) -> list[dict]:
     """Compare a primary cluster's production node pools against a DR region.
 
@@ -4305,7 +4305,11 @@ def check_dr_region_capacity_gap(
 
     When `unevaluated_out` is provided, attached accelerators whose regional
     GPU quota metric is absent from `dr_quotas` (on an offered shape) are
-    recorded there instead of silently passing.
+    recorded there instead of silently passing. When `notes_out` is provided,
+    a pool on an offered shape whose family's CPU limit is a Service Usage
+    per-family bucket `dr_quotas` lists no metric for
+    (`collector_run.cpu_family_quota_unmeasured`) is named there, so the
+    region does not read as matching on a quota nobody measured.
     """
     if _dr_cluster_excluded(primary_cluster):
         return []
@@ -4414,6 +4418,19 @@ def check_dr_region_capacity_gap(
                             }
                         )
                         flagged_metrics_by_pool.add(cpu_metric)
+                elif (
+                    notes_out is not None
+                    and not capacity_reasons
+                    and cpu_family_quota_unmeasured(family, quota_limits, preemptible=preemptible)
+                ):
+                    notes_out.append(
+                        DR_FAMILY_QUOTA_UNMEASURED_NOTE.format(
+                            pool=pool_name,
+                            machine_type=machine_type,
+                            region=target_region,
+                            metrics=f"{family.upper()}{FAMILY_CPU_QUOTA_SUFFIX}",
+                        )
+                    )
             for accel_type, gpu_needed in sorted(accelerators_needed.items()):
                 base_gpu_metric = DR_ACCELERATOR_QUOTA_METRICS.get(accel_type)
                 gpu_metric = (
@@ -4625,11 +4642,13 @@ def collect_dr_region_parity(
     gcloud calls) and live read-only evaluation via `gcloud compute
     machine-types list` and `gcloud compute regions describe`. Read failures
     and deadline expirations record an unevaluated limitation rather than
-    emitting a false positive.
+    emitting a false positive. A pool whose family's quota the region read
+    cannot show is named in `notes`, not `limitations`.
     """
     findings: list[dict] = []
     unevaluated: list[dict] = []
     limitations: list[str] = []
+    notes: list[str] = []
     pairs_evaluated: list[dict] = []
     commands_run: list[str] = []
 
@@ -4681,6 +4700,7 @@ def collect_dr_region_parity(
                 machine_types_readable=mt_ok,
                 quotas_readable=q_ok,
                 unevaluated_out=pair_unevaluated,
+                notes_out=notes,
             )
             unevaluated.extend(pair_unevaluated)
             limitations.extend(entry["reason"] for entry in pair_unevaluated)
@@ -4702,6 +4722,7 @@ def collect_dr_region_parity(
             "findings": findings,
             "unevaluated": unevaluated,
             "limitations": limitations,
+            NOTES_KEY: notes,
             "commands": commands_run,
         }
 
@@ -4843,6 +4864,7 @@ def collect_dr_region_parity(
             machine_types_readable=mt_ok,
             quotas_readable=q_ok,
             unevaluated_out=pair_unevaluated,
+            notes_out=notes,
         )
         unevaluated.extend(pair_unevaluated)
         limitations.extend(entry["reason"] for entry in pair_unevaluated)
@@ -4865,6 +4887,7 @@ def collect_dr_region_parity(
         "findings": findings,
         "unevaluated": unevaluated,
         "limitations": limitations,
+        NOTES_KEY: notes,
         "commands": commands_run,
     }
 
