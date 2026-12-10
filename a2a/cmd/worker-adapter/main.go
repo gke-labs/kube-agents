@@ -116,7 +116,9 @@ const (
 	delegateToolID = "mcp__" + workeradapter.DelegateMCPServer + "__" + workeradapter.DelegateToolName
 	// delegatePrompt tells the model the tool exists and when to reach for
 	// it; the tool's own schema (mcp.go) covers how to call it. Only session
-	// pods carry it (an AgentProfile pool sets A2A_DELEGATE_TOOL=off). Its
+	// pods carry it (an AgentProfile pool sets A2A_DELEGATE_TOOL=off for a
+	// profile that does not delegate, and profileModeConfig gives a profile
+	// that delegates the tool with no prompt). Its
 	// last two sentences are for a session with the cluster view: its own
 	// reads pull it toward reading first, and an ask that also needs a change
 	// then splits into read delegations whose change never reaches platform
