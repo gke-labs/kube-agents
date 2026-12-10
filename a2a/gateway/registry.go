@@ -97,6 +97,11 @@ type ActiveTask struct {
 	// count it last showed, so the line is edited only when that changes.
 	WaitingNoticeAt     time.Time `json:"waitingNoticeAt,omitzero"`
 	WaitingNoticeOthers int       `json:"waitingNoticeOthers,omitempty"`
+	// ProfileFullAt is when the at-limit notice was put on this profile
+	// task's line (noticeProfileFull, #8830). While it is set the waiting
+	// notice leaves the line alone, so a task gets one notice; the grace
+	// still closes the line (closeWaitingLine).
+	ProfileFullAt time.Time `json:"profileFullAt,omitzero"`
 	// LineNote suffixes every render of the rolling line (taskStart.LineNote);
 	// on the record so a gateway restart keeps rendering it.
 	LineNote string `json:"lineNote,omitempty"`
