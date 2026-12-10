@@ -1,0 +1,289 @@
+package k8sapiproxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"k8s.io/apiserver/pkg/endpoints/request"
+)
+
+// plantedNodeMetadata is the value every fixture's node metadata holds; no response may carry it.
+const plantedNodeMetadata = "planted-node-metadata-value"
+
+const containerClusterJSON = `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerCluster",
+	"metadata":{"name":"c","namespace":"infra","annotations":{
+		"kubectl.kubernetes.io/last-applied-configuration":"{\"spec\":{\"nodeConfig\":{\"metadata\":{\"startup-script\":\"planted-node-metadata-value\"}}}}",
+		"kapp.k14s.io/original":"{\"kind\":\"ContainerCluster\",\"spec\":{\"nodeConfig\":{\"metadata\":{\"k\":\"planted-node-metadata-value\"}}}}",
+		"cnrm.cloud.google.com/project-id":"p"}},
+	"spec":{"location":"us-central1","nodeConfig":{"machineType":"e2-medium",
+		"metadata":{"startup-script":"planted-node-metadata-value","disable-legacy-endpoints":"planted-node-metadata-value"}}},
+	"status":{"endpoint":"10.0.0.1"}}`
+
+const containerNodePoolJSON = `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerNodePool",
+	"metadata":{"name":"np","namespace":"infra"},
+	"spec":{"clusterRef":{"name":"c"},"nodeConfig":{"metadata":{"team-token":"planted-node-metadata-value"}}}}`
+
+func assertNoNodeMetadata(t *testing.T, body []byte) {
+	t.Helper()
+	if bytes.Contains(body, []byte(plantedNodeMetadata)) {
+		t.Errorf("a node metadata value survived: %s", body)
+	}
+}
+
+func nodeMetadataOf(t *testing.T, obj map[string]any) map[string]any {
+	t.Helper()
+	spec, _ := obj[fieldSpec].(map[string]any)
+	nodeConfig, _ := spec[fieldNodeConfig].(map[string]any)
+	metadata, ok := nodeConfig[fieldMetadata].(map[string]any)
+	if !ok {
+		t.Fatalf("no spec.nodeConfig.metadata in %v", obj)
+	}
+	return metadata
+}
+
+func redactedNodeMetadataJSON(t *testing.T, raw string) (map[string]any, error) {
+	t.Helper()
+	obj, err := parseJSONObject([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := redactNodeMetadataObject(obj); err != nil {
+		return nil, err
+	}
+	out, _ := json.Marshal(obj)
+	assertNoNodeMetadata(t, out)
+	return obj, nil
+}
+
+func TestRedactNodeMetadataObject(t *testing.T) {
+	t.Run("a cluster keeps its keys and loses its values and copies", func(t *testing.T) {
+		obj, err := redactedNodeMetadataJSON(t, containerClusterJSON)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metadata := nodeMetadataOf(t, obj)
+		if len(metadata) != 2 || metadata["startup-script"] != redactedNodeMetadataValue || metadata["disable-legacy-endpoints"] != redactedNodeMetadataValue {
+			t.Errorf("metadata = %v", metadata)
+		}
+		annotations := obj[fieldMetadata].(map[string]any)[fieldAnnotations].(map[string]any)
+		if _, ok := annotations[lastAppliedAnnotation]; ok {
+			t.Error("last-applied-configuration survived")
+		}
+		if _, ok := annotations["kapp.k14s.io/original"]; ok {
+			t.Error("another tool's copy of the object survived")
+		}
+		if annotations["cnrm.cloud.google.com/project-id"] != "p" || annotations[redactedAnnotation] != redactedNodeMetadataAnnotationText {
+			t.Errorf("annotations = %v", annotations)
+		}
+		// Everything else is as it came.
+		spec := obj[fieldSpec].(map[string]any)
+		if spec["location"] != "us-central1" || spec[fieldNodeConfig].(map[string]any)["machineType"] != "e2-medium" {
+			t.Errorf("spec = %v", spec)
+		}
+	})
+
+	t.Run("each item of a node pool list", func(t *testing.T) {
+		list := `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerNodePoolList","items":[` +
+			containerNodePoolJSON + `,` + containerNodePoolJSON + `]}`
+		obj, err := redactedNodeMetadataJSON(t, list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range obj[fieldItems].([]any) {
+			if got := nodeMetadataOf(t, item.(map[string]any))["team-token"]; got != redactedNodeMetadataValue {
+				t.Errorf("team-token = %v", got)
+			}
+		}
+	})
+
+	t.Run("a table row's embedded object", func(t *testing.T) {
+		table := `{"apiVersion":"meta.k8s.io/v1","kind":"Table","columnDefinitions":[],"rows":[
+			{"cells":["c"],"object":` + containerClusterJSON + `},{"cells":["d"]}]}`
+		if _, err := redactedNodeMetadataJSON(t, table); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("partial metadata loses its copies", func(t *testing.T) {
+		partial := `{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","items":[{"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
+			"metadata":{"name":"c","annotations":{"kubectl.kubernetes.io/last-applied-configuration":"{\"spec\":{\"nodeConfig\":{\"metadata\":{\"k\":\"planted-node-metadata-value\"}}}}"}}}]}`
+		if _, err := redactedNodeMetadataJSON(t, partial); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("an object without node metadata is unmarked", func(t *testing.T) {
+		obj, err := redactedNodeMetadataJSON(t, `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerCluster","metadata":{"name":"c"},"spec":{"location":"x"}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := obj[fieldMetadata].(map[string]any)[fieldAnnotations]; ok {
+			t.Errorf("an object with nothing redacted was marked: %v", obj)
+		}
+	})
+
+	for name, bad := range map[string]string{
+		"another kind":             `{"apiVersion":"v1","kind":"ConfigMap","data":{"k":"planted-node-metadata-value"}}`,
+		"another cnrm group":       `{"apiVersion":"sql.cnrm.cloud.google.com/v1beta1","kind":"ContainerCluster","spec":{}}`,
+		"metadata not a map":       `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerCluster","spec":{"nodeConfig":{"metadata":"planted-node-metadata-value"}}}`,
+		"nodeConfig not an object": `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerCluster","spec":{"nodeConfig":["planted-node-metadata-value"]}}`,
+		"spec not an object":       `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerCluster","spec":"planted-node-metadata-value"}`,
+	} {
+		t.Run("refuses "+name, func(t *testing.T) {
+			obj, err := parseJSONObject([]byte(bad))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := redactNodeMetadataObject(obj); err == nil {
+				t.Errorf("redacted rather than refused: %v", obj)
+			}
+		})
+	}
+}
+
+func TestRedactNodeMetadataResponse(t *testing.T) {
+	get := &nodeMetadataRedaction{verb: verbGet}
+
+	t.Run("gzip", func(t *testing.T) {
+		resp := jsonResponse(gzipped(t, containerClusterJSON), http.Header{headerContentEncoding: {encodingGzip}})
+		var refused error
+		if !redactNodeMetadataResponse(resp, get, func(err error) { refused = err }) || refused != nil {
+			t.Fatalf("refused: %v", refused)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		assertNoNodeMetadata(t, body)
+		if resp.Header.Get(headerContentEncoding) != "" {
+			t.Error("the content encoding was left on a decoded body")
+		}
+	})
+
+	t.Run("a body that is not JSON is replaced", func(t *testing.T) {
+		resp := jsonResponse([]byte("spec:\n  nodeConfig:\n    metadata:\n      k: "+plantedNodeMetadata+"\n"), http.Header{headerContentType: {"application/yaml"}})
+		var refused error
+		if redactNodeMetadataResponse(resp, get, func(err error) { refused = err }) || refused == nil {
+			t.Fatal("a YAML body was passed")
+		}
+		body, _ := io.ReadAll(resp.Body)
+		assertNoNodeMetadata(t, body)
+		if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "Config Connector response") {
+			t.Errorf("code %d: %s", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("a watch redacts each event and ends on one it can't", func(t *testing.T) {
+		src := `{"type":"ADDED","object":` + oneLine(containerClusterJSON) + "}\n" +
+			`{"type":"MODIFIED","object":` + oneLine(containerNodePoolJSON) + "}\n" +
+			`{"type":"ADDED","object":{"apiVersion":"v1","kind":"ConfigMap","data":{"k":"planted-node-metadata-value"}}}` + "\n" +
+			`{"type":"ADDED","object":` + oneLine(containerClusterJSON) + "}\n"
+		resp := jsonResponse([]byte(src), nil)
+		var refused error
+		redactNodeMetadataResponse(resp, &nodeMetadataRedaction{verb: verbWatch}, func(err error) { refused = err })
+		body, _ := io.ReadAll(resp.Body)
+		assertNoNodeMetadata(t, body)
+		var types []string
+		dec := json.NewDecoder(bytes.NewReader(body))
+		for dec.More() {
+			var e map[string]any
+			if err := dec.Decode(&e); err != nil {
+				t.Fatalf("not a watch stream: %v: %s", err, body)
+			}
+			types = append(types, e[fieldType].(string))
+		}
+		if strings.Join(types, ",") != "ADDED,MODIFIED,"+watchEventError || refused == nil {
+			t.Errorf("events %v, refused %v", types, refused)
+		}
+	})
+}
+
+func TestRewriteNodeMetadataRequest(t *testing.T) {
+	info := mustRequestInfo(t, http.MethodGet, "/apis/container.cnrm.cloud.google.com/v1beta1/namespaces/infra/containerclusters/c")
+	for accept, want := range map[string]string{
+		"application/yaml":                    contentTypeJSON,
+		"application/vnd.kubernetes.protobuf": contentTypeJSON,
+		"":                                    contentTypeJSON,
+		acceptTable + ",application/json":     acceptTable + ",application/json",
+		acceptPartial:                         acceptPartial,
+	} {
+		h := http.Header{headerAcceptEncoding: {encodingGzip}}
+		if accept != "" {
+			h.Set(headerAccept, accept)
+		}
+		rewriteNodeMetadataRequest(h, info)
+		if got := h.Get(headerAccept); got != want {
+			t.Errorf("Accept %q became %q, want %q", accept, got, want)
+		}
+		if h.Get(headerAcceptEncoding) != "" {
+			t.Error("Accept-Encoding was kept")
+		}
+	}
+}
+
+func TestHandlerRedactsConfigConnectorNodeMetadata(t *testing.T) {
+	const clusterPath = "/clusters/in-cluster/apis/container.cnrm.cloud.google.com/v1beta1/namespaces/infra/containerclusters/c"
+	const poolsPath = "/clusters/in-cluster/apis/container.cnrm.cloud.google.com/v1beta1/containernodepools"
+
+	t.Run("a cluster get and a node pool list", func(t *testing.T) {
+		for path, body := range map[string]string{
+			clusterPath: containerClusterJSON,
+			poolsPath:   `{"apiVersion":"container.cnrm.cloud.google.com/v1beta1","kind":"ContainerNodePoolList","items":[` + containerNodePoolJSON + `]}`,
+		} {
+			upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(body), nil) }}
+			h, _ := newTestHandler(t, Config{Upstream: upstream})
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set(headerAccept, "application/yaml")
+			rec := serve(h, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: code = %d: %s", path, rec.Code, rec.Body.String())
+			}
+			assertNoNodeMetadata(t, rec.Body.Bytes())
+			if !strings.Contains(rec.Body.String(), redactedNodeMetadataValue) {
+				t.Errorf("%s: no redacted value: %s", path, rec.Body.String())
+			}
+			if got := upstream.req.Header.Get(headerAccept); got != contentTypeJSON {
+				t.Errorf("%s: upstream Accept = %q", path, got)
+			}
+		}
+	})
+
+	t.Run("the status subresource", func(t *testing.T) {
+		upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(containerClusterJSON), nil) }}
+		h, _ := newTestHandler(t, Config{Upstream: upstream})
+		rec := serve(h, httptest.NewRequest(http.MethodGet, clusterPath+"/status", nil))
+		assertNoNodeMetadata(t, rec.Body.Bytes())
+	})
+
+	t.Run("without RedactSecrets nothing changes", func(t *testing.T) {
+		upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(containerClusterJSON), nil) }}
+		h, _ := newTestHandler(t, Config{Upstream: upstream, Policy: Policy{Mode: ModeReadOnly}})
+		rec := serve(h, httptest.NewRequest(http.MethodGet, clusterPath, nil))
+		if !strings.Contains(rec.Body.String(), plantedNodeMetadata) {
+			t.Errorf("the response changed without RedactSecrets: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("another Config Connector kind is untouched", func(t *testing.T) {
+		body := `{"apiVersion":"sql.cnrm.cloud.google.com/v1beta1","kind":"SQLInstance","spec":{"settings":{"tier":"x"}}}`
+		upstream := &recordingTransport{response: func(*http.Request) *http.Response { return jsonResponse([]byte(body), nil) }}
+		h, _ := newTestHandler(t, Config{Upstream: upstream})
+		req := httptest.NewRequest(http.MethodGet, "/clusters/in-cluster/apis/sql.cnrm.cloud.google.com/v1beta1/namespaces/infra/sqlinstances/s", nil)
+		req.Header.Set(headerAccept, "application/yaml")
+		rec := serve(h, req)
+		if rec.Code != http.StatusOK || upstream.req.Header.Get(headerAccept) != "application/yaml" {
+			t.Errorf("another kind was rewritten: code %d, Accept %q", rec.Code, upstream.req.Header.Get(headerAccept))
+		}
+	})
+}
+
+func mustRequestInfo(t *testing.T, method, target string) *request.RequestInfo {
+	t.Helper()
+	info, err := NewRequestInfoFactory().NewRequestInfo(httptest.NewRequest(method, target, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
