@@ -215,9 +215,19 @@ MUTATIONS: list[Mutation] = [
         "agents/platform/scripts/credential_proxy.py",
         ('    ("/v1/forge/", (CALLER_ROLE_SHELL,)),\n',
          '    ("/v1/forge/", (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),\n'),
-        "test_A3_the_profile_role_reaches_exec_mcp_vcs_and_the_audit_reports_alone",
+        "test_A3_the_profile_role_reaches_exec_mcp_vcs_the_api_relay_and_the_audit_reports_alone",
         "let a profile worker refresh the forge credential the way the shell "
         "does, since it already reaches the version-control routes",
+    ),
+    Mutation(
+        "A3-profile-reaches-the-watcher-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    (watcher_policy.WATCHER_GCP_PREFIX, (CALLER_ROLE_WATCHER,)),\n",
+         "    (watcher_policy.WATCHER_GCP_PREFIX, (CALLER_ROLE_WATCHER, CALLER_ROLE_PROFILE)),\n"),
+        "test_A3_the_profile_role_reaches_exec_mcp_vcs_the_api_relay_and_the_audit_reports_alone",
+        "let a profile worker call Google through the watchers' route as well, "
+        "since it reaches the Cloud API relay: that route has no profile check, "
+        "and it serves the GKE cluster reads the relay keeps from a profile",
     ),
     Mutation(
         "A3-profile-write-without-permit",
@@ -1456,6 +1466,23 @@ MUTATIONS: list[Mutation] = [
         "test_A3_the_relay_handler_asks_the_profile_check",
         "drop the handler's call and keep the check itself, so each row that "
         "calls the function stays green while the relay holds a profile to nothing",
+    ),
+    Mutation(
+        "A3-relay-handler-runs-the-billing-export-ahead-of-the-profile-check",
+        "agents/platform/scripts/credential_proxy.py",
+        ('        profile_refusal = profile_api_relay_refusal(\n'
+         '            principal, decision.rule_id, path, parts.query, resource, self.exclusions,\n'
+         '        )\n',
+         '        if api_policy.runs_in_broker(decision.rule_id):\n'
+         '            self._billing_export(request_id, decision.rule_id, host, path, parts.query, forwarded_body, audit)\n'
+         '            return\n'
+         '        profile_refusal = profile_api_relay_refusal(\n'
+         '            principal, decision.rule_id, path, parts.query, resource, self.exclusions,\n'
+         '        )\n'),
+        "test_A3_the_relay_handler_asks_the_profile_check",
+        "run the billing export queries as soon as the policy admits their "
+        "entry, ahead of the profile check, so a profile caller reaches a "
+        "branch of the relay that the check keeps it from",
     ),
     Mutation(
         "A3-relay-handler-skips-the-answer-redaction",

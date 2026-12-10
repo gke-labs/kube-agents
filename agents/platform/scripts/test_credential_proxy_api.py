@@ -1924,7 +1924,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
 
     # -- who may call ----------------------------------------------------
 
-    def test_the_route_demands_the_shell_role(self):
+    def test_the_route_demands_the_shell_or_the_profile_role(self):
         # Through the constant as well as the literal path: required_roles()
         # answers () on a miss and the role check then admits everyone, so
         # the table entry has to be spelled from the same constant the
@@ -1932,7 +1932,7 @@ class ApiRelayOverTheSocketTest(unittest.TestCase):
         for path in (self.ALLOWED, credential_proxy.API_RELAY_PREFIX + "x"):
             with self.subTest(path=path):
                 self.assertEqual(
-                    (credential_proxy.CALLER_ROLE_SHELL,),
+                    (credential_proxy.CALLER_ROLE_SHELL, credential_proxy.CALLER_ROLE_PROFILE),
                     credential_proxy.required_roles(path),
                 )
         self.assertEqual("/v1/gcp/", credential_proxy.API_RELAY_PREFIX)

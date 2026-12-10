@@ -3086,7 +3086,8 @@ CALLER_ROLES = (
 # `redact_tool_output` before answering: the callers whose model reads the
 # answer with nothing between it and the broker. The Cloud API relay's
 # handler has the same step for them (`_handle_api_relay`); the route table
-# admits neither role on that relay (ROUTE_ROLES). The shell is not one: its
+# admits the profile role on that relay and not the session role
+# (ROUTE_ROLES). The shell is not one: its
 # commands run for the gateway's Hermes runtime, whose terminal-output
 # redaction, with the patterns deploy/docker/patches/credential_redaction.py
 # adds, masks them before the model reads them. The scope Job's answers feed
@@ -3294,8 +3295,9 @@ def vcs_verb_permitted(role: str, verb: str) -> bool:
 
 # The entries of the Cloud API relay that the profile check passes
 # (docs/designs/profile-broker-surface.md): the Monitoring reads, the Logging
-# read and the Trace reads. The route table does not admit the role on the
-# relay yet (ROUTE_ROLES). The two GKE cluster entries stay the shell's.
+# read and the Trace reads. The route table admits the role on the relay
+# (ROUTE_ROLES), and this set is all that a profile caller gets there. The
+# two GKE cluster entries stay the shell's.
 PROFILE_API_RELAY_RULES = frozenset({
     "gcp.api.monitoring.timeseries-list",
     "gcp.api.monitoring.metricdescriptors-list",
@@ -3906,8 +3908,8 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # here and falls back to four (broker_admission.sweep_width).
     (ADMISSION_PATH, (CALLER_ROLE_SHELL,)),
     # The profile role reaches this route, the MCP relay's profile set, the
-    # version-control routes (#4458) and the audit-report store: the Cloud API
-    # relay, the watcher and Pub/Sub routes all stay closed to it.
+    # version-control routes (#4458), the audit-report store and the Cloud API
+    # relay's profile set: the watcher and Pub/Sub routes stay closed to it.
     # The scope role reaches it alone too (scope_policy).
     ("/v1/exec", (CALLER_ROLE_SHELL, CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE, CALLER_ROLE_SCOPE)),
     # The feedback form verb: the sandbox's one way to file a report about
@@ -3917,8 +3919,10 @@ ROUTE_ROLES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("/v1/forge/", (CALLER_ROLE_SHELL,)),
     # The constant, not a literal: required_roles() answers () on a miss and
     # _role_permits then admits every role, so a prefix spelled twice is a
-    # rename away from opening the relay to the gateway.
-    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL,)),
+    # rename away from opening the relay to the gateway. A profile worker
+    # reaches the entries of PROFILE_API_RELAY_RULES alone, for the project of
+    # the task in hand (profile_api_relay_refusal).
+    (API_RELAY_PREFIX, (CALLER_ROLE_SHELL, CALLER_ROLE_PROFILE)),
     # The remote MCP relay belongs to the gateway, where Hermes runs the
     # mcp-remote children; the sandbox has no MCP client. Session pods are not
     # admitted here yet: that is a new read path for them, argued in the change
@@ -22212,8 +22216,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             relay_exclusions = getattr(self, "exclusions", None)
             if (decision.rule_id == api_policy.GKE_CLUSTER_LIST_RULE and relay_exclusions is not None
                     and CALLER_ROLE_SHELL in LISTING_FILTERED_ROLES):
-                # The relay is the shell's: its listing drops excluded clusters
-                # only when the shell is among the filtered callers (#7031).
+                # The cluster listing is the shell's (the profile check refuses
+                # the entry): it drops excluded clusters only when the shell is
+                # among the filtered callers (#7031).
                 # The route's pattern fixes the path: v1/projects/<project>/...
                 try:
                     upstream = replace(upstream, body=cluster_metadata_scope.filtered_cluster_list(

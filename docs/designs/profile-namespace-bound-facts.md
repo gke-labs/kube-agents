@@ -18,8 +18,9 @@ checked in the code and what was not. Nothing here is a proposal.
 - The task credential names the target as project, location and cluster, or as a project alone
   (#6667). Both verifiers refuse another key and any other key set, and nothing mints a project
   target yet; every consumer of the target refuses one.
-- The profile role reaches four routes: `/v1/exec`, the documentation relay, the audit-report
-  store and the version-control verbs. The Cloud API relay is closed to the role today.
+- The profile role reaches five routes: `/v1/exec`, the documentation relay, the audit-report
+  store, the version-control verbs, and the Cloud API relay for six reads on the project of the
+  task. The relay is later than the check that this document records.
 - On `/v1/exec` the role runs `kubectl` and `gcloud` only. A flag must be on a fixed list.
   `--namespace`, `-n`, `--all-namespaces` and `-A` are on it, and no security rule reads their
   values. The memory estimate of the next bullets reads `-A`.
@@ -358,7 +359,7 @@ with a hard boundary at the namespace edge.
 each role and a pinned profile for a special case; it gives a profile no scope below the
 cluster. [`profile-broker-surface.md`](profile-broker-surface.md) is merged with the status
 "draft for review". Its rule 1 says that a verb of the profile role is a grant to each profile,
-and its rule 2 says that the hold is a fact of the task credential. It plans the Monitoring, Trace and
+and its rule 2 says that the hold is a fact of the task credential. It grants the Monitoring, Trace and
 Logging reads of the Cloud API relay for "Each profile". Its open question 11 asks if the
 conformance suite takes `cryptography` as a dependency. The module that parses the identity map
 needs it, and the suite does not import that module today.

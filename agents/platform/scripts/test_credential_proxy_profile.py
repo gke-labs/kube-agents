@@ -1656,19 +1656,21 @@ class ProfileSlotShareTest(unittest.TestCase):
 
 
 class ProfileRouteTableTest(unittest.TestCase):
-    def test_the_profile_role_reaches_exec_mcp_vcs_and_the_audit_reports_alone(self):
+    def test_the_profile_role_reaches_exec_mcp_vcs_the_api_relay_and_the_audit_reports_alone(self):
         # The MCP relay narrows a profile caller to PROFILE_SERVER_TOOLS inside
         # its handler (#3658), the version-control routes to the reads and the
-        # permit-gated writes (#3993), and the audit-report routes to the
-        # report rules (#5619), and the schedule tool's route to its
-        # fail-closed answer (schedule_tool); every other route stays closed
-        # to the role.
+        # permit-gated writes (#3993), the audit-report routes to the report
+        # rules (#5619), the schedule tool's route to its fail-closed answer
+        # (schedule_tool), and the Cloud API relay to PROFILE_API_RELAY_RULES
+        # on the project of the task; every other route stays closed to the
+        # role.
         reached = {
             "/v1/exec",
             credential_proxy.schedule_tool.SCHEDULE_ROUTE,
             credential_proxy.mcp_policy.MCP_RELAY_PREFIX,
             "/v1/vcs/",
             credential_proxy.AUDIT_REPORTS_PREFIX,
+            credential_proxy.API_RELAY_PREFIX,
         }
         for prefix, roles in credential_proxy.ROUTE_ROLES:
             with self.subTest(prefix=prefix):

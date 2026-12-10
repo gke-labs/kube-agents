@@ -1381,6 +1381,10 @@ list` leave an excluded cluster out too. The broker adds a `--filter` clause tha
   in any project and location, so a cluster that shares the name loses its row too. It refuses a
   `--filter` it can't add the clause to safely, and lists nothing while it can't read the scope.
 
+  While any cluster is excluded, the broker refuses a profile task's Cloud Monitoring, Managed
+  Prometheus and Cloud Trace reads through its Cloud API relay. It has no filter that leaves a
+  cluster out of those reads.
+
   Other
   project-wide reads, such as an asset search, the instance list or the instance-template list, aren't filtered, and every other
   caller's project-wide reads stay allowed, such as the project's cluster list. Exclusion keeps the
