@@ -1191,7 +1191,10 @@
                   "minimum": 0,
                   "maximum": 1
                 },
-                "profileTasksFailedMinTasks": { "type": "number", "minimum": 0 },
+                "profileTasksFailedMinTasks": {
+                  "type": "number",
+                  "minimum": 0
+                },
                 "stalledOnboardingDays": { "type": "number", "minimum": 0 },
                 "stalledOnboardingSilentDays": {
                   "type": "number",
