@@ -1,0 +1,34 @@
+name: medium-250
+description: Mid-market multi-cluster fleet profile exercising the fleet sizing tier.
+fleet:
+  clusters: 250
+  nodes_per_cluster: 50
+  node_pools_per_cluster: 8
+  namespaces_per_cluster: 16
+  pods_per_cluster: 1000
+  deployments_per_cluster: 100
+  stateful_sets_per_cluster: 10
+  daemon_sets_per_cluster: 6
+  cron_jobs_per_cluster: 15
+  services_per_cluster: 100
+  events_per_cluster: 200
+  github_repos: 100
+  github_open_issues_per_repo: 50
+  github_closed_issues_per_repo: 200
+  github_open_prs_per_repo: 50
+  github_closed_prs_per_repo: 250
+  github_comments_per_pr: 25
+  github_comments_per_ledger_issue: 250
+  pubsub_batch_bytes: 2097152
+  pubsub_node_lease_ratio: 0.99
+chaos:
+  throttle_every_n: 0
+thresholds:
+  tier1_stability:
+    max_restarts: 0
+    max_unmocked_egress: 0
+    max_watcher_rss_mib: 1024
+    max_kube_proxy_rss_mib: 768
+  tier2_latency:
+    max_watcher_sync_seconds: 60
+    max_paged_pod_walk_seconds: 15

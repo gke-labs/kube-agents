@@ -1,0 +1,212 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"github.com/gke-labs/kube-agents/k8s-operator/pkg/fakeapiserver"
+)
+
+const (
+	defaultProjectID          = "mock-fleet-project"
+	defaultLocation           = "us-central1"
+	defaultClusterDomain      = "mock-fleet.internal"
+	defaultClusters           = 10
+	defaultNodesPerCluster    = 100
+	defaultNodePools          = 4
+	defaultNamespaces         = 10
+	defaultPodsPerCluster     = 500
+	defaultServices           = 50
+	defaultDeployments        = 50
+	defaultReplicaSets        = 50
+	defaultStatefulSets       = 10
+	defaultDaemonSets         = 5
+	defaultJobs               = 20
+	defaultCronJobs           = 10
+	defaultHPAs               = 10
+	defaultPDBs               = 10
+	defaultResourceQuotas     = 10
+	defaultEventsPerCluster   = 200
+	defaultGitHubOrg          = "mock-org"
+	defaultGitHubRepos        = 10
+	defaultGitHubOpenIssues   = 20
+	defaultGitHubClosedIssues = 30
+	defaultGitHubOpenPRs      = 10
+	defaultGitHubClosedPRs    = 40
+	defaultGitHubCommentsPR   = 5
+	defaultGitHubLedgerComms  = 20
+	defaultGitHubPRFiles      = 10
+	defaultRetryAfterSeconds  = 5
+	defaultPubSubBatchBytes   = 65536
+	defaultPubSubNoiseRatio   = 0.25
+)
+
+// FleetConfig controls all five mock-fleet scale axes and fault injectors.
+type FleetConfig struct {
+	ProjectID                 string  `json:"project_id"`
+	Location                  string  `json:"location"`
+	ClusterDomain             string  `json:"cluster_domain"`
+	Clusters                  int     `json:"clusters"`
+	NodesPerCluster           int     `json:"nodes_per_cluster"`
+	NodePoolsPerCluster       int     `json:"node_pools_per_cluster"`
+	NamespacesPerCluster      int     `json:"namespaces_per_cluster"`
+	PodsPerCluster            int     `json:"pods_per_cluster"`
+	ServicesPerCluster        int     `json:"services_per_cluster"`
+	DeploymentsPerCluster     int     `json:"deployments_per_cluster"`
+	ReplicaSetsPerCluster     int     `json:"replica_sets_per_cluster"`
+	StatefulSetsPerCluster    int     `json:"stateful_sets_per_cluster"`
+	DaemonSetsPerCluster      int     `json:"daemon_sets_per_cluster"`
+	JobsPerCluster            int     `json:"jobs_per_cluster"`
+	CronJobsPerCluster        int     `json:"cron_jobs_per_cluster"`
+	HPAsPerCluster            int     `json:"hpas_per_cluster"`
+	PDBsPerCluster            int     `json:"pdbs_per_cluster"`
+	ResourceQuotasPerCluster  int     `json:"resource_quotas_per_cluster"`
+	EventsPerCluster          int     `json:"events_per_cluster"`
+	WatchListUnsupported      bool    `json:"watch_list_unsupported"`
+	GitHubOrg                 string  `json:"github_org"`
+	GitHubRepos               int     `json:"github_repos"`
+	GitHubOpenIssuesPerRepo   int     `json:"github_open_issues_per_repo"`
+	GitHubClosedIssuesPerRepo int     `json:"github_closed_issues_per_repo"`
+	GitHubOpenPRsPerRepo      int     `json:"github_open_prs_per_repo"`
+	GitHubClosedPRsPerRepo    int     `json:"github_closed_prs_per_repo"`
+	GitHubCommentsPerPR       int     `json:"github_comments_per_pr"`
+	GitHubCommentsPerLedger   int     `json:"github_comments_per_ledger_issue"`
+	GitHubFilesPerPR          int     `json:"github_files_per_pr"`
+	ThrottleEveryN            int64   `json:"throttle_every_n"`
+	RetryAfterSeconds         int     `json:"retry_after_seconds"`
+	PubSubBatchBytes          int     `json:"pubsub_batch_bytes"`
+	PubSubNoiseRatio          float64 `json:"pubsub_node_lease_ratio"`
+	DescribeDelayMS           int     `json:"describe_delay_ms"`
+	NodePoolExtraAnnotations  int     `json:"node_pool_extra_annotations"`
+	RequireAuthHeader         bool    `json:"require_auth_header"`
+	GitHubUpstreamPassThrough string  `json:"github_upstream_passthrough,omitempty"`
+}
+
+func defaultFleetConfig() FleetConfig {
+	return FleetConfig{
+		ProjectID:                 defaultProjectID,
+		Location:                  defaultLocation,
+		ClusterDomain:             defaultClusterDomain,
+		Clusters:                  defaultClusters,
+		NodesPerCluster:           defaultNodesPerCluster,
+		NodePoolsPerCluster:       defaultNodePools,
+		NamespacesPerCluster:      defaultNamespaces,
+		PodsPerCluster:            defaultPodsPerCluster,
+		ServicesPerCluster:        defaultServices,
+		DeploymentsPerCluster:     defaultDeployments,
+		ReplicaSetsPerCluster:     defaultReplicaSets,
+		StatefulSetsPerCluster:    defaultStatefulSets,
+		DaemonSetsPerCluster:      defaultDaemonSets,
+		JobsPerCluster:            defaultJobs,
+		CronJobsPerCluster:        defaultCronJobs,
+		HPAsPerCluster:            defaultHPAs,
+		PDBsPerCluster:            defaultPDBs,
+		ResourceQuotasPerCluster:  defaultResourceQuotas,
+		EventsPerCluster:          defaultEventsPerCluster,
+		GitHubOrg:                 defaultGitHubOrg,
+		GitHubRepos:               defaultGitHubRepos,
+		GitHubOpenIssuesPerRepo:   defaultGitHubOpenIssues,
+		GitHubClosedIssuesPerRepo: defaultGitHubClosedIssues,
+		GitHubOpenPRsPerRepo:      defaultGitHubOpenPRs,
+		GitHubClosedPRsPerRepo:    defaultGitHubClosedPRs,
+		GitHubCommentsPerPR:       defaultGitHubCommentsPR,
+		GitHubCommentsPerLedger:   defaultGitHubLedgerComms,
+		GitHubFilesPerPR:          defaultGitHubPRFiles,
+		RetryAfterSeconds:         defaultRetryAfterSeconds,
+		PubSubBatchBytes:          defaultPubSubBatchBytes,
+		PubSubNoiseRatio:          defaultPubSubNoiseRatio,
+	}
+}
+
+func validateFleetConfig(cfg FleetConfig) error {
+	if cfg.GitHubUpstreamPassThrough != "" {
+		u, err := url.Parse(cfg.GitHubUpstreamPassThrough)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("invalid github_upstream_passthrough URL %q: must use http or https with a non-empty host", cfg.GitHubUpstreamPassThrough)
+		}
+	}
+	return nil
+}
+
+func loadFleetConfig(path string) (FleetConfig, error) {
+	cfg := defaultFleetConfig()
+	if path == "" {
+		return cfg, nil
+	}
+	cleaned := filepath.Clean(path)
+	// #nosec G304 -- operator-supplied --profile path
+	raw, err := os.ReadFile(cleaned)
+	if err != nil {
+		return cfg, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return cfg, err
+	}
+	if err := validateFleetConfig(cfg); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func (c FleetConfig) clusterSizes() fakeapiserver.Sizes {
+	return fakeapiserver.Sizes{
+		Nodes:          c.NodesPerCluster,
+		NodePools:      c.NodePoolsPerCluster,
+		Namespaces:     c.NamespacesPerCluster,
+		Pods:           c.PodsPerCluster,
+		Services:       c.ServicesPerCluster,
+		Deployments:    c.DeploymentsPerCluster,
+		ReplicaSets:    c.ReplicaSetsPerCluster,
+		StatefulSets:   c.StatefulSetsPerCluster,
+		DaemonSets:     c.DaemonSetsPerCluster,
+		Jobs:           c.JobsPerCluster,
+		CronJobs:       c.CronJobsPerCluster,
+		HPAs:           c.HPAsPerCluster,
+		PDBs:           c.PDBsPerCluster,
+		ResourceQuotas: c.ResourceQuotasPerCluster,
+		Events:         c.EventsPerCluster,
+	}
+}
+
+// ConfigStore guards live FleetConfig updates from the admin API.
+type ConfigStore struct {
+	mu  sync.RWMutex
+	cfg FleetConfig
+}
+
+func newConfigStore(initial FleetConfig) *ConfigStore {
+	return &ConfigStore{cfg: initial}
+}
+
+func (s *ConfigStore) Get() FleetConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg
+}
+
+func (s *ConfigStore) Set(next FleetConfig) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cfg = next
+}

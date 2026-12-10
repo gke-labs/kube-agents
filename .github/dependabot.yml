@@ -41,6 +41,7 @@ updates:
       - "/kube-proxy"
       - "/hack/ghes-proxy"
       - "/hack/chart-release-size"
+      - "/mocks/fleet"
     schedule:
       interval: "weekly"
     cooldown:

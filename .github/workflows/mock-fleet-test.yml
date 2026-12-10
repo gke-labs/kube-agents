@@ -1,0 +1,63 @@
+name: Mock Fleet Tests
+
+# Unit tests and gosec scan for mocks/fleet, the procedural multi-cluster
+# egress proxy and API stub behind the Mock Fleet Scale Twin
+# (docs/designs/mock-fleet-scale-twin.md).
+on:
+  pull_request:
+    branches: [main, "release/**"]
+    paths:
+      - "mocks/fleet/**"
+      - "k8s-operator/pkg/fakeapiserver/**"
+      - ".github/workflows/mock-fleet-test.yml"
+      - "k8s-operator/go.mod"
+      - "k8s-operator/go.sum"
+  push:
+    branches: [main]
+    paths:
+      - "mocks/fleet/**"
+      - "k8s-operator/pkg/fakeapiserver/**"
+      - ".github/workflows/mock-fleet-test.yml"
+      - "k8s-operator/go.mod"
+      - "k8s-operator/go.sum"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Run Mock Fleet Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mocks/fleet
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "mocks/fleet/go.mod"
+          cache: false
+
+      - name: Check formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Run gosec
+        run: |
+          go -C ../../k8s-operator build -o "$RUNNER_TEMP/gosec" github.com/securego/gosec/v2/cmd/gosec
+          "$RUNNER_TEMP/gosec" ./...
+
+      - name: Test
+        run: go test -race -count=1 ./...
