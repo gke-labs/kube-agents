@@ -2749,6 +2749,48 @@ profiles:
       limits:
         cpu: 500m
         memory: 512Mi
+  # The helpers-cluster profile (#5622): the cluster-target sibling of
+  # helpers, for helper scripts that read one target cluster: meant for a
+  # helper that reads every cluster in scope, as one task per cluster, each
+  # confined to the cluster it names (project, cluster and location, all
+  # required). Nothing sends it those tasks yet.
+  # Its tier is read and it is always scriptsOnly, neither a value: the
+  # gateway refuses a prompt task on it, and no chat session sees it as a
+  # delegate target. It can't run anything yet: it ships with an empty
+  # allowlist. At read the dispatcher runs only a script child, in Job mode,
+  # on a cluster target (#8282), and nothing sends this profile one yet.
+  # Tool images mounted on this profile alone (leeway, #5622) assume every
+  # task here is a helper script run; revisit that before it takes any other
+  # task. Off until the first helper runs on it.
+  helpersCluster:
+    enabled: false
+    description: >-
+      Deterministic helper-script runner for one target cluster: each task runs
+      one script from the profile's allowlist against the cluster it names, with
+      no model turn.
+    persona:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/persona-helpers-cluster
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+    harness:
+      image:
+        repository: ghcr.io/gke-labs/kube-agents/a2a-worker
+        tag: "" # defaults to platformAgent.deployment.image.tag or Chart.appVersion
+      model: model-default
+      maxTurns: 1
+    # One cluster's read is short; the helper that fans out bounds its own run.
+    lifecycle:
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 600
+    # Tasks for different clusters run side by side.
+    concurrency: 4
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
   # Profiles of your own, one AgentProfile per entry. name is the profile's
   # name, its address on the bus. An entry sets what the cluster profile above
   # lets you set, plus parameters; only name, description and persona.image
@@ -2759,8 +2801,8 @@ profiles:
   # the design has the worker refuse a task when the profile's list and the
   # persona's differ, and nothing checks a custom profile's list for you.
   # A name is a lowercase DNS label of at most 44 characters, and not one of
-  # tse, cluster, fleet-audit, helpers, platform or session. Off unless
-  # platformAgent.enabled, like the built-ins.
+  # tse, cluster, fleet-audit, helpers, helpers-cluster, platform or session.
+  # Off unless platformAgent.enabled, like the built-ins.
   #
   #   custom:
   #     - name: finops

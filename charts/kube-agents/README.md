@@ -1826,7 +1826,7 @@ also raises the Pod to its per-Pod minimums, 250m CPU and 512 MiB, the manager r
 and the admitted pod differs from the rendered manifest. Either way the manager reads the admitted
 limit. A cluster with bursting admits the manifest as rendered.
 
-### Optional AgentProfiles (`profiles.tse`, `profiles.cluster`, `profiles.fleetAudit`, `profiles.helpers`)
+### Optional AgentProfiles (`profiles.tse`, `profiles.cluster`, `profiles.fleetAudit`, `profiles.helpers`, `profiles.helpersCluster`)
 
 `profiles.tse.enabled` (default `false`) renders the optional `AgentProfile/tse`
 (GKE Support Agent — Customer-Side Technical Solutions Engineer)
@@ -1890,6 +1890,24 @@ Enabling it needs this chart's `AgentProfile` CRD. `helm upgrade` doesn't apply
 `helm template` can't read the installed CRD, so a tool that renders with it
 gets no such check: apply `crds/` first there too.
 
+`profiles.helpersCluster.enabled` (default `false`) renders
+`AgentProfile/helpers-cluster`, the cluster-target sibling of `helpers`. It runs
+the install's deterministic helper scripts that read one target cluster, as
+script-run tasks. It is meant for a helper that reads every cluster in scope, as
+one task per cluster, each confined to the cluster it names; nothing sends it
+those tasks yet. Its parameters are that
+target, `project`, `cluster` and `location`, all required. Its one tier is
+`read`, and `spec.scriptsOnly` is always set; neither is a value. So the gateway
+refuses a prompt task sent to it, and no chat session sees it as a delegate
+target. It can't run anything yet: it ships with an empty allowlist. At `read`
+the dispatcher runs only a script child, in Job mode, on a cluster target
+(#8282), and nothing sends this profile one yet. As a `scriptsOnly` profile it gets no warm pool. Its
+persona is the `persona-helpers-cluster` image, built from
+`agents/helpers-cluster/persona`, which grants no tools and has no skills.
+`profiles.helpersCluster.{description,persona.image,harness,lifecycle,concurrency,resources}`
+control the rest of its spec. A tool image mounted on this profile alone assumes
+every task on it is a helper script run.
+
 `profiles.custom` is a list of profiles of your own, rendered when
 `platformAgent.enabled` is set, like the built-ins. Each entry renders one
 `AgentProfile` named by its `name`. It takes `name`, `description` and
@@ -1915,7 +1933,7 @@ design has the worker refuse a task when the profile's list and the persona's
 differ; nothing checks a custom profile's list for you.
 
 The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
-`tse`, `cluster`, `fleet-audit`, `helpers`, `platform` or `session`. An entry takes no
+`tse`, `cluster`, `fleet-audit`, `helpers`, `helpers-cluster`, `platform` or `session`. An entry takes no
 other field of the spec, such as a ServiceAccount of its own, topic grants,
 tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
 resource; a profile that needs one is an `AgentProfile` manifest applied
