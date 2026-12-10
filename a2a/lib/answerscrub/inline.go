@@ -278,8 +278,8 @@ func markerPrefix(s string) bool {
 
 // markerGluedEnd returns, for s starting with a marker (markerPrefix), the
 // length of the marker and the text glued straight onto it: the run up to a
-// blank, a line end, a quote, a backtick, a , ; ) } ] > |, or where another
-// marker, a query's next parameter or an escaped line break starts
+// blank, a line end, a quote, a backtick, a , ; ) } ] >, or where another
+// marker, a query's next parameter or an escaped line's key starts
 // (markerGlueEndsAt), less the sentence punctuation that ends it (#9090). A
 // run with no letter or digit in it is not glued text, so the marker's own
 // length comes back.
@@ -299,7 +299,7 @@ func markerGluedEnd(s string) int {
 // markerGlueEndsAt says whether text glued onto a marker ends at s[i]: a
 // byte of markerGlueStops, a "[" that opens another marker or placeholder,
 // an "&" that opens a query's next parameter ("&name="), or an escaped line
-// break ("\n", "\r").
+// break before another key and its separator.
 func markerGlueEndsAt(s string, i int) bool {
 	switch s[i] {
 	case '[':
@@ -307,18 +307,26 @@ func markerGlueEndsAt(s string, i int) bool {
 	case '&':
 		return markerGlueQueryParamPattern.MatchString(s[i+1:])
 	case '\\':
-		// An escaped line break ends glued text as a line end does.
-		return i+1 < len(s) && (s[i+1] == 'n' || s[i+1] == 'r')
+		// An escaped line break before another key and its separator
+		// (`\nAPI_TOKEN=`): the key is not glued text. Elsewhere the escape
+		// may be part of the value, so it does not end the run.
+		return i+1 < len(s) && (s[i+1] == 'n' || s[i+1] == 'r') &&
+			markerGlueEscapedKeyPattern.MatchString(s[i+2:])
 	}
 	return strings.IndexByte(markerGlueStops, s[i]) >= 0
 }
 
 // markerGlueStops are the bytes that end text glued onto a marker.
-const markerGlueStops = " \t\r\n\"'`,;)}]>|"
+const markerGlueStops = " \t\r\n\"'`,;)}]>"
 
 // markerGlueQueryParamPattern is a query parameter's name and "=", as it
 // follows an "&".
 var markerGlueQueryParamPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.\-]*=`)
+
+// markerGlueEscapedKeyPattern is a key and its separator after an escaped
+// line break: what is left of the escape ("\r\n" leaves "\n"), then
+// "API_TOKEN=" or "token:".
+var markerGlueEscapedKeyPattern = regexp.MustCompile(`^(?:\\n)?[A-Za-z_][A-Za-z0-9_.\-]*["']?[ \t]*[=:]`)
 
 // markerIsWholeValue says whether rest, the text after a key and its
 // separator, starts with a marker that is the whole value: after it the line

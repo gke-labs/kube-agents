@@ -557,16 +557,14 @@ func TestScrubEndsGluedTextAtAMarkerAQueryParameterOrPunctuation(t *testing.T) {
 		"Bearer [REDACTED]-- then":                       "Bearer [REDACTED]-- then",
 		"api_key=[REDACTED]" + v + "[" + v:               "api_key=[redacted]",
 		"api_key=[REDACTED]" + v + "&" + v:               "api_key=[redacted]",
-		"the token is [REDACTED]" + v + "|next":          "the token is [redacted]|next",
 		`DB_PASSWORD=[REDACTED]\nAPI_TOKEN='` + v + `'`:  `DB_PASSWORD=[REDACTED]\nAPI_TOKEN='[redacted]'`,
 		`DB_PASSWORD=[REDACTED]\nAPI_TOKEN: ` + v:        `DB_PASSWORD=[REDACTED]\nAPI_TOKEN: [redacted]`,
 		"api_key=[REDACTED]" + v + "==":                  "api_key=[redacted]",
 		"api_key=[REDACTED]" + v + "/x.y=z":              "api_key=[redacted]",
-		`api_key=[REDACTED]` + v + `\nnext`:              `api_key=[redacted]\nnext`,
-		`token=**[REDACTED]\nnext**`:                     `token=**[REDACTED]\nnext**`,
+		`api_key=[REDACTED]` + v + `\n` + v:              "api_key=[redacted]",
+		"api_key=[REDACTED]" + v + "|" + v:               "api_key=[redacted]",
 		`api_key=[REDACTED]` + v + `\tAPI_TOKEN=` + v:    "api_key=[redacted]",
 		`DB_PASSWORD=[REDACTED]\r\nAPI_TOKEN=` + v:       `DB_PASSWORD=[REDACTED]\r\nAPI_TOKEN=[redacted]`,
-		"api_key=[REDACTED]|token: " + v:                 "api_key=[REDACTED]|token: [redacted]",
 	} {
 		got := Scrub(in, nil)
 		if got != want {
