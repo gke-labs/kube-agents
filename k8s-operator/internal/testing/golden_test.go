@@ -128,6 +128,19 @@ func TestAgentsGolden(t *testing.T) {
 			},
 		},
 		{
+			// The session route as the default, so the session pods' cluster
+			// view is on: diff against platformagent-tagged.yaml for what the
+			// view renders, the broker's session role and session-signing
+			// public key among it.
+			name:         "PlatformAgentSessionView",
+			inputPath:    filepath.Join("testdata", "platform", "platformagent-session-view.yaml"),
+			expectedPath: filepath.Join("testdata", "platform", "expected", "platformagent-session-view.yaml"),
+			newAgent:     func() client.Object { return &agentv1alpha1.PlatformAgent{} },
+			newReconciler: func(c client.Client, s *runtime.Scheme) reconcile.Reconciler {
+				return &controller.PlatformAgentReconciler{Client: c, Scheme: s, OperatorNamespace: goldenOperatorNamespace}
+			},
+		},
+		{
 			// The credential broker's exec tier at 1 replica: the tier's
 			// objects beside platformagent-tagged.yaml's, and nothing else.
 			name:         "PlatformAgentExecTierOneReplica",

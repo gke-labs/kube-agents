@@ -18,6 +18,7 @@ paths:
   - "a2a/hermes-bridge/route.go"
   - "a2a/lib/chatmsg/**"
   - "a2a/lib/chatanswer/**"
+  - "a2a/persona/session/**"
   - "deploy/docker/patches/kanban_notifier.py"
   - "deploy/docker/patches/kanban_progress_lines.py"
   - "deploy/docker/patches/kanban_chat_notify.py"
@@ -47,7 +48,9 @@ the reader dig for the verdict.
 
 Today: the agents are told so in [`agents/chat/SOUL.md`](../../agents/chat/SOUL.md) §1 ("Keep your
 replies short", "Write replies as warm, full sentences that lead with the fact") and in
-[`agents/platform/SOUL.md`](../../agents/platform/SOUL.md) §0 ("Short by default") and §7. The
+[`agents/platform/SOUL.md`](../../agents/platform/SOUL.md) §0 ("Short by default") and §7, and in
+the session persona, [`a2a/persona/session/persona.md`](../../a2a/persona/session/persona.md) ("How to answer"),
+which also says chat shows that first sentence as the headline. The
 layout is `answer_message` in `agents/platform/scripts/chat_message.py` and its port `answerChat`
 in `a2a/lib/chatanswer` (which the Hermes bridge and the worker adapter share): the first sentence becomes `headline`, cut at a clause to stay
 within 150 characters, or at a word with an ellipsis the detail then opens with when no clause
@@ -125,7 +128,8 @@ messages"); `answerChoices` and `nextStep` in `a2a/lib/chatanswer/choices.go` tu
 options and next step into choices; `slackChatButtonsPerRow` in `a2a/gateway/slack_chat.go` and
 `BUTTONS_PER_ROW` in `slack_presenter.py` cap a row at 5; `teamsChoiceActions` in
 `a2a/gateway/teams_chat.go` draws them on a Microsoft Teams card, which lays out its own rows. The agent's side is the `[next: …]` line
-in [`agents/chat/SOUL.md`](../../agents/chat/SOUL.md) §2 step 5.
+in [`agents/chat/SOUL.md`](../../agents/chat/SOUL.md) §2 step 5 and, for sessions, the next-step and options
+rules in [`a2a/persona/session/persona.md`](../../a2a/persona/session/persona.md) ("How to answer").
 
 ## A failure is one plain line
 
@@ -151,9 +155,11 @@ detail the dispatcher or the verifier wrote for the person (`reasonDetailShown`)
 
 Beyond the acknowledgement, a message of its own, one that notifies, is for a pull request opened,
 a question only the user can answer, a failure, or done. Everything else updates the live line or
-stays silent. One more is permitted, on Slack and on Google Chat: a notice about the home channel,
+stays silent. Two more are permitted. On Slack and on Google Chat: a notice about the home channel,
 once per change. That is the line saying a mention, or a pick or move on Slack's Home tab, set it,
-and the one digest of kept posts when a home channel arrives.
+and the one digest of kept posts when a home channel arrives. And an ask made with Slack's message
+shortcut or the Microsoft Teams message action may post one line naming who asked, as its task
+starts: the click shows the conversation nothing.
 
 Why: every extra post notifies, and noise trains the user to ignore the thread.
 
@@ -167,7 +173,12 @@ alone sees, telling them a control they pressed was refused and what still works
 (`refusedPressNotice` in `a2a/gateway/stopgate.go`), is that reader's failure line and notifies
 nobody else. The home-channel notices are `homeLearnedLine` (`a2a/gateway/slack_home_channel.go`),
 `gchatHomeLearnedLine` (`a2a/gateway/gchat_home_channel.go`), `homePickedLine` and `homeMovedLine`
-(`a2a/gateway/slack_home_pick.go`), and `refusedDigestHead` (`a2a/gateway/notify_refused.go`).
+(`a2a/gateway/slack_home_pick.go`), and `refusedDigestHead` (`a2a/gateway/notify_refused.go`). The
+line naming who asked is `slackShortcutCredit` (`a2a/gateway/slack_shortcut.go`,
+`a2a/gateway/teams_shortcut.go`). Where the sender's tenant is read, a click on the Microsoft Teams
+message action in a chat the bot is not in gets that clicker's failure line, posted once per picked
+message in their personal chat with that message quoted (`noticeBotNotInChat` in
+`a2a/gateway/teams_tenant.go`): the bot can post nothing in the chat itself.
 
 ## A destructive action needs the asker's confirm
 
@@ -188,7 +199,9 @@ only when it matters"; it names the typed word rather than offering a button, si
 what the gate refuses, so "Choices are buttons" does not apply. Slack's refused press stays silent:
 its button is Slack's own and settles on its own. A refused press on Microsoft Teams, which has
 no post only one member sees, is said on the running task's status line until the task's next
-update replaces it (`tellRefusedOnLine`): an edit notifies nobody, and the line names nobody.
+update replaces it (`tellRefusedOnLine`): an edit notifies nobody, and the line names nobody. Where
+every user is allowed and a tenant is set, a Stop press from a sender of another tenant is dropped
+in silence before that (`senderTenantRefused`), as Slack's is from a member of another workspace.
 
 ## Renderers never compose
 

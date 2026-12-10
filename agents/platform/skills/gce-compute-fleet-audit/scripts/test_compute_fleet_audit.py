@@ -504,6 +504,42 @@ class CollectProjectTest(unittest.TestCase):
         responses.update(overrides)
         return responses
 
+    def test_the_startup_script_read_skips_a_node_the_broker_reads_as_an_excluded_clusters(self):
+        """An Autopilot node sets a startup script. The broker refuses the serial
+        port of an excluded cluster's node, so §2.1 does not ask for it: no read,
+        and no limitation that names it."""
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1/scratch")
+        self.addCleanup(cf.declared_scope.set, None, None)
+        node = "gk3-scratch-pool-1-362a4fd7-6qhq"
+        both = json.loads(one_running_instance()) + json.loads(one_running_instance(node))
+        issued = []
+        inner = self.fake_run(self.clean(**{"instances list": run_of(0, json.dumps(both))}))
+
+        def run(argv, **kwargs):
+            issued.append(" ".join(argv))
+            return inner(argv, **kwargs)
+
+        entry = cf.collect_project("proj-1", run=run)
+        serial = [line for line in issued if "get-serial-port-output" in line]
+        self.assertEqual(len(serial), 1)
+        self.assertIn("vm-1", serial[0])
+        self.assertNotIn(node, json.dumps(entry))
+
+    def test_a_project_whose_every_scripted_instance_is_an_excluded_node_has_its_own_reason(self):
+        """The common metadata sets a startup script, and the only running
+        instance is an excluded cluster's node: not "no startup script"."""
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1/scratch")
+        self.addCleanup(cf.declared_scope.set, None, None)
+        node = "gk3-scratch-pool-1-362a4fd7-6qhq"
+        common = '{"commonInstanceMetadata": {"items": [{"key": "startup-script", "value": "#!/bin/sh"}]}}'
+        responses = self.clean(**{
+            "instances list": run_of(0, one_running_instance(node)),
+            "project-info describe": run_of(0, common),
+        })
+        entry = cf.collect_project("proj-1", run=self.fake_run(responses))
+        reasons = {d["check"]: d["reason"] for d in entry["checks_not_applicable"]}
+        self.assertEqual(reasons[cf.STARTUP_SLUG], cf.EXCLUDED_STARTUP_TARGETS_REASON)
+
     # --- schema conformance ------------------------------------------------ #
 
     def test_a_collected_target_carries_every_required_key(self):
@@ -2753,6 +2789,18 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
             self.assertEqual(cf.get_target_projects("123456789012", notes, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("nothing may be read"))), [])
         self.assertIn("got no collector_args", notes[0])
 
+    def test_a_profile_task_runs_the_project_it_names_and_refuses_to_discover_one(self):
+        # A profile worker pod says "profile-task": the task's one project, named, runs as
+        # given (the broker confines it); a run naming none refuses and lists nothing.
+        notes: list[str] = []
+        with mock.patch.dict(os.environ, {**self.ENV, "KUBEAGENTS_SCOPE_DECLARED": "profile-task"}):
+            cf.declared_scope.set(None, None)
+            self.assertEqual(cf.get_target_projects("payments-prod", notes, run=lambda *a, **k: run_of(1)), ["payments-prod"])
+            self.assertFalse(any("profile task" in n or "collector_args" in n for n in notes), notes)
+            self.assertEqual(cf.get_target_projects(None, notes, run=lambda *a, **k: (_ for _ in ()).throw(AssertionError("nothing may be listed"))), [])
+        self.assertTrue(any("this is a profile task" in n for n in notes), notes)
+        self.assertFalse(any("fleet_scope" in n for n in notes), notes)
+
     def test_a_project_number_whose_describe_fails_is_reported_as_unresolved_not_outside(self):
         notes: list[str] = []
         cf.declared_scope.set("ops-mgmt", None)
@@ -3212,6 +3260,30 @@ class WithinWindowTest(unittest.TestCase):
         self.assertEqual(cf.within_window(entries, self.SINCE), entries)
 
 
+class ExcludedNodeNameTest(unittest.TestCase):
+    """The broker's rule for an excluded cluster's node names, as the collector reads it."""
+
+    def setUp(self):
+        self.addCleanup(cf.declared_scope.set, None, None)
+
+    def test_a_short_name_matches_its_nodes_and_a_cluster_that_starts_with_it_and_a_hyphen(self):
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/scratch")
+        self.assertTrue(cf.excluded_node_name("gke-scratch-default-pool-87211b12-yw3r"))
+        self.assertTrue(cf.excluded_node_name("gk3-scratch-pool-1-362a4fd7-6qhq"))
+        self.assertTrue(cf.excluded_node_name("gke-scratch-dev-default-pool-87211b12-yw3r"))
+        self.assertFalse(cf.excluded_node_name("gke-scratchpad-default-pool-87211b12-yw3r"))
+        self.assertFalse(cf.excluded_node_name("scratch-vm"))
+
+    def test_a_long_name_matches_on_its_first_16_characters(self):
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/agent-harness-dev-cluster")
+        self.assertTrue(cf.excluded_node_name("gke-agent-harness-de-batch-processing-9d3b8e42-6sfr"))
+        self.assertFalse(cf.excluded_node_name("gke-agent-harness-pool-1-28db1083-iczk"))
+
+    def test_nothing_excluded_matches_nothing(self):
+        cf.declared_scope.set(None, None)
+        self.assertFalse(cf.excluded_node_name("gke-scratch-default-pool-87211b12-yw3r"))
+
+
 class ConntrackInCollectProjectTest(unittest.TestCase):
     """§2.6 inside `collect_project`: its reads, and what each outcome leaves
     in the manifest entry."""
@@ -3553,6 +3625,28 @@ class ConntrackInCollectProjectTest(unittest.TestCase):
         entry, _ = self.collect(self.responses(nodes=nodes, logged_names=(other,)))
         self.assertNotIn("seeded-a", entry.get("notes", ""))
         self.assertEqual(self.noted(entry), [])
+
+    def test_an_in_scope_pool_whose_node_names_start_like_an_excluded_clusters_is_noted_and_held(self):
+        """Excluding cluster `seeded` makes the broker leave out every node log entry
+        whose instance name starts with gke-seeded-, which is every node of in-scope
+        cluster seeded-a too: those pools are not read clean but noted and held."""
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/seeded")
+        entry, issued = self.collect(self.responses())
+        self.assertEqual(self.day_reads(issued), [])
+        self.assertIn(cf.HIDDEN_BY_EXCLUSION_NOTE.format(count=1, names="default-pool in cluster seeded-a (us-central1-a)"), entry["notes"])
+        self.assertEqual([n["object"] for n in self.noted(entry)], [POOL_A])
+        self.assertNotIn(cf.CONNTRACK_SLUG, unevaluated(entry))
+
+    def test_the_other_pools_are_still_read_beside_a_hidden_one(self):
+        cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/seeded")
+        other = "gke-other-pool-1-0a1b2c3d-abcd"
+        nodes = [gke_node(NODE_A), gke_node(other, cluster="other", pool="pool-1")]
+        entry, issued = self.collect(self.responses(nodes=nodes, entries=[conntrack_entry(other)]))
+        (read,) = self.day_reads(issued)
+        self.assertIn("gke-other-pool-1-0a1b2c3d", read)
+        self.assertNotIn("seeded-a", read)
+        self.assertEqual([c["object"] for c in self.conntrack(entry)], ["NodePool/us-central1-a/other/pool-1"])
+        self.assertEqual([n["object"] for n in self.noted(entry)], [POOL_A])
 
     def test_a_project_whose_every_node_is_excluded_declares_the_check_inapplicable(self):
         cf.declared_scope.set("proj-1", None, "proj-1/us-central1-a/seeded-a")

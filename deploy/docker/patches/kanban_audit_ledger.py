@@ -51,6 +51,33 @@ and content unchanged, after the rows it archives.
   prefixed by a "Not published" line. The card never wedges, and the person
   who asked reads that no ledger exists instead of a report that implies one.
 
+A card that asks for a run
+--------------------------
+No ``start`` is not always "not an audit run". A card whose request, above
+the report-format stanza, asks for a registered stream's run by its SOP
+("following the gcp-networking-fabric-audit SOP", :data:`SOP_RUN_RE`) is
+one, whatever the worker made of it (``fleet-audit`` skill, "Run an audit",
+form 1). Issue #7744 measured the miss: on identical cards, about two runs in
+five took the chat route for a fleet-wide question (form 4), ran the
+stream's collector into ``chat_manifest_<stream>.json``, answered in chat,
+and published no ledger, with no ``start`` for the rule above to hold. When
+such a card completes with no ``audit_report.py start`` command in the
+session, refused or not, the gate refuses once with the next step
+(:data:`REQUEST_REFUSAL`), saving the submitted result marked "Not
+published" first, and accepts the retry with that mark
+(:data:`REQUEST_NOT_PUBLISHED_PREFIX`, built by :func:`request_not_published_prefix`,
+which ends the note with the stream's run request from :data:`RUN_REQUESTS`, #5076).
+A card that names no SOP, or whose
+worker issued a ``start`` command (a ``START REFUSED`` included), is read as
+above. Known limits of the match, which lets such cards through unrefused: a
+run request split across sentences ("Run the audit. Follow the X SOP."), one
+in another language, and one phrased as a question or a request ("can you
+run ..."). The card is read from the board (``connect``); a failed read lets the
+completion through. Only this card's session is read, as above: a run card
+is never handed to a child card, because the skill makes the worker that
+holds it the audit worker ("Run an audit", form 1; ``on-demand.md`` form 1),
+so a ``start`` on another card's session does not answer it.
+
 Why the session store
 ---------------------
 ``audit_report.py`` runs in the agent's shell. On a sandboxed install that is
@@ -161,6 +188,87 @@ NOTICE_OUTPUT_MARK = "\nOutput:\n"
 NOTICE_END = "]"
 #: A command whose output could carry the ``finish`` result line.
 FINISH_COMMAND_RE = re.compile(r"audit_report\.py\b[^\n]*\bfinish\b")
+#: A command that runs ``audit_report.py start``, whatever it printed: a
+#: ``START REFUSED`` run tried the ledger route, so a card that asks for a run
+#: is not refused for it. A command that only mentions it (a grep of the
+#: skill) also matches, which lets the completion through.
+START_COMMAND_RE = re.compile(r"audit_report\.py\b[^\n]*\bstart\b")
+#: The registered audit streams and their human names, ``AUDITS`` at the top
+#: of ``agents/platform/skills/fleet-audit/scripts/audit_report.py``; a test
+#: holds the two in step. The gate runs in the gateway pod, where that script
+#: is not importable. The name is what a "Not published" line calls the audit.
+AUDIT_NAMES = {
+    "compliance-audit": "Security & RBAC Posture Audit",
+    "security-patch-orchestrator": "Upgrade & Patch Readiness Audit",
+    "obtainability-audit": "Workload Reliability Audit",
+    "fleet-wide-cost-analysis": "Fleet Waste Audit",
+    "fleet-consistency-drift": "Fleet Consistency Drift Audit",
+    "ai-security-audit": "AI Workload Security Audit",
+    "stockout-prevention": "Fleet Stockout Prevention & Capacity Audit",
+    "gcp-networking-fabric-audit": "GCP Networking Fabric & VPC IPAM Audit",
+    "gce-compute-fleet-audit": "GCE Compute Engine and MIG Fleet Audit",
+    "upgrade-retrospective": "Upgrade Retrospective",
+}
+AUDIT_IDS = tuple(AUDIT_NAMES)
+#: What a "Not published" line calls a stream it has no name for.
+UNNAMED_AUDIT = "fleet audit"
+#: The SOP a sentence names: "following the `stockout-prevention` SOP", "per
+#: the compliance-audit SOP"; group 1 is the stream. Only half of a run
+#: request: :data:`RUN_REQUEST_RE` is the other.
+SOP_RUN_RE = re.compile(
+    r"\b(?:follow(?:ing|s)?|per|according\s+to|using|as)\s+(?:the\s+)?`?("
+    + "|".join(re.escape(audit) for audit in AUDIT_IDS)
+    + r")`?\s+SOP\b",
+    re.IGNORECASE,
+)
+#: Words that cannot sit inside the audit's name in a run request: a
+#: negation, a preposition, a pronoun, a wh-word or a determiner. One of them
+#: between the verb and "audit" means the verb's object is something else
+#: ("Run me through the audit", "Do a review of the audit findings",
+#: "Execute the remediation from the last audit"). "and" is not here: the
+#: streams' own names carry it ("security and RBAC posture audit").
+NOT_IN_AN_AUDIT_NAME = (
+    "not", "never", "no", "of", "from", "for", "through", "on", "in", "into",
+    "to", "with", "about", "at", "by", "after", "before", "over", "per",
+    "me", "us", "you", "it", "them", "i", "we", "what", "why", "how", "when",
+    "where", "which", "who", "whether", "the", "a", "an", "this", "that",
+    "these", "those", "my", "our", "your", "its", "their", "last",
+)
+#: At most this many words of the audit's name before "audit".
+AUDIT_NAME_MAX_WORDS = 10
+_NAME_WORD = r"(?!(?:" + "|".join(NOT_IN_AN_AUDIT_NAME) + r")(?![\w&/.'-]))[\w&/.'-]+"
+_EMPHASIS = r"(?:\*\*|__|\*|_)?"
+#: The text before :data:`SOP_RUN_RE`'s match in a sentence that asks for a
+#: run, whose verb's direct object is the audit: a list marker, a blockquote
+#: or a short label ("Goal:") may come first, then "please", an imperative
+#: run verb (emphasis allowed), at most one determiner, and a bounded run of
+#: name words ending in "audit" or "retrospective" (a token such as
+#: "compliance-audit" counts). "Run the GCP networking fabric audit,
+#: following the ... SOP" matches; "Do not run the audit; explain RBAC-3 per
+#: the ... SOP", "Run me through the audit per the ... SOP" and "Execute the
+#: remediation from the last audit per the ... SOP" do not.
+RUN_REQUEST_RE = re.compile(
+    r"\s*(?:>\s*)?(?:(?:[-*+]|\d+[.)])\s+)?(?:[A-Za-z][A-Za-z ]{0,30}:\s+)?(?:please\s+)?"
+    + _EMPHASIS
+    + r"(?:re-?run|run|perform|execute|do|conduct|carry\s+out|start|kick\s+off)"
+    + _EMPHASIS
+    + r"\s+(?:(?:the|a|an|this|that|our|your)\s+)?"
+    + r"(?:" + _NAME_WORD + r"\s+){0," + str(AUDIT_NAME_MAX_WORDS) + r"}"
+    + r"(?:[\w&./-]*-)?(?:audit|retrospective)\b",
+    re.IGNORECASE,
+)
+#: A sentence that names the schedule rather than a run here: form 2, which
+#: ``fleet-audit/references/on-demand.md`` says never to run inline.
+NOT_A_RUN_RE = re.compile(r"\b(?:cron|trigger\w*|schedul\w*)\b", re.IGNORECASE)
+#: Where a card's request is cut into sentences: after ``.``, ``!`` or ``?``,
+#: at a blank line, and before a list item or blockquote. A single line break
+#: inside a sentence (hard-wrapped text) does not end it.
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n(?=[ \t]*(?:[-*+>]|\d+[.)])\s)")
+QUESTION_MARK = "?"
+#: ``kanban_report_format.FORMAT_MARKER``: the stanza from it down is the
+#: image's, not the request, and is not read.
+FORMAT_MARKER = "## Report format"
+CARD_SQL = "SELECT COALESCE(title, ''), COALESCE(body, '') FROM tasks WHERE id = ?"
 #: Read-only URI for the session store, so this reader never creates the file
 #: or takes a write lock.
 STATE_DB_URI = "file:{path}?mode=ro"
@@ -191,9 +299,50 @@ REFUSAL = (
     "call kanban_block with the reason instead of kanban_complete."
 )
 
+REQUEST_REFUSAL = (
+    "This card asks for the {audit} audit by its SOP, which is a ledger run "
+    "(fleet-audit skill, \"Run an audit\", form 1), not a chat answer, but no "
+    "`audit_report.py start` ran in this session, so nothing is published. "
+    "Your result is saved on the card, marked not published. Run "
+    "`/opt/data/profiles/platform/skills/fleet-audit/scripts/audit_report.py "
+    "start --audit {audit}` in the foreground, then the SOP at the `sop` path "
+    "it prints, then `finish`, and call kanban_complete again with the "
+    "`issue_url` `finish` prints. Do not reuse a chat_manifest_ file. If the "
+    "audit cannot run, call kanban_block with the reason instead of "
+    "kanban_complete."
+)
+
+REQUEST_NOT_PUBLISHED_PREFIX = (
+    "⚠️ **Not published:** the {name} you asked for did not run, so it "
+    "published no findings issue.{guide} What follows is not the audit's report.\n\n"
+)
+#: The sentence that a :data:`REQUEST_NOT_PUBLISHED_PREFIX` note carries for a
+#: stream in :data:`RUN_REQUESTS`: the words a person can send to try the full
+#: audit again (#5076). The person's choice, not an order, because the chat
+#: front door reads a done card's result again on a later turn. The request is
+#: in quotes, and the gate's matcher does not read a quoted request, so a note
+#: carried into a later card does not read as a new run request.
+REQUEST_GUIDE = ' If you want to try the full audit again, you can send: "{request}".'
+#: The run request a person can send for each stream, in words the gate's own
+#: matcher (:func:`requested_audit`) reads as that stream's run by its SOP; a
+#: test holds every entry to that and to :data:`AUDIT_NAMES`. The SOP name is
+#: content the person sends, not plumbing.
+RUN_REQUESTS = {
+    "compliance-audit": "Run the Security & RBAC Posture Audit following the compliance-audit SOP",
+    "security-patch-orchestrator": "Run the patch readiness audit following the security-patch-orchestrator SOP",
+    "obtainability-audit": "Run the Workload Reliability Audit following the obtainability-audit SOP",
+    "fleet-wide-cost-analysis": "Run the Fleet Waste Audit following the fleet-wide-cost-analysis SOP",
+    "fleet-consistency-drift": "Run the drift audit following the fleet-consistency-drift SOP",
+    "ai-security-audit": "Run the AI security audit following the ai-security-audit SOP",
+    "stockout-prevention": "Run the stockout audit following the stockout-prevention SOP",
+    "gcp-networking-fabric-audit": "Run the networking audit following the gcp-networking-fabric-audit SOP",
+    "gce-compute-fleet-audit": "Run the compute fleet audit following the gce-compute-fleet-audit SOP",
+    "upgrade-retrospective": "Run the upgrade retrospective following the upgrade-retrospective SOP",
+}
+
 NOT_PUBLISHED_PREFIX = (
-    "⚠️ **Not published:** the {audit} audit ran `start`, but no `finish` "
-    "published its ledger, so no ledger issue exists for this run.\n\n"
+    "⚠️ **Not published:** the {name} started but did not finish, so it "
+    "published no findings issue for this run.\n\n"
 )
 
 LEDGER_LINE = "\n\nLedger: {url}"
@@ -202,6 +351,9 @@ LEDGER_LINE = "\n\nLedger: {url}"
 #: the refusal. Popped by the completion that answers them; see
 #: ``kanban_result_required`` for why the memory must expire.
 _refused_at: dict[str, float] = {}
+#: Cards refused once for :data:`REQUEST_REFUSAL`, kept apart so that refusal
+#: does not spend the one a later ``start`` with no ``finish`` is owed.
+_request_refused_at: dict[str, float] = {}
 
 
 def _session_env(name: str) -> str:
@@ -361,16 +513,23 @@ def audit_run(rows) -> dict:
     order. Returns ``started`` (a ``start`` result line was seen),
     ``open_audit`` (the stream of the last ``start`` when no ``finish`` result
     line follows it, else ``None``), ``urls`` (each ledger URL a ``finish``
-    printed, in order) and ``hidden`` (a tool output after the last ``start``
-    was replaced by a preview).
+    printed, in order), ``hidden`` (a tool output after the last ``start``
+    was replaced by a preview) and ``start_issued`` (a terminal or
+    ``execute_code`` call ran ``audit_report.py start``, whatever it printed).
     """
-    state = {"started": False, "open_audit": None, "urls": [], "hidden": False}
+    state = {"started": False, "open_audit": None, "urls": [], "hidden": False, "start_issued": False}
     calls: dict[str, tuple[str, str, str]] = {}
     jobs: dict[str, str] = {}  # background job id -> the audit command that started it
     seen: set[str] = set()  # (tool call id, line): a compaction copy keeps both
     for _row_id, role, content, tool_call_id, tool_calls in rows:
         if role == "assistant":
-            calls.update(_calls(tool_calls))
+            issued = _calls(tool_calls)
+            calls.update(issued)
+            if any(
+                AUDIT_SCRIPT in command and START_COMMAND_RE.search(command)
+                for _tool, command, _job in issued.values()
+            ):
+                state["start_issued"] = True
             continue
         if role == "user":
             # A background job that ended (``notify_on_complete``) reports
@@ -467,6 +626,83 @@ def _append(text: str, lines: str) -> str:
     return gate.append_section(text, lines.strip("\n"))
 
 
+def request_not_published_prefix(audit: str | None) -> str:
+    """The "Not published" note for a run card that ran no audit, with the
+    words that ask for the full audit when the stream has them."""
+    request = RUN_REQUESTS.get(str(audit or ""))
+    guide = REQUEST_GUIDE.format(request=request) if request else ""
+    return REQUEST_NOT_PUBLISHED_PREFIX.format(name=audit_name(audit), guide=guide)
+
+
+def audit_name(audit: str | None) -> str:
+    """The human name of ``audit`` for a "Not published" line."""
+    return AUDIT_NAMES.get(str(audit or ""), UNNAMED_AUDIT)
+
+
+def requested_audit(title: str, body: str) -> str | None:
+    """The stream one sentence of a card's title, or of its request above the
+    report-format stanza, asks to run by its SOP, else None.
+
+    The sentence must name the SOP (:data:`SOP_RUN_RE`) after an imperative
+    run verb and the audit (:data:`RUN_REQUEST_RE`), must not be a question,
+    and must not name the cron job or its schedule (:data:`NOT_A_RUN_RE`). A
+    question about a stream, a report request or a cron trigger that cites
+    the SOP is not a run.
+    """
+    text = f"{title}\n\n{body.split(FORMAT_MARKER, 1)[0]}"
+    for sentence in SENTENCE_SPLIT_RE.split(text):
+        sentence = sentence.strip()
+        if not sentence or sentence.endswith(QUESTION_MARK) or NOT_A_RUN_RE.search(sentence):
+            continue
+        match = SOP_RUN_RE.search(sentence)
+        if match and RUN_REQUEST_RE.match(sentence[: match.start()]):
+            return match.group(1).lower()
+    return None
+
+
+def _card_request(connect, task_id: str) -> str | None:
+    """:func:`requested_audit` for the card on the board; raises on a failed read."""
+    conn = connect()
+    try:
+        row = conn.execute(CARD_SQL, (task_id,)).fetchone()
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return requested_audit(str(row[0]), str(row[1])) if row else None
+
+
+def _require_requested_run(key, connect, result, nudge_spent):
+    """The gate for a card with no ``start`` command: ``(error, result_to_store)``."""
+    try:
+        audit = _card_request(connect, key)
+    except Exception as exc:  # noqa: BLE001 — sqlite, schema: fail open
+        logger.warning(
+            "kanban_audit_ledger: could not read %s's card (allowing the completion): %r", key, exc,
+        )
+        return None, result
+    if audit is None:
+        return None, result
+    marked = request_not_published_prefix(audit) + ("" if result is None else str(result))
+    if nudge_spent:
+        logger.warning(
+            "kanban_audit_ledger: %s asked for the %s audit and completes with no "
+            "start on its retry; marking it not published", key, audit,
+        )
+        return None, marked
+    try:
+        _stash_submitted_result(connect, key, marked)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "kanban_audit_ledger: could not save %s's submitted result "
+            "(allowing the completion, marked not published): %r", key, exc,
+        )
+        return None, marked
+    _request_refused_at[key] = time.monotonic()
+    return REQUEST_REFUSAL.format(audit=audit), result
+
+
 def require_audit_ledger(task_id, connect, result, state_db=None):
     """The completion gate. Returns ``(error, result_to_store)``.
 
@@ -485,6 +721,11 @@ def require_audit_ledger(task_id, connect, result, state_db=None):
     nudge_spent = (
         refused_at is not None and time.monotonic() - refused_at <= NUDGE_TTL_SECONDS
     )
+    request_refused_at = _request_refused_at.pop(key, None)
+    request_nudge_spent = (
+        request_refused_at is not None
+        and time.monotonic() - request_refused_at <= NUDGE_TTL_SECONDS
+    )
     try:
         run = audit_run(_read_rows(path, session_id))
     except Exception as exc:  # noqa: BLE001 — sqlite, schema, JSON: fail open
@@ -494,7 +735,9 @@ def require_audit_ledger(task_id, connect, result, state_db=None):
         )
         return None, result
     if not run["started"]:
-        return None, result
+        if run["start_issued"]:
+            return None, result
+        return _require_requested_run(key, connect, result, request_nudge_spent)
     text = "" if result is None else str(result)
     missing = [url for url in run["urls"] if url not in text]
     if missing:
@@ -507,7 +750,7 @@ def require_audit_ledger(task_id, connect, result, state_db=None):
         )
     if audit is None or run["hidden"]:
         return None, text if missing else result
-    marked = NOT_PUBLISHED_PREFIX.format(audit=audit) + text
+    marked = NOT_PUBLISHED_PREFIX.format(name=audit_name(audit)) + text
     if nudge_spent:
         logger.warning(
             "kanban_audit_ledger: %s is completing the %s audit with no finish "

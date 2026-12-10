@@ -36,13 +36,15 @@ import (
 // task token, before the harness starts, and removes it after. The adapter
 // reads it after each tool-result line the harness prints, which comes after
 // the call that wrote it has exited, and stops at the first valid record: one
-// naming this task, one of those two rules (stopRules), and a verb of one or
-// two lowercase words.
+// naming this task, one of those two rules or the kubectl wrapper's write
+// attempt (stopRules, and below), and a verb of one or two lowercase words.
 //
 // Every route by which a definitive write refusal can reach the model runs
 // through that client:
-//   - kubectl is /usr/local/bin/kubectl, which on a profile worker (no
-//     KUBE_PROXY_URL) execs credential-proxy-exec, and gcloud is the shim
+//   - kubectl is /usr/local/bin/kubectl, which on a profile worker with no
+//     KUBE_PROXY_URL execs credential-proxy-exec, and on one the operator
+//     routes through kube-proxy runs the client's write-attempt record after
+//     a failed kubectl (the wrapper's rule, below), and gcloud is the shim
 //     itself (a2a/Dockerfile.worker; the operator's profile PATH puts
 //     /opt/credential-proxy/bin first). A persona script that runs either
 //     goes the same way.
@@ -74,6 +76,11 @@ import (
 // curl at kube-proxy with the pod's token, meets kube-proxy's 403 and writes
 // no record, which fails safe the same way.
 //
+// A profile task counts the wrapper's rule too, beside the broker's two, and
+// its reason then says the task stopped. The operator gives a worker pod
+// KUBE_PROXY_MODE when it routes the worker's kubectl through kube-proxy, so
+// the wrapper writes the record there; gcloud stays on the broker either way.
+//
 // So no tool output is read for refusals at all. A record lost or never
 // written fails safe: the task runs on, and the broker refuses every further
 // write regardless. The stop is for an honest, early report, not enforcement.
@@ -92,18 +99,24 @@ const (
 	// maxWriteRefusalBytes bounds what is read of the file: a record is a
 	// line of well under a KiB, and only the first valid one counts.
 	maxWriteRefusalBytes = 64 << 10
+	// stoppedTurn and stoppedTask are what a write attempt's reason says
+	// stopped: a session pod's turn, or a profile task.
+	stoppedTurn = "turn"
+	stoppedTask = "task"
 )
 
 var (
 	// The rule ids and verbs a record may carry: the broker's own vocabulary.
 	refusalRuleShape = regexp.MustCompile(`\A[a-z0-9][a-z0-9.-]{0,63}\z`)
-	// stopRules are the broker's rules whose refusal of a write stops a
-	// profile task: the read-only rule and the profile caller's flag rule.
+	// stopRules are the rules whose refusal of a write stops a profile task:
+	// the broker's read-only rule and profile caller's flag rule, and the
+	// kubectl wrapper's write attempt, which a worker whose kubectl goes
+	// through a read-only kube-proxy would record.
 	// sessionStopRules is a session pod's: the kubectl wrapper's write
 	// attempt alone. The record file is the harness's to write, and the
 	// reason reaches a delegating parent or the chat, so a record naming any
 	// other rule, or a verb no kubectl write has, is skipped.
-	stopRules        = map[string]bool{kubernetesReadOnlyRule: true, callerKubectlFlagRule: true}
+	stopRules        = map[string]bool{kubernetesReadOnlyRule: true, callerKubectlFlagRule: true, writeAttemptRule: true}
 	sessionStopRules = map[string]bool{writeAttemptRule: true}
 	// stopVerbShape is a kubectl write's verb as the broker or the wrapper
 	// names it: one word, or two for the verbs whose second word decides.
@@ -112,7 +125,7 @@ var (
 )
 
 // writeRefusal is the first definitive refusal a task met: the rule (the
-// broker's, or the session wrapper's writeAttemptRule) and the verb, and
+// broker's, or the kubectl wrapper's writeAttemptRule) and the verb, and
 // nothing else.
 type writeRefusal struct {
 	rule string
@@ -195,8 +208,9 @@ const kubernetesReadOnlyRule = "kubernetes.read-only"
 // flag before the read-only rule reads them.
 const callerKubectlFlagRule = "caller.kubectl-flag"
 
-// writeAttemptRule is a session pod's kubectl write attempt, recorded by the
-// kubectl wrapper from the argv and a non-zero exit while kube-proxy is
+// writeAttemptRule is a kubectl write attempt, a session pod's or a profile
+// worker's routed through kube-proxy, recorded
+// by the kubectl wrapper from the argv and a non-zero exit while kube-proxy is
 // read-only (deploy/sandbox/session-kubectl.sh,
 // credential_proxy_client.record_kubectl_write_attempt). The wrapper does not
 // see which side refused, so its reason says the change was attempted and not
@@ -221,14 +235,20 @@ func makeTurnWriteRefusalFile(dir string) (string, error) {
 }
 
 // writeRefusedReason is the terminal message of a task stopped at a write
-// refusal, in the `reason: <token> - <detail>` shape.
-func writeRefusedReason(r *writeRefusal) string {
+// refusal, in the `reason: <token> - <detail>` shape. A write attempt's
+// reason names what stopped: the turn on a session pod (sessionTurn), the task
+// for a profile task.
+func writeRefusedReason(r *writeRefusal, sessionTurn bool) string {
 	// Facts only: the rule or the attempt, the verb, and that the change was
 	// not made. The reason reaches a delegating parent model or the chat, so
 	// it carries no advice.
 	if r.rule == writeAttemptRule {
+		stopped := stoppedTask
+		if sessionTurn {
+			stopped = stoppedTurn
+		}
 		return "reason: write-refused" + reasonDetailSeparator +
-			"the turn stopped after it attempted a change: kubectl " + r.verb +
+			"the " + stopped + " stopped after it attempted a change: kubectl " + r.verb +
 			" was not made; writes are refused here."
 	}
 	return "reason: write-refused" + reasonDetailSeparator +

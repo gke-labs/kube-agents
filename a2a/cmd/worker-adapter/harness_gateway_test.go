@@ -82,7 +82,7 @@ func quietLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, n
 func podModelEnv(gateway, stray string) map[string]string {
 	return map[string]string{
 		modelBaseURLEnv:                  gateway,
-		modelAPIKeyEnv:                   "sk-pod",
+		"ANTHROPIC_API_KEY":              "sk-pod",
 		coreAgentGatewayURLEnv:           stray,
 		"GOOGLE_API_KEY":                 "AIza-pod",
 		"GEMINI_API_KEY":                 "gem-pod",
@@ -126,7 +126,7 @@ func TestACoreAgentWorkerCallsTheGatewayThroughOneProxy(t *testing.T) {
 		started++
 		return workeradapter.StartGatewayProxy(gateway, log)
 	}
-	env, closer, err := startHarnessGateway(persona.CoreAgent, coreAgentBuilder{}.env(podEnv, nil), func(k string) string { return pod[k] }, start, quietLog())
+	env, closer, err := startHarnessGateway(persona.CoreAgent, coreAgentBuilder{}.env(podEnv), func(k string) string { return pod[k] }, start, quietLog())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,16 +191,17 @@ func TestCoreAgentsEnvWithholdsEveryModelRoute(t *testing.T) {
 	base := []string{"HOME=/h", "A2A_MODEL=m", "GOOGLE_API_KEY=k", "GOOGLE_GEMINI_BASE_URL=http://x", "GEMINI_API_KEY=g",
 		"GOOGLE_GENAI_USE_VERTEXAI=1", "CLOUD_ML_REGION=r", "ANTHROPIC_BASE_URL=http://g", "AICORE_CLIENT_SECRET=s",
 		"NOT_GOOGLE_X=kept", "GOOGLEX=kept", "GOOGLE_CLOUD_UNIVERSE_DOMAIN=example.com", "PATH=/bin"}
-	got := coreAgentBuilder{}.env(slices.Clone(base), nil)
+	got := coreAgentBuilder{}.env(slices.Clone(base))
 	want := []string{"HOME=/h", "A2A_MODEL=m", "NOT_GOOGLE_X=kept", "GOOGLEX=kept", "GOOGLE_CLOUD_UNIVERSE_DOMAIN=example.com", "PATH=/bin"}
 	if !slices.Equal(got, want) {
 		t.Errorf("env %q, want %q", got, want)
 	}
 }
 
-// TestTheHarnessGatewayFollowsClaudesRule: with no ANTHROPIC_BASE_URL the
-// proxy forwards to the install's inference-gateway.
-func TestTheHarnessGatewayFollowsClaudesRule(t *testing.T) {
+// TestTheHarnessGatewayDefaultsToTheInstallsGateway: with no
+// ANTHROPIC_BASE_URL on the pod the proxy forwards to the install's
+// inference-gateway, the one model destination the session fence admits.
+func TestTheHarnessGatewayDefaultsToTheInstallsGateway(t *testing.T) {
 	var gotGateway string
 	start := func(gateway string, log *slog.Logger) (*workeradapter.GatewayProxy, error) {
 		gotGateway = gateway
@@ -214,8 +215,9 @@ func TestTheHarnessGatewayFollowsClaudesRule(t *testing.T) {
 	}
 }
 
-// TestOtherHarnessesStartNoGatewayProxy: Claude Code reaches the gateway
-// itself, and agy has no wiring here; their env comes back as it went in.
+// TestOtherHarnessesStartNoGatewayProxy: a harness that isn't core-agent
+// (claude-code, refused at selection, and agy, with no wiring here) gets its
+// env back as it went in.
 func TestOtherHarnessesStartNoGatewayProxy(t *testing.T) {
 	start := func(string, *slog.Logger) (*workeradapter.GatewayProxy, error) {
 		t.Fatal("a proxy was started")

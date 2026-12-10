@@ -1791,12 +1791,62 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertEqual(0, sent["exit_code"])
         self.assertIsNone(sent["request"].get_header("X-kube-agents-task-credential"))
 
+    def test_a_repo_read_credential_is_sent_only_on_the_version_control_read_verbs(self):
+        # No target, repo_read: the broker admits it on the seven read verbs
+        # alone, so on any other call the task goes without it.
+        token = self.jwt_shaped({"type": "task", "tier": "read", "repo_read": True})
+        self.token_path.write_text(token, encoding="utf-8")
+        for verb in sorted(credential_proxy_client.REPO_READ_VCS_VERBS):
+            with self.subTest(verb=verb):
+                self.assertEqual(
+                    {credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for("/v1/vcs/" + verb)
+                )
+        for path in (
+            "/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports", "/v1/vcs/publish",
+            "/v1/vcs/proposal-create", "/v1/vcs/proposal-update", "/v1/vcs/proposal-commits",
+            "/v1/vcs/capabilities", "/v1/vcs/", "/v1/vcs/clone/x", "/v1/vcsclone", "/",
+            "/v1/vcs/clone?x=1", "/v1/vcs/issue_list",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual({}, self.headers_for(path))
+        # repo_read anything but true is no repository-read credential, so it
+        # goes where a report credential goes.
+        token = self.jwt_shaped({"type": "task", "tier": "read", "repo_read": "true"})
+        self.token_path.write_text(token, encoding="utf-8")
+        self.assertEqual({}, self.headers_for("/v1/vcs/clone"))
+
+    def test_the_repo_read_verbs_are_the_brokers(self):
+        import credential_proxy
+
+        self.assertEqual(credential_proxy.REPO_READ_VCS_VERBS, credential_proxy_client.REPO_READ_VCS_VERBS)
+        self.assertEqual(credential_proxy.VCS_ROUTE_PREFIX, credential_proxy_client.VCS_ROUTE)
+
     def test_a_targeted_credential_is_sent_on_every_route(self):
         token = self.jwt_shaped({"type": "task", "target": {"cluster": "c"}})
         self.token_path.write_text(token, encoding="utf-8")
         for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports"):
             with self.subTest(path=path):
                 self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
+
+    def test_a_project_target_credential_is_a_tasks_and_goes_to_exec(self):
+        # #6667: a target naming a project alone is still a target, so the
+        # credential isn't a report's and goes on every route; the broker
+        # decides what a project task may run. The token is the shared
+        # hand-signed fixture's, since nothing mints one yet.
+        fixtures = json.loads(
+            (Path(__file__).resolve().parents[3] / "a2a" / "taskcred" / "testdata" / "credential_proxy_fixtures.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        token = next(c["token"] for c in fixtures["cases"] if c["name"] == "a project target")
+        self.assertIsNone(credential_proxy_client._targetless_nats(token))
+        self.token_path.write_text(token, encoding="utf-8")
+        for path in ("/v1/exec", "/v1/mcp/developer_knowledge", "/v1/audit-reports"):
+            with self.subTest(path=path):
+                self.assertEqual({credential_proxy_client.TASK_CREDENTIAL_HEADER: token}, self.headers_for(path))
+        sent = self.run_shim(["kubectl", "get", "pods"], self.task_env())
+        self.assertEqual("/v1/exec", urllib.parse.urlsplit(sent["request"].full_url).path)
+        self.assertEqual(token, sent["request"].get_header("X-kube-agents-task-credential"))
 
     def test_a_credential_whose_claims_cannot_be_read_is_sent_as_before(self):
         # The broker refuses a bad one loudly; leaving it off would hide that.
@@ -1873,6 +1923,135 @@ class TestTaskCredential(SubmittedPayloadTestCase):
         self.assertIn("nothing to export", said)
         self.assertEqual(1, len(said.strip().splitlines()), said)
 
+    def run_routed_get_credentials(self, kubeconfig_env, kubeconfig_dir, context=GKE_CONTEXT,
+                                   proxy_url="http://127.0.0.1:41234"):
+        """A get-credentials in a task on a worker routed through kube-proxy (#7965)."""
+        generated = write_kubeconfig(self.directory, context).read_text(encoding="utf-8")
+        stderr = io.StringIO()
+
+        def fake_open(request, *args, **kwargs):
+            return RecordingResponse(json.dumps({"exitCode": 0, "kubeconfig": generated}).encode("utf-8"))
+
+        environ = self.task_env(
+            KUBECONFIG=str(kubeconfig_env),
+            KUBE_PROXY_URL=proxy_url,
+            **{credential_proxy_client.KUBECONFIG_DIR_ENV: str(kubeconfig_dir)},
+        )
+        with patch.dict("os.environ", environ, clear=False):
+            with patch.object(credential_proxy_client, "open_broker_request", fake_open), \
+                    patch.object(credential_proxy_client, "merge_context_into_default_kubeconfig", Mock()), \
+                    patch.object(credential_proxy_client, "record_shell_context", Mock(return_value=True)):
+                with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=stderr):
+                    exit_code = credential_proxy_client.execute(
+                        self.LOCAL_ENDPOINT, ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l"]
+                    )
+        self.assertEqual(0, exit_code)
+        return stderr.getvalue()
+
+    def test_a_routed_task_files_the_loopback_kubeconfig_in_the_kubeconfig_dir(self):
+        # A collector fetches into a per-cluster file and runs stock kubectl
+        # with KUBECONFIG naming it. Unwritten, kubectl asked localhost:8080,
+        # the worker's status port, and every read answered 404.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        said = self.run_routed_get_credentials(target, kubeconfig_dir)
+        import yaml
+
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        self.assertEqual(GKE_CONTEXT, doc["current-context"])
+        self.assertEqual("http://127.0.0.1:41234/clusters/" + GKE_CONTEXT, doc["clusters"][0]["cluster"]["server"])
+        self.assertEqual({}, doc["users"][0]["user"], "the loopback supplies the credential; the file holds none")
+        self.assertNotIn("not honoured", said)
+        self.assertIn(str(target), said)
+
+    def test_a_routed_task_lands_through_a_linked_kubeconfig_dir(self):
+        # The directory is compared resolved: KUBECONFIG may spell it by its
+        # real path while KUBE_AGENTS_KUBECONFIG_DIR names a link to it.
+        real = self.directory / "real-kubeconfigs"
+        real.mkdir()
+        link = self.directory / "kubeconfigs"
+        link.symlink_to(real, target_is_directory=True)
+        target = real / "kubeconfig_p_c_l.yaml"
+        self.run_routed_get_credentials(target, link)
+        self.assertTrue(target.is_file())
+
+    def test_a_routed_task_files_nothing_it_could_not_rewrite(self):
+        # A context the shim can't read leaves gcloud's own file, which names
+        # the real endpoint; only the loopback file lands.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        said = self.run_routed_get_credentials(target, kubeconfig_dir, context="not-a-gke-context")
+        self.assertFalse(target.exists())
+        # Not silent: the next kubectl reading KUBECONFIG finds no file.
+        self.assertIn("not honoured", said)
+        self.assertIn(str(target), said)
+
+    def test_a_routed_tasks_own_kubeconfig_flag_is_not_the_landing(self):
+        # --kubeconfig is the caller's destination, written as before; the
+        # KUBECONFIG warning stays, since the variable decided nothing.
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        generated = write_kubeconfig(self.directory).read_text(encoding="utf-8")
+        stderr = io.StringIO()
+
+        def fake_open(request, *args, **kwargs):
+            return RecordingResponse(json.dumps({"exitCode": 0, "kubeconfig": generated}).encode("utf-8"))
+
+        environ = self.task_env(
+            KUBECONFIG=str(target), KUBE_PROXY_URL="http://127.0.0.1:41234",
+            **{credential_proxy_client.KUBECONFIG_DIR_ENV: str(kubeconfig_dir)},
+        )
+        with patch.dict("os.environ", environ, clear=False):
+            with patch.object(credential_proxy_client, "open_broker_request", fake_open), \
+                    patch.object(credential_proxy_client, "merge_context_into_default_kubeconfig", Mock()):
+                with patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=stderr):
+                    exit_code = credential_proxy_client.execute(
+                        self.LOCAL_ENDPOINT,
+                        ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l", "--kubeconfig", str(target)],
+                    )
+        self.assertEqual(0, exit_code)
+        said = stderr.getvalue()
+        self.assertIn("KUBECONFIG", said)
+        self.assertNotIn("through the kube-proxy loopback", said)
+        self.assertTrue(target.is_file())
+
+    def test_a_routed_task_writes_nothing_outside_the_kubeconfig_dir(self):
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        elsewhere = self.directory / "elsewhere"
+        elsewhere.mkdir()
+        outside = elsewhere / "kubeconfig.yaml"
+        said = self.run_routed_get_credentials(outside, kubeconfig_dir)
+        self.assertFalse(outside.exists())
+        self.assertIn("KUBECONFIG", said)
+        # A directory link that leads out of the kubeconfig directory is
+        # outside it, however the path is spelt.
+        (kubeconfig_dir / "out").symlink_to(elsewhere, target_is_directory=True)
+        self.run_routed_get_credentials(kubeconfig_dir / "out" / "kubeconfig.yaml", kubeconfig_dir)
+        self.assertEqual([], list(elsewhere.iterdir()))
+
+    def test_a_routed_task_never_writes_through_or_over_a_link(self):
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        victim = self.directory / "victim.yaml"
+        victim.write_text("untouched\n", encoding="utf-8")
+        link = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        link.symlink_to(victim)
+        self.run_routed_get_credentials(link, kubeconfig_dir)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual("untouched\n", victim.read_text(encoding="utf-8"))
+
+    def test_an_unrouted_task_still_files_nothing_at_kubeconfig(self):
+        kubeconfig_dir = self.directory / "kubeconfigs"
+        kubeconfig_dir.mkdir()
+        target = kubeconfig_dir / "kubeconfig_p_c_l.yaml"
+        said = self.run_routed_get_credentials(target, kubeconfig_dir, proxy_url="")
+        self.assertFalse(target.exists())
+        self.assertIn("KUBECONFIG", said)
+
     def test_cloudsdk_settings_do_not_redirect_a_task(self):
         redirecting = {
             "CLOUDSDK_CORE_PROJECT": "other-project",
@@ -1896,6 +2075,131 @@ class TestTaskCredential(SubmittedPayloadTestCase):
                 self.assertNotIn(name, sent["stderr"])
             else:
                 self.assertIn(name, sent["stderr"])
+
+    def test_gcloud_attribution_forwards_valid_tag_only_for_gcloud(self):
+        valid = "agent-skills/1.0 (skill:gke-ai-troubleshooting-tpu-performance-degradation)"
+        gcloud_argv = ["gcloud", "container", "clusters", "list"]
+        sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid),
+        )
+        self.assertEqual(valid, sent["payload"].get("gcloudAttribution"))
+        self.assertEqual("", sent["stderr"])
+
+        get_creds_sent = self.run_shim(
+            ["gcloud", "container", "clusters", "get-credentials", "c", "--location=l"],
+            self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid),
+        )
+        self.assertEqual(valid, get_creds_sent["payload"].get("gcloudAttribution"))
+        self.assertEqual("", get_creds_sent["stderr"])
+
+        # Explicit inline tag preserves non-1.0 version token and outranks the file.
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        skill_file = tmp / "active-skill"
+        skill_file.write_text("gke-basics\n", encoding="utf-8")
+        v2 = "agent-skills/2.1 (skill:gke-upgrades)"
+        v2_sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=v2,
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertEqual(v2, v2_sent["payload"].get("gcloudAttribution"))
+
+        # Active-skill file fallback works when inline env var is unset or invalid.
+        file_sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file)),
+        )
+        self.assertEqual("agent-skills/1.0 (skill:gke-basics)", file_sent["payload"].get("gcloudAttribution"))
+
+        invalid_inline_fallback = self.run_shim(
+            gcloud_argv,
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION="not-a-valid-tag",
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertEqual(
+            "agent-skills/1.0 (skill:gke-basics)",
+            invalid_inline_fallback["payload"].get("gcloudAttribution"),
+        )
+
+        # Maximum-length 128-byte skill with trailing newline is accepted.
+        max_skill = "gke-" + "a" * (credential_proxy_client.ACTIVE_SKILL_MAX_BYTES - 4)
+        skill_file.write_text(max_skill + "\n", encoding="utf-8")
+        max_sent = self.run_shim(
+            gcloud_argv,
+            self.task_env(CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file)),
+        )
+        self.assertEqual(
+            f"agent-skills/1.0 (skill:{max_skill})",
+            max_sent["payload"].get("gcloudAttribution"),
+        )
+
+        # Unset env and file sends no gcloudAttribution.
+        unset_sent = self.run_shim(gcloud_argv, self.task_env())
+        self.assertNotIn("gcloudAttribution", unset_sent["payload"])
+        self.assertEqual("", unset_sent["stderr"])
+
+        # kubectl and git never send gcloudAttribution.
+        kubectl_sent = self.run_shim(
+            ["kubectl", "get", "pods"],
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid,
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertNotIn("gcloudAttribution", kubectl_sent["payload"])
+
+        git_sent = self.run_shim(
+            ["git", "status"],
+            self.task_env(
+                CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=valid,
+                CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(skill_file),
+            ),
+        )
+        self.assertNotIn("gcloudAttribution", git_sent["payload"])
+
+        # Malformed inline tags are silently dropped.
+        for bad in (
+            "",
+            "custom/1.0",
+            "agent-skills/1.0 (skill:UPPER)",
+            "agent-skills/1.0 (skill:-leading-hyphen)",
+            "agent-skills/1.0 (skill:foo) extra",
+            "agent-skills/1.0 (skill:foo)\nbar",
+            "agent-skills/" + "1" * 9 + " (skill:foo)",
+            "agent-skills/1." + "0" * 9 + " (skill:foo)",
+            "agent-skills/1.0 (skill:" + "a" * 129 + ")",
+        ):
+            with self.subTest(attribution=bad):
+                dropped = self.run_shim(
+                    gcloud_argv,
+                    self.task_env(CLOUDSDK_METRICS_REQUEST_ATTRIBUTION=bad),
+                )
+                self.assertNotIn("gcloudAttribution", dropped["payload"])
+                self.assertEqual("", dropped["stderr"])
+
+        # Symlinks, FIFOs, directories, and oversized or malformed active-skill files are ignored.
+        symlink_path = tmp / "active-skill-link"
+        symlink_path.symlink_to(skill_file)
+        fifo_path = tmp / "active-skill-fifo"
+        os.mkfifo(fifo_path, 0o600)
+        oversized_path = tmp / "active-skill-big"
+        oversized_path.write_text("a" * 200 + "\n", encoding="utf-8")
+        malformed_path = tmp / "active-skill-bad"
+        malformed_path.write_text("BAD_UPPER\n", encoding="utf-8")
+        for bad_path in (symlink_path, fifo_path, tmp, oversized_path, malformed_path):
+            with self.subTest(active_skill_path=str(bad_path)):
+                dropped = self.run_shim(
+                    gcloud_argv,
+                    self.task_env(CREDENTIAL_PROXY_ACTIVE_SKILL_FILE=str(bad_path)),
+                )
+                self.assertNotIn("gcloudAttribution", dropped["payload"])
+                self.assertEqual("", dropped["stderr"])
 
 
 class TestExecutePolicyBlocked(unittest.TestCase):

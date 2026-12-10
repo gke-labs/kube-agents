@@ -5,7 +5,8 @@ package lib
 // the handler's give-back both cross a route before they reach it. This one
 // passes on the lib before #4849's fix too: the race shows on one server,
 // the shape installs run today. It guards that the drain-first stop keeps
-// working where production is headed.
+// working where production is headed. Its cluster comes from bustest, so the
+// version workflow runs it on the shipped nats-server and each upgrade hop.
 
 import (
 	"context"
@@ -200,10 +201,10 @@ func TestStartClusterStartsAgainWhenARoutePortIsTaken(t *testing.T) {
 }
 
 func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
-	servers := startCluster(t)
+	servers := startBusCluster(t)
 	ctx, cancel := context.WithTimeout(context.Background(), clusterTestTimeout)
 	t.Cleanup(cancel)
-	admin, err := nats.Connect(clientURL(servers[0]))
+	admin, err := nats.Connect(servers[0].ClientURL())
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -221,12 +222,12 @@ func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
 		})
 		return err == nil
 	})
-	req, err := Connect(ctx, clientURL(servers[0]), WithName("requester"))
+	req, err := Connect(ctx, servers[0].ClientURL(), WithName("requester"))
 	if err != nil {
 		t.Fatalf("Connect requester: %v", err)
 	}
 	t.Cleanup(req.Close)
-	h := &heldHarness{t: t, ctx: ctx, req: req, profile: clusterProfile, url: clientURL(servers[0])}
+	h := &heldHarness{t: t, ctx: ctx, req: req, profile: clusterProfile, url: servers[0].ClientURL()}
 	var ci *jetstream.ConsumerInfo
 	waitFor(t, clusterMetaWaitTimeout, "a consumer leader", func() bool {
 		cctx, cancel := context.WithTimeout(ctx, clusterStreamAttemptTimeout)
@@ -260,7 +261,7 @@ func TestHeldStopHandsBackAtOnceAcrossAClusterRoute(t *testing.T) {
 		if s.Name() == ci.Cluster.Leader {
 			continue
 		}
-		c, err := Connect(ctx, clientURL(s), WithName("holder-"+s.Name()))
+		c, err := Connect(ctx, s.ClientURL(), WithName("holder-"+s.Name()))
 		if err != nil {
 			t.Fatalf("Connect holder: %v", err)
 		}

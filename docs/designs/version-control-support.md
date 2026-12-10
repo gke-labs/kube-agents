@@ -1791,7 +1791,7 @@ GitHub forge and sets the minter's `SOURCE_SYSTEM_API_BASE_URL` to
 too. It is a Go program on the default HTTP transport, which reads the system
 roots: the bundle in its image, and each certificate file in the directories
 `SSL_CERT_DIR` names. So the chart mounts the forge's `caBundleRef` key into
-the minter's pod and points `SSL_CERT_DIR` at it. The minter's client trusts
+the minter's pod and lists its directory in `SSL_CERT_DIR`. The minter's client trusts
 the configured CA for all of its outbound calls, beside the image's bundle.
 The CA is one that the customer trusts and installs. No `githubMinter.*` value
 repeats the host or the CA: the forge declaration is the one place both are
@@ -3581,7 +3581,18 @@ credential by the repository's role in the broker's ConfigMap:
 | ----------------------------------------- | --------------------------------------------------------------------------------- |
 | managed                                   | The forge's managed credential, made current as `clone` makes it current.         |
 | context                                   | `read_credential(repo)`, never the write token, with `credential.helper` cleared. |
+| project, for the curator                  | `read_credential(repo)`, as for context. Every other caller is refused.           |
 | unregistered, or the lists cannot be read | None, with `credential.helper` cleared.                                           |
+
+A `project_repos` list the broker can't read answers `snapshot` with a 503
+(`REPOSITORY_LISTS_UNAVAILABLE`) before the table is consulted, rather than the
+credential-less clone, because the broker can't tell whether the repository
+is one only the planner may read. A ConfigMap with no `project_repos` key is an
+empty list, not an unreadable one. Nothing writes the key yet. `clone` reads
+the role again to choose its credential and fails closed the same way: an
+unreadable list is a 503, and a repository on no list is refused. A project
+repository's `PATH_NOT_FOUND` and `SNAPSHOT_TOO_LARGE` refusals carry
+`"role": "project"`, so the curator indexes none of them.
 
 The clear goes into the same per-invocation config layer as the credential. An
 empty `credential.helper` there resets every helper git read before it,
@@ -3611,8 +3622,8 @@ The `inspect-repository` skill's `clone` and `fleet-upgrade-verification`'s `api
 **Registered context repositories** are the one unmanaged read the install does
 grant a credential for. A repository under `context_repos` is read for declared intent and
 never written, and it is usually private. The broker's `snapshot`
-resolves the repository's registered role from the ConfigMap — `managed`,
-`context`, or neither, decided by the broker and never by a forge — and for a
+resolves the repository's registered role from the ConfigMap — `project`,
+`managed`, `context`, or none of them, decided by the broker and never by a forge — and for a
 context repository asks the forge for `read_credential(repo)`: a credential that
 can read that one repository, obtained per clone, presented to the broker's own
 `git` as a per-invocation config layer, and installed nowhere. A credential that
@@ -3625,9 +3636,13 @@ repository. On GitLab it is the stored `read-token` beside the write token
 sets its reach, a project or a group. The broker still presents it only for a
 registered context repository inside the forge's `allowedPaths`. A forge without a read-only
 credential answers `NoCredential` and the clone proceeds as before.
-The write gate does not consult the role, so a context repository stays refused
+The write gate does not consult the context role, so a context repository stays refused
 by every `/v1/vcs` verb but `capabilities` and `snapshot`, and by the refresh
-route. The read-only credential is minted under the request's own memory
+route. A repository under `project_repos` is never managed, whatever else lists
+it, so the write gate refuses it too. Only the install's named planner profile
+(`clone`; the profile role reaches no `snapshot`) and the curator (`snapshot`)
+read it, on the read-only credential. The proposal-readings sweep leaves it
+out too. The read-only credential is minted under the request's own memory
 reservation.
 
 **A base with more history than the bundle ceiling needs an admin.** The

@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 	"unicode"
@@ -381,6 +382,44 @@ func IsSensitiveEnvVar(name string) bool {
 var ReservedVolumeNames = map[string]struct{}{
 	"a2a-bus-token":        {},
 	WatcherTokenVolumeName: {},
+}
+
+// A2ANATSCAVolumeName and A2ANATSCAMountPath are the agent pod's bus CA
+// bundle: the volume the operator renders from the bundle ConfigMap, and where
+// it mounts it in the platform-agent container. Reserved differently from
+// ReservedVolumeNames above (#3698). The bundle is public, so a container
+// mounting it by name is legitimate and is left alone. The reservation is on
+// shadowing: a CR volume under this name gives a pod with two volumes of one
+// name, and a mount at this path gives a container with two mounts at one
+// path, both of which the API server refuses, wedging every reconcile of the
+// CR. A mount under the path (a subPath file over the bundle's ca.crt) or
+// above it (/etc) is admitted by the API server but replaces or hides the
+// bundle the agent verifies the bus with, so those are refused too
+// (A2ANATSCAMountPathOverlaps). The webhook refuses all of them and the render
+// drops them.
+const (
+	A2ANATSCAVolumeName = "a2a-nats-ca"
+	A2ANATSCAMountPath  = "/etc/a2a-nats-ca"
+)
+
+// IsA2ANATSCAMountPath reports whether p names the bus CA bundle's mount path,
+// ignoring a trailing slash or other spelling path.Clean folds.
+func IsA2ANATSCAMountPath(p string) bool {
+	return p != "" && path.Clean(p) == A2ANATSCAMountPath
+}
+
+// A2ANATSCAMountPathOverlaps reports whether a mount at p, in the container
+// that holds the bus CA bundle, would collide with it, replace part of it, or
+// hide it: p is the bundle's mount path, a path under it, or one of its
+// parents ("/", "/etc").
+func A2ANATSCAMountPathOverlaps(p string) bool {
+	if p == "" {
+		return false
+	}
+	c := path.Clean(p)
+	return c == A2ANATSCAMountPath ||
+		strings.HasPrefix(c, A2ANATSCAMountPath+"/") ||
+		strings.HasPrefix(A2ANATSCAMountPath, strings.TrimSuffix(c, "/")+"/")
 }
 
 // ReservedVolumePrefixes lists volume name prefixes reserved for operator-managed
@@ -909,11 +948,12 @@ type DriftDetectorSpec struct {
 	// the opposite of EventWatcher, and the reason is a dependency rather than
 	// caution: the detector reads a Pub/Sub subscription that exists only where the
 	// drift-pubsub Terraform module was applied. An install without one that started
-	// the detector anyway would get a process that never exits and never reports a
-	// change — the subscription is not checked at startup, and a pull that fails
-	// because it does not exist is retried for the life of the pod. The pod stays
-	// Ready, so an install left on by accident is indistinguishable from a fleet
-	// nobody has touched.
+	// the detector anyway would get a process that never reports a change — the
+	// subscription is not checked at startup, and a pull that fails because it does
+	// not exist is retried until --first-pull-deadline (ten minutes) passes; the
+	// detector then exits and is restarted, and the third such exit logs the
+	// entrypoint's ALERT. The pod stays Ready, so an install left on by accident is
+	// otherwise indistinguishable from a fleet nobody has touched.
 	//
 	// Setting it is necessary and not sufficient. The detector also needs
 	// spec.harness.projectId, .location and .clusterName, because it verifies the
@@ -1200,15 +1240,20 @@ type TuningSpec struct {
 	// SessionResources are the A2A session pods' CPU and memory requests and
 	// limits (#2371). Each of requests.cpu, requests.memory, limits.cpu and
 	// limits.memory is this field's if set to a positive quantity, else its
-	// default (150m, 320Mi, 2 and 2Gi), independently; a zero or negative key
-	// keeps its default. A request set alone above its default limit raises
-	// the limit to match; otherwise a request above its limit is lowered to
-	// it (ResolveSessionResources). Only cpu and memory are read. Ephemeral
-	// storage isn't set here. What it costs: the session cap multiplies the
-	// requests, and on Autopilot the requests are billed (on Autopilot
-	// without Pod bursting, its per-pod minimums of 250m and 512Mi apply
-	// instead). A change rolls the gateway; session pods already running keep
-	// their shape until they respawn.
+	// default (150m, 320Mi, 2 and 2Gi; the memory limit is 6Gi where
+	// spec.deployment.env sets KUBEAGENTS_KUBECTL_COST_TIER=fleet, so the
+	// session pods admit the cluster-wide kubectl lists that tier charges),
+	// independently; a zero or negative key keeps its default. A request set
+	// alone above its default limit raises the limit to match; otherwise a
+	// request above its limit is lowered to it
+	// (ResolveSessionResourcesForTier). Only cpu and memory are read.
+	// Ephemeral storage isn't set here. What it costs: the session cap
+	// multiplies the requests, and on Autopilot the requests are billed (on
+	// Autopilot without Pod bursting, its per-pod minimums of 250m and 512Mi
+	// apply instead, and each limit follows its request, so the fleet tier's
+	// 6Gi takes effect there only with requests.memory set). A change rolls
+	// the gateway; session pods already running keep their shape until they
+	// respawn.
 	// +kubebuilder:validation:XValidation:rule="!has(self.requests) || self.requests.all(k, k == 'cpu' || k == 'memory')",message="sessionResources.requests may set only cpu and memory"
 	// +kubebuilder:validation:XValidation:rule="!has(self.limits) || self.limits.all(k, k == 'cpu' || k == 'memory')",message="sessionResources.limits may set only cpu and memory"
 	// +kubebuilder:validation:XValidation:rule="!has(self.claims) || size(self.claims) == 0",message="sessionResources may not set claims"
@@ -1265,8 +1310,11 @@ type TuningSpec struct {
 	// spare runs without a warm pod (status.effectiveWarmSessions) rather
 	// than losing a session, and a new stream is created with room for
 	// them. On the platform route, which an unset defaultRoute means, no
-	// warm pod runs and nothing is rendered for one. A change rolls the
-	// gateway on the session route.
+	// warm pod runs and nothing is rendered for one. Once the gateway keeps
+	// no pool (the platform route, 0, or a cap or TASKS with room for none),
+	// its sweep deletes the unclaimed warm pods nothing was sent to, about a
+	// minute after it takes over. A change rolls the gateway on the session
+	// route.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=100
 	// +optional
@@ -1301,6 +1349,37 @@ type TuningSpec struct {
 	// conservative defaults.
 	// +optional
 	Profiles *ProfileTuning `json:"profiles,omitempty"`
+
+	// RunClaims has the A2A gateway mint run claims and session turn
+	// credentials (#4685, Track 7): on a person's profile task, who started
+	// the chain and whether the task is that person's own turn; on a
+	// person's own turn on a session pod, a claims-only credential for the
+	// broker. Off when unset or false, which renders the gateway as before.
+	// On, it is refused, with the RunClaims condition saying why, unless the
+	// gateway and broker images are the ones the operator derives or the
+	// install vouches for them.
+	//
+	// The gateway and the credential-proxy broker must both be at the release
+	// that ends a session turn credential with its turn, or later. Image tags
+	// can't be compared as versions, so the operator turns it on only while
+	// both images are the ones it derives from the operator's own image
+	// (OPERATOR_IMAGE, which must match the image the operator runs; mirrors
+	// included). An image override (A2A_GATEWAY_IMAGE,
+	// CREDENTIAL_PROXY_IMAGE, PLATFORM_AGENT_IMAGE or spec.deployment.image)
+	// counts only when it renders something other than the derived image.
+	// One that does, an OPERATOR_IMAGE that differs from the running image or
+	// is pinned by digest alone, or a running image the operator can't read,
+	// is refused unless the annotation
+	// kubeagents.x-k8s.io/run-claims-images-verified lists both rendered
+	// refs, comma-separated. The RunClaims condition says which applies.
+	//
+	// Set it once an upgrade has finished rolling out, so no older broker is
+	// still serving, and run pinned image tags: a mutable tag such as :latest
+	// can resolve to an older image on a node. The gateway restarts whenever
+	// the field or the verdict changes, including when an image change flips
+	// the verdict.
+	// +optional
+	RunClaims *bool `json:"runClaims,omitempty"`
 }
 
 // ProfileTuning carries the AgentProfile knobs on the PlatformAgent.
@@ -1643,6 +1722,7 @@ type DeploymentSpec struct {
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 
 	// BrowserArgs specifies custom command-line arguments to pass to the agent's browser (e.g. --no-sandbox).
+	// The shipped agent image has no browser, so the field has an effect only on an image built with one.
 	// +optional
 	BrowserArgs []string `json:"browserArgs,omitempty"`
 
@@ -2175,17 +2255,19 @@ type SecuritySpec struct {
 	// agent container reaches on its own would go away:
 	//
 	//   - DuckDuckGo web search, which the shared default config turns on for
-	//     every profile, and the "browser" toolset, which only the Chat Agent
-	//     disables;
+	//     every profile, and the "browser" toolset on an image built with a
+	//     browser (the agent image ships none, and every profile disables the
+	//     toolset);
 	//   - github.com reached directly from the sandbox, though not the gh and
 	//     git wrappers, which go through the broker;
 	//   - nothing in cluster_agent_reconcile.py, which reads its management
 	//     project from GKE_PROJECT_ID (pinned in the managed .env, beside
 	//     RECONCILE_PROJECT pinned empty) and asks no metadata server.
 	//
-	// Those would not be accidental casualties. A headless browser with
-	// unrestricted egress is the exfiltration path, so the capabilities this
-	// would remove are the same ones that make the control worth having. Restore
+	// Those would not be accidental casualties. Unrestricted egress from a
+	// container that searches the web, or drives a browser on an image built
+	// with one, is the exfiltration path, so the capabilities this would
+	// remove are the same ones that make the control worth having. Restore
 	// individual destinations with egressAllowlist.extraRules — noting that
 	// NetworkPolicy matches addresses, never DNS names, so restoring a hosted
 	// service means naming its address ranges.
@@ -2217,9 +2299,10 @@ type SecuritySpec struct {
 	// True omits `secrets` from the ClusterRole.
 	// False grants `get`, `list`, and `watch` on `secrets` (`<name>-kube-proxy`
 	// strips secret payloads from every response with `KUBE_PROXY_REDACT_SECRETS=true`).
-	// Absent (nil) grants `secrets` on a new install where the ClusterRole does
-	// not exist yet (when the operator holds `list` and `watch` on `secrets`).
-	// On an existing install, absent preserves the existing ClusterRole's `secrets` rule.
+	// Absent (nil) omits `secrets` on a new install where the ClusterRole does
+	// not exist yet. On an existing install, absent preserves the existing
+	// ClusterRole's `secrets` rule; an install whose ClusterRole was deleted or
+	// renamed reads as new.
 	// +optional
 	DisallowSecretsRead *bool `json:"disallowSecretsRead,omitempty"`
 }
@@ -2917,10 +3000,11 @@ type AgentSpec struct {
 // ProxySpec is the install's outbound HTTP proxy. The operator sets the proxy
 // variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY and their lowercase forms) on
 // the credential broker, the A2A gateway, the Teams inbound receiver and
-// kube-proxy, and the chart sets them on LiteLLM. The agent container gets
-// none. Egress is added to the egress policies of the A2A gateway, the Teams
-// inbound receiver and LiteLLM, so a pod that is told to use the proxy can
-// also reach it; the policies of the broker and kube-proxy limit no egress.
+// kube-proxy, and the chart sets them on LiteLLM and the GitHub token minter.
+// The agent container gets none. Egress is added to the egress policies of
+// the A2A gateway, the Teams inbound receiver, LiteLLM and the token minter,
+// so a pod that is told to use the proxy can also reach it; the policies of
+// the broker and kube-proxy limit no egress.
 // With a proxy set here, literal proxy entries in spec.deployment.env reach
 // neither the broker nor the gateway.
 // +kubebuilder:validation:XValidation:rule="has(self.httpProxy) || has(self.httpsProxy)",message="spec.proxy names no proxy: set httpsProxy, httpProxy or both"
@@ -2967,8 +3051,9 @@ type ProxySpec struct {
 	// CABundleRef names the CA certificates of a proxy that re-signs HTTPS.
 	// The credential broker, the A2A gateway, the Teams inbound receiver and
 	// kube-proxy trust them beside the public CAs for every request they make
-	// out of the cluster, and the chart does the same for LiteLLM. The agent
-	// container gets nothing. It needs httpsProxy.
+	// out of the cluster, and the chart does the same for LiteLLM and the
+	// GitHub token minter. The agent container gets nothing. It needs
+	// httpsProxy.
 	// +optional
 	CABundleRef *ProxyCABundleRef `json:"caBundleRef,omitempty"`
 }
@@ -3528,9 +3613,11 @@ type BusMigrationStatus struct {
 // ProposalHumanTouches and ProposalsMergedUntouched) from the broker's, and
 // the two people readings (PeopleSeen7d and PeopleSeen30d) from the A2A
 // gateway's, TopTools, the broker's top five tool and subcommand pairs,
-// and the nine origin readings (ProposalsFromChat to ProposalsFromOther)
-// from the chat plugin's, all of which it reads every five minutes on the
-// leader; the
+// the nine origin readings (ProposalsFromChat to ProposalsFromOther)
+// from the chat plugin's, and the four stockout proposal readings
+// (StockoutProposalsAuthored, StockoutProposalsOpen, StockoutProposalsMerged
+// and StockoutProposalsClosed) from the broker's, all of which it reads every
+// five minutes on the leader; the
 // agent's own ServiceAccount holds no write verb on this status.
 type AgentUsageStatus struct {
 	// SessionsTotal is the cumulative count of sessions the agent opened: the
@@ -3937,6 +4024,50 @@ type AgentUsageStatus struct {
 	// +optional
 	ProposalsFromOther *int64 `json:"proposalsFromOther,omitempty"`
 
+	// StockoutProposalsAuthored is the forge's count now of Stockout
+	// Investigator proposals (platform-agent/remediate-stockout-* source
+	// branches; scheduled stockout-prevention fleet-audit branches are not
+	// included) this install authored in its managed repositories across open,
+	// merged and closed: kubeagents_vcs_stockout_proposals summed over state.
+	// Part of the stockout proposals reading, served by the broker alongside
+	// the details reading: absent while the details reading is warming or
+	// stale (older than an hour), against a broker that does not export the
+	// series, after two polls in a row without a reading, and while the served
+	// CRD predates the field. A 0 is a reading. Moves neither LastActiveTime
+	// nor LastHumanActiveTime.
+	// +optional
+	StockoutProposalsAuthored *int64 `json:"stockoutProposalsAuthored,omitempty"`
+
+	// StockoutProposalsOpen is the forge's count now of this install's
+	// Stockout Investigator proposals that are open:
+	// kubeagents_vcs_stockout_proposals under state open. Part of the stockout
+	// proposals reading, absent on the same terms as
+	// StockoutProposalsAuthored. Moves neither LastActiveTime nor
+	// LastHumanActiveTime.
+	// +optional
+	StockoutProposalsOpen *int64 `json:"stockoutProposalsOpen,omitempty"`
+
+	// StockoutProposalsMerged is the forge's count now of this install's
+	// Stockout Investigator proposals that are merged:
+	// kubeagents_vcs_stockout_proposals under state merged. Part of the
+	// stockout proposals reading, absent on the same terms as
+	// StockoutProposalsAuthored. Moves neither LastActiveTime nor
+	// LastHumanActiveTime.
+	// +optional
+	StockoutProposalsMerged *int64 `json:"stockoutProposalsMerged,omitempty"`
+
+	// StockoutProposalsClosed is the forge's count now of this install's
+	// Stockout Investigator proposals closed without a merge as the forge
+	// reports (every closer included, so StockoutProposalsAuthored equals
+	// open plus merged plus closed, unlike RemediationsClosedUnmergedTotal
+	// which excludes install-closed proposals):
+	// kubeagents_vcs_stockout_proposals under state closed. Part of the
+	// stockout proposals reading, absent on the same terms as
+	// StockoutProposalsAuthored. Moves neither LastActiveTime nor
+	// LastHumanActiveTime.
+	// +optional
+	StockoutProposalsClosed *int64 `json:"stockoutProposalsClosed,omitempty"`
+
 	// ClustersRegistered is the number of clusters the event watcher has
 	// built a client for: the management cluster and the Cluster Agent
 	// profiles the GKE API would describe, the management cluster counted
@@ -3992,7 +4123,7 @@ type AgentUsageStatus struct {
 	// NegativeFeedbackTotal, PositiveFeedbackTotal, the two autonomous
 	// feedback totals and the three inference totals (InputTokensTotal,
 	// OutputTokensTotal, SpendMicrosUSDTotal) alone leave it where it was,
-	// and the six proposal readings never move it.
+	// and none of the readings or TopTools move it.
 	// Scheduled maintenance jobs that run brokered commands move it too --
 	// the Controller Stall Watch cron runs some every 30 minutes by default
 	// -- so it marks agent activity of any origin, not human or operator use
@@ -4250,13 +4381,14 @@ type ManagedRepoEntry struct {
 // SessionWorkerSpec configures the session pods the A2A gateway spawns.
 type SessionWorkerSpec struct {
 	// Type is the harness the session worker image runs. Absent is
-	// claude-code. The operator passes it to the gateway as
-	// A2A_SESSION_HARNESS, only when it is set, and the gateway passes it
-	// to each session pod as A2A_HARNESS, which the worker adapter's
-	// harness selector reads. It is pod configuration only: no route, bus
-	// subject or permission depends on it. claude-code is the only value
-	// accepted today.
-	// +kubebuilder:validation:Enum=claude-code
+	// core-agent, the harness the worker image carries. The operator passes
+	// it to the gateway as A2A_SESSION_HARNESS, only when it is set, and the
+	// gateway passes it to each session pod as A2A_HARNESS, which the worker
+	// adapter's harness selector reads. It is pod configuration only: no
+	// route, bus subject or permission depends on it. claude-code is still
+	// accepted so an existing install validates, but the worker image no
+	// longer carries it.
+	// +kubebuilder:validation:Enum=core-agent;claude-code
 	// +optional
 	Type string `json:"type,omitempty"`
 }

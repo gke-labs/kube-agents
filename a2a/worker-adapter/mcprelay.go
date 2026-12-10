@@ -80,6 +80,18 @@ const (
 	mcpRelayRetryAfterHeader   = "Retry-After"
 	mcpRelayRetryJitterFloor   = 0.5
 	mcpRelayRetryMaxShift      = 10
+
+	// User-Agent tokens for the broker's MCP relay. When an active skill is
+	// loaded on the current task, standard agent-skills attribution tokens
+	// are appended within the broker's 256-byte User-Agent limit.
+	EnvKubeAgentsVersion   = "KUBE_AGENTS_VERSION"
+	relayUserAgentDefault  = "dev"
+	relayUserAgentPrefix   = "kube-agents/"
+	relayUserAgentMode     = " (daemon)"
+	relayAgentNameSegment  = "agent-name/kube-agents"
+	relayAgentSkillsPrefix = "agent-skills/1.0 (skill:"
+	relayAgentSkillsSuffix = ")"
+	relayMaxUserAgentBytes = 256
 )
 
 var (
@@ -90,19 +102,25 @@ var (
 
 // ProfileRelay is the relay a profile worker renders its persona's MCP
 // servers with: this binary as `mcp-relay <broker>/v1/mcp/<server>`, given
-// the broker's address and the pod's credential files explicitly rather than
-// relying on the harness to pass its environment through. None of the three
-// is a secret; the bridge reads the files on each request. Empty when the pod
-// has no broker (CREDENTIAL_PROXY_URL unset), which drops the servers.
+// the broker's address and the pod's credential and attribution files
+// explicitly rather than relying on the harness to pass its environment
+// through. None of these values is a secret; the bridge reads the files on
+// each request. Empty when the pod has no broker (CREDENTIAL_PROXY_URL unset),
+// which drops the servers.
 func ProfileRelay(self string, getenv func(string) string) persona.Relay {
 	base := strings.TrimRight(strings.TrimSpace(getenv(EnvCredentialProxyURL)), "/")
 	if base == "" || self == "" {
 		return persona.Relay{}
 	}
 	env := map[string]string{EnvCredentialProxyURL: base}
-	for _, k := range []string{EnvCredentialProxyTokenFile, EnvCredentialProxyTaskToken} {
+	for _, k := range []string{EnvCredentialProxyTokenFile, EnvCredentialProxyTaskToken, EnvActiveSkillFile, EnvKubeAgentsVersion} {
 		if v := strings.TrimSpace(getenv(k)); v != "" {
 			env[k] = v
+		}
+	}
+	if _, ok := env[EnvActiveSkillFile]; !ok {
+		if p := ActiveSkillPathForTokenFile(env[EnvCredentialProxyTaskToken]); p != "" {
+			env[EnvActiveSkillFile] = p
 		}
 	}
 	return persona.Relay{URL: base + MCPRelayPath, Command: self, Args: []string{MCPRelayCommand, "{url}"}, Env: env}
@@ -436,7 +454,7 @@ func relayCredentials() (map[string]string, error) {
 // alike), read without verifying: it decides only whether to send it, and the
 // broker verifies whatever is sent. A token whose claims can't be read is not
 // called one, so it is sent and the broker refuses it loudly
-// (credential_proxy_client._is_report_credential).
+// (credential_proxy_client._targetless_nats).
 func isReportCredential(token string) bool {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -531,16 +549,27 @@ func brokerErrorDetail(body []byte) string {
 	return " (" + detail + ")"
 }
 
-// relayUserAgent is the product, build and mode the platform agent's MCP
-// clients send (deploy/shared/defaults/config.yaml), which the broker
-// forwards and the API teams key their telemetry on: dev for a build that
-// carries no version.
+// relayUserAgent formats the outbound User-Agent header for broker MCP relay
+// calls. It starts from the product, build and mode string that the platform
+// agent's MCP clients send (deploy/shared/defaults/config.yaml; dev for a
+// build that carries no version) and, when a valid active skill is recorded
+// in EnvActiveSkillFile, appends standard agent-name and agent-skills
+// attribution segments within the broker's 256-byte User-Agent limit.
 func relayUserAgent() string {
-	v := strings.TrimSpace(os.Getenv("KUBE_AGENTS_VERSION"))
+	v := strings.TrimSpace(os.Getenv(EnvKubeAgentsVersion))
 	if v == "" {
-		v = "dev"
+		v = relayUserAgentDefault
 	}
-	return "kube-agents/" + v + " (daemon)"
+	base := relayUserAgentPrefix + v + relayUserAgentMode
+	skill := ReadActiveSkill(os.Getenv(EnvActiveSkillFile))
+	if skill == "" {
+		return base
+	}
+	attributed := base + " " + relayAgentNameSegment + " " + relayAgentSkillsPrefix + skill + relayAgentSkillsSuffix
+	if len(attributed) > relayMaxUserAgentBytes {
+		return base
+	}
+	return attributed
 }
 
 func compactJSON(m []byte) []byte {

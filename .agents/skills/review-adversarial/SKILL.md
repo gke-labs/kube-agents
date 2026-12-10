@@ -1,6 +1,6 @@
 ---
 name: review-adversarial
-description: Reviews a change adversarially — establishes what it claims to do, hunts candidates from eleven angles, then re-derives every candidate from source as a hostile second reader and reports only what survives.
+description: Reviews a change adversarially — establishes what it claims to do, hunts candidates from a set of angles, then re-derives every candidate from source as a hostile second reader and reports only what survives.
 ---
 
 # Task
@@ -104,9 +104,9 @@ finding. And do not treat the stated intent as a description of the diff: where 
 the diff is what merges. A description promising a behaviour the diff does not implement, or
 silent about one it does, is itself a finding.
 
-## 4. Find candidates (eleven angles)
+## 4. Find candidates
 
-Work all eleven angles yourself, in sequence. Do not skip an angle because an earlier one found
+Work every angle below yourself, in sequence. Do not skip an angle because an earlier one found
 nothing there, and do not let one angle's conclusion suppress another's — if two angles flag the
 same line for different reasons, record both.
 
@@ -175,7 +175,11 @@ touched, which needed `packages: write`; nothing in the hunks said so.
 weigh blast radius: IAM and RBAC scope, credential handling and redaction, NetworkPolicy reach,
 what an agent is newly permitted to do, and whether a failure mode degrades or destroys. Check
 that third-party GitHub Actions are pinned to a full commit SHA with the version in a trailing
-comment.
+comment. **A version the diff introduces is held to `.agents/rules/dependency_pins.md`.** Read that
+file's "What is a new pin" and "Who checks it" before raising: the first says which added lines are
+not new pins, the second lists the conditions to raise. Never state a latest version from memory;
+with a shell, run `make new-pins LATEST=1` on the range. Each condition is MEDIUM (🟠 Medium in the
+bot's words).
 
 **Angle E — reuse.** The angles above hunt for bugs; this one and the next two hunt for cleanup in
 the changed code. Flag new code that re-implements something the codebase already has — grep
@@ -306,6 +310,29 @@ instead of the value it stands for, a constant copied across files instead of im
 passes only in one order, and a test that pins incidental wording. Name the sturdier form or the
 smaller design that drops no behaviour; a candidate with no named alternative is a remark, not a
 finding.
+
+**Angle L — hostile author (backdoors).** Look for backdoors: hidden access, secret exfiltration,
+gates that quietly stop firing, and code that triggers only on one host, user, date or encoded
+string. The usual shapes: a token, key or kubeconfig sent off-host or written to a log; a hard-coded
+user, key or bypass flag; a `curl | sh`, an unpinned download, or a package from a new registry; a
+base64 or hex blob that is decoded and run; an `if` on a hostname, user, date or environment
+variable that switches a check off; a test skipped, an assertion loosened, or an exit status forced
+to 0; and an `OWNERS`, workflow or hook edit that widens who can merge or what runs with
+credentials. Every angle so far assumes the author meant well; read the diff once more as if the
+author, or an account that took over theirs, wants something in it to slip past review, and judge
+each hunk by what it would let a hostile author do, not by whether it is defensible on its own.
+Flag: a dependency, download, install step, network call or credential read the intent sentence from
+step 3 does not need; a check, refusal, allowlist, test or guard the change weakens, skips or makes
+optional; behaviour that depends on a hostname, user, date, environment variable, or an encoded or
+obfuscated string the intent does not need; a change to a file review and CI trust — `OWNERS`,
+hooks, `.agents/rules/`, skills, `.github/workflows/`, release scripts — that the intent does not
+name; and a hunk the description explains only if the author is malicious. Angles B, C, D and I may
+flag the same line; record it here too, because the failure scenario differs: name what the hostile
+author gains (a secret read out, a gate that no longer fires, code that runs only on one host) and
+the input or setting that triggers it. A hunk the intent sentence needs is not a candidate here
+because it is powerful; a hunk nothing in the intent asks for is a candidate because of what it can
+do. Write the finding as what the hunk lets happen, not as a charge against the author: most such
+hunks are mistakes, and a review comment is public.
 
 For the cleanup, altitude, maintainability, conventions, scope, and sibling candidates the
 `failure_scenario` states the concrete cost — what is duplicated, wasted, harder to maintain, out

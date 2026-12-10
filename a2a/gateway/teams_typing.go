@@ -34,7 +34,9 @@ import (
 // after a task ends, in case the mark settles just behind it.
 //
 // All of these calls arrive under the session lock, so they only record
-// and return; one loop per conversation posts a `typing` activity through
+// and return, but for one post: a message action's line naming who asked,
+// which TaskStarted makes itself so that it lands ahead of the task's first
+// post (teams_shortcut.go). One loop per conversation posts a `typing` activity through
 // the broker's passthrough every teamsTypingInterval until the ask is no
 // longer open or teamsTypingMax has passed since the ask opened, the newest
 // task started or ended, or the adapter last posted or edited a message
@@ -88,7 +90,10 @@ var (
 // card work until the bound.
 func (a *TeamsAdapter) TaskStarted(conversation, taskID string) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	// A message action's ask names who asked as its task starts
+	// (teams_shortcut.go). The line is posted below, before this returns,
+	// so it lands ahead of the task's first post, as Slack's does.
+	credit := a.takeCreditLocked(conversation)
 	now := time.Now()
 	for c, t := range a.typing {
 		a.forgetTypingLocked(c, t, now)
@@ -97,6 +102,10 @@ func (a *TeamsAdapter) TaskStarted(conversation, taskID string) {
 	t.tasks = map[string]time.Time{taskID: now}
 	t.deadline = now.Add(a.typingMax)
 	a.startTypingLocked(conversation, t)
+	a.mu.Unlock()
+	if credit != "" {
+		a.creditShortcut(conversation, credit)
+	}
 }
 
 // TaskTerminal records the task's end; the indicator may go on one

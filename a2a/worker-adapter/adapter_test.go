@@ -34,19 +34,19 @@ var testPort atomic.Int64
 
 func init() { testPort.Store(26222) }
 
-// The steer tests' stub waits for the steer itself, then for a quiet spell.
+// The steer tests' stub keeps its first turn open until the test has
+// published the steer, then for a quiet spell.
 //
-// steerArrivalWait is how long it waits for a line carrying STEERWORD. It is
-// a ceiling, not a window: a passing run reads the steer the moment it lands
-// and moves on, so the value only decides how long a genuine loss takes to
-// report. A fixed idle window measured from the opening prompt was the old
-// shape, and it flaked on slow runners whenever delivery -- or, in
-// TestSteerSurvivesTheInConsumerBeingDropped, the consumer rebuild ahead of
-// it -- took longer than the window.
+// steerArrivalWait is how long it waits for the test's mark. It is a
+// ceiling, not a window: a passing run moves on the moment the mark lands, so
+// the value only decides how long a genuine loss takes to report. A fixed
+// window measured from the opening prompt flaked on slow runners.
 //
-// steerDuplicateDrain is the quiet spell after the steer, during which a
-// duplicate delivery would still be read and counted. That is what lets
-// "steers=1" mean exactly once, not merely at least once.
+// steerDuplicateDrain is the quiet spell after the mark, during which every
+// delivery of the steer (a duplicate, or one behind a consumer rebuild in
+// TestSteerSurvivesTheInConsumerBeingDropped) reaches the adapter while the
+// turn runs, so a duplicate would start a turn of its own and be counted.
+// That is what lets "turns=2 steers=1" mean exactly once.
 //
 // steerTaskDeadline replaces adapterConfig's TaskDeadline in those tests: the
 // stub may legitimately run for steerArrivalWait plus steerDuplicateDrain,
@@ -59,13 +59,21 @@ const (
 
 func startServerOpt(t *testing.T, withVerifier bool) string {
 	t.Helper()
+	return startServerSized(t, withVerifier, 0)
+}
+
+// startServerSized is startServerOpt with the bus's max message size set
+// (0 keeps the server's default).
+func startServerSized(t *testing.T, withVerifier bool, maxPayload int32) string {
+	t.Helper()
 	opts := &server.Options{
-		Host:      "127.0.0.1",
-		Port:      int(testPort.Add(1)),
-		JetStream: true,
-		StoreDir:  t.TempDir(),
-		NoLog:     true,
-		NoSigs:    true,
+		Host:       "127.0.0.1",
+		Port:       int(testPort.Add(1)),
+		JetStream:  true,
+		StoreDir:   t.TempDir(),
+		NoLog:      true,
+		NoSigs:     true,
+		MaxPayload: maxPayload,
 	}
 	s, err := server.NewServer(opts)
 	if err != nil {
@@ -78,6 +86,14 @@ func startServerOpt(t *testing.T, withVerifier bool) string {
 	t.Cleanup(s.Shutdown)
 
 	url := fmt.Sprintf("nats://127.0.0.1:%d", opts.Port)
+	provisionBus(t, url, withVerifier)
+	return url
+}
+
+// provisionBus makes the streams and buckets the operator provisions on the
+// server at url, and starts the verifier when withVerifier is set.
+func provisionBus(t *testing.T, url string, withVerifier bool) {
+	t.Helper()
 	nc, err := nats.Connect(url)
 	if err != nil {
 		t.Fatalf("provision connect: %v", err)
@@ -108,7 +124,6 @@ func startServerOpt(t *testing.T, withVerifier bool) string {
 	if withVerifier {
 		startVerifier(t, url)
 	}
-	return url
 }
 
 // startServer is the harness every test uses: a bus with the streams and
@@ -212,36 +227,42 @@ func stub(t *testing.T, body string) []string {
 	return []string{"/bin/bash", path}
 }
 
-// steerCounterStub is a harness for the steer tests. It reads the opening
-// prompt, waits up to steerArrivalWait for a line carrying STEERWORD, reads
-// whatever else arrives until steerDuplicateDrain passes quietly, and then
-// answers one result per line read, the last one reporting
-// "turns=<lines> steers=<STEERWORD count>". A steer that never arrives
-// reports turns=1 steers=0 once the arrival wait runs out.
-func steerCounterStub(t *testing.T, sessionID string) []string {
+// steerCounterStub is a core-agent harness for the steer tests, one turn per
+// process, with the directory the test marks once it has published its steer
+// (markSteered). Run 1 reads its envelope and keeps its turn open until that
+// mark, up to steerArrivalWait, then for steerDuplicateDrain more, so every
+// delivery of the steer reaches the adapter while the turn runs (core-agent
+// holds it until the turn ends); it answers "turns=1 steers=0". Each later
+// run is a held steer's turn: it answers "turns=<n> steers=<STEERWORD count
+// in its message>". A steer delivered twice would show as a third run.
+func steerCounterStub(t *testing.T, sessionID string) ([]string, string) {
 	t.Helper()
+	dir := t.TempDir()
 	return stub(t, fmt.Sprintf(`
-echo '{"type":"system","subtype":"init","session_id":"%s"}'
-read first || exit 1
-count=1
-all="$first"
-while read -t %d line; do
-  count=$((count+1))
-  all="$all $line"
-  case "$line" in *STEERWORD*) break ;; esac
-done
-while read -t %d line; do
-  count=$((count+1))
-  all="$all $line"
-done
-steers=$(printf '%%s' "$all" | grep -o STEERWORD | wc -l | tr -d ' ')
-i=1
-while [ "$i" -lt "$count" ]; do
-  echo '{"type":"result","subtype":"success","result":"interim turn"}'
-  i=$((i+1))
-done
-printf '{"type":"result","subtype":"success","result":"turns=%%s steers=%%s"}\n' "$count" "$steers"
-`, sessionID, int(steerArrivalWait/time.Second), int(steerDuplicateDrain/time.Second)))
+dir=%q
+n=$(( $(cat "$dir/n" 2>/dev/null || echo 0) + 1 ))
+echo "$n" > "$dir/n"
+read -r first || exit 1
+echo '{"type":"init","session":"%s","model":"m"}'
+if [ "$n" = 1 ]; then
+  i=0
+  while [ ! -f "$dir/steered" ] && [ "$i" -lt %d ]; do sleep 0.1; i=$((i+1)); done
+  sleep %d
+  echo '{"type":"result","text":"turns=1 steers=0"}'
+  exit 0
+fi
+msg=$(printf '%%s' "$first" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p')
+steers=$(printf '%%s' "$msg" | grep -o STEERWORD | wc -l | tr -d ' ')
+printf '{"type":"result","text":"turns=%%s steers=%%s"}\n' "$n" "$steers"
+`, dir, sessionID, int(steerArrivalWait/(100*time.Millisecond)), int(steerDuplicateDrain/time.Second))), dir
+}
+
+// markSteered tells steerCounterStub's first turn that the steer is out.
+func markSteered(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "steered"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 var gatewayParty = lib.Party{Session: "gateway", AgentType: "a2a-gateway"}
@@ -448,11 +469,12 @@ func TestLifecycle_HappyPath(t *testing.T) {
 	origin := submit(t, c, session, taskID, "write a haiku about message buses")
 
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-1"}'
+echo '{"type":"init","session":"stub-1","model":"m"}'
 read first || exit 1
-echo '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"pondering buses"}]}}'
-echo '{"type":"assistant","message":{"content":[{"type":"text","text":"drafting the haiku now"},{"type":"tool_use","name":"Write","input":{"file_path":"haiku.txt"}}]}}'
-echo '{"type":"result","subtype":"success","result":"buses hum softly / envelopes drift downstream / an ack, then silence"}'
+echo '{"type":"thinking","text":"pondering buses"}'
+echo '{"type":"text","text":"drafting the haiku now"}'
+echo '{"type":"tool_call","id":"c1","tool":"write_file","input":{"path":"haiku.txt"}}'
+echo '{"type":"result","text":"buses hum softly / envelopes drift downstream / an ack, then silence"}'
 `)
 	out := waitOutcome(t, runAdapter(context.Background(), adapterConfig(url, taskID, session, harness)), 30*time.Second)
 	if out.err != nil || out.res.State != lib.StateCompleted {
@@ -513,7 +535,7 @@ echo '{"type":"result","subtype":"success","result":"buses hum softly / envelope
 		t.Fatalf("thinking artifact %q", got)
 	}
 	activity := task.Artifact(lib.ArtifactActivity)
-	if activity == nil || len(activity.Parts) == 0 || !strings.Contains(string(activity.Parts[0].Data), "Write") {
+	if activity == nil || len(activity.Parts) == 0 || !strings.Contains(string(activity.Parts[0].Data), "write_file") {
 		t.Fatalf("activity artifact %+v", activity)
 	}
 }
@@ -529,10 +551,10 @@ func TestAssertion21_SteerReachesStdinExactlyOnce(t *testing.T) {
 	const session, taskID = "chat-lynx-c3d4", "task-steer-1"
 	origin := submit(t, c, session, taskID, "opening prompt")
 
-	// The stub reads its stdin (the opening prompt, then anything steered),
-	// counts lines and STEERWORD occurrences, and answers one result per
-	// turn so the adapter's turn accounting settles.
-	cfg := adapterConfig(url, taskID, session, steerCounterStub(t, "stub-steer"))
+	// The stub's first turn stays up for the steer, which core-agent holds
+	// until that turn ends; the steer's own turn counts its STEERWORDs.
+	harness, steerDir := steerCounterStub(t, "stub-steer")
+	cfg := adapterConfig(url, taskID, session, harness)
 	cfg.TaskDeadline = steerTaskDeadline
 	done := runAdapter(context.Background(), cfg)
 	waitState(t, c, session, taskID, lib.StateWorking)
@@ -574,13 +596,14 @@ func TestAssertion21_SteerReachesStdinExactlyOnce(t *testing.T) {
 			t.Fatalf("steer publish %d: %v", i, err)
 		}
 	}
+	markSteered(t, steerDir)
 
 	out := waitOutcome(t, done, waitDeadline)
 	if out.err != nil || out.res.State != lib.StateCompleted {
 		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
 	}
 	task := foldTask(t, c, session, taskID)
-	// Exactly once: the stub saw two stdin lines (prompt + one steer) and
+	// Exactly once: the steer started one more turn, whose message carried
 	// exactly one STEERWORD, despite two publishes.
 	if got := artifactText(task, lib.ArtifactResult); got != "turns=2 steers=1" {
 		t.Fatalf("steer delivery: result artifact %q", got)
@@ -614,9 +637,9 @@ func TestSteerAfterDeliverableIsRefusedVisibly(t *testing.T) {
 	// so the late steer lands while the adapter is still running.
 	marker := filepath.Join(t.TempDir(), "deliverable-emitted")
 	harness := stub(t, fmt.Sprintf(`
-echo '{"type":"system","subtype":"init","session_id":"stub-late-steer"}'
+echo '{"type":"init","session":"stub-late-steer","model":"m"}'
 read first || exit 1
-printf '{"type":"result","subtype":"success","result":"%s"}\n' %q
+printf '{"type":"result","text":"%s"}\n' %q
 : > %q
 sleep 10
 `, deliverable, deliverable, marker))
@@ -729,7 +752,7 @@ func TestLifecycle_Cancel(t *testing.T) {
 
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-cancel"}'
+echo '{"type":"init","session":"stub-cancel","model":"m"}'
 echo "$$" > `+pidFile+`.tmp && mv `+pidFile+`.tmp `+pidFile+`
 exec sleep 60
 `)
@@ -777,7 +800,7 @@ func TestLifecycle_FailedWithEvidence(t *testing.T) {
 	submit(t, c, session, taskID, "explode please")
 
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-fail"}'
+echo '{"type":"init","session":"stub-fail","model":"m"}'
 read first || exit 1
 echo "stub exploded spectacularly" >&2
 exit 3
@@ -807,9 +830,9 @@ func TestLifecycle_HarnessErrorResult(t *testing.T) {
 	submit(t, c, session, taskID, "hit the turn limit")
 
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-err"}'
+echo '{"type":"init","session":"stub-err","model":"m"}'
 read first || exit 1
-echo '{"type":"result","subtype":"error_max_turns","is_error":true,"result":"ran out of turns"}'
+echo '{"type":"result","failed":true,"reason":"max_turns","error":"ran out of turns"}'
 `)
 	out := waitOutcome(t, runAdapter(context.Background(), adapterConfig(url, taskID, session, harness)), 30*time.Second)
 	if out.res.State != lib.StateFailed {
@@ -899,7 +922,7 @@ func TestEviction(t *testing.T) {
 	submit(t, c, session, taskID, "long haul")
 
 	harness := stub(t, `
-echo '{"type":"system","subtype":"init","session_id":"stub-evict"}'
+echo '{"type":"init","session":"stub-evict","model":"m"}'
 exec sleep 60
 `)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -948,7 +971,8 @@ func TestSteerSurvivesTheInConsumerBeingDropped(t *testing.T) {
 	const session, taskID = "chat-lynx-e5f6", "task-steer-recreate"
 	origin := submit(t, c, session, taskID, "opening prompt")
 
-	cfg := adapterConfig(url, taskID, session, steerCounterStub(t, "stub-recreate"))
+	harness, steerDir := steerCounterStub(t, "stub-recreate")
+	cfg := adapterConfig(url, taskID, session, harness)
 	cfg.TaskDeadline = steerTaskDeadline
 	done := runAdapter(context.Background(), cfg)
 	waitState(t, c, session, taskID, lib.StateWorking)
@@ -1007,6 +1031,7 @@ func TestSteerSurvivesTheInConsumerBeingDropped(t *testing.T) {
 		jetstream.WithMsgID(steer.EnvelopeID)); err != nil {
 		t.Fatalf("steer publish: %v", err)
 	}
+	markSteered(t, steerDir)
 
 	out := waitOutcome(t, done, 90*time.Second)
 	if out.err != nil || out.res.State != lib.StateCompleted {

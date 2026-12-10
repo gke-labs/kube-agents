@@ -91,7 +91,7 @@ const (
 func renderA2AStaticUsers(agent *agentv1alpha1.PlatformAgent, pw func(key string) string, account string, profiles []string) string {
 	var b strings.Builder
 	for _, id := range staticIdentities(agent) {
-		if id.account != account || frozenOut(agent, id) {
+		if id.account != account || frozenOut(agent, id) || consoleLoginWithheld(agent, id) {
 			continue
 		}
 		if id.user == a2aGatewayUser {
@@ -239,7 +239,10 @@ func renderA2ASubjectList(indent, kind string, subjects []string) string {
 func renderA2AAuthUsers(agent *agentv1alpha1.PlatformAgent) string {
 	names := []string{a2aCalloutConfUser}
 	for _, id := range staticIdentities(agent) {
-		if !frozenOut(agent, id) {
+		// A withheld console login has no user block, so its name leaves the
+		// exemption too; it stays reserved (a2aStaticPrincipalNames), so the
+		// callout refuses a connect under it.
+		if !frozenOut(agent, id) && !consoleLoginWithheld(agent, id) {
 			names = append(names, id.user)
 		}
 	}
@@ -275,4 +278,14 @@ func a2aStaticPrincipalNames(agent *agentv1alpha1.PlatformAgent) []string {
 // nats.conf, which carries every static user's password.
 func renderA2AReservedPrincipals(agent *agentv1alpha1.PlatformAgent) string {
 	return strings.Join(a2aStaticPrincipalNames(agent), a2aReservedPrincipalsSeparator)
+}
+
+// consoleLoginWithheld is whether nats.conf leaves out id's login because it
+// is the retired A2A console's (#8701): no console server runs, so the bus
+// accepts no console login. Only the login goes: the identity stays in
+// a2aIdentities, so its name stays reserved (a2aStaticPrincipalNames) and no
+// narrowed pod can be named after it and take its inbox prefix, and an older
+// release's nats.conf, after a rollback, can't hand the name to anything else.
+func consoleLoginWithheld(agent *agentv1alpha1.PlatformAgent, id a2aIdentity) bool {
+	return id.user == a2aConsoleConfUser
 }

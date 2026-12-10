@@ -271,6 +271,10 @@ class BrokerFieldsTest(_BrokerWithJsonLog):
 
     def post_as(self, role, request_id):
         authenticator = mock.Mock()
+        # These tests read the audit record's fields, not authentication: the
+        # authenticator stands in for the private-socket broker's, which
+        # authenticates nobody, so a principal with no role reaches the route.
+        authenticator.authenticates = False
         authenticator.authenticate.return_value = credential_proxy.Principal(
             workload="system:serviceaccount:ns:caller", role=role
         )
@@ -538,8 +542,9 @@ class ListenerFaultsAreJsonTest(_BrokerWithJsonLog):
         def bug(handler):
             raise RuntimeError("handler bug")
 
-        CredentialProxyHandler.do_PUT = bug
-        self.addCleanup(delattr, CredentialProxyHandler, "do_PUT")
+        patcher = mock.patch.object(CredentialProxyHandler, "do_PUT", bug)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         request = urllib.request.Request(self.endpoint + "/v1/exec", data=b"{}", method="PUT")
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):

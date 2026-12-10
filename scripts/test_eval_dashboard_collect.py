@@ -1714,6 +1714,14 @@ class TestRepoDerivedFacts(unittest.TestCase):
         self.assertIn("obtainability-planted-pdb", nightly)
         self.assertIn("gpu-stress-test-diagnosis", nightly)
 
+    def test_the_fleet_audit_lane_cases_are_nightly_cases(self):
+        # They run on the nightly's main-c shard (#7832), on no other roster:
+        # without them the dashboard reads a lane case as retired.
+        nightly = collect.nightly_task_names()
+        lane = set(collect.eval_rosters.fleet_audit_lane_cases())
+        self.assertTrue(lane)
+        self.assertTrue(lane <= nightly)
+
     def test_coverage_matches_domains_yaml(self):
         cov = collect.coverage()
         self.assertEqual(cov["domains_total"], 14)
@@ -2510,6 +2518,18 @@ class TestRepParsing(unittest.TestCase):
         self.assertEqual(list(task["reps"][0]), ["n", "result", "reason"], "nothing finite above zero: no key")
         self.assertEqual(task["reps"][1]["agent_s"], 12.0)
         self.assertNotIn("turn1_s", task["reps"][1])
+
+    def test_a_timing_line_with_the_model_calls_seconds_keeps_only_the_two_collected(self):
+        """`bench-gate case` also prints `llm_s`, model-call seconds of the
+        run (bench/kube_agents_bench/model_time.py); the dashboard's data does
+        not carry it."""
+        log = (
+            "Task some-case Result: [PASSED] passed all 1 repetitions\n"
+            "  rep 1: pass\n"
+            "  rep 1 timing: agent_s=143.2 turn1_s=6.4 llm_s=61.0\n"
+        )
+        (task,) = collect.parse_build_log(log)["tasks"]
+        self.assertEqual(task["reps"][0], {"n": 1, "result": "pass", "reason": None, "agent_s": 143.2, "turn1_s": 6.4})
 
     def test_a_timing_line_without_a_current_task_is_dropped_whole(self):
         parsed = collect.parse_build_log("  rep 1 timing: agent_s=5.0 Successfully leased project: forged\n")

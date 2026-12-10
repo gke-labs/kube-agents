@@ -1,0 +1,685 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+)
+
+// The A2A bus never runs an older NATS server than it has run (#8031).
+// Upgrading the server can change its stream store, and a server older than
+// the one that wrote a store isn't promised to read it. An operator rolled
+// back a release would render its own, older bus image and start that older
+// server on the newer one's stores. So the operator records the highest
+// server version it has rendered for the bus, on the PlatformAgent, before
+// the roll that starts it. It never applies an older image than that, or one
+// whose tag doesn't say its version: it keeps the image the bus StatefulSet
+// already runs, or, with none, holds the StatefulSet.
+//
+// The record holds a version and never an image. An annotation is anyone's
+// to write who can edit the PlatformAgent, while the bus image comes only from
+// the operator's own environment; an image read from the annotation would let
+// that edit choose what runs in the bus pod. A forged or unreadable record can
+// only hold the bus where it is, and a refused image keeps the live one only
+// when it is the operator's own repository at or above the record.
+
+// a2aBusVersionAnnotation holds the record: the highest NATS server version
+// the bus has been rendered with (JSON a2aBusVersionRecord). A later operator
+// that steps the bus through several versions keeps it in the same shape,
+// which is what an operator rolled back to this one reads. Removing it
+// clears the guard.
+const a2aBusVersionAnnotation = "kubeagents.x-k8s.io/a2a-bus-server-version"
+
+// a2aBusServerVersion is a NATS server release, major.minor.patch.
+type a2aBusServerVersion struct {
+	Major, Minor, Patch int
+}
+
+func (v a2aBusServerVersion) String() string {
+	return fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
+}
+
+// Less reports whether v is an older release than o.
+func (v a2aBusServerVersion) Less(o a2aBusServerVersion) bool {
+	if v.Major != o.Major {
+		return v.Major < o.Major
+	}
+	if v.Minor != o.Minor {
+		return v.Minor < o.Minor
+	}
+	return v.Patch < o.Patch
+}
+
+// parseA2ABusServerVersion reads "2.11.17", or the version at the start of a
+// tag such as "2.11.17-alpine". All three parts are required: "2.11" names
+// a line, not a release.
+func parseA2ABusServerVersion(s string) (a2aBusServerVersion, bool) {
+	s = strings.TrimPrefix(s, "v")
+	if i := strings.IndexAny(s, "-+"); i >= 0 {
+		s = s[:i]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return a2aBusServerVersion{}, false
+	}
+	var n [3]int
+	for i, p := range parts {
+		v, err := strconv.Atoi(p)
+		if err != nil || v < 0 || p == "" {
+			return a2aBusServerVersion{}, false
+		}
+		n[i] = v
+	}
+	return a2aBusServerVersion{Major: n[0], Minor: n[1], Patch: n[2]}, true
+}
+
+// a2aBusEarlierPinDigests are the NATS server images earlier releases of
+// this operator pinned, by their multi-arch index digest. The current pin
+// (defaultA2ANATSImage) isn't listed: its entry is read from that constant
+// (a2aBusKnownDigestVersion), so moving the pin can't leave this table behind.
+// When the pin moves, its old digest is added here.
+var a2aBusEarlierPinDigests = map[string]string{
+	"sha256:b83efabe3e7def1e0a4a31ec6e078999bb17c80363f881df35edc70fcb6bb927": "2.10.29", // nats:2.10.29-alpine
+	"sha256:e4bf19f15fd3218814a4e3c9e0064e1334bd8aa20d5984b9f1a0afd084f8cc00": "2.11.17", // nats:2.11.17-alpine
+}
+
+// a2aBusKnownDigestVersion is the version of a pinned image's digest: the
+// current pin's from defaultA2ANATSImage's own tag, or an earlier pin's.
+// A reference by digest alone to one of them, as a mirror that keeps digests
+// may serve it, still says its version.
+func a2aBusKnownDigestVersion(digest string) (string, bool) {
+	if ref, pinned, ok := strings.Cut(defaultA2ANATSImage, "@"); ok && pinned == digest {
+		if colon := strings.LastIndex(ref, ":"); colon > strings.LastIndex(ref, "/") {
+			return ref[colon+1:], true
+		}
+	}
+	v, ok := a2aBusEarlierPinDigests[digest]
+	return v, ok
+}
+
+// a2aBusImageVersion reads the server version from an image reference's tag,
+// or, with none in the tag, from a digest this operator pins or pinned
+// (a2aBusKnownDigestVersion). Any other
+// reference by digest alone, or a tag that doesn't start with a full version
+// (latest, alpine, 2.11), has none.
+func a2aBusImageVersion(image string) (a2aBusServerVersion, bool) {
+	ref, digest, _ := strings.Cut(image, "@")
+	slash := strings.LastIndex(ref, "/")
+	if colon := strings.LastIndex(ref, ":"); colon > slash {
+		tag := ref[colon+1:]
+		if a2aBusTagIsPreRelease(tag) {
+			// A pre-release (2.15.0-rc.1) isn't the release its number
+			// names, and its /varz says so: it says no version here.
+			return a2aBusServerVersion{}, false
+		}
+		if v, ok := parseA2ABusServerVersion(tag); ok {
+			return v, true
+		}
+	}
+	if known, ok := a2aBusKnownDigestVersion(digest); ok {
+		return parseA2ABusServerVersion(known)
+	}
+	return a2aBusServerVersion{}, false
+}
+
+// a2aBusTagIsPreRelease reports whether a tag's suffix after the version
+// names a pre-release (rc, beta, alpha, preview, dev), not a variant such as
+// alpine.
+func a2aBusTagIsPreRelease(tag string) bool {
+	_, rest, ok := strings.Cut(tag, "-")
+	if !ok {
+		return false
+	}
+	rest = strings.ToLower(rest)
+	for _, p := range []string{"rc", "beta", "alpha", "pre", "dev"} {
+		if strings.HasPrefix(rest, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// a2aBusImageRepository is an image reference without its tag and digest, in
+// Docker's normalized form, so the spellings of one Docker Hub repository
+// (nats, library/nats, docker.io/library/nats, index.docker.io/...) compare
+// equal: the chart renders the long one and the operator's built-in default
+// the short one.
+func a2aBusImageRepository(image string) string {
+	ref, _, _ := strings.Cut(image, "@")
+	if colon := strings.LastIndex(ref, ":"); colon > strings.LastIndex(ref, "/") {
+		ref = ref[:colon]
+	}
+	domain, path := "docker.io", ref
+	if first, rest, ok := strings.Cut(ref, "/"); ok && (strings.ContainsAny(first, ".:") || first == "localhost") {
+		domain, path = first, rest
+	}
+	switch domain {
+	case "index.docker.io", "registry-1.docker.io":
+		domain = "docker.io"
+	}
+	if domain == "docker.io" && !strings.Contains(path, "/") {
+		path = "library/" + path
+	}
+	return domain + "/" + path
+}
+
+// a2aBusVersionRecord is the guard's record.
+type a2aBusVersionRecord struct {
+	Version a2aBusServerVersion
+}
+
+type a2aBusVersionRecordJSON struct {
+	Version string `json:"version"`
+}
+
+func (r a2aBusVersionRecord) MarshalJSON() ([]byte, error) {
+	return json.Marshal(a2aBusVersionRecordJSON{Version: r.Version.String()})
+}
+
+func (r *a2aBusVersionRecord) UnmarshalJSON(b []byte) error {
+	var raw a2aBusVersionRecordJSON
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	v, ok := parseA2ABusServerVersion(raw.Version)
+	if !ok {
+		return fmt.Errorf("bus version record %q: want a full server version", string(b))
+	}
+	r.Version = v
+	return nil
+}
+
+// a2aBusVersionRecordOf reads the record from agent. A missing record is nil;
+// an unreadable one is an error, which holds the bus rather than drop the
+// guard.
+func a2aBusVersionRecordOf(agent *agentv1alpha1.PlatformAgent) (*a2aBusVersionRecord, error) {
+	raw, ok := agent.Annotations[a2aBusVersionAnnotation]
+	if !ok {
+		return nil, nil
+	}
+	var rec a2aBusVersionRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+// Why the guard refused the image it was given.
+const (
+	// a2aBusImageOlder: its version is older than the record's.
+	a2aBusImageOlder = "OlderThanRecorded"
+	// a2aBusImageUnversioned: its tag doesn't say its version, so it can't be
+	// checked against the record.
+	a2aBusImageUnversioned = "UnversionedImage"
+	// a2aBusRecordUnreadable: the record annotation can't be read, so nothing
+	// can be checked against it.
+	a2aBusRecordUnreadable = "UnreadableRecord"
+	// a2aBusServersUnread: a server's version can't be read, and the change
+	// the bus would take waits on it (a roll above the record, a repair an
+	// unread server blocks, or the walk's own hold).
+	a2aBusServersUnread = "ServersUnread"
+)
+
+// a2aBusImageDecision is what the guard applies: Image ("" holds the bus
+// StatefulSet), why the operator's image was refused (Refused, empty when it
+// wasn't), and the record to write before the roll (Record, nil when it
+// stands).
+type a2aBusImageDecision struct {
+	Image   string
+	Refused string
+	Record  *a2aBusVersionRecord
+	// Live is the image the bus StatefulSet runs, for a refusal's message.
+	Live string
+	// For an UnsafeRoll refusal: the version the bus would run, the newest
+	// that has run on the stores, and the servers it breaks the rule for.
+	unsafeTarget  a2aBusServerVersion
+	unsafeNewest  a2aBusServerVersion
+	unsafeServers []string
+	// unsafeAtNewest are the servers an image at unsafeNewest itself would
+	// move more than one released line: when set, no image is safe.
+	unsafeAtNewest []string
+	// For a ServersUnread refusal from the final gate: what blocks the roll.
+	unreadBlockers []string
+}
+
+// guardA2ABusImage decides the bus image from the one the operator would
+// render (want), the record (nil when there is none; recErr when it can't be
+// read), and the server image the bus StatefulSet already runs (live, ""
+// when there is none).
+//
+// A refused image keeps live only when live is plausibly the newer server the
+// record speaks of: the operator's own repository (want's), a tag with a full
+// version, at or above the record. Anything else holds the StatefulSet: an
+// image someone edited into it isn't re-applied while the bus is held.
+func guardA2ABusImage(want string, rec *a2aBusVersionRecord, recErr error, live string) a2aBusImageDecision {
+	liveV, liveVersioned := a2aBusImageVersion(live)
+	keepable := func(floor *a2aBusServerVersion) bool {
+		if live == "" || !liveVersioned || a2aBusImageRepository(live) != a2aBusImageRepository(want) {
+			return false
+		}
+		return floor == nil || !liveV.Less(*floor)
+	}
+	refuse := func(why string, floor *a2aBusServerVersion, record *a2aBusVersionRecord) a2aBusImageDecision {
+		d := a2aBusImageDecision{Refused: why, Record: record}
+		if keepable(floor) {
+			d.Image = live
+		}
+		return d
+	}
+	if recErr != nil {
+		return refuse(a2aBusRecordUnreadable, nil, nil)
+	}
+	v, versioned := a2aBusImageVersion(want)
+	var seeded *a2aBusVersionRecord
+	if rec == nil && keepable(nil) {
+		// No record (an install from before the guard, a re-created
+		// PlatformAgent, or one stripped of it), but a bus running: it counts
+		// as the record, and is written as one.
+		rec = &a2aBusVersionRecord{Version: liveV}
+		seeded = rec
+		if !versioned || v.Less(liveV) {
+			why := a2aBusImageOlder
+			if !versioned {
+				why = a2aBusImageUnversioned
+			}
+			return refuse(why, &liveV, rec)
+		}
+	}
+	switch {
+	case rec == nil && !versioned:
+		return a2aBusImageDecision{Image: want}
+	case rec == nil:
+		return a2aBusImageDecision{Image: want, Record: &a2aBusVersionRecord{Version: v}}
+	case !versioned:
+		return refuse(a2aBusImageUnversioned, &rec.Version, nil)
+	case v.Less(rec.Version):
+		return refuse(a2aBusImageOlder, &rec.Version, nil)
+	case rec.Version.Less(v):
+		return a2aBusImageDecision{Image: want, Record: &a2aBusVersionRecord{Version: v}}
+	default:
+		return a2aBusImageDecision{Image: want, Record: seeded}
+	}
+}
+
+const (
+	// a2aBusImageHeldConditionType is present, True, while the version guard
+	// renders the recorded bus image instead of the one the operator would
+	// render, and absent otherwise. The bus keeps running on the recorded
+	// server; nothing else changes.
+	a2aBusImageHeldConditionType = "A2ABusImageHeld"
+	// a2aBusImageHeldReason is its reason, and the Warning event's.
+	a2aBusImageHeldReason = "OlderBusImageRefused"
+)
+
+// a2aBusGuard is the guard's outcome for one reconcile: the server image to
+// apply ("" holds the bus StatefulSet), and the A2ABusImageHeld message ("" when
+// the operator's own image is applied).
+type a2aBusGuard struct {
+	image, message string
+	// version is the A2ABusServerVersion condition to write, and requeue how
+	// soon to read the walk's gate again (0 when no walk is under way).
+	version a2aBusVersionState
+	requeue time.Duration
+}
+
+// guardA2ABusVersion applies the guard before the bus StatefulSet is built:
+// it writes a newer image's record on the agent first, so the record is
+// there before the roll that starts it. An unreadable record is a refusal
+// (a2aBusRecordUnreadable), never an error: the rest of the A2A reconcile
+// goes on and only the bus waits on it.
+// confHash is the config hash the bus StatefulSet is about to be built with
+// ("" when unknown): a walk doesn't take a step on a reconcile that also
+// changes it, so a config roll goes alone, at the version the bus runs.
+func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent *agentv1alpha1.PlatformAgent, confHash string) (a2aBusGuard, error) {
+	rec, recErr := a2aBusVersionRecordOf(agent)
+	want := a2aNATSImage()
+	live := ""
+	sts := &appsv1.StatefulSet{}
+	switch err := r.Get(ctx, types.NamespacedName{Namespace: agent.Namespace, Name: a2aNATSName(agent)}, sts); {
+	case err == nil:
+		live = a2aBusServerImageOf(sts)
+	case !apierrors.IsNotFound(err):
+		return a2aBusGuard{}, fmt.Errorf("reading the A2A bus StatefulSet for its version guard: %w", err)
+	}
+	var stsRead *appsv1.StatefulSet
+	if live != "" {
+		stsRead = sts
+	}
+	var version a2aBusVersionState
+	var requeue time.Duration
+	var d a2aBusImageDecision
+	pinned, wantV, wantVersioned := a2aBusPinned(want)
+	// One read of the servers decides this reconcile (the hold rule's
+	// invariant 4). A steady bus (on the operator's image at its record,
+	// not walking, its pods unchanged since the last read) isn't read.
+	var srv a2aBusServers
+	steady := recErr == nil && rec != nil && wantVersioned && rec.Version == wantV && live == want && r.a2aBusWalkDone(agent, wantV)
+	if podsChanged := stsRead != nil && r.a2aBusPodsChanged(ctx, agent); stsRead != nil && (!steady || podsChanged) {
+		srv = r.readA2ABusServers(ctx, agent, stsRead)
+	}
+	// A server that answered above the record has written the stores with
+	// its version: the record is raised to it first, and never lowered
+	// (invariant 3).
+	var raised *a2aBusVersionRecord
+	if recErr == nil && rec != nil && srv.anyRead && rec.Version.Less(srv.newest) {
+		raised = &a2aBusVersionRecord{Version: srv.newest}
+		rec = raised
+	}
+	switch {
+	case recErr != nil:
+		d = guardA2ABusImage(want, rec, recErr, live)
+	case pinned:
+		if rec == nil && srv.anyRead && wantVersioned {
+			// With no record, a versioned pin is judged against the newest
+			// server that answered, which becomes the record. An unversioned
+			// pin can't be judged by version and renders as before.
+			raised = &a2aBusVersionRecord{Version: srv.newest}
+			rec = raised
+		}
+		d = guardA2ABusImage(want, rec, recErr, live)
+		if d.Refused == "" {
+			// A refused pin isn't what runs; A2ABusImageHeld reports it.
+			version = a2aBusPinnedState(want, wantV, wantVersioned)
+		}
+	default:
+		// The walk starts from the record, or with none from the version the
+		// bus runs, which is then written as the record (as the guard seeds
+		// one).
+		var start *a2aBusServerVersion
+		seeded := raised
+		liveV, liveVersioned := a2aBusImageVersion(live)
+		untrusted := rec == nil && liveVersioned && liveV.Less(wantV) && !a2aBusImageIsOwn(live, liveV, want)
+		switch {
+		case rec != nil:
+			start = &rec.Version
+		case untrusted:
+			// No record, and an image that isn't the operator's runs an older
+			// server: its version can't be trusted to walk from.
+		case liveVersioned:
+			v := liveV
+			if srv.anyRead && v.Less(srv.newest) {
+				v = srv.newest
+			}
+			start = &v
+			seeded = &a2aBusVersionRecord{Version: v}
+		}
+		if untrusted && start == nil {
+			d = a2aBusImageDecision{Refused: a2aBusRecordAhead, Live: live}
+		} else if start != nil && (start.Less(wantV) || (*start == wantV && !r.a2aBusWalkDone(agent, wantV))) {
+			configRolls := confHash != "" && stsRead != nil && stsRead.Spec.Template.Annotations[a2aConfigHashAnnotation] != confHash
+			step := r.walkA2ABus(ctx, agent, stsRead, *start, seeded, wantV, want, live, configRolls, srv)
+			d, version = step.decision, step.version
+			if !step.done {
+				requeue = a2aBusWalkPoll
+			}
+		} else {
+			if seeded != nil && rec == nil {
+				rec = seeded
+			}
+			d = guardA2ABusImage(want, rec, recErr, live)
+			if d.Refused == "" {
+				version = a2aBusCurrentState(wantV)
+			}
+			if seeded != nil && d.Record == nil {
+				d.Record = seeded
+			}
+		}
+	}
+	if raised != nil && d.Record == nil {
+		d.Record = raised
+	}
+	// A hold that advises an image (the record hold, an older image refused)
+	// advises one at or above the record. If an image at the record itself
+	// would move a server that answered more than one released line, no
+	// single image is safe, and the hold says so in its place.
+	if (d.Refused == a2aBusRecordAhead || d.Refused == a2aBusImageOlder) && rec != nil && srv.known {
+		if bad := a2aBusUnsafeTarget(rec.Version, srv); len(bad) > 0 {
+			d = a2aBusImageDecision{Refused: a2aBusUnsafeRoll, Live: live, Record: d.Record, unsafeTarget: rec.Version, unsafeNewest: rec.Version, unsafeServers: bad, unsafeAtNewest: bad}
+		}
+	}
+	// The final gate (invariants 1 and 2): any change of the StatefulSet's
+	// image waits for every server to answer, and the image the bus would
+	// run must be no older than what has run on the stores and at most one
+	// released line above every server. Keeping the StatefulSet as it is
+	// never waits on a read; a kept image that breaks the rule is held
+	// when every server answered, which leaves the StatefulSet as it is.
+	if recErr == nil && d.Refused == "" && d.Image != "" && live != "" {
+		if x, ok := a2aBusImageVersion(d.Image); ok {
+			roll := d.Image != live
+			if roll && !srv.read {
+				srv = r.readA2ABusServers(ctx, agent, stsRead)
+			}
+			n := x
+			if rec != nil && x.Less(rec.Version) {
+				n = rec.Version
+			}
+			if srv.anyRead && n.Less(srv.newest) {
+				n = srv.newest
+			}
+			bad := a2aBusUnsafeTarget(x, srv)
+			unsafe := x.Less(n) || len(bad) > 0
+			switch {
+			case unsafe && (roll || srv.known):
+				// "No image is safe" is judged at the floor (the record, or the
+				// newest server above it), not at x: an image too far above a
+				// uniform bus has a safe one below it.
+				var atFloor []string
+				if floor, ok := a2aBusFloor(rec, srv); ok {
+					atFloor = a2aBusUnsafeTarget(floor, srv)
+				}
+				d = a2aBusImageDecision{Refused: a2aBusUnsafeRoll, Live: live, Record: raised, unsafeTarget: x, unsafeNewest: n, unsafeServers: bad, unsafeAtNewest: atFloor}
+				version = a2aBusVersionState{}
+			case roll && !srv.known:
+				// A roll to the record's version is a repair: it never goes
+				// below what is known to have run. It goes ahead with servers
+				// unread, unless one of them may have run something newer.
+				// A roll above the record waits for every server.
+				var blockers []string
+				if rec == nil {
+					blockers = []string{"no recorded version to repair to"}
+				} else if x != rec.Version {
+					blockers = []string{"a roll above the recorded version"}
+				} else {
+					blockers = r.a2aBusUnreadBlockers(ctx, agent, srv, rec.Version)
+				}
+				if len(blockers) > 0 {
+					d = a2aBusImageDecision{Refused: a2aBusServersUnread, Live: live, Record: raised, unreadBlockers: blockers}
+					version = a2aBusVersionState{}
+				}
+			}
+		}
+	}
+	r.warnA2ABusVersion(agent, version)
+	if d.Record != nil {
+		raw, err := json.Marshal(d.Record)
+		if err != nil {
+			return a2aBusGuard{}, err
+		}
+		// A copy is patched, and only the annotation and resource version are
+		// taken back: the patch answers with the stored object, which would
+		// overwrite the status this reconcile has computed and not yet
+		// written. A plain merge patch, not an optimistic one: it sets one
+		// key that only the operator writes, and the reconcile's copy often
+		// carries no current resource version.
+		patched := agent.DeepCopy()
+		if patched.Annotations == nil {
+			patched.Annotations = map[string]string{}
+		}
+		patched.Annotations[a2aBusVersionAnnotation] = string(raw)
+		if err := r.Patch(ctx, patched, client.MergeFrom(agent.DeepCopy())); err != nil {
+			return a2aBusGuard{}, fmt.Errorf("recording the A2A bus server version before its roll: %w", err)
+		}
+		if agent.Annotations == nil {
+			agent.Annotations = map[string]string{}
+		}
+		agent.Annotations[a2aBusVersionAnnotation] = string(raw)
+		agent.ResourceVersion = patched.ResourceVersion
+	}
+	if d.Refused == "" {
+		return a2aBusGuard{image: d.Image, version: version, requeue: requeue}, nil
+	}
+	if d.Record != nil {
+		rec = d.Record
+	}
+	msg := a2aBusImageHeldMessage(want, d, rec, recErr)
+	if existing := meta.FindStatusCondition(agent.Status.Conditions, a2aBusImageHeldConditionType); existing == nil || existing.Message != msg {
+		r.recordEvent(agent, corev1.EventTypeWarning, a2aBusImageHeldReason, msg)
+	}
+	return a2aBusGuard{image: d.Image, message: msg, version: version}, nil
+}
+
+// a2aBusServerImageOf is the image of the bus StatefulSet's server
+// container, "" when it has none.
+func a2aBusServerImageOf(sts *appsv1.StatefulSet) string {
+	for _, c := range sts.Spec.Template.Spec.Containers {
+		if c.Name == a2aNATSServerContainer {
+			return c.Image
+		}
+	}
+	return ""
+}
+
+// setA2ABusServerImage puts image on the bus StatefulSet's server container
+// and its one-server stale-meta step, which run the same binary. An empty
+// image changes nothing: the StatefulSet isn't applied then.
+func setA2ABusServerImage(sts *appsv1.StatefulSet, image string) {
+	if image == "" {
+		return
+	}
+	spec := &sts.Spec.Template.Spec
+	for i := range spec.Containers {
+		if spec.Containers[i].Name == a2aNATSServerContainer {
+			spec.Containers[i].Image = image
+		}
+	}
+	for i := range spec.InitContainers {
+		if spec.InitContainers[i].Name == a2aNATSStaleMetaContainer {
+			spec.InitContainers[i].Image = image
+		}
+	}
+}
+
+// a2aBusImageHeldMessage says which image was refused, why, what runs
+// instead, and how to change it.
+func a2aBusImageHeldMessage(want string, d a2aBusImageDecision, rec *a2aBusVersionRecord, recErr error) string {
+	kept := "The A2A bus keeps running " + d.Image + " instead of " + want
+	switch d.Image {
+	case "":
+		kept = "The A2A bus StatefulSet isn't applied instead of " + want
+	case want:
+		kept = "The A2A bus keeps running " + want
+	}
+	if d.Refused == a2aBusUnsafeRoll {
+		return a2aBusUnsafeRollMessage(kept, d.unsafeTarget, d.unsafeNewest, d.unsafeServers, d.unsafeAtNewest)
+	}
+	if d.Refused == a2aBusServersUnread {
+		names := d.Live
+		switch liveV, ok := a2aBusImageVersion(d.Live); {
+		case rec == nil:
+			// A bus with no record: there is no recorded version to name.
+			names += ", the " + a2aBusVersionAnnotation + " annotation records no version,"
+		case ok && rec.Version.Less(liveV):
+			names += ", newer than NATS server " + rec.Version.String() + ", which the " + a2aBusVersionAnnotation + " annotation records,"
+		default:
+			names += ", the " + a2aBusVersionAnnotation + " annotation records NATS server " + rec.Version.String() + ","
+		}
+		msg := fmt.Sprintf("%s: the bus StatefulSet names %s and not every bus server's version can be read from its /varz, so the operator can't tell the newest version that has run on the stores. It holds the change until every server answers; a roll back to the recorded version waits only for what may have run something newer. A server that can't start (an image set by hand that won't run, say) never answers: set its image back by hand to one the bus ran.",
+			kept, names)
+		if len(d.unreadBlockers) > 0 {
+			msg += " What holds it: " + strings.Join(d.unreadBlockers, ", ") + "."
+		}
+		return msg
+	}
+	if d.Refused == a2aBusRecordAhead && rec == nil {
+		return fmt.Sprintf("%s: the bus runs %s, which isn't this operator's image, and the %s annotation records no version, so the operator can't step the bus from it. Record the version the bus runs in the annotation as {\"version\": \"<major.minor.patch>\"}; the operator then steps it on from there, one version at a time.",
+			kept, d.Live, a2aBusVersionAnnotation)
+	}
+	if d.Refused == a2aBusRecordAhead {
+		// A record hold: the recorded version is the newest a server has
+		// run (the guard writes it), and not every server runs it. An image
+		// at the record is safe for every server that answered (otherwise
+		// the hold became UnsafeRoll above). Whatever the
+		// StatefulSet's tag says, the safe way on is an image at the recorded
+		// version: lowering the record would put an older server on stores a
+		// newer one has written, and raising it to a version no server has
+		// run would let the operator's image roll over servers further behind.
+		runs := d.Live + ", whose tag doesn't say a NATS server version,"
+		if liveV, ok := a2aBusImageVersion(d.Live); ok {
+			runs = "NATS server " + liveV.String() + " from " + d.Live + ","
+		}
+		return fmt.Sprintf("%s: the bus StatefulSet names %s and the %s annotation records NATS server %s as the newest version the bus has run, and not every bus server runs it, so the bus can't be stepped from there. To go on, set the bus StatefulSet's server container image to one that is NATS server %s; once every server runs it, the operator steps the bus on from there, one version at a time. Set it on the StatefulSet, not through %s, which would pin the bus at that version instead of stepping it. Don't change the annotation to another version: an older one would put an older server on stores a newer one has written, and one no server has run would let the operator's image roll over servers further behind. Removing the annotation clears this guard, for a bus whose data you can lose.",
+			kept, runs, a2aBusVersionAnnotation, rec.Version, rec.Version, a2aNATSImageEnvVar)
+	}
+	if d.Refused == a2aBusRecordUnreadable {
+		return fmt.Sprintf("%s: the %s annotation can't be read (%v), so the image can't be checked against the newest NATS server version the bus has run. Fix the annotation to {\"version\": \"<major.minor.patch>\"}, or remove it to clear this guard; remove it only for a bus whose data you can lose.",
+			kept, a2aBusVersionAnnotation, recErr)
+	}
+	why := "its tag doesn't start with a NATS server version, so it can't be checked against the newest version the bus has run"
+	fix := fmt.Sprintf("set a bus image whose tag starts with NATS server version %s or later", rec.Version)
+	if ref, digest, ok := strings.Cut(want, "@"); ok && d.Refused == a2aBusImageUnversioned {
+		// A digest alone: the same reference with the version tag in front
+		// of the digest is the fix, and pins the same image.
+		fix = fmt.Sprintf("put the image's version tag in front of its digest, such as %s:%s-alpine@%s for NATS server %s", a2aBusImageRepository(ref), rec.Version, digest, rec.Version)
+	}
+	if d.Refused == a2aBusImageOlder {
+		v, _ := a2aBusImageVersion(want)
+		why = fmt.Sprintf("it is NATS server %s, older than %s, which the bus has run, and an older server isn't promised to read a newer one's stores", v, rec.Version)
+	}
+	if d.Image == "" {
+		kept += " (the image it runs isn't this operator's repository with a version at or above that)"
+	}
+	return fmt.Sprintf("%s: %s. Upgrade the operator, or %s. Removing the %s annotation clears this guard; do that only for a bus whose data you can lose.",
+		kept, why, fix, a2aBusVersionAnnotation)
+}
+
+func a2aBusImageHeldConditionCurrent(agent *agentv1alpha1.PlatformAgent, msg string) bool {
+	existing := meta.FindStatusCondition(agent.Status.Conditions, a2aBusImageHeldConditionType)
+	if msg == "" {
+		return existing == nil
+	}
+	return existing != nil && existing.Status == metav1.ConditionTrue &&
+		existing.Reason == a2aBusImageHeldReason && existing.Message == msg
+}
+
+func setA2ABusImageHeldCondition(agent *agentv1alpha1.PlatformAgent, msg string, now metav1.Time) {
+	if msg == "" {
+		meta.RemoveStatusCondition(&agent.Status.Conditions, a2aBusImageHeldConditionType)
+		return
+	}
+	meta.SetStatusCondition(&agent.Status.Conditions, metav1.Condition{
+		Type:               a2aBusImageHeldConditionType,
+		Status:             metav1.ConditionTrue,
+		Reason:             a2aBusImageHeldReason,
+		Message:            msg,
+		ObservedGeneration: agent.Generation,
+		LastTransitionTime: now,
+	})
+}
+
+// a2aBusImageIsOwn reports whether image, running version v, comes from the
+// operator's own repository or the hop table's for v.
+func a2aBusImageIsOwn(image string, v a2aBusServerVersion, want string) bool {
+	repo := a2aBusImageRepository(image)
+	if repo == a2aBusImageRepository(want) {
+		return true
+	}
+	for _, h := range a2aBusHops() {
+		if h.Version == v && repo == a2aBusImageRepository(h.Image) {
+			return true
+		}
+	}
+	return false
+}

@@ -108,6 +108,13 @@ type teamsUX struct {
 	// cards is what each laid-out message shows now.
 	cards      map[string]teamsChatCard
 	cardsOrder []string
+	// shortcuts is the message-action asks awaiting a verdict, by the
+	// conversation and the picked message, emptied by the verdict; credits the line naming
+	// who asked, by conversation, held from the verdict until the task
+	// starts (teams_shortcut.go).
+	shortcuts    map[string]teamsPendingShortcut
+	credits      map[string]teamsCredit
+	creditsOrder []string
 }
 
 func (a *TeamsAdapter) uxLocked() *teamsUX {
@@ -116,13 +123,17 @@ func (a *TeamsAdapter) uxLocked() *teamsUX {
 			questions: map[string]teamsQuestion{}, open: map[string]string{},
 			pending: map[string]teamsPendingAnswer{}, waiting: map[string]bool{},
 			answered: map[string]bool{}, lines: map[string]string{},
-			cards: map[string]teamsChatCard{},
+			cards:     map[string]teamsChatCard{},
+			shortcuts: map[string]teamsPendingShortcut{}, credits: map[string]teamsCredit{},
 		}
 	}
 	return a.ux
 }
 
-var _ VerifiedObserver = (*TeamsAdapter)(nil)
+var (
+	_ VerifiedObserver         = (*TeamsAdapter)(nil)
+	_ ShortcutVerifiedObserver = (*TeamsAdapter)(nil)
+)
 
 // trackQuestion records what message id shows after a post or an edit.
 // Choices open it as a question, even one answered before: a card asking
@@ -353,9 +364,15 @@ func teamsLineWords(words string) string {
 // InboundVerified learns whether a press, or a typed reply to an open
 // question, came from a sender the gateway serves (VerifiedObserver). The
 // first verified answer stands: the question is drawn again without its
-// choices and with the answered line, off the pull loop.
+// choices and with the answered line, off the pull loop. A message action's
+// turn is not told here (ShortcutVerified); any verified turn that is
+// clears a credit line still waiting, so the line never names someone over
+// a reply that is not to their ask.
 func (a *TeamsAdapter) InboundVerified(conversation, messageID string, verified bool) {
 	a.mu.Lock()
+	if verified {
+		a.uncreditLocked(conversation)
+	}
 	ux := a.uxLocked()
 	p, ok := ux.pending[messageID]
 	delete(ux.pending, messageID)

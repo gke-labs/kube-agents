@@ -39,7 +39,8 @@ SCOPE_NETWORK_HOSTS_FLAG = "--scope-network-hosts"
 SCOPE_NETWORK_HOSTS_HELP = (
     "comma-separated project IDs from the same tool: declared Shared VPC hosts (spec.scope.sharedVpcHosts) that "
     "are not also in --scope-projects. The install holds roles/compute.viewer there and no cluster read, so the "
-    "networking audit reads their Compute objects (firewall rules among them) and nothing else; the other "
+    "networking audit reads their Compute objects (firewall rules among them) and nothing else; the stockout "
+    "collector counts them in the declared scope when it splits a shared reservation's consumers; the other "
     "collectors accept the flag and ignore it"
 )
 SCOPE_UNREAD_HELP = (
@@ -72,10 +73,21 @@ SCOPE_DECLARED_ENV = "KUBEAGENTS_SCOPE_DECLARED"
 # agent pod, where the variable (if any) decides.
 SCOPE_DECLARED_FILE = "/run/kube-agents-sandbox/scope-declared"
 SCOPE_DECLARED_TRUE = "true"
+# The value the operator sets on an AgentProfile worker pod (agentprofile_pool.go): a profile task
+# takes its project from the task, has no fleet_scope tool and mounts no scope file, so a collector
+# run there that names no project refuses, as on a scoped sandbox, with the profile-task remedy,
+# rather than discover projects itself. A run that names its one project (--project) runs it as
+# given: the broker's task confinement, not the collector, keeps it to the task's project. A worker
+# image from before this value reads it as unset, which is how it ran before.
+SCOPE_DECLARED_PROFILE_TASK = "profile-task"
 # A --project that is a project number the collector could not resolve to an id.
 PROJECT_NUMBER_UNRESOLVED_ERROR = (
     "the project override names project number {number}, which this collector could not resolve to a project id; on an "
     "install with a declared scope pass the id the fleet_scope tool lists"
+)
+PROFILE_TASK_SCOPE_ARGS_MISSING_ERROR = (
+    "this is a profile task, which reads only the project its task names: pass that project as --scope-projects "
+    "<project> or as this collector's own project flag (--project or --project-id); nothing was swept or listed"
 )
 DECLARED_SCOPE_ARGS_MISSING_ERROR = (
     "this install declares a scope but the collector got no collector_args: call the platform_control "
@@ -110,6 +122,9 @@ DECLARED_SCOPE_OVERRIDE_UNREAD_ERROR = (
 )
 # A --project with no value, as `--project \"$VAR\"` with the variable unset produces.
 EMPTY_PROJECT_OVERRIDE_ERROR = "the project override was given with no value; pass a project id, or omit the flag to sweep the declared scope"
+# The same in a profile task, where omitting the flag is refused too: the
+# task names its project, so that is the one remedy.
+PROFILE_TASK_EMPTY_PROJECT_OVERRIDE_ERROR = "the project override was given with no value; pass the project id the task names"
 SCOPE_ARG_SEPARATORS = r"[,\s]+"
 # One --scope-exclude-clusters entry: project/location/cluster, each part as the
 # CRD admits it (ScopeClusterRef), so an entry can carry no separator of its own.
@@ -193,14 +208,29 @@ def unread_note(unread: list[tuple[str, str]]) -> str | None:
     return "; ".join(sentences)
 
 
-def sandbox_declares_scope() -> bool:
-    """Whether the operator says this install declares a scope: the root-owned
-    file the sandbox entrypoint writes, else the environment variable."""
+def _scope_declared_value() -> str:
+    """The operator's answer, lowercased: the root-owned file the sandbox
+    entrypoint writes, else the environment variable; "" when neither is set."""
     try:
         with open(SCOPE_DECLARED_FILE, encoding="utf-8") as handle:
-            return handle.read().strip().lower() == SCOPE_DECLARED_TRUE
+            return handle.read().strip().lower()
     except OSError:
-        return os.environ.get(SCOPE_DECLARED_ENV, "").strip().lower() == SCOPE_DECLARED_TRUE
+        return os.environ.get(SCOPE_DECLARED_ENV, "").strip().lower()
+
+
+def empty_project_override_error() -> str:
+    """The refusal for a `--project` with no value, with the remedy that
+    works where the collector runs: in a profile task a run with no flag is
+    refused as well, so only a project id is offered there."""
+    if _scope_declared_value() == SCOPE_DECLARED_PROFILE_TASK:
+        return PROFILE_TASK_EMPTY_PROJECT_OVERRIDE_ERROR
+    return EMPTY_PROJECT_OVERRIDE_ERROR
+
+
+def sandbox_declares_scope() -> bool:
+    """Whether the operator says a run here must be handed its scope: a
+    sandbox on an install that declares one, or a profile task's worker."""
+    return _scope_declared_value() in (SCOPE_DECLARED_TRUE, SCOPE_DECLARED_PROFILE_TASK)
 
 
 class DeclaredScope:
@@ -214,6 +244,9 @@ class DeclaredScope:
     def __init__(self) -> None:
         self.declared = False
         self.args_missing = False
+        # A profile task's run handed no scope flags (SCOPE_DECLARED_PROFILE_TASK):
+        # args_missing too, but a --project naming its one project runs as given.
+        self.task_scoped = False
         self.projects: list[str] | None = None
         self.unread: list[tuple[str, str]] = []
         self.excluded_clusters: frozenset[tuple[str, str, str]] = frozenset()
@@ -246,6 +279,7 @@ class DeclaredScope:
         scope and never repeat a swept project."""
         flagged = scope_projects is not None or scope_unread is not None
         self.args_missing = not flagged and sandbox_declares_scope()
+        self.task_scoped = self.args_missing and _scope_declared_value() == SCOPE_DECLARED_PROFILE_TASK
         self.declared = flagged or self.args_missing
         self.projects = parse_scope_projects(scope_projects) if self.declared else None
         self.unread = parse_scope_unread(scope_unread)
@@ -284,6 +318,10 @@ class DeclaredScope:
         a project inside it. Without a declared scope an override is free."""
         if not self.declared:
             return None
+        if self.task_scoped:
+            # A profile task's one project, named: nothing is discovered, and
+            # the broker confines the run to the task's project whatever it names.
+            return None
         if self.args_missing:
             return DECLARED_SCOPE_ARGS_MISSING_ERROR
         if project.isdigit():
@@ -296,6 +334,13 @@ class DeclaredScope:
                 return DECLARED_SCOPE_OVERRIDE_UNREAD_ERROR.format(project=project, outcome=unread[project])
             return DECLARED_SCOPE_OVERRIDE_OUTSIDE_ERROR.format(project=project, projects=OVERRIDE_PROJECTS_SEPARATOR.join(self.projects or []) or "none readable")
         return None
+
+    def bare_override_refused(self) -> bool:
+        """Whether a `--project` override is refused before anything is read
+        because the scope flags were not handed: on a sandbox whose operator
+        says the install declares a scope, never on a profile task, whose
+        one named project runs as given (`override_error`)."""
+        return self.args_missing and not self.task_scoped
 
     def sweep_is_declared(self, override: object = None) -> bool:
         """Whether a run's sweep is the declared scope, resolved, as the tool
@@ -310,6 +355,8 @@ class DeclaredScope:
         """The error a declared scope with nothing to sweep reports: the flags
         were not passed on an install that declares a scope, or they named no
         readable project."""
+        if self.task_scoped:
+            return PROFILE_TASK_SCOPE_ARGS_MISSING_ERROR
         if self.args_missing:
             return DECLARED_SCOPE_ARGS_MISSING_ERROR
         note = self.note()

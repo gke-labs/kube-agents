@@ -104,22 +104,38 @@ Many small commands are bounded by the kubectl admission instead. Its limits com
 sandbox's memory limit: at the default 2 GiB, 13 kubectl reads run at once and 13 more may wait
 (fewer under gVisor). A read that finds both full fails at once with a `capacity:` reason.
 
-The shell's kubectl admission, and the credential broker's for the kubectl it runs for profile workers, refuses such a read before it starts, with a reason that names a
-narrower read, when its measured cost does not fit. Costs are measured per fleet size: on a fleet
+The shell's kubectl admission, and the credential broker's for the kubectl it runs for unrouted profile workers, refuses such a read before it starts, with a reason that names a
+narrower read, when its measured cost does not fit. A profile worker routed through `<name>-kube-proxy` runs the same admission in its own pod, at the default tier. Costs are measured per fleet size: on a fleet
 whose clusters hold tens of thousands of Pods, set `KUBEAGENTS_KUBECTL_COST_TIER=fleet` in
 the chart value `platformAgent.deployment.env`; [Applying it](#applying-it) shows the `install.env` line that carries such an entry. A hand edit of the CR's [`spec.deployment.env`](/kube-agents/operator/platformagent-crd/#specdeployment) can be lost at the next chart apply.
 
 The tier applies to every cluster the install reads, so on a fleet that mixes large and small clusters a small cluster's fleet-wide read is charged the large figure and refused. Unset, the `default` tier charges the small-fleet figures and lets the memory guard stop what does not fit.
 
+A session Pod, or a profile worker routed through `<name>-kube-proxy`, charges each read against
+its own memory limit. The A2A gateway or the operator passes that limit to it through the Downward
+API, since under gVisor, their default runtime, it cannot be read from the cgroup. If such a Pod
+still finds no limit, it charges against 1 GiB rather than running every read unchecked.
+
 The operator passes the tier to the shell sandbox and, under the session cluster view, to the
 session Pods the A2A gateway starts. On the `default` tier at the default session memory limit
-(2 GiB), their kubectl runs with no admission. On the `fleet` tier at that limit, a session Pod
-runs the admission against its own memory limit. It refuses a cluster-wide list that the fleet
-figures charge above what one read may take there, such as `kubectl get pods -A`, whatever the
-cluster's real size, as the shell does. Raise the session Pods' limit with
-[`harness.tuning.sessionResources.limits.memory`](/kube-agents/operator/platformagent-fields/#spec),
-or read per namespace or with a selector. A session Pod never refuses a read for being busy; it
-waits, then runs.
+(2 GiB), their kubectl skips the admission, except under gVisor. On the `fleet` tier, a session Pod runs the
+admission against its own memory limit, and that limit defaults to 6 GiB rather than 2 GiB (the
+request stays 320 MiB).
+
+At 6 GiB a session Pod admits every cluster-wide list the fleet figures charge,
+`kubectl get pods -A` included, except the full-object Pod lists (`kubectl get pods -A -o json`,
+about 14 GiB). The shell and the credential broker refuse those on the `fleet` tier too, whatever
+the cluster's real size: read them per namespace or with a selector. A session Pod never refuses
+a read for being busy; it waits, then runs.
+
+[`harness.tuning.sessionResources`](/kube-agents/operator/platformagent-fields/#spec) still
+overrides the limit. The default follows the tier alone, with or without the session cluster
+view, and the quota preflight counts 6 GiB of limits for each session Pod at the cap, on Autopilot
+too. On GKE Autopilot without Pod bursting, a Pod's limit follows its request, so the 6 GiB limit
+takes effect there only with `sessionResources.requests.memory: 6Gi`, which Autopilot bills for
+every session Pod. Where Pod bursting is on, the 6 GiB limit applies as it does on Standard. The operator never raises the request itself. A `LimitRange` whose memory
+`maxLimitRequestRatio` is below 19.2 (6 GiB over 320 MiB) refuses fleet-tier session Pods; set
+`sessionResources` to fit it.
 
 The cost and upgrade-readiness audit collectors also run read-only `gcloud recommender` queries (`recommendations list` and `insights list`, requiring `roles/recommender.viewer` and `recommender.googleapis.com`). The cost collector caches `recommendations list` once per `(project, location, recommender)`, and the upgrade-readiness collector and standalone readiness report cache `insights list` once per `(project, location)` for the run. Both short-circuit a project on permission denial or a disabled API, so large multi-cluster projects do not multiply Recommender API traffic.
 

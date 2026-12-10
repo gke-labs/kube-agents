@@ -34,7 +34,7 @@ spec:
     image: registry.example.com/kube-agents/agent-worker:1.0
     model: model-default
     maxTurns: 50
-    # type: claude-code # optional; absent is claude-code, the only value accepted today
+    # type: core-agent # optional; absent is core-agent, the harness the worker image carries
   tools: # optional
     - name: jq # at most 24 characters
       image: registry.example.com/kube-agents/tools-jq:1.7
@@ -62,7 +62,7 @@ spec:
     limits: { cpu: "1", memory: 2Gi }
 ```
 
-`harness.type` names the harness the worker image runs. Absent is `claude-code`, which is also the only value the CRD accepts today. Leave it out for Claude Code. The operator passes it to the worker as `A2A_HARNESS` only when it is set, so a profile without it keeps the pods it had. On an older CRD that lacks the field, a client that validates fields strictly, as kubectl does by default, refuses a manifest that sets it, and so does any server-side apply. Another client applies it with the field dropped, so the profile runs as Claude Code.
+`harness.type` names the harness the worker image runs. Absent is `core-agent`, the harness the worker image carries; leave it out for core-agent. `claude-code` is still accepted so an existing profile validates, but the worker image no longer carries it, and the operator refuses such a profile with `IdentityReady=False` (`HarnessNotSupported`) until the field is removed or set to `core-agent`. The operator passes a set type to the worker as `A2A_HARNESS`. On an older CRD that lacks the field, a client that validates fields strictly, as kubectl does by default, refuses a manifest that sets it, and so does any server-side apply. Another client applies it with the field dropped, so the profile runs on the worker's default harness.
 
 The type is pod configuration only. It isn't on the profile's card, and no bus subject or permission depends on it. If a profile's type is one this operator doesn't render (an older, newer or edited CRD let it in), the operator refuses the profile: `IdentityReady` is False with reason `HarnessNotSupported`, and nothing is rendered for it.
 
@@ -72,13 +72,31 @@ Where an init container copies them, the persona's `/files` and each tool's must
 
 Topic grants are written without the `a2a.topics.` prefix, as `shared.{topic}` or `agent.{agent}.{topic}`. Nothing else is accepted. A grant only works on a topic the install provisions, and the operator does not check that, so a grant on any other topic is refused by the bus at runtime. A profile may read any agent's topics, but the only agent-scoped topics it may publish are its own (`agent.<this profile's name>.{topic}`), because an agent's topics have one writer.
 
+## From the chart's values
+
+The chart renders an `AgentProfile` for each entry of `profiles.custom`, beside its built-in `tse`, `cluster`, `fleet-audit` and `helpers` profiles:
+
+```yaml
+profiles:
+  custom:
+    - name: finops
+      description: Answers cost questions from billing and usage data.
+      persona:
+        image: registry.example/personas/finops:1.0
+      allowedTiers: [read]
+```
+
+An entry needs `name`, `description` and `persona.image`. It may also set `harness.image`, `harness.model`, `harness.maxTurns`, `allowedTiers` (`read`, `unattended` or both), `parameters`, `lifecycle`, `concurrency` and `resources`; the chart's `values.yaml` lists the defaults. `persona.image` is your image's full reference, with a tag or a digest, and is used as written; `harness.image` is `{repository, tag}`, as for the chart's other images. Any other field of the spec, such as a ServiceAccount, topic grants, tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`, needs an `AgentProfile` manifest applied beside the release.
+
+The chart refuses some entries the resource would take: a name longer than 44 characters, a `persona.image` with no tag or digest, an empty `harness.model`, and more than 32 entries. It also refuses the built-in names `tse`, `cluster`, `fleet-audit` and `helpers`, beside `platform` and `session`. The entries render only while `platformAgent.enabled` is set.
+
 ## What the operator renders
 
 A profile binds to the PlatformAgent in its own namespace. The operator renders three things per profile:
 
 - A ServiceAccount per allowed tier, `agentprofile-<name>-<tier>`, in the profile namespace (see below). Each has token automount off and no RoleBinding, and carries the profile's name and UID, since an owner reference can't cross namespaces. If `spec.identity.serviceAccountName` names an existing ServiceAccount in the profile namespace, that one is used and none is created. A named ServiceAccount can serve only one tier, so the CRD refuses it alongside more than one entry in `allowedTiers`. Naming a ServiceAccount does hand the profile's pods whatever RBAC it holds.
-- A bus identity per tier in the auth callout's identity map, user `profile-<name>-<tier>`. Its pods may publish task events and read task input for this profile's tasks, take work the dispatcher sends to that pod on `a2a.dispatch.<name>.<tier>.<pod>`, accept it and renew its lease there, and use the topics the profile names. Nothing else. The task-subject scope is the profile, not one task: two pods of the same profile can reach each other's task subjects.
-- An agent card on `a2a.agents.<name>`, rendered from `spec.description`, `allowedTiers`, `clusterRef`, `parameters`, `yieldToPinned` and `delegates`. Deleting the profile publishes a tombstone in its place before the profile is removed. A profile deleted while its namespace holds no PlatformAgent or more than one, or while the operator has no bus identity, is removed without one.
+- A bus identity per tier in the auth callout's identity map, user `profile-<name>-<tier>`. A pod's own connection may take work the dispatcher sends to that pod on `a2a.dispatch.<name>.<tier>.<pod>`, accept it and renew its lease there, and use the topics the profile names. For each task, the pod opens a second connection with a credential that the dispatcher signs for that task and that pod. That connection may publish the events of that task and read its input. Nothing else. The task-subject scope is one task: a pod's own connection reaches no task subject.
+- An agent card on `a2a.agents.<name>`, rendered from `spec.description`, `allowedTiers`, `clusterRef`, `parameters`, `yieldToPinned`, `delegates`, `scriptsOnly` and the names of `spec.scripts` (names only, never a path or a timeout). Deleting the profile publishes a tombstone in its place before the profile is removed. A profile deleted while its namespace holds no PlatformAgent or more than one, or while the operator has no bus identity, is removed without one.
 
 When a bound `AgentProfile`'s name matches a built-in optional specialist template baked into the `platform-agent` image (`tse`), the operator also sets `KUBE_AGENTS_ENABLED_PROFILES` on the gateway Deployment (which triggers a gateway pod rollout when `tse` is added or removed so the entrypoint scaffolds or archives `$HERMES_HOME/profiles/tse`). Ordinary `AgentProfile` resources (such as `chat` or `auditor`) do not touch `KUBE_AGENTS_ENABLED_PROFILES` and do not roll the gateway pod.
 
@@ -121,27 +139,47 @@ The operator decides what each listed name renders, and reports it in the `Tiers
 
 `status.renderedTiers` records what the last pass rendered. The operator uses it to tell the tier a profile already serves from a newcomer. If status is lost (a restore, a GitOps apply), it reads the profile's own ServiceAccounts once instead.
 
-`yieldToPinned` hands a task addressed to this profile to the profile pinned (`clusterRef`) to its target cluster, when there is one. Set it on a generic profile whose pinned profiles are its per-cluster variants, as the chart does for `cluster`. A specialist leaves it unset and keeps the tasks addressed to it by name, pinned cluster or not. It has no effect on a pinned profile, or on one that takes no target.
+`yieldToPinned` hands a task addressed to this profile to the profile pinned (`clusterRef`) to its target cluster, when there is one that doesn't set `scriptsOnly`. Set it on a generic profile whose pinned profiles are its per-cluster variants, as the chart does for `cluster`. A specialist leaves it unset and keeps the tasks addressed to it by name, pinned cluster or not. It has no effect on a pinned profile, or on one that takes no target.
 
 `delegates` lets this profile's tasks hand tasks on to other profiles. With it set, the profile's worker offers each task a delegate tool. A task that delegates stays open until its children report back, or until its deadline is near, and then answers from their reports, which it reads as quoted data rather than instructions. A task that is itself a delegated child gets no tool. The gateway refuses a delegation from a task of a profile without it, and a child it starts is still held to the gateway's delegation checks: tier, scope, chain and the target's allow-lists. Leave it unset unless the profile is meant to fan work out.
 
 After a rollback to a release before the field, that release's operator doesn't render it onto the card, so the gateway refuses the profile's delegations, which fails safe. The field stays on the profile unless the older CRD is applied too, so it takes effect again on the next upgrade.
 
+`repositoryReads` lets this profile's tasks at the built-in `read` tier that name no cluster read the install's managed repositories. The dispatcher mints such a task a repository-read credential: no cluster, never a write permit. The credential broker admits it to the version-control read verbs alone: identity, clone, issue and pull request list and view, and branch view. Every other route refuses it. A task that names a cluster, carries a trigger, or runs at another tier or in unattended mode gets the credential it would without the field. A scheduled run of the profile at the `read` tier gets it too, without its scheduled-run claim.
+
+A person's own turn of the profile carries its requester on this credential but not the interactive claim, so a step that needs an interactive turn treats it as not one. Leave it unset unless the profile's persona reads repositories without a cluster, as a project planner does.
+
+After a rollback to a release before the field, that release's dispatcher mints no such credential, so the profile's no-cluster tasks reach no version-control verb again, which fails safe.
+
 Before `yieldToPinned`, every profile that takes a target handed off to a pinned profile: a generic profile you created yourself, not the chart's, needs `yieldToPinned: true` for its pinned profiles to keep receiving its tasks. The chart refuses to render its `cluster` profile against an AgentProfile CRD that predates the field, since the API server would drop it silently; apply `charts/kube-agents/crds/` first, as `upgrade.sh` does.
 
 `parameters` lists the task parameters the profile's persona declares, at most 16, each a lower-case identifier the worker exports as `PROFILE_TASK_<NAME>`. The gateway and the dispatcher read it here because neither can read the persona image: the gateway sends cluster work to a profile that declares `project`, `location` and `cluster`, and the dispatcher refuses a submission missing a `required` one. The list must match the persona's, and a worker refuses to run a task when they differ.
 
-`scripts` lists the helper scripts the profile may run as a script-run task: a built-in schedule's run that execs one of them with no model turn. A script runs only in Job mode, at an unattended tier, on a worker that verifies the task's credential before it starts. There are at most 16, each with a unique `name` that is a DNS-1123 label. Each `path` lies under `/opt/kube-agents/scripts/`, the one place helper scripts ship in the worker image. Its segments start with a letter, digit or underscore and hold only those, dots and hyphens, so a path has no `..`, no empty segment and no shell metacharacter.
+`scripts` lists the helper scripts the profile may run as a script-run task: a built-in schedule's run that execs one of them with no model turn. A script runs only in Job mode, on a worker that verifies the task's credential before it starts. That is at an unattended tier, or at the `read` tier for a child task whose grant names that one script.
+
+There are at most 16, each with a unique `name` that is a DNS-1123 label. Each `path` lies under `/opt/kube-agents/scripts/`, the one place helper scripts ship in the worker image. Its segments start with a letter, digit or underscore and hold only those, dots and hyphens, so a path has no `..`, no empty segment and no shell metacharacter.
 
 `timeoutSeconds` may not exceed `lifecycle.activeDeadlineSeconds`, and the operator lowers it to the install's task-deadline cap when that is lower. The dispatcher refuses a task naming a script the list doesn't hold, as `script-not-allowed`. The path comes from this list, never from the task.
 
-Profile workers run in their own namespace, `<agent-namespace>-profiles`, which the chart creates (and a kustomize `make deploy` creates). The operator never creates it, and treats a namespace of that name as the profile namespace only when it carries the chart's `app.kubernetes.io/component: profiles` label and its `meta.helm.sh/release-namespace` annotation naming the agent's namespace. Into it the operator renders a pod quota and a NetworkPolicy. That policy lets its pods reach DNS, the bus, LiteLLM and the credential broker's port, and nothing else.
+`scriptsOnly`, set to `true`, makes the profile take script-run tasks alone. It's an opt-in, never inferred from `scripts`, so a profile with no scripts listed yet can still refuse model turns. Absent or `false`, the profile takes both.
+
+The gateway refuses a scriptsOnly profile a chat turn, a delegation, and a schedule run with a prompt. A schedule's run is answered `invalid`, "accepts scripts only", which the operator doesn't retry. The profile is on no delegate target list: not a session's, a wake's or a delegating task's. Pinned to a cluster, it doesn't take the generic cluster agent's turns for that cluster, which stay with the generic agent. Its `allowedTiers` still bound the cluster's other profiles, as any pin's do, so it lists every tier the cluster's turns use: a scriptsOnly profile pinned with `unattended` alone refuses each `read` turn to the generic agent for that cluster. The dispatcher refuses a task that reaches it anyway, as `scripts-only`.
+
+`targetShape`, set to `namespace`, marks a profile for tasks whose target is one namespace of a cluster. The API server then holds the profile to these fields: `description`, `persona`, `harness`, `tools`, `lifecycle`, `queueTimeoutSeconds`, `concurrency`, `allowedTiers`, `parameters` and `resources`. It refuses `clusterRef`, `yieldToPinned`, `delegates`, `repositoryReads`, `scripts`, `scriptsOnly`, `identity.serviceAccountName` and a topic in `bus`. It also refuses the built-in `unattended` tier and a parameter named `project`, `location` or `cluster`, and the profile must declare the parameter `namespace` as required. The tier rule goes by the name: it does not refuse a `Tier` in unattended mode that has another name.
+
+The mark changes nothing else yet. The operator, the gateway and the dispatcher don't read it, so a task of a marked profile takes no target.
+
+Profile workers run in their own namespace, `<agent-namespace>-profiles`, which the chart creates (and a kustomize `make deploy` creates). The operator never creates it, and treats a namespace of that name as the profile namespace only when it carries the chart's `app.kubernetes.io/component: profiles` label and its `meta.helm.sh/release-namespace` annotation naming the agent's namespace. Into it the operator renders a pod quota and a NetworkPolicy. That policy lets its pods reach DNS, the bus, LiteLLM and the credential broker's port, and nothing else until the Kubernetes API proxy is opened to them as described below.
 
 Deleting the PlatformAgent removes its quota from that namespace, and the kube-proxy Role, RoleBinding and CA bundle copy described below. If the delete is refused, the operator retries for two minutes and then lets the PlatformAgent go, leaving the quota and a `ProfileQuotaLeft` Warning event that names it. A later PlatformAgent in the same namespace removes the leftover quota when it renders its own (a `ProfileQuotaAdopted` event); one of the same name takes it over as its own. The NetworkPolicy stays until the chart's uninstall deletes the namespace, since removing it first would leave the namespace admitted to the bus without its own policy.
 
 Only once that policy is in place does the operator admit the namespace on the bus's and LiteLLM's own policies. The broker admits it on its own policy once a bound profile has a ServiceAccount for it to serve. LiteLLM is reached without a key, so anyone who can create a pod in that namespace can use the install's model credentials. Treat pod create there like pod create in the agent's own namespace.
 
-Once both hold, the Kubernetes API proxy (`kube-proxy`) admits the namespace on its policy too. The operator then renders into the namespace a Role and RoleBinding that give that proxy `get` on pods, and a copy of its CA bundle ConfigMap. Profile workers do not use the proxy: their `kubectl` goes through the broker. Changing the set of profiles or their tiers restarts the proxy one replica at a time, which ends the watches and log follows open on the restarting replica. When no profile is bound, the operator removes the Role, RoleBinding and copy.
+Once both hold, the Kubernetes API proxy (`kube-proxy`) admits the namespace on its policy too. The operator then renders into the namespace a Role and RoleBinding that give that proxy `get` on pods, and a copy of its CA bundle ConfigMap. Changing the set of profiles or their tiers restarts the proxy one replica at a time, which ends the watches and log follows open on the restarting replica. When no profile is bound, the operator removes the Role and RoleBinding. The copy stays until the PlatformAgent is deleted, because a worker pod may still mount it.
+
+Once those are applied and the proxy has finished restarting, the operator points profile workers' `kubectl` at the proxy, and the worker pools restart once more. The namespace's NetworkPolicy then also lets pods reach the proxy's port. The proxy holds each request to the cluster named in the task's credential, under its read-only policy. `gcloud` still goes through the broker. While the proxy is restarting, or after a failed write in the namespace, existing pods, Job templates and the policy keep what they have. A `KubeProxyProfileRouteWaiting` event on the PlatformAgent says when the operator is waiting for the proxy. A pool or Job template first created in that window starts on the broker and changes when the route turns on.
+
+Setting `A2A_PROFILE_KUBE_PROXY` on the operator (`operator.extraEnv` in the chart) to any value but `true` keeps workers' `kubectl` on the broker. Unset or empty leaves the route on. The policy still lets pods reach the proxy's port while the proxy admits profile workers, so a running task finishes. The proxy's own credential check remains the control.
 
 The profile's ServiceAccounts live there too. While the namespace is missing, or doesn't carry the chart's markers, a profile renders no identity and withdraws its card, and `IdentityReady` says `ProfileNamespaceAbsent`.
 
@@ -174,3 +212,7 @@ How many warm pods a pool runs follows the route the operator resolved (`spec.ha
 | `IdentityReady` condition | The ServiceAccount and bus identity are rendered, or why not (`NoPlatformAgent`, `MultiplePlatformAgents`, `InvalidProfile`, `ServiceAccountRefused`, `ServiceAccountNotFound`, `ProfileNamespaceAbsent`, `DispatcherCeiling`, `HarnessNotSupported`, `TierUnknown` or `TierModeConflict` when no listed tier renders).                                     |
 | `TiersRendered` condition | Every listed tier renders (`AllTiersRendered`), or which don't and why (`TierUnknown`, `TierModeConflict`). Its message names the tiers that render.                                                                                                                                                                                                        |
 | `CardPublished` condition | The agent card is on the directory, or why not (`BusUnavailable`, `OperatorBusIdentityUnconfigured`, `IdentityNotRendered`, `BusConfigPending` while the bus loads a new profile's config, or the same mode and binding reasons as `IdentityReady`). `DurableRecheck` means a durable that existed can't be found, and waits a pass before it's re-created. |
+
+## Troubleshooting
+
+**A turn is refused with "cluster `<project>/<location>/<cluster>` is pinned to `<profile>`, which doesn't allow tier `<tier>`".** The profile pinned to that cluster (`clusterRef`) doesn't list the turn's tier in `allowedTiers`, and a pin's tiers bound every turn for its cluster. That holds for a scriptsOnly pin too, though it takes none of those turns itself. Add the tier to the pinned profile's `allowedTiers`; for a scriptsOnly helpers profile, list `read` beside `unattended`.

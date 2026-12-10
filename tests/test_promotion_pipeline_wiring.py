@@ -74,6 +74,7 @@ def _load_poller():
 _STAGING_DEPLOY = "staging-deploy.yml"
 
 _ROLLBACK_LEG_JOB = "step-3b-rollback-leg"
+_SLACK_CANARY_JOB = "step-3c-check-slack-canary"
 _NOMINATE_JOB = "step-4-nominate-candidate"
 _AWAIT_EVAL_JOB = "step-5-await-eval-verdict"
 _WITHDRAW_JOB = "step-5b-withdraw-nomination"
@@ -146,11 +147,70 @@ class PromotionPipelineWiringTest(unittest.TestCase):
                 )
 
     def test_the_nomination_runs_only_after_a_green_matrix(self):
-        """A red matrix nominates nothing and spends no eval capacity."""
+        """A red matrix or red Slack canary nominates nothing and spends no eval capacity."""
         job = self.jobs[_NOMINATE_JOB]
         self.assertIn("step-3-run-e2e-matrix", job["needs"])
+        self.assertIn(_SLACK_CANARY_JOB, job["needs"])
         self.assertIn("step-1-resolve-candidate", job["needs"])
         self.assertNotIn("always()", job.get("if", ""))
+
+    def test_slack_canary_gate_uses_read_only_prow_auth_and_never_tolerates_failure(self):
+        """Step 3c gates nomination on the last 3 Slack canary nightlies without write scope."""
+        job = self.jobs[_SLACK_CANARY_JOB]
+        self.assertIn("step-3-run-e2e-matrix", job["needs"])
+        self.assertIn("step-1-resolve-candidate", job["needs"])
+        self.assertEqual(job["permissions"].get("contents"), "read")
+        self.assertNotIn("continue-on-error", job)
+        job_if = str(job.get("if", ""))
+        self.assertIn("github.repository == 'gke-labs/kube-agents'", job_if)
+        self.assertIn("needs.step-1-resolve-candidate.outputs.skip_pipeline != 'true'", job_if)
+
+        runs = [str(step.get("run", "")) for step in job["steps"]]
+        login_indices = [i for i, cmd in enumerate(runs) if "gcloud auth login --cred-file=" in cmd]
+        self.assertEqual(
+            len(login_indices),
+            1,
+            "step-3c must activate the Prow-archive reader credential via gcloud auth login --cred-file",
+        )
+        login_idx = login_indices[0]
+        self.assertIn("GOOGLE_GHA_CREDS_PATH", runs[login_idx])
+        gate_indices = [
+            i for i, cmd in enumerate(runs) if "scripts/release/check_slack_canary_gate.py" in cmd
+        ]
+        self.assertEqual(len(gate_indices), 1, "step-3c must have exactly one Slack canary gate step")
+        gate_idx = gate_indices[0]
+        self.assertLess(
+            login_idx,
+            gate_idx,
+            "step-3c must activate the Prow-archive reader credential before gcloud storage reads",
+        )
+        gate_step = job["steps"][gate_idx]
+        self.assertNotIn(
+            "if",
+            gate_step,
+            "the Slack canary gate step must run unconditionally (including on quiet nights)",
+        )
+        gate_lines = [
+            line.strip()
+            for line in str(gate_step.get("run", "")).splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertEqual(
+            gate_lines,
+            ["python3 scripts/release/check_slack_canary_gate.py"],
+            "the Slack canary gate step must directly invoke python3 scripts/release/check_slack_canary_gate.py",
+        )
+        for step in job["steps"]:
+            with self.subTest(step=step.get("name", step.get("uses"))):
+                self.assertNotIn("continue-on-error", step)
+                self.assertNotIn("if", step)
+                body = str(step.get("run", ""))
+                for swallower in _EXIT_CODE_SWALLOWERS:
+                    self.assertNotIn(
+                        swallower,
+                        body,
+                        f"`{swallower}` in step-3c discards the gate's exit code",
+                    )
 
     def test_the_promotion_runs_only_after_a_green_eval(self):
         """The eval gate itself: no staging tag until the verdict job succeeds.
@@ -185,7 +245,7 @@ class PromotionPipelineWiringTest(unittest.TestCase):
         test_teardown_keeps_the_success_gate_on_the_jobs_it_does_depend_on is
         where that is held.
         """
-        for name in (_NOMINATE_JOB, _AWAIT_EVAL_JOB, _PROMOTE_JOB):
+        for name in (_SLACK_CANARY_JOB, _NOMINATE_JOB, _AWAIT_EVAL_JOB, _PROMOTE_JOB):
             condition = self.jobs[name].get("if", "")
             for function in _STATUS_FUNCTIONS:
                 with self.subTest(job=name, function=function):
@@ -419,7 +479,7 @@ class PromotionPipelineWiringTest(unittest.TestCase):
         that leave nothing on the cluster worth looking at. Step 5 is worse than
         that: it succeeds slowly. Depending on it would hold the cluster for the
         five and a half hours the poller is allowed on a perfectly good night,
-        waiting on a verdict about container images already in GHCR that the
+        waiting on a verdict about container images already published that the
         cluster plays no part in producing. The RC pipeline can afford a
         dependency like this because its next scheduled run reclaims the
         environment within three hours; this pipeline's next daily run is the
@@ -708,7 +768,7 @@ class StagingTagContractTest(unittest.TestCase):
         steps = doc["jobs"]["resolve-commit"]["steps"]
         self.assertTrue(
             any("verify_candidate_images.sh" in step.get("run", "") for step in steps),
-            "resolve-commit must verify candidate images in GHCR",
+            "resolve-commit must verify candidate images in the environment's registry",
         )
 
     def test_staging_deploy_workflow_dispatch_defaults_lease_policy_to_fail(self):
@@ -903,16 +963,15 @@ class DockerPublishGhcrWiringTest(unittest.TestCase):
     def test_a_release_line_push_builds_sha_tags_but_never_moves_latest(self):
         """A backport merged onto `release/<X.Y>` needs `:<sha>` images, and only those.
 
-        Every rung of the release ladder checks GHCR for the candidate's SHA tag,
-        and this is the only workflow that publishes it, so it has to fire for the
-        release lines. Only for those: the pattern is the line shape, so neither
-        the per-release `release/<X.Y.Z>` branches nor an arbitrary
-        `release/anything` a collaborator pushes can mint signed images, and both
+        Every rung of the release ladder checks its registry for the candidate's
+        SHA tag, and this is the only workflow that publishes it, so it has to fire
+        for the release lines. Only for those: the pattern is the line shape, so
+        neither the per-release `release/<X.Y.Z>` branches nor an arbitrary
+        `release/anything` a collaborator pushes can mint images, and both
         jobs build nothing the GA tagger pushes to a line, since it pushes as the
         release App rather than as Tide.
-        `:latest` is what autopush and the presubmit cache follow and must keep
-        tracking `main` alone: each `:latest` line is guarded by the ref, and
-        `docker/build-push-action` drops the empty line the guard leaves behind.
+        No push moves a `:latest`: a release moves GHCR's, and the candidate
+        repository has none.
         """
         on = self.doc.get("on", self.doc.get(True))
         self.assertEqual(on["push"]["branches"], ["main", self._RELEASE_LINE_PUSH_PATTERN])
@@ -936,19 +995,18 @@ class DockerPublishGhcrWiringTest(unittest.TestCase):
             with self.subTest(tags=tag_lines):
                 self.assertTrue(any(":${{ github.sha }}" in line for line in tag_lines))
                 for line in tag_lines:
-                    if ":latest" in line:
-                        self.assertIn("github.ref == 'refs/heads/main'", line)
+                    self.assertNotIn(":latest", line)
 
-    # Both jobs tag through the downcased repository variable, so one shape
-    # reads every step's name. The name classes admit any repository-legal
+    # Both jobs tag through the workflow's candidate registry variable, so one
+    # shape reads every step's name. The name classes admit any repository-legal
     # name (dots and underscores included), so an entry cannot slip out of
     # all three lists at once by its spelling; the array's own entries are
     # counted against the parsed names for the same reason, in
     # parse_required_release_images, the one copy of that parse. common.sh's
     # required_release_images_in_text mirrors it for the release gate, and
     # test_release_common.py pins the two to each other.
-    _SHA_TAG_RE = re.compile(r"ghcr\.io/\$\{\{ env\.IMAGE_REPOSITORY \}\}/([^/:\s]+):\$\{\{ github\.sha \}\}")
-    _COSIGN_RE = re.compile(r"cosign sign --yes \"ghcr\.io/\$IMAGE_REPOSITORY/([^/@\s]+)@\$")
+    _SHA_TAG_RE = re.compile(r"\$\{\{ env\.CANDIDATE_REGISTRY_PREFIX \}\}/([^/:\s]+):\$\{\{ github\.sha \}\}")
+    _COSIGN_RE = re.compile(r"cosign sign --yes \"\$CANDIDATE_REGISTRY_PREFIX/([^/@\s]+)@\$")
 
     def test_the_workflow_builds_and_signs_exactly_the_required_release_images(self):
         """The three lists this workflow and the release ladder share are kept by

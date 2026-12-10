@@ -49,14 +49,6 @@ var (
 	paramRE   = lib.TaskParameterNameRE
 	harnessRE = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
 	commandRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
-	// importRE is anything a Claude Code @-import could be: an "@" anywhere,
-	// through the next ASCII whitespace. Broader than the harness's own rule
-	// on purpose (see importEscapes).
-	importRE = regexp.MustCompile(`@(\S+)`)
-	// wordImportRE is an "@" that starts a word: at the start of a line or
-	// after anything but an ASCII letter or digit. The harness reads only
-	// these as imports; "oncall@example.com" is not one.
-	wordImportRE = regexp.MustCompile(`(?:^|[^A-Za-z0-9])@(\S+)`)
 )
 
 // Load reads and validates the persona directory dir. A validation failure
@@ -90,7 +82,6 @@ type loader struct {
 	// persona-relative path: the integrity check compares what was read and
 	// will be rendered, not a second read of the file.
 	readSums map[string]string
-	imports  []pendingImport
 	problems []Problem
 	err      error
 	total    int
@@ -144,7 +135,6 @@ func (l *loader) load() *Persona {
 		if len(bytes.TrimSpace(data)) == 0 {
 			l.add(InstructionsFile, "", "is empty")
 		}
-		l.checkImports(InstructionsFile, data)
 		p.Instructions = string(data)
 	}
 	p.Skills = l.skills()
@@ -157,7 +147,6 @@ func (l *loader) load() *Persona {
 	if l.err != nil {
 		return nil
 	}
-	l.checkImportTargets(p)
 	l.validateMCP(p.MCP)
 	l.validateManifest(&p.Manifest, p.MCP)
 	return p
@@ -291,9 +280,6 @@ func (l *loader) skill(rel, name string) (Skill, bool) {
 		}
 		data, ok, _ := l.readFile(path.Join(rel, fileRel), full)
 		if ok {
-			if IsMarkdown(fileRel) {
-				l.checkImports(path.Join(rel, fileRel), data)
-			}
 			s.Files = append(s.Files, File{Path: fileRel, Data: data, Executable: info.Mode()&0o111 != 0})
 		}
 		return nil
@@ -346,77 +332,6 @@ func (l *loader) skill(rel, name string) (Skill, bool) {
 	}
 	s.Description = desc
 	return s, true
-}
-
-// pendingImport is an @-import seen while reading, checked against the
-// persona's files once they are all read.
-type pendingImport struct {
-	rel, target string
-	line        int
-}
-
-// checkImports refuses @-imports that could leave the config directory, and
-// records each word-initial one for checkImportTargets. Claude Code expands
-// "@path" in CLAUDE.md and its imports, so such a line would read a file
-// from the pod into the prompt. Fenced code blocks are checked too:
-// mirroring the harness's fence rule is a parser to keep in step, and
-// refusing an example costs only a rewording.
-func (l *loader) checkImports(rel string, data []byte) {
-	for i, line := range strings.Split(string(data), "\n") {
-		for _, m := range importRE.FindAllStringSubmatch(line, -1) {
-			if importEscapes(m[1]) {
-				l.add(rel, fmt.Sprintf("line %d", i+1),
-					"the import %q could read a file outside the persona; an import names a path inside it, with no \"..\", \"\\\\\", leading \"/\" or \"~\", or non-ASCII", "@"+m[1])
-			}
-		}
-		for _, m := range wordImportRE.FindAllStringSubmatch(line, -1) {
-			if !importEscapes(m[1]) {
-				l.imports = append(l.imports, pendingImport{rel: rel, target: m[1], line: i + 1})
-			}
-		}
-	}
-}
-
-// checkImportTargets refuses an import that names no file the persona ships.
-// Staying inside the persona's own directory is not enough: the adapter
-// writes the instructions into the harness's config directory, beside files
-// the persona does not own (settings.json, .credentials.json). A target is
-// resolved as the harness would, in the rendered layout: the instructions
-// become CLAUDE.md at the root, and a skill's files keep their paths.
-func (l *loader) checkImportTargets(p *Persona) {
-	shipped := map[string]bool{renderedInstructions: true}
-	for _, s := range p.Skills {
-		for _, f := range s.Files {
-			shipped[path.Join(SkillsDir, s.Name, f.Path)] = true
-		}
-	}
-	for _, imp := range l.imports {
-		if !shipped[path.Clean(path.Join(path.Dir(imp.rel), imp.target))] {
-			l.add(imp.rel, fmt.Sprintf("line %d", imp.line),
-				"the import %q names no file the persona ships; an import names %s or a file under %s/", "@"+imp.target, renderedInstructions, SkillsDir)
-		}
-	}
-}
-
-// renderedInstructions is the name instructions.md is written under in the
-// config directory, which is where an import from it resolves.
-const renderedInstructions = "CLAUDE.md"
-
-// importEscapes fails closed rather than resolve the path the way the
-// harness does: the harness's token rules (Unicode spaces, backslash-escaped
-// spaces) are not ours to mirror, so any target that could climb, start at a
-// root, or hide a separator is refused.
-func importEscapes(target string) bool {
-	if strings.HasPrefix(target, "/") || strings.HasPrefix(target, "~") ||
-		strings.Contains(target, "..") || strings.Contains(target, "\\") {
-		return true
-	}
-	for _, r := range target {
-		if r < 0x21 || r > 0x7e {
-			return true
-		}
-	}
-	return false
 }
 
 // IsMarkdown reports whether a path names a markdown file, in any case.
@@ -571,6 +486,53 @@ func (l *loader) validateManifest(m *Manifest, mcp MCP) {
 		if !harnessRE.MatchString(h) {
 			l.add(ManifestFile, "harness."+h, "is not a harness name")
 		}
+	}
+	if m.Answer != nil {
+		l.validateAnswer(*m.Answer)
+	}
+}
+
+// The answer contract's bounds: enough for a persona's verdict lines, few
+// and short enough that each is a line a person wrote, not a pattern.
+const (
+	maxAnswerOpenings     = 8
+	maxAnswerOpeningBytes = 80
+)
+
+// validateAnswer checks an answer contract. Each opening is compared as the
+// worker compares it (OpensAsDeclared), so one it could never match is
+// refused here rather than refusing every answer at run time: empty, with
+// surrounding space, an invisible character anywhere or a line break, holding
+// emphasis, or starting with a quote mark.
+func (l *loader) validateAnswer(a Answer) {
+	switch {
+	case len(a.OpensWith) == 0:
+		l.add(ManifestFile, "answer.opensWith", "is required in answer and needs at least one opening")
+	case len(a.OpensWith) > maxAnswerOpenings:
+		l.add(ManifestFile, "answer.opensWith", "has %d openings; the limit is %d", len(a.OpensWith), maxAnswerOpenings)
+	}
+	seen := map[string]bool{}
+	for i, o := range a.OpensWith {
+		field := fmt.Sprintf("answer.opensWith[%d]", i)
+		switch {
+		case o == "":
+			l.add(ManifestFile, field, "is empty")
+		case len(o) > maxAnswerOpeningBytes:
+			l.add(ManifestFile, field, "is %d bytes; the limit is %d", len(o), maxAnswerOpeningBytes)
+		case strings.ContainsAny(o, "\r\n"):
+			l.add(ManifestFile, field, "%q holds a line break; an opening is the start of one line", o)
+		case strings.TrimSpace(o) != o:
+			l.add(ManifestFile, field, "%q starts or ends with space, which the worker trims from the answer's line", o)
+		case strings.ContainsAny(o, answerInvisibles):
+			l.add(ManifestFile, field, "%q holds an invisible character (a byte-order mark or zero-width character), which an answer the model writes won't carry where the opening does", o)
+		case strings.ContainsAny(o, "*_"):
+			l.add(ManifestFile, field, "%q holds '*' or '_', which the worker drops from the answer's line", o)
+		case strings.ContainsAny(o[:1], AnswerOpeningMarks) || strings.HasPrefix(o, "\u201c"):
+			l.add(ManifestFile, field, "%q starts with a mark the worker drops from the answer's line (%s)", o, AnswerOpeningMarks)
+		case seen[o]:
+			l.add(ManifestFile, field, "%q repeats", o)
+		}
+		seen[o] = true
 	}
 }
 

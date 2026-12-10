@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -132,6 +133,13 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 	}
 	profile := testAgentProfile("kubeagents-system", "fleet-audit", func(p *agentv1alpha1.AgentProfile) {
 		p.Spec.AllowedTiers = profileTiers
+		// The run deadline the dispatcher applies, equal to the fixture
+		// schedule's own, so the deadline tests read either way (#8276).
+		p.Spec.Lifecycle.ActiveDeadlineSeconds = 3600
+		// Ten minutes of queue: a run is Lost only past the queue, the
+		// Job's five-minute start, the deadline and five minutes' grace,
+		// so 20 minutes past the deadline.
+		p.Spec.QueueTimeoutSeconds = 600
 	})
 	sched := &agentv1alpha1.AgentSchedule{
 		ObjectMeta: metav1.ObjectMeta{
@@ -168,7 +176,13 @@ func newScheduleFixtureWith(t *testing.T, mutate func(*agentv1alpha1.AgentSchedu
 	// controlled one runs as built-in.
 	builtin := sched.Name
 	f.r = &AgentScheduleReconciler{Client: c, Scheme: c.Scheme(), Submitter: f.gw, Tracker: f.tracker, Stopper: f.stopper, Now: func() time.Time { return f.clock },
-		BuiltinNames: func(*agentv1alpha1.PlatformAgent) []string { return []string{builtin} }}
+		BuiltinNames: func(*agentv1alpha1.PlatformAgent) []string { return []string{builtin} },
+		// The creator admission policy in place, as the chart ships it, so a
+		// user schedule that passes everything else is admitted.
+		CreatorPolicySignalled: func() bool { return true },
+		OperatorUsername:       func(context.Context) (string, error) { return testOperatorUsername, nil }}
+	policy, binding := shippedCreatorPolicy(t)
+	f.r.APIReader = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(policy, binding).Build()
 	return f
 }
 
@@ -384,11 +398,11 @@ func TestAgentScheduleARunPastItsDeadlineIsLost(t *testing.T) {
 	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) { s.Spec.Schedule = "0 6 * * *" })
 	f.at(t, hourAt(0, 45))
 	f.at(t, hourAt(6, 0))
-	f.at(t, hourAt(7, 4))
+	f.at(t, hourAt(7, 19))
 	if s := f.get(t); s.Status.ActiveTaskID == "" {
-		t.Fatal("the run was given up inside its deadline plus grace")
+		t.Fatal("the run was given up inside its queue, Job start, deadline and grace")
 	}
-	f.at(t, hourAt(7, 6))
+	f.at(t, hourAt(7, 21))
 	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost || s.Status.ActiveTaskID != "" {
 		t.Fatalf("status = %+v", s.Status)
 	}
@@ -645,6 +659,46 @@ func TestAgentScheduleARateLimitedSlotIsCountedNotRetried(t *testing.T) {
 	s := f.get(t)
 	if s.Status.SkipCounts.RateLimited != 1 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
 		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+}
+
+// A creator the install no longer accepts (#5624) is counted on its own and
+// shown on the Submitted condition, and the slot is dropped, not retried; no
+// other counter moves.
+func TestAgentScheduleACreatorUnauthorizedSlotIsCountedNotRetried(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	f.gw.err = fmt.Errorf("%w: the schedule's creator no longer has an identity this install accepts", ErrScheduleCreatorUnauthorized)
+	f.at(t, hourAt(0, 45))
+	res := f.at(t, hourAt(1, 0))
+	s := f.get(t)
+	if s.Status.SkipCounts.CreatorUnauthorized != 1 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
+		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+	if c := s.Status.SkipCounts; c.RateLimited != 0 || c.GatewayUnavailable != 0 || c.MissedWindow != 0 {
+		t.Errorf("another counter moved: %+v", c)
+	}
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "creator") {
+		t.Errorf("Submitted = %+v, want False naming the creator", cond)
+	}
+}
+
+// A user run refused because the gateway mints no run claims is counted on
+// its own, and the Submitted condition says user schedules need run claims
+// on, so a creator whose schedule never fires can see why. The slot is
+// dropped, not retried.
+func TestAgentScheduleARunClaimsOffSlotIsCountedNotRetried(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	f.gw.err = fmt.Errorf("%w: the gateway mints no run claims", ErrScheduleRunClaimsOff)
+	f.at(t, hourAt(0, 45))
+	res := f.at(t, hourAt(1, 0))
+	s := f.get(t)
+	if s.Status.SkipCounts.RunClaimsOff != 1 || s.Status.SkipCounts.CreatorUnauthorized != 0 || s.Status.PendingSlot != nil || res.RequeueAfter == agentScheduleRetry {
+		t.Fatalf("status = %+v, requeue = %s", s.Status, res.RequeueAfter)
+	}
+	cond := meta.FindStatusCondition(s.Status.Conditions, agentv1alpha1.AgentScheduleConditionSubmitted)
+	if cond == nil || cond.Status != metav1.ConditionFalse || !strings.Contains(cond.Message, "user schedules need run claims on") {
+		t.Errorf("Submitted = %+v, want False saying user schedules need run claims on", cond)
 	}
 }
 
@@ -1090,7 +1144,7 @@ func TestAgentScheduleATrackerErrorStillHonoursTheDeadline(t *testing.T) {
 	if s := f.get(t); s.Status.ActiveTaskID == "" {
 		t.Fatal("a tracker error settled the run inside its deadline")
 	}
-	f.at(t, hourAt(7, 6))
+	f.at(t, hourAt(7, 21))
 	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost || s.Status.ActiveTaskID != "" {
 		t.Fatalf("status = %+v; want Lost past the deadline", s.Status)
 	}
@@ -1126,13 +1180,190 @@ func TestAgentScheduleTheRunDeadlineDefaultsToTheProfiles(t *testing.T) {
 	}
 	f.at(t, hourAt(0, 45))
 	f.at(t, hourAt(6, 0))
-	f.at(t, hourAt(7, 10))
+	f.at(t, hourAt(8, 19))
 	if s := f.get(t); s.Status.ActiveTaskID == "" {
-		t.Fatal("the run was Lost at 70 minutes under a profile that allows two hours")
+		t.Fatal("the run was Lost inside a profile that allows two hours, plus queue, Job start and grace")
 	}
-	f.at(t, hourAt(8, 6))
+	f.at(t, hourAt(8, 21))
 	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
 		t.Fatalf("status = %+v; want Lost past the profile's deadline plus grace", s.Status)
+	}
+}
+
+// setProfileDeadline sets the fixture profile's lifecycle.activeDeadlineSeconds.
+func (f *scheduleFixture) setProfileDeadline(t *testing.T, seconds int64) {
+	t.Helper()
+	var p agentv1alpha1.AgentProfile
+	if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.Lifecycle.ActiveDeadlineSeconds = seconds
+	if err := f.c.Update(context.Background(), &p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setProfileTurnBudget sets the profile's spec.harness.maxTurns.
+func (f *scheduleFixture) setProfileTurnBudget(t *testing.T, n int32) {
+	t.Helper()
+	var p agentv1alpha1.AgentProfile
+	if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "fleet-audit"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.Harness.MaxTurns = n
+	if err := f.c.Update(context.Background(), &p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// setMaxTaskDeadline sets the install's cap on a profile's task deadline.
+func (f *scheduleFixture) setMaxTaskDeadline(t *testing.T, seconds int) {
+	t.Helper()
+	var a agentv1alpha1.PlatformAgent
+	if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: "kubeagents-system", Name: "platform-agent"}, &a); err != nil {
+		t.Fatal(err)
+	}
+	if a.Spec.Harness == nil {
+		a.Spec.Harness = &agentv1alpha1.HarnessSpec{}
+	}
+	if a.Spec.Harness.Tuning == nil {
+		a.Spec.Harness.Tuning = &agentv1alpha1.TuningSpec{}
+	}
+	a.Spec.Harness.Tuning.Profiles = &agentv1alpha1.ProfileTuning{MaxTaskDeadlineSeconds: ptr.To(seconds)}
+	if err := f.c.Update(context.Background(), &a); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A capped profile deadline is the one runs get, so Lost comes at the cap:
+// profile 3600 capped at 1800, plus the queue, Job start and grace.
+func TestAgentScheduleACappedProfileDeadlineIsLostAtTheCap(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = nil
+	})
+	f.setMaxTaskDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.at(t, hourAt(6, 49))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the capped deadline, plus queue, Job start and grace")
+	}
+	f.at(t, hourAt(6, 51))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the capped 30 minutes", s.Status)
+	}
+}
+
+// A schedule's own deadline shorter than its profile's doesn't end the run
+// (the dispatcher applies the profile's, #8276), so the run isn't recorded
+// Lost while it can still be running: Forbid holds.
+func TestAgentScheduleAShorterScheduleDeadlineDoesNotLoseARunTheProfileStillAllows(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = ptr.To[int64](600)
+	})
+	f.setProfileDeadline(t, 7200)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.at(t, hourAt(8, 19))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside a profile that allows two hours, plus queue, Job start and grace")
+	}
+	f.at(t, hourAt(8, 21))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the profile's deadline plus grace", s.Status)
+	}
+}
+
+// A schedule's own deadline longer than its profile's doesn't keep the run
+// alive: the run is recorded Lost past the profile's deadline, when the
+// dispatcher has ended it.
+func TestAgentScheduleALongerScheduleDeadlineIsLostAtTheProfiles(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "0 6 * * *"
+		s.Spec.ActiveDeadlineSeconds = ptr.To[int64](7200)
+	})
+	f.setProfileDeadline(t, 1800)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(6, 0))
+	f.at(t, hourAt(6, 49))
+	if s := f.get(t); s.Status.ActiveTaskID == "" {
+		t.Fatal("the run was Lost inside the profile's deadline, plus queue, Job start and grace")
+	}
+	f.at(t, hourAt(6, 51))
+	if s := f.get(t); s.Status.LastOutcome != agentv1alpha1.AgentScheduleOutcomeLost {
+		t.Fatalf("status = %+v; want Lost past the profile's 30 minutes plus grace", s.Status)
+	}
+}
+
+// The Accepted condition says when a schedule's deadline or turn cap isn't
+// what its runs get, and says nothing when it is.
+func TestAgentScheduleTheConditionNotesRunLimitsThatAreNotApplied(t *testing.T) {
+	cases := []struct {
+		name     string
+		deadline *int64
+		turns    *int32
+		maxTask  int
+		budget   int32 // the profile's spec.harness.maxTurns; 0 leaves the fixture's
+		noBudget bool  // the profile sets no spec.harness.maxTurns
+		exact    string
+		want     []string
+		notWant  []string
+	}{
+		{name: "equal", deadline: ptr.To[int64](3600), notWant: []string{"not applied"}},
+		{name: "unset", notWant: []string{"not applied"}},
+		{name: "differs", deadline: ptr.To[int64](900), want: []string{"spec.activeDeadlineSeconds 900 is not applied", "profile's 3600"}},
+		// A schedule's maxTurns is held below the profile's turn budget, or
+		// the worker's default (20) on a profile that sets none (#8659).
+		{name: "turns within the profile's budget", deadline: ptr.To[int64](3600), turns: ptr.To[int32](50), budget: 90, notWant: []string{"maxTurns", "not applied"}},
+		{name: "turns equal to the profile's budget", deadline: ptr.To[int64](3600), turns: ptr.To[int32](90), budget: 90, notWant: []string{"maxTurns"}},
+		{name: "turns above the profile's budget", deadline: ptr.To[int64](3600), turns: ptr.To[int32](250), budget: 120,
+			want: []string{`spec.maxTurns 250 is above AgentProfile "fleet-audit"'s turn budget 120: each turn gets 120`}, notWant: []string{"activeDeadlineSeconds", "not applied"}},
+		{name: "turns within the default budget", deadline: ptr.To[int64](3600), turns: ptr.To[int32](20), noBudget: true, notWant: []string{"maxTurns"}},
+		{name: "turns above the default budget", deadline: ptr.To[int64](3600), turns: ptr.To[int32](50), noBudget: true,
+			want: []string{`spec.maxTurns 50 is above AgentProfile "fleet-audit"'s turn budget 20: each turn gets 20`}},
+		// The whole message, so the join and the notes' order are pinned too.
+		{name: "both notes", deadline: ptr.To[int64](900), turns: ptr.To[int32](300), budget: 120,
+			exact: `the schedule parses and its profile allows the unattended tier; spec.activeDeadlineSeconds 900 is not applied: runs have the profile's 3600; spec.maxTurns 300 is above AgentProfile "fleet-audit"'s turn budget 120: each turn gets 120`},
+		// The install caps the profile's 3600 at 1800, so 1800 is what runs get.
+		{name: "capped equal", deadline: ptr.To[int64](1800), maxTask: 1800, notWant: []string{"not applied"}},
+		{name: "capped differs", deadline: ptr.To[int64](3600), maxTask: 1800, want: []string{"spec.activeDeadlineSeconds 3600 is not applied", "profile's 1800"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				s.Spec.ActiveDeadlineSeconds = tc.deadline
+				s.Spec.MaxTurns = tc.turns
+			})
+			if tc.maxTask > 0 {
+				f.setMaxTaskDeadline(t, tc.maxTask)
+			}
+			switch {
+			case tc.noBudget:
+				f.setProfileTurnBudget(t, 0)
+			case tc.budget > 0:
+				f.setProfileTurnBudget(t, tc.budget)
+			}
+			f.at(t, hourAt(0, 45))
+			cond := meta.FindStatusCondition(f.get(t).Status.Conditions, agentv1alpha1.AgentScheduleConditionAccepted)
+			if cond == nil || cond.Status != metav1.ConditionTrue {
+				t.Fatalf("Accepted = %+v; want True (a note, not a refusal)", cond)
+			}
+			if tc.exact != "" && cond.Message != tc.exact {
+				t.Errorf("message %q, want exactly %q", cond.Message, tc.exact)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(cond.Message, w) {
+					t.Errorf("message %q lacks %q", cond.Message, w)
+				}
+			}
+			for _, w := range tc.notWant {
+				if strings.Contains(cond.Message, w) {
+					t.Errorf("message %q has %q", cond.Message, w)
+				}
+			}
+		})
 	}
 }
 
@@ -1501,8 +1732,9 @@ func userScheduleMut(stamped bool) func(*agentv1alpha1.AgentSchedule) {
 		s.OwnerReferences = nil
 		if stamped {
 			s.Annotations = map[string]string{
-				agentv1alpha1.AgentScheduleCreatedByBackendAnnotation: "slack",
-				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation: testCreatorSubject,
+				agentv1alpha1.AgentScheduleCreatedByBackendAnnotation:   "slack",
+				agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation:   testCreatorSubject,
+				agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation: testPolicyUID,
 			}
 		}
 	}
@@ -1582,6 +1814,137 @@ func TestAnAdmittedUserScheduleIsNotTierCheckedAndStillFiresNothing(t *testing.T
 	}
 	if len(f.gw.sends) != 0 {
 		t.Fatalf("sends = %v, want none", f.gw.sends)
+	}
+}
+
+// An admitted user schedule whose maxTurns is above its profile's turn
+// budget says so beside its admission, as a built-in's Accepted note does:
+// a built-in carries no maxTurns of its own (its row sets none, and the
+// operator puts its spec back), so a user schedule is where the note is
+// read (#8659). One within the budget says nothing of it.
+func TestAnAdmittedUserScheduleAboveItsProfilesTurnBudgetSaysSo(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		turns int32
+		want  bool
+	}{{"above", 80, true}, {"within", 50, false}} {
+		t.Run(c.name, func(t *testing.T) {
+			mut := userScheduleMut(true)
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				mut(s)
+				s.Spec.MaxTurns = ptr.To(c.turns)
+			}, agentv1alpha1.AgentProfileTierRead)
+			f.at(t, hourAt(0, 45))
+			cond := acceptedOf(t, f)
+			if cond == nil || cond.Reason != agentScheduleReasonUserDeferred || !strings.HasPrefix(cond.Message, "admitted") {
+				t.Fatalf("Accepted = %+v, want %s, admitted", cond, agentScheduleReasonUserDeferred)
+			}
+			// The admission's own wording is the code's; what's pinned is the
+			// note after it and the join.
+			want := userScheduleAdmittedMessage
+			if c.want {
+				want += `; spec.maxTurns 80 is above AgentProfile "fleet-audit"'s turn budget 50: each turn gets 50`
+			}
+			if cond.Message != want {
+				t.Errorf("message %q, want exactly %q", cond.Message, want)
+			}
+		})
+	}
+}
+
+// A prompt schedule on a scriptsOnly profile can't run (the gateway refuses
+// every prompt run there), so its condition says that and carries no
+// maxTurns note: the note is about how a run is capped, and there is no run
+// (#8719).
+func TestAPromptScheduleOnAScriptsOnlyProfileCarriesNoTurnsNote(t *testing.T) {
+	for _, user := range []bool{false, true} {
+		t.Run(map[bool]string{false: "built-in path", true: "user schedule"}[user], func(t *testing.T) {
+			f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+				if user {
+					userScheduleMut(true)(s)
+				}
+				s.Spec.MaxTurns = ptr.To[int32](300)
+			})
+			f.setScriptsOnly(t, true)
+			f.at(t, hourAt(0, 45))
+			cond := acceptedOf(t, f)
+			if cond == nil || cond.Reason != agentScheduleReasonProfileScriptsOnly {
+				t.Fatalf("Accepted = %+v, want %s", cond, agentScheduleReasonProfileScriptsOnly)
+			}
+			if strings.Contains(cond.Message, "maxTurns") {
+				t.Errorf("message %q carries a maxTurns note on a schedule that can't run", cond.Message)
+			}
+		})
+	}
+}
+
+// A run-now on a user schedule that isn't admitted (here deferred) doesn't
+// run: the token is marked handled, so it can't fire later once the schedule
+// is admitted, and a Warning names why. A built-in schedule that isn't
+// accepted keeps its token for when it is.
+func TestAUserSchedulesRunNowIsIgnoredWithAWarningWhileNotAdmitted(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
+	}, agentv1alpha1.AgentProfileTierRead)
+	rec := record.NewFakeRecorder(8)
+	f.r.Recorder = rec
+	f.at(t, hourAt(0, 45))
+	s := f.get(t)
+	if s.Status.LastHandledRunNow != "tok-1" || s.Status.PendingSlot != nil || len(f.gw.sends) != 0 {
+		t.Fatalf("status = %+v, sends = %v; want the token handled and nothing sent", s.Status, f.gw.sends)
+	}
+	select {
+	case e := <-rec.Events:
+		if !strings.Contains(e, "Warning") || !strings.Contains(e, agentScheduleEventRunNowIgnored) ||
+			!strings.Contains(e, "tok-1") || !strings.Contains(e, agentScheduleReasonUserDeferred) {
+			t.Fatalf("event = %q, want a RunNowIgnored Warning naming the token and why", e)
+		}
+	default:
+		t.Fatal("no Warning for the ignored run-now")
+	}
+	// Once handled it isn't warned about again.
+	f.at(t, hourAt(0, 50))
+	select {
+	case e := <-rec.Events:
+		t.Fatalf("a second Warning for a handled token: %q", e)
+	default:
+	}
+}
+
+// A user schedule accept() stops on before it reads the origin (here a bad
+// cron) consumes its run-now too: the token can't wait out the fault and fire
+// at its creator's tier once the cron is fixed.
+func TestAUserScheduleStoppedEarlyStillConsumesItsRunNow(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		userScheduleMut(true)(s)
+		s.Spec.Schedule = "not a cron"
+		s.Annotations[agentv1alpha1.AgentScheduleRunNowAnnotation] = "tok-1"
+	}, agentv1alpha1.AgentProfileTierRead)
+	rec := record.NewFakeRecorder(8)
+	f.r.Recorder = rec
+	f.at(t, hourAt(0, 45))
+	if s := f.get(t); s.Status.LastHandledRunNow != "tok-1" || len(f.gw.sends) != 0 {
+		t.Fatalf("status = %+v, sends = %v; want the token handled and nothing sent", s.Status, f.gw.sends)
+	}
+	if len(rec.Events) != 1 {
+		t.Fatalf("events = %d, want the RunNowIgnored Warning", len(rec.Events))
+	}
+}
+
+func TestANotAcceptedBuiltInSchedulesRunNowIsLeftForLater(t *testing.T) {
+	f := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Schedule = "not a cron"
+		s.Annotations = map[string]string{agentv1alpha1.AgentScheduleRunNowAnnotation: "tok-1"}
+	})
+	rec := record.NewFakeRecorder(8)
+	f.r.Recorder = rec
+	f.at(t, hourAt(0, 45))
+	if s := f.get(t); s.Status.LastHandledRunNow != "" {
+		t.Fatalf("a not-accepted built-in schedule's token was handled: %+v", s.Status)
+	}
+	if len(rec.Events) != 0 {
+		t.Fatalf("events = %d, want none", len(rec.Events))
 	}
 }
 
@@ -1708,6 +2071,9 @@ func TestTheCapCountsOnlyUserSchedulesThatWouldRun(t *testing.T) {
 		{"unadopted", func(s *agentv1alpha1.AgentSchedule) { s.Annotations = nil }},
 		{"blank subject", func(s *agentv1alpha1.AgentSchedule) {
 			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "  "
+		}},
+		{"a creator not written under the live policy", func(s *agentv1alpha1.AgentSchedule) {
+			s.Annotations[agentv1alpha1.AgentScheduleCreatedUnderPolicyAnnotation] = "a-reinstalled-policy-uid"
 		}},
 		{"subject not a pseudonym", func(s *agentv1alpha1.AgentSchedule) {
 			s.Annotations[agentv1alpha1.AgentScheduleCreatedBySubjectAnnotation] = "U0123ABCD"
@@ -1867,5 +2233,84 @@ func TestAProfileChangeRequeuesTheUserSchedulesBesideIt(t *testing.T) {
 	slices.Sort(got)
 	if want := []string{"b-named", "u-other", "z-newest"}; !slices.Equal(got, want) {
 		t.Fatalf("re-queued %v, want %v (every user schedule and any schedule naming the profile; not b-other, not another namespace)", got, want)
+	}
+}
+
+// setScriptsOnly sets fleet-audit's spec.scriptsOnly.
+func (f *scheduleFixture) setScriptsOnly(t *testing.T, on bool) {
+	t.Helper()
+	var p agentv1alpha1.AgentProfile
+	if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: f.key.Namespace, Name: "fleet-audit"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	p.Spec.ScriptsOnly = on
+	if err := f.c.Update(context.Background(), &p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A prompt schedule on a scriptsOnly profile (#5622) reads Accepted=False,
+// ProfileScriptsOnly, and nothing is submitted: the gateway would refuse
+// every run. A built-in script schedule on the same profile still runs.
+func TestAgentSchedulePromptRunsOnAScriptsOnlyProfileAreNotAccepted(t *testing.T) {
+	f := newScheduleFixture(t, nil)
+	f.setScriptsOnly(t, true)
+	f.at(t, hourAt(0, 45))
+	f.at(t, hourAt(1, 0))
+	if len(f.gw.sends) != 0 {
+		t.Fatalf("a prompt schedule on a scriptsOnly profile submitted %v", f.gw.sends)
+	}
+	c := acceptedOf(t, f)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != agentScheduleReasonProfileScriptsOnly || !strings.Contains(c.Message, `"fleet-audit"`) {
+		t.Fatalf("Accepted = %+v, want False/%s naming the profile", c, agentScheduleReasonProfileScriptsOnly)
+	}
+
+	script := newScheduleFixture(t, func(s *agentv1alpha1.AgentSchedule) {
+		s.Spec.Prompt, s.Spec.Script, s.Spec.Skills, s.Spec.MaxTurns = "", "stall-watch", nil, nil
+	})
+	script.listScripts(t, "stall-watch")
+	script.setScriptsOnly(t, true)
+	script.at(t, hourAt(0, 45))
+	script.at(t, hourAt(1, 0))
+	if c := acceptedOf(t, script); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("a script schedule on a scriptsOnly profile: Accepted = %+v, want True", c)
+	}
+	if len(script.gw.subs) != 1 {
+		t.Fatalf("a script schedule on a scriptsOnly profile submitted %d runs, want 1", len(script.gw.subs))
+	}
+}
+
+// A user schedule always asks a prompt, so one on a scriptsOnly profile is
+// never admitted.
+func TestAUserScheduleOnAScriptsOnlyProfileIsNotAdmitted(t *testing.T) {
+	f, _ := capFixture(t)
+	f.setScriptsOnly(t, true)
+	f.at(t, hourAt(1, 45))
+	if c := acceptedOf(t, f); c == nil || c.Reason != agentScheduleReasonProfileScriptsOnly {
+		t.Fatalf("Accepted = %+v, want %s", c, agentScheduleReasonProfileScriptsOnly)
+	}
+}
+
+// Nor does one take a place under the cap: with 31 admissible ones ahead and
+// an older one on a scriptsOnly profile, the newest is still admitted.
+func TestTheCapDoesNotCountAUserScheduleOnAScriptsOnlyProfile(t *testing.T) {
+	f, mk := capFixture(t)
+	var p agentv1alpha1.AgentProfile
+	if err := f.c.Get(context.Background(), types.NamespacedName{Namespace: f.key.Namespace, Name: "fleet-audit"}, &p); err != nil {
+		t.Fatal(err)
+	}
+	so := p.DeepCopy()
+	so.ObjectMeta = metav1.ObjectMeta{Name: "helpers", Namespace: p.Namespace}
+	so.Spec.ScriptsOnly = true
+	if err := f.c.Create(context.Background(), so); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 31 {
+		mk(fmt.Sprintf("u%02d", i), "kubeagents-system", scheduleCreated.Add(time.Duration(i)*time.Minute), nil)
+	}
+	mk("on-helpers", "kubeagents-system", scheduleCreated.Add(-time.Hour), func(s *agentv1alpha1.AgentSchedule) { s.Spec.ProfileRef.Name = "helpers" })
+	f.at(t, hourAt(1, 45))
+	if c := acceptedOf(t, f); c == nil || c.Reason != agentScheduleReasonUserDeferred {
+		t.Fatalf("Accepted = %+v, want admitted: the schedule on a scriptsOnly profile took a place", c)
 	}
 }

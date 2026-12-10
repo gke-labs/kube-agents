@@ -137,16 +137,16 @@ if [ "$COPY_TOOL" = "docker" ] && [ "$DRY_RUN" -ne 1 ]; then
 fi
 
 # Drop the tag from a reference that carries both a tag and a digest, leaving
-# "repo@sha256:...". Seven inventory entries pin that way — both Hindsight
-# images, busybox, the A2A bus's NATS server, the NATS config reloader, the
-# NATS metrics exporter, and the Hermes base (through tags.env) — and skopeo's
-# docker:// transport refuses the combined form outright ("Docker references
-# with both a tag and digest are currently not supported"), so a skopeo host
-# would fail exactly those copies and mirror everything else. The digest half
-# is the one to keep: it names the same manifest the tag resolved to, whereas
-# dropping the digest would copy whatever the tag points at today and silently
-# unpin the image. crane accepts the combined form, so only the skopeo path
-# needs this.
+# "repo@sha256:...". Eleven inventory entries pin that way — both Hindsight
+# images, debian, the A2A bus's NATS server and its three upgrade hops, nats-box, the NATS config
+# reloader, the NATS metrics exporter, and the Hermes base (through tags.env) —
+# and skopeo's docker:// transport refuses the combined form outright ("Docker
+# references with both a tag and digest are currently not supported"), so a
+# skopeo host would fail exactly those copies and mirror everything else. The
+# digest half is the one to keep: it names the same manifest the tag resolved
+# to, whereas dropping the digest would copy whatever the tag points at today
+# and silently unpin the image. crane accepts the combined form, so only the
+# skopeo path needs this.
 digest_only_ref() {
   local ref=$1
   case "$ref" in

@@ -140,6 +140,11 @@ func kubeProxySelector(agent *agentv1alpha1.PlatformAgent) map[string]string {
 // wrapper treats a failed write as refused only under a read-only mode.
 const kubeProxyMode = "read-only-dry-run"
 
+// kubeProxyPlatformNamespaceEnv names the platform namespace on kube-proxy: the
+// variable the broker reads it from (credential_proxy.py's
+// PLATFORM_NAMESPACE_ENV) and kube-proxy/taskgate's PlatformNamespaceEnv.
+const kubeProxyPlatformNamespaceEnv = "KUBE_DEFAULT_NAMESPACE"
+
 func kubeProxyURL(agent *agentv1alpha1.PlatformAgent) string {
 	return fmt.Sprintf("https://%s.%s.svc.cluster.local:%d",
 		kubeProxyName(agent), agent.Namespace, kubeProxyPort)
@@ -290,6 +295,11 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		{Name: "CREDENTIAL_PROXY_KUBE_API_SERVER", Value: inClusterAPIServer},
 		{Name: "CREDENTIAL_PROXY_KUBE_CA_FILE", Value: kubeAPIAccessMountPath + "/ca.crt"},
 		{Name: "CREDENTIAL_PROXY_KUBE_TOKEN_FILE", Value: kubeAPIAccessMountPath + "/token"},
+		// The platform namespace: the agent's namespace, under the name the broker
+		// reads it by. The task credential gate's log read rule reads it
+		// (kube-proxy/taskgate, PlatformNamespaceEnv), so it renders with or
+		// without the gate's own variables.
+		{Name: kubeProxyPlatformNamespaceEnv, Value: agent.Namespace},
 	}
 	if a2aSessionClusterViewEnabled(agent) {
 		envVars = append(envVars,
@@ -332,11 +342,13 @@ func buildKubeProxyDeploymentWithGateEnv(agent *agentv1alpha1.PlatformAgent, otl
 		{Name: kubeAPITokenVolumeName, MountPath: kubeAPIAccessMountPath, ReadOnly: true},
 		scopeConfigMount(brokerScopeDir),
 		holdMount(),
+		profileIdentitiesMount(),
 	}
 
 	volumes := []corev1.Volume{
 		scopeConfigVolume(agent),
 		holdVolume(agent),
+		profileIdentitiesVolume(agent, kubeProxySecretDefaultMode),
 		{
 			Name: kubeProxyTLSVolumeName,
 			VolumeSource: corev1.VolumeSource{
@@ -814,6 +826,9 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 			return none, fmt.Errorf("failed to apply kube-proxy %T %s/%s: %w", obj, obj.GetNamespace(), obj.GetName(), err)
 		}
 	}
-	r.reconcileKubeProxyProfileObjects(ctx, agent, state)
+	state.objects = r.reconcileKubeProxyProfileObjects(ctx, agent, state)
+	// Read back only where the answer is used: with a gate, behind the
+	// fence, with the profile namespace's objects applied.
+	state.rolledOut = state.gate.enabled() && state.fenced && state.objects && r.kubeProxyGateRolledOut(ctx, agent)
 	return state, nil
 }

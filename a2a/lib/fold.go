@@ -78,6 +78,13 @@ type Task struct {
 	// detail]`), and a reader classifying a failed terminal needs it from
 	// the fold as much as from the live event.
 	FinalMessage *Message
+	// AskMessage is the question of the latest status-update, when that
+	// update left the task input-required and carried a message: the ask a
+	// paused task is waiting on. Nil once a later update moves the task on.
+	// input-required is not final, so FinalMessage never holds it, and a
+	// reader after the pause (the gateway's probe of a delegated child)
+	// would otherwise have the state without the question.
+	AskMessage *Message
 	// SubmittedMissing reports that the first event folded was not a
 	// `submitted` status-update — assertion 9's observation, the sibling of
 	// PostFinalDropped for assertion 10.
@@ -86,7 +93,7 @@ type Task struct {
 	// not add it to protocolViolations. PostFinalDropped counts a publisher
 	// breaking the protocol, with one expected case: a dispatcher terminal
 	// written twice (a restart between its publish and its settle, or a lost
-	// ack on the six-token form, #6883). The common cause of this one is TASKS' own
+	// ack, #6883). The common cause of this one is TASKS' own
 	// per-subject limit doing exactly what it was configured to do, and a
 	// counter that rises when our own retention policy works is a counter
 	// nobody can alert on.
@@ -160,6 +167,10 @@ func FoldTask(taskID string, events []*Envelope) (*Task, error) {
 			task.StatusHistory = append(task.StatusHistory, s.Status.State)
 			if s.Final {
 				task.FinalMessage = s.Status.Message
+			}
+			task.AskMessage = nil
+			if s.Status.State == StateInputRequired {
+				task.AskMessage = s.Status.Message
 			}
 		case KindArtifactUpdate:
 			var a ArtifactUpdate
@@ -289,6 +300,21 @@ type replayTerminal struct {
 	storedAt time.Time
 }
 
+// onlyDispatcherHoldNotices is whether events, all of a task's with the
+// subject each arrived on in meta, are the dispatcher's hold notice and
+// nothing else.
+func onlyDispatcherHoldNotices(events []*Envelope, meta []replayTerminal) bool {
+	if len(events) == 0 || len(meta) != len(events) {
+		return false
+	}
+	for i, env := range events {
+		if !IsDispatcherHoldNoticeEnvelope(meta[i].subject, env) {
+			return false
+		}
+	}
+	return true
+}
+
 // tasksGet's third result is replay's found: true from the moment the
 // ordered consumer was created, which is also when a later error leaves a
 // consumer live for the inactive threshold.
@@ -304,7 +330,11 @@ func (c *Client) tasksGet(ctx context.Context, addressee, taskID string) (*Task,
 	if found {
 		var dropped bool
 		events, eventMeta, dropped = c.screenSupervisorEvents(taskID, events, eventMeta)
-		empty = dropped && len(events) == 0
+		// The dispatcher's hold notice says the task is queued, not
+		// started (#4362), so a task with nothing else is read as one with
+		// no events, as it was before the notice existed: the
+		// never-started heal and every TaskNotFound reader see it alike.
+		empty = (dropped && len(events) == 0) || onlyDispatcherHoldNotices(events, eventMeta)
 	}
 	if empty {
 		// No events in the retention window: the A2A answer is

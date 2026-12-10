@@ -70,6 +70,14 @@ func coreAgentWithheld(key string) bool {
 // gatewayProxyStarter is workeradapter.StartGatewayProxy; tests replace it.
 type gatewayProxyStarter func(gateway string, log *slog.Logger) (*workeradapter.GatewayProxy, error)
 
+// The pod's model gateway: the operator sets modelBaseURLEnv on worker pods
+// (the variable keeps its historical name), and defaultModelBaseURL is the
+// install's inference gateway when it is unset.
+const (
+	modelBaseURLEnv     = "ANTHROPIC_BASE_URL"
+	defaultModelBaseURL = "http://inference-gateway"
+)
+
 // startHarnessGateway starts the loopback proxy a core-agent worker's model
 // calls go through and returns env with the harness pointed at it, plus the
 // proxy to close at worker exit. Any other harness gets env back unchanged
@@ -79,7 +87,7 @@ type gatewayProxyStarter func(gateway string, log *slog.Logger) (*workeradapter.
 // process per turn on this same env, and every one uses this proxy.
 //
 // The proxy forwards to the pod's ANTHROPIC_BASE_URL, else the install's
-// inference-gateway: the same gateway, by the same rule, as Claude Code's.
+// inference-gateway.
 func startHarnessGateway(harness persona.Harness, env []string, getenv func(string) string, start gatewayProxyStarter, log *slog.Logger) ([]string, io.Closer, error) {
 	if harness != persona.CoreAgent {
 		return env, nil, nil

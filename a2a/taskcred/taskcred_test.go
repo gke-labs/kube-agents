@@ -777,3 +777,151 @@ func TestTheUnattendedWriteTriggerRuleStandsWithoutTheTriggerShapeCheck(t *testi
 		}
 	}
 }
+
+// TestIsCluster: a target names a cluster only with a location and a cluster
+// beside its project; one that names a project alone (#6667) names none.
+func TestIsCluster(t *testing.T) {
+	for _, c := range []struct {
+		target Target
+		want   bool
+	}{
+		{Target{Project: "proj", Location: "us-central1", Cluster: "alpha"}, true},
+		{Target{Project: "proj"}, false},
+		{Target{Project: "proj", Location: "us-central1"}, false},
+		{Target{Project: "proj", Cluster: "alpha"}, false},
+	} {
+		if got := c.target.IsCluster(); got != c.want {
+			t.Errorf("%+v.IsCluster() = %v, want %v", c.target, got, c.want)
+		}
+	}
+}
+
+// TestIsProject: a project target names a project and neither a location nor
+// a cluster (#6667); a cluster target is never one, nor is a partial target.
+func TestIsProject(t *testing.T) {
+	for _, c := range []struct {
+		target Target
+		want   bool
+	}{
+		{Target{Project: "proj"}, true},
+		{Target{Project: "proj", Location: "us-central1", Cluster: "alpha"}, false},
+		{Target{Project: "proj", Location: "us-central1"}, false},
+		{Target{Project: "proj", Cluster: "alpha"}, false},
+		{Target{}, false},
+	} {
+		if got := c.target.IsProject(); got != c.want {
+			t.Errorf("%+v.IsProject() = %v, want %v", c.target, got, c.want)
+		}
+	}
+}
+
+// Mint refuses a project target in the release whose verifiers first read
+// one (#6667, row 19), while validate, which Verify shares, admits it and
+// holds its rules: no partial target, no permit beside it. A project target
+// encodes as {"project": ...} alone, the spelling Verify requires.
+func TestMintRefusesAProjectTargetThatValidateAdmits(t *testing.T) {
+	kp, err := NewSigningKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := Claims{Task: "task-1", Profile: "auditor", Tier: "read", Pod: "auditor-read-x7k2p",
+		PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: AudienceCredentialProxy, Expires: time.Now().Add(10 * time.Minute)}
+
+	c := base
+	c.Target = &Target{Project: "proj-a"}
+	if err := c.validate(); err != nil {
+		t.Fatalf("validate refuses a project target: %v", err)
+	}
+	if _, err := Mint(kp, c); err == nil || !strings.Contains(err.Error(), "not minted yet") {
+		t.Fatalf("Mint of a project target = %v; want the not-minted-yet refusal", err)
+	}
+	encoded, err := json.Marshal(c.Target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encoded) != `{"project":"proj-a"}` {
+		t.Errorf("a project target encodes as %s, want {\"project\":\"proj-a\"}", encoded)
+	}
+	cluster := base
+	cluster.Target = &Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"}
+	if _, err := Mint(kp, cluster); err != nil {
+		t.Fatalf("Mint of a cluster target: %v", err)
+	}
+
+	for name, edit := range map[string]func(*Claims){
+		"a permit":                  func(c *Claims) { c.Permits = []Permit{PermitVCSProposalCreate} },
+		"a location and no cluster": func(c *Claims) { c.Target.Location = "us-central1" },
+		"a cluster and no location": func(c *Claims) { c.Target.Cluster = "cluster-a" },
+		"no project":                func(c *Claims) { c.Target.Project = "" },
+		"the nats audience":         func(c *Claims) { c.Audience = AudienceNATS },
+	} {
+		c := base
+		c.Target = &Target{Project: "proj-a"}
+		edit(&c)
+		if err := c.validate(); err == nil {
+			t.Errorf("%s beside a project target: validate admits it; want a refusal", name)
+		}
+	}
+}
+
+// checkTargetKeys holds the raw target claim to its two key sets on its own,
+// whatever validate would also refuse after it.
+func TestCheckTargetKeys(t *testing.T) {
+	for name, c := range map[string]struct {
+		target any
+		ok     bool
+	}{
+		"a cluster target":              {map[string]any{"project": "p", "location": "l", "cluster": "c"}, true},
+		"a project target":              {map[string]any{"project": "p"}, true},
+		"no target object":              {nil, true},
+		"no project":                    {map[string]any{"location": "l", "cluster": "c"}, false},
+		"a location and no cluster":     {map[string]any{"project": "p", "location": "l"}, false},
+		"a cluster and no location":     {map[string]any{"project": "p", "cluster": "c"}, false},
+		"an empty location and cluster": {map[string]any{"project": "p", "location": "", "cluster": ""}, false},
+		"a null cluster":                {map[string]any{"project": "p", "location": "l", "cluster": nil}, false},
+	} {
+		nats := map[string]interface{}{}
+		if c.target != nil {
+			nats["target"] = c.target
+		}
+		if err := checkTargetKeys(nats); (err == nil) != c.ok {
+			t.Errorf("%s: checkTargetKeys = %v, want ok=%v", name, err, c.ok)
+		}
+	}
+}
+
+// The Go verifier's half of the state "The proxy or the broker is below A,
+// and a bound credential exists" of docs/designs/profile-namespace-bound.md
+// (#3009): Verify refuses a target with the key namespace, and each near
+// shape, for the key: the decode knows no such field, in any case and with
+// any value, and the strict walk refuses the key twice. Each variant below is
+// validly signed by a trusted key, and the base payload, which differs by
+// that key (the second variant by its location and cluster too), verifies.
+func TestATargetWithANamespaceKeyIsRefusedForTheKey(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	const clusterTarget = `"target":{"project":"proj-a","location":"us-central1","cluster":"cluster-a"}`
+	base := fmt.Sprintf(`{"jti":"J","iat":%d,"iss":%q,"sub":"nonce","aud":"credential-proxy","exp":%d,`+
+		`"nats":{"type":"kube-agents-task","version":2,"task":"task-1","profile":"auditor","tier":"read","pod":"auditor-read-x7k2p","pod_uid":"uid-1",`+
+		clusterTarget+`}}`, now.Unix(), pub, now.Add(10*time.Minute).Unix())
+	if _, err := Verify(signRaw(t, kp, jwt.AlgorithmNkey, base), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew); err != nil {
+		t.Fatalf("the base payload was refused, so the variants prove nothing: %v", err)
+	}
+	for name, c := range map[string]struct{ target, want string }{
+		"a namespace target": {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-a"}`, "unknown field"},
+		"a namespace target with no location and no cluster":   {`{"project":"proj-a","namespace":"team-a"}`, "unknown field"},
+		"a namespace target with an empty namespace":           {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":""}`, "unknown field"},
+		"a namespace target with a null namespace":             {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":null}`, "unknown field"},
+		"a namespace target with a case-variant namespace key": {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","Namespace":"team-a"}`, "unknown field"},
+		"a namespace target with a duplicate namespace key":    {`{"project":"proj-a","location":"us-central1","cluster":"cluster-a","namespace":"team-b","namespace":"team-a"}`, "appears twice"},
+	} {
+		payload := strings.Replace(base, clusterTarget, `"target":`+c.target, 1)
+		if payload == base {
+			t.Fatalf("%s: the edit did not apply", name)
+		}
+		_, err := Verify(signRaw(t, kp, jwt.AlgorithmNkey, payload), []string{pub}, AudienceCredentialProxy, now, testLifetime, testSkew)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: Verify = %v, want a refusal that names %q", name, err, c.want)
+		}
+	}
+}

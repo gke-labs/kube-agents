@@ -122,11 +122,11 @@ The Platform Agent runs these audits on a schedule and posts each report to chat
 | Area | Skills |
 | ---- | ------ |
 | Cluster lifecycle | `cluster-agent-lifecycle`, `gke-cluster-creation`, `gke-multitenancy`, `manage-cluster` |
-| Workloads | `gke-app-onboarding`, `gke-batch-hpc`, `gke-workload-scaling`, `gke-workload-security`, `gke-workload-troubleshooting`, `workload-rebalancing` |
+| Workloads | `gke-app-onboarding`, `gke-batch-hpc`, `gke-kueue-troubleshooting`, `gke-workload-scaling`, `gke-workload-security`, `gke-workload-troubleshooting`, `workload-rebalancing` |
 | Cost and capacity | `capacity-obtainability`, `gce-compute-fleet-audit`, `gke-cluster-autoscaler`, `gke-compute-classes`, `gke-cost-analysis`, `gke-cost-optimization`, `gke-productionize` |
 | Security and compliance | `gke-backup-dr`, `gke-platform-security`, `gke-workload-identity` |
 | Networking and storage | `gcp-networking-fabric-audit`, `gke-networking`, `gke-service-networking`, `gke-storage` |
-| AI and inference | `gke-ai-troubleshooting-handle-disruption-gpu-tpu`, `gke-ai-troubleshooting-jobset-interruption`, `gke-ai-troubleshooting-tpu-vbar-oom`, `gke-golden-path`, `gke-inference`, `gke-tpu-dynamic-slices-monitoring`, `gke-tpu-metrics-monitoring` |
+| AI and inference | `gke-ai-troubleshooting-handle-disruption-gpu-tpu`, `gke-ai-troubleshooting-jobset-interruption`, `gke-ai-troubleshooting-tpu-dynamic-slices-monitoring`, `gke-ai-troubleshooting-tpu-metrics-monitoring`, `gke-ai-troubleshooting-tpu-vbar-oom`, `gke-golden-path`, `gke-inference` |
 | Observability | `gke-alert-configuration`, `gke-basics`, `gke-observability`, `kube-agents-observability` |
 | Reliability | `fleet-upgrade-verification`, `gke-reliability`, `gke-upgrades`, `topology-drift`, `upgrade-readiness-brief` |
 | Manifests and remediation | `gcp-config-connector`, `gcp-terraform`, `gitops-helm-chart`, `gke-manifest-generation`, `submit-suggestion` |
@@ -199,7 +199,7 @@ Walkthrough: [Architecture](https://gke-labs.github.io/kube-agents/overview/arch
 
 Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the CLA and where the contributor workflow is documented. Repository conventions for AI coding agents are in [AGENTS.md](AGENTS.md).
 
-Bug reports and feature requests go in [issues](https://github.com/gke-labs/kube-agents/issues). If your GitHub account cannot open one here, use the [feedback form](https://gke-labs.github.io/kube-agents/feedback), which files it for you.
+Bug reports and feature requests go in [issues](https://github.com/gke-labs/kube-agents/issues). If your GitHub account cannot open one here, use the [feedback form](https://gke-labs.github.io/kube-agents/feedback), which files it for you. Report a vulnerability in private, as [SECURITY.md](SECURITY.md) describes.
 
 ## Disclaimer
 

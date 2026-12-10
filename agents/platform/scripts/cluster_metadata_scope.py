@@ -15,13 +15,25 @@ include_holds).
     any excluded cluster has that name in that project.
   - `logging read [FILTER]` gets a clause ANDed onto its filter that drops every
     excluded cluster's entries (scope_exclude.Exclusions.
-    log_exclusion_clause, one regex term on the cluster name, since Cloud
+    log_exclusion_clause, one regex term on the cluster name and two on its
+    nodes' names (below), since Cloud
     Logging refuses a filter with too many AND/OR terms), so the result can't
-    include them whatever the filter says. The filter isn't parsed for cluster names, which would be a
+    include them whatever the filter says. A node's own entries (resource type
+    gce_instance) carry no cluster name, so the clause also drops a serial
+    console entry by the node's instance name label, and an audit entry by the
+    node's name in its resource name (scope_exclude._log_clause). An entry
+    that names the node by instance id alone stays in. The filter isn't parsed for cluster names, which would be a
     denylist on free text. A filter the clause can't be appended to safely
     (an open string, a single quote, a `--` comment or unbalanced parentheses,
     any of which could swallow the clause) is refused while anything is
     excluded.
+
+  - `compute instances get-serial-port-output NAME` is refused when NAME, or
+    the last segment of an instance URL or resource name, is named as an
+    excluded cluster's node: the port's text is the node's serial console log.
+    A NAME the broker can't read as an instance name (a numeric instance id
+    among them) is refused while anything is excluded, and every serial port
+    read while the scope file can't be read.
 
   - `container clusters list` and `container operations list`, for the callers
     credential_proxy.LISTING_FILTERED_ROLES names (sessions and profile tasks),
@@ -50,6 +62,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 import command_policy
 import scope_exclude
@@ -71,6 +84,9 @@ CLUSTERS_DESCRIBE = ("container", "clusters", "describe")
 NODE_POOL_COMMANDS = frozenset({("container", "node-pools", "list"), ("container", "node-pools", "describe")})
 _NODE_POOL_WORDS = 3
 LOGGING_READ = ("logging", "read")
+# A read of an instance's serial port: an excluded cluster's node is refused,
+# since its console is the same text as its serial console log entries.
+SERIAL_PORT_READ = ("compute", "instances", "get-serial-port-output")
 CLUSTERS_LIST = ("container", "clusters", "list")
 OPERATIONS_LIST = ("container", "operations", "list")
 FILTER_FLAG = "--filter"
@@ -96,7 +112,12 @@ _RESOURCE_PARTS = 6
 GCLOUD = "gcloud"
 # The words that mark an argv this module would act on, for an argv whose flags
 # can't be walked (_names_target_command).
-_TARGET_WORD_SETS = (frozenset({"clusters", "describe"}), frozenset({"node-pools"}), frozenset({"logging", "read"}))
+_TARGET_WORD_SETS = (
+    frozenset({"clusters", "describe"}),
+    frozenset({"node-pools"}),
+    frozenset({"logging", "read"}),
+    frozenset({"get-serial-port-output"}),
+)
 
 # The Logging query language's string quote, escape and grouping characters.
 _QUOTE = '"'
@@ -120,6 +141,14 @@ UNREADABLE_LISTING_FILTER = (
 UNREADABLE_COMMAND = (
     "this install excludes clusters, and the broker can't read this command's flags"
     " to tell which cluster it names"
+)
+UNREADABLE_INSTANCE = (
+    "this install excludes clusters, and the broker can't read this serial port read's instance as an"
+    " instance name (an id, or a spelling it doesn't know) to tell whether it is an excluded cluster's node;"
+    " name the instance"
+)
+EXCLUDED_NODE_SERIAL_PORT = (
+    "instance {name} is named as a node of a cluster this install excludes, so its serial port is not read"
 )
 
 # Cloud Logging's resource type for a container's log entries, and its label
@@ -350,8 +379,9 @@ def namespace_log_clause(namespaces: frozenset[str]) -> str:
     the entries of a namespace with one of these names are dropped on each
     cluster of the project: more than the rule, never less. The caller holds
     each name to the DNS label grammar, so it needs no escaping in the regex
-    or the quotes."""
-    names = scope_exclude.LOG_REGEX_OR.join(sorted(namespaces))
+    or the quotes. Each name is written by scope_exclude.spelled, so the clause
+    never holds the word that takes gcloud's `--freshness` bound off."""
+    names = scope_exclude.LOG_REGEX_OR.join(sorted(scope_exclude.spelled(name) for name in namespaces))
     match = (
         f"{LOG_NAMESPACE_LABEL}{scope_exclude.LOG_REGEX_MATCH}"
         f"{_QUOTE}{scope_exclude.LOG_REGEX_OPEN}{names}{scope_exclude.LOG_REGEX_CLOSE}{_QUOTE}"
@@ -415,7 +445,7 @@ def filter_without_namespace_logs(
 
 def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -> None:
     """Raise scope_exclude.ExcludedCluster when a describe or node-pool read names
-    an excluded cluster, names it in a spelling the broker can't read while any
+    an excluded cluster, a serial port read names one's node, names it in a spelling the broker can't read while any
     is excluded, or leaves it to gcloud's default while any is.
 
     Called after task confinement and the policy gates, on the argv that will
@@ -432,6 +462,21 @@ def check_cluster_reads(argv: list[str], exclusions: scope_exclude.Exclusions) -
         return
     flags, surface, words = walked
     if _is_help(argv):
+        return
+    if words[:len(SERIAL_PORT_READ)] == SERIAL_PORT_READ:
+        instances = words[len(SERIAL_PORT_READ):]
+        pattern = exclusions.node_name_pattern()
+        if not instances or pattern is None:
+            return
+        # gcloud also takes the instance's URL or relative resource name; its
+        # last segment is the name.
+        name = instances[0].rstrip(_RESOURCE_SEPARATOR).rsplit(_RESOURCE_SEPARATOR, 1)[-1]
+        if not scope_exclude.INSTANCE_NAME.fullmatch(name):
+            raise scope_exclude.ExcludedCluster(scope_exclude.RULE_EXCLUDED_CLUSTER, UNREADABLE_INSTANCE)
+        if re.match(pattern, name):
+            raise scope_exclude.ExcludedCluster(
+                scope_exclude.RULE_EXCLUDED_CLUSTER, EXCLUDED_NODE_SERIAL_PORT.format(name=name)
+            )
         return
     if words[:len(CLUSTERS_DESCRIBE)] == CLUSTERS_DESCRIBE:
         names = words[len(CLUSTERS_DESCRIBE):]

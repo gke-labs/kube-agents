@@ -237,12 +237,17 @@ func TestAnUnarmedGatewayRendersAsBefore(t *testing.T) {
 			if scopePublisherRendered(tc.agent) {
 				want = append(want, a2aResolvedScopeConfigMapEnvVar)
 			}
+			// The schedule check's switch, after it, with the reconciler on.
+			if AgentSchedulesEnabled() {
+				want = append(want, a2aScheduleCheckEnvVar)
+			}
 			// The report reader's pair, on every install (a2a_report_reader.go).
 			want = append(want, a2aReportStoreURLEnvVar, a2aReportStoreTokenFileEnvVar)
 			// The tiers file (#3659), appended after the gateway is built.
 			want = append(want, a2aTiersFileEnvVar)
-			// The session-signing seed's path, appended after the tiers file.
-			want = append(want, a2aSessionSigningSeedFileEnvVar)
+			// The session-signing seed's path, appended after the tiers file,
+			// and the credential lifetime ceiling beside it.
+			want = append(want, a2aSessionSigningSeedFileEnvVar, credentialProxyTaskCredentialMaxLifetimeEnvVar)
 			if strings.Join(names, ",") != strings.Join(want, ",") {
 				t.Errorf("unarmed env order %v, want %v", names, want)
 			}

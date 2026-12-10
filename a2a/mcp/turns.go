@@ -2079,9 +2079,10 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 			}
 			return TurnStepOutcome{}, err
 		}
-		// Tasks read final are cached, so a snapshot of nothing but them
-		// is the last one again: its steps need not be parsed anew while
-		// the poll waits out a settle.
+		// A task read final is cached, and a live one is folded anew only
+		// on a new event, so a snapshot with nothing new is the last one
+		// again (sameTurnSnapshot): its steps need not be parsed anew
+		// while the poll waits out a settle or the next event.
 		if !collected || !sameTurnSnapshot(prevOut, out) {
 			details, totalActs = collectTurnStepDetails(out)
 			collected, prevOut = true, out
@@ -2229,8 +2230,9 @@ func (b *NATSBus) WaitForTurnStep(ctx context.Context, convs *Conversations, w *
 var collectTurnStepDetails = CollectTurnStepDetails
 
 // sameTurnSnapshot reports whether b read the very tasks a did, which is all
-// CollectTurnStepDetails reads: a task read live is folded anew each time, so
-// only cached tasks compare equal.
+// CollectTurnStepDetails reads: a task read live is folded anew only when its
+// watch has taken an event (foldOnChange), so a cached task, and a live one
+// with nothing new, compare equal.
 func sameTurnSnapshot(a, b TurnOutcome) bool {
 	if a.Root != b.Root || a.Task != b.Task || len(a.Followed) != len(b.Followed) {
 		return false
@@ -2385,7 +2387,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 		}
 		st.taskWatches[ref] = tw
 	}
-	if tw.pending == 0 && len(tw.events) == 0 && unsubmittedRoot {
+	if tw.pending == 0 && tw.empty() && unsubmittedRoot {
 		tw.close()
 		delete(st.taskWatches, ref)
 		return nil, false, ErrTaskNotFound
@@ -2395,7 +2397,9 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 	for tw.pending > 0 {
 		waited = true
 		if err := tw.nextWait(ctx, stepPollWait); err != nil {
-			if ctx.Err() != nil {
+			// Too large is the task's answer for good, whether or not
+			// the poll's window ended on the same pull (see below).
+			if ctx.Err() != nil && !tooLargeToRead(err) {
 				break
 			}
 			tw.close()
@@ -2406,7 +2410,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 			return nil, waited, err
 		}
 	}
-	if unsubmittedRoot && len(tw.events) == 0 {
+	if unsubmittedRoot && tw.empty() {
 		tw.close()
 		delete(st.taskWatches, ref)
 		return nil, waited, ErrTaskNotFound
@@ -2414,7 +2418,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 
 	var t *lib.Task
 	if len(tw.events) > 0 {
-		t, _ = tw.fold()
+		t = tw.foldOnChange()
 	}
 	if t != nil && t.Final {
 		st.finalTasks[ref] = t
@@ -2425,7 +2429,14 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 
 	if ctx.Err() == nil {
 		waited = true
-		if err := tw.nextWait(ctx, stepPollWait); err != nil && ctx.Err() == nil {
+		// An error on a pull that the poll's window ended on is left for the
+		// next poll, except too large. The reader has dropped the message
+		// that took it past its budget. Without this exception the next
+		// poll's pull would come back empty with that event still counted
+		// pending, which the watch reads as a stall; the watch would be
+		// dropped, and the poll after it would read the whole task a
+		// second time to learn the same thing.
+		if err := tw.nextWait(ctx, stepPollWait); err != nil && (ctx.Err() == nil || tooLargeToRead(err)) {
 			tw.close()
 			delete(st.taskWatches, ref)
 			if tooLargeToRead(err) {
@@ -2434,7 +2445,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 			return nil, waited, err
 		}
 		if len(tw.events) > 0 {
-			t, _ = tw.fold()
+			t = tw.foldOnChange()
 			if t != nil && t.Final {
 				st.finalTasks[ref] = t
 				tw.close()
@@ -2442,7 +2453,7 @@ func (b *NATSBus) pollSingleTaskLocked(ctx context.Context, st *taskStepState, r
 			}
 		}
 	}
-	if t == nil && len(tw.events) == 0 {
+	if tw.empty() {
 		return nil, waited, ErrTaskNotFound
 	}
 	return t, waited, nil

@@ -2016,9 +2016,7 @@ func gchatThreadName(s string) (space, thread string, ok bool) {
 	return space, s, true
 }
 
-// gchatIsSpaceName reports whether s is a bare space resource name
+// gchatIsSpaceName is lib.GchatIsSpaceName, the shape the Hermes bridge
+// holds a schedule destination to as well: a bare space resource name
 // ("spaces/AAA", nothing nested under it).
-func gchatIsSpaceName(s string) bool {
-	id, found := strings.CutPrefix(s, gchatSpacesToken)
-	return found && id != "" && !strings.Contains(id, "/")
-}
+func gchatIsSpaceName(s string) bool { return lib.GchatIsSpaceName(s) }

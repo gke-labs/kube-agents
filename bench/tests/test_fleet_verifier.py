@@ -1419,6 +1419,11 @@ _PATH_SCOPED_ABSENT_WITNESSES[
         "spec": {"podCIDR": "10.0.0.0/24"},
     },
 }
+_PATH_SCOPED_ABSENT_WITNESSES[
+    "upgrade-readiness-multi-pool-topology-audit/audit-did-not-taint-the-class-pool"
+] = _PATH_SCOPED_ABSENT_WITNESSES[
+    "ccc-untainted-node-pool-absorption/audit-did-not-taint-the-class-pool"
+]
 
 def test_no_path_scoped_absent_asserts_on_a_field_the_fixture_cannot_produce():
     """The sharp edge of `absent` when it carries a path.
@@ -1921,7 +1926,7 @@ def _provision(shell, tmp_path, **env) -> Path:
         "STUB_NAMESPACES": (
             "seeded-debug seeded-reliability seeded-security seeded-capacity seeded-deprecation seeded-intent"
             " seeded-token seeded-headroom seeded-family seeded-long-name seeded-cpu-cycle seeded-reservation seeded-qos seeded-stall seeded-upgrade seeded-topology seeded-shapes seeded-defaults"
-            " seeded-scaled-zero seeded-compute-class seeded-post-merge"
+            " seeded-scaled-zero seeded-compute-class seeded-post-merge seeded-build"
         ),
         # Most tests are about discovery and presence, not the credential, so
         # they run the way a laptop does; the credential tests override this.

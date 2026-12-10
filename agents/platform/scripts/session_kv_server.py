@@ -45,6 +45,7 @@ import findings_nudge_card
 import findings_queue
 import gitops_workspace
 import kanban_board_health
+import kanban_session_cards
 import slack_audit_report
 import slack_blocks_post
 import slack_presenter
@@ -124,6 +125,7 @@ SESSION_EVAL_RUN_KEY = "eval_run"
 SESSION_EVAL_RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[0-9]{1,6}")
 # The board's origin stamp (`_stamp_board_task_origin`, the drift backlog's
 # writer), a side table in the kanban database that the first stamp wins.
+KANBAN_TASK_ORIGINS_TABLE = "kanban_task_origins"
 KANBAN_TASK_ORIGINS_SCHEMA = """
     CREATE TABLE IF NOT EXISTS kanban_task_origins (
         task_id TEXT PRIMARY KEY,
@@ -564,9 +566,9 @@ CONVERSATION_HASHED_PREFIX = "h-"
 CONVERSATION_HASHED_HEX_CHARS = 32
 # The conversation key's prefix for each platform the A2A gateway can hold, as
 # the gateway spells its session-record keys (gchatConversationID,
-# slackConversationID, teamsConversationID); a key for another backend is
-# refused.
-CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "teams": "teams:", "console": "console:"}
+# slackConversationID, teamsConversationID, and the eval inject door's
+# injectConversationKey); a key for another backend is refused.
+CONVERSATION_KEY_PREFIXES = {"google_chat": "gchat:", "slack": "slack:", "teams": "teams:", "console": "console:", "inject": "inject:"}
 # The metadata key the route is kept under. Its own key, not the row's
 # platform/chat_id/thread_id: those are a chat thread's address, which other
 # readers (send_notification, the delegation headers) use as one, and a
@@ -602,6 +604,9 @@ CONVERSATION_ROUTE_TASK_KEY = "task_id"
 # kanban_chat_notify.CONSOLE_THREAD_TASK_SEP spell it too). The card stop
 # matches such a thread to its conversation by the key before it.
 CONSOLE_CONVERSATION_PREFIX = "console:"
+# An eval install's inject conversations (the inject notify route), whose card
+# threads carry the turn's task after the key as a console card's do.
+INJECT_CONVERSATION_PREFIX = "inject:"
 CONSOLE_THREAD_TASK_SEP = "#"
 CONVERSATION_TASK_ID_TOKEN = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 
@@ -1783,10 +1788,21 @@ def init_db() -> None:
                     thread_id TEXT NOT NULL,
                     report    TEXT NOT NULL,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    source    TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (chat_id, thread_id)
                 )
                 """
             )
+            # `source` names the writer whose `replace` may update a row
+            # (POST /v1/incidents); it arrived after the table shipped, so
+            # an existing database gains it here, every older row reading ''
+            # (the writers that never replace).
+            if "source" not in {row[1] for row in conn.execute("PRAGMA table_info(incidents)")}:
+                try:
+                    conn.execute("ALTER TABLE incidents ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+                except sqlite3.OperationalError as exc:
+                    if _SQLITE_DUPLICATE_COLUMN_SUBSTR not in str(exc).lower():
+                        raise
             # One row per `apply` in an incident's thread (INCIDENT_APPLY_CARD_WINDOW_S).
             # applied_at is epoch seconds, the unit kanban.db's tasks.created_at
             # is compared in; created_at is what cleanup_old_records ages.
@@ -3390,6 +3406,13 @@ ALERT_SENT_WITHOUT_THREAD = "\x00alert-sent-without-thread"
 # of a home channel and kept it for the digest it posts once one is set
 # (chat_notify.kept). Nothing posted now; the caller must not re-send.
 ALERT_KEPT_FOR_DIGEST = "\x00alert-kept-for-digest"
+# How long a chat send may run before it is killed, when its caller sets no
+# shorter deadline: the initial alert, and every _send_to_chat call that passes
+# no timeout. `hermes send` under gVisor spends over a minute on Python startup
+# alone and took minutes per alert on kube-agents-autopush (#2460), so this is
+# generous; what matters is that it is finite, so a hung send ends in a log line
+# instead of holding its thread forever.
+CHAT_SEND_TIMEOUT_SECONDS = 600
 
 
 def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") -> subprocess.CompletedProcess:
@@ -3411,7 +3434,8 @@ def _run_alert_send(active_platform: str, alert_msg: str, session_id: str = "") 
                 capture_output=True,
                 text=True,
                 stdin=subprocess.DEVNULL,
-                env=_run_env()
+                env=_run_env(),
+                timeout=chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS),
             )
         except subprocess.CalledProcessError as exc:
             if delay is None or not chat_notify.route_unavailable(exc.returncode):
@@ -3454,6 +3478,14 @@ def _post_initial_alert(active_platform: str, alert_msg: str, session_id: str = 
             logger.warning(f"Alert to '{active_platform}' was refused for want of a home channel and kept by the gateway for its digest")
             return ALERT_KEPT_FOR_DIGEST
         logger.error(f"Failed to post warning alert. Stdout: {exc.stdout}. Stderr: {exc.stderr}. Exc: {exc}")
+    except subprocess.TimeoutExpired as exc:
+        # Killed mid-send: the post may have landed before the hang, so like
+        # the gateway's no-answer above it counts as sent and is not re-sent.
+        logger.error(
+            f"Alert to '{active_platform}' did not finish in {exc.timeout:g}s and was killed; "
+            "treating it as sent, unconfirmed"
+        )
+        return ALERT_SENT_WITHOUT_THREAD
     except Exception as exc:
         logger.error(f"Failed to post warning alert or parse message_id response: {exc}")
     return None
@@ -5882,7 +5914,9 @@ def _send_to_chat(
             text=True,
             stdin=subprocess.DEVNULL,
             env=_run_env(),
-            timeout=timeout,
+            # Never unbounded. `timeout` alone sets the CLI's wait above, so a
+            # caller that gave none keeps `a2a notify`'s own default wait.
+            timeout=timeout if timeout is not None else chat_notify.subprocess_timeout(active_platform, CHAT_SEND_TIMEOUT_SECONDS),
         )
     except subprocess.CalledProcessError as exc:
         if chat_notify.outcome_unknown(exc.returncode):
@@ -5895,6 +5929,15 @@ def _send_to_chat(
             return None
         logger.error(f"Failed to post relayed report to {target}. Stderr: {exc.stderr}")
         return None
+    except subprocess.TimeoutExpired as exc:
+        # Killed mid-send: the post may have landed before the hang, so like
+        # the gateway's no-answer above (and _run_alert_send's kill) it counts
+        # as sent, unconfirmed. Logged without the argv, which holds the message.
+        logger.warning(
+            f"Relayed report to {target} did not finish in {exc.timeout:g}s and was killed; "
+            "treating it as sent, unconfirmed"
+        )
+        return thread_id if threaded else ALERT_SENT_WITHOUT_THREAD
     except Exception as exc:
         logger.error(f"Failed to post relayed report to {target}: {exc}")
         return None
@@ -9364,19 +9407,58 @@ def list_sessions(limit: int = 100) -> Dict[str, Any]:
     return {"sessions": sessions}
 
 
+# A writer's name on the incidents it stores (POST /v1/incidents `source`).
+_INCIDENT_SOURCE_RE = re.compile(r"[a-z0-9-]{1,32}")
+
+
 @app.post("/v1/incidents", dependencies=[Depends(verify_api_key)])
 def store_incident(body: Dict[str, Any]) -> Dict[str, str]:
+    """Stores a report against the thread it was posted in.
+
+    By default the FIRST report per thread is kept (the one carrying the
+    options): a later write for the same thread changes nothing. With
+    ``replace: true`` and a ``source`` the write replaces the thread's report,
+    and restarts its ``created_at`` so the cleanup TTL counts from the newest,
+    but only on a row the same source wrote: a row any other writer stored
+    (a relayed cron report, a triage card's, any row from before the column,
+    whose source is '') stays first-write-wins, and the answer says it was
+    kept. That is the A2A gateway's scheduled reports, which post into one
+    thread per schedule per UTC day and whose replies are answered with the
+    newest (a2a/hermes-bridge/report_incident.go, source ``a2a-schedule``).
+    Replace without a source is refused, so it can never reach the '' rows.
+    """
     chat_id, thread_id, report = body.get("chat_id"), body.get("thread_id"), body.get("report")
     if not (chat_id and thread_id and report):
         raise HTTPException(status_code=400, detail="chat_id, thread_id, report required")
+    replace = body.get("replace", False)
+    if not isinstance(replace, bool):
+        raise HTTPException(status_code=400, detail="replace must be a boolean")
+    source = body.get("source", "")
+    if not isinstance(source, str) or (source and not _INCIDENT_SOURCE_RE.fullmatch(source)):
+        raise HTTPException(status_code=400, detail="source must be 1-32 of a-z, 0-9 and -")
+    if replace and not source:
+        raise HTTPException(status_code=400, detail="replace needs a source")
     with closing(sqlite3.connect(SESSION_KV_DB_PATH, timeout=5.0)) as conn:
         with conn:
-            # keep the FIRST report per thread (the one carrying the options)
-            conn.execute(
-                "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report) VALUES (?, ?, ?)",
-                (chat_id, thread_id, report),
-            )
+            if replace:
+                cur = conn.execute(
+                    "INSERT INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(chat_id, thread_id) DO UPDATE SET report = excluded.report, "
+                    "created_at = CURRENT_TIMESTAMP WHERE incidents.source = excluded.source",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = cur.rowcount > 0
+            else:
+                # keep the FIRST report per thread (the one carrying the options)
+                conn.execute(
+                    "INSERT OR IGNORE INTO incidents (chat_id, thread_id, report, source) VALUES (?, ?, ?, ?)",
+                    (chat_id, thread_id, report, source),
+                )
+                stored = True
             cleanup_old_records(conn)
+    if not stored:
+        # Another writer's row: kept as it was.
+        return {"status": "kept"}
     return {"status": "stored"}
 
 
@@ -9698,8 +9780,11 @@ def list_intercepted_events(
 # The task columns every feed route returns. `updated_at` is the admin
 # console's definition: the most recent of the lifecycle timestamps the row has.
 # `summary` is the latest run's, which is where `kanban_complete(summary=...)`
-# lands; `result` is the task's full report. `{extra}` is where the detail
-# route adds `body`, which the listings leave out to keep a page of them small.
+# lands; `result` is the task's full report. `origin` is the board's stamp of
+# where the card's work came from (KANBAN_TASK_ORIGINS_TABLE), NULL for a card
+# with none. `{extra}` is where the detail route adds `body`, which the
+# listings leave out to keep a page of them small; `_task_feed_select` fills
+# `{origin}` and `{origin_join}`.
 _TASK_FEED_SELECT = """
     SELECT t.id, t.title, t.assignee, t.status, t.priority, t.session_id,{extra}
            t.created_at, t.started_at, t.completed_at,
@@ -9709,9 +9794,21 @@ _TASK_FEED_SELECT = """
            COALESCE(
                (SELECT r.error FROM task_runs r WHERE r.task_id = t.id ORDER BY r.id DESC LIMIT 1),
                t.last_failure_error
-           ) AS error
-    FROM tasks t
+           ) AS error,
+           {origin} AS origin
+    FROM tasks t{origin_join}
 """
+
+
+def _task_feed_select(conn: sqlite3.Connection, extra: str = "") -> str:
+    """`_TASK_FEED_SELECT` with the origin stamp joined, or a NULL origin on a board
+    that has no stamp table yet (it is created by the first stamp)."""
+    if _has_table(conn, KANBAN_TASK_ORIGINS_TABLE):
+        return _TASK_FEED_SELECT.format(
+            extra=extra, origin="o.origin",
+            origin_join=f" LEFT JOIN {KANBAN_TASK_ORIGINS_TABLE} o ON o.task_id = t.id",
+        )
+    return _TASK_FEED_SELECT.format(extra=extra, origin="NULL", origin_join="")
 
 
 def _read_kanban(read) -> Any:
@@ -9747,7 +9844,7 @@ def _scrub_row_fields(row: Dict[str, Any], fields: tuple[str, ...]) -> Dict[str,
 
 
 def _task_rows(conn: sqlite3.Connection, where: str, params: Sequence[Any], order: str, limit: int) -> Dict[str, Any]:
-    rows = [dict(row) for row in conn.execute(f"{_TASK_FEED_SELECT.format(extra='')} {where} ORDER BY {order} LIMIT ?", (*params, limit + 1))]
+    rows = [dict(row) for row in conn.execute(f"{_task_feed_select(conn)} {where} ORDER BY {order} LIMIT ?", (*params, limit + 1))]
     visible = [_scrub_row_fields(row, _TASK_TEXT_FIELDS) for row in rows[:limit]]
     return {"tasks": visible, "truncated": len(rows) > limit}
 
@@ -10594,7 +10691,7 @@ def get_task(task_id: str) -> Dict[str, Any]:
 
     def read(conn: sqlite3.Connection) -> Dict[str, Any]:
         task = conn.execute(
-            f"{_TASK_FEED_SELECT.format(extra=' t.body,')} WHERE t.id = ?", (task_id,)
+            f"{_task_feed_select(conn, extra=' t.body,')} WHERE t.id = ?", (task_id,)
         ).fetchone()
         if task is None:
             raise HTTPException(status_code=404, detail="no such task")
@@ -10967,10 +11064,11 @@ def _collect_card_tree(
 
     frontier = reach([r[0] for r in _ids_where_in(conn, "SELECT id FROM tasks WHERE session_id IN ({marks})", sessions)], "session")
     if conversation and _has_table(conn, "kanban_notify_subs"):
-        # A console card's thread carries its turn's task after the key
-        # (CONSOLE_THREAD_TASK_SEP), so it is matched by that prefix too.
+        # A console card's thread, and an inject card's on an eval install,
+        # carries its turn's task after the key (CONSOLE_THREAD_TASK_SEP), so
+        # it is matched by that prefix too.
         thread_match, thread_args = "s.thread_id = ?", [conversation]
-        if conversation.startswith(CONSOLE_CONVERSATION_PREFIX):
+        if conversation.startswith((CONSOLE_CONVERSATION_PREFIX, INJECT_CONVERSATION_PREFIX)):
             prefix = conversation + CONSOLE_THREAD_TASK_SEP
             thread_match = "(s.thread_id = ? OR substr(s.thread_id, 1, ?) = ?)"
             thread_args = [conversation, len(prefix), prefix]
@@ -11904,6 +12002,19 @@ def get_board() -> Dict[str, Any]:
                 return board_snapshot.snapshot(session_db, kanban, datetime.now(timezone.utc))
     except Exception as exc:  # noqa: BLE001 — a source that cannot be read is a 503, whatever raised
         raise HTTPException(status_code=503, detail=f"the board could not be read: {exc}") from None
+
+
+@app.post("/v1/kanban/session-cards", dependencies=[Depends(verify_api_key)])
+def post_kanban_session_cards(body: Dict[str, Any]) -> Dict[str, Any]:
+    """A session's cards for the Hermes bridge's card wait.
+
+    A POST so the tracked ids travel in the body. The whole answer, and what
+    each status means, is `kanban_session_cards.answer`.
+    """
+    status, payload = kanban_session_cards.answer(_kanban_db_path(), body)
+    if status != kanban_session_cards.STATUS_OK:
+        raise HTTPException(status_code=status, detail=payload["detail"])
+    return payload
 
 
 @app.get("/v1/post-merge/clean-merges", dependencies=[Depends(verify_api_key)])

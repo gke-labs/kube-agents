@@ -2,8 +2,9 @@
 # Scoped vulnerability and misconfiguration ignore rules for Trivy scanner.
 misconfigurations:
   # Ignore sample, testing, plugin and persona data bundles, and legacy test-workload misconfigurations in repository manifests.
-  # A persona image (a2a/Dockerfile.persona-*) is data under /files on busybox, like a plugin image: its only process is the
-  # staging copy, which runs under the worker pod's non-root, restricted securityContext.
+  # A persona image (a2a/Dockerfile.persona-*) is data under /files on Debian, like a plugin image: its only process is the
+  # staging copy, which runs under the worker pod's non-root, restricted securityContext. The one RUN in each of these
+  # Dockerfiles upgrades the base's Debian packages at build time, as root in the build, and starts nothing in the image.
   - id: DS-0002
     paths:
       - "agentplugins/**"

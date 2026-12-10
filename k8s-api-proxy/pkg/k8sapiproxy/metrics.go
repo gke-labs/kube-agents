@@ -32,6 +32,11 @@ const (
 	cacheEntriesName            = "cache_entries"
 	requestDurationSecondsName  = "request_duration_seconds"
 	inFlightRequestsName        = "in_flight_requests"
+	inFlightSlotsInUseName      = "in_flight_slots_in_use"
+	inFlightSlotsCapacityName   = "in_flight_slots_capacity"
+	inFlightSlotsRefusedName    = "in_flight_slots_refused_total"
+	longRunningRequestsName     = "long_running_requests"
+	upstreamFailFastTotalName   = "upstream_fail_fast_total"
 	processStartTimeSecondsName = "process_start_time_seconds"
 	certReloadFailuresTotalName = "certificate_reload_failures_total"
 
@@ -215,6 +220,11 @@ type Metrics struct {
 	cacheEntries     prometheus.Gauge
 	requestDuration  *prometheus.HistogramVec
 	inFlightRequests prometheus.Gauge
+	slotsInUse       prometheus.Gauge
+	slotsCapacity    prometheus.Gauge
+	slotsRefused     prometheus.Counter
+	longRunning      prometheus.Gauge
+	upstreamFailFast prometheus.Counter
 	processStart     prometheus.Gauge
 	certReloadFails  prometheus.Counter
 }
@@ -279,6 +289,36 @@ func NewMetrics() *Metrics {
 			Name:      inFlightRequestsName,
 			Help:      "Number of Kubernetes API requests currently in flight through kube-proxy.",
 		}),
+		slotsInUse: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      inFlightSlotsInUseName,
+			Help:      "Number of shared in-flight slots (--max-in-flight) held by admitted requests that are not long-running; 0 when there is no shared cap.",
+		}),
+		slotsCapacity: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      inFlightSlotsCapacityName,
+			Help:      "Number of shared in-flight slots (--max-in-flight) kube-proxy has; 0 when there is no shared cap.",
+		}),
+		slotsRefused: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      inFlightSlotsRefusedName,
+			Help:      "Total Kubernetes API requests answered 429 because every shared in-flight slot (--max-in-flight) was taken; a caller's or a group's own limit is not counted here.",
+		}),
+		upstreamFailFast: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      upstreamFailFastTotalName,
+			Help:      "Total Kubernetes API requests answered 502 without a connection attempt because the last attempts to connect to their cluster failed; the attempts that failed are not counted here.",
+		}),
+		longRunning: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: metricsNamespace,
+			Subsystem: metricsSubsystem,
+			Name:      longRunningRequestsName,
+			Help:      "Number of admitted watches and long-running subresource requests currently open through kube-proxy, which take no shared in-flight slot.",
+		}),
 		processStart: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: processStartTimeSecondsName,
 			Help: "Start time of the process since unix epoch in seconds, captured once at start.",
@@ -301,12 +341,43 @@ func NewMetrics() *Metrics {
 		m.cacheEntries,
 		m.requestDuration,
 		m.inFlightRequests,
+		m.slotsInUse,
+		m.slotsCapacity,
+		m.slotsRefused,
+		m.upstreamFailFast,
+		m.longRunning,
 		m.processStart,
 		m.certReloadFails,
 	)
 	m.secretsRedacted.WithLabelValues(SecretActionAcceptHeaderRewritten)
 	m.secretsRedacted.WithLabelValues(SecretActionPayloadScrubbed)
 	return m
+}
+
+// Register adds an embedder's collector to the registry Handler serves, so a metric the
+// embedder owns is scraped from the same endpoint as the proxy's. A collector that collides
+// with one already registered (the same metric name, or the same collector twice) is the
+// registry's error. An unchecked collector, one whose Describe sends nothing, is refused:
+// the registry can't check it, and a name it collides with would surface only when scraped,
+// failing the whole scrape, the proxy's own metrics with it. A nil Metrics registers nothing
+// and returns nil.
+func (m *Metrics) Register(c prometheus.Collector) error {
+	if m == nil {
+		return nil
+	}
+	descs := make(chan *prometheus.Desc)
+	go func() {
+		c.Describe(descs)
+		close(descs)
+	}()
+	described := 0
+	for range descs {
+		described++
+	}
+	if described == 0 {
+		return errors.New("k8sapiproxy: an unchecked collector (its Describe sends nothing) cannot be registered beside the proxy's metrics")
+	}
+	return m.registry.Register(c)
 }
 
 // Handler returns an HTTP handler that serves the Prometheus exposition format.
@@ -338,6 +409,46 @@ func (m *Metrics) decInFlight() {
 		return
 	}
 	m.inFlightRequests.Dec()
+}
+
+// setSlotsCapacity records the shared in-flight cap, Config.MaxInFlight; zero is no cap.
+func (m *Metrics) setSlotsCapacity(slots int) {
+	if m == nil {
+		return
+	}
+	m.slotsCapacity.Set(float64(slots))
+}
+
+// addSlotsInUse moves the count of shared in-flight slots held by delta.
+func (m *Metrics) addSlotsInUse(delta float64) {
+	if m == nil {
+		return
+	}
+	m.slotsInUse.Add(delta)
+}
+
+// recordSlotRefusal counts a request the shared in-flight cap answered 429.
+func (m *Metrics) recordSlotRefusal() {
+	if m == nil {
+		return
+	}
+	m.slotsRefused.Inc()
+}
+
+// recordUpstreamFailFast counts a request answered without a connection attempt.
+func (m *Metrics) recordUpstreamFailFast() {
+	if m == nil {
+		return
+	}
+	m.upstreamFailFast.Inc()
+}
+
+// addLongRunning moves the count of admitted long-running requests open by delta.
+func (m *Metrics) addLongRunning(delta float64) {
+	if m == nil {
+		return
+	}
+	m.longRunning.Add(delta)
 }
 
 func (m *Metrics) recordSecretRedaction(action string) {

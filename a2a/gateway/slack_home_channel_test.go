@@ -238,10 +238,10 @@ func TestSlackHomeIsNeverSetByTheseTurns(t *testing.T) {
 		{"a shortcut", func(t *testing.T, a *SlackAdapter) {
 			conv := slackConversationID(slackChannelTypeChannel, "C0AA1", "26.0")
 			a.mu.Lock()
-			a.addPendingLocked(slackPendingKey(conv, "26.0"), slackPending{conversation: conv, author: "U1",
-				text: "is payments down?", shortcut: true, clicker: "jay", homeType: slackChannelTypeChannel})
+			a.addPendingLocked(slackShortcutKey(conv, "26.0"), slackPending{conversation: conv, author: "U1",
+				text: "is payments down?", shortcutID: "26.5", clicker: "jay", homeType: slackChannelTypeChannel})
 			a.mu.Unlock()
-			a.InboundVerified(conv, "26.0", true)
+			a.ShortcutVerified(conv, "26.0", "26.5", true)
 		}},
 		{"a mention on an adapter with no learner wired", func(t *testing.T, a *SlackAdapter) {
 			a.homeLearn.record.client = nil

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	goerrors "errors"
 	"fmt"
 	"net"
 	"os"
@@ -38,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
+	"github.com/gke-labs/kube-agents/k8s-operator/internal/bustest"
 )
 
 const (
@@ -556,7 +558,7 @@ func TestTheRenderedClusterFormsOverVerifiedRoutes(t *testing.T) {
 
 	start := a2aStartRenderedClusterOn(t, conf, routeHost, a2aFreePort)
 
-	servers := []*natsserver.Server{start(0, ""), start(1, ""), start(2, "")}
+	servers := []bustest.Server{start(0, ""), start(1, ""), start(2, "")}
 	// Formed means every server holds a route to each of its two peers and
 	// runs clustered JetStream, and one of them is meta leader. All of it is
 	// polled under one deadline: a server reporting clustered a tick after
@@ -569,7 +571,7 @@ func TestTheRenderedClusterFormsOverVerifiedRoutes(t *testing.T) {
 				formed = false
 			}
 		}
-		leader := slices.ContainsFunc(servers, func(s *natsserver.Server) bool { return s.JetStreamIsLeader() })
+		leader := slices.ContainsFunc(servers, func(s bustest.Server) bool { return s.JetStreamIsLeader() })
 		if formed && leader {
 			break
 		}
@@ -587,7 +589,7 @@ func TestTheRenderedClusterFormsOverVerifiedRoutes(t *testing.T) {
 	// than a place in the formation deadline: a count that never reaches two
 	// is a pooling regression and is named as one, not as a slow election.
 	settled := time.Now().Add(a2aClusterRouteSettle)
-	for slices.ContainsFunc(servers, func(s *natsserver.Server) bool { return s.NumRoutes() != 2 }) {
+	for slices.ContainsFunc(servers, func(s bustest.Server) bool { return s.NumRoutes() != 2 }) {
 		if time.Now().After(settled) {
 			for i, s := range servers {
 				if n := s.NumRoutes(); n != 2 {
@@ -604,7 +606,7 @@ func TestTheRenderedClusterFormsOverVerifiedRoutes(t *testing.T) {
 	// missing a peer's interest would see "no responders" for every stream
 	// that peer leads, which is the failure pool_size -1 exists for.
 	seedPassword := string(creds.Data[a2aSeedPasswordKey])
-	connect := func(s *natsserver.Server) *nats.Conn {
+	connect := func(s bustest.Server) *nats.Conn {
 		t.Helper()
 		nc, err := nats.Connect(s.ClientURL(), a2aTestBusTLS(t), nats.UserInfo("seed", seedPassword))
 		if err != nil {
@@ -694,16 +696,23 @@ func TestTheRenderedClusterFormsOverVerifiedRoutes(t *testing.T) {
 	}
 }
 
-// a2aStartRenderedClusterOn returns a starter for the embedded servers in
+// a2aStartRenderedClusterOn returns a starter for the servers in
 // TestTheRenderedClusterFormsOverVerifiedRoutes, taking server 0's seed route
-// port from pick and binding peers 1..3 on ephemeral route ports (-1). When
-// another socket claims server 0's seed port before StartRouting binds it, the
-// server listens for clients (Addr() != nil) but not for routes
-// (ClusterAddr() == nil); only that case is retried with a fresh seed port.
-func a2aStartRenderedClusterOn(t *testing.T, conf, routeHost string, pick func(*testing.T) int) func(i int, tlsDir string) *natsserver.Server {
+// port from pick and binding peers 1..3 on ephemeral route ports (-1). The
+// servers are embedded, or child processes of the binary
+// A2A_BUS_NATS_SERVER_BIN names (bustest, #8350), so the rendered config can
+// be run on the nats-server version the operator ships. When another socket
+// claims server 0's seed port before it binds, an embedded server listens for
+// clients (Addr() != nil) but not for routes (ClusterAddr() == nil), and a
+// child process exits on "address already in use"; only that case is retried
+// with a fresh seed port.
+func a2aStartRenderedClusterOn(t *testing.T, conf, routeHost string, pick func(*testing.T) int) func(i int, tlsDir string) bustest.Server {
 	t.Helper()
 	ports := []int{pick(t), -1, -1, -1}
-	startOnce := func(i int, tlsDir string) (*natsserver.Server, net.Addr, *net.TCPAddr, []string) {
+	bin := bustest.Binary(t)
+	// startOnce returns the server, or whether a fresh seed port may help and
+	// what went wrong.
+	startOnce := func(i int, tlsDir string) (bustest.Server, bool, string) {
 		t.Helper()
 		c := strings.Replace(conf, a2aPodServerNameLine, a2aTestServerNamePrefix+strconv.Itoa(i), 1)
 		c = strings.Replace(c, `pid_file: "`+a2aNATSPIDFile+`"`, `pid_file: "`+filepath.Join(t.TempDir(), a2aTestPIDFileName)+`"`, 1)
@@ -714,9 +723,19 @@ func a2aStartRenderedClusterOn(t *testing.T, conf, routeHost string, pick func(*
 		} else {
 			c = a2aWithTestTLS(t, c)
 		}
+		if bin != "" {
+			c = a2aRenderedForProcess(t, c)
+		}
 		path := filepath.Join(t.TempDir(), a2aTestConfFileName)
 		if err := os.WriteFile(path, []byte(c), a2aTestConfFileMode); err != nil {
 			t.Fatal(err)
+		}
+		if bin != "" {
+			p, err := bustest.StartProcess(t, bin, path, a2aTestServerReadyWait)
+			if err != nil {
+				return nil, goerrors.Is(err, bustest.ErrExited) && strings.Contains(err.Error(), a2aAddressInUse), err.Error()
+			}
+			return p, false, ""
 		}
 		opts, err := natsserver.ProcessConfigFile(path)
 		if err != nil {
@@ -734,8 +753,9 @@ func a2aStartRenderedClusterOn(t *testing.T, conf, routeHost string, pick func(*
 		s.SetLoggerV2(log, false, false, false)
 		go s.Start()
 		if s.ReadyForConnections(a2aTestServerReadyWait) && s.ClusterAddr() != nil {
-			t.Cleanup(func() { s.Shutdown(); s.WaitForShutdown() })
-			return s, s.Addr(), s.ClusterAddr(), nil
+			e := bustest.Embedded{Server: s}
+			t.Cleanup(e.Shutdown)
+			return e, false, ""
 		}
 		clientAddr, routeAddr := s.Addr(), s.ClusterAddr()
 		s.Shutdown()
@@ -743,27 +763,55 @@ func a2aStartRenderedClusterOn(t *testing.T, conf, routeHost string, pick func(*
 		log.mu.Lock()
 		lines := slices.Clone(log.lines)
 		log.mu.Unlock()
-		return nil, clientAddr, routeAddr, lines
+		return nil, clientAddr != nil && routeAddr == nil, fmt.Sprintf("client=%v, route=%v: %v", clientAddr, routeAddr, lines)
 	}
-	return func(i int, tlsDir string) *natsserver.Server {
+	return func(i int, tlsDir string) bustest.Server {
 		t.Helper()
 		attempts := 1
 		if i == 0 {
 			attempts = a2aClusterSeedPortRetries
 		}
 		for attempt := range attempts {
-			s, clientAddr, routeAddr, lines := startOnce(i, tlsDir)
+			s, seedTaken, detail := startOnce(i, tlsDir)
 			if s != nil {
 				return s
 			}
-			if i == 0 && clientAddr != nil && routeAddr == nil && attempt+1 < attempts {
+			if i == 0 && seedTaken && attempt+1 < attempts {
 				ports[0] = pick(t)
 				continue
 			}
-			t.Fatalf("server %d did not become ready on attempt %d/%d (client=%v, route=%v): %v", i, attempt+1, attempts, clientAddr, routeAddr, lines)
+			t.Fatalf("server %d did not become ready on attempt %d/%d (%s)", i, attempt+1, attempts, detail)
 		}
 		return nil
 	}
+}
+
+// a2aAddressInUse is what nats-server logs when a listener's port is taken.
+const a2aAddressInUse = "address already in use"
+
+// a2aRenderedForProcess moves a rendered nats.conf onto loopback and free
+// ports for a child process, as the embedded starter does with the parsed
+// options: the client and websocket listeners on random loopback ports, the
+// routes on loopback, the store in a temporary directory, and no monitoring
+// port of the config's own (bustest adds one). The websocket listener stays
+// on, where the embedded starter turns it off, because nats.conf can't
+// remove a block by appending to it. Each line must appear exactly once, so
+// a change to the render fails here by name.
+func a2aRenderedForProcess(t *testing.T, c string) string {
+	t.Helper()
+	loopback := strconv.Quote(a2aLoopbackHost)
+	for _, r := range [][2]string{
+		{"\nport: " + strconv.Itoa(a2aNATSClientPort) + "\n", "\nport: -1\nhost: " + loopback + "\n"},
+		{"\nhttp: " + strconv.Itoa(a2aNATSMonitorPort) + "\n", "\n"},
+		{"\ncluster {\n", "\ncluster {\n  host: " + loopback + "\n"},
+		{"store_dir: " + a2aNATSStoreDir + "\n", "store_dir: " + strconv.Quote(t.TempDir()) + "\n"},
+	} {
+		if n := strings.Count(c, r[0]); n != 1 {
+			t.Fatalf("the rendered nats.conf has %q %d times, want once", r[0], n)
+		}
+		c = strings.Replace(c, r[0], r[1], 1)
+	}
+	return c
 }
 
 // a2aFreePort reserves a loopback port and releases it for the seed server's
@@ -810,8 +858,8 @@ func TestRenderedClusterStartRetriesWhenTheSeedRoutePortIsTaken(t *testing.T) {
 	if picks < 2 {
 		t.Fatalf("picked %d seed ports, want at least 2 after the held port was refused", picks)
 	}
-	if got := s.ClusterAddr(); got == nil || got.Port == heldPort {
-		t.Fatalf("server 0 route listener = %v, want bound on a port other than held port %d", got, heldPort)
+	if got := s.ClusterPort(); got == 0 || got == heldPort {
+		t.Fatalf("server 0 route listener on port %d, want bound on a port other than held port %d", got, heldPort)
 	}
 }
 
@@ -848,9 +896,9 @@ func a2aServerAuthOnlyCert(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.
 
 // a2aRoutePeers is the distinct servers s holds routes to, by server name.
 // NumRoutes counts connections, and nats-server pools several per peer.
-func a2aRoutePeers(t *testing.T, s *natsserver.Server) []string {
+func a2aRoutePeers(t *testing.T, s bustest.Server) []string {
 	t.Helper()
-	rz, err := s.Routez(nil)
+	rz, err := s.Routez()
 	if err != nil {
 		t.Fatal(err)
 	}

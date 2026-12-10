@@ -51,8 +51,8 @@ const (
 	profileWorkerDelegateToolEnv = "A2A_DELEGATE_TOOL"
 	profileWorkerDelegateToolOff = "off"
 	profileWorkerDelegatesEnv    = "A2A_PROFILE_DELEGATES"
-	// profileWorkerUID is the worker image's user (a2a-worker, the node base image's
-	// node user), and its FSGroup.
+	// profileWorkerUID is the worker image's user (a2a-worker, the node user
+	// a2a/Dockerfile.worker creates), and its FSGroup.
 	profileWorkerUID = 1000
 	// profileWorkerStatusPort is lib.ProfileWorkerStatusPort: /readyz and
 	// /healthz, pod-local.
@@ -117,8 +117,8 @@ const (
 	// bin directories go in front of.
 	// /opt/credential-proxy/bin comes first (gcloud shim), followed by
 	// /usr/local/bin/kubectl (a2a/Dockerfile.worker), which routes through
-	// <agent>-kube-proxy when KUBE_PROXY_URL is set and delegates to
-	// credential-proxy-exec kubectl on AgentProfile workers where it is unset.
+	// <agent>-kube-proxy when KUBE_PROXY_URL is set (withProfileWorkerKubeProxy)
+	// and delegates to credential-proxy-exec kubectl where it is unset.
 	profileWorkerImagePath = "/opt/credential-proxy/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
@@ -431,6 +431,11 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 		{Name: "POD_NAMESPACE", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.namespace"}}},
 		{Name: "A2A_PROFILE_EXECUTOR", Value: "true"},
 		{Name: "A2A_PROFILE_WORKER", Value: "true"},
+		// A profile task takes its project from the task and has no
+		// fleet_scope tool, so a fleet collector run here without scope flags
+		// refuses rather than falling back to its own project discovery
+		// (fleet_scope_args.SCOPE_DECLARED_PROFILE_TASK).
+		{Name: envScopeDeclared, Value: profileWorkerScopeDeclared},
 		{Name: "A2A_PROFILE_TIER", Value: tier},
 		{Name: "A2A_WORKDIR", Value: profileWorkerScratchPath},
 		{Name: "HOME", Value: profileWorkerHomePath},
@@ -484,13 +489,14 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 	if n := profile.Spec.Harness.MaxTurns; n > 0 {
 		env = append(env, corev1.EnvVar{Name: "A2A_MAX_TURNS", Value: strconv.Itoa(int(n))})
 	}
-	// Only when set: a profile without a type renders as before the field
-	// existed, so an operator upgrade rolls no warm pool. The worker reads
-	// unset as Claude Code. Beside it, A2A_HARNESS_UNISOLATED rendered empty:
+	// Only when set: the worker reads an unset A2A_HARNESS as its default,
+	// core-agent, the same harness agentProfileEffectiveHarness names for a
+	// profile without a type; the persona render below follows that effective
+	// harness, not this variable. Beside it, A2A_HARNESS_UNISOLATED rendered empty:
 	// it is the worker adapter's waiver for running a harness without its
 	// isolation, and pod env overrides the image's ENV, so a worker image
-	// can't set it for a type the profile names. It goes when that isolation
-	// lands (#6710).
+	// can't set it for a type the profile names. core-agent needs no waiver
+	// since #6710; it stays empty so an image can't waive Antigravity's.
 	if h := profile.Spec.Harness.Type; h != "" {
 		env = append(env,
 			corev1.EnvVar{Name: "A2A_HARNESS", Value: h},
@@ -553,7 +559,7 @@ func buildProfileWorkerPodSpec(agent *agentv1alpha1.PlatformAgent, profile *agen
 	}
 	volumes = append(volumes, rendered.Volumes...)
 	initContainers := rendered.InitContainers
-	if profile.Spec.Harness.Type == coreAgentHarnessType {
+	if agentProfileEffectiveHarness(profile.Spec.Harness.Type) == coreAgentHarnessType {
 		// The persona is rendered and sealed before the worker starts, by a
 		// user the harness doesn't run as, and the worker reads it through a
 		// read-only mount, which is what keeps the harness from changing it.
@@ -750,6 +756,18 @@ func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, age
 	callers := inferenceKeyCallersFrom(ctx)
 	var pools []*appsv1.Deployment
 	var errs []error
+	// Whether this pass points the workers' kubectl at kube-proxy
+	// (kube_proxy_profiles.go); the Job templates take the same reading. On
+	// keep each pool keeps what its applied Deployment has, and a failed read
+	// of those applies no pool, so none rolls on a guess.
+	kubeProxyRoute := profileKubeProxyRouteFrom(ctx).workers
+	var kubeProxyLive map[string]bool
+	var kubeProxyLiveErr error
+	if kubeProxyRoute == profileKubeProxyKeep {
+		if kubeProxyLive, kubeProxyLiveErr = r.liveProfilePoolsRouted(ctx, agent); kubeProxyLiveErr != nil {
+			errs = append(errs, kubeProxyLiveErr)
+		}
+	}
 	want := map[string]bool{}
 	for i := range profiles {
 		res := resolved[profiles[i].Name]
@@ -765,6 +783,7 @@ func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, age
 			// (inference_key_callers.go), from its Secret in the profile
 			// namespace, where the pool runs.
 			withInferenceKeyEnv(&pool.Spec.Template.Spec, profileWorkerContainer, callers, tierInferenceKeyClassName(id.tier), workerInferenceKeyEnv)
+			withProfileWorkerKubeProxy(&pool.Spec.Template.Spec, agent, kubeProxyRoute.routed(kubeProxyLive[pool.Name]))
 			want[pool.Name] = true
 			// Past the tool limit with image volumes off, the worker's
 			// ephemeral request passes Autopilot's 10Gi and its pods would
@@ -794,7 +813,7 @@ func (r *PlatformAgentReconciler) reconcileProfilePools(ctx context.Context, age
 	}
 	if copyErr != nil {
 		errs = append(errs, copyErr)
-	} else {
+	} else if kubeProxyLiveErr == nil {
 		// One pool the API server refuses (a profile whose requests exceed
 		// its limits, a webhook) doesn't hold up the others or the sweep: a
 		// pool it failed to apply is still wanted, so the sweep leaves it.

@@ -139,8 +139,8 @@ func TestParseSessionKeys(t *testing.T) {
 // The session fixtures: tokens signed with fixed seeds, each with the verdict
 // VerifySession gives it under the session key (session_ok) and Verify gives
 // it under the task-signing key (task_ok). The Python suite
-// (test_task_credential.py) checks the same file with verify_session and
-// verify.
+// (agents/platform/scripts/test_credential_proxy_session_credential.py)
+// checks the same file with verify_session and verify.
 //
 //	cd a2a && go test ./taskcred -run TestSessionFixtures -update-proxy-fixtures
 
@@ -175,10 +175,11 @@ func buildSessionFixtures(t *testing.T) sessionFixtureFile {
 		auditor   = `"profile":"auditor","tier":"read","pod":"auditor-read-x7k2p"`
 	)
 	pubOf := map[nkeys.KeyPair]string{taskKP: taskPub, sessionKP: sessionPub}
-	sign := func(kp nkeys.KeyPair, edits ...string) string {
+	signAt := func(kp nkeys.KeyPair, iat, exp int64, edits ...string) string {
 		p := fixturePayload(pubOf[kp], iat, exp, append([]string{auditor, session}, edits...)...)
 		return signRaw(t, kp, jwt.AlgorithmNkey, p)
 	}
+	sign := func(kp nkeys.KeyPair, edits ...string) string { return signAt(kp, iat, exp, edits...) }
 	claimsOnly := []string{target, requester + `,"interactive":true`}
 	var cases []sessionFixture
 	add := func(name string, token string, sessionOK, taskOK bool) {
@@ -193,11 +194,33 @@ func buildSessionFixtures(t *testing.T) sessionFixtureFile {
 		sign(sessionKP, target, requester+`,"interactive":true,"permits":["vcs:proposal-create"]`), false, false)
 	add("claims-only with a scheduled run, signed by the session key",
 		sign(sessionKP, target, requester+`,"interactive":true,"scheduled_run":{"origin":"user","schedule":"ns/daily"}`), false, false)
+	add("claims-only with a report run, signed by the session key",
+		sign(sessionKP, target, requester+`,"interactive":true,"report_run":{"task":"task-1","stream":"a"}`), false, false)
 	add("a report credential, signed by the session key",
 		sign(sessionKP, target, `,"trigger":{"name":"schedule/a","origin":"builtin","stream":"a"}`, `"tier":"read"`, `"tier":"unattended"`), false, false)
 	add("a requester without interactive and no target, signed by the session key", sign(sessionKP, target, requester), false, false)
+	add("a repository-read credential, signed by the session key", sign(sessionKP, target, `,"repo_read":true`), false, false)
+	add("claims-only claiming repo_read, signed by the session key",
+		sign(sessionKP, target, requester+`,"interactive":true,"repo_read":true`), false, false)
 	add("claims-only on the nats audience, signed by the session key",
 		sign(sessionKP, append(claimsOnly, `"aud":"credential-proxy"`, `"aud":"nats"`)...), false, false)
+	// A null target, trigger or scheduled run: Verify reads each as absent,
+	// and VerifySession, like the Python reader, refuses the claim's presence.
+	for _, claim := range []string{"target", "trigger", "scheduled_run"} {
+		add("claims-only with a null "+claim+", signed by the session key",
+			sign(sessionKP, target, requester+`,"interactive":true,"`+claim+`":null`), false, false)
+	}
+	// The lifetime ceiling (max_lifetime_seconds, plus the skew): issued now,
+	// a credential expiring at the ceiling verifies and one a second past the
+	// ceiling and skew is refused, rather than shortened.
+	ceiling := int64(fixtureMaxLifetime / time.Second)
+	skewSeconds := int64(fixtureSkew / time.Second)
+	add("claims-only, signed by the session key, expiring at the lifetime ceiling",
+		signAt(sessionKP, fixtureNow, fixtureNow+ceiling, claimsOnly...), true, false)
+	add("claims-only, signed by the session key, expiring at the lifetime ceiling plus the skew",
+		signAt(sessionKP, fixtureNow, fixtureNow+ceiling+skewSeconds, claimsOnly...), true, false)
+	add("claims-only, signed by the session key, expiring past the lifetime ceiling",
+		signAt(sessionKP, fixtureNow, fixtureNow+ceiling+skewSeconds+1, claimsOnly...), false, false)
 	expired := sign(sessionKP, claimsOnly...)
 	cases = append(cases, sessionFixture{Name: "claims-only, signed by the session key, expired", Token: expired, Now: exp + 31})
 
@@ -267,5 +290,49 @@ func TestSessionFixtures(t *testing.T) {
 	}
 	if sessionAccepted == 0 || taskAccepted == 0 {
 		t.Errorf("the fixtures accept %d tokens under the session key and %d under the task key; each needs one, or a refusal proves nothing", sessionAccepted, taskAccepted)
+	}
+}
+
+// The null and ceiling fixtures are refused by VerifySession's own rules: a
+// null target, trigger or scheduled run is one Verify accepts under the same
+// key, and the credential past the ceiling differs from one VerifySession
+// accepts only in its expiry.
+func TestTheSessionNullAndCeilingFixturesAreRefusedForTheirOwnReason(t *testing.T) {
+	raw, err := os.ReadFile(sessionFixturesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file sessionFixtureFile
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	keys := sessionKeysFor(t, file.SessionTrusted...)
+	maxLifetime := time.Duration(file.MaxLifetimeSeconds) * time.Second
+	skew := time.Duration(file.SkewSeconds) * time.Second
+	cases := map[string]sessionFixture{}
+	for _, c := range file.Cases {
+		cases[c.Name] = c
+	}
+	for _, claim := range []string{"target", "trigger", "scheduled_run"} {
+		c, ok := cases["claims-only with a null "+claim+", signed by the session key"]
+		if !ok {
+			t.Fatalf("no null %s fixture", claim)
+		}
+		if _, err := Verify(c.Token, file.SessionTrusted, AudienceCredentialProxy, time.Unix(c.Now, 0), maxLifetime, skew); err != nil {
+			t.Fatalf("null %s: Verify should read it as absent, so only VerifySession's rule refuses it: %v", claim, err)
+		}
+		if _, err := VerifySession(c.Token, keys, time.Unix(c.Now, 0), maxLifetime, skew); err == nil || !strings.Contains(err.Error(), "a "+claim+" claim, even as null") {
+			t.Errorf("null %s: VerifySession err = %v, want the null-claim refusal", claim, err)
+		}
+	}
+	at, past := cases["claims-only, signed by the session key, expiring at the lifetime ceiling"], cases["claims-only, signed by the session key, expiring past the lifetime ceiling"]
+	if at.Token == "" || past.Token == "" {
+		t.Fatal("no ceiling fixtures")
+	}
+	if _, err := VerifySession(at.Token, keys, time.Unix(at.Now, 0), maxLifetime, skew); err != nil {
+		t.Errorf("at the ceiling: %v", err)
+	}
+	if _, err := VerifySession(past.Token, keys, time.Unix(past.Now, 0), maxLifetime, skew); err == nil || !strings.Contains(err.Error(), "ceiling") {
+		t.Errorf("past the ceiling: VerifySession err = %v, want the ceiling refusal", err)
 	}
 }

@@ -4,6 +4,7 @@ Canonical GKE-oriented Helm chart for deploying the Kube-Agents Kubernetes Opera
 
 ## Prerequisites
 
+- NetworkPolicy enforcement on the cluster (Dataplane V2 or Calico): the chart's NetworkPolicies need it. On a cluster without it, set `platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement": absent-accepted` to record that the install proceeded without it
 - Kubernetes 1.29+ (GKE Autopilot or Standard) — the credential proxy is a native sidecar, and `SidecarContainers` is beta and on by default from 1.29 (alpha and off in 1.28, GA in 1.33)
 - A Google Service Account (GSA) with a Workload Identity binding to the credential
   broker's Kubernetes ServiceAccount — `kubeagents-platform-agent` in the release
@@ -121,8 +122,11 @@ after the upgrade.
 
 The `appVersion` in a checkout's `Chart.yaml` is a placeholder that never
 corresponds to a published image tag, so checkout installs must override
-**both** image tags with tags that exist (`latest` or a commit SHA — published
-on every push to `main`):
+**both** image tags with tags that exist. A `main` checkout's chart can be
+ahead of the newest release, so for a commit of `main` build its images, and
+set `global.imageRegistry` to the registry that holds them and both tags to the
+tag you pushed. GHCR carries releases: a release version, or `latest` for the
+newest release, as here:
 
 ```bash
 helm install kube-agents ./charts/kube-agents \
@@ -260,8 +264,8 @@ feeds `FLUENT_BIT_IMAGE`:
 Each takes `repository` and `tag`; the pins are those in `images.json`, which
 `make mirror-images` copies, and the operator's compiled defaults and the chart's
 own copy in `templates/_helpers.tpl` (`kube-agents.a2aBusImageDefaults`) are the
-same pins (`make images-check` holds the four in step). The reloader and the
-exporter are pinned by digest as well as tag. Under
+same pins (`make images-check` holds the four in step). All four are pinned by
+digest as well as tag. Under
 `global.thirdPartyImageRegistry` each renders as `<prefix>/<trailing name>:<tag>`
 with the digest dropped, because the mirror holds the copy by tag and the
 copy's digest differs from the upstream one. A release whose values carry no
@@ -275,6 +279,15 @@ operator render the bus without its exporter sidecar, and the chart then
 renders no PodMonitoring or scrape alert for it. An `extraEnv` entry is the way to
 run the bus without the exporter: a null in `a2aBus.images.prometheusExporter` does
 not omit it, because the chart fills the field from its own pins.
+
+`a2aBus.hopImages` lists the NATS server versions a bus upgrade steps through
+on its way to `a2aBus.images.nats`, each with `version`, `name` (its
+`images.json` entry), `repository` and `tag`. The chart passes them to the
+operator as `A2A_NATS_HOP_IMAGES`, comma-separated `version=image` pairs, each
+image rendered like the four above but under the mirror as
+`<prefix>/<name>:<tag>`, the copy `make mirror-images` writes. An unset or empty
+list takes the chart's pins (`kube-agents.a2aBusHopImageDefaults`), which
+`make images-check` holds to `images.json`. The operator walks the bus through them, in order, to the nats pin.
 
 ### LiteLLM gateway
 
@@ -698,7 +711,21 @@ deny-all ingress NetworkPolicy. `enabled` defaults to `false`;
 `install.sh --enable-web-console` turns it on, and the render fails if it is set
 without `platformAgent.enabled`. The Service type is not configurable,
 because the console holds the agent's API key and has no login of its own:
-`kubectl port-forward` is the only way in. When `litellm.enabled`, the chart
+by default `kubectl port-forward` is the only way in. `webConsole.gateway` is
+the one other way: it opens the console to an ingress gateway the install runs.
+The block takes `hosts` (the names the console answers through the ingress
+gateway, four at most), `ingressFrom` (the namespaces the ingress gateway's
+pods run in, four at most) and `gatewayAuthenticates: true`, all required, and
+an optional `identityToken`. With it the NetworkPolicy admits pods in the named
+namespaces that carry the label `kubeagents.x-k8s.io/console-ingress: "true"`
+on port 8080, the Deployment carries the hosts as `GATEWAY_HOSTS` and the
+`identityToken` block as `GATEWAY_IDENTITY_TOKEN`, its strategy is `Recreate`,
+and its readiness probe reads `/healthz/gateway`. The render refuses a loopback
+name or an IP address in `hosts` and the release's own namespace in
+`ingressFrom`. Unset, the render is the port-forward-only one. The ingress
+gateway must sign every person in; the Web console page linked below opens its
+section on the setting with what the ingress gateway owes. When
+`litellm.enabled`, the chart
 also renders a headless Service, `<release>-web-console-litellm-peers`, that
 selects the LiteLLM pods so the console can read each replica's token and spend
 counters. `webConsole.agentIdentity.gcpServiceAccount` and `.roles` record the
@@ -897,7 +924,8 @@ Use `telemetry.otlpEndpoint` instead when you do have a collector to point at.
   configured via `allowedUsers` (or `allowAllUsers: true`). Supports Microsoft
   Adaptive Cards v1.5 with markdown fallback. `inbound.enabled: true` (with
   `tenantId`) runs the receiver that accepts the messages Microsoft delivers for
-  the bot; expose its Service with your own Ingress. Custom refs can likewise be
+  the bot; expose its Service with your own Ingress, or set
+  `inbound.delivery: socket` (a preview) to need none. Custom refs can likewise be
   preserved across `upgrade.sh` upgrades via `TF_VAR_extra_helm_values`.
 - **Git forges and repositories** — `platformAgent.integration.forges` lists
   the forges the agent talks to (`name`, `provider`, optional `host`,
@@ -1004,6 +1032,17 @@ release where `operator.mcpServer.enabled` defaulted to `false` uses
 `--reuse-values` preserves the earlier chart's default. The
 [MCP server page](https://gke-labs.github.io/kube-agents/reference/a2a-mcp/) is canonical for
 what it renders and how a client connects.
+
+### Scheduled runs (`operator.agentSchedules.enabled`)
+
+The operator runs `AgentSchedule` objects by default (`operator.agentSchedules.enabled: true`):
+it submits each due run to the A2A gateway as an unattended task and renders the built-in
+schedules. The one built-in row is the compliance-audit canary, which renders only where the fleet-audit profile is enabled (`profiles.fleetAudit.enabled`, off by default) and runs that audit daily in shadow. A user-created schedule is admitted but doesn't fire yet. Setting
+`operator.agentSchedules.enabled: false` sets `A2A_AGENT_SCHEDULES=false` on the controller
+manager: schedules are then stored and nothing fires, and the operator holds no trigger grant
+on the bus. An `A2A_AGENT_SCHEDULES` entry in `operator.extraEnv` still works and wins over the
+value. The [AgentSchedule page](https://gke-labs.github.io/kube-agents/operator/agentschedule-crd/)
+is canonical for what a schedule does.
 
 ### Card stop (`operator.cardStop.enabled`)
 
@@ -1253,6 +1292,31 @@ set, needs `upgrade.sh --drop-undeclared-values`. The
 [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#one-incident-per-workload)
 has the fold rules.
 
+`platformAgent.deployment.autonomyPilot` is a preset that expands into the Earned Autonomy pilot's
+`KUBEAGENTS_*` entries in `spec.deployment.env`. With `enabled: false` (the default), it renders no
+entries. Setting `enabled: true` emits `KUBEAGENTS_DIAL="on"`,
+`KUBEAGENTS_POST_MERGE_CHECK="report"`, and `KUBEAGENTS_AUTOMERGE` set to `mode` (`"practice"` by
+default, or `"on"`). Optional `admins` accepts Slack member IDs (`U...` or `W...`, matching
+`^[UW][A-Z0-9]{2,20}$`) and emits a comma-joined `KUBEAGENTS_DIAL_ADMINS` when non-empty; leaving
+`admins` empty omits the variable, so the operator pins it empty and the Slack Home tab dial stays
+read-only for everyone. Optional `maxRisk` accepts `""` (default, omits
+`KUBEAGENTS_AUTOMERGE_MAX_RISK`), `"off"`, `"low"`, or `"medium"`, emitting
+`KUBEAGENTS_AUTOMERGE_MAX_RISK` when non-empty (the credential broker treats unset and `"off"` the
+same). Quote `"on"` and `"off"` in YAML values files so YAML 1.1 parsers keep them as strings.
+Multi-project fleets that also need `GKE_PROJECTS` keep setting it in
+`platformAgent.deployment.env`. An explicit entry with the same name in
+`platformAgent.deployment.env` wins over the preset without creating duplicate env names. While
+`enabled` is `true`, a `valueFrom` entry for `KUBEAGENTS_DIAL`, `KUBEAGENTS_POST_MERGE_CHECK`,
+`KUBEAGENTS_AUTOMERGE`, or (when `admins` is non-empty) `KUBEAGENTS_DIAL_ADMINS` fails the render,
+because the operator forwards only literal values for those variables to the agent pod's managed
+`.env` and the shell sandbox. A `valueFrom` entry for `KUBEAGENTS_AUTOMERGE_MAX_RISK` overrides the
+preset, because only the credential broker reads it and the operator forwards `valueFrom` entries
+there. Both `values.schema.json` and the template reject invalid `mode`, `maxRisk`, and `admins`
+values. A re-tag to a chart that does not declare the key, after it was set, needs
+`upgrade.sh --drop-undeclared-values`. The
+[autonomy pilot runbook](https://gke-labs.github.io/kube-agents/deploy/autonomy-pilot/) covers
+prerequisites, `.kube-agents/automation.yaml`, and Phase 1/Phase 2 rollout steps.
+
 #### PlatformAgent annotations
 
 `platformAgent.annotations` is copied onto the CR's `metadata.annotations`, and
@@ -1260,9 +1324,11 @@ it is the chart's route to the `kubeagents.x-k8s.io/*` annotations the operator
 reads, such as `prevent-deletion`, `enable-litellm-network-policy`, and
 `otlp-collector-namespace` (see the
 [PlatformAgent CRD reference](https://gke-labs.github.io/kube-agents/operator/platformagent-crd/)).
-The Terraform composition uses the same route for one annotation the operator
-does not read, `network-policy-enforcement: absent-accepted`, the record of an
-install that chose to proceed onto a cluster enforcing no NetworkPolicy.
+The Terraform composition uses the same route for
+`network-policy-enforcement: absent-accepted`, the record of an install that
+chose to proceed onto a cluster enforcing no NetworkPolicy; the operator doesn't
+act on it. A direct Helm install onto a cluster without enforcement should set
+it here.
 Four of those the chart also stamps from values: `litellm.networkPolicy=false`
 stamps `enable-litellm-network-policy: "false"`, a non-empty
 `telemetry.collectorNamespace` stamps `otlp-collector-namespace`, and
@@ -1347,8 +1413,9 @@ These knobs need context beyond the chart:
   without the composition applies the module itself. The chart does not check,
   and neither does
   the detector: enabled without a subscription to read, it comes up and retries
-  a pull that cannot succeed for the life of the pod, never exits, and leaves
-  the pod Ready. That is why it defaults to off.
+  a pull that cannot succeed for ten minutes, then exits and is restarted, with
+  an ALERT in the container log after the third exit, and the pod stays Ready
+  throughout. That is why it defaults to off.
 - `harness.stallWatch` tunes the controller stall watch with
   `excludeNamespaces`, `minStallAgeMinutes` and `kinds`. The default `{}`
   renders no block, and the watch keeps its own defaults. The operator delivers
@@ -1428,14 +1495,15 @@ Exactly one owner creates the broker's KSA, depending on
 ### Secret metadata read access (`platformAgent.security.disallowSecretsRead`)
 
 `platformAgent.security.disallowSecretsRead` sets `spec.security.disallowSecretsRead` on the
-`PlatformAgent` CR. When unset (`null`, the default), a new install grants `get`, `list`, and
-`watch` on core `secrets` to `kubeagents:minimal:<ns>:<name>` so `<name>-kube-proxy` can serve
-redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`), while an existing install keeps
-whatever `secrets` permission its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds.
-Set `--set platformAgent.security.disallowSecretsRead=true` (or `--disallow-secrets-read=true` /
-`DISALLOW_SECRETS_READ=true` in `install.sh`) to omit `secrets` from the reader `ClusterRole`, or
-set `--set platformAgent.security.disallowSecretsRead=false` to grant `secrets` on an upgraded
-existing install.
+`PlatformAgent` CR. When unset (`null`, the default), a new install omits core `secrets` from
+`kubeagents:minimal:<ns>:<name>`, while an existing install keeps whatever `secrets` permission
+its `kubeagents:minimal:<ns>:<name>` `ClusterRole` already holds. An existing install whose
+`ClusterRole` was deleted or renamed is treated as new. Set
+`--set platformAgent.security.disallowSecretsRead=false` (or `--disallow-secrets-read=false` /
+`DISALLOW_SECRETS_READ=false` in `install.sh`) to grant `get`, `list`, and `watch` on `secrets`
+so `<name>-kube-proxy` can serve redacted `Secret` metadata (`KUBE_PROXY_REDACT_SECRETS=true`),
+or set `--set platformAgent.security.disallowSecretsRead=true` to omit `secrets` on an existing
+install that holds them.
 
 ### Admission policies
 
@@ -1468,6 +1536,42 @@ everyone but the operator's ServiceAccount from making or unmaking a built-in
 `kubeagents.x-k8s.io/origin: builtin` label or its controller reference, on create or update, or change a built-in schedule's spec (except `spec.suspend`). The garbage collector may still orphan a schedule. Annotating a built-in schedule (`run-now`) or suspending it (`spec.suspend`) still
 works for anyone the RBAC lets write it.
 
+Another, `kube-agents-agentschedule-creator`, is generated from
+`k8s-operator/config/admission/agentschedule-creator-policy.yaml`. A user
+`AgentSchedule` runs at its creator's tier, named by its
+`kubeagents.x-k8s.io/created-by-backend` and `created-by-subject` annotations,
+so the policy keeps everyone but the operator's ServiceAccount from setting or
+changing them, or the `kubeagents.x-k8s.io/created-under-policy` annotation that
+names the policy a creator was written under (the operator admits a creator only
+when it names the live policy's uid). Anyone else's change to a schedule's spec (except `spec.suspend`)
+must remove them. Where it is rendered, the chart also sets
+`A2A_AGENTSCHEDULE_CREATOR_POLICY=true` on the operator. The operator reads the
+policy and its binding each time it reconciles a user schedule, and admits none
+while either is missing, loosened or exempts anyone but the operator itself, so with `admissionPolicy.enabled=false` or on
+Kubernetes 1.29 every user schedule reads `Accepted=False`
+(`CreatorPolicyMissing`).
+
+Another, `kube-agents-operator-rbac`, is generated from
+`k8s-operator/config/admission/operator-rbac-policy.yaml`. It holds the
+operator's own RBAC writes to the objects it manages. The operator's
+ServiceAccount may create, update and delete Roles, RoleBindings, ClusterRoles
+and ClusterRoleBindings only when the object carries its
+`app.kubernetes.io/managed-by: platformagent-controller` label. It may update or
+delete one only if it was already the operator's: a `kubeagents:` name, or that
+label (or, for a delete, a legacy `kubeagents-` ClusterRoleBinding with the agent's
+labels). A binding it writes may refer only to its own role of the same name (a Role,
+or a `kubeagents:` ClusterRole) or to `system:auth-delegator`, and may name
+ServiceAccounts only. A ClusterRole it writes may not aggregate, or carry a
+label but the operator's own with the value it sets; on update, a label it
+already had with the same value also passes, unless it's an `aggregate-to-`
+label. Everything it writes has a
+name it renders: `kubeagents:` for cluster-scoped objects, and for a Role or
+RoleBinding that or the agent's name with an A2A component suffix. The operator holds no
+write access to admission policies, so it can't change this one. On Kubernetes
+1.29, or with `admissionPolicy.enabled=false`, the chart renders no policy and
+its notes warn that only the API server's escalation check bounds the
+operator's RBAC writes.
+
 Another, `kube-agents-web-console-cr`, is generated from
 `k8s-operator/config/admission/web-console-cr-policy.yaml` and renders where the
 web console and its environment page are on. It holds the console's
@@ -1489,7 +1593,8 @@ Helm refuses the second install on ownership rather than duplicating them. The
 first release's gateway pod policy also holds the second release's gateway,
 since it derives the install's name from the requester, but the second release's
 operator does not get `A2A_GATEWAY_POD_POLICY`, so features gated on it stay off
-there.
+there. The first release's `kube-agents-operator-rbac` names the first release's
+operator only, so the second release's operator's RBAC writes go unchecked.
 
 ### Quota preflight
 
@@ -1549,10 +1654,10 @@ with `platformAgent.harness.tuning.busReplicas: 1`), the two auth callouts, the 
 verifiers, the console, the A2A gateway, the provisioning Job (counted although it runs to
 completion, because the operator runs it again whenever its spec changes and about daily once
 its TTL removes it, with the rest of the release standing), and the
-`hermes-bridge` container in each agent pod: at the `api` default, or, when `operator.extraEnv`
-sets `A2A_BRIDGE_EXECUTOR` or `A2A_BRIDGE_RESOURCES` in any form, at no less than the agent
-container's size (the operator's fallback under `cli`), raised per key by any readable figure
-in `A2A_BRIDGE_RESOURCES`. The chart bounds the operator's reading of those values from above
+`hermes-bridge` container in each agent pod: at the operator's default, or, when `operator.extraEnv`
+sets `A2A_BRIDGE_RESOURCES` in any form, at no less than the agent
+container's size (a stand-in for an override the chart cannot read), raised per key by any readable figure
+in `A2A_BRIDGE_RESOURCES`. `A2A_BRIDGE_EXECUTOR` does not change the count. The chart bounds the operator's reading of those values from above
 rather than re-implementing it, so it can over-count; it never fails the render on them.
 It also counts the standing pods the operator renders only behind an opt-in operator flag,
 listed with their sizes in `files/flagged-pods.yaml` (such as the OKF memory curator when
@@ -1571,9 +1676,8 @@ election, with one gateway pod of surge room for a rollout, unless `operator.ext
 `A2A_GATEWAY_ELECTION` to `false`. It also counts the
 scope publisher's Job pod, sized in `files/transient-pods.yaml`, which the operator starts every
 15 minutes, one at a time, where the gateway pod admission policy is on (rendered by the chart,
-or `A2A_GATEWAY_POD_POLICY` set through `operator.extraEnv`) and `platformAgent.scope` names a
-folder, organization, Shared VPC host or Metrics Scope. A list added to the `PlatformAgent` by
-hand is not seen. The footprint summary prices that pod as if it ran all month, as it does the
+or `A2A_GATEWAY_POD_POLICY` set through `operator.extraEnv`), whatever `platformAgent.scope`
+declares. The footprint summary prices that pod as if it ran all month, as it does the
 provisioning Job, so it overstates both.
 It counts the session pods the gateway spawns on demand at their cap:
 `platformAgent.harness.tuning.maxSessions` (10 by default) times one session pod, from
@@ -1723,7 +1827,7 @@ also raises the Pod to its per-Pod minimums, 250m CPU and 512 MiB, the manager r
 and the admitted pod differs from the rendered manifest. Either way the manager reads the admitted
 limit. A cluster with bursting admits the manifest as rendered.
 
-### Optional AgentProfiles (`profiles.tse`, `profiles.cluster`, `profiles.fleetAudit`)
+### Optional AgentProfiles (`profiles.tse`, `profiles.cluster`, `profiles.fleetAudit`, `profiles.helpers`)
 
 `profiles.tse.enabled` (default `false`) renders the optional `AgentProfile/tse`
 (GKE Support Agent — Customer-Side Technical Solutions Engineer)
@@ -1758,11 +1862,65 @@ inventory. It takes no target: it reads no cluster itself, and each cluster's
 checks run as a delegated `cluster` task. Its one parameter, `dry_run`, marks a
 shadow run. Its persona is the `persona-fleet-audit`
 image, built from `agents/fleet-audit/persona`, and its report scripts are in the
-`a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+`a2a-worker` image under `/opt/kube-agents/scripts/fleet-audit`. `profiles.fleetAudit.{description,persona.image,harness,allowedTiers,delegates,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a scheduled audit runs
 at. It has no `read` tier until its persona can do an on-demand run, since a
-`read` tier would make it a delegate target of every chat session. No schedule
-runs on it yet.
+`read` tier would make it a delegate target of every chat session. With it
+enabled and the operator's schedules on, the operator runs the
+`compliance-audit-canary` built-in on it daily and the
+`fleet-consistency-drift-canary` built-in weekly, shadow runs that keep their
+reports in the report store and post nothing. Its children go to the `cluster` profile,
+which must list `unattended` for a scheduled run's children.
+
+`profiles.helpers.enabled` (default `false`) renders `AgentProfile/helpers`, which
+runs the install's deterministic helper scripts as script-run tasks: each task
+runs one script from the profile's `spec.scripts` allowlist, with no model turn.
+It ships with an empty allowlist, so it has nothing to run yet; each helper adds
+its script with the schedule that runs it. Its persona is the `persona-helpers`
+image, built from `agents/helpers/persona`, which grants no tools and has no
+skills. It takes no target cluster; its parameters are the persona's fixed
+set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
+`management_project`, `min_age_minutes` and leeway-watch's thresholds), all
+optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
+control its spec. Its one tier is `unattended`, the tier a helper schedule runs
+at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
+prompt task on it (a chat turn, a delegation, a schedule's prompt run).
+Enabling it needs this chart's `AgentProfile` CRD. `helm upgrade` doesn't apply
+`crds/`, so on an install whose CRD predates `scriptsOnly`, `helm upgrade` and
+`helm install` fail at render until you apply them (`upgrade.sh` does).
+`helm template` can't read the installed CRD, so a tool that renders with it
+gets no such check: apply `crds/` first there too.
+
+`profiles.custom` is a list of profiles of your own, rendered when
+`platformAgent.enabled` is set, like the built-ins. Each entry renders one
+`AgentProfile` named by its `name`. It takes `name`, `description` and
+`persona.image`, and optionally `harness.{image,model,maxTurns}`, `allowedTiers` (`read`,
+`unattended` or both; `read` by default), `parameters`, `lifecycle`,
+`concurrency` and `resources`; `values.yaml` shows the defaults.
+
+```yaml
+profiles:
+  custom:
+    - name: finops
+      description: Answers cost questions from billing and usage data.
+      persona:
+        image: registry.example/personas/finops:1.0
+```
+
+`persona.image` is your image's full reference, with a tag or a digest (a bare
+repository is refused), and is used as written: `global.imageRegistry` does not rewrite it, since a mirror
+holds the chart's images and not yours. `harness.image` is the chart's worker,
+as `{repository, tag}`, and follows the mirror and the chart's tag.
+`parameters` repeats the list the persona image declares, in its order. The
+design has the worker refuse a task when the profile's list and the persona's
+differ; nothing checks a custom profile's list for you.
+
+The list takes up to 32 entries. A name is a lowercase DNS label of at most 44 characters, listed once, and not
+`tse`, `cluster`, `fleet-audit`, `helpers`, `platform` or `session`. An entry takes no
+other field of the spec, such as a ServiceAccount of its own, topic grants,
+tools, scripts, a `clusterRef`, a worker `type` or a tier that is a `Tier`
+resource; a profile that needs one is an `AgentProfile` manifest applied
+beside the release (`k8s-operator/examples/`).
 
 ## Uninstalling
 
@@ -1829,6 +1987,17 @@ helm uninstall kube-agents -n kubeagents-system
 ```
 
 ## Notes
+
+- **The release record has a size budget.** Helm stores each revision of the
+  release in a Secret, and Kubernetes refuses one over 1 MiB, so an upgrade
+  whose record passes that fails and leaves the release on its previous
+  revision. `make chart-release-size` computes the record offline, as
+  Helm stores it, with the two default-off settings that render the most turned on, and CI fails it
+  above a threshold that leaves room for an install's own values. This README
+  and `examples/` are left out of the packaged chart (`.helmignore`) for the
+  same reason, so `helm show readme` on the published chart prints nothing;
+  read them here. The developer notes for `templates/_helpers.tpl` are kept out of the
+  package the same way, in [docs/helpers.md](docs/helpers.md), one section per define.
 
 - **Admission webhooks are off by default** (`operator.webhooks.enabled=false`)
   and the chart renders the full wiring when you turn them on: the webhook

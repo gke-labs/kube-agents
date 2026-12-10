@@ -548,14 +548,14 @@ func NewMetrics() *Metrics {
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
 			Name:      teamsAPIDurationName,
-			Help:      "Seconds each Bot Framework call the Teams adapter made through the credential broker's passthrough took, by method (conversations.activities.create, conversations.activities.update, conversations.activities.reactions.add, conversations.activities.reactions.remove, conversations.create, conversations.members.list, other) and outcome (ok, the broker returned Microsoft's response; rate_limited, a 429 from Microsoft; error, any other status or no response).",
+			Help:      "Seconds each Bot Framework call the Teams adapter made through the credential broker's passthrough took, by method (conversations.activities.create, conversations.activities.update, conversations.activities.reactions.add, conversations.activities.reactions.remove, conversations.create, conversations.members.list, conversations.members.get, other) and outcome (ok, the broker returned Microsoft's response; rate_limited, a 429 from Microsoft; error, any other status or no response).",
 			Buckets:   metricsGchatAPIBuckets,
 		}, []string{labelMethod, labelOutcome}),
 		teamsRateLimited: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: metricsNamespace,
 			Subsystem: metricsSubsystem,
 			Name:      teamsRateLimitedName,
-			Help:      "Bot Framework calls Microsoft answered 429 (rate limited), as the credential broker carries its status, by method (conversations.activities.create, conversations.activities.update, conversations.activities.reactions.add, conversations.activities.reactions.remove, conversations.create, conversations.members.list, other).",
+			Help:      "Bot Framework calls Microsoft answered 429 (rate limited), as the credential broker carries its status, by method (conversations.activities.create, conversations.activities.update, conversations.activities.reactions.add, conversations.activities.reactions.remove, conversations.create, conversations.members.list, conversations.members.get, other).",
 		}, []string{labelMethod}),
 		teamsIngressLag: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: metricsNamespace,

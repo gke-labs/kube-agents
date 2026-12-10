@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -17,7 +18,7 @@ import sys
 import threading
 import time
 import urllib.error
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.metadata import entry_points
 from pathlib import Path
@@ -26,7 +27,7 @@ from typing import Any
 import pytest
 
 from devops_bench.agents import AGENTS, AgentResult
-from kube_agents_bench import board, card_wake, harness, transcript, worker_trajectory
+from kube_agents_bench import board, card_wake, harness, model_time, transcript, worker_trajectory
 from kube_agents_bench import inject_transport as inject
 from kube_agents_bench.verifiers import ReplayCardVerifier
 from kube_agents_bench.cases import CaseSpec
@@ -1572,10 +1573,11 @@ def test_the_tunnel_is_torn_down_rather_than_probed(monkeypatch: pytest.MonkeyPa
     assert 4242 not in harness._PF_PROCESSES
 
 
-# --- the opening turn's timing file ------------------------------------------
+# --- the run's timing file ---------------------------------------------------
 #
 # hack/ci-eval-pr.sh sets KUBE_AGENTS_TIMING_FILE per repetition and copies the
-# file beside results.json, where load_run reads turn1_s for the dashboard.
+# file beside results.json, where load_run reads turn1_s for the dashboard and
+# llm_s for the build log.
 
 
 class _FakeClock:
@@ -1624,6 +1626,684 @@ def test_only_the_successful_opening_attempt_is_timed(
     assert json.loads(target.read_text(encoding="utf-8")) == {"turn1_s": 2.5}
     # Written through a temp file, which os.replace consumed.
     assert [p.name for p in tmp_path.iterdir()] == ["timing.json"]
+
+
+# The pod's clock as ``_pod_start`` reads it, for the model-time read's floor.
+_POD_CLOCK = 1_800_000_000
+# The harness's own seconds from asking for that clock to the opening turn's
+# return, as a transport leaves them, and the ceiling the read is handed for
+# them: the floor's own second, and the stretch rounded up.
+_OPENING_AFTER_FLOOR = 29.2
+_OPENING_CEILING = _POD_CLOCK + 31
+_WHOLE_FRONT_DOOR = model_time.READ_PRESENT + '{"calls": 5, "ms": 31200.0, "whole": true, "turns": 1}'
+# The same session as the pod script answers with no floor to hold it against.
+_FLOORLESS_FRONT_DOOR = model_time.READ_PRESENT + '{"calls": 5, "ms": 31200.0, "whole": false, "turns": 1}'
+_PLAIN_ASK = "Provision operator agent in cluster mercury-09."
+
+
+def test_the_runs_model_call_seconds_join_the_opening_turns_in_the_timing_file(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """After the run the front door's session is read from the span store,
+    with the run's floor exported to the read and the second its opening
+    turn had returned by handed to it, and its seconds are added to the
+    file the opening turn wrote."""
+    target = tmp_path / "timing.json"
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    clock = _FakeClock()
+    monkeypatch.setattr(harness, "time", clock)
+    original = harness._post_turn
+
+    def _timed(*args: Any) -> tuple[AgentResult, str]:
+        reply = original(*args)
+        clock.now += 2.5
+        return reply
+
+    monkeypatch.setattr(harness, "_post_turn", _timed)
+    scripts: list[str] = []
+
+    def _shell(script: str, timeout: float) -> str:
+        scripts.append(script)
+        if script == harness._POD_CLOCK_SCRIPT:
+            # The exec that reads the pod's clock takes time of its own, and
+            # the pod reads the clock somewhere inside it.
+            clock.now += 1.5
+            return f"{_POD_CLOCK}\n"
+        if model_time.READ_PRESENT in script:
+            return model_time.READ_PRESENT + '{"calls": 2, "ms": 2210.0, "whole": true, "turns": 1}\n'
+        return ""
+
+    monkeypatch.setattr(harness, "_agent_shell", _shell)
+
+    result = KubeAgentsHarness().run(_PLAIN_ASK)
+
+    assert not result.has_errors()
+    assert json.loads(target.read_text(encoding="utf-8")) == {"turn1_s": 2.5, "llm_s": 2.21, "llm_calls": 2}
+    (read,) = [s for s in scripts if model_time.READ_PRESENT in s]
+    assert _SESSION_ID in read and board.STORE_FILE in read
+    assert read.startswith(f"export {model_time.FLOOR_ENV}={_POD_CLOCK}; ")
+    # The turn returned 4 s after the pod was asked for its clock, the
+    # exec's own 1.5 s among them: the floor's own second, and that stretch.
+    assert read.endswith(f" {model_time.READ_PRESENT} {_POD_CLOCK + 5}")
+
+
+def test_a_run_with_the_delegation_wait_off_writes_its_model_time_as_partial(
+    stub_agent: _StubAgentServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The wait's settle step is where the workers are read. A run that
+    never reaches it may have filed a card whose worker nobody read."""
+    target = tmp_path / "timing.json"
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    monkeypatch.setenv("AGENT_DELEGATION_TIMEOUT", "0")
+
+    def _shell(script: str, timeout: float) -> str:
+        if script == harness._POD_CLOCK_SCRIPT:
+            return f"{_POD_CLOCK}\n"
+        return _WHOLE_FRONT_DOOR if model_time.READ_PRESENT in script else ""
+
+    monkeypatch.setattr(harness, "_agent_shell", _shell)
+
+    result = KubeAgentsHarness().run(_PLAIN_ASK)
+
+    assert not result.has_errors()
+    timing = json.loads(target.read_text(encoding="utf-8"))
+    assert timing[model_time.WHY_KEY] == [harness._WHY_NOT_SETTLED]
+    assert timing[model_time.PARTIAL_KEY] == 31.2 and model_time.SECONDS_KEY not in timing
+
+
+def test_a_model_time_write_that_raises_costs_the_run_its_model_time_and_nothing_else(
+    stub_agent: _StubAgentServer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The write runs outside the base class's safety net, so it is made
+    after the transcript is stashed and under a guard of its own: the run
+    returns its result, the verifiers have this run's transcript, and the
+    file holds no model-time key, this run's or one an earlier run left in
+    a file the opening turn did not rewrite."""
+    target = tmp_path / "timing.json"
+    target.write_text('{"turn1_s": 12.0, "llm_s": 99.0, "llm_calls": 7}', encoding="utf-8")
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    # The opening turn's write replaces the file. Left out here, so the
+    # earlier run's keys are still in it when the model-time write raises.
+    monkeypatch.setattr(harness, "_write_turn_timing", lambda turn1_s: None)
+    monkeypatch.setattr(
+        harness,
+        "_agent_shell",
+        lambda script, timeout: f"{_POD_CLOCK}\n" if script == harness._POD_CLOCK_SCRIPT else "",
+    )
+    stashed_at_the_read: list[Any] = []
+
+    def _raises(*args: Any, **kwargs: Any) -> Any:
+        stashed_at_the_read.append(transcript.get())
+        raise RuntimeError("the read blew up")
+
+    monkeypatch.setattr(model_time, "read_front_door", _raises)
+    transcript.clear()
+
+    with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
+        result = KubeAgentsHarness().run(_PLAIN_ASK)
+
+    assert not result.has_errors()
+    assert "the run's model time was not written" in caplog.text and "the read blew up" in caplog.text
+    (at_the_read,) = stashed_at_the_read
+    assert at_the_read is not None and at_the_read.output == result.output
+    assert transcript.get() is at_the_read
+    assert json.loads(target.read_text(encoding="utf-8")) == {"turn1_s": 12.0}
+
+
+def _timed_result(**metadata: Any) -> AgentResult:
+    """An api run's result: settled with no card, and the opening turn's return on record."""
+    result = AgentResult(output="done", trajectory=[])
+    result.metadata.update(
+        {
+            "session_id": _SESSION_ID,
+            "worker_trajectory": None,
+            harness._META_OPENING_AFTER_FLOOR: _OPENING_AFTER_FLOOR,
+            **metadata,
+        }
+    )
+    return result
+
+
+def _timing_after(result: AgentResult, target: Path, prompt: str = _PLAIN_ASK) -> dict[str, Any]:
+    """The timing file after the model-time write, without a partial sum's
+    reasons: :func:`_why_after` reads those, so each test here names numbers only."""
+    harness._write_model_time(result, prompt, _POD_CLOCK)
+    timing = json.loads(target.read_text(encoding="utf-8"))
+    timing.pop(model_time.WHY_KEY, None)
+    return timing
+
+
+def _why_after(result: AgentResult, target: Path, prompt: str = _PLAIN_ASK) -> list[str] | None:
+    """The reasons the model-time write left beside a partial sum; ``None`` when it left none."""
+    harness._write_model_time(result, prompt, _POD_CLOCK)
+    return json.loads(target.read_text(encoding="utf-8")).get(model_time.WHY_KEY)
+
+
+@pytest.fixture
+def timing_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """A timing file the opening turn already wrote, and a front door read whole."""
+    target = tmp_path / "timing.json"
+    target.write_text('{"turn1_s": 12.0}', encoding="utf-8")
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: _WHOLE_FRONT_DOOR)
+    return target
+
+
+def test_the_model_time_adds_the_workers_sessions_to_the_front_doors(timing_file: Path) -> None:
+    result = _timed_result(
+        worker_trajectory={
+            "cards": [
+                {"sessions": [{"model_time": {"calls": 4, "ms": 32600.0, "whole": True}}]},
+                {"sessions": [{"model_time": {"calls": 1, "ms": 1000.0, "whole": True}}]},
+            ]
+        }
+    )
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_s": 64.8, "llm_calls": 10}
+
+
+@pytest.mark.parametrize(
+    "workers",
+    [
+        # A worker session with no span in its store.
+        {"cards": [{"sessions": [{"model_time": {"calls": 4, "ms": 32600.0, "whole": True}}, {"model_time": None}]}]},
+        # A worker session whose store trimmed into the run, or that was continued.
+        {"cards": [{"sessions": [{"model_time": {"calls": 4, "ms": 32600.0, "whole": False}}]}]},
+        # An entry from a read that does not say (a script that files no ``whole``).
+        {"cards": [{"sessions": [{"model_time": {"calls": 4, "ms": 32600.0}}]}]},
+    ],
+    ids=["untimed-worker", "worker-not-whole", "worker-says-nothing"],
+)
+def test_a_sum_that_misses_part_of_a_worker_is_written_as_partial(timing_file: Path, workers: dict) -> None:
+    timing = _timing_after(_timed_result(worker_trajectory=workers), timing_file)
+    assert timing == {"turn1_s": 12.0, "llm_partial_s": 63.8, "llm_calls": 9}
+
+
+def test_a_front_door_session_not_read_in_full_makes_the_sum_partial(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        harness, "_agent_shell", lambda script, timeout: model_time.READ_PRESENT + '{"calls": 5, "ms": 31200.0, "whole": false}'
+    )
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+
+
+def test_a_gap_in_the_worker_read_makes_the_sum_partial(timing_file: Path) -> None:
+    """The settle step writes the gap entry both when the worker read could
+    not run after a delegation and when it left a card or session unread."""
+    result = _timed_result(worker_trajectory=None)
+    result.trajectory.append(worker_trajectory.gap_entry([worker_trajectory.UNREAD_CAPTURE_GAP]))
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        # Every directive the harness knows, so a new one joins this test with its registration.
+        *harness._KNOWN_DIRECTIVES,
+        # One no reader here knows yet is a directive all the same.
+        harness.profile_hook.BENCH_DIRECTIVE + "some-later-flow",
+    ],
+)
+def test_a_directive_runs_sum_is_partial_whatever_was_read(timing_file: Path, directive: str) -> None:
+    """A directive run holds conversations the one session id does not name:
+    a second turn's session, filler conversations, a throwaway profile's."""
+    prompt = f"  {directive}\n{_PLAIN_ASK}"
+    assert _timing_after(_timed_result(), timing_file, prompt) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+    # The same result on an ordinary ask is whole.
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0, "llm_s": 31.2, "llm_calls": 5}
+
+
+def test_workers_timed_with_no_front_door_session_known_are_partial(
+    timing_file: Path, no_cluster_exec: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Slack transport names no session; neither does an inject reply
+    with no contextId. What the workers took is then a part."""
+    result = AgentResult(output="done", trajectory=[])
+    result.metadata["worker_trajectory"] = {
+        "cards": [{"sessions": [{"model_time": {"calls": 4, "ms": 32600.0, "whole": True}}]}]
+    }
+    seen: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: seen.append(script) or "")
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_partial_s": 32.6, "llm_calls": 4}
+    assert seen == [], "no session to read: no exec"
+
+
+_CONTEXT_ID = "ctx-7d2a"
+
+
+def _door_result(**said: Any) -> AgentResult:
+    """An inject run's result: the door's contextId, no api session id, and what the door said ran the turn."""
+    result = AgentResult(output="done", trajectory=[])
+    result.metadata.update(
+        {
+            "context_id": _CONTEXT_ID,
+            "worker_trajectory": None,
+            harness._META_OPENING_AFTER_FLOOR: _OPENING_AFTER_FLOOR,
+            **said,
+        }
+    )
+    return result
+
+
+def test_an_inject_run_the_platform_agent_ran_alone_is_whole(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The door's contextId names the session, and the door's word that the
+    task ran on no session pod and minted no child makes its calls the run's."""
+    reads: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: reads.append(script) or _WHOLE_FRONT_DOOR)
+    timing = _timing_after(_door_result(session_pod="", child_count=0), timing_file)
+    assert timing == {"turn1_s": 12.0, "llm_s": 31.2, "llm_calls": 5}
+    (read,) = reads
+    assert board.api_session_id(_CONTEXT_ID) in read
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        {"session_pod": "session-7c9f", "child_count": 1},
+        {"session_pod": "session-7c9f", "child_count": 0},
+        {"session_pod": "", "child_count": 2},
+        {"child_count": 0},
+        {"session_pod": ""},
+        {"session_pod": None, "child_count": None},
+        {"session_pod": "", "child_count": False},
+        {},
+    ],
+    ids=[
+        "session-pod-that-delegated",
+        "session-pod",
+        "child-tasks",
+        "door-older-than-the-pod-field",
+        "no-child-count",
+        "no-task-to-look-at",
+        "a-bool-is-not-a-count",
+        "said-nothing",
+    ],
+)
+def test_an_inject_run_the_door_does_not_vouch_for_is_partial(timing_file: Path, said: dict[str, Any]) -> None:
+    """A turn on a session pod, or a chain that minted child tasks, made
+    calls that are in no store read here or that the session read here is
+    not known to hold all of, and a door that does not say is not a yes."""
+    timing = _timing_after(_door_result(**said), timing_file)
+    assert timing == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+
+
+def test_the_api_transports_session_needs_no_word_from_the_door(timing_file: Path) -> None:
+    """Its session id is the API server's own: the turn ran in that session whatever a door would say."""
+    assert _timing_after(_timed_result(context_id=_CONTEXT_ID), timing_file) == {
+        "turn1_s": 12.0,
+        "llm_s": 31.2,
+        "llm_calls": 5,
+    }
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        f"{harness.DELEGATION_CEILING_MARKER}: delegated tasks did not finish within 900s: t_card01 (running)",
+        "delegated tasks did not finish within 900s: t_card02 (running)",
+        "task task-1 did not reach a terminal state within 600s; the stop was sent",
+    ],
+    ids=["ceiling-nothing-delivered", "ceiling-part-delivered", "turn-cut-off"],
+)
+def test_a_run_that_recorded_an_error_is_partial(timing_file: Path, error: str) -> None:
+    """An agent stopped inside a model call writes no span of it, and each
+    way the harness stops one puts a line on ``errors``."""
+    result = _timed_result()
+    result.errors.append(error)
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+
+
+def _worker_summary(entry: Any) -> dict[str, Any]:
+    return {"cards": [{"sessions": [{"model_time": entry}]}]}
+
+
+def _attempted_summary(*outcomes: Any) -> dict[str, Any]:
+    """A worker read whose one card ran an attempt per outcome, its session timed whole."""
+    summary = _worker_summary({"calls": 4, "ms": 32600.0, "whole": True})
+    summary["cards"][0]["run_outcomes"] = [{"profile": "cluster-abc", "outcome": outcome} for outcome in outcomes]
+    return summary
+
+
+def _gapped_result() -> AgentResult:
+    result = _timed_result(worker_trajectory=None)
+    result.trajectory.append(worker_trajectory.gap_entry([worker_trajectory.UNREAD_CAPTURE_GAP]))
+    return result
+
+
+def _errored_result() -> AgentResult:
+    result = _timed_result()
+    result.errors.append("task task-1 did not reach a terminal state within 600s; the stop was sent")
+    return result
+
+
+def _unsettled_result() -> AgentResult:
+    """A run whose wait never reached the settle step: the wait turned off, a flow that returned before it."""
+    result = _timed_result()
+    del result.metadata["worker_trajectory"]
+    return result
+
+
+def _unstamped_result() -> AgentResult:
+    """A run with no record of when its opening turn returned."""
+    result = _timed_result()
+    del result.metadata[harness._META_OPENING_AFTER_FLOOR]
+    return result
+
+
+def _answering(entry: str) -> Callable[[str, float], str]:
+    """A shell whose front-door read answers ``entry``."""
+    return lambda script, timeout: model_time.READ_PRESENT + entry
+
+
+def test_the_front_door_is_read_up_to_the_second_its_opening_turn_had_returned_by(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: reads.append(script) or _WHOLE_FRONT_DOOR)
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0, "llm_s": 31.2, "llm_calls": 5}
+    (read,) = reads
+    assert read.endswith(f" {model_time.READ_PRESENT} {_OPENING_CEILING}")
+
+
+@pytest.mark.parametrize(
+    ("floor", "after", "ceiling"),
+    [
+        (_POD_CLOCK, _OPENING_AFTER_FLOOR, _OPENING_CEILING),
+        (_POD_CLOCK, 30, _POD_CLOCK + 31),
+        (_POD_CLOCK, 0.001, _POD_CLOCK + 2),
+        (_POD_CLOCK, 0.0, _POD_CLOCK + 1),
+        (None, _OPENING_AFTER_FLOOR, None),
+        (_POD_CLOCK, None, None),
+        (_POD_CLOCK, -0.5, None),
+        (_POD_CLOCK, True, None),
+        (_POD_CLOCK, "29.2", None),
+    ],
+    ids=[
+        "rounded-up",
+        "a-whole-stretch",
+        "any-fraction-is-a-second",
+        "no-stretch",
+        "no-floor",
+        "no-stretch-recorded",
+        "negative",
+        "a-bool",
+        "text",
+    ],
+)
+def test_the_opening_ceiling_is_the_floors_second_and_the_stretch_rounded_up(
+    floor: int | None, after: Any, ceiling: int | None
+) -> None:
+    """An upper bound: the pod read its clock after the harness asked, and
+    the clock was less than a second past the floor it gave."""
+    metadata = {} if after is None else {harness._META_OPENING_AFTER_FLOOR: after}
+    assert harness._opening_ceiling(floor, metadata) == ceiling
+
+
+def test_a_run_with_no_record_of_its_opening_turns_return_is_partial(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Read with no ceiling, the session's later turns are in the sum."""
+    reads: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: reads.append(script) or _WHOLE_FRONT_DOOR)
+    assert _timing_after(_unstamped_result(), timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+    (read,) = reads
+    assert read.endswith(f" {model_time.READ_PRESENT} ''")
+
+
+@pytest.mark.parametrize(
+    "turns",
+    [', "turns": 2', ', "turns": 0', ', "turns": null', ', "turns": true', ', "turns": "1"', ""],
+    ids=["a-second-turn", "no-turn", "store-cannot-say", "a-bool", "text", "a-script-that-does-not-say"],
+)
+def test_a_front_door_that_does_not_show_one_turn_begun_is_partial(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch, turns: str
+) -> None:
+    """A wake that came early, or an attempt the harness gave up on, runs
+    beside the opening turn in its session: two calls at once leave one
+    span, and one still running leaves none. Only a one is the turn alone."""
+    monkeypatch.setattr(harness, "_agent_shell", _answering('{"calls": 5, "ms": 31200.0, "whole": true%s}' % turns))
+    assert _why_after(_timed_result(), timing_file) == [harness._WHY_OTHER_TURN]
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["", model_time.READ_PRESENT + '{"error": "database is locked"}', model_time.READ_PRESENT + "not json"],
+    ids=["no-reply", "error", "broken"],
+)
+def test_a_front_door_read_that_did_not_answer_is_named_as_that(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    """Not as a session with no span: the read said nothing of the session.
+    What the workers took is written as the part it is."""
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: reply)
+    result = _timed_result(worker_trajectory=_worker_summary({"calls": 4, "ms": 32600.0, "whole": True}))
+    assert _why_after(result, timing_file) == [harness._WHY_FRONT_UNREAD]
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_partial_s": 32.6, "llm_calls": 4}
+
+
+def test_a_front_door_with_no_call_in_its_opening_turn_is_an_untimed_session(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(harness, "_agent_shell", _answering("null"))
+    result = _timed_result(worker_trajectory=_worker_summary({"calls": 4, "ms": 32600.0, "whole": True}))
+    assert _why_after(result, timing_file) == [model_time.UNTIMED_SESSIONS % 1]
+
+
+@pytest.mark.parametrize(
+    "named",
+    [
+        [worker_trajectory.WITHHELD_ENTRIES_GAP],
+        [worker_trajectory.CALL_CAP_GAP],
+        [worker_trajectory.CALL_CAP_GAP, worker_trajectory.WITHHELD_ENTRIES_GAP],
+    ],
+    ids=["entries-withheld", "call-cap", "both"],
+)
+def test_a_gap_that_costs_no_session_its_entry_leaves_the_sum_whole(timing_file: Path, named: list[str]) -> None:
+    """The inject wait's withholding and the tool-call cap drop tool calls
+    from the trajectory; every session is still in the map, timed."""
+    result = _timed_result(worker_trajectory=_worker_summary({"calls": 4, "ms": 32600.0, "whole": True}))
+    result.trajectory.append(worker_trajectory.gap_entry(named))
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_s": 63.8, "llm_calls": 9}
+
+
+@pytest.mark.parametrize(
+    ("result", "prompt", "why"),
+    [
+        (_timed_result, f"{card_wake.QUESTION_DIRECTIVE}\n{_PLAIN_ASK}", [harness._WHY_DIRECTIVE]),
+        (_unsettled_result, _PLAIN_ASK, [harness._WHY_NOT_SETTLED]),
+        (_gapped_result, _PLAIN_ASK, [harness._WHY_WORKER_GAP]),
+        (
+            lambda: _timed_result(worker_trajectory=_attempted_summary("timed_out", "completed")),
+            _PLAIN_ASK,
+            [harness._WHY_WORKER_STOPPED],
+        ),
+        (_errored_result, _PLAIN_ASK, [harness._WHY_ERROR]),
+        (lambda: _door_result(session_pod="session-7c9f", child_count=1), _PLAIN_ASK, [harness._WHY_DOOR_SILENT]),
+        (_unstamped_result, _PLAIN_ASK, [harness._WHY_NO_CEILING]),
+        (
+            lambda: _timed_result(worker_trajectory=_worker_summary(None)),
+            _PLAIN_ASK,
+            [model_time.UNTIMED_SESSIONS % 1],
+        ),
+        (
+            lambda: _timed_result(worker_trajectory=_worker_summary({"calls": 4, "ms": 32600.0, "whole": False})),
+            _PLAIN_ASK,
+            [model_time.PARTIAL_SESSIONS % 1],
+        ),
+    ],
+    ids=[
+        "directive",
+        "never-settled",
+        "worker-gap",
+        "worker-stopped",
+        "error",
+        "door",
+        "no-ceiling",
+        "untimed-session",
+        "session-not-whole",
+    ],
+)
+def test_a_partial_sum_says_why_beside_it(
+    timing_file: Path, result: Callable[[], AgentResult], prompt: str, why: list[str]
+) -> None:
+    """The harness's own log is not shown by default, so the file carries the reasons."""
+    assert _why_after(result(), timing_file, prompt) == why
+
+
+def test_an_attempt_hermes_closed_over_its_worker_makes_the_sum_a_part(timing_file: Path) -> None:
+    """The card finished on a later attempt and the run holds no error, yet a
+    call the stopped worker was inside left no span: the sum is not vouched for."""
+    result = _timed_result(worker_trajectory=_attempted_summary("timed_out", "completed"))
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_partial_s": 63.8, "llm_calls": 9}
+
+
+def test_attempts_their_workers_ended_leave_the_sum_whole(timing_file: Path) -> None:
+    """A worker that blocked its card and a later one that completed it each ended on its own word."""
+    result = _timed_result(worker_trajectory=_attempted_summary("blocked", "completed"))
+    assert _timing_after(result, timing_file) == {"turn1_s": 12.0, "llm_s": 63.8, "llm_calls": 9}
+
+
+def test_a_partial_sum_names_every_reason_it_has(timing_file: Path) -> None:
+    result = _errored_result()
+    result.metadata["worker_trajectory"] = _worker_summary({"calls": 4, "ms": 32600.0, "whole": False})
+    assert _why_after(result, timing_file, f"{card_wake.QUESTION_DIRECTIVE}\n{_PLAIN_ASK}") == [
+        harness._WHY_DIRECTIVE,
+        harness._WHY_ERROR,
+        model_time.PARTIAL_SESSIONS % 1,
+    ]
+
+
+def test_the_reasons_a_sum_is_a_part_are_sentences_no_two_alike() -> None:
+    """``llm_partial_why`` is read by a person with no log beside it."""
+    reasons = [
+        harness._WHY_DIRECTIVE,
+        harness._WHY_NOT_SETTLED,
+        harness._WHY_WORKER_GAP,
+        harness._WHY_WORKER_STOPPED,
+        harness._WHY_ERROR,
+        harness._WHY_DOOR_SILENT,
+        harness._WHY_FRONT_UNREAD,
+        harness._WHY_NO_FRONT_DOOR,
+        harness._WHY_NO_FLOOR,
+        harness._WHY_NO_CEILING,
+        harness._WHY_OTHER_TURN,
+        model_time.UNTIMED_SESSIONS % 1,
+        model_time.PARTIAL_SESSIONS % 1,
+    ]
+    assert len(set(reasons)) == len(reasons)
+    assert all(len(r.split()) > 3 for r in reasons)
+
+
+def test_a_whole_sum_carries_no_reason(timing_file: Path) -> None:
+    assert _why_after(_timed_result(), timing_file) is None
+    assert json.loads(timing_file.read_text(encoding="utf-8")) == {"turn1_s": 12.0, "llm_s": 31.2, "llm_calls": 5}
+
+
+@pytest.mark.parametrize(
+    ("reply", "why"),
+    [
+        # As the pod script answers with no floor: it calls no session whole.
+        (_FLOORLESS_FRONT_DOOR, [harness._WHY_NO_FLOOR, model_time.PARTIAL_SESSIONS % 1]),
+        # A read that called the session whole all the same is not believed.
+        (_WHOLE_FRONT_DOOR, [harness._WHY_NO_FLOOR]),
+    ],
+    ids=["as-the-pod-script-answers", "a-read-that-says-whole"],
+)
+def test_a_run_whose_pod_clock_was_not_read_is_a_part_whatever_the_read_answers(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch, reply: str, why: list[str]
+) -> None:
+    """Without the floor the read tested nothing against the run's start.
+    The cause is named either way, beside the count of sessions the pod
+    script did not call whole; the opening turn's bound is built on the
+    floor, so it is not named as unknown beside them."""
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: reply)
+    harness._write_model_time(_timed_result(), _PLAIN_ASK, None)
+    assert json.loads(timing_file.read_text(encoding="utf-8")) == {
+        "turn1_s": 12.0,
+        "llm_partial_s": 31.2,
+        "llm_calls": 5,
+        "llm_partial_why": why,
+    }
+
+
+def test_a_stale_files_model_time_never_outlives_the_run_that_wrote_it(
+    timing_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A caller that reuses the file gets this run's keys or none: an earlier
+    run's whole sum is not left beside a later run's part, or its nothing."""
+    timing_file.write_text(
+        '{"turn1_s": 12.0, "llm_s": 99.0, "llm_partial_s": 98.0, "llm_calls": 7, "llm_partial_why": ["stale"]}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        harness, "_agent_shell", lambda script, timeout: model_time.READ_PRESENT + '{"calls": 5, "ms": 31200.0, "whole": false}'
+    )
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0, "llm_partial_s": 31.2, "llm_calls": 5}
+    timing_file.write_text('{"turn1_s": 12.0, "llm_s": 99.0, "llm_calls": 7}', encoding="utf-8")
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: "")
+    assert _timing_after(_timed_result(), timing_file) == {"turn1_s": 12.0}
+
+
+def test_the_opening_turns_write_replaces_the_timing_file(timing_file: Path) -> None:
+    """As before the model time shared the file: a turn timing written into a
+    reused file leaves nothing of the earlier run there."""
+    timing_file.write_text('{"turn1_s": 12.0, "llm_s": 99.0, "llm_calls": 7}', encoding="utf-8")
+    harness._write_turn_timing(2.0)
+    assert json.loads(timing_file.read_text(encoding="utf-8")) == {"turn1_s": 2.0}
+
+
+def test_no_model_time_is_read_or_written_without_the_timing_file(
+    no_cluster_exec: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("KUBE_AGENTS_TIMING_FILE", raising=False)
+    harness._write_model_time(_timed_result(), _PLAIN_ASK, _POD_CLOCK)
+    assert no_cluster_exec == []
+
+
+def test_a_run_with_no_timed_session_adds_nothing_to_the_timing_file(
+    no_cluster_exec: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    target = tmp_path / "timing.json"
+    target.write_text('{"turn1_s": 12.0}', encoding="utf-8")
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    result = AgentResult(output="done", trajectory=[])
+    result.metadata["context_id"] = "ctx-1"
+    harness._write_model_time(result, _PLAIN_ASK, None)
+    # The inject door's session is asked for and the read does not answer (the stub answers nothing).
+    (read,) = no_cluster_exec
+    assert board.api_session_id("ctx-1") in read
+    assert model_time.FLOOR_ENV not in read.partition(";")[0], "no floor known: none exported"
+    assert json.loads(target.read_text(encoding="utf-8")) == {"turn1_s": 12.0}
+
+
+def test_a_run_that_names_no_session_and_no_worker_leaves_no_timing_file(
+    no_cluster_exec: list[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The Slack transport's result: nothing to read, and no file made for it."""
+    target = tmp_path / "timing.json"
+    monkeypatch.setenv("KUBE_AGENTS_TIMING_FILE", str(target))
+    harness._write_model_time(AgentResult(output="done", trajectory=[]), _PLAIN_ASK, _POD_CLOCK)
+    assert no_cluster_exec == []
+    assert not target.exists()
+
+
+def test_the_settle_step_hands_the_worker_read_a_shell_that_exports_the_floor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: seen.append(script) or "")
+    shells: list[Any] = []
+    monkeypatch.setattr(harness.worker_trajectory, "capture", lambda shell, awaited, to: shells.append(shell))
+    KubeAgentsHarness._settle(AgentResult(output="done", trajectory=[]), [], ["t_card01"], floor=_POD_CLOCK)
+    seen.clear()
+    shells[-1]("the worker read", 1.0)
+    assert seen == [f"export {model_time.FLOOR_ENV}={_POD_CLOCK}; the worker read"]
 
 
 def test_no_timing_file_without_the_variable(
@@ -4478,6 +5158,35 @@ def test_a_purge_that_printed_nothing_is_owed_from_the_shell(
     assert "could not delete the board rows of cards t_1, t_kid; owed to a later purge" in caplog.text
 
 
+def test_the_pod_clock_script_sees_only_a_pending_file_younger_than_the_purge_gives_up_at(tmp_path: Path) -> None:
+    """A pending file the retry could never clear must not mark every later repetition for good:
+    one older than the purge's own 24 h limit is not reported, a fresh one is, and a pod with no
+    ``find`` still sees any file (the retry is never silently skipped)."""
+    pending = tmp_path / "pending"
+    pending.mkdir()
+    script = harness._POD_CLOCK_SCRIPT.replace(harness._PURGE_PENDING_DIR, str(pending))
+
+    def run(path: str) -> list[str]:
+        out = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, env={"PATH": path}, check=True)
+        return out.stdout.split()[1:]
+
+    stale = pending / f"old{harness._PURGE_PENDING_SUFFIX}"
+    stale.write_text("{}")
+    old = time.time() - harness._PURGE_PENDING_MAX_AGE_SECONDS - 3600
+    os.utime(stale, (old, old))
+    assert run("/usr/bin:/bin") == []
+
+    (pending / f"new{harness._PURGE_PENDING_SUFFIX}").write_text("{}")
+    assert run("/usr/bin:/bin") == [harness._PURGE_PENDING_PRESENT]
+
+    (pending / f"new{harness._PURGE_PENDING_SUFFIX}").unlink()
+    no_find = tmp_path / "bin"
+    no_find.mkdir()
+    for tool in ("date", "head"):
+        (no_find / tool).symlink_to(subprocess.run(["/usr/bin/which", tool], capture_output=True, text=True).stdout.strip())
+    assert run(str(no_find)) == [harness._PURGE_PENDING_PRESENT]
+
+
 def test_the_owe_script_writes_what_the_purge_script_reads(tmp_path: Path) -> None:
     """The shell's file and the script's agree: a shell-owed purge is retried like any other."""
     kb = _purge_board(tmp_path)
@@ -4513,10 +5222,62 @@ def test_a_run_retries_owed_purges_before_its_agent_is_invoked(
     stub_agent.turns = [_turn(_text("No delegation needed; the answer is 42."))]
 
     with caplog.at_level("WARNING", logger="kube_agents_bench.harness"):
-        KubeAgentsHarness().run("What is six times seven?")
+        result = KubeAgentsHarness().run("What is six times seven?")
 
     assert turns_at_retry == [0]
     assert "cards t_prev, left by an earlier run's purge, are still on the board" in caplog.text
+    # #4658: t_prev's summary can reach this run's digest, so the record says it is not independent.
+    (marker,) = [e for e in result.errors if harness.NOT_INDEPENDENT_MARKER in e]
+    assert marker.startswith(f"{harness.NOT_INDEPENDENT_MARKER}: cards t_prev, which an earlier run's purge owed")
+
+
+def test_a_run_whose_owed_purges_all_cleared_is_not_marked(
+    stub_agent: _StubAgentServer, instant_polls: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The twin: the retry deleted everything owed, so nothing of an earlier run is left to read."""
+    def _shell(script: str, timeout: float) -> str:
+        if script == harness._POD_CLOCK_SCRIPT:
+            return f"{_FLOOR}\n{harness._PURGE_PENDING_PRESENT}\n"
+        return "purged\n" if _is_purge(script) else ""
+
+    monkeypatch.setattr(harness, "_agent_shell", _shell)
+    stub_agent.turns = [_turn(_text("No delegation needed; the answer is 42."))]
+
+    result = KubeAgentsHarness().run("What is six times seven?")
+
+    assert not any(harness.NOT_INDEPENDENT_MARKER in e for e in result.errors), result.errors
+
+
+@pytest.mark.parametrize(
+    ("out", "want"),
+    [
+        ("purged\n", None),
+        ("foreign t_old\npurged\n", None),
+        ("kept t_x\npending t_x\npurged\n", "cards t_x, which an earlier run's purge owed"),
+        ("", "the retry of the purges earlier runs left pending failed"),
+        ("kept t_x\n", "cards t_x, which an earlier run's purge owed"),
+    ],
+)
+def test_a_retry_returns_why_the_run_is_not_independent(
+    monkeypatch: pytest.MonkeyPatch, out: str, want: str | None
+) -> None:
+    """A card still owed, or a retry that never finished, is a reason; a clean retry, or a card the
+    floor leaves for good (an earlier run's that was never owed, already warned about), is not."""
+    monkeypatch.setattr(harness, "_agent_shell", lambda script, timeout: out)
+    got = harness._retry_pending_purges(5.0)
+    assert got == want if want is None else got.startswith(want)
+
+
+def test_a_record_is_marked_not_independent_on_one_line_naming_each_cause() -> None:
+    """A second cause joins the one line; an earlier cause (the pre-run retry's, added after the
+    run returns) leads, so the record names what happened first first."""
+    result = AgentResult(output="", trajectory=[], errors=["something else"])
+    harness._mark_not_independent(result, "the wait's")
+    harness._mark_not_independent(result, "the retry's", earlier=True)
+    assert result.errors == ["something else", f"{harness.NOT_INDEPENDENT_MARKER}: the retry's; and the wait's"]
+    harness._mark_not_independent(result, "a later one")
+    assert result.errors[1].endswith("; and the wait's; and a later one")
+    assert sum(harness.NOT_INDEPENDENT_MARKER in e for e in result.errors) == 1
 
 
 def test_the_pod_clock_read_is_the_floor_or_none(

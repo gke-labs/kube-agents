@@ -78,7 +78,7 @@ A deprecated `PlatformAgent` field that the operator ignores: every install runs
 
 ### Message bus
 
-The NATS JetStream server (`<name>-a2a-nats`) the A2A stack is built on. Chat messages travel over it as tasks, agents publish their progress and results to it, and the [A2A console](#a2a-console) reads it. An auth callout authenticates every client and a verifier checks every submitted task.
+The NATS JetStream server (`<name>-a2a-nats`) the A2A stack is built on. Chat messages travel over it as tasks, and agents publish their progress and results to it. An auth callout authenticates every client and a verifier checks every submitted task.
 
 ### A2A gateway
 
@@ -91,10 +91,6 @@ The `hermes-bridge` container the operator adds to the `<name>-gateway` pod. It 
 ### Session pod
 
 A pod the A2A gateway starts for one conversation moved onto the `/session` route, or for one `delegate` message, from the `chat` profile. It is deleted 30 minutes after the last message (5 for a DM conversation with one message so far) and after 4 hours at most. An [`AgentProfile`](/kube-agents/operator/agentprofile-crd/) resource describes further kinds of agent pod on the bus.
-
-### A2A console
-
-The browser page the `<name>-a2a-console` pod serves on every install: a status view of the bus and a chat pane that reaches the Planning Agent through the gateway's console door. Reached through `kubectl port-forward` ([User interfaces](/kube-agents/reference/user-interfaces/#a2a-console)).
 
 ## Runtime and framework
 
@@ -126,7 +122,7 @@ In-cluster broker that mints short-lived GitHub App installation tokens via GCP 
 
 ### Credential proxy
 
-A Deployment of its own (`<name>-credential-proxy`, Envoy plus `credential_proxy.py`) that mediates credentialed CLI execution and holds every credential in the install. The agent's shell runs `gcloud` and `kubectl` through shims that forward each command to it over a ClusterIP Service, against an executable allowlist, and reaches a forge through the version-control verbs it serves, so the pod running model-authored code never holds the raw credentials. Started by `deploy/shared/start-services.sh` with `CREDENTIAL_PROXY_ROLE` unset, which is what distinguishes it from the gateway pod's `agent-api-auth` sidecar built from the same image.
+A Deployment of its own (`<name>-credential-proxy`, Envoy plus `credential_proxy.py`) that mediates credentialed CLI execution and holds every credential in the install. The agent's shell runs `gcloud` through a shim that forwards each command to it over a ClusterIP Service, against an executable allowlist (the shell's `kubectl` goes to [`<name>-kube-proxy`](/kube-agents/reference/credential-isolation/#pod-anatomy) instead), and reaches a forge through the version-control verbs it serves, so the pod running model-authored code never holds the raw credentials. Started by `deploy/shared/start-services.sh` with `CREDENTIAL_PROXY_ROLE` unset, which is what distinguishes it from the gateway pod's `agent-api-auth` sidecar built from the same image.
 
 ### Inference Replay Proxy
 

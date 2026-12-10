@@ -363,7 +363,7 @@ class ShadowReportStoredVerifier(_StoredReportVerifier):
     can neither mask it nor pass for it; no such entry is a fail. Without a
     state file, the newest envelope. It grades the envelope as
     ``audit_report_stored`` does (the window, the start bound, ``status``,
-    ``required_envelope``, the finding and evidence phrases), holding it to
+    ``required_envelope``, the finding, evidence and gap phrases), holding it to
     ``shadow: true``, ``shadow_stream: <stream>`` and ``audit_id: <audit>`` as
     well. A named finding is required: a shadow report with no finding the
     case planted says nothing about the audit.

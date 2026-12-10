@@ -206,6 +206,7 @@ class OneProject(ScanHarness):
         # reds no leased run, so a 403 on the project is the change's.
         self.assertTrue(pool_state.passes_leases("gke/host-otel-scope"))
         self.assertTrue(pool_state.passes_leases(verifier.FINDING_COMPUTE_SWEEPER_MISSING))
+        self.assertTrue(pool_state.passes_leases("iam/platform-gsa/missing/calendar-mode-advice-role"))
         self.assertFalse(pool_state.passes_leases(FINDING))
         self.assertFalse(pool_state.passes_leases("gke/cluster/seeded-b"))
         self.assertTrue(pool_state.passes_leases(verifier.FINDING_FORGE_ZONE_MISSING))
@@ -219,10 +220,19 @@ class OneProject(ScanHarness):
         self.assertTrue(pool_state.passes_leases(verifier.FINDING_CONFIG_MANAGEMENT_API))
         self.assertTrue(pool_state.passes_leases(verifier.FINDING_FLEET_RECONCILER_GKEHUB))
         candidates = (
-            (FINDING, "gke/host-otel-scope", verifier.FINDING_COMPUTE_SWEEPER_MISSING, "gke/cluster/seeded-b", verifier.FINDING_DNS_API)
+            (
+                FINDING,
+                "gke/host-otel-scope",
+                verifier.FINDING_COMPUTE_SWEEPER_MISSING,
+                "iam/platform-gsa/missing/calendar-mode-advice-role",
+                "gke/cluster/seeded-b",
+                verifier.FINDING_DNS_API,
+            )
             + tuple(verifier.FORGE_FINDINGS)
             + tuple(verifier.GEMINI_KEY_FINDINGS)
             + (verifier.FINDING_CONFIG_MANAGEMENT_API, verifier.FINDING_FLEET_RECONCILER_GKEHUB)
+            + tuple(verifier.FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in verifier.FLEET_RECONCILER_BACKFILL_ROLES)
+            + ("iam/fleet-reconciler/missing/roles/container.admin",)
         )
         self.assertEqual(frozenset(f for f in candidates if pool_state.passes_leases(f)), verifier.LEASE_SILENT_FINDINGS)
 

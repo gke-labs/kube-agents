@@ -8,7 +8,7 @@ which is when the hermes-bridge container, the provisioning Job and the A2A gate
 the first-pass golden, platformagent.yaml, has none of the three) and writes them to a file
 the chart reads with `.Files.Get` as `operatorRendered`: the agent pod (with the
 hermes-bridge container), the shell sandbox, the credential proxy, the kube proxy, the A2A
-stack (NATS, the auth callouts, the verifiers, the console, the A2A gateway and the
+stack (NATS, the auth callouts, the verifiers, the A2A gateway and the
 provisioning Job) and every claim, the NATS JetStream claims among them. The A2A stack is
 required: a golden without it is refused rather than summed to a smaller footprint.
 
@@ -82,6 +82,11 @@ _SESSION_ENV = {
 }
 _MAX_SESSIONS_ENV = "A2A_MAX_SESSIONS"
 _SESSION_EPHEMERAL_CONSTANT = "DefaultSessionEphemeralStorage"
+# The session pod's memory limit default on a fleet-tier install (#6988:
+# KUBEAGENTS_KUBECTL_COST_TIER=fleet), which the default golden doesn't render;
+# read from its Go constant, as the ephemeral figure is, for the chart's quota
+# preflight to count on such an install.
+_SESSION_FLEET_MEMORY_LIMIT_CONSTANT = "DefaultSessionMemoryLimitFleet"
 _API_TYPES_DIR = _ROOT / "k8s-operator" / "api" / "v1alpha1"
 # The Teams inbound receiver renders only while spec.integration.teams.inbound is
 # enabled, so the default golden has none. Its requests and limits are fixed
@@ -133,17 +138,18 @@ _SHELL_DATA_CLAIM_TEMPLATE = "data"
 _A2A_NATS = "a2aNats"
 _A2A_CALLOUT = "a2aCallout"
 _A2A_VERIFIER = "a2aVerifier"
-_A2A_CONSOLE = "a2aConsole"
 _A2A_GATEWAY = "a2aGateway"
 _A2A_DISPATCHER = "a2aDispatcher"
 _A2A_MCP = "a2aMcp"
 _A2A_PROVISION = "a2aProvision"
+_A2A_KV_COMPACT = "a2aKvCompact"
 _HERMES_BRIDGE = "hermesBridge"
-# The agent container's resources, which the operator copies onto the bridge under
-# A2A_BRIDGE_EXECUTOR=cli with no A2A_BRIDGE_RESOURCES (a2aRenderedBridgeResources). The
-# preflight counts the bridge at no less than this whenever operator.extraEnv sets either
-# variable, in any form.
-_HERMES_BRIDGE_CLI = "hermesBridgeCli"
+# The agent container's resources. The preflight counts the bridge at no less than this
+# whenever operator.extraEnv sets A2A_BRIDGE_RESOURCES, in any form: it does not
+# re-implement the operator's reader (a2aRenderedBridgeResources), so an override it cannot
+# read, such as one given by valueFrom, is counted at this stand-in rather than at the
+# default it may exceed.
+_HERMES_BRIDGE_OVERRIDE_FLOOR = "hermesBridgeOverrideFloor"
 _A2A_NATS_WORKLOAD = "platformagent-a2a-nats"
 _BRIDGE_CONTAINER = "hermes-bridge"
 # The provisioning Job's name carries a hash of the bus config it provisions, so it is
@@ -152,6 +158,12 @@ _BRIDGE_CONTAINER = "hermes-bridge"
 # the whole stack standing, and quota admission has to have room for it then.
 _A2A_PROVISION_JOB_PREFIX = "platformagent-a2a-provision-"
 _A2A_PROVISION_CONTAINER = "provision"
+# The hourly session-state compact Job, named for the hour (redacted in the golden), so
+# found by this prefix. Counted for the provisioning Job's reason: it starts with the whole
+# stack standing, its memory limit (768Mi, room for a full bucket's markers) is its own, and
+# a quota with no room for it refuses every run, which leaves the bucket to fill.
+_A2A_KV_COMPACT_JOB_PREFIX = "platformagent-a2a-kv-compact-"
+_A2A_KV_COMPACT_CONTAINER = "kv-compact"
 # On an A2A entry: its Deployment rolls with a surge Pod (RollingUpdate), so the
 # preflight's remediation patch has to leave room for one of its pods.
 _SURGES = "surges"
@@ -191,7 +203,6 @@ _A2A_WORKLOADS = {
     _A2A_NATS: (_KIND_STATEFULSET, _A2A_NATS_WORKLOAD, ("nats", "reloader", "nats-exporter")),
     _A2A_CALLOUT: (_KIND_DEPLOYMENT, "platformagent-a2a-callout", ("callout",)),
     _A2A_VERIFIER: (_KIND_DEPLOYMENT, "platformagent-a2a-verifier", ("verifier",)),
-    _A2A_CONSOLE: (_KIND_DEPLOYMENT, "platformagent-a2a-console", ("console",)),
     _A2A_GATEWAY: (_KIND_DEPLOYMENT, "platformagent-a2a-gateway", ("gateway",)),
     # On by default; operator.profileDispatcher.enabled=false and
     # operator.mcpServer.enabled=false switch each off, and the preflight then
@@ -260,6 +271,7 @@ _CREDENTIAL_PROXY_EXEC_TIER = "credentialProxyExecTier"
 _SESSION_POD = "sessionPod"
 _TEAMS_INBOUND_RECEIVER = "teamsInboundReceiver"
 _MAX_SESSIONS_DEFAULT = "maxSessionsDefault"
+_MEMORY_LIMIT_FLEET = "memoryBytesLimitFleet"
 _KUBE_PROXY = "kubeProxy"
 _STORAGE_SECTION = "storage"
 _PERSISTENT_VOLUME_CLAIMS = "persistentVolumeClaims"
@@ -598,7 +610,7 @@ def _check_limits(pod_workloads: dict, summed_containers: set) -> None:
     A namespace ResourceQuota on limits.cpu or limits.memory refuses a pod with any
     container that declares no such limit, unless a LimitRange supplies a default. The
     preflight sums an undeclared limit as zero, so it can't see the refusal coming: the
-    install passes the render and the pod is then never admitted (#3847, the console).
+    install passes the render and the pod is then never admitted (#3847).
     Every container the footprint counts has to declare both.
     """
     missing = []
@@ -649,16 +661,25 @@ def _exec_tier_entry() -> dict:
     raise ValueError(f"{_EXEC_TIER_WORKLOAD} not found in {_EXEC_TIER_GOLDEN_MANIFEST.name}")
 
 
-def _session_ephemeral_storage(api_dir: pathlib.Path = _API_TYPES_DIR) -> str:
-    """The session pod's fixed ephemeral-storage figure, from its Go constant."""
-    pattern = re.compile(_SESSION_EPHEMERAL_CONSTANT + r'\s*=\s*"([^"]+)"')
+def _api_constant(name: str, what: str, api_dir: pathlib.Path) -> str:
+    """A string constant from the operator's API package, or a ValueError naming what it sizes."""
+    pattern = re.compile(name + r'\s*=\s*"([^"]+)"')
     for path in sorted(api_dir.glob("*.go")):
         match = pattern.search(path.read_text())
         if match:
             return match.group(1)
-    raise ValueError(
-        f"{_SESSION_EPHEMERAL_CONSTANT} not found under {api_dir}: the session pod's"
-        " ephemeral storage cannot be counted"
+    raise ValueError(f"{name} not found under {api_dir}: {what} cannot be counted")
+
+
+def _session_ephemeral_storage(api_dir: pathlib.Path = _API_TYPES_DIR) -> str:
+    """The session pod's fixed ephemeral-storage figure, from its Go constant."""
+    return _api_constant(_SESSION_EPHEMERAL_CONSTANT, "the session pod's ephemeral storage", api_dir)
+
+
+def _session_fleet_memory_limit(api_dir: pathlib.Path = _API_TYPES_DIR) -> str:
+    """The session pod's memory limit default on a fleet-tier install, from its Go constant."""
+    return _api_constant(
+        _SESSION_FLEET_MEMORY_LIMIT_CONSTANT, "the session pod's memory limit on a fleet-tier install", api_dir
     )
 
 
@@ -706,6 +727,10 @@ def _session_pod_entry(docs: list, ephemeral: str) -> dict:
             resources[section][key] = env[name]
         entry = _workload_entry([{_NAME_FIELD: "worker", "resources": resources}], pods=1)
         entry[_MAX_SESSIONS_DEFAULT] = int(env[_MAX_SESSIONS_ENV])
+        # The limit a fleet-tier install's session pod defaults to in place of
+        # memoryBytesLimit; the chart's quota preflight picks it by the tier
+        # platformAgent.deployment.env names.
+        entry[_MEMORY_LIMIT_FLEET] = parse_bytes(_session_fleet_memory_limit())
         return entry
     raise ValueError(f"the A2A gateway's container not found in {_GOLDEN_MANIFEST.name}")
 
@@ -746,6 +771,7 @@ def _extract(golden: pathlib.Path) -> dict:
         _workload_key(kind, name): key for key, (kind, name, _) in _A2A_WORKLOADS.items()
     }
     provision_jobs = []
+    kv_compact_jobs = []
     nats_claims = 0
     nats_storage_bytes = 0
 
@@ -780,6 +806,10 @@ def _extract(golden: pathlib.Path) -> dict:
             )
         if kind == _KIND_JOB and str(name).startswith(_A2A_PROVISION_JOB_PREFIX):
             provision_jobs.append(
+                ({c.get(_NAME_FIELD): c for c in spec.get(_CONTAINERS_FIELD, [])}, workload_key)
+            )
+        if kind == _KIND_JOB and str(name).startswith(_A2A_KV_COMPACT_JOB_PREFIX):
+            kv_compact_jobs.append(
                 ({c.get(_NAME_FIELD): c for c in spec.get(_CONTAINERS_FIELD, [])}, workload_key)
             )
 
@@ -893,6 +923,12 @@ def _extract(golden: pathlib.Path) -> dict:
             f" {_A2A_PROVISION_CONTAINER!r} in the golden, found {len(provision_jobs)}"
         )
     summed_containers.add(_container_key(provision_jobs[0][1], _A2A_PROVISION_CONTAINER))
+    if len(kv_compact_jobs) != 1 or _A2A_KV_COMPACT_CONTAINER not in kv_compact_jobs[0][0]:
+        raise ValueError(
+            f"expected one {_A2A_KV_COMPACT_JOB_PREFIX}* Job running"
+            f" {_A2A_KV_COMPACT_CONTAINER!r} in the golden, found {len(kv_compact_jobs)}"
+        )
+    summed_containers.add(_container_key(kv_compact_jobs[0][1], _A2A_KV_COMPACT_CONTAINER))
     if nats_claims == 0:
         raise ValueError(f"no volumeClaimTemplate on {_A2A_NATS_WORKLOAD} in the golden")
     _check_completeness(pod_workloads, summed_containers)
@@ -915,7 +951,7 @@ def _extract(golden: pathlib.Path) -> dict:
             _BASE: _workload_entry(agent_pod_base, pods=1),
             _DASHBOARD: _workload_entry([gateway_containers[_DASHBOARD_CONTAINER]], pods=0),
             _HERMES_BRIDGE: _workload_entry([gateway_containers[_BRIDGE_CONTAINER]], pods=0),
-            _HERMES_BRIDGE_CLI: _workload_entry([gateway_containers[_AGENT_CONTAINER]], pods=0),
+            _HERMES_BRIDGE_OVERRIDE_FLOOR: _workload_entry([gateway_containers[_AGENT_CONTAINER]], pods=0),
         },
         _SHELL_SANDBOX: _workload_entry(
             [shell_containers[_SHELL_CONTAINER]], pods=1, replicas=shell_replicas
@@ -939,6 +975,9 @@ def _extract(golden: pathlib.Path) -> dict:
         operator_rendered[key][_SURGES] = surges
     operator_rendered[_A2A_PROVISION] = _workload_entry(
         [provision_jobs[0][0][_A2A_PROVISION_CONTAINER]], pods=1
+    )
+    operator_rendered[_A2A_KV_COMPACT] = _workload_entry(
+        [kv_compact_jobs[0][0][_A2A_KV_COMPACT_CONTAINER]], pods=1
     )
     # Claims are release-scoped rather than per-agent-replica: scaling the agent does
     # not create more of them, so the preflight must not multiply these.

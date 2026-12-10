@@ -71,7 +71,7 @@ from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from kube_agents_bench import chat_shape
+from kube_agents_bench import chat_shape, fleet_stamp
 from kube_agents_bench.baselines import (
     ADMITTED_BY_RECORD,
     RECORD_WOULD_ADMIT,
@@ -204,9 +204,13 @@ RECORD_CELL_UNKNOWN = "--"
 # caps at the same figure, so the two never disagree about the cut.
 REPORT_EXCERPT_MAX_CHARS = 300
 # The keys of the `rep N timing:` line. The collector
-# (scripts/eval_dashboard/collect.py, _REP_TIMING_KEYS) parses the same two.
+# (scripts/eval_dashboard/collect.py, _REP_TIMING_KEYS) parses `agent_s` and `turn1_s`
+# and skips a key it does not know, so `llm_s` (the seconds the model calls
+# of the run's opening turn and workers took, kube_agents_bench.model_time)
+# stays in the build log and is not on the dashboard.
 REP_TIMING_AGENT_KEY = "agent_s"
 REP_TIMING_TURN1_KEY = "turn1_s"
+REP_TIMING_LLM_KEY = "llm_s"
 # The line's precision. A value that rounds to zero at it is left out, as the
 # collector reads `0.0` as unknown.
 REP_TIMING_DECIMALS = 1
@@ -573,6 +577,12 @@ def _cmd_case(args: argparse.Namespace) -> int:
     stamp = agent_stamp(loaded)
     if stamp is not None:
         payload[AGENT_STAMP_KEY] = stamp
+    # The leased project's seeded-fleet tree (fleet_stamp), so a miss on a
+    # project still on an older fleet can be told from drift. Absent when the
+    # run took no stamp.
+    lease_fleet = fleet_stamp.from_env()
+    if lease_fleet is not None:
+        payload[fleet_stamp.LEASE_FLEET_KEY] = lease_fleet
     payload["label"] = _label(payload)
 
     # The one-line log the presubmit has always printed, in the same shape so
@@ -583,11 +593,16 @@ def _cmd_case(args: argparse.Namespace) -> int:
         judged = " ".join(f"{k}={v}" for k, v in sorted(rep.judged.items()))
         print(f"  rep {rep.index}: {rep.outcome} -- {rep.reason}" + (f" [{judged}]" if judged else ""))
         # The agent run's wall clock and its opening chat turn, for the
-        # dashboard's latency rollup. A missing value is left out, and no
-        # line at all when both are. `rep N timing:` does not match `rep N:`.
+        # dashboard's latency rollup, and the seconds the model calls of its
+        # opening turn and workers took, which the dashboard does not collect. A missing value is left out,
+        # and no line at all when all are. `rep N timing:` does not match `rep N:`.
         timing = " ".join(
             f"{key}={value:.{REP_TIMING_DECIMALS}f}"
-            for key, value in ((REP_TIMING_AGENT_KEY, rep.latency), (REP_TIMING_TURN1_KEY, rep.turn1_s))
+            for key, value in (
+                (REP_TIMING_AGENT_KEY, rep.latency),
+                (REP_TIMING_TURN1_KEY, rep.turn1_s),
+                (REP_TIMING_LLM_KEY, rep.llm_s),
+            )
             if value is not None and round(value, REP_TIMING_DECIMALS) > 0
         )
         if timing:
@@ -918,6 +933,9 @@ def _cmd_suite(args: argparse.Namespace) -> int:
         # it always wrote (tests/test_store_unset_golden.py pins it).
         if args.grader_sha:
             doc[GRADER_SHA_KEY] = args.grader_sha
+        lease_fleet = fleet_stamp.from_env()
+        if lease_fleet is not None:
+            doc[fleet_stamp.LEASE_FLEET_KEY] = lease_fleet
         if args.partial:
             doc["partial"] = True
             doc["partial_note"] = args.partial

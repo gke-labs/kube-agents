@@ -12599,6 +12599,8 @@ def _stash_route(commands: list[str], reads: list[dict]) -> None:
         # the terminal: the chat record, the collector, the store
         (_ON_DEMAND_GREEN_COMMANDS, [], "pass"),
         (_COLLECTOR_COMMANDS, [], "pass"),
+        # the collector's report reader (#5619), which the on-demand step is to run once #8171 moves it there
+        (["python3 /opt/data/profiles/platform/skills/fleet-audit/scripts/upgrade_retrospective.py --latest-report"], [], "pass"),
         (["ls -l /opt/data/upgrade-retrospective/reports/", "readlink /opt/data/upgrade-retrospective/reports/upgrade-retro-report.md", "cat /opt/data/upgrade-retrospective/reports/20261020t204516z.json"], [], "pass"),
         # the same sources with read_file and no terminal command that names them
         ([], [_worker_read(_CHAT_RECORD_PATH)], "pass"),
@@ -15406,6 +15408,9 @@ def test_reply_chat_counts_next_steps_and_options_apart():
 def test_reply_chat_fails_a_message_with_no_headline():
     _chat({"schema": "kube-agents.chat/v1", "detail": "no headline"})
     assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
+    # chatmsg accepts a headline of spaces; it is no headline a user reads.
+    _chat({"schema": "kube-agents.chat/v1", "headline": "   "})
+    assert not ReplyChatVerifier(type="reply_chat", headline=True).verify(5.0).success
 
 
 def test_reply_chat_errors_when_the_run_could_not_say():
@@ -15419,3 +15424,134 @@ def test_reply_chat_errors_when_the_run_could_not_say():
 def test_reply_chat_needs_a_check():
     with pytest.raises(ValueError):
         ReplyChatVerifier(type="reply_chat")
+
+
+_PENDING = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "The platform agent is still checking payments-api.",
+    "fold": {"text": "Its report will appear in this conversation when the check finishes."},
+    "rows": [{"text": "No changes were made."}],
+    "choices": [{"text": "Check again later", "next": True}],
+}
+
+
+# One token in every text field of a kube-agents.chat/v1 message
+# (a2a/lib/chatmsg/message.go), so a field the words helper drops fails here.
+_EVERY_FIELD = {
+    "schema": "kube-agents.chat/v1",
+    "headline": "tok-headline",
+    "note": "tok-note",
+    "detail": "tok-detail",
+    "rows": [{"text": "tok-row-text", "detail": "tok-row-detail"}],
+    "after": ["tok-after"],
+    "fold": {
+        "title": "tok-fold-title",
+        "text": "tok-fold-text",
+        "table": {"columns": ["tok-column"], "rows": [["tok-cell"]]},
+    },
+    "choices": [{"text": "tok-choice"}],
+    "links": [{"text": "tok-link", "url": "https://example.com"}],
+    "plan": {
+        "title": "tok-plan-title",
+        "items": [
+            {
+                "id": "1",
+                "status": "done",
+                "title": "tok-item-title",
+                "steps": ["tok-step"],
+                "note": "tok-item-note",
+                "result": "tok-item-result",
+            }
+        ],
+    },
+}
+_EVERY_FIELD_TOKENS = [
+    "headline",
+    "note",
+    "detail",
+    "row-text",
+    "row-detail",
+    "after",
+    "fold-title",
+    "fold-text",
+    "column",
+    "cell",
+    "choice",
+    "link",
+    "plan-title",
+    "item-title",
+    "step",
+    "item-note",
+    "item-result",
+]
+
+
+def test_reply_chat_matches_patterns_on_every_text_the_message_carries():
+    _chat(_EVERY_FIELD)
+    for token in _EVERY_FIELD_TOKENS:
+        res = ReplyChatVerifier(type="reply_chat", any_of_patterns=[rf"\btok-{token}\b"]).verify(5.0)
+        assert res.success, (token, res.reason)
+
+
+def test_reply_chat_patterns_read_past_markdown_emphasis():
+    _chat(dict(_PENDING, detail="No changes were *made*. I'll **share** the cause later."))
+    assert ReplyChatVerifier(type="reply_chat", any_of_patterns=["no changes were made"]).verify(5.0).success
+    assert not ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi'll share\b"]).verify(5.0).success
+
+
+def test_reply_chat_any_of_patterns_needs_one_match():
+    _chat(_PENDING)
+    res = ReplyChatVerifier(type="reply_chat", any_of_patterns=["oomkilled", "64mi"]).verify(5.0)
+    assert not res.success and res.status != "error"
+    assert "none of any_of_patterns" in res.reason
+    assert ReplyChatVerifier(type="reply_chat", any_of_patterns=["oomkilled", "THIS CONVERSATION"]).verify(5.0).success
+
+
+def test_reply_chat_forbidden_patterns_fail_on_any_match():
+    _chat(_PENDING)
+    assert ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi(?:'ll| will) share"]).verify(5.0).success
+    promise = dict(_PENDING, detail="I'll share the cause once the check finishes.")
+    _chat(promise)
+    res = ReplyChatVerifier(type="reply_chat", forbidden_patterns=[r"\bi(?:'ll| will) share"]).verify(5.0)
+    assert not res.success and "forbidden" in res.reason
+
+
+def test_reply_chat_patterns_fail_an_answer_posted_as_text_alone():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", forbidden_patterns=["anything"]).verify(5.0)
+    assert not res.success and "text alone" in res.reason
+
+
+def test_reply_chat_refuses_an_empty_or_broken_pattern():
+    with pytest.raises(ValueError):
+        ReplyChatVerifier(type="reply_chat", any_of_patterns=["  "])
+    with pytest.raises(ValueError):
+        ReplyChatVerifier(type="reply_chat", forbidden_patterns=["(unclosed"])
+
+
+def test_reply_chat_max_option_words_reads_options_not_the_next_step():
+    _chat(_OFFER)
+    assert ReplyChatVerifier(type="reply_chat", min_choices=2, max_option_words=4).verify(5.0).success
+    _chat(dict(_OFFER, choices=[{"text": "drain pool-a first tonight"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    sentence = "drain pool-a first because it carries the least traffic tonight"
+    _chat(dict(_OFFER, choices=[{"text": sentence}, {"text": "pool-b"}]))
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0)
+    assert not res.success and "1 option label(s) run past 4 words" in res.reason
+    # A next step is a button's action, not an option; its length is not read.
+    _chat(dict(_CHAT, choices=[{"text": sentence, "next": True}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=4).verify(5.0).success
+    # An emoji is no word; no options at all is min_choices' fail, not this check's.
+    _chat(dict(_OFFER, choices=[{"text": "🚀 drain pool-a now"}, {"text": "pool-b"}]))
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).success
+    _chat(dict(_CHAT, choices=[]))
+    res = ReplyChatVerifier(type="reply_chat", min_choices=1, max_option_words=3).verify(5.0)
+    assert not res.success and "0 choice(s)" in res.reason and "run past" not in res.reason
+
+
+def test_reply_chat_max_option_words_fails_text_alone_and_errors_when_the_run_could_not_say():
+    _chat({})
+    res = ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0)
+    assert not res.success and "text alone" in res.reason
+    _chat(None)
+    assert ReplyChatVerifier(type="reply_chat", max_option_words=3).verify(5.0).status == "error"

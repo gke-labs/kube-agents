@@ -482,6 +482,24 @@ class InstallerCommonTest(unittest.TestCase):
                 self.assertNotIn("enable_drift_pubsub", content)
                 self.assertNotIn("enable_drift_detector", content)
 
+    # ── the calendar-mode advice role: always written, off unless asked ──────
+
+    def test_tfvars_writes_the_calendar_mode_advice_key_on_and_off(self):
+        """ENABLE_CALENDAR_MODE_ADVICE reaches enable_calendar_mode_advice the
+        way enable_gke_backup_plan does: always written, so the key absent from
+        install.env reads false and a later apply deletes the role, and every
+        truthy spelling install.env accepts turns it on.
+        """
+        for value in ("true", "True", "yes", "1", "on"):
+            with self.subTest(value=value):
+                content = self._drift_tfvars(ENABLE_CALENDAR_MODE_ADVICE=value)
+                self.assertIn("enable_calendar_mode_advice = true", content)
+        for value in ("false", "no", "0", "off", ""):
+            with self.subTest(value=repr(value)):
+                content = self._drift_tfvars(ENABLE_CALENDAR_MODE_ADVICE=value)
+                self.assertIn("enable_calendar_mode_advice = false", content)
+                self.assertNotIn("enable_calendar_mode_advice = true", content)
+
     def test_tfvars_writes_both_drift_keys_when_nobody_says_anything(self):
         """Saying nothing provisions the trio, which is what flipping
         DEFAULT_ENABLE_DRIFT_DETECTOR to true means and the one arm that
@@ -6268,9 +6286,9 @@ class NextSlackGatewaySettingsRefusalTest(unittest.TestCase):
 class SlackHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
     """The installer refuses a next switch whose SLACK_HOME_CHANNEL the A2A
     gateway would not arm on (#2812). Its regex copies the gateway's
-    slackIsHomeChannelID and the operator's a2aSlackHomeChannel; this keeps
-    the copy from drifting in either direction (docs/README.md lists the
-    rule's three homes)."""
+    slackIsHomeChannelID, which is lib.SlackIsHomeChannelID, and the
+    operator's a2aSlackHomeChannel; this keeps the copy from drifting in
+    either direction (docs/README.md lists the rule's three homes)."""
 
     def _rule(self, path, func, var, min_const):
         """The (prefix letters, minimum length) a Go copy of the rule holds,
@@ -6291,7 +6309,10 @@ class SlackHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
         shell = (_REPO_ROOT / "scripts/installer/installer_common.sh").read_text()
         regex = re.search(r"^readonly SLACK_HOME_CHANNEL_ID_RE='([^']+)'$", shell, re.MULTILINE)
         self.assertIsNotNone(regex, "SLACK_HOME_CHANNEL_ID_RE not found")
-        gateway = self._rule("a2a/gateway/slack.go", "slackIsHomeChannelID", "id", "slackMinChannelIDLen")
+        # The gateway's check is the shared one, which holds the rule.
+        self.assertIn("func slackIsHomeChannelID(id string) bool { return lib.SlackIsHomeChannelID(id) }\n",
+                      (_REPO_ROOT / "a2a/gateway/slack.go").read_text())
+        gateway = self._rule("a2a/lib/schedule_destinations.go", "SlackIsHomeChannelID", "id", "slackMinChannelIDLen")
         operator = self._rule("k8s-operator/internal/controller/platformagent_a2a_manifests.go",
                               "slackChannelID", "home", "a2aSlackMinChannelIDLen")
         self.assertEqual(gateway, operator, "the gateway's and the operator's rules differ")
@@ -6302,16 +6323,20 @@ class SlackHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
 class GchatHomeChannelRuleMatchesTheGatewayTest(unittest.TestCase):
     """The Google Chat checklist names a GOOGLE_CHAT_HOME_CHANNEL the A2A
     gateway would not arm its notify route on. The installer's check copies
-    the gateway's gchatIsSpaceName and the operator's a2aGchatHomeSpace; this
-    keeps the copy from drifting (docs/README.md lists the rule's three
-    homes)."""
+    the gateway's gchatIsSpaceName, which is lib.GchatIsSpaceName, and the
+    operator's a2aGchatHomeSpace; this keeps the copy from drifting
+    (docs/README.md lists the rule's three homes)."""
 
     def test_the_rule_is_the_gateways_and_the_operators(self):
-        gateway = (_REPO_ROOT / "a2a/gateway/gchat.go").read_text()
-        self.assertRegex(gateway, r'\n\tgchatSpacesToken\s*=\s*"spaces/"\n')
-        self.assertIn("func gchatIsSpaceName(s string) bool {\n"
-                      "\tid, found := strings.CutPrefix(s, gchatSpacesToken)\n"
-                      "\treturn found && id != \"\" && !strings.Contains(id, \"/\")\n}\n", gateway)
+        # The gateway's check is the shared one, which holds the rule.
+        self.assertIn("func gchatIsSpaceName(s string) bool { return lib.GchatIsSpaceName(s) }\n",
+                      (_REPO_ROOT / "a2a/gateway/gchat.go").read_text())
+        gateway = (_REPO_ROOT / "a2a/lib/schedule_destinations.go").read_text()
+        self.assertRegex(gateway, r'\n\tgchatSpacesPrefix\s*=\s*"spaces/"\n')
+        self.assertRegex(gateway, r'\n\tgchatNameSep\s*=\s*"/"\n')
+        self.assertIn("func GchatIsSpaceName(s string) bool {\n"
+                      "\tid, found := strings.CutPrefix(s, gchatSpacesPrefix)\n"
+                      "\treturn found && id != \"\" && !strings.Contains(id, gchatNameSep)\n}\n", gateway)
         operator = (_REPO_ROOT / "k8s-operator/internal/controller/platformagent_a2a_manifests.go").read_text()
         self.assertRegex(operator, r'\n\ta2aGchatSpacePrefix\s*=\s*"spaces/"\n')
         self.assertIn("\treturn gchatSpaceName(agent.Spec.Integration.GoogleChat.HomeChannel)\n", operator)

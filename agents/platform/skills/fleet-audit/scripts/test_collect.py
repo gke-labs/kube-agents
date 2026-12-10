@@ -3230,7 +3230,7 @@ class TestRolloutDropsTraffic(unittest.TestCase):
 
 
 class TestPrestopOutlivesGrace(unittest.TestCase):
-    """§3.20. The hook that is present and does nothing.
+    """§3.20. The hook whose wait uses up the grace period.
 
     §3.13 stops at "a `preStop` exists", so the shape where one exists and the
     grace period cuts it short is reported by nothing -- and it is §3.13's own
@@ -3258,8 +3258,8 @@ class TestPrestopOutlivesGrace(unittest.TestCase):
         return collect.check_prestop_outlives_grace(self.wl(containers, grace), context_of())
 
     def test_a_native_sleep_equal_to_the_grace_period_is_flagged(self):
-        # Equal, not merely greater: at `wait == grace` the kubelet SIGKILLs
-        # with the hook still sleeping, so it is provably truncated.
+        # Equal, not merely greater: at `wait == grace` the process gets only
+        # the kubelet's two-second floor after SIGTERM (#7905).
         #
         # This case is the whole native arm, so do not relax it to `>`. The
         # apiserver validates `sleep.seconds` against the grace period and
@@ -3400,6 +3400,33 @@ class TestPrestopOutlivesGrace(unittest.TestCase):
 
     def test_a_zero_grace_period_truncates_any_hook(self):
         self.assertIsNotNone(self.check([self.container({"sleep": {"seconds": 1}})], grace=0))
+
+    def test_the_impact_covers_a_zero_grace_period(self):
+        """A grace period of 0 is flagged (any hook truncates). On a delete,
+        which is every case the Impact names, the hook gets about a second
+        there (the pod worker raises 0 to 1). An in-place restart has no such
+        floor and may use a probe's own grace period, so the published
+        sentence speaks of deletes only, and names no restart."""
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "prestop-outlives-grace")
+        self.assertIn("On a delete", spec.impact)
+        self.assertIn("about a second when it is 0", spec.impact)
+        self.assertNotIn("restart", spec.impact)
+
+    def test_the_finding_is_minor_and_names_the_two_second_drain(self):
+        """#7905: on a delete the kubelet waits out the grace period on the hook, then
+        stops the container inside its two-second minimum window, SIGTERM then
+        SIGKILL, so what a truncated hook costs is the drain after SIGTERM, not
+        3.13's race. The finding is `minor`, its impact says so, and the SOP's
+        Impact line is the same sentence."""
+        spec = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "prestop-outlives-grace")
+        self.assertEqual(spec.severity, "minor")
+        self.assertIn("about two seconds to drain", spec.impact)
+        self.assertNotIn("never given the SIGTERM", spec.impact)
+        sop = (Path(__file__).resolve().parents[3] / "governance" / "obtainability_audit_sop.md").read_text()
+        section = sop.split("#### 3.20 ", 1)[1].split("#### 3.21 ", 1)[0]
+        impact_line = next(line for line in section.splitlines() if line.startswith("- **Impact:**"))
+        self.assertEqual(impact_line, f'- **Impact:** "{spec.impact}"')
+        self.assertIn("- **Severity:** `minor`.", section)
 
 
 class TestMaxSurgeCount(unittest.TestCase):
@@ -4128,6 +4155,19 @@ class TestServicePortUnresolved(unittest.TestCase):
             {"name": n, "containerPort": 8080} for n in port_names
         ]
         return dep
+
+    def test_the_impact_says_get_endpoints_shows_none_and_matches_the_sop(self):
+        """#7906: the v1 Endpoints controller skips the unresolved port as the
+        slice controller does, so `kubectl get endpoints` shows no address on a
+        one-port Service. The impact must not say every read looks healthy,
+        and the SOP's Impact line is the same sentence."""
+        impact = next(s for s in collect.OBTAINABILITY_CHECKS if s.slug == "service-port-unresolved").impact
+        self.assertNotIn("every check anyone would run", impact)
+        self.assertNotIn("kube-proxy", impact)
+        sop = (Path(__file__).resolve().parents[3] / "governance" / "obtainability_audit_sop.md").read_text()
+        section = sop.split("#### 3.17 ", 1)[1].split("#### 3.18 ", 1)[0]
+        impact_line = next(line for line in section.splitlines() if line.startswith("- **Impact:**"))
+        self.assertEqual(impact_line, f'- **Impact:** "{impact}"')
 
     def test_a_named_target_missing_from_the_slice_is_flagged(self):
         hits = self.hits(self.svc(), endpointslice("api", ports=[]), self.backend("grpc"))
@@ -9979,6 +10019,131 @@ class TestUnboundSaAutomount(unittest.TestCase):
                     workloads=[{"kind": "Deployment", "ns": "shop", "name": "api", "spec": spec}],
                 )
                 self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
+    # GKE's fleet membership read grant: a ClusterRole `membership-reader`
+    # bound to an authenticated group. Read-only on memberships.hub.gke.io, it
+    # grants a ServiceAccount nothing the check is about, and counted it
+    # silenced the check on every fleet-registered cluster (#8413).
+    # The rule GKE writes, read on a cluster registered to a fleet (2026-12-07).
+    MEMBERSHIP_READ_RULE = [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get"]}]
+
+    def fleet_ctx(self, rules, group="system:authenticated", role_in_dump=True):
+        roles = [cluster_role("membership-reader", rules)] if role_in_dump else []
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", group)])
+        return self.ctx(roles=roles, clusterrolebindings=[binding])
+
+    def test_the_fleet_membership_read_grant_does_not_silence_the_check(self):
+        for group in ("system:authenticated", "system:serviceaccounts"):
+            with self.subTest(group=group):
+                (hit,) = collect.check_unbound_sa_automount(self.fleet_ctx(self.MEMBERSHIP_READ_RULE, group=group))
+                self.assertEqual(hit["object"], "Deployment/api")
+
+    def test_the_role_and_binding_as_gke_writes_them_do_not_silence_the_check(self):
+        """The two objects as read on a fleet-registered cluster: a label, one
+        `get` rule, and a binding to `system:serviceaccounts`."""
+        role = {
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+            "metadata": {"name": "membership-reader", "labels": {"hub.gke.io/system": "true"}},
+            "rules": [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get"]}],
+        }
+        binding = {
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRoleBinding",
+            "metadata": {"name": "membership-reader", "labels": {"hub.gke.io/system": "true"}},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "membership-reader"},
+            "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "Group", "name": "system:serviceaccounts"}],
+        }
+        ctx = self.ctx(roles=[role], clusterrolebindings=[binding])
+        (hit,) = collect.check_unbound_sa_automount(ctx)
+        self.assertEqual(hit["object"], "Deployment/api")
+
+    def test_a_finding_made_under_the_fleet_skip_says_what_it_set_aside(self):
+        """The check treats the fleet read as no grant; the finding must not
+        say "nothing is granted" and names the binding it did not count."""
+        (hit,) = collect.check_unbound_sa_automount(self.fleet_ctx(self.MEMBERSHIP_READ_RULE))
+        self.assertIn("fleet membership", hit["impact"])
+        self.assertIn("other than that read", hit["impact"])
+        self.assertIn("ClusterRoleBinding/membership-reader", hit["excerpt"])
+        self.assertEqual(hit["impact"], collect._IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ)
+
+    def test_a_finding_with_no_fleet_read_keeps_the_original_impact(self):
+        (hit,) = collect.check_unbound_sa_automount(self.ctx())
+        self.assertNotIn("impact", hit)
+        self.assertNotIn("fleet membership", hit["excerpt"])
+
+    def test_read_only_verbs_and_resource_names_within_the_rule_are_skipped(self):
+        for rule in (
+            {"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "resourceNames": ["membership"], "verbs": ["get"]},
+        ):
+            with self.subTest(rule=rule):
+                self.assertEqual(len(collect.check_unbound_sa_automount(self.fleet_ctx([rule]))), 1)
+
+    def test_only_a_clusterrolebinding_to_a_universal_group_is_set_aside(self):
+        """A RoleBinding of the role, or a binding of it to one namespace's
+        group, counts like any other grant: it is not what GKE writes, and its
+        reach is not "every ServiceAccount"."""
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        for label, kwargs in (
+            ("a binding to one namespace's group covers that namespace",
+             {"clusterrolebindings": [role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts:shop")])]}),
+            ("a RoleBinding of the ClusterRole",
+             {"rolebindings": [role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts")], ns="shop")]}),
+        ):
+            with self.subTest(case=label):
+                self.assertEqual(collect.check_unbound_sa_automount(self.ctx(roles=[role], **kwargs)), [])
+
+    def test_another_namespaces_group_grant_does_not_put_fleet_text_on_a_finding_elsewhere(self):
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts:billing")])
+        (hit,) = collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding]))
+        self.assertEqual(hit["namespace"], "shop")
+        self.assertNotIn("impact", hit)
+        self.assertNotIn("fleet membership", hit["excerpt"])
+
+    def test_the_skip_reads_the_effective_rules_of_an_aggregated_role(self):
+        # The dump carries the rules the controller filled in, not the selector.
+        role = cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)
+        role["aggregationRule"] = {"clusterRoleSelectors": [{"matchLabels": {"agg": "yes"}}]}
+        binding = role_binding("ClusterRole", "membership-reader", [subject("Group", "system:serviceaccounts")])
+        self.assertEqual(len(collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding]))), 1)
+        role["rules"] = self.MEMBERSHIP_READ_RULE + [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]
+        self.assertEqual(collect.check_unbound_sa_automount(self.ctx(roles=[role], clusterrolebindings=[binding])), [])
+
+    def test_a_role_ref_of_kind_role_does_not_resolve_to_the_cluster_role_of_that_name(self):
+        # The dump holds the real ClusterRole; the binding names a Role of the
+        # same name, which is not the fleet grant and counts.
+        ctx = self.ctx(
+            roles=[cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE)],
+            rolebindings=[role_binding("Role", "membership-reader", [subject("Group", "system:serviceaccounts:shop")], ns="shop")],
+        )
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
+    def test_a_membership_reader_role_with_any_wider_rule_still_counts_as_a_grant(self):
+        wider = [
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["get", "update"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships", "secrets"], "verbs": ["get"]}],
+            [{"apiGroups": ["", "hub.gke.io"], "resources": ["memberships"], "verbs": ["get"]}],
+            self.MEMBERSHIP_READ_RULE + [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": ["*"]}],
+            self.MEMBERSHIP_READ_RULE + [{"nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
+            [{"apiGroups": ["hub.gke.io"], "resources": ["memberships"], "verbs": []}],
+            [],
+        ]
+        for rules in wider:
+            with self.subTest(rules=rules):
+                self.assertEqual(collect.check_unbound_sa_automount(self.fleet_ctx(rules)), [])
+
+    def test_a_membership_reader_binding_whose_role_the_dump_lacks_still_counts(self):
+        ctx = self.fleet_ctx(self.MEMBERSHIP_READ_RULE, role_in_dump=False)
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
+
+    def test_a_role_kind_named_membership_reader_is_not_the_fleet_grant(self):
+        ctx = self.ctx(
+            roles=[cluster_role("membership-reader", self.MEMBERSHIP_READ_RULE, ns="shop")],
+            rolebindings=[role_binding("Role", "membership-reader", [subject("Group", "system:serviceaccounts:shop")], ns="shop")],
+        )
+        self.assertEqual(collect.check_unbound_sa_automount(ctx), [])
 
     def test_the_pod_level_override_suppresses_it(self):
         ctx = self.ctx(workloads=[self.wl(automountServiceAccountToken=False)])
@@ -16992,6 +17157,26 @@ class DeclaredScopeFromTheToolTest(unittest.TestCase):
         collect.declared_scope.set(None, None)
         self.assertEqual(collect.discover_fleet("acme-only", run=lambda *a, **k: run_of(1)).projects, ["acme-only"])
 
+    def test_a_profile_task_runs_the_project_it_names_and_discovers_none(self):
+        # A profile worker pod says "profile-task": the compliance fan-out's child command
+        # (--project <its project> --cluster <location>/<cluster>, no scope flags) runs that project
+        # as given, and a run that names none refuses rather than reading the active gcloud
+        # project or the projects listing.
+        def nothing_listed(argv, **kwargs):
+            raise AssertionError(f"a profile task discovers no project: {argv}")
+
+        with mock.patch.dict(os.environ, {"KUBEAGENTS_SCOPE_DECLARED": "profile-task"}):
+            with mock.patch.object(collect.declared_scope, "set", wraps=collect.declared_scope.set) as handed, self.assertRaises(SystemExit):
+                with mock.patch.object(collect, "discover_fleet", side_effect=SystemExit(0)) as discovered:
+                    collect.main(["compliance-audit", "--project", "payments-prod", "--cluster", "us-central1/lane-a"])
+            handed.assert_called_once_with(None, None, None)
+            self.assertEqual("payments-prod", discovered.call_args.args[0])
+            self.assertEqual(collect.discover_fleet("payments-prod", run=nothing_listed).projects, ["payments-prod"])
+            bare = collect.discover_fleet(None, run=nothing_listed)
+            self.assertEqual(bare.projects, [])
+            self.assertIn("this is a profile task", bare.error)
+            self.assertNotIn("fleet_scope", bare.error)
+
     def test_main_hands_the_flags_to_the_resolver(self):
         # The wiring the SOP relies on: the three flags main parses reach the
         # holder the resolver reads, before anything else runs.
@@ -20370,6 +20555,48 @@ class TestHostpathMountPropagation(unittest.TestCase):
         )
         self.assertEqual(found[0]["impact"], collect._IMPACT_HOSTPATH_MOUNT_PROPAGATION_HOST_TO_CONTAINER)
         self.assertIn(self.SLUG, {c["check"] for c in result["commands"]})
+
+
+
+class KubeletLogTimeBoundTest(unittest.TestCase):
+    """The kubelet log read names its cluster in the filter, and gcloud and the
+    relay add no time bound to a filter that holds the word timestamp. Both call
+    sites are held: the cluster read and the per-pool read (filter_override)."""
+
+    NAMED = "prod-timestamp-authority"
+    POOL_NODES = ' AND resource.labels.node_name:"gke-prod-timestamp-a-pool-1-"'
+
+    def issued_filter(self, cluster_name, filter_override=None):
+        calls = []
+        with mock.patch.object(collect, "_logging_reads_module", return_value=None):
+            _, _, error, _ = collect._read_kubelet_rotation_logs(
+                "proj-1", cluster_name, "us-central1", run=fake_run({}, calls), filter_override=filter_override
+            )
+        self.assertIsNone(error)
+        (argv,) = [a for a in calls if a[1:3] == ["logging", "read"]]
+        return argv[3]
+
+    def cluster_filter(self, cluster_name):
+        return collect.KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location="us-central1")
+
+    def assert_bound_around(self, issued, unbounded):
+        bound, joined, rest = issued.partition('" AND ')
+        self.assertTrue(bound.startswith('timestamp>="'), issued)
+        self.assertEqual(joined + rest, f'" AND ({unbounded})')
+
+    def test_a_cluster_named_with_the_time_word_gets_its_own_bound(self):
+        self.assert_bound_around(self.issued_filter(self.NAMED), self.cluster_filter(self.NAMED))
+
+    def test_a_pool_read_of_that_cluster_gets_its_own_bound(self):
+        pool_filter = self.cluster_filter(self.NAMED) + self.POOL_NODES
+        self.assert_bound_around(self.issued_filter(self.NAMED, pool_filter), pool_filter)
+
+    def test_another_cluster_keeps_the_filter_as_it_was(self):
+        self.assertEqual(self.issued_filter("prod"), self.cluster_filter("prod"))
+
+    def test_a_pool_read_of_another_cluster_keeps_the_filter_as_it_was(self):
+        pool_filter = self.cluster_filter("prod") + ' AND resource.labels.node_name:"gke-prod-pool-1-"'
+        self.assertEqual(self.issued_filter("prod", pool_filter), pool_filter)
 
 
 if __name__ == "__main__":

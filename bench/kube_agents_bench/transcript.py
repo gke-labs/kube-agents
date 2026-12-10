@@ -119,7 +119,7 @@ class TranscriptSnapshot:
     # the read did not run.
     worker_runs: list[dict[str, Any]] | None = None
     # Whom the delegating turn's chain delegated to, as the inject door's
-    # read route reported it: each child task's addressee once, in order, a
+    # read route reported it, or a door ask's ended A2A door task: each child task's addressee once, in order, a
     # profile's name or ``platform``. ``None`` when the run could not say --
     # the api transport, or a door older than the field -- which
     # ``delegated_to`` reports as ``status="error"``; empty when the chain

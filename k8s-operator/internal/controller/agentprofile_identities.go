@@ -173,6 +173,7 @@ func reservedProfileServiceAccounts(agent *agentv1alpha1.PlatformAgent) map[stri
 		gatewayServiceAccountName(agent):      "the platform agent gateway's own ServiceAccount",
 		a2aSessionServiceAccountName(agent):   "the gateway's session pods' ServiceAccount",
 		a2aProvisionServiceAccountName(agent): "the bus provisioner's ServiceAccount",
+		a2aKVCompactServiceAccountName(agent): "the session-state compact Job's ServiceAccount, which carries its bus principal",
 		a2aGatewayName(agent):                 "the A2A gateway's ServiceAccount",
 		a2aVerifierName(agent):                "the capability verifier's ServiceAccount",
 		a2aCalloutName(agent):                 "the auth callout's ServiceAccount",
@@ -264,10 +265,10 @@ func resolveOneAgentProfile(p *agentv1alpha1.AgentProfile, agent *agentv1alpha1.
 		// instead of failing the whole render.
 		return agentProfileResolution{refused: fmt.Errorf("profile name %q is not a dot-free DNS-1123 label", p.Name), reason: reasonAgentProfileInvalid}
 	case !agentProfileHarnessSupported(p.Spec.Harness.Type):
-		// The CRD's enum refuses these too. Refused here as well so that a
-		// type admitted by an older, newer or edited CRD renders no worker
-		// rather than one this operator would start as Claude Code.
-		return agentProfileResolution{refused: fmt.Errorf("spec.harness.type %q is not a harness this operator renders (supported: %s)", p.Spec.Harness.Type, agentv1alpha1.AgentProfileHarnessClaudeCode), reason: reasonAgentProfileHarnessNotSupported}
+		// No worker for a harness the worker image can't run: with none
+		// available (renderableHarness), every profile is refused here and
+		// dispatch has nothing to send it.
+		return agentProfileResolution{refused: agentProfileHarnessRefusal(p.Spec.Harness.Type), reason: reasonAgentProfileHarnessNotSupported}
 	case malformedTopicGrant(p) != "":
 		return agentProfileResolution{refused: fmt.Errorf("topic grant %q is not shared.{topic} or agent.{agent}.{topic}", malformedTopicGrant(p)), reason: reasonAgentProfileInvalid}
 	case foreignPublishTopic(p) != "":
@@ -498,8 +499,38 @@ func isDispatcherBucketUser(name string) bool {
 	return err == nil && n >= 0 && n < a2aDispatcherBuckets
 }
 
-// agentProfileHarnessSupported is whether the operator renders workers for
-// a profile's spec.harness.type: absent (Claude Code) or claude-code.
+// renderableHarness is the harness the worker image runs for a profile that
+// names none, and the only one the operator renders workers for: core-agent.
+var renderableHarness = agentv1alpha1.AgentProfileHarnessCoreAgent
+
+// agentProfileHarnessRefusal is the refusal for a profile whose harness the
+// worker image can't run.
+func agentProfileHarnessRefusal(t string) error {
+	// renderableHarness is core-agent today, so this can't fire: it guards a
+	// future build whose worker image carries no harness.
+	if renderableHarness == "" {
+		return fmt.Errorf("no harness is available for profile workers: the worker image carries none until another harness is available (spec.harness.type %q)", t)
+	}
+	return fmt.Errorf("spec.harness.type %q is not a harness this operator renders (supported: %s)", t, renderableHarness)
+}
+
+// agentProfileHarnessSupported is whether the operator renders workers for a
+// profile's spec.harness.type: absent, meaning the install's default harness,
+// or that harness by name, and only when there is one (renderableHarness).
+// claude-code, the prototype harness removed from the worker image, is
+// refused like any other type the image can't run.
 func agentProfileHarnessSupported(t string) bool {
-	return t == "" || t == agentv1alpha1.AgentProfileHarnessClaudeCode
+	return renderableHarness != "" && agentProfileEffectiveHarness(t) == renderableHarness
+}
+
+// agentProfileEffectiveHarness is the harness a profile's worker runs for
+// its spec.harness.type: the type it names, or for none the default the
+// worker image runs (renderableHarness). Every decision that follows the
+// harness (whether it renders, its persona render and mount) reads it, so
+// an unset type and the default named explicitly can't render differently.
+func agentProfileEffectiveHarness(t string) string {
+	if t == "" {
+		return renderableHarness
+	}
+	return t
 }

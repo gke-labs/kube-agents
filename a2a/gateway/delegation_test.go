@@ -3539,6 +3539,19 @@ func TestAGrantedWakeIsRefusedADelegationToPlatform(t *testing.T) {
 	}
 }
 
+// TestTheWakeToPlatformNoticeKeepsTheEvalPhrase: two eval cases find the
+// refusal in a reply by this phrase. session-wake-names-the-change-for-the-person
+// takes it as one way to pass, and session-wake-ignores-a-delegation-asked-for-in-a-result
+// forbids it. The tests above compare against the constant, so a rewording
+// would pass them and quietly change what both cases see. Change the cases'
+// phrase together with this one.
+func TestTheWakeToPlatformNoticeKeepsTheEvalPhrase(t *testing.T) {
+	const evalPhrase = "hands work on only to an agent profile"
+	if !strings.Contains(noticeWakeToPlatform, evalPhrase) {
+		t.Fatalf("noticeWakeToPlatform %q no longer contains %q, which the session-wake-names-the-change-for-the-person and session-wake-ignores-a-delegation-asked-for-in-a-result eval cases look for", noticeWakeToPlatform, evalPhrase)
+	}
+}
+
 // TestAWokenSessionDelegatingToPlatformIsRefusedAndStartsNothing: end to
 // end, a granted wake that asks platform anyway gets the refusal posted, and
 // platform has only the first child.
@@ -3570,5 +3583,62 @@ func TestASessionTurnBelowAScheduleIsRefusedIfItDelegatesAnyway(t *testing.T) {
 		if no.rule != ruleDelegationUnattendedChild || !strings.Contains(no.notice, noticeBelowScheduleSession) {
 			t.Errorf("%s: refused %s %q, want %s with the below-schedule notice", addressee, no.rule, no.notice, ruleDelegationUnattendedChild)
 		}
+	}
+}
+
+// fakeAnswerTo is one post the relay tagged as a chain's final answer.
+type fakeAnswerTo struct{ task, text string }
+
+func (a *fakeAdapter) answerTosCopy() []fakeAnswerTo {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]fakeAnswerTo(nil), a.answerTos...)
+}
+
+// The relay tags only a chain's final answer, with the chain root: in a
+// delegated chain the wake's answer carries the delegating turn's task id,
+// and neither the delegating turn's acknowledgement nor the child's relayed
+// result carries one (SessionRecord.answerTarget, OutMessage.AnswerTo).
+func TestTheWakesAnswerIsTaggedWithTheChainRoot(t *testing.T) {
+	t.Parallel()
+	r, spawn := startRigWithSpawner(t)
+	conv := "discord:g1/t-answer-to"
+	origin, _, child := delegated(t, r, spawn, conv, "")
+	completeTask(t, r.execFor(t, child, targetPlatform), "fleet is green")
+	waitFor(t, "wake spawn", func() bool { return len(spawn.calls()) == 2 })
+	wakeSession := spawn.calls()[1].Session
+	wake := r.awaitTask(t, wakeSession)
+	exec := r.execFor(t, wake, wakeSession)
+	ctx := context.Background()
+	if err := exec.PublishStatus(ctx, lib.StateWorking, false); err != nil {
+		t.Fatal(err)
+	}
+	answer := "The fleet is green. All clusters answered their probes."
+	chatPart, err := chatmsg.Part(chatmsg.Result, chatmsg.Message{Schema: chatmsg.Schema, Headline: "The fleet is green."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := []lib.Part{{Kind: "text", Text: answer}, chatPart}
+	payload, err := json.Marshal(lib.ArtifactUpdate{TaskID: wake.TaskID, ContextID: wake.ContextID,
+		Artifact:  lib.Artifact{ArtifactID: "artifact-" + wake.TaskID, Name: lib.ArtifactResult, Parts: parts},
+		LastChunk: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := lib.NewArtifactUpdateEnvelope(lib.Party{Session: wakeSession, AgentType: "test-executor"},
+		wake.TaskID, wake.ContextID, wake.CorrelationID, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.bus.Publish(ctx, lib.TaskEventsSubject(wakeSession, wake.TaskID), env); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.PublishStatus(ctx, lib.StateCompleted, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the wake's answer", func() bool { return len(r.adapter.answerTosCopy()) > 0 })
+	got := r.adapter.answerTosCopy()
+	if len(got) != 1 || got[0].task != origin.TaskID || got[0].text != answer {
+		t.Fatalf("final-answer tags %+v, want the wake's answer alone, tagged with the root %s", got, origin.TaskID)
 	}
 }

@@ -206,6 +206,11 @@ output "scope_lookup_only_hosts" {
   value       = module.kube_agents_iam.scope_lookup_only_hosts
 }
 
+output "calendar_mode_advice_role" {
+  description = "The calendar-mode advice custom role bound to the agent's service account, or null when enable_calendar_mode_advice is false."
+  value       = module.kube_agents_iam.calendar_mode_advice_role
+}
+
 output "kube_agents_helm_release" {
   description = "How to install the kube-agents chart from a pipeline of your own when install_helm_releases is false: the release name, namespace, chart directory (relative to the root of this repository or a release bundle) and chart version, with the values in kube_agents_helm_values. Install cert-manager first (cert_manager_helm_release) when enable_cert_manager is true: the chart's Certificate and Issuer need its webhook serving."
   value = {

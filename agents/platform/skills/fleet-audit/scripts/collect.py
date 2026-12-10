@@ -344,6 +344,13 @@ EPHEMERAL_DEVICE_TYPE = "ephemeral"
 KUBELET_LOG_FRESHNESS_HOURS = 24
 KUBELET_LOG_FRESHNESS_ARG = "24h"
 KUBELET_LOG_LIMIT = 50
+# `gcloud logging read --freshness` and the relay's freshness_filter add their
+# time bound only to a filter that does not hold FILTER_TIME_WORD, and a
+# cluster, pool or node name in the filter can hold it. Such a filter gets the
+# bound written into it, so the read keeps its window either way.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_BOUND = 'timestamp>="{start}" AND ({filter})'
+FILTER_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 BOOT_DISK_COMMAND_JOIN = "; "
 # Below `audit_report.MAX_COMMAND_CHARS` (2000), which `finish` enforces on
 # every `checks_run[].command`.
@@ -1137,6 +1144,39 @@ import credential_proxy_client  # noqa: E402
 # the one resolver ($KUBE_AGENTS_KUBECONFIG_DIR when set, else
 # `$HERMES_HOME/.kubeconfigs`), read once at import.
 KUBECONFIG_DIR = credential_proxy_client.kubeconfig_dir()
+# A GKE fleet membership's read grant, observed on Standard clusters: one
+# registered with `gcloud container fleet memberships register` (read before
+# and after, 2026-12-07) and the eval pool's seeded-a, registered by Terraform
+# with managed Config Sync (read by a second person, 2026-12-04). Registering
+# creates `ClusterRoleBinding/membership-reader`, which grants a ClusterRole of
+# that name, one rule, `get` on `memberships.hub.gke.io`, to the
+# `system:serviceaccounts` group. No Autopilot cluster, no other fleet feature
+# and no GKE version was read. Treating that one read as no grant is a policy
+# choice, not a claim that nothing is granted, so a finding made under it says
+# so (_IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ). The skip goes by what the role
+# grants, not by its name alone: only a ClusterRole of this name whose every
+# rule is read-only on `memberships.hub.gke.io` counts, so a role of the same
+# name with any other grant still counts as a grant.
+_FLEET_MEMBERSHIP_READER_ROLE = "membership-reader"
+_FLEET_MEMBERSHIP_API_GROUP = "hub.gke.io"
+_FLEET_MEMBERSHIP_RESOURCE = "memberships"
+_READ_ONLY_VERBS = frozenset({"get", "list", "watch"})
+# The same finding on a cluster where a group binding grants every
+# ServiceAccount a read of its own fleet membership and the check treated that
+# read as no grant (`_is_fleet_membership_reader`). It says what it set aside.
+_IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ = (
+    "This workload mounts a live API-server credential into every container, "
+    "and no RoleBinding or ClusterRoleBinding grants the ServiceAccount it "
+    "belongs to anything other than the read of its cluster's fleet "
+    "membership (a read of `memberships.hub.gke.io`) that every ServiceAccount "
+    "here has by group. An attacker reaching the filesystem -- through a "
+    "path-traversal read, an SSRF the container proxies, a leaked log of the "
+    "token, or code execution -- gets an authenticated identity on the API "
+    "server for free, and authenticated is the boundary most of a cluster's "
+    "defences are written against. No grant in this cluster stands behind the "
+    "token other than that read, so turning the mount off costs the workload "
+    "nothing but that read."
+)
 # The Config Connector read that the collectors share: this file's `gcp` read
 # gives the compliance stream's entries their `kcc_unready` keys through it.
 # It sits beside this file, which a caller can load by path with this
@@ -4390,13 +4430,13 @@ def check_rollout_drops_traffic(workload: dict, context: dict) -> dict | None:
 _PRESTOP_SLEEP_RE = re.compile(r"\bsleep\s+(\d+)(?![\w.])")
 
 _IMPACT_PRESTOP_TRUNCATED = (
-    "This container declares a preStop hook that cannot finish. The grace "
-    "period is the ceiling the hook runs inside, and it expires while the hook "
-    "is still sleeping, so the kubelet sends SIGKILL: the wait never completes "
-    "and the process is never given the SIGTERM it was supposed to delay. "
-    "Every rollout, node drain, and preemption therefore resets the connections "
-    "in flight, which is the failure the hook was added to prevent -- and 3.13 "
-    "is silent on this workload because a preStop hook does exist."
+    "This container declares a preStop hook that cannot finish inside the grace "
+    "period. On a delete the kubelet waits for the hook until the grace period "
+    "runs out (about a second when it is 0), then sends SIGTERM and SIGKILL "
+    "about two seconds later, so the process gets about "
+    "two seconds to drain. Requests, streams or long polls it is still serving at "
+    "that point are cut off on every rollout, node drain and preemption -- and "
+    "3.13 is silent on this workload because a preStop hook does exist."
 )
 
 
@@ -4430,15 +4470,25 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
     "do NOT flag" list ends with "any container that already declares a
     `preStop`, whatever it runs -- this check does not grade the hook's
     contents". That is the right scope for 3.13 and it leaves one shape
-    unreported, the shape where the hook is present and does nothing.
+    unreported, the shape where the hook's wait uses up the grace period.
 
     `terminationGracePeriodSeconds` is the ceiling the whole termination runs
     inside, hook included. When the hook's wait reaches that ceiling the
-    kubelet sends SIGKILL with the hook still sleeping, so the delay never
-    happens and the container never even receives the SIGTERM the delay was
-    protecting. The workload is in exactly the state 3.13 describes while
-    carrying the fix for it in its manifest -- and 3.13 is quiet, so the ledger
-    says nothing at all.
+    kubelet stops waiting for the hook and stops the container inside its
+    two-second minimum shutdown window (`minimumGracePeriodInSeconds` in
+    kuberuntime): SIGTERM, then SIGKILL about two seconds later. At a grace
+    period of 0 the hook still runs for about a second when the pod is deleted
+    (the kubelet's pod worker raises a zero grace period to 1). A container the
+    kubelet restarts in place (a failed probe, a changed spec) takes no such
+    floor: `killContainer` runs the hook only when the grace period is above 0,
+    and a failed probe uses its own `terminationGracePeriodSeconds` when it sets
+    one. The Impact speaks of deletes: rollouts, drains and scheduler
+    preemption. A Spot VM reclaim is a node shutdown instead, whose own period
+    can be shorter than the grace period. The hook holds SIGTERM back for the
+    grace period, so 3.13's endpoint race is covered
+    wherever the grace period outlasts propagation; what is lost is the
+    process's own drain after SIGTERM, cut to about two seconds -- and 3.13 is
+    quiet, so the ledger says nothing about it unless this check does.
 
     This is 3.13's own remediation getting written wrong, which is why it is
     worth a check rather than a sentence. That remediation already says to
@@ -4449,10 +4499,11 @@ def check_prestop_outlives_grace(workload: dict, context: dict) -> dict | None:
 
     Only the two readable spellings of a wait are considered, and only whole
     seconds -- see `_prestop_wait_seconds`. Reaching the ceiling is the
-    predicate, not merely approaching it: at `wait == grace` the hook is
-    provably truncated, while "the hook leaves too little room for the
-    application to shut down" needs a number for how much room an application
-    needs, which this audit cannot know.
+    predicate, not merely approaching it: at `wait >= grace` the manifest says
+    the process gets only the kubelet's two-second floor after SIGTERM. A wait
+    a second or two short leaves about the same window, but saying so needs a
+    number for how much room an application needs, which this audit cannot
+    know; the line is a decision (#7905), not a change in the kubelet.
 
     `>=` rather than `>` is also what keeps the native handler in scope at all.
     The apiserver validates `lifecycle.preStop.sleep.seconds` against the grace
@@ -5095,13 +5146,16 @@ def check_service_port_unresolved(context: dict) -> list[dict]:
     """Cluster-scoped: a Service whose `targetPort` names a port no container declares.
 
     The near miss of §3.16, and the one that survives review more easily. The
-    selector is right, the pods are up, the EndpointSlices list them, and
-    `kubectl get endpoints` prints addresses — so every check anyone would
-    think to run says the Service is healthy. But a `targetPort` given as a
-    name is resolved against the pod's `containerPort` names, and when no
-    container declares that name the controller drops the port from the slice
-    rather than guessing. kube-proxy programs nothing, and the Service refuses
-    on that port while looking entirely fine.
+    selector is right, the pods are up, and the EndpointSlices list them (as
+    does `kubectl describe svc` from kubectl 1.31 on a one-port Service; on a
+    multi-port Service whose other port resolves it leaves `Endpoints:` empty
+    under the unresolved port). But a `targetPort` given as a name is resolved
+    against the pod's `containerPort` names, and when no container declares
+    that name the controller drops the port from the slice rather than
+    guessing, and the Service refuses on that port. `kubectl get endpoints`
+    reads the v1 Endpoints object, whose controller skips the port the same
+    way, so on a one-port Service it shows no address at all and points the
+    reader at the selector rather than at the port name.
 
     It is a rename that does it: a container port renamed `web` to `http`, a
     chart whose Service and Deployment templates take the name from two
@@ -7383,6 +7437,15 @@ def _read_boot_disk_monitoring(
     return metrics, cmd, None
 
 
+def with_time_bound(filter_text: str, freshness: datetime.timedelta) -> str:
+    """filter_text with its own time bound when it holds FILTER_TIME_WORD,
+    which takes the read's own bound off; filter_text itself otherwise."""
+    if FILTER_TIME_WORD not in filter_text:
+        return filter_text
+    start = datetime.datetime.now(datetime.timezone.utc) - freshness
+    return FILTER_TIME_BOUND.format(start=start.strftime(FILTER_TIME_FORMAT), filter=filter_text)
+
+
 def _read_kubelet_rotation_logs(
     project: str,
     cluster_name: str,
@@ -7396,10 +7459,11 @@ def _read_kubelet_rotation_logs(
     Returns ``(stalls_by_node, cmd, error_or_None, truncated)`` where
     ``truncated`` is True when the query hit ``KUBELET_LOG_LIMIT`` entries.
     """
-    filter_text = (
+    filter_text = with_time_bound(
         filter_override
         if filter_override is not None
-        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location)
+        else KUBELET_LOG_FILTER_TEMPLATE.format(cluster=cluster_name, location=location),
+        datetime.timedelta(hours=KUBELET_LOG_FRESHNESS_HOURS),
     )
     argv = [
         "gcloud", "logging", "read", filter_text,
@@ -9741,7 +9805,38 @@ _IMPACT_UNBOUND_SA_AUTOMOUNT = (
 )
 
 
-def _sa_groups_granted(context: dict) -> tuple[bool, set[str]]:
+def _is_fleet_membership_reader(role_ref: dict, context: dict) -> bool:
+    """Whether a binding's role is GKE's fleet membership read grant.
+
+    True only for a ClusterRole named `membership-reader` that the dump
+    carries and whose every rule reads `memberships.hub.gke.io` and nothing
+    else: no other API group, resource (a subresource such as
+    `memberships/status` is another resource), non-resource URL or verb.
+    The rules read are the ones the dump holds, which for a role with an
+    `aggregationRule` are the effective rules the controller filled in. A role
+    the dump does not carry (`None` from `_rules_of_role_ref`), an empty one, a
+    Role of that name, or one with any wider rule is not this grant and keeps
+    counting as one.
+    """
+    if role_ref.get("kind") != "ClusterRole" or role_ref.get("name") != _FLEET_MEMBERSHIP_READER_ROLE:
+        return False
+    rules = _rules_of_role_ref(context, role_ref, "")
+    if not rules:
+        return False
+    for rule in rules:
+        if rule.get("nonResourceURLs"):
+            return False
+        if set(rule.get("apiGroups") or []) != {_FLEET_MEMBERSHIP_API_GROUP}:
+            return False
+        if set(rule.get("resources") or []) != {_FLEET_MEMBERSHIP_RESOURCE}:
+            return False
+        verbs = set(rule.get("verbs") or [])
+        if not verbs or not verbs <= _READ_ONLY_VERBS:
+            return False
+    return True
+
+
+def _sa_groups_granted(context: dict) -> tuple[bool, set[str], list[str]]:
     """Which ServiceAccounts this cluster grants something by group.
 
     §2.14's whole claim is "no binding grants this ServiceAccount anything",
@@ -9751,29 +9846,42 @@ def _sa_groups_granted(context: dict) -> tuple[bool, set[str]]:
     browsable -- and on such a cluster every finding this check could emit
     would be false.
 
-    Returns `(universal, namespaces)`: `universal` when a group in
+    Returns `(universal, namespaces, fleet_reads)`: `universal` when a group in
     `_UNIVERSAL_SA_GROUPS` is granted anything, which covers every
     ServiceAccount; `namespaces` for each `system:serviceaccounts:<ns>` group
     granted anything, which covers only the ServiceAccounts in `<ns>` -- one
     namespace's grant must not silence the check for the rest of the cluster.
+    `fleet_reads` names each ClusterRoleBinding of GKE's fleet membership read
+    grant to one of the universal groups that was set aside
+    (`_is_fleet_membership_reader`), so a finding can say what the check did
+    not count. A RoleBinding of that role, or a binding of it to a
+    per-namespace group, is not set aside: it counts like any other grant.
 
     The four roles in `_BASELINE_AUTHENTICATED_ROLES` are excluded because
-    Kubernetes ships them bound this way on every cluster.
+    Kubernetes ships them bound this way on every cluster, and GKE's fleet
+    membership read grant because a fleet-registered cluster carries it
+    (`_is_fleet_membership_reader`): counted, it silenced the check on every
+    fleet member.
     """
     universal = False
     namespaces: set[str] = set()
+    fleet_reads: set[str] = set()
     for binding in (context.get("clusterrolebindings") or []) + (context.get("rolebindings") or []):
-        if (binding.get("roleRef") or {}).get("name") in _BASELINE_AUTHENTICATED_ROLES:
+        role_ref = binding.get("roleRef") or {}
+        if role_ref.get("name") in _BASELINE_AUTHENTICATED_ROLES:
             continue
+        fleet_read = _is_fleet_membership_reader(role_ref, context)
         for subject in binding.get("subjects") or []:
             if subject.get("kind") != "Group":
                 continue
             name = subject.get("name") or ""
-            if name in _UNIVERSAL_SA_GROUPS:
+            if fleet_read and binding.get("kind") == "ClusterRoleBinding" and name in _UNIVERSAL_SA_GROUPS:
+                fleet_reads.add(f"ClusterRoleBinding/{(binding.get('metadata') or {}).get('name')}")
+            elif name in _UNIVERSAL_SA_GROUPS:
                 universal = True
             elif name.startswith(_SA_NAMESPACE_GROUP_PREFIX):
                 namespaces.add(name[len(_SA_NAMESPACE_GROUP_PREFIX):])
-    return universal, namespaces
+    return universal, namespaces, sorted(fleet_reads)
 
 
 def check_unbound_sa_automount(context: dict) -> list[dict]:
@@ -9808,7 +9916,7 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
     default mount, hence the skip above). GKE Workload Identity likewise reaches Google Cloud
     through the metadata server rather than this token.
     """
-    universal, granted_namespaces = _sa_groups_granted(context)
+    universal, granted_namespaces, fleet_reads = _sa_groups_granted(context)
     if universal:
         return []
     # A RoleBinding may leave a ServiceAccount subject's `namespace` out, and
@@ -9859,6 +9967,12 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
                     f"serviceAccountName={sa_name}, automountServiceAccountToken unset on both "
                     f"the pod and the ServiceAccount; no RoleBinding or ClusterRoleBinding "
                     f"names ServiceAccount {wl['ns']}/{sa_name} as a subject"
+                    + (
+                        f"; a group binding grants every ServiceAccount a read of its fleet "
+                        f"membership ({', '.join(fleet_reads)}), which this check does not count"
+                        if fleet_reads
+                        else ""
+                    )
                 ),
                 # Same reason as §2.7's: a cluster-kind check that walks the
                 # workload list itself still owes each hit the workload's
@@ -9866,6 +9980,7 @@ def check_unbound_sa_automount(context: dict) -> list[dict]:
                 # would be reverted.
                 "reconciler": wl.get("reconciler"),
                 "release": wl.get("release"),
+                **({"impact": _IMPACT_UNBOUND_SA_AUTOMOUNT_FLEET_READ} if fleet_reads else {}),
             }
         )
     return hits
@@ -12038,10 +12153,11 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "major",
         None,
         "This Service asks for a port by a name none of its pods declare, so "
-        "the endpoint controller left that port out and kube-proxy programmed "
-        "nothing for it. The pods are up and the Service lists their "
-        "addresses, so every check anyone would run says it is healthy while "
-        "the port refuses.",
+        "the endpoint controller left that port out and the port refuses. The "
+        "pods are up and the EndpointSlices list their addresses, while kubectl "
+        "get endpoints lists them only under the Service's ports that do "
+        "resolve, none on a one-port Service, so reading the addresses does not "
+        "lead to the port name.",
     ),
     CheckSpec(
         "liveness-preempts-readiness",
@@ -12066,12 +12182,12 @@ OBTAINABILITY_CHECKS: tuple[CheckSpec, ...] = (
         "prestop-outlives-grace",
         "workload",
         check_prestop_outlives_grace,
-        # `major`, matching §3.13, because the workload is in the state §3.13
-        # describes -- the hook does not run, so nothing it was added to
-        # prevent is prevented. Rated no lower for having a fix already in the
-        # manifest: a defect with its own remediation applied and inert is
-        # harder to find, not less costly, and §3.13 is not reporting it.
-        "major",
+        # `minor`: the hook's wait still covers §3.13's endpoint race where
+        # the grace period outlasts propagation, and what is lost is the
+        # process's drain after SIGTERM, cut to the kubelet's two-second
+        # minimum window. A process that stops within two seconds loses
+        # nothing, and this audit cannot tell how long one needs.
+        "minor",
         None,
         _IMPACT_PRESTOP_TRUNCATED,
     ),

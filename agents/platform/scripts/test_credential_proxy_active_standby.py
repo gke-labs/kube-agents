@@ -31,6 +31,12 @@ from credential_proxy import (
     ProxyMetrics,
 )
 
+# How long a test waits for the broker to stop counting requests it has already
+# answered, and how often it looks. The bound is only ever reached by a failure:
+# a pass returns at the first status that reports nothing in flight.
+IDLE_WAIT_SECONDS = 10.0
+IDLE_POLL_SECONDS = 0.01
+
 
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -128,6 +134,27 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
                 setattr(CredentialProxyHandler, attr, value)
             elif hasattr(CredentialProxyHandler, attr):
                 delattr(CredentialProxyHandler, attr)
+
+    def _wait_until_idle(self, lifecycle: BrokerLifecycle) -> None:
+        """Wait until the broker's status reports no request in flight.
+
+        The broker counts a request from its request line until after its
+        answer is written (handle_one_request's finally), so a client can hold
+        the response while the request is still counted, and a drain called at
+        once would rightly report `draining`. A test that asserts an idle drain
+        waits here first, on the `in_flight` field /control/status serves. The
+        operator does not wait: it drains, and reads `state` again until it is
+        `drained`.
+        """
+        deadline = time.monotonic() + IDLE_WAIT_SECONDS
+        while (left := lifecycle.snapshot()["in_flight"]) and time.monotonic() < deadline:
+            time.sleep(IDLE_POLL_SECONDS)
+        self.assertEqual(
+            0,
+            left,
+            f"waited {IDLE_WAIT_SECONDS}s for the broker to stop counting answered requests "
+            f"before the drain; its status still reports in_flight={left}",
+        )
 
     def test_standby_activates_and_drains_over_live_http_listeners(self) -> None:
         activated = []
@@ -485,6 +512,9 @@ class ActiveStandbyLifecycleTest(unittest.TestCase):
         old_lifecycle = BrokerLifecycle(enabled=True, control_file=self.token_path)
         old_lifecycle.set_warm()
         old_lifecycle.activate()
+        # The refused publishes above are answered, but each stays counted in
+        # flight until after its answer is written; an idle drain needs them gone.
+        self._wait_until_idle(old_lifecycle)
         drain_status, drain_snap = old_lifecycle.drain()
         self.assertEqual(HTTPStatus.OK, drain_status)
         self.assertEqual(BROKER_STATE_DRAINED, drain_snap["state"])

@@ -40,7 +40,7 @@ or a trace.
 | Signal                    | What exists                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The pod                   | One container, `worker`, and init containers on some installs, in the namespace `<agent namespace>-profiles`. No sidecar. Its one port serves `/readyz` and `/healthz`.                                                                                                                                                                                                                                                                                                                                                                                                                |
-| The network               | The NetworkPolicy of the namespace permits no ingress. It permits egress only to DNS, the bus, the inference gateway and the broker.                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| The network               | The NetworkPolicy of the namespace permits no ingress. It permits egress only to DNS, the bus, the inference gateway and the broker, and to `kube-proxy` once it admits profile workers.                                                                                                                                                                                                                                                                                                                                                                                               |
 | Log lines of the worker   | The worker adapter writes JSON lines on stderr. Most lines for a task have the key `task`. A script run writes one line with the script, the exit code and the time. Of the harness's stderr, the adapter keeps the last 2048 bytes, for a failure reason. Of the harness's stdout, the adapter logs the first 200 characters of each line that it cannot decode, under the key `line`.                                                                                                                                                                                                |
 | Log lines of other parts  | The dispatcher writes a line for each task with `profile`, `tier`, `kind` and `task`. The A2A gateway (below: the gateway) writes an ingress line and a task-end line with `taskId`. The key for the bus task has two names today: `task` (the adapter, the dispatcher) and `taskId` (the gateway, and two lines of the adapter). The `task_id` of the platform's tool records is the id of Hermes, not the bus task.                                                                                                                                                                  |
 | Tool calls                | The adapter publishes the tool and its input as an `activity` artifact on the bus, at the start of a call, best effort. The bus gets no end event, no result and no duration. A script run publishes none. The gateway, the relay and the swarm tools read it.                                                                                                                                                                                                                                                                                                                         |
@@ -55,10 +55,11 @@ or a trace.
 A profile pod runs a model on text that a tenant can write. Four facts limit what its own
 signals are worth:
 
-- A worker opens a connection for each task. The pod's own connection still reaches the events
-  of each task of its profile, until its wide grants are removed
-  ([#3889](https://github.com/gke-labs/kube-agents/issues/3889)). So an `activity` artifact can
-  come from another task's pod of the same profile.
+- A worker opens a connection for each task, and that connection reaches the events of its own
+  task alone. The pod's own connection holds no grant on a task subject
+  ([#3889](https://github.com/gke-labs/kube-agents/issues/3889)). So, of the pods of a
+  profile, only the pod that holds a task's credential can publish an `activity` artifact of
+  that task. The artifact is still the word of that pod, which runs the model.
 - The harness and the adapter run with one user id in one container. We did not test whether the
   harness can write a line to the container's stderr. This design does not depend on a "no". The
   adapter already copies up to 200 characters of a harness stdout line that it cannot decode
@@ -182,8 +183,12 @@ the failure reasons.
 - The broker already rewrites the filter of a logging read, on the exec route and on the Cloud
   API relay, to drop the entries of an excluded cluster. The same rewrite is the means of this
   rule for a `gcloud logging read` of the profile role. A `kubectl logs` cannot take a clause,
-  so the broker refuses one in either namespace. These are the two routes that give the profile
-  role a log read, and a conformance row holds each.
+  so the broker refuses one in either namespace. A worker whose `kubectl` goes through
+  `kube-proxy` reads a container log as a request for the `log` subresource, and the task
+  credential gate of `kube-proxy` refuses that request in either namespace. These are the three
+  routes that give the profile role a log read, and a conformance row holds each: the rows of the
+  two broker routes run the rule, and the row of the `kube-proxy` route holds its wiring, with the
+  rule's behaviour in the Go tests beside the gate.
 - A duty that must read the install's own logs gets a grant of its own.
 
 The broker-surface design ([`profile-broker-surface.md`](profile-broker-surface.md)) proposes to

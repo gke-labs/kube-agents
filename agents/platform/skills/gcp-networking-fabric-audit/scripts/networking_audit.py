@@ -2,7 +2,7 @@
 """
 networking_audit.py — collector for the GCP networking fabric and VPC IPAM audit.
 
-Sweeps every project in scope for all eight checks of
+Sweeps every project in scope for all ten checks of
 governance/gcp_networking_fabric_sop.md and writes the run manifest
 docs/designs/fleet-audit-collector-manifest.md §2 specifies, so
 `audit_report.py finish --manifest-file` cross-checks the worker's
@@ -15,9 +15,10 @@ Two target shapes, matching `AuditSpec.scopes` for this stream:
   list` and counts each primary range as a lower bound from VM NICs, internal
   addresses and forwarding rules, across every project in scope so a Shared VPC
   host subnet counts its service projects' use (`read_subnet_usage`,
-  `audit_subnet_capacity`). No Network Analyzer insight and no
+  `audit_subnet_capacity`). A declared host outside the sweep is counted the
+  same way, and its entries name whose use the count lacks. No Network Analyzer insight and no
   `subnets list-usable`: both need grants the agent does not hold.
-- `project/<project>` owes the other seven: `cloud-nat-exhaustion`
+- `project/<project>` owes the other nine: `cloud-nat-exhaustion`
   (`routers list`, then `get-status` and a per-gateway `get-nat-mapping-info`
   for each dynamic-allocation gateway), `psc-routing-deadlock`
   (`forwarding-rules list`, unfiltered), `mtu-packet-fragmentation`
@@ -25,7 +26,14 @@ Two target shapes, matching `AuditSpec.scopes` for this stream:
   (`security-policies list` against `backend-services list`),
   `firewall-world-open-ingress` and `firewall-health-check-shadowed` (both
   `firewall-rules list` against `instances list`, read once) and
-  `missing-nodelocal-dnscache` (the sweep's `container clusters list`). A failed read costs only the checks that use it. Each such check
+  `missing-nodelocal-dnscache` (the sweep's `container clusters list`) and
+  `firewall-orphaned-cluster-rule` (the firewall rules against every project's
+  clusters list) and `firewall-orphaned-service-rule` (a per-Service rule
+  against the Services of the one listed cluster its node tag names, read with
+  `kubectl get --raw '/api/v1/services?limit=500' --context=gke_<project>_<location>_<cluster>`
+  only for a cluster such a rule targets: the collector's one Kubernetes read).
+  A firewall rule GKE wrote for one Service names it in the
+  excerpt, from the rule's own description. A failed read costs only the checks that use it. Each such check
   goes in the target's `checks_unevaluated`, and the other checks keep their
   verdicts. The target is `gate-failed` only when no read passes.
 
@@ -35,6 +43,7 @@ one-line summary printed; without it the manifest goes to stdout.
 """
 
 import argparse
+import datetime
 import hashlib
 import ipaddress
 import json
@@ -92,6 +101,12 @@ for _shared_dir in SHARED_SCRIPT_DIRS:
     if _shared_dir not in sys.path:
         sys.path.append(_shared_dir)
 import fleet_scope_args  # noqa: E402
+# The paged Kubernetes list reader the fleet-audit collectors share, for the
+# one Kubernetes read this collector makes (SOP 2.10's Services read).
+import collector_run  # noqa: E402
+Run = collector_run.Run
+list_argv = collector_run.list_argv
+paged_list = collector_run.paged_list
 
 # The scope this collector was handed, set by main from the scope flags.
 declared_scope = fleet_scope_args.DeclaredScope()
@@ -158,8 +173,12 @@ UNREAD_SUBNET_USAGE = "UNREAD_SUBNET_USAGE"
 COMMAND_JOINER = " && "
 LIMITATION_JOINER = "; "
 SUBNETS_FORMAT = "--format=json(name,region,ipCidrRange,secondaryIpRanges,purpose,selfLink)"
+# `id` is for the orphaned-rule check: the first 8 hex of it are in the node tag.
+# `nodePoolAutoConfig` (Autopilot's node network tags) and `nodePools` (each
+# pool's `config.tags`) name the tags a live cluster's nodes still carry.
 CLUSTERS_FORMAT = (
-    "--format=json(name,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig)"
+    "--format=json(name,id,location,subnetwork,networkConfig,ipAllocationPolicy,nodePools,autopilot,addonsConfig,"
+    "nodePoolAutoConfig)"
 )
 ADDRESSES_FILTER = "--filter=addressType=INTERNAL"
 ADDRESSES_FORMAT = "--format=json(address,subnetwork)"
@@ -255,6 +274,273 @@ HC_SHADOW_BLIND_SPOT = (
     "Envoy-based load balancers probe hybrid or regional internet NEGs from the proxy-only subnet, not these ranges; "
     "the probe's port is not read, so a DENY covering only some of the allow's ports is not reported"
 )
+ORPHAN_CHECK_SLUG = "firewall-orphaned-cluster-rule"
+# The name prefixes of the firewall rules GKE writes: `gke-<cluster>-<id>-*`
+# for the cluster itself, `k8s-*` (kubernetes/cloud-provider-gcp,
+# providers/gce/gce_loadbalancer_naming.go) and `k8s2-*` (kubernetes/ingress-gce,
+# pkg/utils/namer/l4_namer.go) for its load balancers. Only these are judged
+# orphaned; a rule a person wrote is theirs to keep.
+GKE_MANAGED_RULE_PREFIXES = ("gke-", "k8s-", "k8s2-")
+# The prefixes of the rules GKE writes for one Service. `k8s-fw-l7--<uid>`
+# (ingress-gce `Namer.FirewallRule`) also starts `k8s-`, but its description is
+# the plain "GCE L7 firewall rule", so it names no Service.
+SERVICE_RULE_PREFIXES = ("k8s-", "k8s2-")
+# The keys of a per-Service rule's JSON description that hold `<namespace>/<name>`:
+# cloud-provider-gcp `makeFirewallDescription` (legacy `k8s-fw-*` and the
+# per-Service `k8s-*-http-hc` rules) writes the first; ingress-gce
+# `L4LBResourceDescription` (`MakeL4LBFirewallDescription`, `k8s2-*`) the second.
+SERVICE_NAME_KEYS = ("kubernetes.io/service-name", "networking.gke.io/service-name")
+# A Service reference as the description holds it. Anything else is refused, so
+# a hand-written description cannot put free text into an excerpt.
+SERVICE_REF_RE = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?/[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?")
+# The node tag GKE gives every node of a cluster and that each of its rules
+# targets: `gke-<cluster name>-<first 8 hex of the cluster id>-node`. The name
+# part can be cut short, so the cluster is matched on the id alone.
+CLUSTER_ID_PREFIX_CHARS = 8
+GKE_NODE_TAG_RE = re.compile(rf"gke-(?P<cluster>[a-z0-9-]+)-(?P<id>[0-9a-f]{{{CLUSTER_ID_PREFIX_CHARS}}})-node")
+# The cluster field the node tag's id comes from.
+CLUSTER_ID_FIELD = "id"
+# What the orphaned-rule check cannot tell, named in its excerpt. A Shared VPC
+# host's rules are never decided (ORPHAN_XPN_HOST), so the clusters that can
+# own a decided rule are its own project's, all of which were listed.
+# `{templates}` is ORPHAN_TEMPLATES_CLAUSE, or "" when the project id cannot be
+# printed as one.
+ORPHAN_BLIND_SPOT = (
+    "the rule is judged by its GKE name and node tag, so a rule a person named like GKE's reads as GKE's; "
+    "the verdict holds for the clusters and instances listed when the run read them, and instance templates "
+    "are not read, so a managed instance group scaled to zero whose template carries the tag is not seen"
+    "{templates}; confirm before deleting the rule"
+)
+# The read that lists the templates the collector does not: the rule's project
+# and its dead node tag(s), one tag bare or several as gcloud's `=(a,b)`
+# any-of list (`gcloud topic filters`).
+ORPHAN_TEMPLATES_CLAUSE = " (`{command}` lists those templates{rest})"
+# How many dead tags the command names; the rest are counted. Fewer are named,
+# down to none, when the excerpt would pass EXCERPT_CHARS_CAP, so `finish`
+# (trim_excerpt) never cuts the command or the closing "confirm" clause.
+MAX_TEMPLATE_TAGS = 3
+# fleet-audit's audit_report.MAX_EXCERPT_CHARS; each script ships standalone,
+# so the test suite pins the copy.
+EXCERPT_CHARS_CAP = 2000
+TEMPLATE_TAGS_REST = " for {named} of its {total} dead tags; list the other {rest} the same way"
+TEMPLATES_LIST_ARGV = (GCLOUD, "compute", "instance-templates", "list")
+TEMPLATE_TAGS_FILTER = "--filter=properties.tags.items={tags}"
+TEMPLATE_TAGS_ANY_OF = "({tags})"
+TEMPLATE_TAGS_SEPARATOR = ","
+# A project id the excerpt's command can name (agents/platform/scripts/
+# autonomy_target.py GKE_PROJECT_ID_RE). A domain-scoped id (`example.com:p`)
+# is left out of the command rather than quoted into it.
+PROJECT_ID_RE = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+# A partial or failed instances read can leave out a VM that carries the tag.
+ORPHAN_INSTANCES_UNREAD = "the instances read was partial or failed in {projects}, so a VM there can carry the tag"
+# The carrier labels in ORPHAN_TAG_CARRIED.
+CARRIER_INSTANCE = "instance {name}"
+CARRIER_INSTANCE_PROJECT = " ({project})"
+CARRIER_CLUSTER = "cluster {ref}"
+CARRIER_NODE_POOL = "node pool {ref}/{pool}"
+# What follows the named carriers when there are more.
+MORE_SUFFIX = ", +{count} more"
+# The listing fields the carrier read walks.
+INSTANCE_TAGS_FIELD = "tags"
+TAG_ITEMS_FIELD = "items"
+NODE_POOLS_FIELD = "nodePools"
+NODE_POOL_CONFIG_FIELD = "config"
+NODE_POOL_TAGS_FIELD = "tags"
+AUTO_CONFIG_FIELD = "nodePoolAutoConfig"
+AUTO_NETWORK_TAGS_FIELD = "networkTags"
+AUTO_TAGS_FIELD = "tags"
+# Why a rule that names no live cluster is still undecided.
+ORPHAN_FLEET_INCOMPLETE = "the run did not read every project in scope"
+ORPHAN_CLUSTERS_UNREAD = "the clusters read failed or was partial in {projects}"
+ORPHAN_IDS_UNREAD = "the clusters listing of {projects} carries no cluster id"
+# A rule whose dead tag a live VM or node pool still carries is in use: GKE
+# can have kept the tag on a node pool (a blue/green move, a cloned template),
+# and a person can give it to a VM.
+ORPHAN_TAG_CARRIED = "its target tag is still carried by {carriers}"
+# How many carriers that reason names before it summarises the rest.
+MAX_NAMED_TAG_CARRIERS = 3
+# A rule created after the run began can belong to a cluster the run's
+# clusters read did not yet return.
+ORPHAN_CREATED_DURING_RUN = "the rule was created at {created}, after the run began at {started}"
+# A creationTimestamp the collector could not read: the rule's age is unknown.
+ORPHAN_CREATED_UNREAD = "the rule's creationTimestamp {created!r} could not be read"
+ORPHAN_SHARED_NETWORK = "its network is shared with {projects}, whose host can serve projects outside the scope"
+ORPHAN_XPN_HOST = (
+    "this project is a Shared VPC host, so its GKE rules can serve clusters in service projects "
+    "the scope does not hold"
+)
+ORPHAN_XPN_UNREAD = "whether this project is a Shared VPC host could not be read: {error}"
+ORPHAN_DECLARED_HOST = (
+    "this project is a declared Shared VPC host, so its GKE rules serve clusters in its service projects"
+)
+# The project read that says whether a project is a Shared VPC host. It needs
+# compute.projects.get, which roles/compute.viewer holds.
+XPN_STATUS_FORMAT = "--format=json(xpnProjectStatus)"
+XPN_STATUS_FIELD = "xpnProjectStatus"
+XPN_HOST = "HOST"
+# The excerpt clause naming the Service(s) GKE wrote a rule for, read from the
+# rule's description (`owning_service`). SOP §2.6, §2.8 and §2.9 quote it.
+SERVICE_CLAUSE = "; {subject} written by GKE for Service(s) {services}"
+# Its subject in the §2.6 and §2.9 excerpts, where it is the finding's own rule,
+# and in the §2.8 excerpt, where it is the allows the DENY shadows.
+SERVICE_SUBJECT_RULE = "the rule"
+SERVICE_SUBJECT_SHADOWED = "the shadowed allow(s)"
+# The excerpt clause that says which way a flagged rule would act on a VM that
+# later carries its tag; the impact is one line for the check, so the
+# direction is here.
+ORPHAN_ALLOW_CLAUSE = "it is an allow, so a VM that later carries the tag is opened to what it allows"
+ORPHAN_DENY_CLAUSE = "it is a DENY, so a VM that later carries the tag loses the traffic it denies"
+# The creationTimestamp form gcloud prints, offset included.
+TIMESTAMP_ZULU = "Z"
+UTC_OFFSET = "+00:00"
+# The hand check names the clusters read with the two fields a dead tag can
+# still sit in (tag_carriers): each project that can use the rule's network,
+# for a host each one `shared-vpc list-associated-resources` names, which the
+# install may not read.
+UNDECIDED_ORPHAN_LIMITATION = (
+    "firewall-orphaned-cluster-rule could not decide {count} GKE rule(s) whose target node tags "
+    "name no cluster the audit read; confirm by hand that the cluster is gone: in each project that can "
+    "use the rule's network, `gcloud container clusters list --project=<each> "
+    "'--format=json(name,location,id,nodePools,nodePoolAutoConfig)'` lists no cluster whose id starts "
+    "with the tag's 8 hex characters, and no nodePools[].config.tags or "
+    "nodePoolAutoConfig.networkTags.tags carries the tag: {names}"
+)
+# SOP 2.10: a per-Service rule GKE wrote for a LoadBalancer Service that no
+# longer exists in the cluster the rule targets. GKE deletes those rules with
+# the Service, except where the delete is refused: on a Shared VPC whose host
+# does not grant it firewall rights, the controller raises a "firewall change
+# needed" event and lets the Service go (cloud-provider-gcp
+# providers/gce/gce_loadbalancer_external.go `ensureExternalLoadBalancerDeleted`,
+# gce_loadbalancer_internal.go `ensureInternalLoadBalancerDeleted`; ingress-gce
+# pkg/l4/resources/l4.go `deleteFirewall` on a `FirewallXPNError`).
+SERVICE_RULE_CHECK_SLUG = "firewall-orphaned-service-rule"
+# The rules that always carry a Service-naming description when GKE wrote
+# them: cloud-provider-gcp's `k8s-fw-<lb>` and `k8s-fw-<lb>-deny`
+# (`MakeFirewallName`, `makeFirewallDescription`) and ingress-gce's `k8s2-*`
+# (`MakeL4LBFirewallDescription`). One of these with no such description is a
+# rule the run cannot attribute, not a rule that names no Service. The L7 rule
+# `k8s-fw-l7--<uid>` shares the prefix but describes itself in plain text and
+# serves every Ingress of its cluster.
+DESCRIBED_SERVICE_RULE_PREFIXES = ("k8s-fw-", "k8s2-")
+L7_RULE_PREFIX = "k8s-fw-l7-"
+# The Services read of a cluster a per-Service rule targets: one paged raw
+# list (collector_run.paged_list, the shape command_policy's
+# KUBECTL_RAW_COLLECTIONS admits), addressed by the cluster's GKE context name,
+# which the credential-proxy shim resolves without a kubeconfig file of ours.
+SERVICES_RESOURCE = "services"
+GKE_CONTEXT_FORMAT = "gke_{project}_{location}_{name}"
+KUBECTL_CONTEXT_FLAG = "--context"
+# One page's ceiling: one broker admission wait and one kubectl run, with a margin.
+SERVICES_PAGE_TIMEOUT_SECONDS = 125
+# Why a per-Service rule was left undecided, one per input class (SOP 2.10).
+# The description's value is never echoed: a hand-written description must not
+# put free text into a note the worker reads and `finish` publishes.
+SVC_UNDECIDED_BAD_REF = "its description's Service field is not a namespace/name"
+SVC_UNDECIDED_NO_DESCRIPTION = "it is named like a GKE per-Service rule but carries no Service-naming JSON description"
+SVC_UNDECIDED_NO_NODE_TAG = "it targets something other than GKE node tags only, so its cluster cannot be told"
+# A rule none of whose node tags carries a listed cluster's id is 2.9's
+# (a finding, a limitation or `checks_unevaluated` there), not this check's.
+# These two are the mixed cases 2.9 does not cover.
+SVC_UNDECIDED_PARTLY_LISTED = "its node tag {tag} names no listed cluster, though another of its tags does"
+SVC_UNDECIDED_OTHER_NAME = "its node tag {tag} carries the id of listed cluster(s) {clusters} under another name"
+# The transient form of the 2.9 case: while some clusters read failed, a rule
+# whose tags name no listed cluster may be a live cluster's, so a previous
+# finding on it is held rather than resolved.
+SVC_UNDECIDED_UNLISTED_INCOMPLETE = "its node tags name no listed cluster, and {gap}"
+SVC_CLUSTERS_UNREAD_GAP = "the clusters read failed or was partial in {projects}"
+SVC_FLEET_INCOMPLETE_GAP = "the run did not read every project in scope"
+SVC_IDS_UNREAD_GAP = "the clusters listing of {projects} carries no cluster id"
+SVC_UNDECIDED_AMBIGUOUS = "its node tag {tag} matches more than one listed cluster ({clusters})"
+SVC_UNDECIDED_SEVERAL_CLUSTERS = "it targets the nodes of more than one cluster ({clusters})"
+SVC_UNDECIDED_NETWORK_UNKNOWN = "the clusters listing gave cluster {cluster} no network to tie the rule to"
+SVC_UNDECIDED_OTHER_NETWORK = "it is on network {rule_network}, and cluster {cluster} is on {cluster_network}"
+# The tail of a `_network_key` built from no network reference at all.
+NETWORK_KEY_EMPTY_TAIL = "/networks/"
+SVC_UNDECIDED_EXCLUDED = "cluster {cluster} is excluded by spec.scope.exclude.clusters, so its Services are not read"
+SVC_UNDECIDED_SERVICES_UNREAD = "the Services of cluster {cluster} could not be read: {error}"
+# The `notes` sentence for the undecided rules whose class lasts as long as the
+# rule does: not a coverage gap, because a limitation would pin the daily run
+# partial for good. A failed read, a rule created during the run and an
+# incomplete clusters view pass, so those go in `limitations` instead
+# (SVC_UNDECIDED_LIMITATION), as any check's failed read does. Every undecided
+# rule is under `noted_objects`, so a previous finding on one is carried
+# rather than resolved.
+SVC_UNDECIDED_NOTE = (
+    "firewall-orphaned-service-rule could not decide {count} per-Service firewall rule(s), so none of them is "
+    "reported: {named}"
+)
+# Named in the sentence, which `finish` cuts at its note ceiling;
+# `noted_objects` lists every one.
+SVC_UNDECIDED_LIMITATION = (
+    "firewall-orphaned-service-rule could not decide {count} per-Service firewall rule(s) this run, so none of "
+    "them is reported: {named}"
+)
+MAX_NAMED_UNDECIDED_SERVICE_RULES = 5
+MORE_UNDECIDED_SUFFIX = "; and {count} more"
+NOTED_OBJECTS_KEY = "noted_objects"
+# The type of the Services whose firewall rules GKE writes: a Service changed
+# to another type leaves its rules behind through the same refused delete.
+LOAD_BALANCER_SERVICE_TYPE = "LoadBalancer"
+# The keys of a Services read, of a 2.10 hit beyond `emit`'s, and of
+# FIREWALL_READS's entry for this check.
+SERVICES_KEY = "services"
+SERVICES_COMMAND_KEY = "command"
+SERVICES_ERROR_KEY = "error"
+SERVICES_DIGEST_KEY = "digest_text"
+SERVICES_SECONDS_KEY = "seconds"
+HIT_CLUSTER_PROJECT_KEY = "cluster_project"
+HIT_SERVICES_COMMAND_KEY = "services_command"
+SERVICE_RULE_READS_KEY = "service_rule_reads"
+# Between the ports of one protocol in `_rule_traffic`'s phrase (`tcp:80,tcp:443`).
+PORT_SEPARATOR = ","
+# What every 2.10 excerpt says about where the rule came from and what the
+# check cannot see.
+SVC_ORPHAN_HEAD = "written by GKE for Service {service} on cluster {cluster}, which has no such Service"
+SVC_ORPHAN_CAUSE = (
+    "GKE deletes a Service's firewall rules with the Service unless the delete is refused, as on a Shared VPC "
+    "host where it holds no firewall rights"
+)
+SVC_ORPHAN_HOST_CLAUSE = "the rule is in network project {project}, not in the cluster's project {cluster_project}"
+SVC_ORPHAN_BLIND_SPOT = (
+    "a Service re-created under the same name hides its predecessor's rule, and a rule a person named and "
+    "described like GKE's reads as GKE's; confirm the Service is gone before deleting the rule"
+)
+SVC_CREATED_CLAUSE = "created {created}"
+SVC_UNKNOWN_CREATION = "at an unknown time"
+SVC_DISABLED_CLAUSE = "the rule is disabled"
+SVC_UNREADABLE_NETWORK = "an unreadable network"
+# The pieces of `_rule_traffic`'s phrase.
+SVC_VERB_ALLOWS = "allows"
+SVC_VERB_DENIES = "denies"
+SVC_ALL_PROTOCOLS = "all"
+SVC_NO_SOURCE_RANGE = "no source range"
+SVC_NO_TRAFFIC = "nothing"
+SVC_TO_NODES = "its nodes"
+SVC_TO_NODE_DESTINATIONS = "{destinations} on its nodes"
+# 2.10's impact, keyed by (the rule denies, the rule is disabled): a leftover
+# DENY admits nothing, and a disabled rule does nothing until re-enabled. Each
+# hit carries its own arm's sentence, marked `impact_authoritative` so that
+# `finish` keeps it over a rewrite (audit_report.adopt_arm_impact).
+SVC_ORPHAN_IMPACTS = {
+    (False, False): (
+        "A firewall rule left by a deleted Service still admits that Service's ports and sources to the "
+        "cluster's nodes, for whatever listens there next."
+    ),
+    (True, False): (
+        "A deny rule left by a deleted Service still blocks the traffic it names to the cluster's nodes, so a "
+        "later Service on the same address or ports can be refused traffic by a rule nothing in the cluster "
+        "accounts for."
+    ),
+    (False, True): (
+        "A disabled firewall rule left by a deleted Service admits nothing now, but re-enabling it would admit "
+        "that Service's ports and sources to the cluster's nodes, for whatever listens there next."
+    ),
+    (True, True): (
+        "A disabled deny rule left by a deleted Service blocks nothing now, but re-enabling it would block the "
+        "traffic it names to the cluster's nodes, refusing a later Service on the same address or ports."
+    ),
+}
+IMPACT_AUTHORITATIVE_KEY = "impact_authoritative"
 # Appended for a DENY with `destinationRanges`, which counts at an instance only
 # through the instance's own IPv4 addresses (`_destination_match`). An external
 # passthrough Network Load Balancer's probes keep the load balancer's IP as their
@@ -300,8 +586,61 @@ UNDECLARED_NETWORK_HOST_LIMITATION = (
     "spec.scope.sharedVpcHosts: {clusters}"
 )
 # The reason a declared Shared VPC host's subnet goes unmeasured on its primary
-# range: the host is read for its firewall rules, and its subnets are not swept.
-NETWORK_HOST_SUBNETS_UNSWEPT = "{owner} is a declared Shared VPC host whose subnets this run does not sweep"
+# range: a run narrowed to one project reads no host (`collect_fleet`).
+NETWORK_HOST_SUBNETS_UNSWEPT = (
+    "{owner} is a declared Shared VPC host, and a run narrowed to one project does not sweep its subnets"
+)
+# A declared host's attached service projects, read with the call the Cluster
+# Agent reconcile resolves `sharedVpcHosts` with (Compute `projects.getXpnResources`,
+# which `roles/compute.viewer` on the host allows). `--project` names the host
+# so a disabled-API refusal is attributed to it.
+ATTACHED_RESOURCES_FORMAT = "--format=json(id,type)"
+XPN_RESOURCE_TYPE_PROJECT = "PROJECT"
+# The subnet sweep's clusters read, by role. A declared host does not get it:
+# the install holds roles/compute.viewer there and no cluster read.
+CLUSTERS_ROLE = "clusters"
+# A declared host subnet's primary count covers the host's own reads and the
+# service projects in the sweep. Any other attached project's use is missing,
+# so the count is a floor, and the entry says whose use it lacks.
+NETWORK_HOST_FLOOR_LIMITATION = (
+    "subnet-ip-exhaustion counted this declared Shared VPC host subnet's primary range as a floor, without {who}"
+)
+NETWORK_HOST_OUTSIDE = "the use of {count} attached service project(s) outside this run's sweep: {names}"
+NETWORK_HOST_UNREAD = (
+    "the full use of {count} attached service project(s) whose VM, address or forwarding-rule reads failed or "
+    "were partial: {names}"
+)
+NETWORK_HOST_UNLISTED = "any attached service project's use outside the sweep, because the attachment read failed: {error}"
+NETWORK_HOST_FLOOR_EXCERPT = "a floor, without {who}"
+# Between the parts of that "without" clause.
+FLOOR_PART_JOINER = ", and "
+# A declared host subnet's secondary range that no swept cluster reports on or
+# names as its Services range, when every attached project in the sweep had
+# its clusters read: no project in scope can be using it, and it may be a Pod
+# range of the host's own clusters, which the install cannot read. A target
+# note, not a limitation: the check's verdict on the ranges it measures
+# stands, and a limitation would keep every such run partial.
+NETWORK_HOST_RANGES_UNREAD = (
+    "secondary range(s) {names} carry no Pod-range report from a cluster in this run's sweep; one that is a Pod "
+    "range of {host}'s own clusters was not measured, since no cluster read is granted there (name it in "
+    "spec.scope.projects to read them)"
+)
+# The same ranges when an attached project in the sweep (any swept project,
+# when the attachment read failed) had its clusters read fail or come back
+# partial: its clusters can take a Pod range here that was not measured, so
+# this is a limitation naming that project.
+NETWORK_HOST_RANGES_CLUSTERS_UNREAD = (
+    "secondary range(s) {names} carry no Pod-range report, and the clusters read of {count} service project(s) "
+    "attached to this host failed or was partial, so a Pod range their clusters take here was not measured: "
+    "{projects}"
+)
+# The row error when an attachment listing holds a row with no readable id or type.
+ATTACHED_ROW_UNREADABLE = "`{cmd}` returned a row this run cannot read: {row}"
+# A target's non-gating note in the manifest (fleet-audit-collector-manifest.md
+# §2: shown by `finish`, never counted as a coverage gap).
+NOTES_KEY = "notes"
+# The excerpt clause naming the addresses other projects' reads hold in a subnet.
+SERVICE_PROJECT_USE = "{count} of them held by service project {project}"
 # A listing with no `addonsConfig` says nothing about the add-on: unread, not off.
 DNS_CACHE_UNDECIDED_LIMITATION = "{check} was not decided for {clusters}: the clusters listing does not report their add-ons"
 # Between cluster names in that limitation; limitations themselves join with `; `.
@@ -447,6 +786,8 @@ SEVERITY = {
     FIREWALL_CHECK_SLUG: "critical",
     HC_SHADOW_CHECK_SLUG: "major",
     DNS_CACHE_CHECK_SLUG: "minor",
+    ORPHAN_CHECK_SLUG: "minor",
+    SERVICE_RULE_CHECK_SLUG: "minor",
 }
 IMPACT = {
     NAT_CHECK_SLUG: (
@@ -478,6 +819,16 @@ IMPACT = {
     DNS_CACHE_CHECK_SLUG: (
         "Every Pod DNS lookup goes to the kube-dns ClusterIP and takes a conntrack entry on its node, "
         "so lookups slow down under load and are dropped when the table fills."
+    ),
+    ORPHAN_CHECK_SLUG: (
+        "The rule outlived the cluster whose nodes it targets: no VM or node pool the audit read carries "
+        "its tag, but it still applies to any VM that later carries the tag, and nothing will remove it."
+    ),
+    # The fallback, true of an allow and a deny rule alike: each hit carries
+    # its own arm's sentence (SVC_ORPHAN_IMPACTS).
+    SERVICE_RULE_CHECK_SLUG: (
+        "A firewall rule left by a deleted Service still targets the cluster's nodes, and no Service accounts "
+        "for the traffic it admits or blocks."
     ),
 }
 
@@ -613,7 +964,7 @@ def get_target_projects(cli_project: str | None = None, listing_errors: list[str
         raw = cli_project.strip()
         # Refused before anything is read: a scoped sandbox without the flags
         # must not describe a project the worker named.
-        if declared_scope.args_missing:
+        if declared_scope.bare_override_refused():
             if listing_errors is not None:
                 listing_errors.append(declared_scope.empty_error())
             return []
@@ -699,6 +1050,15 @@ def subnet_commands(project_id: str) -> dict[str, list[str]]:
     }
 
 
+def host_subnet_commands(host: str) -> dict[str, list[str]]:
+    """The subnet sweep's reads against a declared Shared VPC host: no cluster
+    read, and the read naming its attached service projects."""
+    cmds = {role: cmd for role, cmd in subnet_commands(host).items() if role != CLUSTERS_ROLE}
+    cmds["attached"] = [GCLOUD, "compute", "shared-vpc", "list-associated-resources", host,
+                        f"{PROJECT_FLAG}={host}", ATTACHED_RESOURCES_FORMAT]
+    return cmds
+
+
 def command_text(*cmds: list[str]) -> str:
     """The literal shell form of one or more argvs, joined the way a shell chains them."""
     return COMMAND_JOINER.join(shlex.join(cmd) for cmd in cmds)
@@ -747,7 +1107,7 @@ def _prefix(value: object) -> int | None:
 
 
 def pod_range_utilization(
-    clusters: list, project_id: str, ranges: dict | None = None
+    clusters: list, project_id: str, ranges: dict | None = None, services: set | None = None
 ) -> dict[tuple[str, str, str, str], dict]:
     """GKE's own Pod-range utilization, keyed by (project, region, subnet, range name).
 
@@ -760,7 +1120,9 @@ def pod_range_utilization(
     any pool on the range takes, so "how many more nodes fit" errs low. A
     report whose utilization is not a finite fraction in 0-1 is kept in the
     range's `unreadable` list, and `utilization` stays None until a readable
-    report arrives.
+    report arrives. A caller passing `services` gets each cluster's Services
+    range added to it as (project, region, subnet, range name): GKE reports
+    no utilization for one.
     """
     ranges = {} if ranges is None else ranges
 
@@ -805,6 +1167,10 @@ def pod_range_utilization(
 
         def keyed(subnet, range_name):
             return (*subnet, range_name) if subnet and range_name else None
+
+        services_key = keyed(default_subnet, policy.get("servicesSecondaryRangeName", ""))
+        if services is not None and services_key:
+            services.add(services_key)
 
         default_range = policy.get("clusterSecondaryRangeName", "")
         default_prefixes = [
@@ -894,8 +1260,64 @@ def _limitation(read: str, cmd: list[str], error: str | None) -> str:
     return f"{read} not read: `{shlex.join(cmd)}` failed: {excerpt}"
 
 
+def read_project_clusters(project_id: str, cmd: list[str], own: list[str], pod_ranges: dict, services: set,
+                          autopilot_networks: dict, clusters_unread: set, cluster_cache: dict | None) -> None:
+    """`read_subnet_usage`'s clusters read of one swept project: its Pod-range
+    reports merged into `pod_ranges`, its Services ranges into `services`, its Autopilot networks into
+    `autopilot_networks`, and a failed or partial read in `own` and
+    `clusters_unread`."""
+    warnings: list[str] = []
+    clusters, error = run_gcloud_json(cmd, warnings=warnings)
+    if cluster_cache is not None:
+        cluster_cache[project_id] = (clusters, error, incomplete_listing(warnings))
+    if clusters == API_DISABLED:
+        clusters = []
+    elif error is not None or not isinstance(clusters, list):
+        own.append(_limitation("Pod ranges", cmd, error) + "; Pod ranges of its clusters were not measured")
+        clusters = []
+        clusters_unread.add(project_id)
+    partial = incomplete_listing(warnings)
+    if partial:
+        clusters_unread.add(project_id)
+        own.append(_partial_limitation("Pod ranges", cmd, partial))
+    pod_range_utilization(clusters, project_id, pod_ranges, services)
+    for cluster in clusters:
+        if isinstance(cluster, dict) and (cluster.get("autopilot") or {}).get("enabled"):
+            network = (cluster.get("networkConfig") or {}).get("network") or cluster.get("network", "")
+            autopilot_networks.setdefault(_network_key(network, project_id), set()).add(
+                f"{project_id}/{cluster.get('location', '')}/{cluster.get('name', '')}"
+            )
+
+
+def read_attached_projects(cmd: list[str]) -> tuple[list[str], str | None]:
+    """The service projects attached to a Shared VPC host, or `([], error)`
+    when the read failed, was partial, or returned a shape it cannot read. A
+    host whose Compute Engine API is off has none."""
+    warnings: list[str] = []
+    items, error = run_gcloud_json(cmd, warnings=warnings)
+    if items == API_DISABLED:
+        return [], None
+    if error is not None or not isinstance(items, list):
+        return [], (error or f"`{shlex.join(cmd)}` did not return a list")[:ERROR_EXCERPT_CHARS]
+    partial = incomplete_listing(warnings)
+    if partial:
+        return [], partial[:ERROR_EXCERPT_CHARS]
+    attached_ids: set[str] = set()
+    for item in items:
+        # A row with no readable id or type is a shape this run does not know.
+        # Read as "no project", it would report the host's count as complete;
+        # the Cluster Agent reconcile's `_xpn_members` refuses the same row.
+        if not (isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+                and isinstance(item.get("type"), str)):
+            return [], ATTACHED_ROW_UNREADABLE.format(cmd=shlex.join(cmd), row=item)[:ERROR_EXCERPT_CHARS]
+        if item["type"] == XPN_RESOURCE_TYPE_PROJECT:
+            attached_ids.add(item["id"])
+    return sorted(attached_ids), None
+
+
 def read_subnet_usage(
-    projects: list[str], instance_cache: dict | None = None, cluster_cache: dict | None = None
+    projects: list[str], instance_cache: dict | None = None, cluster_cache: dict | None = None,
+    network_hosts: list[str] | tuple = (),
 ) -> dict:
     """First subnet-ip-exhaustion pass: what every project in scope draws from any subnet.
 
@@ -903,45 +1325,38 @@ def read_subnet_usage(
     project and keyed by the subnet's owning project, so a Shared VPC host
     subnet counts the nodes, Pods and load balancers of its service projects.
     Returns the merged Pod-range reports, the unique primary-range addresses
-    per subnet, the projects whose reads named an address in each subnet, and
+    per subnet, the projects whose reads named an address in each subnet with
+    the addresses each named, and
     the limitations of each project's failed or partial reads, keyed by project,
     and the projects whose clusters read failed or was partial. A caller that
     passes `instance_cache` gets each project's `instances list` result in it,
     and one that passes `cluster_cache` its `clusters list` result, so the
     project checks do not list either again.
+
+    Each of `network_hosts`, the declared Shared VPC hosts outside the sweep,
+    gets the three primary reads and no clusters read, which the install holds
+    no grant for, and its attached service projects are read into `attached`
+    as `(project ids, error)`.
     """
     pod_ranges: dict[tuple[str, str, str, str], dict] = {}
     used_ips: dict[tuple[str, str, str], set[str]] = {}
-    readers: dict[tuple[str, str, str], set[str]] = {}
+    reader_ips: dict[tuple[str, str, str], dict[str, set[str]]] = {}
     limitations: dict[str, list[str]] = {}
     autopilot_networks: dict[str, set[str]] = {}
     clusters_unread: set[str] = set()
-    for project_id in projects:
-        cmds = subnet_commands(project_id)
+    primary_unread: set[str] = set()
+    attached: dict[str, tuple[list[str], str | None]] = {}
+    services_ranges: set[tuple[str, str, str, str]] = set()
+    hosts = [host for host in network_hosts if host not in projects]
+    for project_id in [*projects, *hosts]:
         own = limitations.setdefault(project_id, [])
-        warnings: list[str] = []
-        clusters, error = run_gcloud_json(cmds["clusters"], warnings=warnings)
-        if cluster_cache is not None:
-            cluster_cache[project_id] = (clusters, error, incomplete_listing(warnings))
-        if clusters == API_DISABLED:
-            clusters = []
-        elif error is not None or not isinstance(clusters, list):
-            own.append(
-                _limitation("Pod ranges", cmds["clusters"], error) + "; Pod ranges of its clusters were not measured"
-            )
-            clusters = []
-            clusters_unread.add(project_id)
-        partial = incomplete_listing(warnings)
-        if partial:
-            clusters_unread.add(project_id)
-            own.append(_partial_limitation("Pod ranges", cmds["clusters"], partial))
-        pod_range_utilization(clusters, project_id, pod_ranges)
-        for cluster in clusters:
-            if isinstance(cluster, dict) and (cluster.get("autopilot") or {}).get("enabled"):
-                network = (cluster.get("networkConfig") or {}).get("network") or cluster.get("network", "")
-                autopilot_networks.setdefault(_network_key(network, project_id), set()).add(
-                    f"{project_id}/{cluster.get('location', '')}/{cluster.get('name', '')}"
-                )
+        if project_id in hosts:
+            cmds = host_subnet_commands(project_id)
+            attached[project_id] = read_attached_projects(cmds["attached"])
+        else:
+            cmds = subnet_commands(project_id)
+            read_project_clusters(project_id, cmds[CLUSTERS_ROLE], own, pod_ranges, services_ranges,
+                                  autopilot_networks, clusters_unread, cluster_cache)
 
         primary_reads = {}
         for role, read in (("instances", "VM NICs"), ("addresses", "internal addresses"),
@@ -949,13 +1364,16 @@ def read_subnet_usage(
             warnings = []
             items, error = run_gcloud_json(cmds[role], warnings=warnings)
             if role == "instances" and instance_cache is not None:
-                instance_cache[project_id] = (items, error)
+                # The partial flag too: §2.9 holds a project whose VMs were
+                # not all listed, since one of them can carry a dead tag.
+                instance_cache[project_id] = (items, error, incomplete_listing(warnings))
             if items == API_DISABLED:
                 items = []
             elif error is not None or not isinstance(items, list):
                 own.append(
                     _limitation(read, cmds[role], error) + "; primary-range use is counted without them"
                 )
+                primary_unread.add(project_id)
                 items = []
             partial = incomplete_listing(warnings)
             if partial:
@@ -964,15 +1382,18 @@ def read_subnet_usage(
                 own.append(
                     _partial_limitation(read, cmds[role], partial) + "; primary-range use can be undercounted"
                 )
+                primary_unread.add(project_id)
             primary_reads[role] = items
         for key, ips in primary_ips_by_subnet(project_id, primary_reads["instances"], primary_reads["addresses"],
                                               primary_reads["forwarding_rules"]).items():
             used_ips.setdefault(key, set()).update(ips)
-            readers.setdefault(key, set()).add(project_id)
+            reader_ips.setdefault(key, {}).setdefault(project_id, set()).update(ips)
     return {
         "pod_ranges": pod_ranges,
         "used_ips": used_ips,
-        "readers": readers,
+        # Per subnet, each project whose reads named an address in it, with
+        # the addresses its own reads named.
+        "reader_ips": reader_ips,
         "limitations": limitations,
         # Network key to the Autopilot clusters on it, from the clusters reads
         # that passed. The firewall check marks an untargeted rule on such a
@@ -981,15 +1402,25 @@ def read_subnet_usage(
         # The projects whose clusters read failed or was partial. Their
         # Autopilot clusters are not known.
         "clusters_unread": sorted(clusters_unread),
+        # The projects whose VM, address or forwarding-rule read failed or was
+        # partial: their primary-range use is undercounted.
+        "primary_unread": sorted(primary_unread),
+        # Each declared host's attached service projects, or the read's error.
+        "attached": attached,
+        # (owner, region, subnet, range) of each swept cluster's Services range.
+        "services_ranges": services_ranges,
     }
 
 
-def subnet_entry(target: str, region: str, project_id: str, command: str, limitations: list[str]) -> dict:
+def subnet_entry(target: str, region: str, project_id: str, command: str, limitations: list[str],
+                 notes: list[str] | None = None) -> dict:
     """A `<project>/<region>/<subnet>` scope entry.
 
     It declares nothing inapplicable: `AuditSpec.scopes` already says a subnet
     target owes `subnet-ip-exhaustion` alone, so a row per subnet per
     project-level check would restate the target shape on every run.
+    `notes` is what the entry did not measure that is no coverage gap
+    (the manifest's `notes`, which `finish` shows and never counts).
     """
     entry = {
         "name": target,
@@ -999,11 +1430,39 @@ def subnet_entry(target: str, region: str, project_id: str, command: str, limita
     }
     if limitations:
         entry["limitations"] = LIMITATION_JOINER.join(limitations)
+    if notes:
+        entry[NOTES_KEY] = LIMITATION_JOINER.join(notes)
     return entry
 
 
+def network_host_floor(host: str, projects: list[str], usage: dict) -> str:
+    """Whose use a declared host subnet's primary count lacks, or "" when it
+    lacks none: the host's attached service projects outside the sweep, those
+    in it whose usage reads failed or were partial, or, when the attachment
+    read failed, anyone's."""
+    attached, error = usage.get("attached", {}).get(host, ([], None))
+    if error is not None:
+        return NETWORK_HOST_UNLISTED.format(error=error)
+    outside = [p for p in attached if p not in projects and p != host]
+    unread = [p for p in attached if p in projects and p in usage.get("primary_unread", ())]
+    parts = [
+        *([NETWORK_HOST_OUTSIDE.format(count=len(outside), names=", ".join(outside))] if outside else []),
+        *([NETWORK_HOST_UNREAD.format(count=len(unread), names=", ".join(unread))] if unread else []),
+    ]
+    return FLOOR_PART_JOINER.join(parts)
+
+
+def network_host_clusters_unread(host: str, projects: list[str], usage: dict) -> list[str]:
+    """The swept projects attached to `host` whose clusters read failed or was
+    partial, so a Pod range their clusters take on its subnets went
+    unmeasured: every swept such project when the attachment read failed."""
+    attached, error = usage.get("attached", {}).get(host, ([], None))
+    candidates = projects if error is not None else attached
+    return sorted(p for p in candidates if p in projects and p in usage.get("clusters_unread", ()))
+
+
 def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: list,
-                          active_targets: list) -> list[dict]:
+                          active_targets: list, network_hosts: list[str] | tuple = ()) -> list[dict]:
     """Second subnet-ip-exhaustion pass: each listed subnet against `read_subnet_usage`'s maps.
 
     One `<project>/<region>/<subnet>` scope entry per countable subnet. Pod
@@ -1024,8 +1483,16 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
     reads as partial: what it draws from a host subnet cannot be known
     without the read, but one unreadable project does not mark every subnet
     in the fleet.
+
+    Each of `network_hosts`, the declared Shared VPC hosts outside the sweep,
+    has its subnets listed and counted the same way, against its own primary
+    reads and every swept project's. Its entries name whose use the count
+    lacks (`network_host_floor`) in `limitations`, any secondary range no
+    swept cluster reports on in `notes`, and a range over the threshold on
+    the floor is still flagged.
     """
     limitations = usage["limitations"]
+    hosts = [host for host in network_hosts if host not in projects]
     pods_by_subnet: dict[tuple[str, str, str], dict[str, dict]] = {}
     for (owner, region, subnet_name, range_name), pod in usage["pod_ranges"].items():
         pods_by_subnet.setdefault((owner, region, subnet_name), {})[range_name] = pod
@@ -1056,8 +1523,11 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
     # Why a project in scope named none of its subnets, for the entries of Pod
     # ranges on them.
     unlisted: dict[str, str] = {}
-    for project_id in projects:
-        cmds = subnet_commands(project_id)
+    for project_id in [*projects, *hosts]:
+        is_host = project_id in hosts
+        cmds = host_subnet_commands(project_id) if is_host else subnet_commands(project_id)
+        floor = network_host_floor(project_id, projects, usage) if is_host else ""
+        pods_unread = network_host_clusters_unread(project_id, projects, usage) if is_host else []
         warnings: list[str] = []
         subnets, error = run_gcloud_json(cmds["subnets"], warnings=warnings)
         if subnets == API_DISABLED:
@@ -1106,9 +1576,23 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
             target = f"{project_id}/{region}/{name}"
             evaluated.add(key)
             counted += 1
-            active_targets.append(subnet_entry(target, region, project_id, scope_command,
-                                               [*listing_notes, *limitations.get(project_id, []),
-                                                *unreadable_notes(key)]))
+            cidrs = {
+                secondary.get("rangeName", ""): secondary.get("ipCidrRange", "")
+                for secondary in subnet.get("secondaryIpRanges") or [] if isinstance(secondary, dict)
+            }
+            unreported = sorted(
+                range_name for range_name in set(cidrs) - set(pods_by_subnet.get(key, {}))
+                if (*key, range_name) not in usage.get("services_ranges", set())
+            ) if is_host else []
+            ranges_gap = [NETWORK_HOST_RANGES_CLUSTERS_UNREAD.format(
+                names=", ".join(unreported), count=len(pods_unread), projects=", ".join(pods_unread),
+            )] if unreported and pods_unread else []
+            ranges_note = [NETWORK_HOST_RANGES_UNREAD.format(names=", ".join(unreported), host=project_id)
+                           ] if unreported and not pods_unread else []
+            active_targets.append(subnet_entry(target, region, project_id, scope_command, [
+                *listing_notes, *limitations.get(project_id, []), *unreadable_notes(key),
+                *([NETWORK_HOST_FLOOR_LIMITATION.format(who=floor)] if floor else []), *ranges_gap,
+            ], ranges_note))
 
             capacity = network.num_addresses
             used = (addresses_in_range(usage["used_ips"].get(key, set()), network)
@@ -1117,17 +1601,18 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
             if available < AVAILABLE_FRACTION_FLOOR:
                 # The subnet's own listing, then the primary reads of
                 # every project that named an address in it.
-                sources = [project_id, *sorted(usage["readers"].get(key, set()) - {project_id})]
+                by_reader = usage["reader_ips"].get(key, {})
+                sources = [project_id, *sorted(set(by_reader) - {project_id})]
                 primary_command = command_text(cmds["subnets"], *(
                     subnet_commands(p)[role] for p in sources
                     for role in ("instances", "addresses", "forwarding_rules")))
+                service_use = [
+                    SERVICE_PROJECT_USE.format(count=count, project=p)
+                    for p in sources[1:] if (count := addresses_in_range(by_reader[p], network))
+                ]
                 findings.append(primary_finding(target, name, region, cidr, used, capacity, available,
-                                                primary_command))
+                                                primary_command, service_use, floor))
 
-            cidrs = {
-                secondary.get("rangeName", ""): secondary.get("ipCidrRange", "")
-                for secondary in subnet.get("secondaryIpRanges") or [] if isinstance(secondary, dict)
-            }
             findings.extend(pod_findings(target, name, region, key, cidrs))
         if partial and not counted:
             target = f"{project_id}/{UNENUMERATED_SUBNETS}"
@@ -1147,9 +1632,10 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
     for key in sorted(set(pods_by_subnet) - evaluated):
         owner, region, name = key
         why = unlisted.get(owner) or (
-            NETWORK_HOST_SUBNETS_UNSWEPT.format(owner=owner) if owner in declared_scope.network_hosts
-            else f"{owner} is outside this run's scope" if owner not in projects
-            else f"the subnet listing of {owner} did not name it among the subnets this sweep counts"
+            f"the subnet listing of {owner} did not name it among the subnets this sweep counts"
+            if owner in projects or owner in hosts
+            else NETWORK_HOST_SUBNETS_UNSWEPT.format(owner=owner) if owner in declared_scope.network_hosts
+            else f"{owner} is outside this run's scope"
         )
         target = f"{owner}/{region}/{name}"
         # One command keeps the entry under MAX_COMMAND_CHARS: the read behind
@@ -1167,7 +1653,7 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
     entry_projects = {entry["project"] for entry in active_targets[first_entry:]}
     unlisted_rows = {row["project"]: row for row in skipped_targets
                      if row["cluster"].endswith(f"/{UNENUMERATED_SUBNETS}")}
-    for project_id in projects:
+    for project_id in [*projects, *hosts]:
         if not limitations.get(project_id) or project_id in entry_projects:
             continue
         if project_id in unlisted_rows:
@@ -1187,9 +1673,15 @@ def audit_subnet_capacity(projects: list[str], usage: dict, skipped_targets: lis
 
 
 def primary_finding(target: str, subnet: str, region: str, cidr: str, used: int, capacity: int,
-                    available: float, command: str) -> dict:
-    """A subnet-ip-exhaustion finding on a subnet's primary range."""
+                    available: float, command: str, service_use: list[str] | None = None,
+                    floor: str = "") -> dict:
+    """A subnet-ip-exhaustion finding on a subnet's primary range.
+
+    `service_use` names the addresses other projects' reads hold in it, and
+    `floor` whose use a declared host subnet's count lacks."""
     pct = percent_available(available)
+    clauses = [f"primary range {cidr}: at least {used} of {capacity} addresses in use ({pct}% available)",
+               *(service_use or []), *([NETWORK_HOST_FLOOR_EXCERPT.format(who=floor)] if floor else [])]
     return {
         "check": SUBNET_CHECK_SLUG,
         "severity": SUBNET_SEVERITY,
@@ -1204,7 +1696,7 @@ def primary_finding(target: str, subnet: str, region: str, cidr: str, used: int,
         "evidence": {
             "command": command,
             "excerpt": (
-                f"primary range {cidr}: at least {used} of {capacity} addresses in use ({pct}% available); "
+                f"{LIMITATION_JOINER.join(clauses)}; "
                 "counted from VM NICs, internal addresses and forwarding rules, so serverless connectors "
                 "and Google-managed endpoints are not included"
             ),
@@ -1830,6 +2322,7 @@ def world_open_ingress(
                 f"{', '.join(exposed[:MAX_NAMED_EXPOSED_INSTANCES])}"
                 + (f", +{remainder} more" if remainder > 0 else "")
                 + (f"; {LOAD_BALANCER_PATH_NOTE}" if through_lb else "")
+                + service_clause(SERVICE_SUBJECT_RULE, [rule])
                 + f"; {FIREWALL_POLICY_BLIND_SPOT}"
             ),
             "projects": sorted({item[1] for item in reachable}),
@@ -2231,6 +2724,7 @@ def health_check_shadowed(
                 + (" and hold an address in the DENY's destination ranges" if destinations else "")
                 + f": {', '.join(instance_names[:MAX_NAMED_EXPOSED_INSTANCES])}"
                 + (f", +{extra_instances} more" if extra_instances > 0 else "")
+                + service_clause(SERVICE_SUBJECT_SHADOWED, reaching)
                 + (
                     "; " + HC_SHADOW_PARTIAL_ALIAS_NOTE.format(
                         names=", ".join(partial_names[:MAX_NAMED_EXPOSED_INSTANCES])
@@ -2251,6 +2745,343 @@ def hc_shadow_limitation(undecided: list[str]) -> str:
     if not undecided:
         return ""
     return UNDECIDED_HC_SHADOW_LIMITATION.format(count=len(undecided), names=", ".join(undecided))
+
+
+def owning_service(rule: dict) -> str:
+    """The `<namespace>/<name>` of the Service GKE wrote a per-Service rule for,
+    read from the rule's own JSON description, or "". Best effort: a rule
+    without a `k8s-`/`k8s2-` prefix, with no description, with one that is not
+    a JSON object (a person can write any description), or whose value is not
+    a Service reference names no Service."""
+    if not isinstance(rule, dict) or not str(rule.get("name", "")).startswith(SERVICE_RULE_PREFIXES):
+        return ""
+    description = rule.get("description")
+    if not isinstance(description, str):
+        return ""
+    try:
+        parsed = json.loads(description)
+    except ValueError:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    for key in SERVICE_NAME_KEYS:
+        value = parsed.get(key)
+        if isinstance(value, str) and SERVICE_REF_RE.fullmatch(value):
+            return value
+    return ""
+
+
+def owning_services(rules: list[dict]) -> list[str]:
+    """The Services `rules` were written for, each once, sorted."""
+    return sorted({service for service in (owning_service(rule) for rule in rules) if service})
+
+
+def service_clause(subject: str, rules: list[dict]) -> str:
+    """The SERVICE_CLAUSE naming the Services GKE wrote `rules` for, or ""."""
+    services = owning_services(rules)
+    return SERVICE_CLAUSE.format(subject=subject, services=", ".join(services)) if services else ""
+
+
+def xpn_status(project: str) -> tuple[str | None, str, str, float]:
+    """`(status, command, stdout, seconds)`: the project's `xpnProjectStatus`
+    ("" when the read gives none), or None as the status when the read failed,
+    with the failure in place of the stdout. A failed read leaves the
+    project's dead-tag rules undecided and is not recorded as a read that
+    passed."""
+    cmd = project_commands(project)["xpn_status"]
+    info, error, stdout, seconds = read_gcloud_json(cmd)
+    # A project that is neither host nor service has no `xpnProjectStatus`,
+    # and the projection then prints `null` (seen on a live project): a read
+    # that passed, with no status.
+    if error is None and info is None:
+        info = {}
+    if error is None and not isinstance(info, dict):
+        error = f"`{shlex.join(cmd)}` returned {type(info).__name__}"
+    if error is not None:
+        return None, shlex.join(cmd), error[:ERROR_EXCERPT_CHARS], seconds
+    return str(info.get(XPN_STATUS_FIELD) or ""), shlex.join(cmd), stdout, seconds
+
+
+def cluster_id_prefixes(clusters: list) -> tuple[set[str], bool]:
+    """The id prefixes of the listed clusters, as their node tags carry them,
+    and whether every listed cluster had an id to take one from."""
+    prefixes: set[str] = set()
+    complete = True
+    for cluster in clusters or []:
+        if not isinstance(cluster, dict):
+            continue
+        cluster_id = cluster.get(CLUSTER_ID_FIELD)
+        if isinstance(cluster_id, str) and len(cluster_id) >= CLUSTER_ID_PREFIX_CHARS:
+            prefixes.add(cluster_id[:CLUSTER_ID_PREFIX_CHARS].lower())
+        else:
+            complete = False
+    return prefixes, complete
+
+
+def _dead_cluster_tags(rule: dict, live: set[str]) -> list[re.Match] | None:
+    """The node tags of a GKE rule whose every target is the node tag of a
+    cluster not in `live`, or None: a rule a person named, one that targets
+    anything else (another tag, a service account, every instance), or one
+    that targets a live cluster's nodes is not orphaned."""
+    if not str(rule.get("name", "")).startswith(GKE_MANAGED_RULE_PREFIXES):
+        return None
+    tags = rule.get("targetTags") or []
+    if not tags or rule.get("targetServiceAccounts"):
+        return None
+    matches = [GKE_NODE_TAG_RE.fullmatch(str(tag)) for tag in tags]
+    if not all(matches) or any(match.group("id") in live for match in matches):
+        return None
+    return matches
+
+
+def tag_carriers(instances: list, clusters_by_project: dict) -> dict[str, list[str]]:
+    """Network tag to what still carries it: every listed instance, whatever
+    its state (a stopped VM gets its rules back when it starts), each node
+    pool's `config.tags`, and an Autopilot cluster's
+    `nodePoolAutoConfig.networkTags.tags`."""
+    carriers: dict[str, list[str]] = {}
+    for inst in instances or []:
+        if not isinstance(inst, dict):
+            continue
+        origin = inst.get(ORIGIN_PROJECT_KEY, "")
+        label = CARRIER_INSTANCE.format(name=inst.get("name", "")) + (
+            CARRIER_INSTANCE_PROJECT.format(project=origin) if origin else ""
+        )
+        for tag in (inst.get(INSTANCE_TAGS_FIELD) or {}).get(TAG_ITEMS_FIELD) or []:
+            carriers.setdefault(str(tag), []).append(label)
+    for project, clusters in clusters_by_project.items():
+        for cluster in clusters or []:
+            if not isinstance(cluster, dict):
+                continue
+            ref = f"{project}/{cluster.get('location', '')}/{cluster.get('name', '')}"
+            auto = (
+                ((cluster.get(AUTO_CONFIG_FIELD) or {}).get(AUTO_NETWORK_TAGS_FIELD) or {}).get(AUTO_TAGS_FIELD) or []
+            )
+            for tag in auto:
+                carriers.setdefault(str(tag), []).append(CARRIER_CLUSTER.format(ref=ref))
+            for pool in cluster.get(NODE_POOLS_FIELD) or []:
+                if not isinstance(pool, dict):
+                    continue
+                for tag in (pool.get(NODE_POOL_CONFIG_FIELD) or {}).get(NODE_POOL_TAGS_FIELD) or []:
+                    carriers.setdefault(str(tag), []).append(
+                        CARRIER_NODE_POOL.format(ref=ref, pool=pool.get("name", ""))
+                    )
+    return carriers
+
+
+def _parse_timestamp(text: str) -> datetime.datetime | None:
+    """An RFC 3339 timestamp, offset included, or None."""
+    try:
+        parsed = datetime.datetime.fromisoformat(text.replace(TIMESTAMP_ZULU, UTC_OFFSET))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def _created_during_run(rule: dict, started: str | None) -> str:
+    """Why a rule is too new to judge, or "": created after the run began, or
+    with a creationTimestamp the collector cannot read. A rule without the
+    field (a fixture, not gcloud) is judged."""
+    created = rule.get("creationTimestamp")
+    if not started or created is None:
+        return ""
+    when = _parse_timestamp(str(created))
+    if when is None:
+        return ORPHAN_CREATED_UNREAD.format(created=str(created))
+    began = _parse_timestamp(started)
+    if began is not None and when > began:
+        return ORPHAN_CREATED_DURING_RUN.format(created=created, started=started)
+    return ""
+
+
+def orphaned_cluster_rules(
+    firewalls: list,
+    project: str,
+    live: set[str],
+    shared: dict | None = None,
+    unknown: str = "",
+    carriers: dict | None = None,
+    started: str | None = None,
+) -> tuple[list[dict], list[str]]:
+    """`(hits, undecided)` for SOP 2.9: the GKE rules whose target node tags
+    name only clusters whose id prefix is not in `live`. Such a rule is
+    undecided, not orphaned, when `unknown` says why the clusters that could
+    own it were not all read; when its network is shared with other projects
+    (`shared`: network key to those projects), since a Shared VPC host serves
+    service projects the scope may not hold; when a live VM or node pool still
+    carries one of its tags (`carriers`: tag to carrier names); or when it was
+    created after the run began at `started`."""
+    hits = []
+    undecided = []
+    for rule in firewalls or []:
+        if not isinstance(rule, dict):
+            continue
+        matches = _dead_cluster_tags(rule, live)
+        if not matches:
+            continue
+        name = str(rule.get("name", ""))
+        sharers = sorted((shared or {}).get(_network_key(rule.get("network", ""), project), ()))
+        carried = sorted({c for m in matches for c in (carriers or {}).get(m.group(0), [])})
+        extra = len(carried) - MAX_NAMED_TAG_CARRIERS
+        reason = (
+            unknown
+            or (ORPHAN_SHARED_NETWORK.format(projects=", ".join(sharers)) if sharers else "")
+            or (ORPHAN_TAG_CARRIED.format(
+                carriers=", ".join(carried[:MAX_NAMED_TAG_CARRIERS]) + (MORE_SUFFIX.format(count=extra) if extra > 0 else "")
+            ) if carried else "")
+            or _created_during_run(rule, started)
+        )
+        if reason:
+            undecided.append(f"{name} ({reason})")
+            continue
+        clusters = sorted({f"{m.group('cluster')} (id starting {m.group('id')})" for m in matches})
+        head = (
+            f"targets node tag(s) {', '.join(sorted(m.group(0) for m in matches))} of GKE cluster(s) "
+            f"{', '.join(clusters)}, which no clusters list the audit read returns"
+            + service_clause(SERVICE_SUBJECT_RULE, [rule])
+            + f"; {ORPHAN_DENY_CLAUSE if rule.get('denied') else ORPHAN_ALLOW_CLAUSE}"
+            + ("; the rule is disabled" if rule.get("disabled") else "")
+            + "; "
+        )
+        budget = EXCERPT_CHARS_CAP - len(head) - len(ORPHAN_BLIND_SPOT.format(templates=""))
+        hits.append({
+            "object": f"FirewallRule/{name}",
+            "excerpt": head + ORPHAN_BLIND_SPOT.format(templates=templates_clause(project, matches, budget)),
+        })
+    return hits, sorted(undecided)
+
+
+def templates_clause(project: str, matches: list[re.Match], budget: int = EXCERPT_CHARS_CAP) -> str:
+    """ORPHAN_TEMPLATES_CLAUSE naming the instance-templates read for a flagged
+    rule's project and its first MAX_TEMPLATE_TAGS dead node tags (counting the
+    rest), as many as fit in `budget` characters; "" when none fits or the
+    project id cannot be printed in the command. The tags fullmatched
+    GKE_NODE_TAG_RE, so none needs quoting."""
+    if not PROJECT_ID_RE.fullmatch(project):
+        return ""
+    tags = sorted({m.group(0) for m in matches})
+    for count in range(min(len(tags), MAX_TEMPLATE_TAGS), 0, -1):
+        named = tags[:count]
+        value = named[0] if count == 1 else TEMPLATE_TAGS_ANY_OF.format(tags=TEMPLATE_TAGS_SEPARATOR.join(named))
+        command = shlex.join(
+            [*TEMPLATES_LIST_ARGV, f"{PROJECT_FLAG}={project}", TEMPLATE_TAGS_FILTER.format(tags=value)]
+        )
+        rest = TEMPLATE_TAGS_REST.format(named=count, total=len(tags), rest=len(tags) - count) if len(tags) > count else ""
+        clause = ORPHAN_TEMPLATES_CLAUSE.format(command=command, rest=rest)
+        if len(clause) <= budget:
+            return clause
+    return ""
+
+
+def orphan_limitation(undecided: list[str]) -> str:
+    """The project target's limitations sentence for undecided orphan rules, or ""."""
+    if not undecided:
+        return ""
+    return UNDECIDED_ORPHAN_LIMITATION.format(count=len(undecided), names=", ".join(undecided))
+
+
+def _cluster_network(cluster: dict, project: str) -> str:
+    """A listed cluster's network key."""
+    network = (cluster.get("networkConfig") or {}).get("network") or cluster.get("network", "")
+    return _network_key(network, project)
+
+
+def shared_networks(clusters_by_project: dict, instances: list) -> dict[str, set[str]]:
+    """Network key to the projects other than its own whose clusters or
+    instances sit on it: the Shared VPC networks the run can see."""
+    shared: dict[str, set[str]] = {}
+
+    def note(network: str, user: str) -> None:
+        # `_network_key` always gives `projects/<owner>/global/networks/<name>`.
+        if network.split("/")[1] != user:
+            shared.setdefault(network, set()).add(user)
+
+    for project, clusters in clusters_by_project.items():
+        for cluster in clusters:
+            if isinstance(cluster, dict):
+                note(_cluster_network(cluster, project), project)
+    for inst in instances or []:
+        if not isinstance(inst, dict):
+            continue
+        origin = inst.get(ORIGIN_PROJECT_KEY, "")
+        for nic in inst.get("networkInterfaces") or []:
+            if isinstance(nic, dict) and origin:
+                note(_network_key(nic.get("network", ""), origin), origin)
+    return shared
+
+
+def fleet_cluster_view(
+    projects: list[str], api_off: list[str], cluster_cache: dict, network_hosts: list | set = ()
+) -> dict:
+    """What the clusters reads of the whole run say about which clusters exist:
+    the id prefixes of every listed cluster (`live`), the clusters by project
+    that were read whole (`clusters`), the projects whose read failed, was
+    partial or was never made (`unread`), those whose listing gave a cluster no
+    id (`idless`), and those whose Kubernetes Engine API is off (`gke_off`)."""
+    view: dict = {"live": set(), "clusters": {}, "unread": [], "idless": [], "gke_off": []}
+    for project in projects:
+        # A declared host outside the sweep makes no clusters read: its
+        # clusters are its service projects', which the sweep reads.
+        if project in api_off or project in network_hosts:
+            continue
+        cached = cluster_cache.get(project)
+        if cached is None:
+            view["unread"].append(project)
+            continue
+        clusters, error, partial = cached
+        if clusters == API_DISABLED:
+            view["gke_off"].append(project)
+            continue
+        if error is not None or not isinstance(clusters, list) or partial:
+            view["unread"].append(project)
+            if isinstance(clusters, list):
+                view["live"].update(cluster_id_prefixes(clusters)[0])
+            continue
+        prefixes, complete = cluster_id_prefixes(clusters)
+        view["live"].update(prefixes)
+        view["clusters"][project] = clusters
+        if not complete:
+            view["idless"].append(project)
+    return view
+
+
+def orphan_unknown(
+    project: str,
+    view: dict,
+    fleet_complete: bool,
+    xpn: str | None = "",
+    declared_host: bool = False,
+    xpn_error: str = "",
+) -> str:
+    """Why the orphan verdicts of `project`'s rules cannot be decided, or "".
+
+    A Shared VPC host's GKE rules can serve service projects the scope does
+    not hold, so a host (`declared_host`, or `xpn` HOST) is always held, and
+    the fleet-wide gaps are named after it. `xpn` None means the host-status
+    read failed (`xpn_error`): the project may be a host, so it is held too.
+    A project that is not a host serves only its own clusters, so only its
+    own clusters read decides: another project's failed read, or a run that
+    read one project, does not hold it. With the Kubernetes Engine API off it
+    holds no cluster, so its GKE rules are decided against none."""
+    if declared_host or xpn == XPN_HOST:
+        gaps = []
+        if not fleet_complete:
+            gaps.append(ORPHAN_FLEET_INCOMPLETE)
+        if view["unread"]:
+            gaps.append(ORPHAN_CLUSTERS_UNREAD.format(projects=", ".join(sorted(view["unread"]))))
+        if view.get("instances_unread"):
+            gaps.append(ORPHAN_INSTANCES_UNREAD.format(projects=", ".join(view["instances_unread"])))
+        head = ORPHAN_DECLARED_HOST if declared_host else ORPHAN_XPN_HOST
+        return LIMITATION_JOINER.join([head, *gaps])
+    if xpn is None:
+        return ORPHAN_XPN_UNREAD.format(error=xpn_error)
+    if project in view["unread"]:
+        return ORPHAN_CLUSTERS_UNREAD.format(projects=project)
+    if project in view["idless"]:
+        return ORPHAN_IDS_UNREAD.format(projects=project)
+    if project in view.get("instances_unread", ()):
+        return ORPHAN_INSTANCES_UNREAD.format(projects=project)
+    return ""
 
 
 def instance_union(groups: list[list]) -> list[dict]:
@@ -2288,10 +3119,19 @@ def apply_fleet_firewall_reads(
     api_off: list[str] = (),
     autopilot_networks: dict | None = None,
     clusters_unread: list | None = None,
+    cluster_cache: dict | None = None,
+    fleet_complete: bool = True,
+    network_hosts: list | set = (),
+    started: str | None = None,
 ) -> None:
     """Measure again the §2.6 and §2.8 rules of each collected project target
     against the instances of every project, not its own only. A Shared VPC host holds the
-    firewall rules, and its service projects hold the VMs.
+    firewall rules, and its service projects hold the VMs. With `cluster_cache`
+    (every project's clusters read), the §2.9 rules are measured again against
+    the clusters of every project the same way; `fleet_complete` is False when
+    the run did not read the whole scope, which holds a host's §2.9 rules.
+    The §2.9 verdicts are made here alone: `collect_project_target` only reads.
+    `started` is when the run began; a rule created after it is held.
 
     A project in scope with no firewall reads had a read that failed, and its
     instances are not in the fleet list. Each target names those projects in
@@ -2309,11 +3149,56 @@ def apply_fleet_firewall_reads(
     ]
     unread_projects = sorted(set(projects) - set(FIREWALL_READS) - set(api_off))
     forwarding_unread = sorted(p for p, reads in FIREWALL_READS.items() if reads.get("forwarding_unread"))
+    # Every project in scope, and any whose firewall rules were read without
+    # being named in it: a project with no clusters read is unread, never empty.
+    swept = list(dict.fromkeys([*projects, *FIREWALL_READS]))
+    # The clusters reads the subnet sweep made, and those the project targets
+    # made themselves (a run without the sweep).
+    cluster_reads = {
+        **{p: reads["clusters_read"] for p, reads in FIREWALL_READS.items() if "clusters_read" in reads},
+        **(cluster_cache or {}),
+    }
+    view = fleet_cluster_view(swept, list(api_off), cluster_reads, set(network_hosts))
+    # The projects whose VMs were not all listed: a partial listing, or a
+    # failed read that left the project out of FIREWALL_READS.
+    view["instances_unread"] = sorted(
+        {p for p, reads in FIREWALL_READS.items() if reads.get("instances_partial")} | set(unread_projects)
+    )
+    shared = shared_networks(view["clusters"], fleet_instances)
+    # Every list a clusters read returned, partial ones too: a node pool there
+    # still carries its tags.
+    listed = {p: read[0] for p, read in cluster_reads.items() if isinstance(read[0], list)}
+    carriers = tag_carriers(fleet_instances, listed)
     for entry in entries:
         project = entry.get("project", "")
         if entry.get("outcome") != OUTCOME_COLLECTED or project not in FIREWALL_READS:
             continue
         reads = FIREWALL_READS[project]
+        orphan_hits: list[dict] = []
+        orphan_undecided: list[str] = []
+        orphan_evaluated = ORPHAN_CHECK_SLUG in {c["check"] for c in entry.get("commands", [])}
+        if orphan_evaluated:
+            orphan_hits, orphan_undecided = orphaned_cluster_rules(
+                reads["firewalls"], project, view["live"], shared,
+                orphan_unknown(
+                    project, view, fleet_complete, reads.get("xpn_status"), project in network_hosts,
+                    reads.get("xpn_error", ""),
+                ),
+                carriers, started,
+            )
+            # The project's own reads first, so a clip on a large fleet cuts
+            # other projects' reads rather than its own instances read.
+            own_clusters = [shlex.join(subnet_commands(project)["clusters"])] if project in view["clusters"] else []
+            other_clusters = [shlex.join(subnet_commands(other)["clusters"])
+                              for other in sorted(view["clusters"]) if other != project]
+            other_instances = [
+                FIREWALL_READS[other]["instances_command"] for other in sorted(FIREWALL_READS) if other != project
+            ]
+            orphan_command = joined_command(
+                [part for part in (reads["firewalls_command"], reads.get("xpn_command")) if part]
+                + own_clusters + [reads["instances_command"]] + other_clusters + other_instances
+            )
+            orphan_hits = [dict(hit, command=orphan_command) for hit in orphan_hits]
         hits, undecided = world_open_ingress(
             reads["firewalls"], fleet_instances, project, fleet_forwarding_rules, autopilot_networks, clusters_unread
         )
@@ -2321,10 +3206,11 @@ def apply_fleet_firewall_reads(
             reads["firewalls"], fleet_instances, project, autopilot_networks, clusters_unread
         )
         entry["candidates"] = [
-            c for c in entry["candidates"] if c["check"] not in (FIREWALL_CHECK_SLUG, HC_SHADOW_CHECK_SLUG)
+            c for c in entry["candidates"]
+            if c["check"] not in (FIREWALL_CHECK_SLUG, HC_SHADOW_CHECK_SLUG, ORPHAN_CHECK_SLUG)
         ] + [emit(FIREWALL_CHECK_SLUG, hit, firewall_command(project, hit)) for hit in hits] + [
             emit(HC_SHADOW_CHECK_SLUG, hit, firewall_command(project, hit)) for hit in hc_hits
-        ]
+        ] + [emit(ORPHAN_CHECK_SLUG, hit, hit["command"]) for hit in orphan_hits]
         others = [other for other in unread_projects if other != project]
         fleet_gap = (
             FLEET_INSTANCES_UNREAD_LIMITATION.format(count=len(others), names=", ".join(others)) if others else ""
@@ -2336,13 +3222,349 @@ def apply_fleet_firewall_reads(
         )
         limitations = [
             *reads["limitations"], undecided_limitation(undecided), hc_shadow_limitation(hc_undecided),
-            fleet_gap, fleet_fwd_gap,
+            orphan_limitation(orphan_undecided), fleet_gap, fleet_fwd_gap,
         ]
         limitations = [text for text in limitations if text]
         if limitations:
             entry["limitations"] = LIMITATION_JOINER.join(limitations)
         else:
             entry.pop("limitations", None)
+    gaps = {
+        project: clusters_view_gap(
+            view, project, fleet_complete, reads.get("xpn_status"), project in network_hosts
+        )
+        for project, reads in FIREWALL_READS.items()
+    }
+    apply_service_rule_verdicts(entries, cluster_reads, started, gaps)
+
+
+def service_rule_owner(rule: dict) -> tuple[str, str] | None:
+    """`(namespace/name, "")` for a per-Service rule GKE wrote, read from its
+    own JSON description; `("", why)` for one named like such a rule whose
+    description cannot be attributed; None for every other rule, which SOP
+    2.10 does not judge: a rule a person named, a cluster-wide rule whose
+    description names a cluster (`{"kubernetes.io/cluster-id": ...}`), the L7
+    rule, and ingress-gce's shared health-check rule, whose description names
+    no Service. `owning_service` is the best-effort reading 2.6, 2.8 and 2.9
+    quote; this one also says which rules it could not read."""
+    name = str(rule.get("name") or "")
+    if not name.startswith(SERVICE_RULE_PREFIXES) or name.startswith(L7_RULE_PREFIX):
+        return None
+    try:
+        parsed = json.loads(str(rule.get("description") or ""))
+    except ValueError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        return ("", SVC_UNDECIDED_NO_DESCRIPTION) if name.startswith(DESCRIBED_SERVICE_RULE_PREFIXES) else None
+    key = next((k for k in SERVICE_NAME_KEYS if k in parsed), None)
+    if key is None or parsed[key] == "":
+        return None
+    value = parsed[key]
+    if isinstance(value, str) and SERVICE_REF_RE.fullmatch(value):
+        return value, ""
+    return "", SVC_UNDECIDED_BAD_REF
+
+
+def _known_network(key: str) -> str:
+    """A `_network_key` that names a network, or "" for one built from no
+    reference at all (`projects/<p>/global/networks/`)."""
+    return "" if key.endswith(NETWORK_KEY_EMPTY_TAIL) else key
+
+
+def service_rule_clusters(cluster_reads: dict) -> dict[str, list[dict]]:
+    """Every cluster a clusters read listed, partial reads too, by the id
+    prefix its node tag carries. Each view is `{project, name, location, ref,
+    network}`. A cluster listed with no id cannot be tied to a rule."""
+    by_id: dict[str, list[dict]] = {}
+    for project, read in cluster_reads.items():
+        clusters = read[0] if isinstance(read, tuple) and read else None
+        if not isinstance(clusters, list):
+            continue
+        for cluster in clusters:
+            if not isinstance(cluster, dict):
+                continue
+            cluster_id = cluster.get(CLUSTER_ID_FIELD)
+            if not isinstance(cluster_id, str) or len(cluster_id) < CLUSTER_ID_PREFIX_CHARS:
+                continue
+            name = str(cluster.get("name") or "")
+            location = str(cluster.get("location") or "")
+            by_id.setdefault(cluster_id[:CLUSTER_ID_PREFIX_CHARS].lower(), []).append({
+                "project": project,
+                "name": name,
+                "location": location,
+                "ref": f"{project}/{location}/{name}",
+                "network": _known_network(_cluster_network(cluster, project)),
+            })
+    return by_id
+
+
+def _service_rule_cluster(rule: dict, project: str, clusters_by_id: dict) -> tuple[dict | None, str]:
+    """`(cluster view, "")` for the one listed cluster whose nodes the rule
+    targets, `(None, why)` when it cannot be told, or `(None, "")` when no node
+    tag carries a listed cluster's id: that rule is 2.9's. The node tag is
+    `gke-<name>-<id8>-node`, and the name part can be cut short, so the cluster
+    is found by id and the name part has to start its name; the rule must also
+    be on the cluster's network."""
+    tags = rule.get("targetTags") or []
+    if not tags or rule.get("targetServiceAccounts"):
+        return None, SVC_UNDECIDED_NO_NODE_TAG
+    matches = [GKE_NODE_TAG_RE.fullmatch(str(tag)) for tag in tags]
+    if not all(matches):
+        return None, SVC_UNDECIDED_NO_NODE_TAG
+    if not any(match.group("id") in clusters_by_id for match in matches):
+        return None, ""
+    owners: dict[str, dict] = {}
+    for match in matches:
+        same_id = clusters_by_id.get(match.group("id"), [])
+        found = [view for view in same_id if view["name"].startswith(match.group("cluster"))]
+        if not same_id:
+            return None, SVC_UNDECIDED_PARTLY_LISTED.format(tag=match.group(0))
+        if not found:
+            return None, SVC_UNDECIDED_OTHER_NAME.format(
+                tag=match.group(0), clusters=CLUSTER_NAME_SEPARATOR.join(sorted(v["ref"] for v in same_id))
+            )
+        if len(found) > 1:
+            return None, SVC_UNDECIDED_AMBIGUOUS.format(
+                tag=match.group(0), clusters=CLUSTER_NAME_SEPARATOR.join(sorted(v["ref"] for v in found))
+            )
+        owners[found[0]["ref"]] = found[0]
+    if len(owners) > 1:
+        return None, SVC_UNDECIDED_SEVERAL_CLUSTERS.format(clusters=CLUSTER_NAME_SEPARATOR.join(sorted(owners)))
+    cluster = next(iter(owners.values()))
+    if not cluster["network"]:
+        return None, SVC_UNDECIDED_NETWORK_UNKNOWN.format(cluster=cluster["ref"])
+    rule_network = _known_network(_network_key(rule.get("network", ""), project))
+    if rule_network != cluster["network"]:
+        return None, SVC_UNDECIDED_OTHER_NETWORK.format(
+            rule_network=rule_network or SVC_UNREADABLE_NETWORK, cluster=cluster["ref"],
+            cluster_network=cluster["network"],
+        )
+    return cluster, ""
+
+
+def read_cluster_services(cluster: dict) -> dict:
+    """The `namespace/name` of every LoadBalancer Service of one listed cluster, paged
+    through `collector_run.paged_list` and addressed by its GKE context:
+    `{services, command, error, digest_text, seconds}`, `services` None with
+    the failure in `error` when any page failed. `command` is the first page's
+    read, which a reader follows by its `continue` token."""
+    flag = f"{KUBECTL_CONTEXT_FLAG}=" + GKE_CONTEXT_FORMAT.format(
+        project=cluster["project"], location=cluster["location"], name=cluster["name"]
+    )
+
+    def run(argv: list[str], **_kwargs) -> Run:
+        full = [*argv, flag]
+        began = time.monotonic()
+        rc, stdout, stderr = run_cmd(full, timeout=SERVICES_PAGE_TIMEOUT_SECONDS)
+        return Run(full, rc, stdout, stderr, time.monotonic() - began)
+
+    command = shlex.join([*list_argv(SERVICES_RESOURCE), flag])
+    items, result, _pages = paged_list(SERVICES_RESOURCE, run=run)
+    if items is None:
+        error = f"`{command}` failed (rc={result.rc}): {(result.stderr or '').strip()}"
+        return {SERVICES_KEY: None, SERVICES_COMMAND_KEY: command, SERVICES_ERROR_KEY: error[:ERROR_EXCERPT_CHARS],
+                SERVICES_DIGEST_KEY: "", SERVICES_SECONDS_KEY: result.duration_s}
+    # Only a LoadBalancer Service keeps its rules: GKE deletes them when the
+    # Service changes type as when it is deleted, and that delete is refused
+    # the same way on a Shared VPC host.
+    names = sorted({
+        f"{(item.get('metadata') or {}).get('namespace', '')}/{(item.get('metadata') or {}).get('name', '')}"
+        for item in items
+        if isinstance(item, dict) and (item.get("spec") or {}).get("type") == LOAD_BALANCER_SERVICE_TYPE
+    })
+    return {SERVICES_KEY: set(names), SERVICES_COMMAND_KEY: command, SERVICES_ERROR_KEY: "",
+            SERVICES_DIGEST_KEY: json.dumps(names), SERVICES_SECONDS_KEY: result.duration_s}
+
+
+def _rule_denies(rule: dict) -> bool:
+    """Whether the rule is a DENY rule, which is how gcloud lists one: `denied`
+    entries in place of `allowed` ones."""
+    return bool(rule.get("denied"))
+
+
+def _rule_traffic(rule: dict) -> str:
+    """What the rule lets through or blocks, from where and to where, for an excerpt."""
+    verb, entries = (SVC_VERB_DENIES, rule.get("denied")) if _rule_denies(rule) else (SVC_VERB_ALLOWS, rule.get("allowed"))
+    specs = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        protocol = str(entry.get("IPProtocol") or SVC_ALL_PROTOCOLS)
+        ports = entry.get("ports") or []
+        specs.append(PORT_SEPARATOR.join(f"{protocol}:{port}" for port in ports) if ports else protocol)
+    sources = CLUSTER_NAME_SEPARATOR.join(str(r) for r in rule.get("sourceRanges") or []) or SVC_NO_SOURCE_RANGE
+    destinations = CLUSTER_NAME_SEPARATOR.join(str(r) for r in rule.get("destinationRanges") or [])
+    target = SVC_TO_NODE_DESTINATIONS.format(destinations=destinations) if destinations else SVC_TO_NODES
+    return f"{verb} {CLUSTER_NAME_SEPARATOR.join(specs) or SVC_NO_TRAFFIC} from {sources} to {target}"
+
+
+def orphaned_service_rules(
+    firewalls: list, project: str, clusters_by_id: dict, services_of, started: str | None = None,
+    clusters_gap: str = "",
+) -> tuple[list[dict], list[tuple[str, str, bool]], list[dict]]:
+    """`(hits, undecided, reads)` for SOP 2.10. A hit is a per-Service rule
+    whose node tag ties it to one listed cluster on the rule's network, whose
+    LoadBalancer Services that cluster's read holds in full, and whose named
+    Service is not among them. `undecided` is `(rule name, why, transient)`
+    for each rule that is per-Service but cannot be judged, `transient` when a
+    later run can decide it (a failed Services read, a rule created during the
+    run, or a rule whose tags name no listed cluster while `clusters_gap` says
+    the clusters view is incomplete). A rule whose tags name no listed cluster
+    is otherwise 2.9's and in neither list. `services_of(cluster view)` is
+    `read_cluster_services`, cached by the caller, and asked only for a rule
+    that needs it; `reads` are the passed reads the verdicts rested on, each
+    once."""
+    hits: list[dict] = []
+    undecided: list[tuple[str, str, bool]] = []
+    reads: dict[str, dict] = {}
+    for rule in firewalls or []:
+        if not isinstance(rule, dict):
+            continue
+        owner = service_rule_owner(rule)
+        if owner is None:
+            continue
+        name = str(rule.get("name") or "")
+        service, why = owner
+        transient = False
+        cluster = None
+        if not why:
+            cluster, why = _service_rule_cluster(rule, project, clusters_by_id)
+            if cluster is None and not why:
+                if not clusters_gap:
+                    continue
+                why, transient = SVC_UNDECIDED_UNLISTED_INCOMPLETE.format(gap=clusters_gap), True
+        if not why:
+            why = _created_during_run(rule, started)
+            # Created during the run passes; an unreadable timestamp lasts.
+            transient = bool(why) and why != ORPHAN_CREATED_UNREAD.format(created=str(rule.get("creationTimestamp")))
+        if not why and (cluster["project"], cluster["location"], cluster["name"]) in declared_scope.excluded_clusters:
+            why = SVC_UNDECIDED_EXCLUDED.format(cluster=cluster["ref"])
+        read = services_of(cluster) if not why else None
+        if read is not None and read[SERVICES_KEY] is None:
+            why = SVC_UNDECIDED_SERVICES_UNREAD.format(cluster=cluster["ref"], error=read[SERVICES_ERROR_KEY])
+            transient = True
+        if why:
+            undecided.append((name, why, transient))
+            continue
+        reads.setdefault(read[SERVICES_COMMAND_KEY], read)
+        if service in read[SERVICES_KEY]:
+            continue
+        created = str(rule.get("creationTimestamp") or "") or SVC_UNKNOWN_CREATION
+        parts = [
+            SVC_ORPHAN_HEAD.format(service=service, cluster=cluster["ref"]),
+            _rule_traffic(rule),
+            *([SVC_DISABLED_CLAUSE] if rule.get("disabled") else []),
+            SVC_CREATED_CLAUSE.format(created=created),
+            *([SVC_ORPHAN_HOST_CLAUSE.format(project=project, cluster_project=cluster["project"])]
+              if cluster["project"] != project else []),
+            SVC_ORPHAN_CAUSE,
+            SVC_ORPHAN_BLIND_SPOT,
+        ]
+        hits.append({
+            "object": f"FirewallRule/{name}",
+            "excerpt": NOTE_SEPARATOR.join(parts),
+            # The arm's own sentence: IMPACT's one constant cannot say both
+            # "admits" and "blocks" truly.
+            "impact": SVC_ORPHAN_IMPACTS[(_rule_denies(rule), bool(rule.get("disabled")))],
+            HIT_CLUSTER_PROJECT_KEY: cluster["project"],
+            HIT_SERVICES_COMMAND_KEY: read[SERVICES_COMMAND_KEY],
+        })
+    return hits, sorted(undecided), list(reads.values())
+
+
+def service_rule_note(undecided: list[tuple[str, str]], sentence: str = SVC_UNDECIDED_NOTE) -> str:
+    """The target's sentence for undecided 2.10 rules (`(name, why)`), or "":
+    SVC_UNDECIDED_NOTE for its `notes`, SVC_UNDECIDED_LIMITATION for its
+    `limitations`."""
+    if not undecided:
+        return ""
+    named = NOTE_SEPARATOR.join(f"{name} ({why})" for name, why in undecided[:MAX_NAMED_UNDECIDED_SERVICE_RULES])
+    extra = len(undecided) - MAX_NAMED_UNDECIDED_SERVICE_RULES
+    named += MORE_UNDECIDED_SUFFIX.format(count=extra) if extra > 0 else ""
+    return sentence.format(count=len(undecided), named=named)
+
+
+def clusters_view_gap(
+    view: dict, project: str, fleet_complete: bool = True, xpn: str | None = "", declared_host: bool = False,
+) -> str:
+    """Why the clusters that can own `project`'s rules may not all be listed,
+    or "", by 2.9's own rule (`orphan_unknown`), so a rule 2.9 decides is never
+    also held here. A Shared VPC host (`declared_host`, `xpn` HOST, or `xpn`
+    None when that read failed) serves every project's clusters: any clusters
+    read that failed, was partial or was never made, or a run that did not
+    read every project in scope. Any other project serves only its own
+    clusters: its own read that failed, was partial or gave a cluster no id."""
+    if declared_host or xpn is None or xpn == XPN_HOST:
+        if view.get("unread"):
+            return SVC_CLUSTERS_UNREAD_GAP.format(projects=CLUSTER_NAME_SEPARATOR.join(sorted(view["unread"])))
+        return "" if fleet_complete else SVC_FLEET_INCOMPLETE_GAP
+    if project in view.get("unread", ()):
+        return SVC_CLUSTERS_UNREAD_GAP.format(projects=project)
+    if project in view.get("idless", ()):
+        return SVC_IDS_UNREAD_GAP.format(projects=project)
+    return ""
+
+
+def apply_service_rule_verdicts(
+    entries: list[dict], cluster_reads: dict, started: str | None = None, clusters_gaps: dict | None = None,
+) -> None:
+    """Judge SOP 2.10 on every collected project target whose firewall read
+    passed, against the clusters every project's clusters read listed: on a
+    Shared VPC the rule is in the host and the cluster in a service project. A
+    cluster's Services are read only when a rule needs them, once per run.
+    The Services reads a target's verdicts rested on join its `commands`
+    record. An undecided rule that lasts goes under `notes`, one a later run
+    can decide under `limitations`, and every one under `noted_objects`."""
+    clusters_by_id = service_rule_clusters(cluster_reads)
+    cache: dict[str, dict] = {}
+
+    def services_of(cluster: dict) -> dict:
+        if cluster["ref"] not in cache:
+            cache[cluster["ref"]] = read_cluster_services(cluster)
+        return cache[cluster["ref"]]
+
+    for entry in entries:
+        project = entry.get("project", "")
+        if entry.get("outcome") != OUTCOME_COLLECTED or project not in FIREWALL_READS:
+            continue
+        if SERVICE_RULE_CHECK_SLUG not in {c["check"] for c in entry.get("commands", [])}:
+            continue
+        reads = FIREWALL_READS[project]
+        hits, undecided, used = orphaned_service_rules(
+            reads["firewalls"], project, clusters_by_id, services_of, started, (clusters_gaps or {}).get(project, "")
+        )
+        slug_reads = reads[SERVICE_RULE_READS_KEY]
+        for read in used:
+            slug_reads.add(read[SERVICES_COMMAND_KEY], read[SERVICES_DIGEST_KEY], read[SERVICES_SECONDS_KEY])
+        entry["commands"] = [
+            {"check": SERVICE_RULE_CHECK_SLUG, **joined_record(slug_reads)} if c["check"] == SERVICE_RULE_CHECK_SLUG
+            else c
+            for c in entry["commands"]
+        ]
+        entry["candidates"] = [c for c in entry["candidates"] if c["check"] != SERVICE_RULE_CHECK_SLUG] + [
+            emit(SERVICE_RULE_CHECK_SLUG, hit, joined_command([
+                reads["firewalls_command"],
+                shlex.join(subnet_commands(hit[HIT_CLUSTER_PROJECT_KEY])["clusters"]),
+                hit[HIT_SERVICES_COMMAND_KEY],
+            ]))
+            for hit in hits
+        ]
+        note = service_rule_note([(name, why) for name, why, transient in undecided if not transient])
+        if note:
+            entry[NOTES_KEY] = NOTE_SEPARATOR.join([text for text in (entry.get(NOTES_KEY, ""), note) if text])
+        limitation = service_rule_note(
+            [(name, why) for name, why, transient in undecided if transient], SVC_UNDECIDED_LIMITATION
+        )
+        if limitation:
+            entry["limitations"] = LIMITATION_JOINER.join(
+                [text for text in (entry.get("limitations", ""), limitation) if text]
+            )
+        entry.setdefault(NOTED_OBJECTS_KEY, []).extend(
+            {"check": SERVICE_RULE_CHECK_SLUG, "object": f"FirewallRule/{name}", "command": reads["firewalls_command"]}
+            for name, _, _ in undecided
+        )
+        if not entry[NOTED_OBJECTS_KEY]:
+            del entry[NOTED_OBJECTS_KEY]
 
 
 # --------------------------------------------------------------------------- #
@@ -2408,16 +3630,21 @@ class ComputeApiDisabled(Exception):
 
 def emit(slug: str, hit: dict, command: str) -> dict:
     """A manifest candidate. `command` is the read that produced this hit, so
-    `adopt_collector_evidence` publishes a command that reproduces it."""
-    return {
+    `adopt_collector_evidence` publishes a command that reproduces it. A hit
+    that carries its own `impact` (SOP 2.10: which arm fired) has it kept by
+    `finish` over the worker's rewrite."""
+    candidate = {
         "check": slug,
         "namespace": "",
         "object": hit["object"],
         "severity": SEVERITY[slug],
         "excerpt": hit["excerpt"],
-        "impact": IMPACT[slug],
+        "impact": hit.get("impact") or IMPACT[slug],
         "command": command,
     }
+    if hit.get("impact"):
+        candidate[IMPACT_AUTHORITATIVE_KEY] = True
+    return candidate
 
 
 def project_commands(project: str) -> dict[str, list[str]]:
@@ -2431,6 +3658,7 @@ def project_commands(project: str) -> dict[str, list[str]]:
         "backend_services": [GCLOUD, "compute", "backend-services", "list", flag, BACKEND_SERVICES_FORMAT],
         "firewall_rules": [GCLOUD, "compute", "firewall-rules", "list", flag, fmt],
         "instances": [GCLOUD, "compute", "instances", "list", flag, FIREWALL_INSTANCES_FORMAT],
+        "xpn_status": [GCLOUD, "compute", "project-info", "describe", flag, XPN_STATUS_FORMAT],
     }
 
 
@@ -2445,7 +3673,7 @@ def router_commands(project: str, router: str, region: str, nat: str | None = No
 def collect_project_target(
     project: str, instance_cache: dict | None = None, cluster_cache: dict | None = None, network_host: bool = False
 ) -> dict | None:
-    """The `project/<project>` entry for the seven project-level checks, or None
+    """The `project/<project>` entry for the nine project-level checks, or None
     for a project whose own Compute Engine API is off.
 
     A failed read costs only the checks that use it. Each such check goes in
@@ -2531,11 +3759,24 @@ def collect_project_target(
 
     undecided: list[str] = []
 
+    # Whether this project's instances listing warned that it may be
+    # incomplete; §2.9 holds the project's dead-tag rules when it did.
+    instances_partial: dict = {}
+
     def cached_instances() -> list:
         cached = (instance_cache or {}).get(project)
         if cached is None:
-            return gated(cmds["instances"], FIREWALL_CHECK_SLUG)
-        items, error = cached
+            warnings: list[str] = []
+            parsed, error, stdout, seconds = read_gcloud_json(cmds["instances"], warnings=warnings)
+            if parsed == API_DISABLED:
+                raise ComputeApiDisabled()
+            if error is not None or not isinstance(parsed, list):
+                raise GateFailure(error or f"`{shlex.join(cmds['instances'])}` returned {type(parsed).__name__}")
+            reads.setdefault(FIREWALL_CHECK_SLUG, SlugReads()).add(shlex.join(cmds["instances"]), stdout, seconds)
+            instances_partial["text"] = incomplete_listing(warnings) or ""
+            return parsed
+        items, error, partial = cached
+        instances_partial["text"] = partial or ""
         if items == API_DISABLED:
             raise ComputeApiDisabled()
         if error is not None or not isinstance(items, list):
@@ -2577,6 +3818,7 @@ def collect_project_target(
             "forwarding_rules": project_forwarding_rules,
             "forwarding_command": None if forwarding_unread else shlex.join(cmds["forwarding_rules"]),
             "forwarding_unread": forwarding_unread,
+            "instances_partial": instances_partial.get("text", ""),
         }
         hits, rules = world_open_ingress(firewalls, instances, project, project_forwarding_rules)
         candidates.extend(emit(FIREWALL_CHECK_SLUG, hit, firewall_command(project, hit)) for hit in hits)
@@ -2601,6 +3843,9 @@ def collect_project_target(
         candidates.extend(emit(HC_SHADOW_CHECK_SLUG, hit, command) for hit in hits)
         hc_undecided.extend(rules)
 
+    # What dns_cache() read, kept for orphan(), which uses the same listing.
+    cluster_data: dict = {}
+
     def dns_cache() -> None:
         if network_host:
             not_applicable.append({"check": DNS_CACHE_CHECK_SLUG, "reason": DNS_CACHE_NETWORK_HOST_REASON})
@@ -2611,6 +3856,10 @@ def collect_project_target(
             warnings: list[str] = []
             clusters, error = run_gcloud_json(cmd, warnings=warnings)
             cached = (clusters, error, incomplete_listing(warnings))
+            if cluster_cache is not None:
+                # The fleet pass judges §2.9 against every project's clusters.
+                cluster_cache[project] = cached
+        cluster_data["read"] = cached
         clusters, error, partial = cached
         if clusters == API_DISABLED:
             not_applicable.append({"check": DNS_CACHE_CHECK_SLUG, "reason": DNS_CACHE_NO_GKE_REASON})
@@ -2631,6 +3880,50 @@ def collect_project_target(
                 )
             )
 
+    def orphan() -> None:
+        # Reads only: the verdicts need every project's clusters, so
+        # `apply_fleet_firewall_reads` makes them, in one place. firewall()
+        # and dns_cache() run first; this check reuses both reads.
+        if "failure" in firewall_data:
+            raise firewall_data["failure"]
+        firewalls_command = shlex.join(cmds["firewall_rules"])
+        slug_reads = reads.setdefault(ORPHAN_CHECK_SLUG, SlugReads())
+        slug_reads.add(firewalls_command, json.dumps(firewall_data["firewalls"]), 0.0)
+        # The instances read: a VM that carries a dead tag holds the rule.
+        slug_reads.add(shlex.join(cmds["instances"]), json.dumps(firewall_data["instances"]), 0.0)
+        if network_host:
+            # No clusters read and no host-status read: the declaration says
+            # it is a host, and its clusters are its service projects'.
+            return
+        cmd = subnet_commands(project)["clusters"]
+        if "read" not in cluster_data:
+            raise GateFailure(f"`{shlex.join(cmd)}` was not read")
+        clusters, error, _ = cluster_data["read"]
+        if clusters != API_DISABLED and (error is not None or not isinstance(clusters, list)):
+            raise GateFailure(error or f"`{shlex.join(cmd)}` returned {type(clusters).__name__}")
+        slug_reads.add(shlex.join(cmd), json.dumps(clusters), 0.0)
+        FIREWALL_READS[project]["clusters_read"] = cluster_data["read"]
+        xpn, xpn_command, xpn_out, seconds = xpn_status(project)
+        FIREWALL_READS[project]["xpn_status"] = xpn
+        if xpn is None:
+            # A failed read is not recorded as one that passed: its error
+            # goes into the hold reason instead.
+            FIREWALL_READS[project]["xpn_error"] = xpn_out
+        else:
+            slug_reads.add(xpn_command, xpn_out, seconds)
+            FIREWALL_READS[project]["xpn_command"] = xpn_command
+
+    def service_rule() -> None:
+        # Reads only: the verdicts need every project's clusters and the
+        # Services of the clusters the rules target, so
+        # `apply_service_rule_verdicts` makes them and adds those reads to
+        # this record. firewall() runs first; this check reuses its read.
+        if "failure" in firewall_data:
+            raise firewall_data["failure"]
+        slug_reads = reads.setdefault(SERVICE_RULE_CHECK_SLUG, SlugReads())
+        slug_reads.add(shlex.join(cmds["firewall_rules"]), json.dumps(firewall_data["firewalls"]), 0.0)
+        FIREWALL_READS[project][SERVICE_RULE_READS_KEY] = slug_reads
+
     try:
         for slug, check in (
             (NAT_CHECK_SLUG, nat),
@@ -2639,8 +3932,12 @@ def collect_project_target(
             (ARMOR_CHECK_SLUG, armor),
             (FIREWALL_CHECK_SLUG, firewall),
             (DNS_CACHE_CHECK_SLUG, dns_cache),
-            # After firewall(), whose reads it reuses; last, in SOP order (2.8).
+            # After firewall(), whose reads it reuses, in SOP order (2.8).
             (HC_SHADOW_CHECK_SLUG, hc_shadow),
+            # After firewall() and dns_cache(), whose reads it reuses (2.9).
+            (ORPHAN_CHECK_SLUG, orphan),
+            # After firewall(), whose read it reuses (2.10).
+            (SERVICE_RULE_CHECK_SLUG, service_rule),
         ):
             try:
                 check()
@@ -2694,14 +3991,15 @@ def candidate_from_finding(finding: dict) -> dict:
     }
 
 
-def subnet_targets(projects: list[str], usage: dict | None = None) -> list[dict]:
+def subnet_targets(projects: list[str], usage: dict | None = None,
+                   network_hosts: list[str] | tuple = ()) -> list[dict]:
     """The subnet sweep's entries, skipped rows and findings as manifest
     targets: each evaluated subnet `collected` with its findings as candidates,
     each skipped row `gate-failed` with its reason as the error."""
     skipped: list[dict] = []
     active: list[dict] = []
-    usage = usage if usage is not None else read_subnet_usage(projects)
-    findings = audit_subnet_capacity(projects, usage, skipped, active)
+    usage = usage if usage is not None else read_subnet_usage(projects, network_hosts=network_hosts)
+    findings = audit_subnet_capacity(projects, usage, skipped, active, network_hosts)
     by_target: dict[str, list[dict]] = {}
     for finding in findings:
         by_target.setdefault(finding["cluster"], []).append(candidate_from_finding(finding))
@@ -2718,6 +4016,8 @@ def subnet_targets(projects: list[str], usage: dict | None = None) -> list[dict]
         }
         if entry.get("limitations"):
             target["limitations"] = entry["limitations"]
+        if entry.get(NOTES_KEY):
+            target[NOTES_KEY] = entry[NOTES_KEY]
         entries.append(target)
     for row in skipped:
         entries.append({
@@ -2803,17 +4103,18 @@ def collect_fleet(project_id: str | None = None, check: str = CHECK_ALL) -> dict
     # read to find the networks that hold an Autopilot cluster.
     instance_cache: dict = {}
     cluster_cache: dict = {}
+    # The declared Shared VPC hosts outside the sweep: read for their Compute
+    # objects, so a host's firewall rules are measured against its service
+    # projects' instances and its subnets against their addresses. Not on a
+    # run scoped to one project, and not when no declared project is readable:
+    # that run reports and publishes nothing.
+    narrowed = bool((project_id or "").strip())
+    hosts = [] if narrowed or not projects else [h for h in declared_scope.network_hosts if h not in projects]
     usage = (
-        read_subnet_usage(projects, instance_cache, cluster_cache)
+        read_subnet_usage(projects, instance_cache, cluster_cache, hosts)
         if check in (CHECK_ALL, SUBNET_CHECK_SLUG)
         else None
     )
-    # The declared Shared VPC hosts outside the sweep: read for their Compute
-    # objects, so a host's firewall rules are measured against its service
-    # projects' instances. Not on a run scoped to one project, and not when no
-    # declared project is readable: that run reports and publishes nothing.
-    narrowed = bool((project_id or "").strip())
-    hosts = [] if narrowed or not projects else [h for h in declared_scope.network_hosts if h not in projects]
     if check in (CHECK_ALL, PROJECT_CHECKS_CHOICE):
         for project in [*projects, *hosts]:
             host_kw = {"network_host": True} if project in hosts else {}
@@ -2823,12 +4124,13 @@ def collect_fleet(project_id: str | None = None, check: str = CHECK_ALL) -> dict
             else:
                 entries.append(entry)
         apply_fleet_firewall_reads(
-            entries, [*projects, *hosts], api_off, (usage or {}).get("autopilot_networks"), (usage or {}).get("clusters_unread")
+            entries, [*projects, *hosts], api_off, (usage or {}).get("autopilot_networks"),
+            (usage or {}).get("clusters_unread"), cluster_cache, not notes, hosts, started_at,
         )
         if declared_scope.declared and not narrowed:
             note_undeclared_network_hosts(entries, cluster_cache, {*projects, *hosts})
     if check in (CHECK_ALL, SUBNET_CHECK_SLUG):
-        entries.extend(subnet_targets(projects, usage))
+        entries.extend(subnet_targets(projects, usage, hosts))
     if notes:
         entries.append(unenumerated_entry(notes, declared_scope.sweep_is_declared((project_id or "").strip())))
     # Under a declared scope the reason is in `notes` (nothing readable, the

@@ -343,25 +343,28 @@ func (b *bus) tombstones() map[string]lib.LeaseRecord {
 // records lists every record in the lease bucket by key.
 func (b *bus) records() map[string]lib.LeaseRecord {
 	b.t.Helper()
-	kv, err := b.js.KeyValue(b.ctx, lib.ProfileLeaseBucket)
-	if err != nil {
-		b.t.Fatal(err)
-	}
-	out := map[string]lib.LeaseRecord{}
-	lister, err := kv.ListKeys(b.ctx)
-	if err != nil {
-		b.t.Fatal(err)
-	}
-	for k := range lister.Keys() {
-		e, err := kv.Get(b.ctx, k)
-		if err != nil {
-			continue
+	for {
+		kctx, cancel := context.WithTimeout(b.ctx, kvOpTimeout)
+		kv, err := b.js.KeyValue(kctx, lib.ProfileLeaseBucket)
+		if err == nil {
+			out := map[string]lib.LeaseRecord{}
+			err = watchLeases(kctx, kv, ">", func(e jetstream.KeyValueEntry) {
+				var rec lib.LeaseRecord
+				_ = json.Unmarshal(e.Value(), &rec)
+				out[e.Key()] = rec
+			})
+			cancel()
+			if err == nil {
+				return out
+			}
+		} else {
+			cancel()
 		}
-		var rec lib.LeaseRecord
-		_ = json.Unmarshal(e.Value(), &rec)
-		out[k] = rec
+		if b.ctx.Err() != nil {
+			b.t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
-	return out
 }
 
 // pending is how many deliveries a durable holds unacknowledged, plus how
@@ -394,29 +397,48 @@ type fakeVerifier struct {
 	// (capability.PermitsProfile) permits it.
 	grantClaims     map[string]capability.RunClaims
 	uncheckedClaims bool
+	// grantScript, for a ref key in it, is the child script that grant
+	// names (#8282): a request naming another, or none, is refused, as the
+	// verifier compares the two both ways. uncheckedScript permits a
+	// child script without saying it compared it, as a verifier from
+	// before the claim does.
+	grantScript     map[string]string
+	uncheckedScript bool
+	childScripts    []string
 	calls           []string
 	triggers        []*capability.Trigger
 	claims          []capability.RunClaims
 }
 
-func (v *fakeVerifier) CheckProfileRun(_ context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, claims capability.RunClaims) (bool, error) {
+func (v *fakeVerifier) CheckProfileRun(_ context.Context, ref capability.Ref, profile string, tier capability.Tier, target capability.Scope, trigger *capability.Trigger, childScript string, claims capability.RunClaims) (capability.Response, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.calls = append(v.calls, fmt.Sprintf("%s|%s|%s|%s", ref.Key, profile, tier, target))
 	v.triggers = append(v.triggers, trigger)
 	v.claims = append(v.claims, claims)
+	v.childScripts = append(v.childScripts, childScript)
 	if v.refuse[ref.Key] || v.refuseTarget[target] {
-		return false, &capability.Refusal{Rule: "the grant does not reach that target"}
+		return capability.Response{}, &capability.Refusal{Rule: "the grant does not reach that target"}
 	}
 	// Compared field by field here, not with the dispatcher's own
 	// sameRunClaims, so a fault in that is not mirrored in the fake.
 	if want, ok := v.grantClaims[ref.Key]; ok && (!samePtr(want.Requester, claims.Requester) || want.Interactive != claims.Interactive || !samePtr(want.ScheduledRun, claims.ScheduledRun)) {
 		if claims.Requester == nil && !claims.Interactive && claims.ScheduledRun == nil {
-			return false, nil
+			return capability.Response{Allowed: true}, nil
 		}
-		return false, &capability.Refusal{Rule: "the run claims are not the grant's"}
+		return capability.Response{}, &capability.Refusal{Rule: "the run claims are not the grant's"}
 	}
-	return !v.uncheckedClaims, nil
+	if v.grantScript[ref.Key] != childScript && !v.uncheckedScript {
+		return capability.Response{}, &capability.Refusal{Rule: "the child script is not the grant's"}
+	}
+	return capability.Response{Allowed: true, RunClaimsChecked: !v.uncheckedClaims,
+		ChildScriptChecked: childScript != "" && !v.uncheckedScript}, nil
+}
+
+func (v *fakeVerifier) childScriptList() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return append([]string(nil), v.childScripts...)
 }
 
 // samePtr reports whether a and b point at equal values, nil equal only to nil.
@@ -590,16 +612,22 @@ const pendingFor = 5 * time.Second
 
 // kill stops every renewal and every task, as a dead pod.
 func (w *fakeWorker) kill() {
-	w.killed.Store(true)
 	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.killed.Store(true)
 	for _, c := range w.cancels {
 		c()
 	}
+	w.mu.Unlock()
+	_ = w.nc.Flush()
 }
 
 func (w *fakeWorker) publish(subject string, v any) {
 	data, _ := json.Marshal(v)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.killed.Load() {
+		return
+	}
 	_ = w.nc.Publish(subject, data)
 }
 
@@ -751,6 +779,9 @@ func waitFor(t *testing.T, d time.Duration, what string, cond func() bool) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if cond() {
+		return
 	}
 	t.Fatalf("timed out after %v waiting for %s", d, what)
 }

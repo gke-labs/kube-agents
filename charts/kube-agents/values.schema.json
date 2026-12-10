@@ -119,6 +119,15 @@
             }
           }
         },
+        "agentSchedules": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
         "cardStop": {
           "type": "object",
           "additionalProperties": false,
@@ -949,6 +958,24 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "hopImages": {
+          "type": "array",
+          "description": "NATS server versions a bus upgrade steps through, passed to the operator as A2A_NATS_HOP_IMAGES.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["version", "name", "repository", "tag"],
+            "properties": {
+              "version": {
+                "type": "string",
+                "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+              },
+              "name": { "type": "string", "pattern": "^[^,=]+$" },
+              "repository": { "type": "string", "pattern": "^[^,=]+$" },
+              "tag": { "type": "string", "pattern": "^[^,=]+$" }
+            }
+          }
+        },
         "images": {
           "type": "object",
           "additionalProperties": false,
@@ -1471,6 +1498,9 @@
                   "minimum": 1,
                   "maximum": 10080
                 },
+                "runClaims": {
+                  "type": "boolean"
+                },
                 "sessionResources": {
                   "type": "object",
                   "additionalProperties": false,
@@ -1775,6 +1805,30 @@
             "evalRunTags": {
               "type": "boolean"
             },
+            "autonomyPilot": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "admins": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[UW][A-Z0-9]{2,20}$"
+                  }
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": ["practice", "on"]
+                },
+                "maxRisk": {
+                  "type": "string",
+                  "enum": ["", "off", "low", "medium"]
+                }
+              }
+            },
             "credentialProxy": {
               "type": "object",
               "additionalProperties": false,
@@ -1999,7 +2053,62 @@
               }
             },
             "egress": {
-              "type": "array"
+              "type": ["array", "null"],
+              "maxItems": 8,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["to"],
+                "properties": {
+                  "to": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["cidr"],
+                      "properties": {
+                        "cidr": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 49,
+                          "pattern": "^((((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(/(1[2-9]|2[0-9]|3[0-2]))?)|(([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}(/(4[89]|[5-9][0-9]|1[01][0-9]|12[0-8]))?))$"
+                        },
+                        "except": {
+                          "type": "array",
+                          "maxItems": 16,
+                          "items": {
+                            "type": "string",
+                            "maxLength": 49,
+                            "pattern": "^((((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(/([0-9]|[12][0-9]|3[0-2]))?)|(([0-9a-fA-F]{0,4}:){1,7}[0-9a-fA-F]{0,4}(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?))$"
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "ports": {
+                    "type": "array",
+                    "maxItems": 16,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["port", "protocol"],
+                      "properties": {
+                        "protocol": {
+                          "type": "string",
+                          "enum": ["TCP", "UDP", "SCTP"]
+                        },
+                        "port": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 65535
+                        }
+                      }
+                    }
+                  }
+                }
+              }
             },
             "caBundleRef": {
               "type": "object",
@@ -2286,6 +2395,10 @@
                   "properties": {
                     "enabled": {
                       "type": "boolean"
+                    },
+                    "delivery": {
+                      "type": "string",
+                      "enum": ["", "https", "socket"]
                     }
                   }
                 },
@@ -2464,6 +2577,101 @@
             }
           }
         },
+        "gateway": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hosts", "ingressFrom"],
+          "properties": {
+            "hosts": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "maxLength": 253,
+                "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
+              }
+            },
+            "ingressFrom": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["namespace"],
+                "properties": {
+                  "namespace": {
+                    "type": "string",
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+                  }
+                }
+              }
+            },
+            "gatewayAuthenticates": {
+              "type": "boolean"
+            },
+            "identityToken": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["header", "issuer", "audiences"],
+              "oneOf": [
+                { "required": ["jwksUri"], "not": { "required": ["jwks"] } },
+                { "required": ["jwks"], "not": { "required": ["jwksUri"] } }
+              ],
+              "properties": {
+                "header": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9!#$%&'*+.^_|~-]{1,64}$"
+                },
+                "issuer": {
+                  "type": "string",
+                  "maxLength": 512,
+                  "pattern": "^https://[^\\s/@]+(/\\S*)?$"
+                },
+                "audiences": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 16,
+                  "uniqueItems": true,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512
+                  }
+                },
+                "jwksUri": {
+                  "type": "string",
+                  "maxLength": 512,
+                  "pattern": "^https://[^\\s/@]+(/\\S*)?$"
+                },
+                "jwks": {
+                  "type": ["string", "object"],
+                  "minLength": 1,
+                  "maxLength": 65536
+                },
+                "requiredClaims": {
+                  "type": "object",
+                  "maxProperties": 16,
+                  "propertyNames": { "minLength": 1, "maxLength": 128 },
+                  "additionalProperties": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 512
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "image": {
           "type": "object",
           "additionalProperties": false,
@@ -2509,6 +2717,143 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "custom": {
+          "description": "Profiles of the install's own, one AgentProfile per entry. Each takes description, the persona image, the worker's image, model and turn limit, tiers, parameters, lifetime, concurrency and resources. persona.image is one reference with a tag or a digest, used as written. A list, as forges and repositories are, so no name the installer chose becomes a key. The name limit leaves room for the longest tier in the name-plus-tier bound the CRD holds.",
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "description", "persona"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                "maxLength": 44
+              },
+              "description": {
+                "type": "string",
+                "maxLength": 4096,
+                "pattern": "\\S"
+              },
+              "persona": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["image"],
+                "properties": {
+                  "image": {
+                    "type": "string",
+                    "maxLength": 1024,
+                    "pattern": "^[^\\s/:@]+((:[0-9]+)?(/[^\\s/:@]+)+)?(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(@sha256:[a-f0-9]{64})?|@sha256:[a-f0-9]{64})$"
+                  }
+                }
+              },
+              "harness": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "image": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "repository": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "tag": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "model": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "maxTurns": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              },
+              "allowedTiers": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 2,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "enum": ["read", "unattended"]
+                }
+              },
+              "parameters": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name"],
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "pattern": "^[a-z][a-z0-9_]{0,62}$"
+                    },
+                    "required": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              },
+              "lifecycle": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "activeDeadlineSeconds": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "ttlSecondsAfterFinished": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              },
+              "concurrency": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "resources": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "requests": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "cpu": {
+                        "type": ["string", "integer"]
+                      },
+                      "memory": {
+                        "type": ["string", "integer"]
+                      }
+                    }
+                  },
+                  "limits": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "cpu": {
+                        "type": ["string", "integer"]
+                      },
+                      "memory": {
+                        "type": ["string", "integer"]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
         "tse": {
           "type": "object",
           "additionalProperties": false,
@@ -2733,6 +3078,115 @@
           }
         },
         "fleetAudit": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "description": {
+              "type": "string"
+            },
+            "persona": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "image": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "repository": {
+                      "type": "string"
+                    },
+                    "tag": {
+                      "type": ["string", "integer"]
+                    }
+                  }
+                }
+              }
+            },
+            "harness": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "image": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "repository": {
+                      "type": "string"
+                    },
+                    "tag": {
+                      "type": ["string", "integer"]
+                    }
+                  }
+                },
+                "model": {
+                  "type": "string"
+                },
+                "maxTurns": {
+                  "type": "integer"
+                }
+              }
+            },
+            "allowedTiers": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": { "type": "string", "enum": ["read", "unattended"] }
+            },
+            "delegates": {
+              "type": "boolean"
+            },
+            "lifecycle": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "activeDeadlineSeconds": {
+                  "type": "integer"
+                },
+                "ttlSecondsAfterFinished": {
+                  "type": "integer"
+                }
+              }
+            },
+            "concurrency": {
+              "type": "integer"
+            },
+            "resources": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "requests": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "cpu": {
+                      "type": ["string", "number"]
+                    },
+                    "memory": {
+                      "type": ["string", "number"]
+                    }
+                  }
+                },
+                "limits": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "cpu": {
+                      "type": ["string", "number"]
+                    },
+                    "memory": {
+                      "type": ["string", "number"]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "helpers": {
           "type": "object",
           "additionalProperties": false,
           "properties": {

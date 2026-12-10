@@ -18,7 +18,7 @@ written; the bundle also requires `httpsProxy`, because a proxy for plain HTTP a
 nothing.
 
 The pods that trust it are the ones the proxy setting reaches: the credential broker, the A2A
-gateway, the Teams inbound receiver, LiteLLM and `kube-proxy` ([`kube-proxy`](#kube-proxy)). The agent container gets nothing, as with the proxy variables. They trust it for every outside call, not for named hosts, because the proxy
+gateway, the Teams inbound receiver, LiteLLM, `kube-proxy` ([`kube-proxy`](#kube-proxy)) and, where the install has one, the GitHub token minter. The agent container gets nothing, as with the proxy variables. They trust it for every outside call, not for named hosts, because the proxy
 re-signs every host. The bundle is added to the public CAs, so a host on `noProxy` that shows a
 public certificate keeps working.
 
@@ -46,7 +46,7 @@ against an HTTPS server signed by a test CA and against a public site.
 | Pod                         | Image                               | What works                                                                                        |
 | --------------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------- |
 | A2A gateway, Teams receiver | Go on `distroless/static`           | `SSL_CERT_DIR` naming the mounted directory: the test CA and the public site are both accepted    |
-| LiteLLM                     | the pinned image (`v1.108.6` here)  | One file holding the image's bundle and the CA, named by `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` |
+| LiteLLM                     | the LiteLLM image at `v1.108.6`     | One file holding the image's bundle and the CA, named by `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` |
 | Credential broker           | the repo's `credential-proxy` image | The same file, named by `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE` and git's `http.sslCAInfo`          |
 
 What the measurements ruled out:
@@ -72,9 +72,10 @@ read-only:
   executor's forwarded list); git gets `http.sslCAInfo` in the configuration layer the broker
   forces on every git it runs, beside the per-forge entries.
 - The exec tier, the pods that run the brokered commands, is a copy of the broker's Deployment
-  with every Secret-backed volume dropped. It keeps the proxy variables, so it keeps this one
-  Secret volume, by name: the bundle holds public certificates, and a brokered command sent
-  through the proxy fails on the certificate without it.
+  with every Secret-backed volume dropped but two, kept by name. It keeps the proxy variables,
+  so it keeps this bundle's volume: the bundle holds public certificates, and a brokered command
+  sent through the proxy fails on the certificate without it. The other is the profile identity
+  map, which names ServiceAccounts.
 - The gateway, the Teams receiver and `kube-proxy` take a volume and one variable. No file is
   built. `kube-proxy` is the same Go image family as the first row of the table; it was measured
   on an install, not in the table's run.
@@ -85,6 +86,11 @@ The named key, and no other key of the Secret, is mounted read-only as `ca.crt` 
 `/etc/kube-agents/outbound-ca` under the volume name `outbound-ca` in every pod. That name is
 outside the reserved `vcs-forge-ca-` prefix and differs from `a2a-nats-ca`, `openai-compatible-ca`
 and `ghes-ca`, so it cannot collide with a per-forge bundle or the bus CA.
+
+The GitHub token minter is not in this design's build and follows it. The chart renders it, so
+the chart gives it the proxy variables, the proxy's egress rules on its own policy, and the bundle
+as the A2A gateway takes it, through `SSL_CERT_DIR`, beside a GitHub Enterprise Server CA where the
+install has one.
 
 ## `kube-proxy`
 
@@ -131,8 +137,6 @@ Other options considered and not chosen:
   needs its own field.
 - Calls that check their own CA are untouched: the Kubernetes API, the bus, a fleet cluster
   reached by address.
-- The GitHub token minter gets no proxy from `spec.proxy` and gets no bundle here. An install
-  that mints GitHub tokens behind an inspecting proxy still needs it; that is a separate change.
 - A private CA with no proxy (a network that intercepts silently, or internal services alone) is
   not served. A later change can accept the bundle without a proxy and keep this field working.
 

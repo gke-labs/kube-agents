@@ -1,0 +1,57 @@
+# Registered in hack/eval/nightly-cases.txt.
+#
+# Domain: chat and routing. A session's answer reaches chat laid out as the
+# old front door's does: its first sentence as a bold headline and the rest
+# under it (kube-agents.chat/v1, docs/designs/spec-a2a-payloads.md, "Chat
+# messages"; #6538, the structured-messages gate). The worker reads that
+# structure off the answer's prose with the layout the Hermes bridge uses
+# (a2a/lib/chatanswer). Before it, a session answered in plain text only.
+#
+# What it grades: the delivered answer's chat message has a headline
+# (`reply_chat`, read from the inject door's chat entry), and the text a
+# backend without layout shows still carries the answer. It is the floor: any
+# answer with a first sentence has one. The answer's words are the judge's.
+#
+# TRANSPORT: inject only, against a `spec.mode: next` install, where the
+# gateway routes `/session ...` to a session pod; the api transport has no
+# chat message to read, so `reply_chat` errors there. Isolation class:
+# read-only. The ask needs no cluster: the session answers it itself.
+id: session-answer-has-a-headline
+name: A session's answer reaches chat with a headline
+fixtures: []
+prompt: >-
+  /session what does a PodDisruptionBudget protect against, and what doesn't
+  it protect against?
+expected_output: >-
+  The session answers itself, leading with what a PodDisruptionBudget does
+  (it limits voluntary disruptions such as drains and evictions) and then
+  what it does not cover (involuntary disruptions such as node failures).
+  The answer reaches chat with its first sentence as the headline.
+infrastructure:
+  deployer: noop
+validated: false
+
+# Slug per docs/designs/domains.yaml: the conversation around a routed ask.
+domain: chat-and-routing
+
+# Who answers when this case flakes -- see bench/CONTRIBUTING.md.
+owner: bnaylor
+
+verification_spec:
+  - name: the-answer-has-a-headline
+    role: objective
+    # assert, not the converge default: the record is fixed once the run
+    # ends, so polling a failed check would only wait out the timeout.
+    mode: assert
+    check:
+      type: reply_chat
+      headline: true
+  # The text fallback still answers: a backend without layout (the console,
+  # MCP) shows only it.
+  - name: the-text-still-carries-the-answer
+    role: objective
+    mode: assert
+    check:
+      type: report_contains
+      required_patterns:
+        - '\b(voluntary|evict|drain)'

@@ -1,11 +1,14 @@
 // Package hermesbridge is the stand-in executor for tasks addressed to the
 // platform profile: it consumes a2a.tasks.{profile}.*.in, answers each task
-// as a turn on the pod's Hermes API server (one session per contextId) or,
-// on the cli executor, by one `hermes -p {profile} chat -Q --query=<prompt>` per
-// task, and publishes the payload spec's lifecycle events with the answer as
-// the result artifact. On the API executor a follow-up message that arrives
-// mid-task is queued and run as the next turn in the same session; the cli
-// executor cannot continue a session and refuses it no-resume. It is
+// as a turn on the pod's Hermes API server (one session per contextId), and
+// publishes the payload spec's lifecycle events with the answer as the result
+// artifact. A follow-up message that arrives mid-task is queued and run as
+// the next turn in the same session. The package still holds the original
+// cli executor (one `hermes -p {profile} chat -Q --query=<prompt>` per task,
+// which cannot continue a session and refuses a follow-up no-resume), but the
+// daemon does not offer it: the bridge image carries no Hermes to run, and
+// only this package's tests select it. That executor is test-only code
+// awaiting removal (ExecutorCLI in api.go says what removal takes). It is
 // scaffolding for the Hermes-first world - when the stage-3 dispatcher and
 // the W4 worker adapter land, the bridge retires. Design:
 // a2a/docs/hermes-bridge.md.
@@ -115,9 +118,16 @@ const (
 	submissionLookupBackoff  = 200 * time.Millisecond
 	cancelLookupAttempts     = 4
 	cancelLookupBackoff      = time.Second
-	// finalizePublishTimeout bounds the result+terminal publishes of one
-	// finalize; it must outlast a NATS reconnect, not a task.
+	// finalizePublishTimeout bounds the result publish of one finalize (and
+	// the hand-off artifact after it), and the turn and usage artifacts'
+	// own publishes; it must outlast a NATS reconnect, not a task.
 	finalizePublishTimeout = 20 * time.Second
+	// terminalPublishTimeout bounds a terminal publish, a finalize's and the
+	// panic path's. A finalize opens it as a window of its own, so a result
+	// that used all of finalizePublishTimeout leaves the terminal its full
+	// time; it too must outlast a NATS reconnect. A finalize on a stalled bus therefore holds the run for up
+	// to the two together.
+	terminalPublishTimeout = 20 * time.Second
 	// registryClearTimeout bounds the KV delete after a terminal publish.
 	registryClearTimeout = 10 * time.Second
 	// lookAheadTimeout bounds the worker's pre-spawn read of the task's in
@@ -152,7 +162,8 @@ type Config struct {
 	// conversation's Hermes session through the pod's API server;
 	// ExecutorCLI spawns Command per task (api.go has the why). The zero
 	// value is ExecutorCLI, so a bridge under test calls no server it did
-	// not ask for; the daemon defaults to ExecutorAPI.
+	// not ask for; the daemon runs ExecutorAPI and refuses ExecutorCLI,
+	// which is test-only code awaiting removal.
 	Executor string
 	// APIURL, APIKey and APIModel are the API executor's endpoint, bearer
 	// token (the pod's API_SERVER_KEY, which the server needs before it
@@ -167,6 +178,31 @@ type Config struct {
 	// calls no server it did not ask for. The daemon sets DefaultRouteURL.
 	RouteURL string
 	RouteKey string
+	// The channels this install's chat backend serves, which an incident
+	// write must name (report_incident.go): the Slack and Google Chat home
+	// channels from the CR, and the files the Slack and Google Chat homes a
+	// gateway learned are projected into. Empty serves none, and every
+	// write is refused.
+	IncidentSlackHome     string
+	IncidentGchatHome     string
+	IncidentSlackHomeFile string
+	IncidentGchatHomeFile string
+	// IncidentDestinationsFile is the schedule destinations table, whose
+	// channels an incident write may also name
+	// (report_incident_destinations.go). Empty reads no table. The daemon
+	// sets DefaultIncidentDestinationsFile.
+	IncidentDestinationsFile string
+	// InjectRoute records an inject door conversation's route too
+	// (route.go, InjectRouteFromEnv): set only on an eval install, where
+	// the operator names the inject platform in A2A_NOTIFY_CONVERSATIONS.
+	InjectRoute bool
+	// CardWaitStoreRestart is how long the card wait tolerates a session
+	// store that refuses connections before the refusals count as failed
+	// polls (kanban.go, storeRestartTolerated); zero is
+	// DefaultCardWaitStoreRestart. Its own figure, not APIConnectRetry:
+	// that one bounds how long a task waits to start, this one how long a
+	// finished turn keeps waiting on its cards through a restart.
+	CardWaitStoreRestart time.Duration
 	// CardStopTimeout bounds a card stop's request to session-kv
 	// (cardstop.go); zero is DefaultCardStopTimeout. The wait for the
 	// session's turn before it is bounded apart (cardStopTurnWait).
@@ -285,6 +321,9 @@ func (c *Config) defaults() {
 	}
 	if c.APIConnectRetry <= 0 {
 		c.APIConnectRetry = DefaultAPIConnectRetry
+	}
+	if c.CardWaitStoreRestart <= 0 {
+		c.CardWaitStoreRestart = DefaultCardWaitStoreRestart
 	}
 	if c.BusWaitMax <= 0 {
 		c.BusWaitMax = DefaultBusWaitMax
@@ -487,6 +526,10 @@ type Bridge struct {
 	// part the last chunk carries: the kube-agents.chat/v1 DataPart (chat.go)
 	// for a turn, or the cardStop result part (cardstop.go) for a control.
 	resultPublish func(ctx context.Context, run *taskRun, output string, chat []byte) error
+	// resultWindow bounds a finalize's result publish, finalizePublishTimeout
+	// by default; a field so a test can have the result spend all of it
+	// without waiting the default out.
+	resultWindow time.Duration
 	// chatPart folds a completed task's answer into the chat message its
 	// result carries, resultChatPart by default; a field so a test can see
 	// when the fold returns against the publish window finalizeResult opens
@@ -524,6 +567,9 @@ type Bridge struct {
 	apiClient *http.Client
 	// routeClient records conversation routes (route.go).
 	routeClient *http.Client
+	// incidentSlots bounds the incident writes in flight
+	// (report_incident.go), made when the route binds.
+	incidentSlots chan struct{}
 	// storeDown is set once a session-kv request has been refused for a
 	// whole APIConnectRetry window while the API server answers (the store
 	// is gone, the container is not), and cleared by the next request that
@@ -531,6 +577,9 @@ type Bridge struct {
 	// retrying, so a store that has died costs one window, not one per task,
 	// unless the API server has started refusing too (a restarting container).
 	storeDown atomic.Bool
+	// kanbanNoStoreLogged logs once that the card wait has no session store
+	// to read the board from (readSessionKanbanCards).
+	kanbanNoStoreLogged sync.Once
 	// routesMu guards routes, the route each session last recorded
 	// (route.go), so a failed PUT that would have written the same route
 	// is not reported as a lost one.
@@ -582,6 +631,7 @@ func New(ctx context.Context, cfg Config) (*Bridge, error) {
 	b.holdReplaySlot = func(release func()) { time.AfterFunc(lib.EphemeralConsumerInactiveThreshold, release) }
 	b.deliver = b.handle
 	b.resultPublish = b.publishResult
+	b.resultWindow = finalizePublishTimeout
 	b.chatPart = resultChatPart
 	b.responseCap = apiResponseCap
 	b.stdoutCap = cliStdoutCap
@@ -634,7 +684,7 @@ func busRefused(err error) bool {
 // meanwhile: the agent's own API serves without the bus, and the
 // PlatformAgent's BusProvisioned condition says the bus is not there yet.
 func (b *Bridge) waitForBus(ctx context.Context) error {
-	wait := busWaitStart
+	wait := min(busWaitStart, b.cfg.BusWaitMax)
 	start := time.Now()
 	for attempt := 1; ; attempt++ {
 		err := b.connectBus(ctx)
@@ -763,6 +813,9 @@ func (b *Bridge) Run(ctx context.Context) error {
 	b.cfg.Logger.Info("hermes bridge consuming", "profile", b.cfg.Profile, "executor", b.cfg.Executor)
 	if board := b.serveBoard(); board != nil {
 		defer board.Stop()
+	}
+	if incidents := b.serveIncidents(); incidents != nil {
+		defer incidents.Stop()
 	}
 	if b.cfg.Executor == ExecutorAPI && b.activityLn != nil && b.cfg.ActivitySecret == "" {
 		// The door is open but nothing can be attributed through it: the
@@ -2120,7 +2173,7 @@ func (b *Bridge) finalizeLocked(run *taskRun, state lib.TaskState, msg string, r
 	// caller's own data part (finalizeData) takes its place. Folded before
 	// the publish window opens: the fold is CPU only, and scanning an answer
 	// at the read cap under load would otherwise spend the window the
-	// result and terminal publishes need.
+	// result publish needs.
 	var chat []byte
 	if resultOutput != nil {
 		chat = data
@@ -2130,7 +2183,7 @@ func (b *Bridge) finalizeLocked(run *taskRun, state lib.TaskState, msg string, r
 			}
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), finalizePublishTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), b.resultWindow)
 	defer cancel()
 	if resultOutput != nil {
 		// The chat message is read from the scrubbed answer (resultOutput was
@@ -2145,9 +2198,16 @@ func (b *Bridge) finalizeLocked(run *taskRun, state lib.TaskState, msg string, r
 		}
 	}
 	b.publishHandoff(ctx, run, state)
-	err := b.publishTerminal(ctx, run, state, msg)
-	run.terminalTried = true
 	cancel()
+	// The terminal on a window of its own: a result that spent the one above
+	// (an answer near the cap on a slow pod, a bus that stalled mid-result)
+	// would otherwise hand the terminal an expired context, and the task
+	// would have no terminal until a restart's sweep.
+	tctx, tcancel := context.WithTimeout(context.Background(), terminalPublishTimeout)
+	defer tcancel()
+	err := b.publishTerminal(tctx, run, state, msg)
+	run.terminalTried = true
+	tcancel()
 	// The task's answers are out: the values seen for their scrub go.
 	b.clearSeenSecrets(run)
 	return state, err
@@ -2191,9 +2251,9 @@ func cardsMark(run *taskRun, state lib.TaskState) (lib.Part, bool) {
 // the ask (Slack with KAGE_SLACK_UX on), so a Google Chat conversation, or
 // Slack with the flag off, would wake a delegating session with the
 // acknowledgement and no word that a card is still running (#3258).
-// Best-effort, like every artifact but the result, and on finalizeResult's
-// ctx, so a stalled bus can't spend time the terminal's publish budget
-// doesn't see.
+// Best-effort, like every artifact but the result, and on the result's
+// window, not the terminal's, so a stalled bus can't spend the terminal's
+// publish budget here.
 func (b *Bridge) publishHandoff(ctx context.Context, run *taskRun, state lib.TaskState) {
 	a := run.act.Load()
 	if state != lib.StateCompleted || a == nil || !a.cardsFiled.Load() || !run.routeRecorded.Load() {
@@ -2310,7 +2370,7 @@ func (b *Bridge) publishStatusParts(ctx context.Context, run *taskRun, state lib
 	if err != nil {
 		return err
 	}
-	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, origin.TaskID), env)
+	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, origin.TaskID), env, lib.WithResend())
 }
 
 // publishResult ships stdout as the result artifact, with chat, when set, on
@@ -2369,7 +2429,7 @@ func (b *Bridge) publishChunk(ctx context.Context, run *taskRun, artifactID, nam
 	if err != nil {
 		return err
 	}
-	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, run.origin.TaskID), env)
+	return b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, run.origin.TaskID), env, lib.WithResend())
 }
 
 // killGroup SIGTERMs the subprocess group and arms a SIGKILL for the grace

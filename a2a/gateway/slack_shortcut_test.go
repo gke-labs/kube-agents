@@ -242,7 +242,7 @@ func TestSlackShortcutFromAListedGuestIsATurn(t *testing.T) {
 	if len(turns) != 1 || turns[0].AuthorID != "T2:U9" || !turns[0].Shortcut {
 		t.Fatalf("turns = %+v, want one shortcut turn authored T2:U9", turns)
 	}
-	if got := a.uxLocked().pending[slackPendingKey(turns[0].Conversation, turns[0].MessageID)].author; got != "T2:U9" {
+	if got := a.uxLocked().pending[slackShortcutKey(turns[0].Conversation, turns[0].MessageID)].author; got != "T2:U9" {
 		t.Errorf("pending author = %q, want T2:U9, the id the gateway's verdict names", got)
 	}
 	if len(hooks.got()) != 0 {
@@ -265,7 +265,7 @@ func TestSlackShortcutFromAListedGuestAfterTheVerdict(t *testing.T) {
 	a, _ := newShortcutAdapter(&fakeSlackAPI{})
 	a.SetAllowedGuests([]string{"T2:U9"})
 	turns := runShortcut(a, shortcutFrom(t, "U9", "T2", "T2", "212.1"))
-	a.InboundVerified(turns[0].Conversation, turns[0].MessageID, true)
+	a.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, true)
 	a.trackQuestion(turns[0].Conversation, "106.0", OutMessage{Text: "Raise the limit?",
 		Chat: &chatmsg.Message{Schema: chatmsg.Schema, Headline: "Raise the limit?",
 			Choices: []chatmsg.Choice{{Text: "yes"}, {Text: "no"}}}})
@@ -276,7 +276,7 @@ func TestSlackShortcutFromAListedGuestAfterTheVerdict(t *testing.T) {
 	refused, hooks := newShortcutAdapter(&fakeSlackAPI{})
 	refused.SetAllowedGuests([]string{"T2:U9"})
 	turns = runShortcut(refused, shortcutFrom(t, "U9", "T2", "T2", "212.2"))
-	refused.InboundVerified(turns[0].Conversation, turns[0].MessageID, false)
+	refused.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, false)
 	if got := hooks.got(); len(got) != 1 || got[0].text != unverifiedNotice(slackBackend, "T2:U9") {
 		t.Errorf("notes = %+v, want the notice naming T2:U9", got)
 	}
@@ -310,9 +310,9 @@ func TestSlackShortcutFromAnUnlistedGuestIsDropped(t *testing.T) {
 	}
 }
 
-// A second shortcut on a message already waiting as an ask is dropped: the
-// pending entry is keyed by the message, so it would take the first's place
-// and its verdict.
+// A second shortcut on a message whose first shortcut is still waiting is
+// dropped: the pending entry is keyed by the message, so it would take the
+// first's place and its verdict.
 func TestSlackShortcutOnAMessageAlreadyWaitingIsDropped(t *testing.T) {
 	a, _ := newShortcutAdapter(&fakeSlackAPI{})
 	first := runShortcut(a, shortcutPayload(t, "C1", "oncall", "204.0", alertMessage()))
@@ -320,7 +320,7 @@ func TestSlackShortcutOnAMessageAlreadyWaitingIsDropped(t *testing.T) {
 	if len(first) != 1 || len(second) != 0 {
 		t.Fatalf("first=%d second=%d turns, want 1 and 0", len(first), len(second))
 	}
-	a.InboundVerified(first[0].Conversation, first[0].MessageID, true)
+	a.ShortcutVerified(first[0].Conversation, first[0].MessageID, first[0].ShortcutID, true)
 	if again := runShortcut(a, shortcutPayload(t, "C1", "oncall", "204.2", alertMessage())); len(again) != 1 {
 		t.Errorf("once the first is decided the message takes a shortcut again: turns = %d", len(again))
 	}
@@ -333,7 +333,7 @@ func TestSlackShortcutPendingEntrySurvivesTheTypedMessage(t *testing.T) {
 	a, hooks := newShortcutAdapter(&fakeSlackAPI{})
 	turns := runShortcut(a, shortcutPayload(t, "C1", "oncall", "204.5", alertMessage()))
 	a.notePending(InboundMessage{Conversation: turns[0].Conversation, AuthorID: "U2", MessageID: turns[0].MessageID, Text: "is payments down?"})
-	a.InboundVerified(turns[0].Conversation, turns[0].MessageID, false)
+	a.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, false)
 	if got := hooks.got(); len(got) != 1 || got[0].text != unverifiedNotice(slackBackend, "U1") {
 		t.Errorf("notes = %+v, want the clicker told privately", got)
 	}
@@ -345,7 +345,7 @@ func TestSlackShortcutClickerIsTheThreadsAsker(t *testing.T) {
 	a, _ := newShortcutAdapter(&fakeSlackAPI{})
 	turns := runShortcut(a, shortcutPayload(t, "C1", "oncall", "204.8", alertMessage()))
 	a.noteAsker(turns[0].Conversation, "U9")
-	a.InboundVerified(turns[0].Conversation, turns[0].MessageID, true)
+	a.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, true)
 	a.trackQuestion(turns[0].Conversation, "106.0", OutMessage{Text: "Raise the limit?",
 		Chat: &chatmsg.Message{Schema: chatmsg.Schema, Headline: "Raise the limit?",
 			Choices: []chatmsg.Choice{{Text: "yes"}, {Text: "no"}}}})
@@ -384,7 +384,7 @@ func TestSlackShortcutVerifiedTitlesTheThreadAfterTheMessage(t *testing.T) {
 	if len(turns) != 1 {
 		t.Fatalf("turns = %+v", turns)
 	}
-	a.InboundVerified(turns[0].Conversation, turns[0].MessageID, true)
+	a.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, true)
 	a.mu.Lock()
 	st := a.sessionLocked(turns[0].Conversation)
 	ask := ""
@@ -409,7 +409,7 @@ func TestSlackShortcutCreditPostsWhenItsTaskStarts(t *testing.T) {
 	if len(turns) != 1 {
 		t.Fatalf("turns = %+v", turns)
 	}
-	a.InboundVerified(turns[0].Conversation, turns[0].MessageID, true)
+	a.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, true)
 	if len(api.posted) != 0 {
 		t.Fatalf("posted before the task started: %+v", api.posted)
 	}
@@ -430,7 +430,7 @@ func TestSlackShortcutCreditPostsAfterTheSessionMark(t *testing.T) {
 	api := &fakeSlackAPI{}
 	a, _ := newShortcutAdapter(api)
 	turns := runShortcut(a, shortcutPayload(t, "C1", "oncall", "203.4", alertMessage()))
-	a.InboundVerified(turns[0].Conversation, turns[0].MessageID, true)
+	a.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, true)
 	marked := false
 	api.onPost = func() {
 		a.mu.Lock()
@@ -451,7 +451,7 @@ func TestSlackShortcutCreditGoesToNoOtherTurn(t *testing.T) {
 	api := &fakeSlackAPI{}
 	a, _ := newShortcutAdapter(api)
 	turns := runShortcut(a, shortcutPayload(t, "C1", "oncall", "203.5", alertMessage()))
-	a.InboundVerified(turns[0].Conversation, turns[0].MessageID, true)
+	a.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, true)
 	typed := InboundMessage{Conversation: turns[0].Conversation, AuthorID: "U3", MessageID: "300.0", Text: "and staging?"}
 	a.notePending(typed)
 	a.InboundVerified(typed.Conversation, typed.MessageID, true)
@@ -459,7 +459,7 @@ func TestSlackShortcutCreditGoesToNoOtherTurn(t *testing.T) {
 	refused := runShortcut(a, shortcutPayload(t, "C1", "oncall", "203.6", map[string]any{
 		"type": "message", "user": "U2", "ts": "107.0", "text": "is it down?",
 	}))
-	a.InboundVerified(refused[0].Conversation, refused[0].MessageID, false)
+	a.ShortcutVerified(refused[0].Conversation, refused[0].MessageID, refused[0].ShortcutID, false)
 	a.TaskStarted(refused[0].Conversation, "task-3")
 	if len(api.posted) != 0 {
 		t.Errorf("a credit line went on another turn's task: %+v", api.posted)
@@ -503,7 +503,7 @@ func TestSlackShortcutRefusedClickerIsToldPrivately(t *testing.T) {
 	if len(turns) != 1 {
 		t.Fatalf("turns = %+v", turns)
 	}
-	a.InboundVerified(turns[0].Conversation, turns[0].MessageID, false)
+	a.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, false)
 	got := hooks.got()
 	if len(got) != 1 || got[0].text != unverifiedNotice(slackBackend, "U1") || got[0].responseType != "ephemeral" {
 		t.Errorf("notes = %+v, want the refusal, privately", got)
@@ -652,5 +652,199 @@ func TestAShortcutFromAnUnverifiedSenderPostsNoNotice(t *testing.T) {
 		if strings.Contains(p, "can't verify who you are") {
 			t.Fatalf("a shortcut got the public refusal: %q", p)
 		}
+	}
+}
+
+// shortcutBy is a shortcut payload from user, a member of T1, on message in
+// #oncall.
+func shortcutBy(t *testing.T, user, actionTS string, message map[string]any) json.RawMessage {
+	t.Helper()
+	var p map[string]any
+	if err := json.Unmarshal(shortcutPayload(t, "C1", "oncall", actionTS, message), &p); err != nil {
+		t.Fatal(err)
+	}
+	p["user"] = map[string]any{"id": user, "team_id": "T1"}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// Two members use the shortcut in one thread while the first turn is parked
+// at the session cap: the parked turn is handed over again, and its second
+// verdict clears the second clicker's line, so the task started for the first
+// ask names nobody rather than the wrong person.
+func TestAParkedSlackShortcutsTaskIsNotCreditedToALaterClicker(t *testing.T) {
+	api := &fakeSlackAPI{users: map[string]*slack.User{
+		"U1": {Profile: slack.UserProfile{DisplayName: "ann"}},
+		"U2": {Profile: slack.UserProfile{DisplayName: "bo"}},
+	}}
+	a, hooks := newShortcutAdapter(api)
+	const thread = "slack:C1/100.5"
+	reply := map[string]any{"type": "message", "user": "U3", "ts": "101.0", "thread_ts": "100.5", "text": "is it down?"}
+	use := func(user, actionTS string, message map[string]any) InboundMessage {
+		t.Helper()
+		turns := runShortcut(a, shortcutBy(t, user, actionTS, message))
+		if len(turns) != 1 || turns[0].Conversation != thread || turns[0].ShortcutID != actionTS {
+			t.Fatalf("turns = %+v, want one in %s whose shortcut id is %s", turns, thread, actionTS)
+		}
+		return turns[0]
+	}
+	verdict := func(m InboundMessage, verified bool) {
+		a.ShortcutVerified(m.Conversation, m.MessageID, m.ShortcutID, verified)
+	}
+
+	// The later clicker picks another message of the thread.
+	first := use("U1", "220.1", alertMessage())
+	verdict(first, true)
+	verdict(use("U2", "220.2", reply), true)
+	verdict(first, true)
+	a.TaskStarted(thread, "task-1")
+	if len(api.posted) != 0 {
+		t.Fatalf("the first ask's task was credited to a later clicker on another message: %+v", api.posted)
+	}
+	// The later clicker picks the same message.
+	first = use("U1", "220.3", alertMessage())
+	verdict(first, true)
+	verdict(use("U2", "220.4", alertMessage()), true)
+	verdict(first, true)
+	a.TaskStarted(thread, "task-2")
+	if len(api.posted) != 0 {
+		t.Fatalf("the first ask's task was credited to a later clicker on the same message: %+v", api.posted)
+	}
+	// The later shortcut on the same message has no verdict yet when the
+	// first turn is handed over again: the line is still the first
+	// clicker's, and the later one's entry is left for its own verdict.
+	first = use("U1", "220.5", alertMessage())
+	verdict(first, true)
+	later := use("U2", "220.6", alertMessage())
+	verdict(first, true)
+	a.TaskStarted(thread, "task-3")
+	if len(api.posted) != 1 || api.posted[0].text != "ann asked me to look at this" {
+		t.Fatalf("posted = %+v, want the first clicker's own line, with a later shortcut waiting", api.posted)
+	}
+	verdict(later, false)
+	a.TaskStarted(thread, "task-4")
+	if got := hooks.got(); len(api.posted) != 1 || len(got) != 1 || got[0].text != unverifiedNotice(slackBackend, "U2") {
+		t.Fatalf("posted = %+v notes = %+v, want the refused later clicker told privately and not named", api.posted, got)
+	}
+	// One shortcut alone, parked and handed over again, keeps its line.
+	first = use("U1", "220.7", alertMessage())
+	verdict(first, true)
+	verdict(first, true)
+	a.TaskStarted(thread, "task-5")
+	if len(api.posted) != 2 || api.posted[1].text != "ann asked me to look at this" {
+		t.Fatalf("posted = %+v, want a lone parked shortcut's line", api.posted)
+	}
+	// Slack hands over no shortcut without an action_ts, and a verdict
+	// naming none keeps nobody's line.
+	if turns := runShortcut(a, shortcutBy(t, "U2", "", reply)); len(turns) != 0 {
+		t.Fatalf("a shortcut with no action_ts became a turn: %+v", turns)
+	}
+	first = use("U1", "220.8", alertMessage())
+	verdict(first, true)
+	a.ShortcutVerified(thread, first.MessageID, "", true)
+	a.TaskStarted(thread, "task-6")
+	if len(api.posted) != 2 {
+		t.Fatalf("posted = %+v, want no line kept by a verdict with no shortcut id", api.posted)
+	}
+}
+
+// The typed message a shortcut was used on shares the shortcut's conversation
+// and message id. Its verdict is its own turn's, so it neither takes the
+// shortcut's waiting entry nor is taken for the shortcut's.
+func TestATypedTurnOnThePickedSlackMessageIsNotTakenForTheShortcut(t *testing.T) {
+	picked := map[string]any{"type": "message", "user": "U2", "ts": "102.0", "text": "is payments down?"}
+	start := func(actionTS string) (*SlackAdapter, *fakeSlackAPI, *webhookRecorder, InboundMessage, InboundMessage) {
+		t.Helper()
+		api := &fakeSlackAPI{users: map[string]*slack.User{"U1": {Profile: slack.UserProfile{DisplayName: "ann"}}}}
+		a, hooks := newShortcutAdapter(api)
+		turns := runShortcut(a, shortcutPayload(t, "C1", "oncall", actionTS, picked))
+		if len(turns) != 1 {
+			t.Fatalf("turns = %+v", turns)
+		}
+		typed := InboundMessage{Conversation: turns[0].Conversation, AuthorID: "U2", MessageID: turns[0].MessageID, Text: "is payments down?"}
+		a.notePending(typed)
+		return a, api, hooks, turns[0], typed
+	}
+
+	// The typed turn's sender is refused while the shortcut waits: the
+	// shortcut's own verdict still finds its entry and names the clicker,
+	// who is told nothing.
+	a, api, hooks, click, typed := start("221.1")
+	a.InboundVerified(typed.Conversation, typed.MessageID, false)
+	a.ShortcutVerified(click.Conversation, click.MessageID, click.ShortcutID, true)
+	a.TaskStarted(click.Conversation, "task-1")
+	if len(api.posted) != 1 || api.posted[0].text != "ann asked me to look at this" || len(hooks.got()) != 0 {
+		t.Fatalf("posted = %+v notes = %+v: the typed turn's verdict took the shortcut's entry", api.posted, hooks.got())
+	}
+
+	// The typed turn's sender is served while a refused shortcut waits:
+	// nobody is named over the typed turn's task, and the clicker is told
+	// privately on the shortcut's own verdict.
+	a, api, hooks, click, typed = start("221.2")
+	a.InboundVerified(typed.Conversation, typed.MessageID, true)
+	a.TaskStarted(typed.Conversation, "task-2")
+	if len(api.posted) != 0 || len(hooks.got()) != 0 {
+		t.Fatalf("posted = %+v notes = %+v: the typed turn's verdict was taken for the shortcut's", api.posted, hooks.got())
+	}
+	a.ShortcutVerified(click.Conversation, click.MessageID, click.ShortcutID, false)
+	a.TaskStarted(click.Conversation, "task-3")
+	if got := hooks.got(); len(api.posted) != 0 || len(got) != 1 || got[0].text != unverifiedNotice(slackBackend, "U1") {
+		t.Fatalf("posted = %+v notes = %+v, want the refused clicker told privately and not named", api.posted, got)
+	}
+
+	// The typed turn is verified after the shortcut's verdict and before
+	// its task starts: the line is cleared.
+	a, api, _, click, typed = start("221.3")
+	a.ShortcutVerified(click.Conversation, click.MessageID, click.ShortcutID, true)
+	a.InboundVerified(typed.Conversation, typed.MessageID, true)
+	a.TaskStarted(click.Conversation, "task-4")
+	if len(api.posted) != 0 {
+		t.Fatalf("a line outlived the typed turn on the picked message: %+v", api.posted)
+	}
+}
+
+// A typed turn parked at the session cap is handed over again, and its
+// second verdict finds its entry already taken: it still clears the line a
+// shortcut in the thread left since, so the typed ask's task names nobody.
+func TestAParkedTypedSlackTurnsTaskIsNotCreditedToALaterClicker(t *testing.T) {
+	api := &fakeSlackAPI{}
+	a, _ := newShortcutAdapter(api)
+	typed := InboundMessage{Conversation: "slack:C1/100.5", AuthorID: "U3", MessageID: "300.0", Text: "and staging?"}
+	a.notePending(typed)
+	a.InboundVerified(typed.Conversation, typed.MessageID, true)
+	turns := runShortcut(a, shortcutPayload(t, "C1", "oncall", "222.1", alertMessage()))
+	if len(turns) != 1 || turns[0].Conversation != typed.Conversation {
+		t.Fatalf("turns = %+v, want one in %s", turns, typed.Conversation)
+	}
+	a.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, true)
+	a.InboundVerified(typed.Conversation, typed.MessageID, true)
+	a.TaskStarted(typed.Conversation, "task-1")
+	if len(api.posted) != 0 {
+		t.Fatalf("the typed ask's task was credited to a later clicker: %+v", api.posted)
+	}
+}
+
+// A shortcut on a message whose typed turn still waits for its verdict is a
+// turn of its own, and each verdict goes to its own entry: the refused typed
+// sender costs the clicker nothing, and the clicker is named.
+func TestASlackShortcutOnATypedMessageStillWaitingIsATurn(t *testing.T) {
+	api := &fakeSlackAPI{users: map[string]*slack.User{"U1": {Profile: slack.UserProfile{DisplayName: "ann"}}}}
+	a, hooks := newShortcutAdapter(api)
+	typed := InboundMessage{Conversation: "slack:C1/102.0", AuthorID: "U2", MessageID: "102.0", Text: "is payments down?"}
+	a.notePending(typed)
+	turns := runShortcut(a, shortcutPayload(t, "C1", "oncall", "223.1", map[string]any{
+		"type": "message", "user": "U2", "ts": "102.0", "text": "is payments down?",
+	}))
+	if len(turns) != 1 || turns[0].Conversation != typed.Conversation || turns[0].MessageID != typed.MessageID {
+		t.Fatalf("turns = %+v, want the shortcut's turn on the waiting typed message", turns)
+	}
+	a.InboundVerified(typed.Conversation, typed.MessageID, false)
+	a.ShortcutVerified(turns[0].Conversation, turns[0].MessageID, turns[0].ShortcutID, true)
+	a.TaskStarted(turns[0].Conversation, "task-1")
+	if len(api.posted) != 1 || api.posted[0].text != "ann asked me to look at this" || len(hooks.got()) != 0 {
+		t.Fatalf("posted = %+v notes = %+v, want the clicker named and told nothing", api.posted, hooks.got())
 	}
 }

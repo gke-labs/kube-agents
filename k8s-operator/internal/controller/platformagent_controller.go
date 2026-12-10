@@ -283,7 +283,7 @@ const (
 	// scheduled reports have no store of their own.
 	noChatPlatformMessageFormat = "Neither Google Chat nor Slack is enabled, so the agent's proactive posts -- " +
 		"alerts, drift reports, scheduled reports -- have no chat to go to. Its audit findings %s; alerts are still triaged " +
-		"on the board, and other scheduled reports are not delivered. Ask the agent for the audits in the console's chat pane, " +
+		"on the board, and other scheduled reports are not delivered. Ask the agent for the audits in the web console, if it is enabled, " +
 		"or read the volume with kubectl exec. Enable spec.integration.slack or spec.integration.googleChat " +
 		"(SLACK_* or GOOGLE_CHAT_* in install.env) to deliver them in chat."
 	noChatPlatformWithRepo = "stay in the report store on the data volume and reach the GitOps repository (ledger issues, fix pull requests)"
@@ -343,7 +343,7 @@ const (
 	// Both status writers carry it, updateStatusReady and
 	// updateStatusDegraded, because the strip happens at render and the render
 	// is above both of them: three refusals park the CR on Degraded after the
-	// Pod has already been written (A2AProvisionFailed,
+	// Pod has already been written (A2AProvisionFailed, A2ATLSSecretHeld,
 	// ShellSandboxKeysMissing), and ShellSandboxKeysMissing is where a bare
 	// `helm install` sits indefinitely -- the chart renders the sandbox's
 	// authorized-keys Secret only when a public key is supplied. That is the
@@ -363,6 +363,7 @@ const (
 	hostPathDroppedConditionType = "VolumesDropped"
 	hostPathDroppedReason        = "HostPathVolumeDropped"
 	watcherTokenDroppedReason    = "WatcherTokenVolumeDropped" // #nosec G101 -- Condition reason, not a credential
+	caBundleDroppedReason        = "A2ACABundleEntryDropped"
 	// hostPathDroppedEntryFormat renders one dropped entry as the author would
 	// find it in the spec: field, index, name, and the host path it asked for.
 	hostPathDroppedEntryFormat = "%s[%d] %q (hostPath %s)"
@@ -416,6 +417,19 @@ const (
 		"of the Pod template the operator renders, along with every volumeMount naming them: %s. That token belongs " +
 		"to the gateway's agent-api-auth container alone; any other container holding it would hold the broker's " +
 		"watcher role on every fleet cluster. Remove the entries from the spec to clear this condition."
+	// caBundleDroppedMessageFormat is the same condition's report of the
+	// entries the render strips for shadowing the bus CA bundle (#3698):
+	// a2aStripCABundleVolume and a2aStripCABundleMountPath. The webhook
+	// refuses them, so a CR reaches the strip only when admission did not
+	// run, or was admitted before the reservation existed.
+	caBundleDroppedMountEntryFormat = "%s[%d] %q (mountPath %s)"
+	storagesField                   = "spec.deployment.storages"
+	caBundleDroppedMessageFormat    = "Entries that would shadow the A2A bus CA bundle are left out of the Pod template " +
+		"the operator renders: %s. The agent Pod carries the operator's bundle as volume " + agentv1alpha1.A2ANATSCAVolumeName +
+		", mounted at " + agentv1alpha1.A2ANATSCAMountPath + " in the platform-agent container; a second volume of that " +
+		"name, or a mount at, under or above that path, is refused by the API server or replaces or hides the bundle. " +
+		"A container that mounts " + agentv1alpha1.A2ANATSCAVolumeName + " by name gets the operator's bundle. Remove " +
+		"the entries from the spec to clear this condition."
 	hostPathDroppedEntrySeparator = ", "
 	// hostPathDroppedEntryBudget bounds the joined entries, and
 	// hostPathDroppedOverflowFormat counts whatever did not fit. Volume names
@@ -555,6 +569,16 @@ type PlatformAgentReconciler struct {
 	// writers leave the field out of their unchanged checks, so the write the
 	// API server prunes does not repeat on every pass (busReplicasStatusCurrent).
 	prunedBusReplicasStatus sync.Map
+	// busWalkProgress is the bus version walk's memory per PlatformAgent UID
+	// (*a2aBusWalkProgress): the hop it is on and its passing reads.
+	busWalkProgress sync.Map
+	// busServersSeen is each PlatformAgent's bus pods (UID, start time,
+	// image, phase, restart count) at the last read of their /varz, so a
+	// steady bus is read again only when a pod changes (a2aBusPodsChanged).
+	busServersSeen sync.Map
+	// busWalkMigrationNoted records, per CR and recorded hop, that the Event
+	// saying a busReplicas change waits for the walk has gone.
+	busWalkMigrationNoted sync.Map
 	// heldBusMigrationWarned records, per CR, the run and phase of an
 	// unknown-leg run whose hold Warning this process has sent, so the
 	// Warning goes once per run and phase rather than once per pass. Kept
@@ -562,6 +586,15 @@ type PlatformAgentReconciler struct {
 	// while it is held (holdUnknownBusMigrationLeg). A restart sends it once
 	// more. Keyed by ObjectKey, value "<run>/<phase>".
 	heldBusMigrationWarned sync.Map
+	// a2aKVCompactFailureLogged holds the UIDs of failed session-state
+	// compact Jobs already logged, each against its agent's key, so a failed
+	// run is logged once rather than on every pass until its TTL
+	// (reconcileA2ASessionStateCompact).
+	a2aKVCompactFailureLogged sync.Map
+	// a2aKVCompactForeignLogged holds, per agent key, the UID of the latest
+	// Job under a compact name the agent does not control, so it is said
+	// once rather than every pass. One entry per agent, replaced each time.
+	a2aKVCompactForeignLogged sync.Map
 	// busReshapeRefused records, per CR, the bus-reshape request and the
 	// reason this process last reported for not starting it, so the Event
 	// goes once per request and kind of reason, not once per pass. Keyed by
@@ -588,12 +621,17 @@ type PlatformAgentReconciler struct {
 	// leaves ObservedVersion out of its unchanged check so the write the API
 	// server prunes does not repeat on every pass.
 	prunedObservedVersion sync.Map
+	// driftDetectorNotHonouredRecorded holds, per CR, the UID, generation and
+	// message recordDriftDetectorNotHonoured last wrote, so the Warning is
+	// written once per generation rather than every reconcile.
+	driftDetectorNotHonouredRecorded sync.Map
 
 	// prunedNewerFields records, per CR (usagePollKey) and per newer
 	// status.usage field -- the cluster gauges as one (usageNewerFieldGauges),
 	// the proposal readings as one (usageNewerFieldReadings), the two people
 	// readings as one (usageNewerFieldPeople), the nine origin readings as one
-	// (usageNewerFieldOrigins), the three inference totals as one
+	// (usageNewerFieldOrigins), the four stockout proposal readings as one
+	// (usageNewerFieldStockoutProposals), the three inference totals as one
 	// (usageNewerFieldInference), lastHumanActiveTime, and each other
 	// counter after the first schema by its name -- the last poll in which the usage counters poller wrote the field
 	// and it came back absent: a served CRD at a previous schema, which has
@@ -781,8 +819,10 @@ type PlatformAgentReconciler struct {
 	// busConfigLoadTime stands in for reading a bus server's config_load_time
 	// from its /varz (a2aBusReadVarz), in tests. Nil reads it.
 	busConfigLoadTime func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (string, error)
-	// busVarz stands in for reading a bus server's /varz (a2aBusVarz), in
-	// tests; it wins over busConfigLoadTime, which answers a fixed start.
+	// busVarz stands in for reading a bus server's /varz, in tests: for a
+	// reload (a2aBusVarz), where it wins over busConfigLoadTime, which
+	// answers a fixed start, and for the version read
+	// (a2aBusRunningVersionOf), which busConfigLoadTime doesn't serve.
 	busVarz func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error)
 	// busConfigWrittenAt stands in for reading when the live bus config
 	// Secret was written (a2aBusConfigWrittenAt), in tests: the fake client
@@ -798,6 +838,9 @@ type PlatformAgentReconciler struct {
 	// busServerViews stands in for reading each bus server's /jsz
 	// (readA2ABusServerViews) in tests.
 	busServerViews func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) ([]a2aBusServerView, error)
+	// busServerStreams stands in for reading one bus server's streams and
+	// their replica groups (readA2ABusServerStreams), for tests.
+	busServerStreams func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod string) (map[string]a2aBusStreamCluster, error)
 	// busTopicsStateConn opens the bus connection used to append missing
 	// rendered subjects to TOPICS-STATE when the provision Job reports them
 	// missing (appendTopicsStateSubjects). Nil defaults to
@@ -1058,8 +1101,9 @@ type PlatformAgentReconciler struct {
 // a value out of one; stampSecretEnvHash reads the values of the Secret keys a pod consumes as
 // environment and digests them onto the pod template, so rotating one rolls the pod
 // (platformagent_secret_hash.go). `list` and `watch` are escalation prevention only:
-// buildMinimalPlatformRole grants `get`/`list`/`watch` on `secrets` to the agent's audit
-// ClusterRole (read through `<agent>-kube-proxy`, where KUBE_PROXY_REDACT_SECRETS=true strips
+// the agent's audit ClusterRole can carry `get`/`list`/`watch` on `secrets` (when
+// spec.security.disallowSecretsRead is false, or an existing install's live role already holds
+// the rule; resolveMinimalRoleSecretsRead) (read through `<agent>-kube-proxy`, where KUBE_PROXY_REDACT_SECRETS=true strips
 // `.data`, `.stringData` and `last-applied-configuration`), and the API server refuses a grant
 // the operator does not hold. The operator itself never lists or watches a Secret: every read
 // goes by name through r.APIReader (a2aReader), never the manager's cache, because a cached Get
@@ -1079,7 +1123,10 @@ type PlatformAgentReconciler struct {
 // carries the copy for the profile namespace, and the chart renders the same rules as a Role
 // in the release namespace and in the profile namespace. A PlatformAgent in any other
 // namespace needs that Role and a RoleBinding there. The writers:
-// ensureKubeProxyTLSSecret creates and renews the kube-proxy TLS Secret on every install; the
+// ensureKubeProxyTLSSecret creates and renews the kube-proxy TLS Secret on every install;
+// ensureProfileIdentitiesSecret creates and rewrites the profile identity map's Secret on every
+// install; ensureCredentialProxyControlSecret creates the broker's control Secret under
+// `sizingProfile: auto`; the
 // mode-next A2A stack creates, repairs, patches and deletes the NATS credentials, config, TLS,
 // callout-key, inject-token, door-token and MCP-access Secrets it generates; and
 // reconcileInferenceKeys creates and repairs the inference gateway caller-key Secrets and their
@@ -1141,6 +1188,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	// The pass's profile-namespace failures, for the ProfileNamespaceReady
+	// condition the status writers set (profile_namespace_condition.go).
+	ctx = withProfileNamespaceFailures(ctx)
 	// A bus migration's Jobs and pods are not watched, so while one runs
 	// every return polls it (busMigrationRequeue), whichever branch it takes;
 	// a clean requeue and an error keep their own retry.
@@ -1190,11 +1240,16 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		}
 		r.recordIntegrationWarnings(instance)
 	}
-
+	r.recordRetiredBridgeExecutor(instance)
 	// 1. Intercept Deletion
 	if !instance.ObjectMeta.DeletionTimestamp.IsZero() {
+		r.forgetA2ABusWalk(instance)
 		return r.handleDeletion(ctx, instance)
 	}
+
+	// After the deletion intercept: a CR on its way out needs no advice on its
+	// spec, and a pass after handleDeletion forgot the record would re-insert it.
+	r.recordDriftDetectorNotHonoured(instance)
 
 	// 1a. spec.hold, for kube-proxy and the broker, before any step that can
 	// fail or park the reconcile: an operator's kill switch must not wait on an
@@ -1274,6 +1329,8 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(busCredentialsReadyCondition, r.syncBusCredentialsReady(ctx, instance, true, busCredsMapVersion))
 		exitWrite(dispatcherCeilingCondition, r.syncDispatcherCeiling(ctx, instance, dispatcherCeiling))
 		exitWrite(sessionHarnessCondition, r.syncSessionHarness(ctx, instance))
+		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
+		exitWrite(a2aConsoleCondition, r.clearRetiredA2AConsoleCondition(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
 		// Last, so it outlives every status writer of its pass
 		// (TestDispatcherJobModeOutlivesTheStatusWritersOfItsPass).
@@ -1504,13 +1561,27 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// kube-proxy keeps the gate it is running with.
 	var brokerProfiles credentialProxyProfileRead
 	brokerProfiles.config, brokerProfiles.err = r.credentialProxyProfileConfigFor(ctx, renderAgent)
+	// The identity map's Secret, before either proxy names the map's hash.
+	// A failed write is a failed read: kube-proxy keeps the gate it runs
+	// with, and the broker step returns it.
+	if brokerProfiles.err == nil {
+		if err := r.ensureProfileIdentitiesSecret(ctx, renderAgent, brokerProfiles.config); err != nil {
+			brokerProfiles.err = err
+		}
+	}
 	// kube-proxy's objects in the profile namespace reconcile with it, here,
 	// so every pass that reconciles kube-proxy keeps them in step: a pass
 	// that returns below (11e's refusal, a failed step) still carries a new
-	// CA to the copy and still removes them when the gate goes off.
-	if _, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles); err != nil {
+	// CA to the copy and still removes the pod read when the gate goes off.
+	kubeProxyProfiles, err := r.reconcileKubeProxy(ctx, renderAgent, otlpEndpoint, otlpDisabled, brokerProfiles)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// Whether this pass points AgentProfile workers' kubectl at kube-proxy:
+	// on, off, or keep what is applied, for the profile fence, the warm pools
+	// and the Job templates rendered below (kube_proxy_profiles.go). A pass
+	// that reaches the fence without this reading keeps too.
+	ctx = withProfileKubeProxyRoute(ctx, kubeProxyProfiles.route())
 	// The session-signing public key, for the broker's session role, which
 	// renders only under the session pods' cluster view. Read after
 	// kube-proxy, which never renders it, so a failed read leaves kube-proxy's
@@ -1694,9 +1765,30 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// the dispatcher's failing doesn't undo what it did to Job mode.
 	dispatcherJobMode = a2aState.dispatcherJobMode
 	dispatcherCeiling = a2aState.dispatcherCeiling
+	// A bus TLS Secret the operator deleted to replace, held by another
+	// controller's finalizers: nothing this pass can do clears it, and as a
+	// bare error it would retry with nothing in status saying why. Park it
+	// Degraded with the Secret and its finalizers named, and come back on a
+	// timer, since a foreign Secret's finalizer going raises no watched event.
+	var tlsHeld *a2aTLSSecretHeldError
+	if goerrors.As(err, &tlsHeld) {
+		if statusErr := r.updateStatusDegraded(ctx, instance, reasonA2ATLSSecretHeld, tlsHeld.Error(), workloadRendered); statusErr != nil {
+			return ctrl.Result{}, statusErr
+		}
+		return ctrl.Result{RequeueAfter: earlyRequeue(a2aTLSSecretHeldRequeue)}, nil
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// The bus version walk reads its gate again by a2aBusWalkPoll, and
+	// nothing watched changes once a step's roll has settled, so every return
+	// from here comes back by then, as for a bus migration.
+	defer func() {
+		if retErr != nil || result.Requeue {
+			return
+		}
+		result.RequeueAfter = requeueNoLaterThan(result.RequeueAfter, a2aState.busWalkRequeue)
+	}()
 	// The record travelled into the render (the projection) and travels on
 	// the state to every status writer below, the failed and parked paths
 	// included, so the file and the condition follow one read. The failed
@@ -1757,7 +1849,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// still incomplete so both the failure and the later recovery reach plugin status.
 	if pluginStatusNeedsRecheck(agentPlugins, phase == "Ready") {
 		// The TASKS wait's threshold pass may be due sooner (below).
-		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, 30*time.Second))}, nil
+		return ctrl.Result{RequeueAfter: earlyRequeue(pluginRecheckRequeue(tasksWaitRequeue, a2aState.busWalkRequeue))}, nil
 	}
 
 	// A2A provisioning still running — Jobs are not watched (see a2aReader),
@@ -1796,6 +1888,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if a2aState.busReloadRequeue > 0 {
 			requeue = min(requeue, a2aState.busReloadRequeue)
 		}
+		if a2aState.busWalkRequeue > 0 {
+			requeue = min(requeue, a2aState.busWalkRequeue)
+		}
 		// And a profile held for the bus's config (a2aDispatchableProfiles).
 		if a2aState.profileHoldRequeue > 0 {
 			requeue = min(requeue, a2aState.profileHoldRequeue)
@@ -1805,6 +1900,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// marks.
 		if a2aState.builtinSchedulesRequeue > 0 {
 			requeue = min(requeue, a2aState.builtinSchedulesRequeue)
+		}
+		// And the next session-state compact Job (the hour).
+		if a2aState.kvCompactRequeue > 0 {
+			requeue = min(requeue, a2aState.kvCompactRequeue)
 		}
 		// So can the TASKS wait's threshold pass (a2aGatewayTasksWaitMessage).
 		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, requeue))}, nil
@@ -1827,6 +1926,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if a2aState.busReloadRequeue > 0 {
 			requeue = min(requeue, a2aState.busReloadRequeue)
 		}
+		if a2aState.busWalkRequeue > 0 {
+			requeue = min(requeue, a2aState.busWalkRequeue)
+		}
 		// And a profile held for the bus's config (a2aDispatchableProfiles).
 		if a2aState.profileHoldRequeue > 0 {
 			requeue = min(requeue, a2aState.profileHoldRequeue)
@@ -1843,6 +1945,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// And a tier drain's end (#5850), which nothing watched marks.
 		if a2aState.drainEndRequeue > 0 {
 			requeue = min(requeue, a2aState.drainEndRequeue)
+		}
+		// And the next session-state compact Job (the hour).
+		if a2aState.kvCompactRequeue > 0 {
+			requeue = min(requeue, a2aState.kvCompactRequeue)
 		}
 		// And the TASKS wait's threshold pass (a2aGatewayTasksWaitMessage).
 		return ctrl.Result{RequeueAfter: earlyRequeue(minPositive(tasksWaitRequeue, requeue))}, nil
@@ -1916,6 +2022,9 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if a2aState.busReloadRequeue > 0 {
 		requeueAfter = min(requeueAfter, a2aState.busReloadRequeue)
 	}
+	if a2aState.busWalkRequeue > 0 {
+		requeueAfter = min(requeueAfter, a2aState.busWalkRequeue)
+	}
 	// A newly bound profile held until every bus server has loaded its
 	// config: a single server's reload landing moves nothing watched.
 	if a2aState.profileHoldRequeue > 0 {
@@ -1924,6 +2033,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// A tier drain ending: its teardown is the pass after its end.
 	if a2aState.drainEndRequeue > 0 {
 		requeueAfter = min(requeueAfter, a2aState.drainEndRequeue)
+	}
+	// The next session-state compact Job: nothing watched marks the hour.
+	if a2aState.kvCompactRequeue > 0 {
+		requeueAfter = min(requeueAfter, a2aState.kvCompactRequeue)
 	}
 	// An exec tier short of its count: the scheduler's verdict lands on a pod,
 	// which is not watched, so the pass that reads it has to be asked for.
@@ -2000,10 +2113,10 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 		// It is cluster-scoped, so it carries no owner reference — the garbage
 		// collector treats a cluster-scoped object owned by a namespaced one as
 		// an orphan and deletes it immediately, which is worse than leaking it.
-		// cleanupAgentRBAC's two label sweeps do not reach it either: the first
+		// cleanupAgentRBAC's label sweeps do not reach it either: the first
 		// selects agent-name/agent-namespace labels that commonLabels does not
-		// set, the second selects part-of=kube-agents which a2aLabels overrides
-		// to a2a-next, and both then require a kubeagents-prefixed name.
+		// set, and the instance-label sweeps select part-of=kube-agents, which
+		// a2aLabels overrides to a2a-next.
 		//
 		// Left behind, it is a standing grant of tokenreviews/create and
 		// subjectaccessreviews/create to a ServiceAccount name in a namespace,
@@ -2031,7 +2144,7 @@ func (r *PlatformAgentReconciler) handleDeletion(ctx context.Context, agent *age
 			r.profileNamespaceFailure(ctx, agent, "delete the credential broker's pod-read Role on deletion", err)
 		}
 		// And kube-proxy's, with its CA bundle copy.
-		if err := r.deleteKubeProxyProfileNamespace(ctx, agent); err != nil {
+		if err := r.deleteKubeProxyProfileNamespace(ctx, agent, true); err != nil {
 			r.profileNamespaceFailure(ctx, agent, "delete kube-proxy's pod-read Role or CA bundle copy on deletion", err)
 		}
 		r.kubeProxyProfileObjectsAbsent.Delete(client.ObjectKeyFromObject(agent))
@@ -4238,6 +4351,11 @@ func (r *PlatformAgentReconciler) reconcileAgentNetworkGuardrails(ctx context.Co
 	if err := r.reconcileLiteLLMNetworkPolicy(ctx, guardrailAgent, netpolProf); err != nil {
 		errs = append(errs, err)
 	}
+	// A refused pass never reaches reconcileA2A, so the retired A2A console
+	// an older release ran is removed here too (removeRetiredA2AConsole).
+	if err := r.removeRetiredA2AConsole(ctx, agent); err != nil {
+		errs = append(errs, err)
+	}
 	return goerrors.Join(errs...)
 }
 
@@ -4368,8 +4486,15 @@ func (r *PlatformAgentReconciler) reconcilePodDisruptionBudget(ctx context.Conte
 // when the live object already agrees, the switch falls through and nothing is
 // patched.
 func (r *PlatformAgentReconciler) clearForeignPDBBudgetField(ctx context.Context, desired *policyv1.PodDisruptionBudget) error {
+	return r.clearForeignPDBBudgetFieldFrom(ctx, r.Client, desired)
+}
+
+// clearForeignPDBBudgetFieldFrom is clearForeignPDBBudgetField reading the
+// live budget through reader: the profile namespace's budgets are read
+// uncached (a2aReader), as everything the operator writes there is.
+func (r *PlatformAgentReconciler) clearForeignPDBBudgetFieldFrom(ctx context.Context, reader client.Reader, desired *policyv1.PodDisruptionBudget) error {
 	var live policyv1.PodDisruptionBudget
-	if err := r.Get(ctx, client.ObjectKeyFromObject(desired), &live); err != nil {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(desired), &live); err != nil {
 		if errors.IsNotFound(err) {
 			return nil
 		}
@@ -4509,6 +4634,19 @@ func (r *PlatformAgentReconciler) reconcileNetworkPolicyWithFQDN(ctx context.Con
 	return nil
 }
 
+// agentRBACName reports whether name is one of agent's kubeagents-named RBAC
+// objects: every such name the operator has given one, current or legacy, is
+// kubeagents:<role>:<namespace>:<name> (cluster-scoped minimal, tokenreview,
+// viewer, explorer; namespaced local and leader). The sweeps select candidates
+// by something several agents can share: the instance label is namespace + "-"
+// + name, cut at 63 characters, so namespace team with agent a-x and namespace
+// team-a with agent x share one; and two agents in one namespace can bind the
+// same ServiceAccount. A namespace or a name cannot hold a colon, so the
+// suffix can tell them apart.
+func agentRBACName(name string, agent *agentv1alpha1.PlatformAgent) bool {
+	return strings.HasPrefix(name, "kubeagents:") && strings.HasSuffix(name, ":"+agent.Namespace+":"+agent.Name)
+}
+
 // cleanupAgentRBAC dynamically purges un-wanted or all RBAC resources for a PlatformAgent.
 // When deleteAll is true (called during finalization), all RBAC resources are deleted.
 // When deleteAll is false (called during reconcile), active canonical bindings (minimal, local, leader) are preserved.
@@ -4548,6 +4686,8 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		}
 	}
 
+	// The instance label is not unique to an agent (agentRBACName), so
+	// what these two sweeps select by it is deleted only under this agent's name.
 	instLabel := instanceLabel(agent.Namespace, agent.Name)
 	var legacyLabeledCRBs rbacv1.ClusterRoleBindingList
 	if err := r.List(ctx, &legacyLabeledCRBs, client.MatchingLabels{
@@ -4561,7 +4701,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		if !deleteAll && (crb.Name == minimalBindingName || crb.Name == tokenReviewName) {
 			continue
 		}
-		if (strings.HasPrefix(crb.Name, "kubeagents:") || strings.HasPrefix(crb.Name, "kubeagents-")) && crb.DeletionTimestamp.IsZero() {
+		if agentRBACName(crb.Name, agent) && crb.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, crb)); err != nil {
 				return fmt.Errorf("failed to clean up legacy ClusterRoleBinding %s: %w", crb.Name, err)
 			}
@@ -4581,25 +4721,28 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 		if !deleteAll && (cr.Name == fmt.Sprintf("kubeagents:minimal:%s:%s", agent.Namespace, agent.Name) || cr.Name == tokenReviewName) {
 			continue
 		}
-		if (strings.HasPrefix(cr.Name, "kubeagents:") || strings.HasPrefix(cr.Name, "kubeagents-")) && cr.DeletionTimestamp.IsZero() {
+		if agentRBACName(cr.Name, agent) && cr.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, cr)); err != nil {
 				return fmt.Errorf("failed to delete legacy ClusterRole %s: %w", cr.Name, err)
 			}
 		}
 	}
 
-	// 4. Dynamically clean up RoleBindings in the agent's namespace (with SA swap protection)
+	// 4. Dynamically clean up RoleBindings in the agent's namespace (with SA swap protection).
+	// The subject alone does not name one agent: two agents in a namespace can bind
+	// the same ServiceAccount (spec.security.serviceAccountName), so a binding is
+	// this agent's only under its name as well (agentRBACName).
 	var existingRoleBindings rbacv1.RoleBindingList
 	if err := r.List(ctx, &existingRoleBindings, client.InNamespace(agent.Namespace)); err != nil {
 		return fmt.Errorf("failed to list RoleBindings in namespace %s: %w", agent.Namespace, err)
 	}
 	for i := range existingRoleBindings.Items {
 		rb := &existingRoleBindings.Items[i]
-		// Preserve local and leader bindings during reconciliation.
-		// The broker's and kube-proxy's pod-read bindings are bound to saName too,
-		// and an agent named with the kubeagents prefix would give them the prefix
-		// this sweep reaps; reconcileCredentialBrokerPodReadRBAC and
-		// reconcileKubeProxy apply them every pass.
+		// Preserve local and leader bindings during reconciliation. The
+		// broker's and kube-proxy's pod-read bindings are bound to saName too;
+		// their <name>-...-pod-read names never pass agentRBACName, so sparing
+		// them by name is a second guard. reconcileCredentialBrokerPodReadRBAC
+		// and reconcileKubeProxy apply them every pass.
 		if !deleteAll && (rb.Name == localBindingName || rb.Name == leaderBindingName || rb.Name == credentialBrokerPodReadName(agent) || rb.Name == kubeProxyPodReadName(agent)) {
 			continue
 		}
@@ -4612,7 +4755,7 @@ func (r *PlatformAgentReconciler) cleanupAgentRBAC(ctx context.Context, agent *a
 				break
 			}
 		}
-		if isTargetSA && (strings.HasPrefix(rb.Name, "kubeagents:") || strings.HasPrefix(rb.Name, "kubeagents-")) && rb.DeletionTimestamp.IsZero() {
+		if isTargetSA && agentRBACName(rb.Name, agent) && rb.DeletionTimestamp.IsZero() {
 			if err := client.IgnoreNotFound(r.Delete(ctx, rb)); err != nil {
 				return fmt.Errorf("failed to clean up legacy RoleBinding %s: %w", rb.Name, err)
 			}
@@ -4670,7 +4813,10 @@ func (r *PlatformAgentReconciler) resolveMinimalRoleSecretsRead(ctx context.Cont
 	var existing rbacv1.ClusterRole
 	err := r.Get(ctx, client.ObjectKey{Name: minimalRoleName}, &existing)
 	if errors.IsNotFound(err) {
-		return true, nil
+		// A new install defaults to no `secrets` rule. An existing install whose
+		// minimal ClusterRole was deleted or renamed reads as new here and comes
+		// back without the rule; spec.security.disallowSecretsRead: false adds it.
+		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("failed to read minimal ClusterRole %s: %w", minimalRoleName, err)
@@ -5112,7 +5258,9 @@ func setBusProvisionedCondition(agent *agentv1alpha1.PlatformAgent, want bool, j
 // syncA2AConditions keeps the render-derived conditions true of this
 // pass on the paths that rendered the stack and then park Degraded
 // (A2AProvisionFailed, ShellSandboxKeysMissing), where updateStatusDegraded
-// is handed the CR and the refusal and nothing else. Without it an install
+// is handed the CR and the refusal and nothing else. Not A2ATLSSecretHeld:
+// that park returns from inside reconcileA2A, before the bus is reconciled,
+// so the conditions this keeps are left as the last full pass wrote them. Without it an install
 // upgraded from an operator that darkened its gateway, parked on a failing
 // Job re-run, would keep the legacy NoChatBackend condition with the gateway
 // running, and an install parked on missing sandbox keys for a day would never record
@@ -5145,6 +5293,8 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 		retiredConversionRefusedAbsent(agent) &&
 		busMigratingConditionCurrent(agent) && busMigrationStatusCurrent(agent, a2a) &&
 		a2aCalloutStalledConditionCurrent(agent, a2a.calloutStalled) &&
+		a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld) &&
+		a2aBusVersionConditionCurrent(agent, a2a.busVersion) &&
 		a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying) &&
 		a2aBusMetaConditionCurrent(agent, a2a.busMeta) &&
 		a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap) &&
@@ -5165,6 +5315,8 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 			retiredConversionRefusedAbsent(live) &&
 			reflect.DeepEqual(live.Status.BusMigration, agent.Status.BusMigration) && busMigratingConditionCurrent(live) &&
 			a2aCalloutStalledConditionCurrent(live, a2a.calloutStalled) &&
+			a2aBusImageHeldConditionCurrent(live, a2a.busImageHeld) &&
+			a2aBusVersionConditionCurrent(live, a2a.busVersion) &&
 			a2aProvisionRetryingConditionCurrent(live, a2a.provisionRetrying) &&
 			a2aBusMetaConditionCurrent(live, a2a.busMeta) &&
 			a2aIdentityMapAppliedConditionCurrent(live, a2a.calloutMap) &&
@@ -5187,6 +5339,8 @@ func (r *PlatformAgentReconciler) syncA2AConditions(ctx context.Context, agent *
 	meta.RemoveStatusCondition(&agent.Status.Conditions, a2aBusConversionRefusedConditionType)
 	setBusMigratingCondition(agent, now)
 	setA2ACalloutStalledCondition(agent, a2a.calloutStalled, now)
+	setA2ABusImageHeldCondition(agent, a2a.busImageHeld, now)
+	setA2ABusVersionCondition(agent, a2a.busVersion, now)
 	retryingRose := setA2AProvisionRetryingCondition(agent, a2a.provisionRetrying, now)
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
@@ -5600,6 +5754,23 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		degradedStatus = metav1.ConditionTrue
 		degradedReason = conditionReasonSlackConnectionFailed
 		degradedMsg = slackFailed.Message
+	} else if outside := busMetaOutsideCondition(agent); outside != nil {
+		// Degraded only, as the poller reasons above: the bus-stream poller
+		// owns A2ABusServersCurrent (platformagent_a2a_bus_meta_poll.go).
+		// Lost redundancy rather than lost function, since the other
+		// servers hold every stream's quorum, so it ranks below the reasons
+		// above and above the resource refusals, which leave workloads on
+		// defaults that still serve.
+		degradedStatus = metav1.ConditionTrue
+		degradedReason = conditionReasonA2ABusServerOutsideMetaGroup
+		degradedMsg = outside.Message
+	} else if a2a.busVersion.reason == a2aBusVersionReasonHopStuck {
+		// The bus version walk stopped on a hop (#8031): the bus serves on a
+		// version upstream supports, so it ranks with the meta group's lost
+		// redundancy, below it, and above the resource refusals.
+		degradedStatus = metav1.ConditionTrue
+		degradedReason = conditionReasonA2ABusVersionHopStuck
+		degradedMsg = a2a.busVersion.message
 	} else if reason, msg := specResourceDegraded(agent); reason != "" {
 		// The spec's resource, exec-tier, and admission refusals, last: the
 		// resource and exec checks leave workloads at the operator's defaults,
@@ -5642,6 +5813,9 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	// one status write, not a write per pass (#1392).
 	hostPathDroppedMsg := hostPathDroppedMessage(agent, workloadRollIncomplete)
 	hostPathDroppedUnchanged := hostPathDroppedConditionCurrent(agent, hostPathDroppedMsg)
+	// A full pass: no failure means a clean one, so the condition goes.
+	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
+	profileNamespaceUnchanged := profileNamespaceConditionCurrent(agent, profileNamespaceMsg, true)
 
 	// The replica cap, the same class: present while the spec asks for more
 	// gateway replicas than the render runs, absent otherwise, and compared on
@@ -5694,6 +5868,8 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	a2aVerifierUnchanged := a2aVerifierConditionCurrent(agent, verifierNotReady, verifierKnown)
 	a2aMCPServerUnchanged := a2aMCPIdentityConditionCurrent(agent, a2a.mcpNotRendered)
 	a2aCalloutStalledUnchanged := a2aCalloutStalledConditionCurrent(agent, a2a.calloutStalled)
+	a2aBusImageHeldUnchanged := a2aBusImageHeldConditionCurrent(agent, a2a.busImageHeld)
+	a2aBusVersionUnchanged := a2aBusVersionConditionCurrent(agent, a2a.busVersion)
 	a2aProvisionRetryingUnchanged := a2aProvisionRetryingConditionCurrent(agent, a2a.provisionRetrying)
 	a2aBusMetaUnchanged := a2aBusMetaConditionCurrent(agent, a2a.busMeta)
 	identityMapAppliedUnchanged := a2aIdentityMapAppliedConditionCurrent(agent, a2a.calloutMap)
@@ -5781,12 +5957,13 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 		noChatPlatformUnchanged &&
 		sandboxPinnedUnchanged &&
 		hostPathDroppedUnchanged &&
+		profileNamespaceUnchanged &&
 		replicasLimitedUnchanged &&
 		execReadyUnchanged &&
 		a2aGatewayUnchanged &&
 		busProvisionedUnchanged && profileSupervisorFormUnchanged &&
 		r.busReplicasStatusCurrent(agent, a2a.busReplicasPersisted) &&
-		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && builtinSchedulesUnchanged &&
+		a2aVerifierUnchanged && a2aMCPServerUnchanged && a2aCalloutStalledUnchanged && a2aBusImageHeldUnchanged && a2aBusVersionUnchanged && a2aProvisionRetryingUnchanged && a2aBusMetaUnchanged && identityMapAppliedUnchanged && scopeResolvedUnchanged && builtinSchedulesUnchanged &&
 		gatewayElectedUnchanged &&
 		dataVolumeExpansionUnchanged &&
 		existingCond != nil && existingCond.Status == condStatus && existingCond.Reason == condReason && existingCond.Message == condMsg &&
@@ -5868,6 +6045,7 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setNoChatPlatformCondition(agent, noChatPlatformMsgNow, now)
 	setShellSandboxImagePinnedCondition(agent, sandboxPinnedMsg, now)
 	setHostPathDroppedCondition(agent, hostPathDroppedMsg, now)
+	setProfileNamespaceCondition(agent, profileNamespaceMsg, true, now)
 	setReplicasLimitedCondition(agent, replicasLimitedMsg, now)
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 
@@ -5877,6 +6055,8 @@ func (r *PlatformAgentReconciler) updateStatusReady(ctx context.Context, agent *
 	setA2AVerifierCondition(agent, verifierNotReady, verifierKnown, now)
 	setA2AMCPIdentityCondition(agent, a2a.mcpNotRendered, now)
 	setA2ACalloutStalledCondition(agent, a2a.calloutStalled, now)
+	setA2ABusImageHeldCondition(agent, a2a.busImageHeld, now)
+	setA2ABusVersionCondition(agent, a2a.busVersion, now)
 	retryingRose := setA2AProvisionRetryingCondition(agent, a2a.provisionRetrying, now)
 	setA2ABusMetaCondition(agent, a2a.busMeta, now)
 	setA2AIdentityMapAppliedCondition(agent, a2a.calloutMap, now)
@@ -6032,6 +6212,7 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.prunedBusMigrationStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.singleServerBusWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedObservedVersion.Delete(client.ObjectKeyFromObject(agent))
+	r.driftDetectorNotHonouredRecorded.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedSizingTier.Delete(client.ObjectKeyFromObject(agent))
 	r.prunedSizingStatus.Delete(client.ObjectKeyFromObject(agent))
 	r.sizingUtilState.Delete(client.ObjectKeyFromObject(agent))
@@ -6039,6 +6220,13 @@ func (r *PlatformAgentReconciler) forgetUsageStatus(agent *agentv1alpha1.Platfor
 	r.steppedBackAt.Delete(client.ObjectKeyFromObject(agent))
 	r.heldBusMigrationWarned.Delete(client.ObjectKeyFromObject(agent))
 	r.busReshapeRefused.Delete(client.ObjectKeyFromObject(agent))
+	r.a2aKVCompactForeignLogged.Delete(client.ObjectKeyFromObject(agent))
+	r.a2aKVCompactFailureLogged.Range(func(uid, owner any) bool {
+		if owner == client.ObjectKeyFromObject(agent) {
+			r.a2aKVCompactFailureLogged.Delete(uid)
+		}
+		return true
+	})
 	r.prunedNewerFieldsMu.Lock()
 	delete(r.prunedNewerFields, usagePollKey(agent))
 	r.prunedNewerFieldsMu.Unlock()
@@ -6268,13 +6456,17 @@ func setHomeChannelUnsetCondition(agent *agentv1alpha1.PlatformAgent, msg string
 
 // volumesDroppedReason returns the VolumesDropped condition's Reason for the
 // entries the render strips: HostPathVolumeDropped whenever a hostPath volume
-// is among them, and WatcherTokenVolumeDropped when only watcher-token volumes
-// or mounts are dropped.
+// is among them, WatcherTokenVolumeDropped when a watcher-token volume or
+// mount is and no hostPath is, and A2ACABundleEntryDropped when only entries
+// shadowing the bus CA bundle are dropped.
 func volumesDroppedReason(agent *agentv1alpha1.PlatformAgent) string {
 	if len(hostPathVolumes(agent)) > 0 {
 		return hostPathDroppedReason
 	}
-	return watcherTokenDroppedReason
+	if len(watcherTokenDroppedEntries(agent)) > 0 {
+		return watcherTokenDroppedReason
+	}
+	return caBundleDroppedReason
 }
 
 // hostPathDroppedConditionCurrent reports whether the VolumesDropped condition
@@ -6432,7 +6624,47 @@ func hostPathDroppedMessage(agent *agentv1alpha1.PlatformAgent, oldPods oldPodsP
 	if entries := watcherTokenDroppedEntries(agent); len(entries) > 0 {
 		parts = append(parts, fmt.Sprintf(watcherAudienceDroppedMessageFormat, hostPathDroppedEntryList(entries)))
 	}
+	if entries := caBundleDroppedEntries(agent); len(entries) > 0 {
+		parts = append(parts, fmt.Sprintf(caBundleDroppedMessageFormat, hostPathDroppedEntryList(entries)))
+	}
 	return strings.Join(parts, " ")
+}
+
+// caBundleDroppedEntries names, field and index, each user entry the render
+// strips for shadowing the bus CA bundle: a volume on either volume list under
+// the bundle's name, and an extraVolumeMounts entry or a storage whose mount
+// path is at, under or above the bundle's. The same predicates as
+// a2aStripCABundleVolume and a2aStripCABundleMountPath, read back against the
+// spec.
+func caBundleDroppedEntries(agent *agentv1alpha1.PlatformAgent) []string {
+	if agent.Spec.Deployment == nil {
+		return nil
+	}
+	var entries []string
+	for _, list := range []struct {
+		field   string
+		volumes []corev1.Volume
+	}{
+		{hostPathExtraVolumesField, agent.Spec.Deployment.ExtraVolumes},
+		{hostPathSidecarVolumesField, agent.Spec.Deployment.SidecarVolumes},
+	} {
+		for i, v := range list.volumes {
+			if v.Name == a2aNATSCABundleVolumeName {
+				entries = append(entries, fmt.Sprintf(watcherAudienceDroppedEntryFormat, list.field, i, v.Name))
+			}
+		}
+	}
+	for i, m := range agent.Spec.Deployment.ExtraVolumeMounts {
+		if agentv1alpha1.A2ANATSCAMountPathOverlaps(m.MountPath) {
+			entries = append(entries, fmt.Sprintf(caBundleDroppedMountEntryFormat, extraVolumeMountsField, i, m.Name, m.MountPath))
+		}
+	}
+	for i, st := range agent.Spec.Deployment.Storages {
+		if agentv1alpha1.A2ANATSCAMountPathOverlaps(st.MountPath) {
+			entries = append(entries, fmt.Sprintf(caBundleDroppedMountEntryFormat, storagesField, i, st.Name, st.MountPath))
+		}
+	}
+	return entries
 }
 
 // watcherTokenDroppedEntries names, field and index, each user volume and bare
@@ -6966,8 +7198,8 @@ const (
 	// render, which returns with the workload untouched:
 	// EgressAllowlistRefused.
 	workloadNotRendered
-	// workloadRendered is the two refusals below the render:
-	// A2AProvisionFailed, ShellSandboxKeysMissing.
+	// workloadRendered is the three refusals below the render:
+	// A2AProvisionFailed, A2ATLSSecretHeld, ShellSandboxKeysMissing.
 	workloadRendered
 )
 
@@ -6989,8 +7221,9 @@ func degradedStatusCurrent(agent *agentv1alpha1.PlatformAgent, reason, message s
 		!credentialProxyExecReadyCurrent(agent, execReady) {
 		return false
 	}
-	// Degraded following poller-owned conditions (BusStreamsPresent and
-	// SlackConnected) on a park (#5707): read from the agent itself, so the
+	// Degraded following poller-owned conditions (BusStreamsPresent,
+	// SlackConnected and A2ABusServersCurrent) on a park (#5707): read from
+	// the agent itself, so the
 	// live re-check below judges the live object.
 	if edit, _ := parkBusStreamsDegraded(agent); edit != busStreamsDegradedKeep {
 		return false
@@ -7092,14 +7325,19 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	if rendered != brokerNotReconciled {
 		execReady = r.readCredentialProxyExecReady(ctx, agent)
 	}
-	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) {
+	// A park reached few of the profile-namespace sites, so it writes a
+	// failure it hit and never clears one.
+	profileNamespaceMsg := profileNamespaceFailuresFrom(ctx).message()
+	if degradedStatusCurrent(agent, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+		profileNamespaceConditionCurrent(agent, profileNamespaceMsg, false) {
 		return nil
 	}
 
 	// If the cached agent missed the status condition due to watch event lag,
 	// check the live object before attempting an Update that would conflict (409).
 	if r.liveAgentSatisfies(ctx, agent, func(live *agentv1alpha1.PlatformAgent) bool {
-		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady)
+		return degradedStatusCurrent(live, reason, message, rendered, hostPathDroppedMsg, replicasLimitedMsg, dataVolumeMsg, dataVolumeKnown, execReady) &&
+			profileNamespaceConditionCurrent(live, profileNamespaceMsg, false)
 	}) {
 		return nil
 	}
@@ -7124,9 +7362,11 @@ func (r *PlatformAgentReconciler) updateStatusDegraded(ctx context.Context, agen
 	}
 	setCredentialProxyExecReadyCondition(agent, execReady, now)
 	setDataVolumeExpansionCondition(agent, dataVolumeMsg, dataVolumeKnown, now)
+	setProfileNamespaceCondition(agent, profileNamespaceMsg, false, now)
 	// Degraded is updateStatusReady's to rank, and a park returns before it
-	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing
-	// and SlackConnected / SlackConnectionFailed) follow their pollers here
+	// runs; the poller-owned reasons (BusStreamsPresent / A2ABusStreamsMissing,
+	// SlackConnected / SlackConnectionFailed and A2ABusServersCurrent /
+	// A2ABusServerOutsideMetaGroup) follow their pollers here
 	// through a park (parkBusStreamsDegraded).
 	edit, busStreams := parkBusStreamsDegraded(agent)
 	applyParkBusStreamsDegraded(agent, edit, busStreams, now)
@@ -7156,6 +7396,35 @@ func (r *PlatformAgentReconciler) recordIntegrationWarnings(agent *agentv1alpha1
 	for _, warning := range resolved.Warnings() {
 		r.recordEvent(agent, corev1.EventTypeWarning, conditionReasonIntegrationWarning, warning)
 	}
+}
+
+// reasonDriftDetectorNotStarted is the Event reason for a driftDetector.enabled:
+// true the operator turned off (driftDetectorNotHonoured).
+const reasonDriftDetectorNotStarted = "DriftDetectorNotStarted"
+
+// recordDriftDetectorNotHonoured writes a Warning Event on an agent whose
+// driftDetector.enabled: true is turned off for want of the harness triple or
+// for a numeric projectId, naming the fields to fix (#1933). An Event rather
+// than a status condition: a condition would change the CRD's status contract
+// for one field, and an Event needs no grant the operator lacks.
+//
+// Once per generation and message, not every reconcile: client-go's spam
+// filter shares one Warning budget per object across every reason, so a
+// standing misconfiguration written each pass would crowd out the controller's
+// other Warnings on the same CR. A spec edit, or an operator restart, writes it
+// again.
+func (r *PlatformAgentReconciler) recordDriftDetectorNotHonoured(agent *agentv1alpha1.PlatformAgent) {
+	reason := driftDetectorNotHonoured(agent)
+	objKey := client.ObjectKeyFromObject(agent)
+	if reason == "" {
+		r.driftDetectorNotHonouredRecorded.Delete(objKey)
+		return
+	}
+	key := fmt.Sprintf("%s\x00%d\x00%s", agent.UID, agent.Generation, reason)
+	if prev, loaded := r.driftDetectorNotHonouredRecorded.Swap(objKey, key); loaded && prev == key {
+		return
+	}
+	r.recordEvent(agent, corev1.EventTypeWarning, reasonDriftDetectorNotStarted, reason)
 }
 
 // recordEvent writes an Event on obj through the manager's recorder, and
@@ -8164,4 +8433,19 @@ func (r *PlatformAgentReconciler) apiServerEgressTargets(ctx context.Context, ag
 	}
 	appendCIDRs("KUBERNETES_API_SERVER_CIDR", r.APIServerCIDROverride)
 	return apiTargets
+}
+
+// pluginRecheckRequeue is when a pass that rechecks plugin status comes back:
+// within 30 seconds, sooner for the TASKS wait's threshold pass or the bus
+// version walk's next gate read (a2aBusWalkPoll), whichever is due first.
+func pluginRecheckRequeue(tasksWait, busWalk time.Duration) time.Duration {
+	return minPositive(minPositive(tasksWait, 30*time.Second), busWalk)
+}
+
+// requeueNoLaterThan is after, brought forward to d when d is set and sooner.
+func requeueNoLaterThan(after, d time.Duration) time.Duration {
+	if d > 0 && (after == 0 || after > d) {
+		return d
+	}
+	return after
 }

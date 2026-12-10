@@ -881,10 +881,17 @@ spec:
   answers in the same volume (cacheDir). Record's are emptied as the collector
   copies them out, and the proxy counts them against REPLAY_DATA_MAX_BYTES with
   the logs and store, so the budget stays as it is. Replay's are the seeded
-  cache, which the replay lane holds to 1 GiB of disk outside the budget
-  (REPLAY_LANE_CACHE_MAX_BYTES in hack/ci-env.sh, fetch_cache.py), so the logs
-  and store get 768 MiB there, far more than the lane writes, and all three
-  stay 256 MiB under the volume. Replay serves answers, so it renders only
+  cache, which the replay lane holds outside the budget to 1 GiB of disk for
+  what it serves and 512 MiB for the stored messages a miss is diagnosed from
+  (REPLAY_LANE_CACHE_MAX_BYTES and REPLAY_LANE_MESSAGE_MAX_BYTES in
+  hack/ci-env.sh, fetch_cache.py), so the logs and store get 256 MiB there,
+  still far more than a lane writes of them, with the collector emptying each
+  file as it uploads. The fullest point is the collector's start, after the
+  lane's live arm and the seed: its first pass on the 2026-12-06 to 12-08
+  lanes uploaded about 12 MB from the two pods together, and each lane's whole
+  run wrote under 50 MB. All three stay 256 MiB under the volume. The budget
+  stops only the store and log writes, never serving, so an upload that stalls
+  costs the lane's report lines first. Replay serves answers, so it renders only
   with allowServe as well; the schema refuses either alone, and this refuses
   it again.
 */}}
@@ -894,7 +901,7 @@ spec:
 {{- fail "litellm.replayShadow: mode replay and allowServe true go together; set both or neither" }}
 {{- end }}
 {{- if eq $replayShadowMode "replay" }}
-{{- $replayShadowDataMaxBytes = 805306368 }}
+{{- $replayShadowDataMaxBytes = 268435456 }}
 {{- end }}
 {{- /*
   The proxy closes a log segment this long after its first line, and a pod

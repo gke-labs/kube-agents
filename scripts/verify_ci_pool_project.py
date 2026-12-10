@@ -39,6 +39,20 @@ from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+# What a pool project must have for the agent under test, in a module of its
+# own because the fleet reconcile's requirements backfill applies it to every
+# registered project (hack/fleet_reconcile.py) and an eval-crew approver gates
+# that module (scripts/OWNERS). The names are this script's as before.
+from pool_requirements import (  # noqa: E402,F401
+    PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+    PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+    PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE,
+    PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE,
+    PLATFORM_GSA_MEMBER_TEMPLATE,
+    PLATFORM_GSA_ROLES,
+    REQUIRED_APIS,
+    ROLE_STAGE_LIVE,
+)
 from gitops_seed_files import (  # noqa: E402
     GITOPS_INTENT_NOTE_CONTENT,
     GITOPS_INTENT_NOTE_MESSAGE,
@@ -312,8 +326,37 @@ REPAIR_FLEET_APPLY = "apply bench/tf/fleet to {project_id} from a main checkout:
 # composition's; the LiteLLM GSA has a hand repair in the runbook.
 REPAIR_PLATFORM_GSA = "docs/ci-pool-projects.md section 3: the full-install composition creates kubeagents-platform-gsa; re-create it against the project's existing full-install state (not scripts/provision_ci_pool_project.sh on a registered project: section 8)"
 REPAIR_LITELLM_GSA = "the hand repair in docs/ci-pool-projects.md section 3 (gcloud iam service-accounts create kubeagents-litellm-gsa, roles/aiplatform.user, and its Workload Identity binding)"
+# The calendar-mode advice role on a project provisioned before the composition
+# created it: the role, then the binding, as docs/ci-pool-projects.md section 3
+# spells out. Two commands rather than _project_binding's one because the role
+# has to exist before it can be bound, and idempotent like the rest of the
+# repairs: the finding reads the project policy alone, so it fires the same
+# for a role that exists unbound, and a bare `roles create` would then exit
+# non-zero on the existing id. The describe guard skips the create in that
+# case and the binding runs either way.
+# The leading undelete converges the third state, a role soft-deleted and
+# unbound (what turning the switch off on a Terraform-provisioned project
+# leaves for seven days): describe exits 0 on a soft-deleted role, so the
+# guard alone would skip the create and bind a dead role. On a live or absent
+# role the undelete is an error the `;` swallows. The update before the
+# binding sets what the role grants and its stage whatever state it was in: the
+# finding reads only the policy, so an unbound role is never described, and an
+# undeleted or existing role keeps whatever its last update gave it. On a role
+# the create just made it changes nothing.
+REPAIR_CALENDAR_MODE_ROLE = (
+    "gcloud iam roles undelete {role_id} --project={project_id} >/dev/null 2>&1; "
+    "gcloud iam roles describe {role_id} --project={project_id} >/dev/null 2>&1 "
+    "|| gcloud iam roles create {role_id} --project={project_id} "
+    '--title="{title}" --permissions={permission} --stage=GA; '
+    "gcloud iam roles update {role_id} --project={project_id} --stage=GA --permissions={permission} >/dev/null; "
+    'gcloud projects add-iam-policy-binding {project_id} --member="{member}" --role={role} '
+    "# docs/ci-pool-projects.md section 3"
+)
 REPAIR_MINTER = "docs/ci-pool-projects.md section 5.2 (the ci-pool-minter composition owns the key)"
 REPAIR_MINTER_ROTATION = "import the version the chart pins, or bump githubMinter.kms.keyVersion in charts/kube-agents/values.yaml to an ENABLED one (docs/site/src/content/docs/deploy/token-minter.md)"
+# The same repair when the version is the project's row's (no --app-id): the
+# deploy sets the row's version over the chart's, so the chart is not the fix.
+REPAIR_MINTER_ROW_ROTATION = "import the App's private key as the version the project's row names, or change the row's key version in hack/eval/minter-apps.txt to an ENABLED one that holds that App's key (docs/ci-pool-projects.md 5.2)"
 # The one version state `kms keys versions enable` takes; a scheduled or done
 # destruction and a failed or pending import need the rotation repair.
 KMS_VERSION_DISABLED = "DISABLED"
@@ -405,43 +448,6 @@ _RUN_DEADLINE: Optional[float] = None
 # timeout the call sites already read as "unverified", not enough to overrun.
 NET_TIMEOUT_FLOOR_SECONDS = 1.0
 
-REQUIRED_APIS = {
-    # bench/tf/fleet declares google_compute_disk (the planted orphan-pd-* the
-    # cost audit looks for), so the fleet stack depends on Compute directly and
-    # not only transitively through GKE.
-    "compute.googleapis.com",
-    "container.googleapis.com",
-    # The private zone eval.internal that resolves the self-managed forges'
-    # hosts for the host cluster (section 5.8).
-    "dns.googleapis.com",
-    "cloudbuild.googleapis.com",
-    "artifactregistry.googleapis.com",
-    "aiplatform.googleapis.com",
-    "logging.googleapis.com",
-    "monitoring.googleapis.com",
-    # The observability nightly case reads the install's traces through the
-    # broker's relay; the composition enables this for the same reason.
-    "cloudtrace.googleapis.com",
-    # The readiness report's rollout-sequence precheck lists the fleet host
-    # project's RolloutSequences through the GKE Hub API; the composition
-    # enables it for the same reason.
-    "gkehub.googleapis.com",
-    # The cost and upgrade-readiness audits corroborate findings with Cloud
-    # Recommender recommendations and GKE DiagnosisInsights; the composition
-    # enables it for the same reason.
-    "recommender.googleapis.com",
-    # The seeded fleet's Config Sync on seeded-a (bench/tf/fleet/config-sync.tf),
-    # a fleet feature that needs the Config Management API.
-    "anthosconfigmanagement.googleapis.com",
-    "iam.googleapis.com",
-    "cloudkms.googleapis.com",
-    # The eval nightlies' Gemini Developer API key (check_gemini_api_key): the
-    # key, the secret that holds its string, and the API the key calls.
-    "apikeys.googleapis.com",
-    "secretmanager.googleapis.com",
-    "generativelanguage.googleapis.com",
-}
-
 HOST_CLUSTER = "platform-agent-host"
 # seeded-d is deliberately absent. Pool projects applied before bench/tf/fleet
 # grew slot d do not have it, so listing it would make the hourly pool-state
@@ -481,6 +487,37 @@ FINDING_HOST_OTEL_SCOPE = "gke/host-otel-scope"
 # A missing Compute plant sweeper grant fails the hourly sweep, not a leased
 # run: the sweeper holds nothing an eval run uses.
 FINDING_COMPUTE_SWEEPER_MISSING = "iam/compute-sweeper/missing"
+# The platform GSA's calendar-mode advice role missing (the constants it is
+# built from are beside PLATFORM_GSA_ROLES in scripts/pool_requirements.py). One id for every project,
+# unlike the other platform-gsa/missing ids, which carry the role name: this
+# role's full name embeds the project id, and the pool-state scan groups
+# findings by id to tell "the pool drifted" from "one project is odd".
+FINDING_PLATFORM_CALENDAR_MODE_ROLE = "iam/platform-gsa/missing/calendar-mode-advice-role"
+# The same role held but carrying other permissions than the one it exists
+# for. A predefined role's contents are fixed; a project custom role's are
+# whatever iam.roles.update last made them, and on a registered pool project
+# the role is outside Terraform state, so this read is the only thing that
+# would notice. Not lease-silent: a widened role is the agent under test
+# grading with authority the closed set exists to exclude, like an extra
+# predefined role.
+FINDING_PLATFORM_CALENDAR_MODE_ROLE_PERMISSIONS = "iam/platform-gsa/calendar-mode-advice-role/permissions"
+REPAIR_CALENDAR_MODE_ROLE_PERMISSIONS = (
+    "gcloud iam roles update {role_id} --project={project_id} --permissions={permission} "
+    "# docs/ci-pool-projects.md section 3"
+)
+# A disabled role is bound and grants nothing, like a soft-deleted one. Both
+# repairs re-activate the role with the one permission in the same paste, so
+# a role that was also widened comes back narrow rather than live as it was.
+ROLE_STAGE_DISABLED = "DISABLED"
+REPAIR_CALENDAR_MODE_ROLE_UNDELETE = (
+    "gcloud iam roles undelete {role_id} --project={project_id}; "
+    "gcloud iam roles update {role_id} --project={project_id} --stage=" + ROLE_STAGE_LIVE + " --permissions={permission} "
+    "# docs/ci-pool-projects.md section 3"
+)
+REPAIR_CALENDAR_MODE_ROLE_ENABLE = (
+    "gcloud iam roles update {role_id} --project={project_id} --stage=" + ROLE_STAGE_LIVE + " --permissions={permission} "
+    "# docs/ci-pool-projects.md section 3"
+)
 # Findings a leased run passes with. Every other finding reds the run that
 # leases the project -- a missing grant, API, key or cluster is a 403 or a
 # missing resource in the agent's transcript -- and the health bot's pool-drift
@@ -497,7 +534,19 @@ FINDING_COMPUTE_SWEEPER_MISSING = "iam/compute-sweeper/missing"
 # red of that case on a project with only this finding is the case's record
 # and not a reason to reclassify.
 # A missing Compute plant sweeper grant is here too: it fails only the sweep.
-LEASE_SILENT_FINDINGS = frozenset({FINDING_HOST_OTEL_SCOPE, FINDING_COMPUTE_SWEEPER_MISSING})
+# So is a project without the calendar-mode advice role, which serves the
+# presubmit in full: no case on the blocking roster runs `gcloud beta compute
+# advice calendar-mode`, and the one case that does
+# (obtainability-window-planning-probe) is nightly-only, so the finding is the
+# nightly's to read and not a pull request's. test_verify_ci_pool_project.py
+# trips on a seated case that names the probe by any of its spellings; a case
+# that reaches it through the skill's own trigger without naming it is for
+# whoever seats it to weigh, and moves this finding out of the set.
+LEASE_SILENT_FINDINGS = frozenset({
+    FINDING_HOST_OTEL_SCOPE,
+    FINDING_COMPUTE_SWEEPER_MISSING,
+    FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+})
 
 # ─── The self-managed forges' once-per-project pieces (docs 5.8) ─────────────
 # hack/ci-forge.sh creates a forge VM per run and reads these; it never writes
@@ -565,6 +614,15 @@ LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | FORGE_FINDINGS | {FINDING_DNS_AP
 FINDING_CONFIG_MANAGEMENT_API = "apis/anthosconfigmanagement.googleapis.com"
 FINDING_FLEET_RECONCILER_GKEHUB = "iam/fleet-reconciler/missing/roles/gkehub.editor"
 LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_CONFIG_MANAGEMENT_API, FINDING_FLEET_RECONCILER_GKEHUB}
+# The two roles the reconciler holds for its requirements backfill and not for
+# the stack (hack/fleet_reconcile.py `backfill_requirements`): creating the
+# platform GSA's calendar-mode advice role and enabling a required API. Like
+# the gkehub grant, only the reconcile uses them, so a leased run passes
+# without them; unlike it, the fleet's re-apply does too, and only the
+# backfill warns.
+FLEET_RECONCILER_BACKFILL_ROLES = frozenset({"roles/iam.roleAdmin", "roles/serviceusage.serviceUsageAdmin"})
+FINDING_FLEET_RECONCILER_MISSING_TEMPLATE = "iam/fleet-reconciler/missing/{role}"
+LEASE_SILENT_FINDINGS = LEASE_SILENT_FINDINGS | {FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role) for role in FLEET_RECONCILER_BACKFILL_ROLES}
 
 # ─── The eval nightlies' Gemini Developer API key ────────────────────────────
 # scripts/provision_ci_pool_gemini_key.sh mints the key and keeps its string as
@@ -763,6 +821,39 @@ def _parse_ledger_readers(path: Path) -> Tuple[LedgerReader, ...]:
 
 
 LEDGER_READERS = _parse_ledger_readers(_LEDGER_READER_APPS_FILE)
+# The token-minter Apps, the write half: hack/eval/minter-apps.txt lists them
+# one per row (App id, installation id, the version of the project's KMS key
+# that holds the App's private key), MINTER_APP_SHARD_SIZE projects per row in
+# number order (minter_app_for), the rule hack/ci-deploy.sh deploys the leased
+# project's minter by (minter_app_for_project) and
+# hack/ci_sweep_agent_pulls.py signs by. A test holds this parse, that rule
+# and the size to theirs. The first row is DEFAULT_GITHUB_APP_ID.
+_MINTER_APPS_FILE = _ROOT / "hack" / "eval" / "minter-apps.txt"
+MinterApp = NamedTuple("MinterApp", [("app_id", int), ("installation_id", int), ("key_version", str)])
+MINTER_APP_ROW_FIELDS = 3
+MINTER_APP_ROW_SHAPE = "<App id> <installation id> <KMS key version>"
+MINTER_APP_SHARD_SIZE = 10
+MINTER_APPS_SOURCE = "hack/ci-deploy.sh (the project's row of hack/eval/minter-apps.txt)"
+CHART_PIN_SOURCE = "The chart"
+
+
+def _parse_minter_apps(path: Path) -> Tuple[MinterApp, ...]:
+    """The table's rows, with the line that breaks the shape named, as
+    _parse_ledger_readers does; an empty table is a broken one."""
+    rows = []
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        fields = raw.split("#", 1)[0].split()
+        if not fields:
+            continue
+        if len(fields) != MINTER_APP_ROW_FIELDS or not all(field.isdigit() for field in fields):
+            raise ValueError(f"{path}:{number}: expected `{MINTER_APP_ROW_SHAPE}`, got {raw!r}")
+        rows.append(MinterApp(int(fields[0]), int(fields[1]), fields[2]))
+    if not rows:
+        raise ValueError(f"{path}: names no token-minter App")
+    return tuple(rows)
+
+
+MINTER_APPS = _parse_minter_apps(_MINTER_APPS_FILE)
 # The project's number as the shard rule reads it: the N of kube-agents-evals-N,
 # BARE_POOL_PROJECT_NUMBER for the bare kube-agents-evals, the pool's first.
 POOL_PROJECT_NUMBER_RE = re.compile(r"-(\d+)$")
@@ -1161,9 +1252,16 @@ FLEET_RECONCILER_ROLES = {
     # gkehub.editor: the stack registers seeded-a to the fleet and turns on Config
     # Sync for it (config-sync.tf): gkehub.memberships.* and gkehub.features.*.
     "roles/gkehub.editor",
+    # iam.roleAdmin and serviceusage.serviceUsageAdmin
+    # (FLEET_RECONCILER_BACKFILL_ROLES): not the stack's. The reconcile's
+    # requirements backfill creates the platform GSA's calendar-mode advice
+    # role and enables a REQUIRED_APIS entry a registered project lacks;
+    # projectIamAdmin binds, and does neither.
+    "roles/iam.roleAdmin",
     "roles/iam.serviceAccountAdmin",
     "roles/iam.serviceAccountUser",
     "roles/resourcemanager.projectIamAdmin",
+    "roles/serviceusage.serviceUsageAdmin",
     "roles/serviceusage.serviceUsageConsumer",
 }
 # On gs://<project>-tf-state, where the fleet's state lives beside the host
@@ -1174,19 +1272,6 @@ FLEET_RECONCILER_ROLES = {
 FLEET_RECONCILER_BUCKET_LIST_ROLE = "roles/storage.legacyBucketReader"
 FLEET_RECONCILER_BUCKET_ROLE = "roles/storage.objectAdmin"
 FLEET_RECONCILER_STATE_PREFIX = "seeded-fleet/"
-
-# The agent's own identity, checked in both directions -- a missing role fails
-# and so does an extra one, unlike the Prow runner above. That account is
-# infrastructure and a superset is harmless; this one is the subject under test,
-# where an extra role means a case passed on the grant rather than on the agent.
-# Boskos leases at random, so one over-privileged project flakes whichever pull
-# request happens to draw it.
-#
-# This duplicates `local.read_only_roles` in terraform/examples/full-install,
-# which is what the install passes to the IAM module. A test asserts the two are
-# equal, and that the module's own default matches, so narrowing either fails in
-# CI here rather than failing correctly-provisioned projects weeks later.
-PLATFORM_GSA_MEMBER_TEMPLATE = "serviceAccount:kubeagents-platform-gsa@{project_id}.iam.gserviceaccount.com"
 
 # The LiteLLM gateway's identity holds exactly this set and nothing else --
 # it is a network-exposed proxy forwarding attacker-influenceable prompt
@@ -1201,21 +1286,6 @@ LITELLM_GSA_ROLES = {"roles/aiplatform.user"}
 # Neither belongs on a pool project at all. Called out separately because the
 # two checks above scan for one literal member each and would not see these.
 _PUBLIC_MEMBERS = {"allUsers", "allAuthenticatedUsers"}
-
-PLATFORM_GSA_ROLES = {
-    "roles/container.clusterViewer",
-    "roles/container.viewer",
-    "roles/compute.viewer",
-    "roles/monitoring.viewer",
-    "roles/logging.viewer",
-    "roles/gkehub.viewer",
-    "roles/recommender.viewer",
-    "roles/cloudtrace.user",
-    "roles/iam.serviceAccountUser",
-    "roles/iam.securityReviewer",
-    "roles/mcp.toolUser",
-    "roles/serviceusage.serviceUsageConsumer",
-}
 
 
 class Finding:
@@ -1945,6 +2015,10 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
     # organization with no folder between), and a binding whose member is a group
     # holding the GSA. Both make the extra-role check below a floor rather than
     # the closed set it reads as.
+    # Named before the read so the role's own read below can ask whether the
+    # policy held it when the policy read itself failed.
+    calendar_mode_role = PLATFORM_GSA_CALENDAR_MODE_ROLE_TEMPLATE.format(project_id=project_id)
+    platform_held = set()
     rc, out, err = run_cmd(["gcloud", "projects", "get-iam-policy", project_id, "--format=json"])
     if rc != 0:
         if not _record_unreadable(
@@ -2024,14 +2098,18 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                 details.append(
                     f"The seeded-fleet reconciler ({FLEET_RECONCILER_MEMBER.split(':', 1)[1]}) is missing "
                     f"{len(reconciler_missing)} role(s) on {project_id}: {', '.join(sorted(reconciler_missing))}. "
-                    "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
-                    f"the grant loop is in docs/ci-pool-projects.md section 3, with {FLEET_RECONCILER_BUCKET_LIST_ROLE} "
+                    + (
+                        "Its requirements backfill cannot enable a required API or create the calendar-mode advice role here; "
+                        if reconciler_missing <= FLEET_RECONCILER_BACKFILL_ROLES
+                        else "Its scheduled re-apply of bench/tf/fleet fails here, so the fixtures drift unrepaired; "
+                    )
+                    + f"the grant loop is in docs/ci-pool-projects.md section 3, with {FLEET_RECONCILER_BUCKET_LIST_ROLE} "
                     f"on the state bucket and {FLEET_RECONCILER_BUCKET_ROLE} under its {FLEET_RECONCILER_STATE_PREFIX} "
                     "prefix, which this check does not read"
                 )
                 for role in sorted(reconciler_missing):
                     findings.append(Finding(
-                        f"iam/fleet-reconciler/missing/{role}",
+                        FINDING_FLEET_RECONCILER_MISSING_TEMPLATE.format(role=role),
                         f"The seeded-fleet reconciler is missing {role} on {project_id}",
                         _project_binding(project_id, FLEET_RECONCILER_MEMBER, role),
                     ))
@@ -2052,21 +2130,47 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
                     _compute_sweep_repair(project_id),
                 )
 
-            platform_missing = PLATFORM_GSA_ROLES - platform_held
-            platform_extra = platform_held - PLATFORM_GSA_ROLES
+            platform_expected = PLATFORM_GSA_ROLES | {calendar_mode_role}
+            platform_missing = platform_expected - platform_held
+            platform_extra = platform_held - platform_expected
             if platform_missing and not platform_absent:
                 passed = False
-                details.append(
-                    f"The platform agent GSA is missing {len(platform_missing)} role(s) on "
-                    f"{project_id}: {', '.join(sorted(platform_missing))}. The agent under test "
-                    "authenticates as this account, so eval cases on this project fail on a "
-                    "credential the agent lacks rather than on the agent's reasoning"
-                )
+                predefined_missing = platform_missing - {calendar_mode_role}
+                if predefined_missing:
+                    details.append(
+                        f"The platform agent GSA is missing {len(predefined_missing)} role(s) on "
+                        f"{project_id}: {', '.join(sorted(predefined_missing))}. The agent under test "
+                        "authenticates as this account, so eval cases on this project fail on a "
+                        "credential the agent lacks rather than on the agent's reasoning"
+                    )
+                if calendar_mode_role in platform_missing:
+                    # Its own sentence: the role reds one nightly case and no
+                    # presubmit lease (LEASE_SILENT_FINDINGS), so the sentence
+                    # above, written for roles whose absence reds every lease,
+                    # would misattribute it.
+                    details.append(
+                        f"The platform agent GSA is missing {calendar_mode_role} on {project_id}. "
+                        "No presubmit case needs it; the nightly's obtainability-window-planning-probe "
+                        "fails on this project for want of it rather than on the agent's reasoning"
+                    )
                 for role in sorted(platform_missing):
+                    if role == calendar_mode_role:
+                        finding_id = FINDING_PLATFORM_CALENDAR_MODE_ROLE
+                        repair = REPAIR_CALENDAR_MODE_ROLE.format(
+                            title=PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE,
+                            role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+                            project_id=project_id,
+                            permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+                            member=platform_member,
+                            role=role,
+                        )
+                    else:
+                        finding_id = f"iam/platform-gsa/missing/{role}"
+                        repair = _project_binding(project_id, platform_member, role)
                     findings.append(Finding(
-                        f"iam/platform-gsa/missing/{role}",
+                        finding_id,
                         f"The platform agent GSA is missing {role} on {project_id}",
-                        _project_binding(project_id, platform_member, role),
+                        repair,
                     ))
             if platform_extra:
                 passed = False
@@ -2206,12 +2310,114 @@ def check_iam_and_service_accounts(project_id: str, project_number: str) -> Chec
             passed = False
             details.append(f"Failed parsing policy for {fleet_reader_email}: {exc}")
 
+    # The calendar-mode advice role is admitted to the closed set by name, and
+    # a custom role's name says nothing about its contents: read them. Only
+    # when the policy holds it -- absent, the missing finding above already
+    # carries the repair, and a role that does not exist has no permissions to
+    # read.
+    # True while there is nothing to read: the policy was read and did not
+    # hold the role, so the missing finding above is the whole answer. An
+    # unread policy leaves this unchecked too, since nothing is known.
+    calendar_mode_role_checked = roles_checked and calendar_mode_role not in platform_held
+    if roles_checked and calendar_mode_role in platform_held:
+        rc, out, err = run_cmd([
+            "gcloud", "iam", "roles", "describe", PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+            f"--project={project_id}", "--format=json",
+        ])
+        if rc != 0:
+            # A refused or transient read is a warning naming what went
+            # unchecked, like every other read here; any other exit (a
+            # NOT_FOUND on a role the policy still binds) is the role absent,
+            # which is the missing finding with its create-then-bind repair.
+            if not _record_unreadable(
+                err,
+                f"The platform agent GSA is bound to {calendar_mode_role} on {project_id}, but the role could not be read "
+                f"({err.strip()}), so the binding grants nothing",
+                f"Could not read {calendar_mode_role} on {project_id}, so its permissions were not checked",
+                details,
+                warnings,
+            ):
+                passed = False
+                findings.append(Finding(
+                    FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+                    f"{calendar_mode_role} on {project_id} is bound but cannot be read",
+                    REPAIR_CALENDAR_MODE_ROLE.format(
+                        title=PLATFORM_GSA_CALENDAR_MODE_ROLE_TITLE,
+                        role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+                        project_id=project_id,
+                        permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+                        member=platform_member,
+                        role=calendar_mode_role,
+                    ),
+                ))
+        else:
+            try:
+                role_doc = _load_json(out)
+                calendar_mode_role_checked = True
+                granted = set(role_doc.get("includedPermissions") or [])
+                expected_permissions = {PLATFORM_GSA_CALENDAR_MODE_PERMISSION}
+                # The state (deleted, disabled) and the contents are read
+                # independently: a dead role that is also widened is both
+                # findings, so the paste that revives it does not revive the
+                # extra permissions with it.
+                if role_doc.get("deleted"):
+                    passed = False
+                    details.append(
+                        f"{calendar_mode_role} on {project_id} is soft-deleted, so the binding grants nothing. "
+                        "The nightly's obtainability-window-planning-probe fails on this project for want of it"
+                    )
+                    findings.append(Finding(
+                        FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+                        f"{calendar_mode_role} on {project_id} is soft-deleted",
+                        REPAIR_CALENDAR_MODE_ROLE_UNDELETE.format(
+                            role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+                            project_id=project_id,
+                            permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+                        ),
+                    ))
+                elif role_doc.get("stage") == ROLE_STAGE_DISABLED:
+                    passed = False
+                    details.append(
+                        f"{calendar_mode_role} on {project_id} is disabled (stage {ROLE_STAGE_DISABLED}), so the binding grants nothing. "
+                        "The nightly's obtainability-window-planning-probe fails on this project for want of it"
+                    )
+                    findings.append(Finding(
+                        FINDING_PLATFORM_CALENDAR_MODE_ROLE,
+                        f"{calendar_mode_role} on {project_id} is disabled",
+                        REPAIR_CALENDAR_MODE_ROLE_ENABLE.format(
+                            role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+                            project_id=project_id,
+                            permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+                        ),
+                    ))
+                if granted != expected_permissions:
+                    passed = False
+                    details.append(
+                        f"{calendar_mode_role} on {project_id} carries {', '.join(sorted(granted)) or 'no permissions'} "
+                        f"instead of {PLATFORM_GSA_CALENDAR_MODE_PERMISSION} alone. The agent under test holds "
+                        "whatever the role carries, and the set is closed for the same reason the predefined roles are"
+                    )
+                    findings.append(Finding(
+                        FINDING_PLATFORM_CALENDAR_MODE_ROLE_PERMISSIONS,
+                        f"{calendar_mode_role} on {project_id} carries {', '.join(sorted(granted)) or 'no permissions'}",
+                        REPAIR_CALENDAR_MODE_ROLE_PERMISSIONS.format(
+                            role_id=PLATFORM_GSA_CALENDAR_MODE_ROLE_ID,
+                            project_id=project_id,
+                            permission=PLATFORM_GSA_CALENDAR_MODE_PERMISSION,
+                        ),
+                    ))
+            except Exception as exc:  # like the sibling reads: a parse failure is a failed check, not a traceback before the report
+                passed = False
+                calendar_mode_role_checked = False
+                details.append(f"Failed parsing {calendar_mode_role} on {project_id}: {exc}")
+
     # The summary must not assert an item a warning above retracts.
     partial = _partial_summary(
         [
             ("the Workload Identity binding", wi_checked),
             ("the LiteLLM gateway's Workload Identity binding", litellm_checked),
             ("the runners' and platform GSA project roles", roles_checked),
+            ("the calendar-mode advice role's permissions", calendar_mode_role_checked),
             ("the fleet reader's token-creator binding", fleet_reader_checked),
         ]
     )
@@ -3073,6 +3279,24 @@ def ledger_reader_for(project_id: str) -> Tuple[int, Optional[LedgerReader]]:
     shard yet: the project cannot be graded until that App is registered."""
     shard = (pool_project_number(project_id) - 1) // LEDGER_READER_SHARD_SIZE
     return shard, LEDGER_READERS[shard] if shard < len(LEDGER_READERS) else None
+
+
+def minter_app_for(project_id: str) -> MinterApp:
+    """The minter App a lease of this project deploys: MINTER_APP_SHARD_SIZE
+    projects per row in number order, as hack/ci-deploy.sh's
+    minter_app_for_project resolves it. One row serves the whole pool; with
+    more, a project past the last row gets the first row's, with the warning
+    the deploy prints."""
+    shard = (pool_project_number(project_id) - 1) // MINTER_APP_SHARD_SIZE
+    if shard < len(MINTER_APPS):
+        return MINTER_APPS[shard]
+    if len(MINTER_APPS) > 1:
+        print(
+            f"WARNING: {project_id} is on minter App {shard + 1} and {_MINTER_APPS_FILE.name} has "
+            f"{len(MINTER_APPS)} row(s); probing minter App 1, which a lease deploys meanwhile.",
+            file=sys.stderr,
+        )
+    return MINTER_APPS[0]
 
 
 def _load_audit_report():
@@ -4103,7 +4327,7 @@ def check_github_repo_and_app(
             details.append(f"Failed parsing gh repo view: {exc}")
 
     rc, out, err = run_cmd([
-        "gh", "api", "/orgs/gke-agentic/installations",
+        "gh", "api", "--paginate", "/orgs/gke-agentic/installations",
         "--jq", f".installations[] | select(.app_id=={app_id}) | {{id, repository_selection}}",
     ])
     # An org with no installations answers 200 with an empty list, so rc == 0
@@ -4963,14 +5187,20 @@ def _chart_pinned_key_version() -> Tuple[Optional[str], str]:
 
 
 def check_token_minter(
-    project_id: str, app_id: int = DEFAULT_GITHUB_APP_ID, location: str = "us-central1", probe_app: bool = True
+    project_id: str,
+    app_id: int = DEFAULT_GITHUB_APP_ID,
+    location: str = "us-central1",
+    probe_app: bool = True,
+    key_version: Optional[str] = None,
 ) -> CheckResult:
     """Verify the token minter KMS key holds the right App's imported material and the GSA exists.
 
     `probe_app=False` is the KMS half alone (CHECK_TOKEN_MINTER_KMS): every
     gcloud read stays, the JWT signed as the App and the call to api.github.com
     are skipped, so a caller with read-only IAM and no network to GitHub gets
-    a verdict on everything it can see.
+    a verdict on everything it can see. `key_version` is the version a lease
+    deploys when the caller knows it (the project's row of MINTER_APPS); None
+    reads the chart's pin.
     """
     details = []
     warnings: List[str] = []
@@ -4988,15 +5218,22 @@ def check_token_minter(
     sweeper_missing = False
     gsa_checked = False
 
-    # Which version matters is the chart's business, not KMS's. The pool
+    # Which version matters is the deploy's business, not KMS's. The pool
     # deploys through helm: charts/kube-agents/templates/github-minter.yaml
     # renders cryptoKeyVersions/{{ $m.kms.keyVersion }}, values.yaml pins it,
-    # and hack/ci-deploy.sh's GITHUB_MINTER_ARGS never overrides it -- so the
-    # minter every lease runs signs with that one version and no other. (The
+    # and hack/ci-deploy.sh's GITHUB_MINTER_ARGS sets it to the version in the
+    # leased project's row of hack/eval/minter-apps.txt (key_version here) --
+    # so the minter every lease runs signs with that one version and no other.
+    # A caller that names an App of its own gets the chart's pin. (The
     # k8s-operator path differs: provision_10_deploy_github_minter.sh resolves
     # the active version at deploy time, which is where "Minty picks it up"
     # after a rotation is true. It is not true here.)
-    pinned_version, pin_detail = _chart_pinned_key_version()
+    pin_source, rotation_repair = CHART_PIN_SOURCE, REPAIR_MINTER_ROTATION
+    if key_version is not None:
+        pinned_version, pin_detail, pin_source = key_version, "", MINTER_APPS_SOURCE
+        rotation_repair = REPAIR_MINTER_ROW_ROTATION
+    else:
+        pinned_version, pin_detail = _chart_pinned_key_version()
 
     rc, out, err = run_cmd([
         "gcloud", "kms", "keys", "versions", "list",
@@ -5032,15 +5269,26 @@ def check_token_minter(
             if not enabled_versions:
                 passed = False
                 _drift(details, findings, "token-minter/no-enabled-version", f"KMS key {key} has no ENABLED version (PEM import pending via minty)", minter_repair)
-            elif len(enabled_versions) > 1:
+            else:
                 # Not a failure: every one of them verifies. But only the version
-                # the chart names is ever loaded, so the rest are keys that still
-                # open the door and no longer need to.
-                pin_note = f"only {pinned_version} is deployed" if pinned_version else "only the chart's pinned version is deployed"
-                warnings.append(
-                    f"KMS key {key} has {len(enabled_versions)} ENABLED versions "
-                    f"({', '.join(sorted(enabled_versions))}); {pin_note}, so disable the others"
-                )
+                # a lease deploys is ever loaded, so the rest are keys that still
+                # open the door and no longer need to. One exception, for a
+                # project whose row names its own version: the first row's
+                # version is the first App's key, which a checkout older than
+                # the project's row still deploys while the first App's
+                # installation holds the repository.
+                kept = {pinned_version}
+                if key_version is not None:
+                    kept.add(MINTER_APPS[0].key_version)
+                extra = sorted(set(enabled_versions) - kept)
+                if len(enabled_versions) > 1 and extra:
+                    pin_note = f"only {pinned_version} is deployed" if pinned_version else "only the chart's pinned version is deployed"
+                    # Named, so the advice never reaches a version that is kept.
+                    others = f"disable {', '.join(extra)}" if pinned_version else "disable the others"
+                    warnings.append(
+                        f"KMS key {key} has {len(enabled_versions)} ENABLED versions "
+                        f"({', '.join(sorted(enabled_versions))}); {pin_note}, so {others}"
+                    )
         except Exception as exc:
             passed = False
             details.append(f"Failed parsing KMS key versions: {exc}")
@@ -5212,11 +5460,11 @@ def check_token_minter(
         passed = False
         _drift(
             details, findings, "token-minter/pinned-version/missing",
-            f"The chart deploys cryptoKeyVersion {pinned_version} of {key}, which does not exist "
+            f"{pin_source} deploys cryptoKeyVersion {pinned_version} of {key}, which does not exist "
             f"(present: {', '.join(sorted(version_states)) or 'none'}). Every lease would deploy a minter "
             "that cannot sign. The pin is read from this checkout, so try `git fetch && git rebase` "
             "first -- a stale tree reports a version main has already moved past.",
-            REPAIR_MINTER_ROTATION,
+            rotation_repair,
         )
     elif version_states[pinned_version] != "ENABLED":
         passed = False
@@ -5226,14 +5474,14 @@ def check_token_minter(
         # scheduled for destruction to destroyed.
         _drift(
             details, findings, "token-minter/pinned-version/not-enabled",
-            f"The chart deploys cryptoKeyVersion {pinned_version} of {key}, whose state is "
+            f"{pin_source} deploys cryptoKeyVersion {pinned_version} of {key}, whose state is "
             f"{version_states[pinned_version]}. Every lease would deploy a minter that cannot sign, and "
             "helm --wait would kill the run at its fifteen-minute timeout without naming the key. "
             "The pin is read from this checkout, so try `git fetch && git rebase` first -- a stale "
             "tree reports a version main has already moved past.",
             f"gcloud kms keys versions enable {pinned_version} --key={key} --keyring={keyring} --location={location} --project={project_id}"
             if state == KMS_VERSION_DISABLED
-            else REPAIR_MINTER_ROTATION,
+            else rotation_repair,
         )
     else:
         probe_version = pinned_version
@@ -5291,7 +5539,7 @@ def check_token_minter(
         message = partial
     else:
         message = (
-            f"Import-only signing key{signing_version} (the version the chart deploys) ENABLED, "
+            f"Import-only signing key{signing_version} (the version {'a lease' if key_version else 'the chart'} deploys) ENABLED, "
             f"minter GSA can sign and be impersonated{probe}"
         )
 
@@ -5308,20 +5556,27 @@ def check_token_minter(
 
 def run_checks(
     project_id: str,
-    app_id: int = DEFAULT_GITHUB_APP_ID,
+    app_id: Optional[int] = None,
     location: str = "us-central1",
     repo_membership_confirmed: bool = False,
     checks: Optional[List[str]] = None,
     deadline: Optional[float] = None,
 ) -> List[CheckResult]:
     """Run the checks named in `checks` (DEFAULT_CHECKS by default) and return
-    the results in CHECK_IDS order, each tagged with its id. Prints nothing,
-    so tests can assert on objects. `deadline` is a time.monotonic() value:
+    the results in CHECK_IDS order, each tagged with its id. Prints nothing
+    but minter_app_for's warning for a project past the last row, so tests
+    can assert on objects. `deadline` is a time.monotonic() value:
     a check not started by then is recorded as not checked (an Unread), so a
     caller with its own ceiling keeps every verdict the run did reach.
     """
     wanted = list(checks) if checks is not None else list(DEFAULT_CHECKS)
     results: List[CheckResult] = []
+    # No App named: the one a lease of this project deploys, with the key
+    # version its row names. An App the caller names keeps the chart's pin.
+    key_version: Optional[str] = None
+    if app_id is None:
+        minter = minter_app_for(project_id)
+        app_id, key_version = minter.app_id, minter.key_version
 
     def add(check_id: str, result: CheckResult) -> None:
         if check_id in wanted:
@@ -5407,9 +5662,9 @@ def run_checks(
     run(CHECK_GEMINI_KEY, lambda: check_gemini_api_key(project_id))
     run(CHECK_POST_MERGE_SYNC, lambda: check_post_merge_sync(project_id))
     if CHECK_TOKEN_MINTER in wanted:
-        run(CHECK_TOKEN_MINTER, lambda: check_token_minter(project_id, app_id, location))
+        run(CHECK_TOKEN_MINTER, lambda: check_token_minter(project_id, app_id, location, key_version=key_version))
     elif CHECK_TOKEN_MINTER_KMS in wanted:
-        run(CHECK_TOKEN_MINTER_KMS, lambda: check_token_minter(project_id, app_id, location, probe_app=False))
+        run(CHECK_TOKEN_MINTER_KMS, lambda: check_token_minter(project_id, app_id, location, probe_app=False, key_version=key_version))
     return sorted(results, key=lambda result: CHECK_IDS.index(result.check_id))
 
 
@@ -5613,7 +5868,7 @@ def check_toolchain(needs_gh: bool = True, needs_gcloud: bool = True) -> List[st
 
 def verify_project(
     project_id: str,
-    app_id: int = DEFAULT_GITHUB_APP_ID,
+    app_id: Optional[int] = None,
     location: str = "us-central1",
     repo_membership_confirmed: bool = False,
     checks: Optional[List[str]] = None,
@@ -5680,14 +5935,19 @@ def main() -> int:
         ),
     )
     parser.add_argument("--project-id", required=True, help="GCP project ID to verify (e.g. kube-agents-evals-3)")
-    parser.add_argument("--app-id", type=int, default=DEFAULT_GITHUB_APP_ID, help="GitHub App ID (default: 4675512)")
+    parser.add_argument(
+        "--app-id",
+        type=int,
+        default=None,
+        help="GitHub App ID (default: the project's row in hack/eval/minter-apps.txt, with that row's KMS key version)",
+    )
     parser.add_argument("--location", default="us-central1", help="GCP region/location (default: us-central1)")
     parser.add_argument(
         "--confirmed-repo-in-app-installation",
         action="store_true",
         help=(
             "Record that you have opened the GitHub App's installation settings page on github.com and "
-            "seen gke-agentic/<project>-infra in its repository list. This script cannot read that list "
+            "seen gke-agentic/<project>-infra, and gke-agentic/<project>-project beside it, in its repository list. This script cannot read that list "
             "itself -- doing so needs a token authorized to the App, which an operator PAT cannot be -- so "
             "without this flag that one item reports as unverified and the run exits 2. Pass it only after "
             "actually looking; the URL is printed in the warning. The summary still marks the item "

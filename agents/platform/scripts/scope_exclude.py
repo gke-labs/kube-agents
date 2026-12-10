@@ -7,8 +7,9 @@ by its full `projectId`, `location` and `clusterName`. The broker refuses every
 route to that cluster's Kubernetes API, for every caller: a kubeconfig it would
 mint or use, a `get-credentials`, the watcher's cluster relay. A metadata read
 that names it (`clusters describe`, a node-pool read, the gke MCP tools that
-read one cluster) is refused too, and a logging read leaves out its entries
-(cluster_metadata_scope). The project-wide reads (`clusters list`, the
+read one cluster) is refused too, so is a serial port read of one of its nodes,
+and a logging read leaves out its entries, its nodes' own entries matched by
+the node's name (cluster_metadata_scope). The project-wide reads (`clusters list`, the
 operations list, the relay's existence check) stay allowed for every caller but
 sessions and profile tasks, whose `clusters list` and `operations list` leave
 excluded clusters out.
@@ -147,18 +148,96 @@ LOG_REGEX_MATCH = "=~"
 LOG_REGEX_OR = "|"
 LOG_REGEX_OPEN = "^("
 LOG_REGEX_CLOSE = ")$"
+LOG_CLAUSE_AND = " AND "
+
+# A node's own log entries have the resource type gce_instance, whose labels
+# are the instance id, the project and the zone: no cluster name, so the clause
+# on LOG_CLUSTER_LABEL keeps them. Its serial console entries name the
+# instance in an entry label, and the audit entries about it name it in their
+# resource name (also its boot disk, instance group and template, which carry
+# the same start). A GKE node's instance name carries its cluster's name:
+# gke-<cluster>-<pool>-<hash>-<4 chars>, gk3- on Autopilot. GKE shortens the
+# cluster and pool parts of a long name. In the node names read on three
+# projects (2026-12-01), a cluster part was cut only when cluster and pool
+# together passed 32 characters, and never below 16 characters: a pool part is
+# cut to 16 at most, and the cluster part keeps the rest. No GKE page states
+# the rule. An entry that names a node by its instance id alone (Shielded VM
+# integrity) has nothing to match, and stays in.
+LOG_INSTANCE_NAME_LABEL = 'labels."compute.googleapis.com/resource_name"'
+LOG_RESOURCE_NAME_FIELD = "protoPayload.resourceName"
+NODE_NAME_START = "^gk[e3]-("
+NODE_NAME_END = ")"
+# The same names as the node's own resource in a resource name
+# (projects/P/zones/Z/instances/NAME), its boot disk, its group and its
+# template, and the cluster's firewall rules, addresses and forwarding rules,
+# which GKE names gke-<cluster>- or gk3-<cluster>- too. Only those Compute
+# collections: a managed component's resource elsewhere can be named
+# gke-<word>, as gke-managed-filestorecsi is in a cluster's own audit entries.
+NODE_SEGMENT_START = "/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-("
+# A node name alone can't tell cluster `prod` with pool `eu-x` from cluster
+# `prod-eu` with pool `x`, so excluding `prod` also matches every node of a
+# cluster whose name starts with `prod-`. A longer name is matched on the
+# characters every node name keeps, which can match a node of another cluster
+# whose name starts with them. More than the exclusion, never less.
+NODE_NAME_CLUSTER_CHARS = 16
+# `gcloud logging read --freshness` adds its time bound only to a filter that
+# does not hold this word, and the broker adds its clause to the caller's
+# filter before gcloud reads it. A cluster or a profile namespace named with
+# the word would so take the bound off every read. In a regex the last letter as a class of one
+# matches the same names.
+FILTER_TIME_WORD = "timestamp"
+FILTER_TIME_WORD_SPELLED = "timestam[p]"
+# A Compute Engine instance's name: a lowercase letter first, so an all-digit
+# instance id is not one.
+INSTANCE_NAME = re.compile(r"^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$")
+# What follows a cluster name that GKE did not shorten.
+NODE_NAME_SEPARATOR = "-"
+
+
+def _node_prefix(cluster: str) -> str:
+    """The start of every node name of `cluster` after `gke-` or `gk3-`."""
+    if len(cluster) <= NODE_NAME_CLUSTER_CHARS:
+        return cluster + NODE_NAME_SEPARATOR
+    return cluster[:NODE_NAME_CLUSTER_CHARS]
+
+
+def spelled(name: str) -> str:
+    """A name as a regex that matches it and does not hold FILTER_TIME_WORD."""
+    return name.replace(FILTER_TIME_WORD, FILTER_TIME_WORD_SPELLED)
+
+
+def _node_prefixes(triples: frozenset[tuple[str, str, str]]) -> str:
+    return LOG_REGEX_OR.join(sorted({spelled(_node_prefix(cluster)) for _, _, cluster in triples}))
+
+
+def _node_name_regex(triples: frozenset[tuple[str, str, str]]) -> str:
+    """An anchored regex that matches the instance name of every node of every
+    cluster named by triples, in any project and location."""
+    return f"{NODE_NAME_START}{_node_prefixes(triples)}{NODE_NAME_END}"
 
 
 def _log_clause(triples: frozenset[tuple[str, str, str]]) -> str:
-    """One Logging query term that drops the entries of every cluster named by
-    triples: a single anchored regex on the cluster label, since Cloud Logging
-    refuses a filter with too many AND/OR terms ("Filter is too complex") and an
-    install can exclude many clusters. It matches the name alone, so an excluded
-    name's entries are dropped in any project and location: more than the
-    exclusion, never less. The names are held to the GKE name grammar by
-    _parse_cluster_refs, so they need no escaping in the regex or the quotes."""
-    names = sorted({cluster for _, _, cluster in triples})
-    return f'{LOG_CLAUSE_NOT}{LOG_CLUSTER_LABEL}{LOG_REGEX_MATCH}"{LOG_REGEX_OPEN}{LOG_REGEX_OR.join(names)}{LOG_REGEX_CLOSE}"'
+    """The Logging query clause that drops the entries of every cluster named
+    by triples: one anchored regex on the cluster label, one on the instance
+    name label of the cluster's nodes, whose own entries carry no cluster
+    label, and one on the resource name of an audit entry about one of those
+    nodes. Three terms however many clusters are excluded, since Cloud Logging
+    refuses a filter with too many AND/OR terms ("Filter is too complex"). It
+    matches names alone, so an excluded name's entries are dropped in any
+    project and location: more than the exclusion, never less. The names are
+    held to the GKE name grammar by _parse_cluster_refs, so they need no
+    escaping in the regex or the quotes. An entry with neither label passes
+    both terms, as a negated comparison on a missing field does."""
+    names = sorted({spelled(cluster) for _, _, cluster in triples})
+    cluster_term = (
+        f'{LOG_CLAUSE_NOT}{LOG_CLUSTER_LABEL}{LOG_REGEX_MATCH}"{LOG_REGEX_OPEN}{LOG_REGEX_OR.join(names)}{LOG_REGEX_CLOSE}"'
+    )
+    node_term = f'{LOG_CLAUSE_NOT}{LOG_INSTANCE_NAME_LABEL}{LOG_REGEX_MATCH}"{_node_name_regex(triples)}"'
+    audit_term = (
+        f'{LOG_CLAUSE_NOT}{LOG_RESOURCE_NAME_FIELD}{LOG_REGEX_MATCH}'
+        f'"{NODE_SEGMENT_START}{_node_prefixes(triples)}{NODE_NAME_END}"'
+    )
+    return f"{cluster_term}{LOG_CLAUSE_AND}{node_term}{LOG_CLAUSE_AND}{audit_term}"
 
 
 class HoldState:
@@ -388,6 +467,20 @@ class Exclusions:
         if not triples:
             return None
         return _log_clause(triples)
+
+    def node_name_pattern(self) -> str | None:
+        """An anchored regex that matches the instance name of every node of an
+        excluded cluster; None when nothing is excluded. A scope file the
+        broker can't read refuses the read, as for log_exclusion_clause."""
+        triples, error = self._load()
+        if error is not None:
+            raise ExcludedCluster(
+                RULE_EXCLUDE_UNREADABLE,
+                f"{error}, so the broker can't tell which instances are an excluded cluster's nodes",
+            )
+        if not triples:
+            return None
+        return _node_name_regex(triples)
 
     def excluded_names_pattern(self) -> str | None:
         """An anchored regex alternation of the excluded clusters' names, for a

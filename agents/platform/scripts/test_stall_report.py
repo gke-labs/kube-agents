@@ -645,6 +645,29 @@ class Helpers(unittest.TestCase):
         resolver = stall_report.NameResolver(lister=lambda resource, ns: stall_report.REFUSED)
         self.assertIsNone(resolver.exists("Secret", NAMESPACE, "tls"), "a refused kind is unresolvable, as an unreadable one is")
 
+    def test_a_forbidden_secrets_listing_names_the_setting(self):
+        forbidden = "Error from server (Forbidden): secrets is forbidden: User cannot list resource"
+        with patch.object(stall_report, "run_kubectl", return_value=(1, "", forbidden)):
+            with redirect_stderr(io.StringIO()) as err:
+                self.assertIs(stall_report.kubectl_names("secrets", NAMESPACE), stall_report.REFUSED)
+        message = err.getvalue()
+        self.assertIn("spec.security.disallowSecretsRead: false", message)
+        self.assertIn("dangling Secret reference check", message)
+        self.assertIn("needs Secret list access", message)
+        self.assertIn("fleet clusters grant no Secret access", message)
+        self.assertIn(forbidden, message)
+        self.assertNotIn("cannot list secrets", message)
+        # Any other failure, or a Forbidden listing of another kind, keeps the generic warning.
+        for resource, stderr in (
+            ("secrets", "Error from server (ServiceUnavailable): the server is currently unable to handle the request"),
+            ("configmaps", "Error from server (Forbidden): configmaps is forbidden"),
+        ):
+            with patch.object(stall_report, "run_kubectl", return_value=(1, "", stderr)):
+                with redirect_stderr(io.StringIO()) as err:
+                    stall_report.kubectl_names(resource, NAMESPACE)
+            self.assertIn(f"cannot list {resource} in {NAMESPACE}", err.getvalue())
+            self.assertNotIn("disallowSecretsRead", err.getvalue())
+
 
 class Exempt(unittest.TestCase):
     """The stall watch's opt-out annotation marks the rows; it hides nothing here."""

@@ -5,8 +5,12 @@ LiteLLM's ``general_settings.custom_auth`` names this module's
 authenticates (the inference routes, ``/model/info``, ``/health``, the admin
 routes), before its own master-key, JWT and database checks, and a
 ``UserAPIKeyAuth`` it returns is final: no database is read on that path
-(LiteLLM v1.108.6, ``litellm/proxy/auth/user_api_key_auth.py``,
-``user_api_key_auth_builder``). The probe routes (``/health/liveliness``,
+(LiteLLM v1.108.18, ``litellm/proxy/auth/user_api_key_auth.py``,
+``user_api_key_auth_builder``). One step runs ahead of it on the inference
+routes: ``_reject_from_headers_before_reading_body`` looks the presented key up
+in LiteLLM's in-memory key cache, with no database read, and refuses a cached
+key that is blocked or over its limit; a miss changes nothing and this hook
+runs. The probe routes (``/health/liveliness``,
 ``/health/readiness``) never call it, and ``/metrics`` does not either while
 ``litellm_settings.require_auth_for_metrics_endpoint`` is false.
 

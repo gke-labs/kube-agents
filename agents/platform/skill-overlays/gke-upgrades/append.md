@@ -84,3 +84,72 @@ stands with nothing running, quoting the cluster's `statusMessage`. What to do w
 5. **After the operation ends**, re-run the readiness report: `RUNNING` with the operation listed
    as `DONE` closes the finding; a status that returns is the same card, reopened with the new
    operation id.
+
+## Release channel changes with managed Cloud Service Mesh
+
+Managed Cloud Service Mesh (ASM) **does not support changing GKE release channels** after
+provisioning ("Changing release channels is not supported" and "Having multiple control plane
+channels in the cluster is not supported"). A cluster's Cloud Service Mesh channel is determined by
+its GKE release channel at provisioning time (clusters with no GKE release channel map to
+`REGULAR`). If an operator changes the GKE release channel later, Cloud Service Mesh does not
+prevent the operation: the managed control plane stays on its original Cloud Service Mesh
+provisioning channel, while Cloud Service Mesh automatically realigns in-cluster components (CNI,
+`mdp-controller`, Istio CRDs, and the default injected `istio-proxy` version) to the new GKE release
+channel.
+
+Distinguish the two effects of an unsupported in-place channel change clearly:
+
+- **Moving to a slower channel** (for example, from `REGULAR` or no channel — which maps to
+  `REGULAR` — to `STABLE`) is **unsupported in place**, and leaves the managed control plane on
+  `REGULAR` while realigning in-cluster components and default injected proxies to `STABLE`. The
+  control plane is then newer than the realigned proxies, which does **not** cause
+  control-plane-older-than-sidecar xDS NACKs, though the in-place channel change remains unsupported
+  and still realigns in-cluster components.
+- **Control plane older than running sidecars** (for example, moving a managed-mesh cluster to a
+  **faster** channel such as `RAPID` so default injected proxies move ahead of the older managed
+  control plane, or having newer `1.20` sidecars connected to an older `1.19` control plane)
+  triggers the Envoy xDS NACK failure chain. The older control plane pushes xDS configuration that
+  newer Envoy sidecars reject
+  (`gRPC config for type.googleapis.com/envoy.config.listener.v3.Listener rejected`, including
+  `Didn't find a registered implementation for 'istio_authn'`, or sustained
+  `LDS`/`RDS`/`CDS`/`EDS`/`ECDS` NACKs). The control plane retries without limit, Envoy leaks memory
+  in the reject-and-retry loop until `istio-proxy` is `OOMKilled` (exit code `137`), and ingress
+  gateways return HTTP `503` `response_flag: "UH"` (`no_healthy_upstream`).
+
+Before proposing any release-channel change (a `spec.releaseChannel.channel` GitOps pull request or
+an operator step moving a cluster from no release channel to `STABLE`/`REGULAR`/`RAPID`, or between
+channels):
+
+1. **Inspect in-cluster sidecars and control-plane revisions first** (read-only), fetching a
+   per-target kubeconfig for the cluster under `${HERMES_HOME:-/opt/data}/.kubeconfigs/` and passing
+   `--kubeconfig` (never rely on the shared default kubeconfig):
+
+   ```bash
+   KUBECONFIG="${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml" \
+     gcloud container clusters get-credentials <cluster> --location <location> --project <project>
+   python3 /opt/data/profiles/platform/skills/fleet-upgrade-verification/scripts/mesh_skew_check.py \
+     --kubeconfig "${HERMES_HOME:-/opt/data}/.kubeconfigs/kubeconfig_<project>_<cluster>_<location>.yaml"
+   ```
+
+   This reads `istio-system`/`asm-system` `istiod` Deployments and `ControlPlaneRevision` objects
+   when present, `istio-sidecar-injector*` webhooks, namespace `istio.io/rev` labels, and paged
+   `istio-proxy` container/initContainer image tags and `istio.io/rev` / `proxy.istio.io/config`
+   metadata without mutating the cluster.
+2. **Verify the cluster's current managed mesh channel and revision**: consult
+   `mcp-developer_knowledge` for current Cloud Service Mesh release-channel and migration rules, and
+   have an operator run the read-only fleet check
+   `gcloud container fleet mesh describe --project <host_project>` (not yet in the Platform Agent's
+   gcloud read allowlist) to confirm the cluster's managed control-plane channel and revision.
+3. **Hold unsupported in-place channel changes and prescribe only supported remedies**: warn that
+   managed Cloud Service Mesh does not support changing GKE release channels in place (in-cluster
+   components and default injected proxy versions realign to the new GKE channel while the managed
+   control plane stays on its original provisioning channel). For managed Cloud Service Mesh, do
+   **not** advise changing the GKE release channel or managed control-plane channel in place —
+   prescribe **provisioning a new cluster on the target GKE release channel, migrating workloads to
+   it, and rolling/re-injecting proxies** so sidecars match the cluster's control plane, and require
+   explicit human confirmation before proposing any release-channel change PR or operator command.
+   If `istio-proxy` sidecars are already `OOMKilled` with Envoy xDS NACK logs, do **not** advise
+   raising Envoy memory limits as the primary fix (raising memory only delays OOMKill while the NACK
+   loop persists): on managed Cloud Service Mesh, migrate workloads to a cluster provisioned on the
+   target channel (or roll affected workloads so newly injected sidecars match an active control
+   plane at or above the sidecar minor on self-managed/in-cluster Istio).

@@ -543,3 +543,156 @@ func TestServiceURLComparison(t *testing.T) {
 		}
 	}
 }
+
+func TestAMessageActionsClickIsAnsweredWithItsDialogOnceTheInstallHasIt(t *testing.T) {
+	r := newRig(t)
+	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
+	click := activityJSON(map[string]any{
+		"type": "invoke", "name": "composeExtension/fetchTask", "text": nil,
+		"value": map[string]any{"commandId": "askAboutMessage", "commandContext": "message"},
+	})
+	rec := r.post(t, tok, click)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %q", rec.Code, rec.Body.String())
+	}
+	// The answer is a dialog (task type continue) holding a card with one
+	// line: the one shape Teams takes for this click without an error.
+	var answer struct {
+		Task struct {
+			Type  string `json:"type"`
+			Value struct {
+				Title  string `json:"title"`
+				Height string `json:"height"`
+				Width  string `json:"width"`
+				Card   struct {
+					ContentType string `json:"contentType"`
+					Content     struct {
+						Type string `json:"type"`
+						Body []struct {
+							Type string `json:"type"`
+							Text string `json:"text"`
+						} `json:"body"`
+					} `json:"content"`
+				} `json:"card"`
+			} `json:"value"`
+		} `json:"task"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &answer); err != nil {
+		t.Fatalf("the answer is not JSON: %v: %q", err, rec.Body.String())
+	}
+	v := answer.Task.Value
+	if answer.Task.Type != "continue" || v.Title != "Ask about this message" || v.Height != "small" || v.Width != "small" ||
+		v.Card.ContentType != "application/vnd.microsoft.card.adaptive" || v.Card.Content.Type != "AdaptiveCard" ||
+		len(v.Card.Content.Body) != 1 || v.Card.Content.Body[0].Type != "TextBlock" ||
+		v.Card.Content.Body[0].Text != "Received. If Kage can answer, it replies in this conversation. If it can't, it may message you directly. You can close this." {
+		t.Fatalf("answer = %+v", answer)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("content type = %q", got)
+	}
+	// The click is still handed to the install, whole.
+	if r.br.calls.Load() != 1 || !strings.Contains(r.br.body.Load().(string), `"commandId":"askAboutMessage"`) {
+		t.Fatalf("broker calls = %d, body %v", r.br.calls.Load(), r.br.body.Load())
+	}
+}
+
+func TestOnlyAMessageActionsClickGetsTheDialog(t *testing.T) {
+	r := newRig(t)
+	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
+	for name, overrides := range map[string]map[string]any{
+		"a message":                   nil,
+		"another invoke":              {"type": "invoke", "name": "adaptiveCard/action"},
+		"an invoke with no name":      {"type": "invoke"},
+		"a message named like one":    {"name": "composeExtension/fetchTask"},
+		"an invoke, name in capitals": {"type": "invoke", "name": "COMPOSEEXTENSION/FETCHTASK"},
+	} {
+		if rec := r.post(t, tok, activityJSON(overrides)); rec.Code != http.StatusAccepted || rec.Body.String() != acceptedBody {
+			t.Fatalf("%s: %d %q", name, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestAMessageActionsClickTheInstallDidNotTakeGetsNoDialog(t *testing.T) {
+	r := newRig(t)
+	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
+	click := activityJSON(map[string]any{"type": "invoke", "name": "composeExtension/fetchTask"})
+	r.br.status.Store(http.StatusServiceUnavailable)
+	if rec := r.post(t, tok, click); rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), `"task"`) {
+		t.Fatalf("queue full: %d %s", rec.Code, rec.Body.String())
+	}
+	r.br.status.Store(http.StatusInternalServerError)
+	if rec := r.post(t, tok, click); rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), `"task"`) {
+		t.Fatalf("broker 500: %d %s", rec.Code, rec.Body.String())
+	}
+	// A click the token does not vouch for never reaches the install, and is not answered.
+	r.br.status.Store(http.StatusAccepted)
+	before := r.br.calls.Load()
+	if rec := r.post(t, "not-a-token", click); rec.Code != http.StatusUnauthorized || r.br.calls.Load() != before {
+		t.Fatalf("bad token: %d, broker calls %d -> %d", rec.Code, before, r.br.calls.Load())
+	}
+}
+
+// Teams gives a message action's click about five seconds in all, so its
+// hand-off is bounded shorter than every other activity's.
+func TestAMessageActionsClickIsHandedOverWithinAShorterBound(t *testing.T) {
+	decode := func(overrides map[string]any) activity {
+		t.Helper()
+		act, err := decodeActivity([]byte(activityJSON(overrides)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return act
+	}
+	click := decode(map[string]any{"type": "invoke", "name": "composeExtension/fetchTask"})
+	if got := click.relayBound(); got != 4*time.Second {
+		t.Fatalf("a click's bound = %v, want 4s", got)
+	}
+	for name, overrides := range map[string]map[string]any{
+		"a message":      nil,
+		"another invoke": {"type": "invoke", "name": "adaptiveCard/action"},
+	} {
+		if got := decode(overrides).relayBound(); got != 5*time.Second {
+			t.Fatalf("%s: bound = %v, want 5s", name, got)
+		}
+	}
+}
+
+// The receiver stops waiting for the broker at a click's bound and refuses
+// the click, where another activity handed to the same slow broker is still
+// taken. The bound is shortened so the suite stays fast.
+func TestAMessageActionsClickASlowBrokerHoldsIsRefusedAtItsBound(t *testing.T) {
+	const (
+		clickBound  = 100 * time.Millisecond
+		brokerDelay = 4 * clickBound
+	)
+	t.Cleanup(func() { fetchTaskRelayBound = fetchTaskRelayTimeout })
+	fetchTaskRelayBound = clickBound
+
+	r := newRig(t)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		select {
+		case <-time.After(brokerDelay):
+		case <-req.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"status":"accepted"}`))
+	}))
+	t.Cleanup(slow.Close)
+	r.srv.cfg.RelayURL = slow.URL
+	tok := r.ms.mint(t, testKid, signingAlgorithm, claimsAt(r.now))
+
+	start := time.Now()
+	rec := r.post(t, tok, activityJSON(map[string]any{"type": "invoke", "name": "composeExtension/fetchTask"}))
+	took := time.Since(start)
+	if rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), `"task"`) {
+		t.Fatalf("a click the broker held past its bound: %d %s after %v, want 502 and no dialog", rec.Code, rec.Body.String(), took)
+	}
+	if took < clickBound || took >= relayTimeout/2 {
+		t.Fatalf("the click was refused after %v, want about %v and well under the other activities' %v", took, clickBound, relayTimeout)
+	}
+	// Any other activity waits out the same broker.
+	if rec := r.post(t, tok, activityJSON(nil)); rec.Code != http.StatusAccepted {
+		t.Fatalf("a message the broker held for %v: %d %s, want 202", brokerDelay, rec.Code, rec.Body.String())
+	}
+}

@@ -843,11 +843,25 @@ class RunNameTest(AnalyzeCase):
         self.assertEqual(line["unstorable"], ["bound_value_left_literal"])
 
     def test_names_that_are_no_pool_project_are_served_as_recorded(self):
-        said = "Opened by kube-agents-evals-token-minter[bot] against gke-agentic/kube-agents-evals-large-gitops."
+        said = "Opened against gke-agentic/kube-agents-evals-large-gitops."
         self.assertEqual(self.recorded(self.body("project kube-agents-evals-31"),
                                        {"role": "assistant", "content": said})["unstorable"], [])
         hit, _ = self.proxy().lookup(self.body("project kube-agents-evals-29"), time.time())
         self.assertEqual(hit[0]["content"], said)
+
+    def test_the_minter_app_is_served_with_this_runs_app(self):
+        # Pool projects are spread over several minter Apps (hack/eval/minter-apps.txt).
+        shown, said = "pull request by {}[bot]", "Opened by {}[bot]."
+        old, new = "kube-agents-evals-token-minter-4", "kube-agents-evals-token-minter"
+        self.assertEqual(self.recorded(self.body(shown.format(old)),
+                                       {"role": "assistant", "content": said.format(old)})["unstorable"], [])
+        hit, _ = self.proxy().lookup(self.body(shown.format(new)), time.time())
+        self.assertEqual(hit[0]["content"], said.format(new))
+
+    def test_a_minter_app_the_request_never_named_is_not_stored(self):
+        line = self.recorded(self.body("project kube-agents-evals-31"),
+                             {"role": "assistant", "content": "Opened by kube-agents-evals-token-minter[bot]."})
+        self.assertEqual(line["unstorable"], ["unbound_identifier"])
 
     def test_a_node_name_that_holds_the_pool_project_is_served_with_this_runs_node(self):
         shown = "node {} is NotReady"
@@ -1396,6 +1410,25 @@ class ReplayTest(ProxyTestCase):
         self.assertTrue(line["served"])
         self.assertEqual(line["served_from"]["build"], "7")
         self.assertNotIn("miss", line)
+
+    def test_a_spent_data_budget_still_serves_and_forwards(self):
+        """Replay mode's data budget covers only the store and the log segments (#7036 cut it to
+        256 MiB in the chart): an upload that stalls until it is spent costs the diagnostics those
+        hold, never a served answer or a forwarded miss."""
+        self.record(chat("t_11111111", stream=False))
+        proxy, port, out = self.start_proxy(mode="replay", allow_serve=True, job_build="99", data_max_bytes=1)
+        self.assertNotIn(self.cache_dir, proxy.budget.roots, "the seeded cache is outside the budget")
+        proxy.budget._used = 10  # past the one-byte budget, as a stalled upload would leave it
+        calls = len(FakeLiteLLM.calls)
+        status, headers, _ = self.request("POST", COMPLETIONS, chat("t_22222222", stream=False), port=port)
+        self.assertEqual((status, headers["x-replay-served"]), (200, "true"))
+        self.assertEqual(len(FakeLiteLLM.calls), calls, "a hit is served with no model call")
+        miss = {"model": "model-default", "stream": False,
+                "messages": [{"role": "user", "content": "a request no recording has"}]}
+        status, headers, _ = self.request("POST", COMPLETIONS, miss, port=port)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(FakeLiteLLM.calls), calls + 1, "a miss is still forwarded")
+        self.lines(2, out)  # both lines still reach stdout
 
     def test_reps_draw_the_keys_answers_by_their_eval_run_tag_and_the_line_says_which(self):
         self.record(chat("t_11111111", stream=False))

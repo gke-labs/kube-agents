@@ -43,6 +43,7 @@ their own copies:
 | `DEFAULT_GKE_DB_KMS_KEYRING`                                              | Cloud KMS key ring for GKE database encryption (`platform-agent-keyring`)                                                                              |
 | `DEFAULT_GKE_DB_KMS_KEY`                                                  | Cloud KMS key for GKE database encryption (`k8s-secret-encryption-key`)                                                                                |
 | `DEFAULT_ENABLE_PUBSUB_PLATFORM` / `DEFAULT_ENABLE_STOCKOUT_INVESTIGATOR` | The optional AgentPlugins (`false`; interactive `install.sh` prompts for the stockout investigator and defaults `y` with an enabled chat home channel) |
+| `DEFAULT_ENABLE_CALENDAR_MODE_ADVICE`                                     | The one-permission `compute.advice.calendarMode` custom role (`false`)                                                                                 |
 | `DEFAULT_ENABLE_DRIFT_DETECTOR`                                           | Out-of-band change detection: the audit-log ingress and its consumer (`true`)                                                                          |
 | `DEFAULT_KUBE_AGENTS_STATE_BUCKET`                                        | The `KUBE_AGENTS_STATE_BUCKET` sentinel (`auto`) that derives the state bucket                                                                         |
 | `DEFAULT_TF_STATE_BUCKET_SUFFIX` / `DEFAULT_TF_STATE_PREFIX_ROOT`         | The derived bucket `<PROJECT_ID><suffix>` and prefix `<root>/<CLUSTER_NAME>`                                                                           |
@@ -256,7 +257,8 @@ refuses an apply that would destroy a gVisor pool unless `KUBEAGENTS_ALLOW_NODE_
 `write_tfvars_from_state` finds a live Hindsight deployment (`hindsight-postgresql` or
 `hindsight-api`) on the target cluster, in which case `kube_agents_memory` is preserved
 (`--memory=file` or `MEMORY=file` is required to tear it down);
-`ENABLE_GKE_BACKUP_PLAN` absent destroys the backup plan; `ENABLE_STOCKOUT_INVESTIGATOR`
+`ENABLE_GKE_BACKUP_PLAN` absent destroys the backup plan; `ENABLE_CALENDAR_MODE_ADVICE` absent
+deletes the calendar-mode advice custom role and its binding; `ENABLE_STOCKOUT_INVESTIGATOR`
 absent destroys the stockout log sink, its alerts topic and subscription, and their IAM
 grants; `ENABLE_PUBSUB_PLATFORM` absent removes
 the adapter plugin from the release (the
@@ -280,7 +282,7 @@ provisions rather than destroys. Two things have to hold for that, and most keys
 them: `write_tfvars_from_state` has to resolve the key against `install.defaults.env` rather
 than against a literal `false`, and the default there has to be `true`. `ENABLE_GVISOR` is
 outside the rule: it reads the live install instead of any default (above). `ENABLE_GKE_BACKUP_PLAN`,
-`ENABLE_PUBSUB_PLATFORM` and `ENABLE_STOCKOUT_INVESTIGATOR` clear the first and fail the
+`ENABLE_PUBSUB_PLATFORM`, `ENABLE_STOCKOUT_INVESTIGATOR` and `ENABLE_CALENDAR_MODE_ADVICE` clear the first and fail the
 second (`install.sh` still warns when a run passes `--enable-stockout-investigator` or answers the interactive prompt with `ENABLE_STOCKOUT_INVESTIGATOR=true` over an `install.env` that omits or disagrees with it). `VERTEX_MANAGE_SERVING_PROJECT` and `CHAT_MANAGE_PROJECT` are the only other keys where both hold: absent, `VERTEX_MANAGE_SERVING_PROJECT`
 re-enables `aiplatform.googleapis.com` and re-grants `roles/aiplatform.user` in the serving
 project, and `CHAT_MANAGE_PROJECT` (when `GOOGLE_CHAT_ENABLED` is `true`) enables the Chat, Workspace Add-ons and Pub/Sub APIs and provisions the Pub/Sub topic, subscription and (when `CHAT_PROJECT_ID` differs from `PROJECT_ID`) the dedicated Chat service account in the Chat project. A full
@@ -545,8 +547,8 @@ delete too, so the warning says so per route: on `--plan` the plan that follows 
 apply is, and on an applying route, which goes ahead without a further prompt, the way to see first
 is to stop and run `upgrade.sh --plan`. The state is read once, and only on a denial. A
 selector's members are resolved in the
-plan and are not probed; the project's number read and its Logging service agent's mint are left
-to the apply. What the selectors do not have is a container's
+plan and are not probed; the project's number is read in the plan too, and its Logging service
+agent's mint is left to the apply. What the selectors do not have is a container's
 zero-touch onboarding: a service project attached, or a project added to the scope, after the last
 full upgrade reads `denied` in the reconcile's snapshot until the next one binds it. An exclude
 entry that names a Shared VPC service project by ID, or a monitored project by its project number,
@@ -766,8 +768,12 @@ keys in a new `install.env`, empty included. No flag sets them. `uninstall.sh` b
 value cannot stop a teardown. Only `install.sh`, the Day-2 menu and `upgrade.sh --upgrade-mode=full`
 apply these keys. The operator and harness modes of `upgrade.sh` use the values that the release
 recorded. But each `upgrade.sh` run calls the generator before it selects the mode, so a bad value
-stops the run in every mode. The [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
-gives the buckets, the defaults, and what happens to entries added to the CR by hand.
+stops the run in every mode. The closing summary of an `install.sh` run that applies prints the
+ceilings as `install.env` sets them. For an empty key it
+prints a copy of the image default that `install.sh` holds for this text only;
+`tests/test_install_script.py` holds the three copies equal to `session_kv_server.py`. The [chatops page](https://gke-labs.github.io/kube-agents/concepts/chatops/#daily-alert-ceiling)
+gives the buckets, the defaults, when the summary leaves the `GitOpsDrift` ceiling out, and what
+happens to entries added to the CR by hand.
 
 ### The gateway's spend ceiling
 
@@ -867,5 +873,18 @@ is a hand-authored dotenv and a hand may well write `export`.
   **[print_instructions_slack.sh](print_instructions_slack.sh)**: post-install manual-step
   instructions, printed by `install.sh` after every apply that leaves the integration on,
   `--menu`'s Save & Apply included.
+- **[check_teams_endpoint.sh](check_teams_endpoint.sh)**: `check_teams_endpoint.sh <hostname>`,
+  run by hand from outside the cluster once the Microsoft Teams receiver has a public
+  address. It checks that the name resolves to a public address, that the certificate
+  chains to a root the machine trusts (a private or inspection CA in its store also passes)
+  and is more than 14 days from its end, and that the events route is answered by the
+  receiver itself. It prints a PASS, FAIL or SKIP line for each; a check that cannot run
+  because an earlier one failed prints SKIP. With a public DNS answer the other checks
+  connect to its first address, which the Certificate and Route lines name; with a proxy
+  variable set and used, the proxy picks the address. A name that resolves only to a
+  non-public address fails. It sources nothing, reads no install state and no credential,
+  and no front door runs it. The site's
+  [Teams page](../../docs/site/src/content/docs/install/teams-app.md#check-the-address)
+  describes its use.
 - **[../dev/dev_rebuild_agent.sh](../dev/dev_rebuild_agent.sh)**: fast local development utility
   that builds, pushes, and redeploys agent container images.

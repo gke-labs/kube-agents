@@ -29,6 +29,18 @@ import (
 // spell the same value by hand, since a marker cannot name a constant.
 const PlatformAgentModeNext = "next"
 
+// The values spec.integration.teams.inbound.delivery takes. The CRD markers
+// on Delivery below spell the same values by hand, since a marker cannot
+// name a constant.
+const (
+	// TeamsInboundDeliveryHTTPS has Microsoft post each activity to the
+	// address the admin publishes. An absent field reads as this value.
+	TeamsInboundDeliveryHTTPS = "https"
+	// TeamsInboundDeliverySocket has the receiver open connections outward
+	// to Microsoft; no address is published.
+	TeamsInboundDeliverySocket = "socket"
+)
+
 // PlatformAgentSpec defines the desired state of PlatformAgent
 type PlatformAgentSpec struct {
 	AgentSpec `json:",inline"`
@@ -380,7 +392,14 @@ type ScopeExcludeSpec struct {
 	// by project number refuses its location and name in any project. A GCP
 	// metadata read that names it is refused too (a cluster describe, a
 	// node-pool read, the gke MCP server's get_cluster, get_node_pool and
-	// list_node_pools), and a logging read leaves out its entries. A session's
+	// list_node_pools), and a logging read leaves out its entries. Its nodes'
+	// own entries (serial console logs, audit entries about the node) carry no
+	// cluster name and are matched by the node's instance name, which starts
+	// with the cluster's name, or its first 16 characters when longer: the
+	// nodes of a cluster whose name starts with the excluded name and a hyphen,
+	// or with those 16 characters, are left out too. An entry that names a node
+	// by instance id alone stays in. A read of its node's serial port is
+	// refused. A session's
 	// or profile task's gcloud container clusters list and operations list
 	// leave it out as well (by name, so a same-named cluster elsewhere too).
 	// Every other caller's project-wide reads stay allowed (the project's
@@ -632,7 +651,13 @@ type TeamsSpec struct {
 	// +optional
 	AllowedUsers []string `json:"allowedUsers,omitempty"`
 
-	// AllowAllUsers allows any authenticated tenant user to interact with the bot.
+	// AllowAllUsers allows every sender in a conversation of the tenant to interact with the bot.
+	// Where tenantId is set, on either backend, each sender's member record is read in a channel
+	// or a group chat, and a sender whose record names another tenant is refused.
+	// A sender whose record cannot be read, or names no tenant, gets no answer. In a channel or a
+	// group chat, with an older credential broker, every sender whose Entra object ID is not in
+	// allowedUsers gets no answer. A guest account of the install's tenant is served, and an Entra
+	// object ID listed in allowedUsers admits one outside person.
 	// When false (default), users not listed in allowedUsers are rejected.
 	// +kubebuilder:default=false
 	// +optional
@@ -660,14 +685,18 @@ type TeamsSpec struct {
 
 	// Inbound is the receiver for the messages Microsoft delivers to the
 	// bot. Without it the bot can post to Teams, but a message typed in
-	// Teams does not reach the agent: Bot Framework delivers each message
-	// by an HTTPS request to the address registered for the bot, and no
-	// component of the install listens for it. With it the operator runs a
-	// small pod that verifies Microsoft's signed token on each request,
-	// pins the tenant, and hands the message to the credential broker's
-	// Teams queue; the admin exposes its Service with their own Ingress and
-	// TLS certificate and registers that address with the bot. It needs
-	// tenantId. The receiver holds no credential of the install's own.
+	// Teams does not reach the agent: no component of the install takes
+	// what Microsoft delivers for the bot. With it the operator runs a
+	// small pod that checks each message, pins the tenant, and hands the
+	// message to the credential broker's Teams queue. Under the default
+	// delivery, "https", Bot Framework delivers each message by an HTTPS
+	// request to the address registered for the bot: the pod verifies
+	// Microsoft's signed token on each request, and the admin exposes its
+	// Service with their own Ingress and TLS certificate and registers that
+	// address with the bot. Under "socket" the pod opens connections to
+	// Microsoft and reads the messages from them, and no address is
+	// published. It needs tenantId. The receiver holds no credential of the
+	// install's own.
 	// +optional
 	Inbound *TeamsInboundSpec `json:"inbound,omitempty"`
 }
@@ -680,6 +709,21 @@ type TeamsInboundSpec struct {
 	// +kubebuilder:default=false
 	// +optional
 	Enabled *bool `json:"enabled,omitempty"`
+
+	// Delivery is how Microsoft hands the bot's activities to the receiver.
+	// With "https", the default, Microsoft posts each activity to the
+	// address the admin publishes for the receiver's Service. With "socket"
+	// the receiver opens connections outward to Microsoft and reads the
+	// activities from them: no address is published, and the operator
+	// renders no Service and no ingress rule for the public port. Socket
+	// mode is a preview at Microsoft. The bot's own delivery method is a
+	// setting at Microsoft and must be switched there to match; the install
+	// cannot change it. While the two differ, no Teams message reaches the
+	// agent.
+	// +kubebuilder:validation:Enum=https;socket
+	// +kubebuilder:default=https
+	// +optional
+	Delivery string `json:"delivery,omitempty"`
 }
 
 // +kubebuilder:object:root=true

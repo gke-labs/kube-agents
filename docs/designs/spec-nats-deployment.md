@@ -34,6 +34,75 @@ routes Service on 6222, authenticated to each other by mutual TLS under the bus 
 a hostname topology spread keep one drain to one server, and a lame-duck `preStop` moves
 clients off a stopping server rather than dropping them.
 
+**Amended 12/03 (#8031):** the operator doesn't move the bus to an older NATS server than it has
+run. A newer server can change the stream store, and an older one isn't promised to read it.
+Before the operator applies a bus StatefulSet whose server image is newer than any it has
+rendered, it records that version in the `kubeagents.x-k8s.io/a2a-bus-server-version`
+annotation on the PlatformAgent; with no record, the version the StatefulSet runs counts as one.
+It never applies an older image than the record, nor one whose tag doesn't start with a full
+server version. It keeps the image the StatefulSet already runs when that is the operator's own
+image repository at or above the record, and otherwise doesn't apply the StatefulSet; either way
+it sets `A2ABusImageHeld`, with a Warning event. An unreadable annotation is treated the same,
+and doesn't stop the rest of the A2A reconcile. The record holds only a version, never an image:
+the annotation is anyone's to write who can edit the PlatformAgent, so it can hold the bus but
+not choose what runs in it.
+
+This makes an operator rollback to this release or a later one safe once the bus has moved: the
+older operator leaves the newer server running. A rollback to an earlier release doesn't read
+the record. The guard sees the bus only through its record and its StatefulSet: a store left on
+a retained volume after both are deleted isn't protected. A later operator that steps the bus
+through several versions keeps the same record. Removing the annotation clears the guard.
+
+**Amended 12/06 (#8031):** the operator walks the bus to the NATS server version it pins one
+minor line at a time, since upstream supports upgrading a cluster that way and an install can
+take several operator releases at once. The hops are listed in `A2A_NATS_HOP_IMAGES` (the chart
+renders it from `a2aBus.hopImages`, with the registry prefix), or in the operator's compiled
+copy when that is unset or unreadable: 2.11.17, 2.12.15 and 2.14.10. From the version in the
+record (or the StatefulSet's, with no record), the operator renders each listed hop above it
+and below its pin in turn, then the pin itself; a hop at the pin's version is skipped. Each hop
+is a rolling restart, recorded before it starts as the guard records any newer version. The
+next is rendered only once the bus is current on the last: the StatefulSet settled, no
+provision Job running, every server's `/varz` reporting the hop, the meta group led by an
+agreed leader that lists every server as current, and every stream's replicas current by its
+own leader's report, with at least one stream seen. A one-server bus is judged by its server alone and needs
+`BusStreamsPresent` True; a larger one is held by it only when it is False, not while it is
+Unknown (as without the exporter image). It
+has to hold for 4 reads at least 15 seconds apart, and the reconcile requeues every 15 seconds
+while walking. The gate reads servers only, never a client operation: an ephemeral consumer
+create can hang with a server down before 2.14.8 (#7104), which says nothing about the hop.
+That is also why the pin can't go below 2.14.8; a test holds it there.
+
+The walk doesn't step during a bus migration, and no migration starts while it is under way
+(a busReplicas change waits, with a Normal event; a bus reshape is refused). A reconcile that
+also changes the hashed bus config rolls that config alone, at the version the bus runs, so a
+config change and a version step never share a roll; the next step waits for the gate again. A hop whose roll finished 15 minutes ago and that still hasn't passed
+is reported stuck (`A2ABusServerVersion` False, `HopStuck`, with `Degraded` and a Warning
+event), and the bus stays on it: every hop is a version upstream supports, so the operator never
+rolls back, and takes the next step itself once the hop passes. An image set in
+`A2A_NATS_IMAGE` (the chart sets it from `a2aBus.images.nats`) at a version other than the
+pin's (a mirror of the pin isn't one) is pinned: rendered as set without stepping, still
+guarded, reported as `Pinned`, or `BelowSupportedFloor` under 2.11. A hop list that leaves out
+or adds a version, or whose image tag says another version, isn't used. A record naming a
+version no hop or running image has holds the bus unless every server runs it, when the walk
+takes the next step. A
+StatefulSet image newer than the record doesn't decide where the walk starts; the servers do.
+The hold rule: a server that answers with a version above the record raises the record, which the
+operator never lowers. Any change of the bus image waits for every server to answer, except a roll
+back to the recorded version, a repair that goes ahead unless an unanswering server started on an
+image above the record (or one with no version tag), its pod is missing or can't be read, or no
+server can be listed. The image must be no older than the newest of the record and every server
+that answers, and at most one released minor line above every server (2.13 was
+never released, so 2.12 to 2.14 is one line). Otherwise the bus is held, decided again on every
+reconcile. A hold offers a safe image when there is one. When servers are more than a line apart it says no image
+is safe and names the ways out, removing the annotation (which loses the bus's data) among them.
+A steady bus on the operator's own image is read again only when a bus pod changes; a pinned bus
+is read on every reconcile. So the walk never renders below what has
+run. The
+last step is gated before `Current`, except after an operator restart during its roll. The walk's
+progress is in the operator's memory; after a restart it resumes on the recorded hop and counts
+its reads afresh. An operator rolled back mid-walk to 0.51.0 or later keeps the newer server
+through the guard; the rollback floor is 0.51.0.
+
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's
 server logs show the meta group's raft votes, terms and peer updates. It is never a CR field
@@ -69,8 +138,9 @@ another `busReplicas` change while one runs.
   and web logins drop, and the gateway and bridge cannot publish), the operator's pods
   snapshot every stream to a one-pod staging volume, a pod with no bus identity digests the
   snapshots, the operator deletes the single server's streams (the snapshot holds them), the bus renders three servers, and the operator's restore pod restores each
-  stream, checked against the operator's policy for it before and after, raises it to
-  three replicas, and waits (up to 5 minutes for all streams) until every replica is
+  stream, checked against the operator's policy for it before and after (a failed attempt is
+  retried only after the server's cleanup of it has had time to run, and every restored stream
+  is checked to be still there at the end), raises it to three replicas, and waits (up to 5 minutes for all streams) until every replica is
   current and every restored durable consumer answers from its leader. Each stream comes back
   at the rendered `max_bytes` and `max_age`, and its `max_consumers` is widened to the render's
   but never narrowed: JetStream fixes it when a stream is created, so the restore is the one
@@ -136,7 +206,64 @@ is restarted on that account. If a running server's view can't be read, or no se
 running at all, the verdict is unknown: nothing is held or restarted, and the condition names
 the unreadable server. The check also runs when the provision Job is re-created on a running bus (its 24 h TTL, or a
 digest change). There it can hold that re-run and set the condition, but it never restarts anything on a bus that
-has been provisioned. It doesn't repair a server that drops out of a running bus.
+has been provisioned. On a provisioned bus, a server outside the meta group is the bus poller's to report and
+repair (the 12/03 amendment below).
+
+**Amended 12/03 (#7907): a provisioned bus says when a server is outside its meta group.** Once, an
+upgrade that rolled a provisioned three-server bus left one server outside the meta group for over
+ten minutes, its meta lag rising, with `Ready` still `True`, until a person deleted its pod. The
+check above didn't see it: it runs only before a provision Job. So the bus-stream poller, every five
+minutes on a provisioned bus of more than one server that is settled (no roll or conversion, and no
+bus migration under way: a migration removes the condition and its record for its run), also reads each server's `/jsz` and writes `A2ABusServersCurrent`. A
+provisioning Job held or running doesn't stop it: a roll that re-creates the Job holds it until the
+meta group forms, which is when a stuck server has to be named (reproduced on a live re-baseline,
+where only `A2ABusMetaGroup` said so before). The read
+goes to each server's monitor port, which the bus fence admits by the operator's own identity, so it
+runs with or without the metrics exporter; without that identity the condition is removed.
+
+A server the agreed leader hasn't listed as current, seen that way for at least 5 minutes, turns it
+`False` (`ServerOutsideMetaGroup`). The clock is the poller's memory, so an operator restart starts it
+again for a server not yet named; a server already named keeps its time across a restart, from the
+`kubeagents.x-k8s.io/a2a-bus-meta-outside` annotation. A bus migration removes that record with the condition, so a server still outside after one is timed afresh. A poll that can't read a server pauses it, a server not running (usually one being restarted)
+restarts it, and a check allows a tenth of the poll interval so a poll landing a few seconds early in
+its tick doesn't hold the report a whole extra poll. For one stray the message names the server, the
+leader, since when, and what the operator did about it (its restart, or the guard that holds it back),
+not a delete command. With no leader agreed
+at all, it says the bus can't place or change streams and isn't one stray to restart. A `False` that
+named a server since back, while another left a moment ago, gives way to `True` (`NoneOutsideLong`).
+
+`Degraded` follows `False` with `A2ABusServerOutsideMetaGroup`, ranked below the reasons that report
+lost function and above the spec's resource refusals. `Ready` doesn't: every bus stream is created at
+the bus's replica count, so with one server out the others still hold each stream's quorum, and what's
+lost is the room for one more failure. Measured on a provisioned three-server bus across 27 restarts,
+with and without a `nats.conf` change, a restarted server was listed current within about a second of
+its pod turning Ready, so 5 minutes is two orders of magnitude above a healthy rejoin.
+
+The operator then restarts a named stray once, by deleting its pod, under every one of these guards
+(#7907, the maintainers' decision):
+
+- it is the only server outside, and the leader the others agree on lists them as current, so they are
+  a quorum without it;
+- every stream it hosts, and every stream it is a member of on another server's report, keeps a
+  majority of current replicas on the other servers, read from each server's `/jsz?streams=true` only
+  once a candidate exists and judged from each stream's own leader's report, counting only this
+  bus's servers. An R1 stream on it alone, a stream it leads, a member nats-server can't name, or a
+  server whose streams can't be read all refuse;
+- its meta lag at this poll is at least what it was at the last one (or the leader doesn't list it at
+  all, two polls running), so a server catching up is left to finish;
+- the bus isn't rolling (the StatefulSet's revisions agree and every replica is ready and updated),
+  no bus migration holds provisioning, and no config reload is pending, since the reload path can
+  restart a server itself;
+- the StatefulSet's `kubeagents.x-k8s.io/a2a-meta-repaired` annotation doesn't record a restart of it
+  for the current revision or in the last 24 hours.
+
+The record goes on the StatefulSet before the delete, with its own optimistically locked patch, so a
+roll that starts mid-poll leaves no record and no delete, and a failed delete or an operator restart
+never leads to a second one. A record that can't be read refuses, and a server still outside afterwards is left for a
+person. A restart is a Warning `A2ABusServerRestarted` Event naming each guard's reading. A guard that
+holds it back is named in the condition's message and, when it changes, in a Normal
+`A2ABusServerRepairHeld` Event. The repair needs no permission the operator didn't hold: it deletes
+bus pods for the fresh-bus repair already.
 
 **Amended 11/17 (#6147): a one-server bus says it is not highly available.** On `busReplicas: 1` the operator
 writes a Normal `A2ABusSingleServer` Event once per episode: each bus pod first seen Running under a new UID,
@@ -170,14 +297,14 @@ window, not the delivery lifecycle. Concretely:
 
 Streams bind to the payload spec's subjects and topic classes:
 
-| Stream            | Subjects             | Retention                                                        | Consumers                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| :---------------- | :------------------- | :--------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TASKS`           | `a2a.tasks.>`        | Age window W (72h dev default), `max_msgs_per_subject: 4096`, R3 | One durable per profile, held by the dispatcher, on `a2a.tasks.{profile}.*.in`, `MaxAckPending` ~50 per profile - per-profile consumers so one capped or crash-looping profile's unacked backlog cannot head-of-line block another profile's dispatch. `tasks/get` is an ephemeral replay of `…events` and `…supervisor` together, in stream order, never a consume; the supervisor's terminal has its own subject token since 9/9, and both match this stream's filter. |
-| `PROFILE_SUBMITS` | `a2a.submit.>`       | 72h, `max_msgs_per_subject: 1`, 1GiB (amended 10/28, #4121)      | The AgentProfile submissions. One durable per (profile, tier, kind), made only by the operator and read only by the dispatcher, which holds each submission for its task's life. A bus migration deletes and recreates them with the stream, and its restore reads them; the console holds direct get by subject, to show a profile task's prompt. `max_consumers` is the durables' allowance (64).                                                                      |
-| `DISPATCH_STOPS`  | `a2a.stop.>`         | 24h, `max_msgs_per_subject: 1`, 64MiB (amended 10/30, #3655)     | The gateway's stop records for AgentProfile tasks, one per task, written only by the gateway and read by the dispatcher by subject, per profile it dispatches for. Outside `a2a.dispatch.`, because the dispatcher publishes there. No consumers. The browser credentials are denied it, and the dispatch subjects.                                                                                                                                                      |
-| `DIRECTORY`       | `a2a.agents.>`       | `max_msgs_per_subject: 1`, R3                                    | Last-value; the tombstone replaces the card                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `TOPICS-STATE`    | state-class topics   | `max_msgs_per_subject: 8`, no age limit, R3                      | Read latest-per-subject                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `TOPICS-JOURNAL`  | journal-class topics | `max_age: 30d`, R3                                               |                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Stream            | Subjects             | Retention                                                        | Consumers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| :---------------- | :------------------- | :--------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TASKS`           | `a2a.tasks.>`        | Age window W (72h dev default), `max_msgs_per_subject: 4096`, R3 | One durable per profile, held by the dispatcher, on `a2a.tasks.{profile}.*.in`, `MaxAckPending` ~50 per profile - per-profile consumers so one capped or crash-looping profile's unacked backlog cannot head-of-line block another profile's dispatch. `tasks/get` is an ephemeral replay of `…events` and `…supervisor` together, in stream order, never a consume; the supervisor's terminal has its own subject token since 9/9, and both match this stream's filter.                               |
+| `PROFILE_SUBMITS` | `a2a.submit.>`       | 72h, `max_msgs_per_subject: 1`, 1GiB (amended 10/28, #4121)      | The AgentProfile submissions. One durable per (profile, tier, kind), made only by the operator and read only by the dispatcher, which holds each submission for its task's life. A bus migration deletes and recreates them with the stream, and its restore reads them; the console holds direct get by subject, to show a profile task's prompt. `max_consumers` is the durables' allowance (64).                                                                                                    |
+| `DISPATCH_STOPS`  | `a2a.stop.>`         | 24h, `max_msgs_per_subject: 1`, 64MiB (amended 10/30, #3655)     | The gateway's stop records for AgentProfile tasks, one per task, written only by the gateway and read by the dispatcher by subject, per profile it dispatches for. Outside `a2a.dispatch.`, because the dispatcher publishes there. No consumers. Each record carries a message id drawn per publish and is sent again under it when its ack is lost (#8493), so the stream's duplicate window (2m, the default) must stay non-zero. The browser credentials are denied it, and the dispatch subjects. |
+| `DIRECTORY`       | `a2a.agents.>`       | `max_msgs_per_subject: 1`, R3                                    | Last-value; the tombstone replaces the card                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `TOPICS-STATE`    | state-class topics   | `max_msgs_per_subject: 8`, no age limit, R3                      | Read latest-per-subject                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `TOPICS-JOURNAL`  | journal-class topics | `max_age: 30d`, R3                                               |                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
 State and journal topics both live under `a2a.topics.>`, so the two topic streams' subject
 lists are rendered per topic from the provisioned registry - which topics exist is already
@@ -320,7 +447,7 @@ Job, which reaches the CR as `Degraded`/`A2AProvisionFailed`.
 
 W is TBD - see Open questions. It is not just a cost knob; see the audit section.
 
-Seven KV buckets ride the same JetStream deployment:
+Eight KV buckets ride the same JetStream deployment:
 
 - `runtime-state` - which agents are alive, what is in flight. Runtime state does not
   belong in git, and this is where it goes instead.
@@ -329,8 +456,8 @@ Seven KV buckets ride the same JetStream deployment:
   gateway design owns the content-vs-identifier rule), and under `refused.<backend>.` the
   home posts the chat.notify route refused for want of a home channel (agent output, bounded
   in count and age; the gateway design's "Proactive posts"). The gateway's user is the only
-  writer by grant, and since the 8/31 narrowing the only reader too: no other user
-  holds `$KV.session-state.>` on either side, and the web user's consumer-create route
+  writer by grant, and since the 8/31 narrowing the only reader too, the hourly compact's
+  `kv-compact` principal below aside: no other user holds `$KV.session-state.>` on either side, and the web user's consumer-create route
   INTO the bucket - a push consumer bound to `KV_session-state` - is closed by the
   per-stream enumeration. One write route survives and is the deliver-subject residue
   recorded with the web user below, not an exception to it: a consumer created on a
@@ -340,6 +467,38 @@ Seven KV buckets ride the same JetStream deployment:
   is a statement about grants, not a property the subject list enforces. The residue's
   closes are the residue paragraph's: the callout, or a separate account with an
   export/import.
+
+  The bucket keeps one message per key and nothing ages out, and the gateway deletes keys
+  as routine (a finished task, a door task, an ended session, a released warm pod), so
+  every delete leaves a delete marker that stays until something purges it. With
+  `discard: new` a bucket full of markers refuses every write. The bus's nats 2.11 has a
+  marker TTL, but turning it on can't be undone on a stream, so it stays off until no
+  release that might roll back runs 2.10 (#8031). What keeps it bounded is an hourly Job the operator creates for itself
+  (no CronJob): the operator binary's `kv-compact` (on the operator image, as the bus
+  migration's pods are) as its own callout principal, `kv-compact`. It lists each key's
+  last message, headers only, and purges each marker older than 30 minutes up to the
+  marker's own sequence, so a marker younger than that stays for a watcher that hasn't
+  caught up, and a key the gateway writes again while the compact runs keeps its new value
+  (a purge of the whole key, as `nats kv compact` does, took that value too). `kv-compact` holds
+  `STREAM.INFO`, a consumer create filtered to the whole bucket, consumer delete, flow
+  control and `STREAM.PURGE` on `KV_session-state`, and nothing on any other stream, no
+  topic and no account-level request. Neither `provision` nor the gateway holds a purge
+  anywhere. What its grants can't take away: it could read every value in the bucket, the
+  bounded copy of a task's ask included, since its consumer create can't be held to
+  headers only (the compact asks for headers only and reads no value); the purge's subject filter and keep count are body
+  fields, so it could purge the whole bucket, live keys included, not just markers; its
+  consumer delete takes any consumer name on `KV_session-state`, the gateway's own watchers
+  there included (they end, and the gateway makes them again); and its consumer create
+  carries the deliver-subject residue below. A run that fails is one
+  failed Job an hour: no retry, a five-minute deadline, removed an hour after it finishes.
+  The first run after an upgrade can be one: a completed provision Job doesn't show the
+  callouts serve a map with `kv-compact` in it yet. The compact holds every listed
+  marker's key and sequence in memory before it purges, so its pod has its own 768Mi memory limit
+  and a `GOMEMLIMIT` of 640MiB, so the Go runtime collects before the limit rather than
+  letting its heap reach twice the live set; in a bucket near full, a run purges until its
+  deadline and the next hour's carries on. No compact starts while a bus migration holds
+  provisioning; one already running then finishes or fails inside its five-minute deadline.
+
 - `cap` - capability entries per the capability envelope design
   (`docs/architecture/09-capability-envelope.md`), which landed on KV-backed
   capabilities. **Armed 9/9**, and the one bucket here whose grant story is a read
@@ -392,6 +551,14 @@ Seven KV buckets ride the same JetStream deployment:
   every later run's record. Provision and seed hold CREATE and INFO on it for the
   info-then-add guard. The [scheduling design](scheduling-on-profiles.md) owns what a
   record holds (section 4).
+- `SCHEDULE_THREADS` - the home-channel thread each schedule posts into for one UTC day,
+  keyed `<jobKey>.<YYYY-MM-DD>`, so a gateway failover keeps posting into the day's
+  thread. The first post of a day claims the key with a create before it posts, so two
+  replicas overlapping on it open one thread. The gateway is its only reader and writer
+  by grant, with STREAM.INFO and DIRECT.GET on `KV_SCHEDULE_THREADS` and no consumer verb.
+  A 48-hour max age (`--ttl=48h`), a 4KiB value cap and an 8MiB bucket cap. Provision and
+  seed hold CREATE and INFO on it for the info-then-add guard. The
+  [scheduling design](scheduling-on-profiles.md) owns what an entry holds (section 4).
 
 ## Accounts and connection-time authorization
 
@@ -539,10 +706,10 @@ Layout:
   The addressee token in the task subjects (payload spec 0.4) is what makes these grants
   expressible - executor-granularity at connect time, with per-task scoping still the parked
   tightening (9/9): the authority work landed the capability envelope, which scopes the
-  task's AUTHORITY per task without narrowing the subject grants. Narrowing those is staged
-  under #3889: its first PR adds a profile worker's task connection, granted one task's
-  subjects on a dispatcher-signed task credential, and the worker PR removes the pod
-  connection's profile-wide task reach. **Amended 10/1:** "deny by default" holds per side,
+  task's AUTHORITY per task without narrowing the subject grants. For a profile worker
+  those are narrowed under #3889: its task connection is granted one task's
+  subjects on a dispatcher-signed task credential, and its pod
+  connection holds no grant on a task subject. **Amended 10/1:** "deny by default" holds per side,
   and only while that side has entries in it. An empty allow list is nats-server's spelling
   of _unrestricted_, not of _nothing_ (`buildPermissionsFromJwt` builds a side's permission
   object only when that side's allow or deny list is non-empty, and the two sides are
@@ -737,8 +904,10 @@ Layout:
   its consumer names are derived from the pod the API server attested rather than chosen
   by the client, so the grant can name them exactly instead of by prefix. The two
   pre-created `TASKS` durables are the other case: their names are fixed, so a deny can name
-  them exactly too. The real close is a
-  separate account with an export/import, which stays open.
+  them exactly too. `kv-compact`'s consumer create on `KV_session-state` carries the same
+  residue: its name token is any (the compact's consumer name is random) and its deliver
+  subject is the body's, so it can aim a replay of the session registry anywhere. The real
+  close is a separate account with an export/import, which stays open.
 
   **The probe subject.** `a2a.topics.shared.probe` is provisioned into `TOPICS-STATE`
   with **no writer in any user's publish list** - the single deliberate exception to the
@@ -760,7 +929,7 @@ Layout:
   (the auth callout, the agent pod - whose sidecars, the Hermes bridge included, share
   its labels - the A2A gateway, the capability verifier, the AgentProfile dispatcher (when
   rendered), session pods by the spawner's
-  labels, the provision Job,
+  labels, the provision Job, the hourly session-state compact Job,
   and the hand-applied seed Job; **amended 10/6:** and the operator's own pod, by the
   `kubeagents.x-k8s.io/a2a-bus-client: operator` label from the operator's namespace,
   which need not be the agent's; **amended 10/22 (#3655):** and every pod in the
@@ -845,7 +1014,7 @@ Layout:
 
   **Amended 10/21 (#3653):** a second console client, the MCP server (`a2a/cmd/mcp`), under
   the operator flag `A2A_MCP_DOOR=true` and only then. It runs in its own Deployment
-  (`<agent>-a2a-mcp`, from the console image) holding the `console` password, one key of the
+  (`<agent>-a2a-mcp`, from the console image then, the `a2a-tools` image since #8701) holding the `console` password, one key of the
   creds Secret like the console's, and dials 4222 over TLS as `console`; the NATS fence
   admits it on 4222 by label and never on 9222. It adds no principal and no grant: what an
   MCP caller can do on the bus is what the console can. Callers authenticate to the server
@@ -867,7 +1036,10 @@ Layout:
   publish on `chat.notify.gchat`, `chat.notify.slack`, `chat.notify.teams` and `chat.notify.console` (one subject per
   backend the gateway can hold, and the console's) and subscribe on `chat.notify.reply.agent.>`;
   the gateway user gains the matching grants (subscribe on the four request subjects, publish on
-  the reply namespace). No other
+  the reply namespace). **Amended 11/24:** on an eval install (the operator's
+  `A2A_INJECT_BACKEND`), the agent also publishes, and the gateway also subscribes to,
+  `chat.notify.inject`, the inject door's route, with APP's export and TRUSTED's import of it
+  beside the console's; exactly that subject, and none of it is rendered with the flag off. No other
   principal holds either subject. The reply namespace is its own rather than the agent's
   `_INBOX`, so the gateway cannot publish into the inbox where the agent reads its JetStream
   replies. Core NATS, like the console subjects: the provision Job is untouched.
@@ -884,6 +1056,16 @@ Layout:
   card's buttons"), which the bridge relays to session-kv's `POST /v1/board/actions`: the same
   subjects and grants, and only the gateway may publish the request, so no other principal can
   ask the bridge to act; session-kv acts only on cards still `blocked`.
+
+- **The incident route.** A scheduled report the gateway posted, kept in the agent pod's incident
+  store against the thread it landed in (scheduling-on-profiles.md, section 4). The board
+  route's shape: the gateway user gains publish on `chat.incident` and subscribe on
+  `chat.incident.reply.gateway.>`, the bridge user the matching grants, and no other principal
+  holds either, so the gateway gains no session-kv credential. The bridge stores a report only
+  in a thread of a channel this install's chat backend serves (its home channel, or a channel
+  the operator's schedule destinations table names for the platform); it cannot tell whether
+  the gateway posted in that thread, so within a served channel the gateway's word is taken.
+  Core NATS.
 
 - **Bucket access is subject access.** KV and the Object Store ride internal subjects -
   `$KV.{bucket}.>`, `$O.{bucket}.C.>` / `$O.{bucket}.M.>`, plus the `$JS.API` surface for
@@ -928,7 +1110,10 @@ operator has one for itself, keyed on the manager's own ServiceAccount: publish 
 profile gets one narrowed entry, `narrowing: "profile"`, carrying the profile's name and topic
 grants and no subjects. The callout derives that profile pod's task subjects from the
 profile, and its consumer names and inbox from the attested pod name (see the subagent
-profiles spec for why a static entry cannot work there). **Amended 11/2:** the map is cut
+profiles spec for why a static entry cannot work there). **Amended 12/7 (#3889):** the pod's
+own connection derives no task subject. The callout derives the task subjects on a task
+connection only, for the one task that its credential names, with consumer names and an inbox
+from the pod name and the task. **Amended 11/2:** the map is cut
 into numbered ConfigMaps, `<agent>-a2a-authmap-0` through `-<n-1>`, each under a byte budget
 that keeps it below the API server's 1 MiB object limit (the single object crossed it near
 640 bound profiles); every shard carries the whole map's version and `shard`/`shards`
@@ -1283,8 +1468,13 @@ Every connection to the client listener on 4222 is TLS. nats.conf carries a top-
 clear; a client that dials `nats://` is told to upgrade, and one that cannot verify the
 certificate is refused. Every client the operator renders is handed `tls://` on the NATS
 Service name and trusts the bus CA. The monitoring port, 8222, stays plain HTTP: it carries
-health and stats, not payloads or tokens. The operator reads it for one thing, `config_load_time` in
-`/varz`.
+health and stats, not payloads or tokens. The operator reads it by pod IP where it needs one
+particular server: `/varz` for a server's `start`, `config_load_time` and running `version`;
+`/jsz` for the meta group; and `/jsz?streams=true` for the streams each server hosts when the
+meta-group repair judges quorum. The version walk's gate reads both of those `/jsz` forms before
+it lets the walk advance: the meta group, and every stream's replicas current. The stream and config listing,
+`/jsz?streams=true&config=true`, which the bus migration, a reshape and the session cap read,
+goes by the NATS Service name: every server holds a copy of each stream and its config.
 
 **Reloading permissions without a restart.** The bus pod runs nats-io's
 `nats-server-config-reloader` beside nats-server, in one PID namespace. When the kubelet
@@ -1305,7 +1495,8 @@ synced, which can be the old one, so it confirms only when a load time later tha
 arrives, or when it started more than the kubelet's sync window (90 seconds: the sync period
 plus the Secret cache's lag) after the write. A new pod confirms when the API server created
 it after the write, by the operator's own managedFields entry on the live Secret (another manager's later edit doesn't move it). A change to the bus's TLS Secret while a reload is pending (a renewed certificate, which the reloader also acts on) folds every server, so the move that follows re-arms the wait. A reload sent by hand can't be told apart, and is left to whoever sends it. nats-server 2.10 serves no
-config digest to compare instead. A server it can't read, or can't show holds the newest
+config digest to compare instead; 2.11 does, but a rollback can still bring 2.10 back, so the check
+stays on load times until no supported rollback reaches 2.10. A server it can't read, or can't show holds the newest
 write, hasn't loaded the config: the reload stays pending, and so does the profile hold
 below, until every server is confirmed. A pod at an ordinal past what the StatefulSet asks
 for (a scale-down under way), or under a server's name but not the StatefulSet's (a Warning
@@ -1385,6 +1576,8 @@ write, so it does not stop a caller with Secret write access in the namespace, w
 already read the callout's issuer seed there. Anchoring the CA to something only the
 operator writes, such as a fingerprint in the status, is not done yet.
 
+**Update (#8701):** the A2A console is removed. The bus renders no websocket listener, its Service and fence drop 9222, and nats.conf renders no `console` login; the name stays reserved, so no narrowed pod can take its inbox prefix. What follows describes the listener as it was.
+
 **The websocket listener and the console (#3651).** The `websocket { }` block has its own
 `tls { }` on the same serving pair, since nats-server does not apply the top-level block
 to it. Its one in-cluster client is the console server, which dials it as `https` to the
@@ -1407,7 +1600,8 @@ The browser leg is as private as the port-forward: the tunnel runs over the clie
 connection to the API server, and the console pod accepts nothing else. A TLS front for a
 path that leaves the port-forward model (an Ingress or Gateway in front of the console) is
 not rendered; it would terminate on its own certificate for an external name, not the bus
-CA.
+CA. [`console-gateway-access.md`](console-gateway-access.md) proposes how an install's own
+gateway may reach the consoles.
 
 **Rotation.** The reconcile reissues either certificate once fewer than 30 days remain,
 and replaces whichever Secret it cannot use (unparseable, a key that is not the
@@ -1549,8 +1743,10 @@ and the property is what conformance tests.
   randomized exponential backoff with full jitter to connection and reconnection
   attempts. A NATS or callout restart otherwise turns every client into one synchronized
   thundering herd against the callout service and the API server behind its TokenReviews.
-  Test: force a reconnect storm across N clients; assert attempt timestamps spread rather
-  than align.
+  Each dial the server refuses is a callout request too. So once a rebuild's dials have
+  been refused for 25 seconds in a row, the cap rises from 5 to 30 seconds; a shorter refusal is
+  redialed as before (#8752). Test: force a reconnect storm across N clients; assert
+  attempt timestamps spread rather than align.
 
 ## Conformance
 

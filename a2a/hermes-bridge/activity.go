@@ -1741,7 +1741,7 @@ func (b *Bridge) publishArtifactParts(run *taskRun, name string, parts ...lib.Pa
 
 // publishArtifactPartsCtx is publishArtifactParts on the caller's context,
 // for a publish that has to share a budget (publishHandoff, inside
-// finalizeResult's result+terminal budget).
+// finalizeResult's result window).
 func (b *Bridge) publishArtifactPartsCtx(ctx context.Context, run *taskRun, name string, parts ...lib.Part) bool {
 	a := run.act.Load()
 	payload, err := json.Marshal(lib.ArtifactUpdate{
@@ -1768,7 +1768,7 @@ func (b *Bridge) publishArtifactPartsCtx(ctx context.Context, run *taskRun, name
 	// the next part a non-append that replaces the artifact in every fold.
 	// A lost first part costs one entry; a reset costs the whole trace.
 	a.appended[name] = true
-	if err := b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, run.origin.TaskID), env); err != nil {
+	if err := b.c.Publish(ctx, lib.TaskEventsSubject(b.cfg.Profile, run.origin.TaskID), env, lib.WithResend()); err != nil {
 		b.cfg.Logger.Warn("artifact publish failed", "task", run.origin.TaskID, "name", name, "err", err)
 		return false
 	}

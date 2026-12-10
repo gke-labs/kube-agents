@@ -28,8 +28,12 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
 
 // The session-signing key (#5624, Track 7): generated once beside the
@@ -101,9 +105,10 @@ func TestAnUnownedSessionSigningSecretIsRefused(t *testing.T) {
 }
 
 // After a full reconcile the gateway Deployment is the one object that
-// references the session-signing Secret: a volume of the seed alone, mode
-// 0400, mounted read-only by the gateway container, readable through the
-// pod's FSGroup, with the path in its env. Nothing else names the Secret or
+// references the session-signing Secret: a volume of the seed alone,
+// defaultMode 0400 (0440 on the node, once the pod's FSGroup adds group read),
+// mounted read-only by the gateway container, readable through that FSGroup,
+// with the path in its env. Nothing else names the Secret or
 // carries the seed.
 func TestOnlyTheGatewayHoldsTheSessionSigningSeed(t *testing.T) {
 	withDispatcher(t)
@@ -138,14 +143,14 @@ func TestOnlyTheGatewayHoldsTheSessionSigningSeed(t *testing.T) {
 		}
 		seedVolumes++
 		if len(v.Secret.Items) != 1 || v.Secret.Items[0].Key != a2aSessionSigningSeedKey || v.Secret.DefaultMode == nil || *v.Secret.DefaultMode != 0o400 {
-			t.Errorf("the gateway's seed volume %+v, want the seed key alone at mode 0400", v.Secret)
+			t.Errorf("the gateway's seed volume %+v, want the seed key alone at defaultMode 0400", v.Secret)
 		}
 	}
 	if seedVolumes != 1 {
 		t.Errorf("the gateway has %d volumes of the session-signing Secret, want 1", seedVolumes)
 	}
 	if sc := spec.SecurityContext; sc == nil || sc.FSGroup == nil || sc.RunAsUser == nil || *sc.FSGroup != *sc.RunAsUser {
-		t.Errorf("the gateway pod's security context %+v: without FSGroup set to its user's group, the 0400 seed is unreadable", sc)
+		t.Errorf("the gateway pod's security context %+v: without FSGroup set to its user's group, the seed is unreadable to it", sc)
 	}
 	var mounted bool
 	for _, c := range append(append([]corev1.Container{}, spec.InitContainers...), spec.Containers...) {
@@ -169,6 +174,22 @@ func TestOnlyTheGatewayHoldsTheSessionSigningSeed(t *testing.T) {
 	}
 	if !mounted {
 		t.Error("the gateway container does not mount the seed")
+	}
+	// The ceiling the broker holds a session credential to rides beside the
+	// seed, so the gateway never mints one the broker refuses.
+	var ceiling bool
+	for _, c := range spec.Containers {
+		if c.Name != a2aGatewayContainerName {
+			continue
+		}
+		for _, e := range c.Env {
+			if e.Name == credentialProxyTaskCredentialMaxLifetimeEnvVar {
+				ceiling = e.Value == a2aTaskCredentialMaxLifetimeEnv(agent).Value
+			}
+		}
+	}
+	if !ceiling {
+		t.Errorf("the gateway container has no %s, or another value than the broker's", credentialProxyTaskCredentialMaxLifetimeEnvVar)
 	}
 
 	for _, list := range []client.ObjectList{
@@ -269,6 +290,67 @@ func TestTheSessionSigningPublicKeyReachesTheBrokerWithTheSessionRole(t *testing
 	}
 }
 
+// The session gate's lifetime ceiling is the install's maxTaskDeadlineSeconds,
+// rendered once on the broker: by the profile env when a bound AgentProfile
+// gives the broker a profile role, and by the session env without one. A
+// lowered value, compared as a literal, so a hard-coded default fails too.
+func TestTheSessionGateCeilingIsTheInstallsLoweredValueOnce(t *testing.T) {
+	t.Setenv(a2aSessionClusterViewEnvVar, "true")
+	const lowered, want = 1800, "30m0s"
+	for _, withProfile := range []bool{true, false} {
+		name := "no profile"
+		if withProfile {
+			name = "a bound profile"
+		}
+		t.Run(name, func(t *testing.T) {
+			scheme := setupScheme()
+			agent := a2aTestAgent()
+			agent.UID = "agent-uid"
+			agent.Spec.Harness = &agentv1alpha1.HarnessSpec{Tuning: &agentv1alpha1.TuningSpec{
+				Profiles: &agentv1alpha1.ProfileTuning{MaxTaskDeadlineSeconds: ptr.To(lowered)},
+			}}
+			objects := []client.Object{agent}
+			if withProfile {
+				profile := testAgentProfile(agent.Namespace, "auditor")
+				objects = append(objects, &profile, profileNamespaceObject(agent))
+			}
+			cl := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(objects...).
+				WithStatusSubresource(&agentv1alpha1.PlatformAgent{}).
+				WithInterceptorFuncs(fakeServerSideApplyInterceptors()).
+				Build()
+			r := &PlatformAgentReconciler{Client: cl, Scheme: scheme}
+			ctx := context.Background()
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: agent.Name, Namespace: agent.Namespace}}
+			for i := 0; i < 2; i++ {
+				if _, err := r.Reconcile(ctx, req); err != nil {
+					t.Fatalf("Reconcile %d: %v", i+1, err)
+				}
+			}
+			broker := &appsv1.Deployment{}
+			if err := cl.Get(ctx, types.NamespacedName{Name: credentialProxyName(agent), Namespace: agent.Namespace}, broker); err != nil {
+				t.Fatalf("broker Deployment: %v", err)
+			}
+			var env []corev1.EnvVar
+			for _, c := range broker.Spec.Template.Spec.Containers {
+				env = append(env, c.Env...)
+			}
+			// The case is the one it names: the session key is rendered, and
+			// the profile role is or isn't.
+			if _, keys := envValueCount(env, credentialProxySessionSigningKeysEnvVar); keys != 1 {
+				t.Fatalf("%s x%d, want the session view's key once", credentialProxySessionSigningKeysEnvVar, keys)
+			}
+			if _, identities := envValueCount(env, credentialProxyProfileIdentitiesFileEnvVar); (identities == 1) != withProfile {
+				t.Fatalf("%s x%d with a profile %v", credentialProxyProfileIdentitiesFileEnvVar, identities, withProfile)
+			}
+			if value, count := envValueCount(env, credentialProxyTaskCredentialMaxLifetimeEnvVar); count != 1 || value != want {
+				t.Errorf("%s = %q (x%d), want the lowered ceiling %q once", credentialProxyTaskCredentialMaxLifetimeEnvVar, value, count, want)
+			}
+		})
+	}
+}
+
 // A CR's spec.deployment.env can't choose the session keys a broker-side
 // container trusts, or hand one a seed file.
 func TestTheSessionSigningEnvIsReserved(t *testing.T) {
@@ -293,4 +375,24 @@ func secretDataKeys(m map[string][]byte) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// A CR's spec.deployment.env can't choose the bus TLS server name or the bus
+// token file that the broker's revocation process reads.
+func TestTheRevocationProcessBusEnvIsReserved(t *testing.T) {
+	merged := mergeCredentialProxyEnv(nil, []corev1.EnvVar{
+		{Name: a2aNATSTLSServerNameEnv, Value: "theirs.example"},
+		{Name: a2aBusTokenFileEnv, Value: "/tmp/theirs"},
+		{Name: "NATS_URL", Value: "nats://theirs:4222"},
+		{Name: a2aNATSCAFileEnv, Value: "/tmp/theirs-ca"},
+		{Name: "HARMLESS_PLUGIN_SETTING", Value: "kept"},
+	})
+	for _, name := range []string{a2aNATSTLSServerNameEnv, a2aBusTokenFileEnv, "NATS_URL", a2aNATSCAFileEnv} {
+		if _, count := envValueCount(merged, name); count != 0 {
+			t.Errorf("%s survived the merge from spec.deployment.env", name)
+		}
+	}
+	if value, count := envValueCount(merged, "HARMLESS_PLUGIN_SETTING"); count != 1 || value != "kept" {
+		t.Error("the merge dropped an unrelated variable; the reserved list is too wide")
+	}
 }

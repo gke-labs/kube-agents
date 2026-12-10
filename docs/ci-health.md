@@ -17,7 +17,9 @@ repetition's final report under its grading line (`rep N report:`), the
 collector keeps it as `reps[].excerpt`, and the Brief and the run page show
 it beside the grader's reason (builds graded before 2026-09-15 carry none).
 In the same way, a `rep N timing:` line under each grading line carries the
-repetition's `agent_s` and `turn1_s`, which the Cases, Nightly and Trend pages show,
+repetition's `agent_s` and `turn1_s`, which the Cases, Nightly and Trend pages show
+(an `llm_s` the line can also carry, the seconds the model calls of the run's opening
+turn and workers took per `bench/kube_agents_bench/model_time.py`, is not collected),
 and a `rep N shape:` line the shape of the reply it delivered, from which the Nightly
 page shows how many repetitions opened on the answer, the apologies and the answer's
 median length ([SCHEMA.md](../scripts/eval_dashboard/SCHEMA.md) defines them).
@@ -223,7 +225,9 @@ spare again; for drift no re-apply clears, at the time or event the message
 names) — a case whose grade depends on the drifted fixture is recorded as
 infrastructure on a run whose own lease-time scan saw the drift, and a red on such a
 case from a run whose scan could not read the role is the fixture's, not the change's; for pool
-drift, once the pool owner has run the repair the issue carries. Who the
+drift, once the pool owner has run the repair the issue carries, or, for a missing required
+API or platform GSA role, once the fleet reconcile's requirements backfill has held each project
+([`ci-pool-projects.md`](ci-pool-projects.md) section 6.2). Who the
 fleet owner, the pool owner and the person who owns the gate are is recorded
 in [`docs/ownership.md`](ownership.md).
 
@@ -552,7 +556,7 @@ not pool jobs but the validated-capabilities lane's weekly slices, one a suite p
 their record is their logs bucket and nothing else reads a failed build of them. Another,
 `ci-kube-agents-eval-replay-lane`, is the inference-replay lane, watched because it gates nothing
 and publishes no dashboard data, so nothing else reads a failed build of it either. The Slack lane's nightly,
-`ci-kube-agents-eval-nightly-slack`, is not watched: it is advisory, and its cases never red it. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
+`ci-kube-agents-eval-nightly-slack`, is not watched here: its own Prow job is advisory (its cases never red it), and `staging-promotion-pipeline.yml` (`step-3c-check-slack-canary`) gates staging promotion on its last 3 distinct UTC nights being green. `scripts/eval_dashboard/periodics.py` lists them in `WATCHED`, one entry
 per job with its label, its stale window, the report it writes, and the words
 its messages are built from, so adding the next periodic is one entry. The 15-minute tick's `Fetch the watched periodics'
 latest builds` step reads each job's `latest-build.txt` from
@@ -712,7 +716,9 @@ than read only as "not evaluated" on every pull request.
 A repetition graded `infra` under a reason that leads with
 `KUBE_AGENTS_FORGE_UNAVAILABLE` is a forge repetition: every check that errored
 did so because a forge read failed for a while during grading (a 5xx, a dropped
-connection, a GitHub rate limit on grading's own token). It is not a storm
+connection, a GitHub rate limit on grading's own token), or the forge refused
+the case's own pull-request open on the App installation's rate limit after
+its branch was pushed (#7379). It is not a storm
 repetition either, so the storm rule and the pass-rate denominators leave it
 out, and a case whose ungraded repetitions are of this kind, with no storm
 repetition, is classed `forge-unavailable` on the run page (its Do is a
@@ -728,6 +734,17 @@ failed check, no parse error, coverage present, a real run), so an unmarked
 block stays a fail. A case with passes beside a marked block is partial, not passed, since the scorer blocks the case, and the gate comment still comments on a run whose every case is blocked. Six forge repetitions across two pull requests in two hours
 are the forge-outage condition: DEGRADED under its own name, its own
 message and advice, which names the GitHub App's rate limit.
+
+A repetition graded `infra` under a reason that leads with
+`KUBE_AGENTS_NOT_INDEPENDENT` is a dependent repetition: the harness
+marked it not independent of an earlier repetition, because cards an earlier
+run's purge owed were still on the board when it started or, on the inject
+transport's board-session wait, a card it waited on was filed before it started, so what it graded may be the earlier run's
+work. It is not a storm repetition either, so the storm rule and the pass-rate
+denominators leave it out, and a case whose ungraded repetitions are all of
+this kind is classed `not-independent` on the run page (its Do is a retest).
+No condition counts these repetitions: a leftover card is the eval's own
+hygiene, not weather across pull requests.
 
 Three other shapes get a comment, each one line with the same marker and
 dedupe. A run the suite marked **not evaluated** — an admitted case, or every
@@ -754,9 +771,11 @@ When every lost case lost its checks to a forge read that failed during
 grading, the box names that stage instead ("a forge read failed during
 grading, so the checks that read it could not be evaluated"), and when every
 lost case hit the delegation ceiling it says delegated work was still running
-when the harness stopped waiting: the agent ran in both. A mix of the two says
+when the harness stopped waiting: the agent ran in both. When every lost case
+was not independent of an earlier repetition it says an earlier repetition's
+cards reached them, so they were set aside. A mix of these says
 the agent ran but the harness could not grade the result; any other mix keeps
-the wording above. Beside any of these three stages the storm line below, and its link to the
+the wording above. Beside any of these stages the storm line below, and its link to the
 brief, are left out, so they cannot read as their cause. When every recorded case was lost the box says so. While `health.json`'s
 condition is `storm` it adds "a quota storm is declared on the gate right
 now" and links the brief, with no case names in the link. A gate case that
@@ -1873,8 +1892,13 @@ run passes with is said the other way round: the verifier lists those in
 `LEASE_SILENT_FINDINGS` (today `gke/host-otel-scope`, a host cluster that serves
 the lease and exports no traces; the one case that reads those traces,
 `observability-trace-latency-brokered`, runs in the nightly and fails its report
-check on such a cluster, while a presubmit run still passes the lease; and
-`iam/compute-sweeper/missing`, which fails only the Compute plant sweep),
+check on such a cluster, while a presubmit run still passes the lease;
+`iam/compute-sweeper/missing`, which fails only the Compute plant sweep;
+`iam/platform-gsa/missing/calendar-mode-advice-role`, a project whose agent
+lacks the one permission only a nightly-only case exercises; and
+`iam/fleet-reconciler/missing/roles/iam.roleAdmin` and
+`…/roles/serviceusage.serviceUsageAdmin`, which only the reconcile's requirements
+backfill uses),
 `health.py` splits the firing findings once,
 into the incident's `passes_leases` and `reds_runs` with the projects one of
 the latter is on under `reds_runs_projects` (the `pool_state` block carries the

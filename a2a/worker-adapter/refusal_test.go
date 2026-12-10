@@ -49,24 +49,12 @@ func loadRefusalCases(t *testing.T) []refusalCase {
 	return doc.Cases
 }
 
-// claudeToolCall is a tool call and its result as Claude Code's stream-json
-// prints them: an assistant line with the tool_use, then a user line with
-// the tool_result that answers it.
-func claudeToolCall(t *testing.T, id, command, result string, failed bool) []string {
+// toolStep is a shell tool call and its result as core-agent-harness prints
+// them: a tool_call line, then the tool_result line that answers it.
+func toolStep(t *testing.T, id, command, result string, failed bool) []string {
 	t.Helper()
-	use := mustJSON(t, map[string]any{
-		"type": "assistant",
-		"message": map[string]any{"content": []any{map[string]any{
-			"type": "tool_use", "id": id, "name": "Bash",
-			"input": map[string]any{"command": command, "description": "run it"},
-		}}},
-	})
-	res := mustJSON(t, map[string]any{
-		"type": "user",
-		"message": map[string]any{"role": "user", "content": []any{map[string]any{
-			"type": "tool_result", "tool_use_id": id, "content": result, "is_error": failed,
-		}}},
-	})
+	use := mustJSON(t, map[string]any{"type": "tool_call", "id": id, "tool": "bash", "input": map[string]any{"command": command}})
+	res := mustJSON(t, map[string]any{"type": "tool_result", "id": id, "tool": "bash", "text": result, "failed": failed})
 	return []string{use, res}
 }
 
@@ -109,11 +97,11 @@ func refusalStub(t *testing.T, records, first, rest []string, pause int, pidFile
 	if err := os.WriteFile(firstFile, []byte(strings.Join(first, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(restFile, []byte(strings.Join(append(rest, `{"type":"result","subtype":"success","result":"finished the task"}`), "\n")+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(restFile, []byte(strings.Join(append(rest, `{"type":"result","text":"finished the task"}`), "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return stub(t, fmt.Sprintf(`
-echo '{"type":"system","subtype":"init","session_id":"stub-refusal"}'
+echo '{"type":"init","session":"stub-refusal","model":"m"}'
 echo "$$" > %[1]s.tmp && mv %[1]s.tmp %[1]s
 read first || exit 1
 if [ -n "${%[6]s:-}" ] && [ -s %[7]s ]; then cat %[7]s >> "${%[6]s}" 2>/dev/null || true; fi
@@ -200,7 +188,7 @@ func (r refusalRun) run(t *testing.T) (runOutcome, string, string, string) {
 // innocuousCall is a shim-routed call whose output carries nothing of a
 // refusal.
 func innocuousCall(t *testing.T, id string) []string {
-	return claudeToolCall(t, id, "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "exit status 77", true)
+	return toolStep(t, id, "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "exit status 77", true)
 }
 
 func assertCompleted(t *testing.T, out runOutcome, markerFile string) {
@@ -222,7 +210,7 @@ func TestWriteRefusalRecordStopsTheHarness(t *testing.T) {
 	out, text, pidFile, markerFile := refusalRun{
 		taskID:     task,
 		records:    []string{refusalRecord(t, true, "kubernetes.read-only", "scale", task)},
-		first:      claudeToolCall(t, "toolu_1", "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "partial output from kube-dns", true),
+		first:      toolStep(t, "toolu_1", "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "partial output from kube-dns", true),
 		stop:       true,
 		expectStop: true,
 	}.run(t)
@@ -282,7 +270,7 @@ func TestWriteRefusalTextWithoutARecordDoesNotHalt(t *testing.T) {
 			if !strings.Contains(c.Result, "policy rule: kubernetes.read-only") || !strings.Contains(c.Result, "refused however it is attempted") {
 				t.Fatalf("%s: not a verbatim definitive refusal block: %q", c.Name, c.Result)
 			}
-			calls = append(calls, claudeToolCall(t, fmt.Sprintf("toolu_%d", i), c.Command, c.Result, c.Failed)...)
+			calls = append(calls, toolStep(t, fmt.Sprintf("toolu_%d", i), c.Command, c.Result, c.Failed)...)
 		}
 	}
 	if len(calls) == 0 {
@@ -446,7 +434,7 @@ func TestSessionTurnStopsAtAWriteAttempt(t *testing.T) {
 	out, text, pidFile, markerFile := refusalRun{
 		taskID:     task,
 		records:    []string{refusalRecord(t, true, writeAttemptRule, "scale", task)},
-		first:      claudeToolCall(t, "toolu_1", "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "Error from server (Forbidden)", true),
+		first:      toolStep(t, "toolu_1", "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "Error from server (Forbidden)", true),
 		stop:       true,
 		expectStop: true,
 		sessionDir: dir,
@@ -458,12 +446,71 @@ func TestSessionTurnStopsAtAWriteAttempt(t *testing.T) {
 	if _, err := os.Stat(markerFile); err == nil {
 		t.Fatal("the harness ran on past the write attempt")
 	}
-	if !strings.HasPrefix(text, "reason: write-refused - ") || !strings.Contains(text, "kubectl scale was not made; writes are refused here.") {
+	if !strings.HasPrefix(text, "reason: write-refused - ") || !strings.Contains(text, "the turn stopped after it attempted a change: kubectl scale was not made; writes are refused here.") {
 		t.Fatalf("terminal %q", text)
 	}
 	for _, claim := range []string{"rule refused", "credential broker", "Forbidden", "kube-dns"} {
 		if strings.Contains(text, claim) {
 			t.Fatalf("terminal carries %q: %q", claim, text)
+		}
+	}
+}
+
+// TestProfileTaskStopsAtAWriteAttempt: a profile task, whose record file is
+// the one its worker made and not a session pod's per-turn directory, stops
+// at the kubectl wrapper's write-attempt record, and the reason says the task
+// stopped, without claiming a server refused it. With no record the same task
+// runs to its end, whatever the tool result says.
+func TestProfileTaskStopsAtAWriteAttempt(t *testing.T) {
+	const task = "task-profile-attempt-1"
+	out, text, pidFile, markerFile := refusalRun{
+		taskID:     task,
+		records:    []string{refusalRecord(t, true, writeAttemptRule, "scale", task)},
+		first:      toolStep(t, "toolu_1", "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "Error from server (Forbidden)", true),
+		stop:       true,
+		expectStop: true,
+	}.run(t)
+	if out.err != nil || out.res.State != lib.StateFailed {
+		t.Fatalf("run: state=%q err=%v", out.res.State, out.err)
+	}
+	waitDead(t, pidFile)
+	if _, err := os.Stat(markerFile); err == nil {
+		t.Fatal("the harness ran on past the write attempt")
+	}
+	if !strings.HasPrefix(text, "reason: write-refused - ") || !strings.Contains(text, "the task stopped after it attempted a change: kubectl scale was not made; writes are refused here.") {
+		t.Fatalf("terminal %q", text)
+	}
+	for _, claim := range []string{"the turn stopped", "rule refused", "credential broker", "Forbidden", "kube-dns"} {
+		if strings.Contains(text, claim) {
+			t.Fatalf("terminal carries %q: %q", claim, text)
+		}
+	}
+
+	const none = "task-profile-attempt-2"
+	out, _, _, markerFile = refusalRun{
+		taskID: none,
+		first:  toolStep(t, "toolu_1", "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "Error from server (Forbidden)", true),
+		stop:   true,
+	}.run(t)
+	assertCompleted(t, out, markerFile)
+}
+
+// TestWriteRefusedReasonNamesWhatStopped: a write attempt's reason says the
+// turn stopped on a session pod and the task stopped for a profile task; a
+// broker rule's reason is the same either way.
+func TestWriteRefusedReasonNamesWhatStopped(t *testing.T) {
+	attempt := &writeRefusal{rule: writeAttemptRule, verb: "scale"}
+	if got, want := writeRefusedReason(attempt, true), "reason: write-refused - the turn stopped after it attempted a change: kubectl scale was not made; writes are refused here."; got != want {
+		t.Fatalf("session reason %q, want %q", got, want)
+	}
+	if got, want := writeRefusedReason(attempt, false), "reason: write-refused - the task stopped after it attempted a change: kubectl scale was not made; writes are refused here."; got != want {
+		t.Fatalf("profile reason %q, want %q", got, want)
+	}
+	broker := &writeRefusal{rule: "kubernetes.read-only", verb: "scale"}
+	const want = "reason: write-refused - the task stopped after a write refusal: the credential broker's kubernetes.read-only rule refused the verb scale; the change was not made."
+	for _, sessionTurn := range []bool{true, false} {
+		if got := writeRefusedReason(broker, sessionTurn); got != want {
+			t.Fatalf("broker reason (sessionTurn=%v) %q, want %q", sessionTurn, got, want)
 		}
 	}
 }
@@ -601,6 +648,31 @@ func TestReadCountsOnlyTheStopRules(t *testing.T) {
 	}
 }
 
+// TestProfileReadCountsTheWriteAttemptBesideTheBrokerRules: a profile task's
+// read counts the kubectl wrapper's write attempt and still counts each of
+// the broker's two rules; a write attempt with a verb no kubectl write has is
+// skipped, and an empty file is no record.
+func TestProfileReadCountsTheWriteAttemptBesideTheBrokerRules(t *testing.T) {
+	path := filepath.Join(t.TempDir(), writeRefusalFileName)
+	for _, rule := range []string{writeAttemptRule, "kubernetes.read-only", "caller.kubectl-flag"} {
+		if err := os.WriteFile(path, []byte(refusalRecord(t, true, rule, "rollout restart", "t1")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := readWriteRefusal(path, "t1"); err != nil || r == nil || r.rule != rule || r.verb != "rollout restart" {
+			t.Fatalf("profile read of %s = %+v, %v; want its rollout restart", rule, r, err)
+		}
+	}
+	odd := refusalRecord(t, true, writeAttemptRule, "http://x.example/y", "t1")
+	for _, text := range []string{odd + "\n", ""} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := readWriteRefusal(path, "t1"); err != nil || r != nil {
+			t.Fatalf("profile read of %q = %+v, %v; want none", text, r, err)
+		}
+	}
+}
+
 // TestAProfileWorkerStopsATaskAtItsRecordedWriteRefusal: through the profile
 // worker's own start, the record file is made beside the task token and named
 // to the harness with the task's id. A record the harness's broker client
@@ -609,19 +681,19 @@ func TestReadCountsOnlyTheStopRules(t *testing.T) {
 func TestAProfileWorkerStopsATaskAtItsRecordedWriteRefusal(t *testing.T) {
 	url := startServer(t)
 	d := newFakeDispatcher(t, url)
-	call := claudeToolCall(t, "toolu_1", "kubectl annotate deploy/x a=b", "exit status 77", true)
+	call := toolStep(t, "toolu_1", "kubectl annotate deploy/x a=b", "exit status 77", true)
 	dir := t.TempDir()
 	callFile := filepath.Join(dir, "call.jsonl")
 	if err := os.WriteFile(callFile, []byte(strings.Join(call, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	harness := stub(t, fmt.Sprintf(`
-echo '{"type":"system","subtype":"init","session_id":"pw-refusal"}'
+echo '{"type":"init","session":"pw-refusal","model":"m"}'
 read first || exit 1
 printf '{"write_refusal":true,"rule":"kubernetes.read-only","verb":"annotate","route":"/v1/exec","time":"2026-11-23T00:00:00Z","task":"%%s"}\n' "$%[1]s" >> "$%[2]s"
 cat %[3]s
 sleep 10
-echo '{"type":"result","subtype":"success","result":"finished the task"}'
+echo '{"type":"result","text":"finished the task"}'
 `, EnvWriteRefusalTask, EnvWriteRefusalFile, callFile))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -694,5 +766,39 @@ func TestTheRecordsNamesAgreeWithTheBrokerClient(t *testing.T) {
 		if line[1] != tc.want {
 			t.Errorf("%s = %q in Python, %q in Go", tc.constant, line[1], tc.want)
 		}
+	}
+}
+
+// A stream stopped for a write refusal publishes no held tail: the turn
+// failed on the refusal, and prose it was still writing goes no further.
+func TestAStreamStoppedForARefusalPublishesNoHeldTail(t *testing.T) {
+	const task = "task-refusal-tail"
+	url := startServer(t)
+	c := testClient(t, url)
+	session := "chat-" + task
+	submit(t, c, session, task, "look at kube-dns")
+	dir := t.TempDir()
+	recordFile := filepath.Join(dir, writeRefusalFileName)
+	if err := os.WriteFile(recordFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	call := toolStep(t, "toolu_1", "kubectl scale deploy/kube-dns -n kube-system --replicas=3", "exit status 77", true)
+	first := []string{call[0], mustJSON(t, map[string]any{"type": "text", "text": "Scaling it.\n[ne"}), call[1]}
+	cfg := adapterConfig(url, task, session, refusalStub(t,
+		[]string{refusalRecord(t, true, "kubernetes.read-only", "scale", task)}, first, nil, 10,
+		filepath.Join(dir, "pid"), filepath.Join(dir, "reached-the-rest")))
+	cfg.StopOnWriteRefusal = true
+	cfg.WriteRefusalFile = recordFile
+	cfg.HarnessEnv = append(cfg.HarnessEnv, EnvWriteRefusalFile+"="+recordFile, EnvWriteRefusalTask+"="+task)
+	out := waitOutcome(t, runAdapter(context.Background(), cfg), 5*time.Second)
+	if out.res.State != lib.StateFailed {
+		t.Fatalf("state %q err %v, want failed on the refusal", out.res.State, out.err)
+	}
+	progress := artifactText(foldTask(t, c, session, task), lib.ArtifactProgress)
+	if !strings.Contains(progress, "Scaling it.") {
+		t.Fatalf("progress %q, want the prose ahead of the held tail", progress)
+	}
+	if strings.Contains(progress, "[ne") {
+		t.Errorf("progress %q carries the held tail of a refused stream", progress)
 	}
 }

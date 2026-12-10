@@ -11,14 +11,18 @@ They also hold the log rule in the relay's body step
 (CredentialProxyHandler._api_relay_body): a profile caller's Logging filter
 gets the clause that leaves out the container logs of the profile namespace
 and of the platform namespace, and a filter that can't take it is refused.
+That step also refuses the read, with a scope rule, when the broker can't
+read the scope file.
 The route table still refuses the profile role on the relay; a test here
 widens it for its own server.
 """
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -28,6 +32,7 @@ from unittest import mock
 
 import api_policy
 import credential_proxy
+import instance_metadata
 import scope_exclude
 import task_confinement
 import task_credential
@@ -50,8 +55,14 @@ NAMESPACE_CLAUSE = (
     'NOT (resource.type="k8s_container" AND '
     'resource.labels.namespace_name=~"^(kubeagents-profiles|kubeagents-system)$")'
 )
-OTHER_CLUSTER_CLAUSE = 'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+OTHER_CLUSTER_CLAUSE = (
+    'NOT resource.labels.cluster_name=~"^(cluster-b)$"'
+    ' AND NOT labels."compute.googleapis.com/resource_name"=~"^gk[e3]-(cluster-b-)" AND NOT protoPayload.resourceName=~"/(instances|disks|instanceGroupManagers|instanceGroups|instanceTemplates|firewalls|addresses|forwardingRules)/gk[e3]-(cluster-b-)"'
+)
 CALLER_FILTER = "severity>=ERROR"
+# Every caller's Logging read also leaves out Compute Engine audit entries
+# other than the kept methods (instance_metadata), ANDed on last.
+INSERTS = instance_metadata.COMPUTE_AUDIT_CLAUSE
 
 
 def get_paths(project: str) -> dict[str, tuple[str, str]]:
@@ -534,13 +545,13 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.widen()
         status, body = self.logging_read()
         self.assertEqual(200, status, body)
-        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {NAMESPACE_CLAUSE}", self.forwarded_filter())
+        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter())
 
     def test_a_logging_read_with_no_filter_gets_the_clause_as_its_filter(self):
         self.widen()
         status, body = self.logging_read(filter_text=None)
         self.assertEqual(200, status, body)
-        self.assertEqual(NAMESPACE_CLAUSE, self.forwarded_filter())
+        self.assertEqual(f"{NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter())
 
     def test_a_logging_read_gets_both_clauses_while_the_install_excludes_another_cluster(self):
         self.widen()
@@ -548,7 +559,7 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         status, body = self.logging_read()
         self.assertEqual(200, status, body)
         self.assertEqual(
-            f"(\n{CALLER_FILTER}\n) AND {OTHER_CLUSTER_CLAUSE} AND {NAMESPACE_CLAUSE}", self.forwarded_filter(),
+            f"(\n{CALLER_FILTER}\n) AND {OTHER_CLUSTER_CLAUSE} AND {NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter(),
         )
 
     def test_a_filter_that_names_the_namespaces_can_not_shed_the_clause(self):
@@ -556,7 +567,7 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         asked = 'resource.labels.namespace_name="kubeagents-system" OR severity>=DEFAULT'
         status, body = self.logging_read(filter_text=asked)
         self.assertEqual(200, status, body)
-        self.assertEqual(f"(\n{asked}\n) AND {NAMESPACE_CLAUSE}", self.forwarded_filter())
+        self.assertEqual(f"(\n{asked}\n) AND {NAMESPACE_CLAUSE} AND {INSERTS}", self.forwarded_filter())
 
     def test_a_filter_that_could_swallow_the_clause_is_refused_with_no_cluster_excluded(self):
         self.widen()
@@ -579,7 +590,7 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assert_refused(answer, task_confinement.RULE_PROFILE_LOG_READ)
         self.assertEqual(credential_proxy.cluster_metadata_scope.WITHHELD_NAMESPACES_UNKNOWN, answer[1]["message"])
 
-    def test_the_shell_role_gets_no_namespace_clause(self):
+    def test_the_shell_role_gets_no_namespace_clause_and_the_inserts_clause(self):
         self.widen()
         CredentialProxyHandler.authenticator = _StubAuthenticator(
             credential_proxy.Principal(
@@ -588,13 +599,70 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         )
         status, body = self.logging_read(token=None)
         self.assertEqual(200, status, body)
-        self.assertEqual(CALLER_FILTER, self.forwarded_filter())
-        # And with a cluster excluded it gets the cluster clause alone, as before.
+        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {INSERTS}", self.forwarded_filter())
+        # And with a cluster excluded the cluster clause, then the inserts clause.
         self.relay.fetches.clear()
         CredentialProxyHandler.exclusions = exclusions_for(self, excluded=(OTHER_CLUSTER,))
         status, body = self.logging_read(token=None)
         self.assertEqual(200, status, body)
-        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {OTHER_CLUSTER_CLAUSE}", self.forwarded_filter())
+        self.assertEqual(f"(\n{CALLER_FILTER}\n) AND {OTHER_CLUSTER_CLAUSE} AND {INSERTS}", self.forwarded_filter())
+
+    # A page of the stand-in upstream, for the answers below.
+    PAGE = {"timeSeries": [{"metric": {"type": "a-metric-of-the-upstream"}}]}
+
+    def upstream_answers(self, answer):
+        """Make the stand-in upstream answer `answer` from here on."""
+        self.relay.fetch = lambda *_args, **_kwargs: answer
+
+    def test_an_answer_with_a_body_in_a_content_coding_is_a_502_for_a_profile_caller(self):
+        # The relay asks the upstream for no content coding and decodes none.
+        # A caller of REDACTED_OUTPUT_ROLES gets the broker's own two fields
+        # and no byte of the upstream body.
+        self.widen()
+        self.upstream_answers(credential_proxy.ApiRelayResponse(
+            status=200, content_type="application/json", body=gzip.compress(json.dumps(self.PAGE).encode()),
+            content_coding="gzip",
+        ))
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            status, answer = self.get("gcp.api.monitoring.timeseries-list")
+        self.assertEqual(502, status, answer)
+        self.assertEqual(
+            {"error": credential_proxy.API_RELAY_REPLY_CODED_MESSAGE, "code": credential_proxy.API_RELAY_REPLY_CODED_CODE},
+            answer,
+        )
+        messages = [record.getMessage() for record in logs.records]
+        self.assertEqual(
+            [("api", credential_proxy.AUDIT_STATUS_STARTED), ("api reply coded", credential_proxy.AUDIT_STATUS_FAILED)],
+            [
+                (record.getMessage().split(" request_id=", 1)[0], getattr(record, credential_proxy.AUDIT_EXTRA_KEY)["status"])
+                for record in logs.records
+                if hasattr(record, credential_proxy.AUDIT_EXTRA_KEY)
+            ],
+            messages,
+        )
+        self.assertFalse(any("api forwarded" in message for message in messages), messages)
+
+    def test_an_answer_with_no_content_coding_or_with_no_body_is_relayed_to_a_profile_caller(self):
+        self.widen()
+        for name, upstream, relayed in (
+            (
+                "no content coding",
+                credential_proxy.ApiRelayResponse(
+                    status=200, content_type="application/json", body=json.dumps(self.PAGE).encode(),
+                ),
+                self.PAGE,
+            ),
+            (
+                "a content coding and no body",
+                credential_proxy.ApiRelayResponse(
+                    status=200, content_type="application/json", body=b"", content_coding="gzip",
+                ),
+                {},
+            ),
+        ):
+            with self.subTest(name):
+                self.upstream_answers(upstream)
+                self.assertEqual((200, relayed), self.get("gcp.api.monitoring.timeseries-list"))
 
     def test_another_project_is_refused(self):
         self.widen()
@@ -691,6 +759,104 @@ class ProfileApiRelayRouteTest(unittest.TestCase):
         self.assertEqual(200, status, body)
         self.assertEqual(1, len(lines), lines)
         self.assertTrue(lines[0].endswith(f"resource=projects/{TARGET.project}"), lines)
+
+    def test_a_refusal_for_a_profile_caller_leaves_one_blocked_audit_record(self):
+        # The audit record of a refusal is on its warning line: the verdict
+        # `blocked` and the rule of the answer. A refused read writes no other
+        # verdict between `started` and its answer.
+        self.widen()
+        profile_line = credential_proxy.API_RELAY_PROFILE_REFUSED_LOG.split("%", 1)[0]
+        log_rule_line = credential_proxy.API_RELAY_BLOCKED_LOG.split("%", 1)[0]
+        for name, read, rule, line in (
+            (
+                "a GET for another project",
+                lambda: self.get("gcp.api.monitoring.timeseries-list", project=OTHER_PROJECT),
+                task_confinement.RULE_TASK_TARGET,
+                profile_line,
+            ),
+            (
+                "an entry outside the profile set",
+                lambda: self.request("GET", GKE_HOST, gke_paths(TARGET.project)[api_policy.GKE_CLUSTER_LIST_RULE]),
+                credential_proxy.RULE_PROFILE_API_RELAY_ENTRY,
+                profile_line,
+            ),
+            (
+                "a Logging read for another project",
+                lambda: self.logging_read(project=OTHER_PROJECT),
+                task_confinement.RULE_TASK_TARGET,
+                profile_line,
+            ),
+            # The body step's refusal for the log rule writes the policy's refusal line.
+            (
+                "a Logging filter that can't take the clause of the log rule",
+                lambda: self.logging_read(filter_text="(severity>=ERROR"),
+                task_confinement.RULE_PROFILE_LOG_READ,
+                log_rule_line,
+            ),
+        ):
+            with self.subTest(name):
+                with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+                    answer = read()
+                self.assert_refused(answer, rule)
+                messages = [record.getMessage() for record in logs.records]
+                refusals = [record for record in logs.records if record.getMessage().startswith(line)]
+                self.assertEqual(1, len(refusals), messages)
+                self.assertEqual(logging.WARNING, refusals[0].levelno)
+                self.assertTrue(refusals[0].getMessage().endswith(f"rule={rule}"), messages)
+                audit = getattr(refusals[0], credential_proxy.AUDIT_EXTRA_KEY, {})
+                self.assertEqual(credential_proxy.AUDIT_STATUS_BLOCKED, audit.get("status"), audit)
+                self.assertEqual(rule, audit.get("rule"), audit)
+                self.assertEqual(credential_proxy.API_RELAY_AUDIT_TOOL, audit.get("tool"), audit)
+                self.assertEqual(
+                    [credential_proxy.AUDIT_STATUS_STARTED, credential_proxy.AUDIT_STATUS_BLOCKED],
+                    [
+                        getattr(record, credential_proxy.AUDIT_EXTRA_KEY)["status"]
+                        for record in logs.records
+                        if hasattr(record, credential_proxy.AUDIT_EXTRA_KEY)
+                    ],
+                    messages,
+                )
+
+    def test_a_logging_read_is_refused_in_the_body_step_when_the_scope_file_can_not_be_read(self):
+        # The body step asks the scope file for the clause of the excluded
+        # clusters before the profile check runs, so the refusal is its own:
+        # the answer and the line `scope refusal` (_refuse_excluded_cluster).
+        self.widen()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        missing = os.path.join(folder.name, "scope.json")
+        exclusions = scope_exclude.Exclusions(path=lambda: missing, holds=scope_exclude.Holds(path=lambda: ""))
+        CredentialProxyHandler.exclusions = exclusions
+        with self.assertRaises(scope_exclude.ExcludedCluster) as body_step:
+            exclusions.log_exclusion_clause()
+        rule = scope_exclude.RULE_EXCLUDE_UNREADABLE
+        self.assertEqual(rule, body_step.exception.rule)
+        with self.assertLogs(credential_proxy.LOGGER, level="INFO") as logs:
+            answer = self.logging_read()
+        # The message of the body step's read. The profile check refuses the
+        # same file with another message, so this is not its answer.
+        self.assert_refused(answer, rule, str(body_step.exception))
+        messages = [record.getMessage() for record in logs.records]
+        # The audit record of the refusal is on the warning line. Without the
+        # line, the read leaves `started` and no verdict.
+        refusals = [record for record in logs.records if record.getMessage().startswith("scope refusal ")]
+        self.assertEqual(1, len(refusals), messages)
+        self.assertEqual(logging.WARNING, refusals[0].levelno)
+        self.assertIn(f" rule={rule} ", refusals[0].getMessage())
+        audit = getattr(refusals[0], credential_proxy.AUDIT_EXTRA_KEY, {})
+        self.assertEqual(credential_proxy.AUDIT_STATUS_BLOCKED, audit.get("status"), audit)
+        self.assertEqual(rule, audit.get("rule"), audit)
+        self.assertEqual(credential_proxy.API_RELAY_AUDIT_TOOL, audit.get("tool"), audit)
+        # One verdict: the profile check, which reads the same file, adds no second one.
+        self.assertEqual(
+            [credential_proxy.AUDIT_STATUS_STARTED, credential_proxy.AUDIT_STATUS_BLOCKED],
+            [
+                getattr(record, credential_proxy.AUDIT_EXTRA_KEY)["status"]
+                for record in logs.records
+                if hasattr(record, credential_proxy.AUDIT_EXTRA_KEY)
+            ],
+            messages,
+        )
 
     def test_an_exec_pod_holds_a_profile_caller_the_same_way(self):
         # The exec tier serves the relay too (credential_proxy.exec_pod_serves).

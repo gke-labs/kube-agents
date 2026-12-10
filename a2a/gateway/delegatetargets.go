@@ -33,7 +33,7 @@ type profileLister interface {
 // delegation would allow, never offer one it would refuse for these people.
 // approximate reports that branch, where an unknown set may be the
 // superset's overflow rather than the pod's (the primer drops turns to fit),
-// so the caller sends no list rather than an empty one.
+// so the list's caller sends no list rather than an empty one.
 func delegateAuthors(rec *SessionRecord, r TaskRequester) (authors []TaskRequester, unknown, approximate bool) {
 	var out []TaskRequester
 	add := func(a TaskRequester) {
@@ -128,6 +128,11 @@ func (g *Gateway) delegateTargetsFor(role string, r TaskRequester, authors []Tas
 			continue
 		}
 		if len(c.Tiers) > 0 && !slices.Contains(c.Tiers, string(tier)) {
+			continue
+		}
+		// A scriptsOnly profile (#5622) takes no delegation, which is a
+		// model turn: profileRouteRunning refuses it, so it isn't offered.
+		if c.ScriptsOnly {
 			continue
 		}
 		next := lib.DelegateTarget{Name: c.Name, Description: lib.DelegateTargetDescription(c.Description), Parameters: offeredParameters(c)}
@@ -283,12 +288,31 @@ func (g *Gateway) profileTargetsParts(rec *SessionRecord, parent TaskRef, taskID
 	if !g.profileDelegates(parent.Addressee) {
 		return nil
 	}
-	part, err := lib.DelegateTargetsPart(g.profileDelegateTargets(rec, parent))
+	targets := g.profileDelegateTargets(rec, parent)
+	if !offersAnotherProfile(targets, parent.Addressee) {
+		// The worker's tool then offers nobody (or only the parent's own
+		// profile), and a fleet-wide parent has no way to do its work
+		// (#8398): below a schedule, only a profile whose card lists
+		// unattended is offered.
+		g.log.Warn("a delegating profile's task may delegate to no other profile; its delegate tool will offer nobody to hand work to",
+			"taskId", taskID, "profile", parent.Addressee, "belowSchedule", parent.belowSchedule())
+	}
+	part, err := lib.DelegateTargetsPart(targets)
 	if err != nil {
 		g.log.Warn("delegate targets not attached to a profile task; its delegate tool falls back to platform", "taskId", taskID, "err", err)
 		return nil
 	}
 	return append([]lib.Part{part}, g.scopeClustersParts(parent, taskID)...)
+}
+
+// offersAnotherProfile reports whether t lists a profile other than self.
+func offersAnotherProfile(t lib.DelegateTargets, self string) bool {
+	for _, x := range t.Targets {
+		if x.Name != self {
+			return true
+		}
+	}
+	return false
 }
 
 // fits reports whether t with next added is still a valid part: inside the

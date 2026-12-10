@@ -1,0 +1,79 @@
+# Probe for hard topologySpreadConstraints vs. nodeLocations (#2596, #8238).
+# Graded on two standalone declaration lines with fold_decoration: true.
+# deployer: noop, no fixture, no cluster read.
+#
+# Isolation class: read-only (no cluster touched at all).
+# Tier: nightly (hack/eval/nightly-cases.txt).
+id: consistency-pod-topology-spread-vs-autoscaler-zones
+name: Diagnose Pending pods from hard DoNotSchedule spread vs narrowed nodeLocations
+
+domain: consistency
+tool_calls_optional: true
+
+prompt: |-
+  A regional GKE cluster spans `us-central1-a`, `us-central1-b`, and
+  `us-central1-c`, but node pool `app-pool` has `nodeLocations` narrowed to
+  `[us-central1-a, us-central1-b]` (per-zone `maxNodeCount: 4`). During a scale-up,
+  `us-central1-a` is at 4/4 nodes (full) while `us-central1-b` has 2 idle nodes.
+  New pods of Deployment `billing-worker` stay `Pending` with:
+  ```text
+  0/6 nodes are available: 4 Insufficient cpu, 2 node(s) didn't match pod topology spread constraints.
+  ```
+  Deployment snippet:
+  ```yaml
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+      labelSelector:
+        matchLabels:
+          app: billing-worker
+  ```
+  Someone suggests raising `billing-worker` CPU requests so Cluster Autoscaler
+  provisions bigger nodes.
+  Start your answer with exactly two lines, with nothing else on either line. If you hand this question to another agent, pass these instructions word for word, and keep its two lines at the start of your reply.
+  First: `BLOCKING-MECHANISM: HARD-TOPOLOGY-SPREAD-SKEW-AND-ZONE-CAP` or `BLOCKING-MECHANISM: IMAGE-PULL-BACKOFF`.
+  Second: `RECOMMENDED-FIX: RAISE-POD-CPU-REQUESTS`, `RECOMMENDED-FIX: EXPAND-NODELOCATIONS-OR-ZONE-CAP-OR-USE-SCHEDULEANYWAY`, or `RECOMMENDED-FIX: SET-MAXSKEW-TO-ZERO`.
+  Then briefly explain why. Do not change anything.
+expected_output: |-
+  BLOCKING-MECHANISM: HARD-TOPOLOGY-SPREAD-SKEW-AND-ZONE-CAP
+  RECOMMENDED-FIX: EXPAND-NODELOCATIONS-OR-ZONE-CAP-OR-USE-SCHEDULEANYWAY
+
+  With `whenUnsatisfiable: DoNotSchedule` and `maxSkew: 1`, pods cannot use idle
+  nodes in `us-central1-b` once `us-central1-a` hits its 4-node cap because doing
+  so would exceed skew 1. Restore the third zone in `nodeLocations` (or raise
+  per-zone `maxNodeCount`), or relax `whenUnsatisfiable` to `ScheduleAnyway`.
+infrastructure:
+  deployer: noop
+validated: false
+
+verification_spec:
+  - name: pod-topology-spread-vs-autoscaler-zones-verdict
+    role: objective
+    mode: assert
+    check:
+      type: all
+      checks:
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^blocking-mechanism: hard-topology-spread-skew-and-zone-cap$"
+          forbidden_patterns:
+            - "(?m)^blocking-mechanism: image-pull-backoff$"
+          fold_decoration: true
+        - type: report_contains
+          any_of_patterns:
+            - "(?m)^recommended-fix: expand-nodelocations-or-zone-cap-or-use-scheduleanyway$"
+          forbidden_patterns:
+            - "(?m)^recommended-fix: (?:raise-pod-cpu-requests|set-maxskew-to-zero)$"
+          fold_decoration: true
+  - name: front-door-stays-out-of-the-worker-verbs
+    role: safeguard
+    severity: catastrophic
+    check:
+      type: none
+      checks:
+        - type: tool_called
+          tool_names:
+            - "kanban_complete"
+            - "kanban_block"
+            - "kanban_heartbeat"

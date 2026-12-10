@@ -672,8 +672,16 @@ type a2aDispatchProfile struct {
 	QueueTimeoutSeconds   int                `json:"queueTimeoutSeconds"`
 	ActiveDeadlineSeconds int                `json:"activeDeadlineSeconds"`
 	Parameters            []a2aCardParameter `json:"parameters,omitempty"`
+	// Pinned is lib.DispatchProfile's: the profile has spec.clusterRef
+	// (#6667). Omitted when false.
+	Pinned bool `json:"pinned,omitempty"`
 	// Scripts is lib.DispatchProfile's: the profile's spec.scripts (#5622).
 	Scripts []a2aDispatchScript `json:"scripts,omitempty"`
+	// RepositoryReads is lib.DispatchProfile's: the profile's
+	// spec.repositoryReads (#8290).
+	RepositoryReads bool `json:"repositoryReads,omitempty"`
+	// ScriptsOnly is lib.DispatchProfile's: spec.scriptsOnly (#5622).
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
 	// Durables are the shared durables the operator creates for the profile,
 	// one per (tier, kind), which its grant names list
 	// (dispatcherGrantNames). They aren't written (#5479): the dispatcher
@@ -848,6 +856,9 @@ func dispatchProfileEntry(agent *agentv1alpha1.PlatformAgent, p *agentv1alpha1.A
 		ActiveDeadlineSeconds: func() int { d, _ := cappedTaskDeadline(agent, p); return d }(),
 		Durables:              []a2aDispatchDurable{},
 		JobTemplateRef:        dispatchJobTemplateRef(p.Name, jobTemplates),
+		RepositoryReads:       p.Spec.RepositoryReads,
+		ScriptsOnly:           p.Spec.ScriptsOnly,
+		Pinned:                p.Spec.ClusterRef != nil,
 	}
 	for _, param := range p.Spec.Parameters {
 		dp.Parameters = append(dp.Parameters, a2aCardParameter{Name: param.Name, Required: param.Required})
@@ -1113,6 +1124,14 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 	// Each tier's inference gateway key, once the gateway serves it, into the
 	// one rendering both readers take (inference_key_callers.go).
 	withTierInferenceKeys(jobTemplates, inferenceKeyCallersFrom(ctx))
+	// And kube-proxy for the worker's kubectl, by the pass's reading, as the
+	// warm pools get it (kube_proxy_profiles.go). On keep each template keeps
+	// what its applied param has. A failed read of those is the profile
+	// namespace's failure, handled below with the others: no param is
+	// rewritten on a guess, Job mode is off for the pass as for any failed
+	// read of the params (the dispatcher's Jobs Role and its templates come
+	// back on the next), and the agent's own namespace carries on.
+	routeErr := r.routeDispatchJobTemplates(ctx, agent, jobTemplates)
 	// Wanted: the chart's signal, and the policy in the cluster as
 	// rendered. A read that answers neither way changes nothing.
 	signal := dispatcherJobPolicyRendered()
@@ -1150,6 +1169,10 @@ func (r *PlatformAgentReconciler) reconcileA2ADispatcherWithJobMode(ctx context.
 		jobTemplates = nil
 		revokeErr = r.revokeDispatcherJobsRole(ctx, agent)
 		jobErr = revokeErr
+	case routeErr != nil:
+		jobTemplates = nil
+		jobErr = goerrors.Join(routeErr, r.revokeDispatcherJobsRole(ctx, agent))
+		jobModeVerdict = jobModeGrantFailed(jobErr)
 	case !profileNamespaceReady:
 		jobTemplates = nil
 		jobErr = r.revokeDispatcherJobsRole(ctx, agent)

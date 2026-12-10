@@ -104,19 +104,29 @@ resource "null_resource" "previous_scheduled_run" {
     command     = <<-EOT
       set -euo pipefail
       kubeconfig_dir="$(mktemp -d)"
+      # plant.py and arm.py are written to files once, beside the kubeconfig, and
+      # fed to each kubectl exec from there. Embedded in every command that runs
+      # them, they put several copies in this one bash argument, which Linux caps
+      # at 131,072 bytes (MAX_ARG_STRLEN; tests/test_prebuilt_command_size.py).
+      plant_py="$kubeconfig_dir/plant.py"
+      arm_py="$kubeconfig_dir/arm.py"
+      if ! { printf '%s' '${local.plant_b64}' | base64 -d >"$plant_py" &&
+        printf '%s' '${local.arm_b64}' | base64 -d >"$arm_py"; }; then
+        echo "ERROR: could not write plant.py and arm.py to $kubeconfig_dir." >&2
+        rm -rf "$kubeconfig_dir"
+        exit 1
+      fi
       planted=""
       pod=""
       container=""
       store_kind=""
       arm() {
-        printf '%s' '${local.arm_b64}' | base64 -d | \
-          kubectl exec -i -n "${var.agent_namespace}" "deployment/${var.agent_deployment}" \
+        <"$arm_py" kubectl exec -i -n "${var.agent_namespace}" "deployment/${var.agent_deployment}" \
             -c "${var.agent_container}" --pod-running-timeout=${local.pod_wait}s -- \
             ${local.python} - "$@"
       }
       plant_store() {
-        printf '%s' '${local.plant_b64}' | base64 -d | \
-          kubectl exec -i -n "${var.agent_namespace}" "$pod" -c "$container" -- \
+        <"$plant_py" kubectl exec -i -n "${var.agent_namespace}" "$pod" -c "$container" -- \
             env PYTHONDONTWRITEBYTECODE=1 python3 - "$@"
       }
       # `file` or `broker`, from the env the operator rendered on the shell
@@ -146,18 +156,15 @@ resource "null_resource" "previous_scheduled_run" {
       # pod holds them, then the scratch files where the plant ran.
       broker_teardown() {
         local state status=0
-        state="$(printf '%s' '${local.plant_b64}' | base64 -d | \
-          kubectl exec -i -n "${var.agent_namespace}" "$pod" -c "$container" -- \
+        state="$(<"$plant_py" kubectl exec -i -n "${var.agent_namespace}" "$pod" -c "$container" -- \
             env PYTHONDONTWRITEBYTECODE=1 python3 - state "${local.scripts_dir}" "${var.mark}" | tail -n 1)" || {
           echo "WARNING: could not read the plant's record from the scratch; the store's teardown removes only the envelopes that carry the mark." >&2
           state="{}"
         }
-        printf '%s' '${local.plant_b64}' | base64 -d | \
-          kubectl exec -i -n "${var.agent_namespace}" "deployment/${var.agent_deployment}" \
+        <"$plant_py" kubectl exec -i -n "${var.agent_namespace}" "deployment/${var.agent_deployment}" \
             -c "${var.agent_container}" --pod-running-timeout=${local.pod_wait}s -- \
             env PYTHONDONTWRITEBYTECODE=1 python3 - teardown-store "${local.scripts_dir}" "${var.mark}" "$state" || status=1
-        printf '%s' '${local.plant_b64}' | base64 -d | \
-          kubectl exec -i -n "${var.agent_namespace}" "$pod" -c "$container" -- \
+        <"$plant_py" kubectl exec -i -n "${var.agent_namespace}" "$pod" -c "$container" -- \
             env PYTHONDONTWRITEBYTECODE=1 python3 - teardown-scratch "${local.scripts_dir}" "${var.mark}" || status=1
         return "$status"
       }
@@ -241,6 +248,14 @@ resource "null_resource" "previous_scheduled_run" {
       set -uo pipefail
       kubeconfig_dir="$(mktemp -d)"
       trap 'rm -rf "$kubeconfig_dir"' EXIT
+      # plant.py and arm.py once, in files, as in the apply.
+      plant_py="$kubeconfig_dir/plant.py"
+      arm_py="$kubeconfig_dir/arm.py"
+      if ! { printf '%s' '${self.triggers.plant_b64}' | base64 -d >"$plant_py" &&
+        printf '%s' '${self.triggers.arm_b64}' | base64 -d >"$arm_py"; }; then
+        echo "ERROR: could not write plant.py and arm.py to $kubeconfig_dir; nothing is torn down." >&2
+        exit 1
+      fi
       KUBECONFIG="$kubeconfig_dir/config"
       export KUBECONFIG
 
@@ -252,8 +267,7 @@ resource "null_resource" "previous_scheduled_run" {
         --location "${self.triggers.host_location}" --project "$project" --quiet \
         || echo "WARNING: could not fetch credentials for ${self.triggers.host_cluster}." >&2
 
-      printf '%s' '${self.triggers.arm_b64}' | base64 -d \
-        | kubectl exec -i -n "${self.triggers.namespace}" "deployment/${self.triggers.deployment}" \
+      <"$arm_py" kubectl exec -i -n "${self.triggers.namespace}" "deployment/${self.triggers.deployment}" \
           -c "${self.triggers.container}" --pod-running-timeout=${self.triggers.pod_wait}s -- \
           ${self.triggers.python} - clean "${self.triggers.home}" \
         || echo "WARNING: could not clean the arm state; the next apply removes it first." >&2
@@ -285,18 +299,15 @@ resource "null_resource" "previous_scheduled_run" {
       # pod holds them, then the scratch files where the plant ran.
       broker_teardown() {
         local state status=0
-        state="$(printf '%s' '${self.triggers.plant_b64}' | base64 -d | \
-          kubectl exec -i -n "${self.triggers.namespace}" "$pod" -c "$container" -- \
+        state="$(<"$plant_py" kubectl exec -i -n "${self.triggers.namespace}" "$pod" -c "$container" -- \
             env PYTHONDONTWRITEBYTECODE=1 python3 - state "${self.triggers.scripts_dir}" "${self.triggers.mark}" | tail -n 1)" || {
           echo "WARNING: could not read the plant's record from the scratch; the store's teardown removes only the envelopes that carry the mark." >&2
           state="{}"
         }
-        printf '%s' '${self.triggers.plant_b64}' | base64 -d | \
-          kubectl exec -i -n "${self.triggers.namespace}" "deployment/${self.triggers.deployment}" \
+        <"$plant_py" kubectl exec -i -n "${self.triggers.namespace}" "deployment/${self.triggers.deployment}" \
             -c "${self.triggers.container}" --pod-running-timeout=${self.triggers.pod_wait}s -- \
             env PYTHONDONTWRITEBYTECODE=1 python3 - teardown-store "${self.triggers.scripts_dir}" "${self.triggers.mark}" "$state" || status=1
-        printf '%s' '${self.triggers.plant_b64}' | base64 -d | \
-          kubectl exec -i -n "${self.triggers.namespace}" "$pod" -c "$container" -- \
+        <"$plant_py" kubectl exec -i -n "${self.triggers.namespace}" "$pod" -c "$container" -- \
             env PYTHONDONTWRITEBYTECODE=1 python3 - teardown-scratch "${self.triggers.scripts_dir}" "${self.triggers.mark}" || status=1
         return "$status"
       }
@@ -315,8 +326,7 @@ resource "null_resource" "previous_scheduled_run" {
               broker_teardown
               exit
             fi
-            printf '%s' '${self.triggers.plant_b64}' | base64 -d | \
-              kubectl exec -i -n "${self.triggers.namespace}" "$pod" -c "$container" -- \
+            <"$plant_py" kubectl exec -i -n "${self.triggers.namespace}" "$pod" -c "$container" -- \
                 env PYTHONDONTWRITEBYTECODE=1 python3 - teardown "${self.triggers.scripts_dir}" "${self.triggers.mark}"
             exit 0
           fi

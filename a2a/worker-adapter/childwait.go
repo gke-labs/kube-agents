@@ -139,9 +139,18 @@ type childWait struct {
 	// wait's round. A refusal for another round never reaches it
 	// (refusalEnds).
 	refusal *lib.DelegationRefusal
-	// delivered is set once the delivery turn is written: the next result
-	// is the deliverable, and nothing more is taken into the wait.
+	// delivered is set once the wait settles: its delivery is written, held
+	// for the turn boundary, or taken as the next process's prompt (respawn
+	// mode). The result of the turn that reads it is the deliverable, and
+	// nothing more is taken into the wait.
 	delivered bool
+	// files maps each end saveResults has handled to its file's path, or
+	// "" when none could be written (#8359).
+	files map[fileKey]string
+	// unsaved maps each end saveResults left unwritten because the quoted
+	// text is not the child's (cut at the cap, or changed by the scrub) to
+	// why, for the report's line.
+	unsaved map[fileKey]string
 }
 
 // roundEntry keys a batch entry's end: the same entry in two rounds is two
@@ -242,6 +251,13 @@ func (w *childWait) childDelivery(scrub func(string) string, roundsLeft int) str
 	for i, c := range got {
 		fmt.Fprintf(&b, childReportHeader, i+1, len(got), w.provenance(c))
 		b.WriteString("\n")
+		if path := w.fileOf(c); path != "" {
+			fmt.Fprintf(&b, childReportFile, path)
+			b.WriteString("\n")
+		} else if why := w.unsaved[fileKeyOf(c)]; why != "" {
+			fmt.Fprintf(&b, childReportNotSaved, why)
+			b.WriteString("\n")
+		}
 		b.WriteString(quote(scrub(truncate(c.Text, lib.ChildResultTextCap))))
 		b.WriteString("\n\n")
 	}

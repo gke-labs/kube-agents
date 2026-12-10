@@ -75,12 +75,17 @@ const (
 	// defaultModel is the profile-neutral alias LiteLLM routes; naming the
 	// concrete model belongs in the install, not here.
 	defaultModel = "model-default"
-	// defaultMaxTurns bounds one task's agent loop. A string because it is
-	// passed straight through as an argv value.
+	// defaultMaxTurns bounds one task's agent loop when A2A_MAX_TURNS is
+	// unset: a string, as the variable is, parsed by coreAgentMaxTurns.
 	defaultMaxTurns = "20"
-	// defaultAllowedTools is the harness tool surface, deliberately narrow:
-	// no Bash, no in-place edits, nothing that reaches the network. It has to
-	// agree with the session pod's egress fence -- see the comment at its use.
+	// defaultAllowedTools is a session's tool surface, in the allowlist's
+	// names (sessionToolPolicy maps them to core-agent's grant), deliberately
+	// narrow: no Bash, no in-place edits, nothing that reaches the network.
+	// It has to agree with the session pod's egress fence (DNS, the bus and
+	// LiteLLM): a denied egress under NetworkPolicy is a black hole, so a
+	// networked tool would burn its connect timeout against the deadline
+	// rather than fail. Under A2A_CLUSTER_VIEW the fence has one more peer,
+	// the credential broker, and the view's kubectl and gcloud reach it.
 	defaultAllowedTools = "Read,Write,Glob,Grep,TodoWrite"
 
 	// The cluster view's signal is lib.EnvClusterView, shared with the
@@ -103,10 +108,11 @@ const (
 	// pod (lib.EnvProfileExecutor), which reaches clusters its own way.
 	noClusterPrompt = "You have no access to any cluster or the fleet on this turn, and this pod's files and environment hold no cluster credentials or tools, so don't search them for any. When an ask needs a cluster, delegate it if you can; otherwise say plainly that you can't reach it from here."
 
-	// delegateToolID is the MCP-qualified tool name the harness's
-	// --allowedTools expects: "mcp__" + server name + "__" + tool name
-	// (worker-adapter/mcp.go names both halves so this can't drift from the
-	// server it is appended alongside).
+	// delegateToolID is the delegate tool's MCP-qualified name in the
+	// allowlist's vocabulary: "mcp__" + server name + "__" + tool name
+	// (worker-adapter/mcp.go names both halves). sessionToolPolicy drops it
+	// from an A2A_ALLOWED_TOOLS override: the delegate server and its grant
+	// come with the turn (Config.DelegateMCP), not the allowlist.
 	delegateToolID = "mcp__" + workeradapter.DelegateMCPServer + "__" + workeradapter.DelegateToolName
 	// delegatePrompt tells the model the tool exists and when to reach for
 	// it; the tool's own schema (mcp.go) covers how to call it. Only session
@@ -225,6 +231,7 @@ func run() int {
 	}
 	cfg.WriteRefusalDir = sessionWriteRefusalDir(cfg.Session, workdir)
 	cfg.TurnCredentialFile = sessionTurnCredentialFile(cfg.Session, os.Getenv)
+	cfg.ActiveSkillFile = sessionActiveSkillFile(cfg.TurnCredentialFile)
 
 	// SIGTERM is the eviction path: context cancellation tells the adapter
 	// to flush, publish terminal failed reason worker-evicted, and exit 143 -
@@ -251,6 +258,20 @@ func run() int {
 		// The harness configFromEnv selected: its driver names it.
 		harness := cfg.Driver.Harness()
 		cfg = profileModeConfig(cfg)
+		// A dispatched task's delegated results, also as files the
+		// collectors read (#8359), on the scratch mount the worker empties
+		// after every task.
+		cfg.DelegationResultDir = envOrDefault(workeradapter.EnvDelegationResultDir, workeradapter.DefaultDelegationResultDir)
+		// The collector commands whose record a child returns verbatim: the
+		// image's allowlist, beside the collector scripts. One that is there
+		// but fails its check stops the worker, like a persona that fails
+		// its: a missing one is none.
+		verbatim, err := workeradapter.LoadImageVerbatimResults(envOrDefault(workeradapter.EnvVerbatimResultsFile, workeradapter.DefaultVerbatimResultsFile))
+		if err != nil {
+			log.Error("profile worker failed", "err", err)
+			return 1
+		}
+		cfg.VerbatimResults = verbatim
 		requireIntegrity, err := workeradapter.ParsePersonaIntegrity(os.Getenv(lib.EnvPersonaIntegrity))
 		if err != nil {
 			log.Error("profile worker failed", "err", err)
@@ -265,14 +286,11 @@ func run() int {
 			RequirePersonaIntegrity: requireIntegrity,
 			Harness:                 harness,
 			Workdir:                 workdir,
-			ConfigRoot:              envOrDefault(lib.EnvProfileConfigRoot, lib.ProfileConfigRoot),
 			// The broker's task-token file (#3889's proxy confinement).
 			TaskTokenFile: os.Getenv("CREDENTIAL_PROXY_TASK_TOKEN_FILE"),
 			// The persona's MCP servers through the broker's relay (#5495).
 			Relay: workeradapter.ProfileRelay(selfPath(), os.Getenv),
-			// The delegate tool, for a profile that delegates: none when
-			// profileModeConfig cleared the socket.
-			Delegate:   workeradapter.ProfileDelegate(selfPath(), cfg.DelegateSocket),
+			// The emptyDirs reset after each task.
 			ResetPaths: resetPaths(os.Getenv(lib.EnvProfileResetPaths)),
 			// What a script-run task's credential is verified against
 			// (#5622): rendered into Job templates only.
@@ -354,10 +372,9 @@ func resetPaths(v string) []string {
 }
 
 // profileModeConfig is cfg for a profile worker. The persona supplies the
-// tool flags, so the base argv carries none. The delegate tool is rendered
-// into the persona's flags only for a profile that delegates
-// (profileDelegates); for any other no delegate socket is bound, since its
-// harness is never told of one.
+// tool flags, so the base argv carries none. Only a profile that delegates
+// (profileDelegates) gets the delegate tool; for any other no delegate socket
+// is bound, since its harness is never told of one.
 func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	cfg.HarnessCommand = profileHarnessCommand()
 	cfg.HarnessCommandNoDelegate = nil
@@ -367,12 +384,21 @@ func profileModeConfig(cfg workeradapter.Config) workeradapter.Config {
 	if !profileDelegates() {
 		cfg.DelegateSocket = ""
 	}
-	// The session delegate server and prompt (core-agent) are a session
-	// turn's; a profile worker's delegate tool, when its profile delegates,
-	// is rendered from its persona (ProfileDelegate) instead.
+	// A core-agent harness takes its MCP servers in each turn's envelope, so
+	// a delegating profile's delegate tool comes from the same per-turn
+	// server a session's does (sessionDelegateMCP): the adapter adds it, with
+	// the turn's socket, targets and grant, on a turn the task lets delegate
+	// (delegateOffForTask), as for a session. sessionDelegateMCP returns nil
+	// for any other harness, which gets no delegate tool. The session's
+	// delegate prompt is worded for a conversation, so a profile turn gets
+	// none: the tool's own description carries it.
 	cfg.DelegateMCP, cfg.DelegateInstructions = nil, nil
-	// The profile worker writes its own task token at that path.
+	if cfg.DelegateSocket != "" {
+		cfg.DelegateMCP = sessionDelegateMCP(cfg.Driver, cfg.DelegateSocket)
+	}
+	// The profile worker writes its own task token and active-skill file.
 	cfg.TurnCredentialFile = ""
+	cfg.ActiveSkillFile = ""
 	return cfg
 }
 
@@ -473,14 +499,10 @@ func configFromEnv(log *slog.Logger) (workeradapter.Config, bool) {
 	// environment or memory, open its /proc fds (the harness's pipes, where a
 	// forged event line could be written), or attach to it. A harness
 	// process is unaffected: exec makes it dumpable again. Where it fails,
-	// a harness that depends on isolation (core-agent, Antigravity) is
-	// refused; Claude Code runs as it did before, with a warning.
+	// the harness is refused: every harness the worker runs depends on it.
 	if err := protectAdapter(); err != nil {
-		if harness == persona.CoreAgent || harness == persona.Antigravity {
-			log.Error("the adapter could not be made non-dumpable; refusing the harness", "harness", string(harness), "err", err)
-			return workeradapter.Config{}, false
-		}
-		log.Warn("the adapter could not be made non-dumpable", "harness", string(harness), "err", err)
+		log.Error("the adapter could not be made non-dumpable; refusing the harness", "harness", string(harness), "err", err)
+		return workeradapter.Config{}, false
 	}
 
 	originSeq, originSeqStated := originSeq(log)
@@ -617,6 +639,16 @@ func sessionTurnCredentialFile(session string, getenv func(string) string) strin
 	return p
 }
 
+// sessionActiveSkillFile places a session pod's active-skill file beside
+// TurnCredentialFile (on the pod's tmpfs task-token mount, off /scratch to
+// avoid workspace clutter; tool children share the pod UID and inherit
+// CREDENTIAL_PROXY_ACTIVE_SKILL_FILE, so spoofing is possible and harmless
+// because attribution is metrics-only). Empty when the pod has no
+// TurnCredentialFile (no cluster view or profile worker).
+func sessionActiveSkillFile(turnCredentialFile string) string {
+	return workeradapter.ActiveSkillPathForTokenFile(turnCredentialFile)
+}
+
 // sessionToolLists is a session pod's tool allowlist and denylist, whether
 // it has the cluster view, and whether that view's Bash is allowed. The view
 // is only on when Bash is actually allowed: an override that leaves it out
@@ -654,9 +686,13 @@ func sessionPrompts(getenv func(string) string) []string {
 	return nil
 }
 
-// harnessCommand builds the harness argv: the native binary driven over the
-// headless stream-json contract. A2A_HARNESS_CMD overrides the whole argv
-// (tests, stubs); A2A_HARNESS_EXTRA_ARGS appends without replacing.
+// harnessCommand builds the harness argv: the binary, the model and the
+// turn budget. A session's tools, MCP servers and system-prompt lines aren't
+// argv: core-agent takes them in each turn's stdin envelope (the session
+// grant, Config.DelegateMCP and the instructions; harness_coreagent_policy.go
+// and the driver), so a session pod and a profile worker build the same
+// argv. A2A_HARNESS_CMD overrides the whole argv (tests, stubs);
+// A2A_HARNESS_EXTRA_ARGS appends without replacing.
 func harnessCommand() []string {
 	if cmd := os.Getenv("A2A_HARNESS_CMD"); cmd != "" {
 		return strings.Fields(cmd)
@@ -669,82 +705,21 @@ func harnessCommand() []string {
 	if model == "" {
 		model = defaultModel
 	}
-	maxTurns := os.Getenv("A2A_MAX_TURNS")
-	if maxTurns == "" {
-		maxTurns = defaultMaxTurns
-	}
-	// The tool surface is deliberately narrow: no Bash, no in-place edits,
-	// and nothing that reaches the network. The session pod's egress fence
-	// (the operator's session NetworkPolicy) permits DNS, the bus and
-	// LiteLLM, so WebFetch and WebSearch would not fail fast — a denied
-	// egress under NetworkPolicy is a black hole, and each call would burn
-	// its connect timeout against the task deadline. The fence is the
-	// control; this list agreeing with it is what keeps the failure legible.
-	// Under A2A_CLUSTER_VIEW the egress fence has one more peer, the
-	// credential broker, and Bash is what reaches it.
-	allowed, disallowed, _, _ := sessionToolLists(os.Getenv)
-	// The delegate tool has its own switch, independent of
-	// A2A_ALLOWED_TOOLS: it is appended to whatever surface was resolved
-	// above, including an explicit override, because the gateway -- not
-	// this allowlist -- is what checks the addressee (worker-adapter/mcp.go).
-	// A2A_DELEGATE_TOOL=off is the one way to run without it, for a stub
-	// harness in tests or an older image.
-	delegateTool := delegateToolEnabled()
-	prompts := sessionPrompts(os.Getenv)
-	if delegateTool {
-		allowed += "," + delegateToolID
-		prompts = append(prompts, delegatePrompt)
-	}
-	spec := harnessSpec{
-		path:       path,
-		model:      model,
-		maxTurns:   maxTurns,
-		tools:      true,
-		allowed:    allowed,
-		disallowed: disallowed,
-		prompts:    prompts,
-		extra:      strings.Fields(os.Getenv("A2A_HARNESS_EXTRA_ARGS")),
-		turnBudget: harnessTurnBudget(),
-	}
-	if delegateTool {
-		// The harness launches this same binary as `mcp` (worker-adapter/mcp.go)
-		// and speaks MCP to it over stdio; the builder keeps any other MCP
-		// config the harness might find from adding tools the gateway never
-		// vetted.
-		spec.delegate = &delegateServer{command: selfPath(), socket: workeradapter.DelegateSocketPath()}
-	}
-	return activeHarness.command(spec)
-}
-
-// profileHarnessCommand is a profile worker's base argv: the harness over the
-// headless stream-json contract, the model and the turn budget, and no tool,
-// MCP or settings flags. The worker appends the persona's rendering of those
-// for each task (worker-adapter/profile.go), and a second copy here would
-// leave the harness to pick between two allowlists. A2A_HARNESS_CMD still
-// overrides it whole, for tests.
-func profileHarnessCommand() []string {
-	if cmd := os.Getenv("A2A_HARNESS_CMD"); cmd != "" {
-		return strings.Fields(cmd)
-	}
-	path := os.Getenv("A2A_HARNESS_PATH")
-	if path == "" {
-		path = activeHarness.defaultPath()
-	}
-	model := os.Getenv("A2A_MODEL")
-	if model == "" {
-		model = defaultModel
-	}
-	maxTurns := os.Getenv("A2A_MAX_TURNS")
-	if maxTurns == "" {
-		maxTurns = defaultMaxTurns
-	}
+	// The turn budget isn't argv: core-agent takes it in each turn's
+	// envelope (coreAgentMaxTurns, selectHarness).
 	return activeHarness.command(harnessSpec{
 		path:       path,
 		model:      model,
-		maxTurns:   maxTurns,
 		extra:      strings.Fields(os.Getenv("A2A_HARNESS_EXTRA_ARGS")),
 		turnBudget: harnessTurnBudget(),
 	})
+}
+
+// profileHarnessCommand is a profile worker's base argv, harnessCommand's:
+// the persona's rendering supplies the tools, MCP servers and instructions
+// for each task (worker-adapter/profile.go), in the envelope.
+func profileHarnessCommand() []string {
+	return harnessCommand()
 }
 
 // harnessTurnBudget is harnessSpec.turnBudget from the same variables
@@ -758,27 +733,19 @@ func harnessTurnBudget() time.Duration {
 }
 
 // delegateToolEnabled is the delegate tool's single switch: everything that
-// advertises or starts it (the harness flags below, the Config wiring in
-// configFromEnv, and the socket listener it feeds) reads this and nothing
-// else, so A2A_DELEGATE_TOOL=off is one decision rather than three that could
-// drift apart.
+// advertises or starts it (the Config wiring in configFromEnv and the socket
+// listener it feeds) reads this and nothing else, so A2A_DELEGATE_TOOL=off is
+// one decision rather than several that could drift apart.
 func delegateToolEnabled() bool {
-	return os.Getenv(lib.EnvDelegateTool) != "off" && !delegateToolSuppressed
+	return os.Getenv(lib.EnvDelegateTool) != "off"
 }
 
-// delegateToolSuppressed is set only while harnessCommandWithoutDelegate
-// builds its argv, so harnessCommand stays the one place the harness flags are
-// assembled. configFromEnv runs once, before anything else is started, so
-// nothing reads it concurrently.
-var delegateToolSuppressed bool
-
-// harnessCommandWithoutDelegate is harnessCommand as it would be under
-// A2A_DELEGATE_TOOL=off: no delegate tool on the allowlist, no MCP config, no
-// delegate prompt. It keeps --strict-mcp-config, so the harness runs with no
-// MCP servers at all.
+// harnessCommandWithoutDelegate is the argv for a turn without the delegate
+// tool (a wake), Config.HarnessCommandNoDelegate. The delegate server travels
+// in the envelope, not the argv, so it is harnessCommand's; the field stays
+// for the adapter's wake path until the driver work that reads it is
+// simplified (#7795).
 func harnessCommandWithoutDelegate() []string {
-	delegateToolSuppressed = true
-	defer func() { delegateToolSuppressed = false }()
 	return harnessCommand()
 }
 
@@ -795,8 +762,8 @@ func checkSessionPersona(b harnessBuilder, dir string, log *slog.Logger) error {
 }
 
 // harnessConfigDir is the directory holding the active harness's shipped
-// persona (for Claude Code, $CLAUDE_CONFIG_DIR, else ~/.claude), or "" when
-// it isn't known.
+// persona (core-agent's persona directory, by role), or "" when it isn't
+// known.
 func harnessConfigDir() string {
 	return activeHarness.configDir(os.Getenv)
 }
@@ -850,11 +817,9 @@ func busTokenFile() string {
 var busCredentialEnv = []string{"NATS_PASSWORD", "NATS_USER", "NATS_URL"}
 
 // harnessEnv is the subprocess environment: the pod env minus the bus
-// credential, plus model-auth defaults. With nothing configured, the harness
-// talks to the install's own LiteLLM - Vertex-backed via the install's
-// credentials, no per-worker key (playground posture; the deployment spec's
-// auth story replaces this). The placeholder key goes in whenever the pod
-// sets no key, no bearer token and no Vertex, so a pod spec never needs one.
+// credential, as the active harness takes it (harnessBuilder.env).
+// core-agent's withholds every model route; its model calls go through the
+// adapter's loopback gateway proxy (startHarnessGateway).
 func harnessEnv() []string {
 	withheld := make(map[string]bool, len(busCredentialEnv))
 	for _, key := range busCredentialEnv {
@@ -867,7 +832,7 @@ func harnessEnv() []string {
 		}
 		env = append(env, kv)
 	}
-	return activeHarness.env(env, func(key string) bool { return os.Getenv(key) != "" })
+	return activeHarness.env(env)
 }
 
 // originSeq reads the submission's stream sequence from the pod env, and
@@ -949,18 +914,22 @@ func selfPath() string {
 	return self
 }
 
-// selectHarness picks the pod's harness: lib.EnvHarness, else on a profile
-// worker lib.EnvProfileHarness (its older name), else Claude Code. It returns
-// the harness's stream driver and argv builder. A value the worker doesn't
-// know is an error, never a fall back to Claude Code: a typo would otherwise
-// run the wrong harness without a word.
 // protectAdapter is workeradapter.ProtectProcess, swapped in tests.
 var protectAdapter = workeradapter.ProtectProcess
 
+// selectHarness picks the pod's harness: lib.EnvHarness, else on a profile
+// worker lib.EnvProfileHarness (its older name), else core-agent, the
+// harness the worker image carries. It returns the harness's stream driver
+// and argv builder. claude-code, the prototype harness removed from the
+// image, is refused, as is a value the worker doesn't know: a typo would
+// otherwise run the wrong harness without a word.
 func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.Driver, harnessBuilder, error) {
 	h := persona.Harness(getenv(lib.EnvHarness))
 	if h == "" && getenv(lib.EnvProfileWorker) == "true" {
 		h = persona.Harness(getenv(lib.EnvProfileHarness))
+	}
+	if h == "" {
+		h = persona.CoreAgent
 	}
 	driver, err := workeradapter.DriverFor(h)
 	if err != nil {
@@ -975,8 +944,10 @@ func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.D
 	// (#6832), and later on session pods (#6716). Elsewhere only the pod
 	// spec or the image's ENV can set it; a profile with no type gets
 	// neither variable, by design, since its image is already trusted code.
-	// core-agent likewise, until its end-of-turn sweep lands (#6710).
-	if (driver.Harness() == persona.Antigravity || driver.Harness() == persona.CoreAgent) && getenv(lib.EnvHarnessUnisolated) != lib.HarnessUnisolatedAllow {
+	// core-agent needs no waiver: it runs one turn per process, behind the
+	// turn-boundary check, with the adapter non-dumpable and its tool
+	// children's environment allowlisted (#6710).
+	if driver.Harness() == persona.Antigravity && getenv(lib.EnvHarnessUnisolated) != lib.HarnessUnisolatedAllow {
 		return "", nil, nil, fmt.Errorf("harness %q runs without its isolation until #6710 lands; set %s=%s to run it anyway",
 			driver.Harness(), lib.EnvHarnessUnisolated, lib.HarnessUnisolatedAllow)
 	}
@@ -998,7 +969,11 @@ func selectHarness(getenv func(string) string) (persona.Harness, workeradapter.D
 				return "", nil, nil, &toolGrantError{harness: driver.Harness(), err: err}
 			}
 		}
-		driver = workeradapter.NewCoreAgentDriver(p, nil)
+		maxTurns, err := coreAgentMaxTurns(getenv)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		driver = workeradapter.WithMaxTurns(workeradapter.NewCoreAgentDriver(p, nil), maxTurns)
 	}
 	// A harness with no default path in the image needs one named, unless a
 	// test replaces the whole argv. Refused here, at startup, rather than at
@@ -1024,12 +999,10 @@ func (e *toolGrantError) Error() string {
 func (e *toolGrantError) Unwrap() error { return e.err }
 
 // builderFor is the argv and env builder for a harness that has a driver. A
-// harness with a driver but no builder is an error, never Claude Code's
-// argv and env under another harness's driver.
+// harness with a driver but no builder is an error, never another harness's
+// argv and env under its driver.
 func builderFor(h persona.Harness) (harnessBuilder, error) {
 	switch h {
-	case persona.ClaudeCode:
-		return claudeBuilder{}, nil
 	case persona.Antigravity:
 		return agyBuilder{}, nil
 	case persona.CoreAgent:
@@ -1039,16 +1012,15 @@ func builderFor(h persona.Harness) (harnessBuilder, error) {
 }
 
 // delegateMCPSubcommand is the subcommand this binary serves the delegate MCP
-// server under (main's dispatch, and harness_claude.go's --mcp-config).
+// server under (main's dispatch, and sessionDelegateMCP's server).
 const delegateMCPSubcommand = "mcp"
 
 // sessionDelegateMCP is a session pod's delegate server for a harness that
 // takes its MCP servers in the stdin envelope (core-agent): this binary's
 // delegate subcommand at the pod's socket, under the reserved name, with the
-// one delegate tool, as harnessCommand gives Claude Code's --mcp-config. The
-// adapter adds it to a turn that may delegate, with that turn's socket,
-// targets, grant and instruction. Nil for any other harness, or with the tool
-// off.
+// one delegate tool. The adapter adds it to a turn that may delegate, with
+// that turn's socket, targets, grant and instruction. Nil for any other
+// harness, or with the tool off.
 func sessionDelegateMCP(driver workeradapter.Driver, socket string) *persona.MCPServer {
 	if driver == nil || driver.Harness() != persona.CoreAgent || socket == "" {
 		return nil

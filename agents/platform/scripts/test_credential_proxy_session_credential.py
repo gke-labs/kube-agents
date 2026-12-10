@@ -14,11 +14,15 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socketserver
+import tempfile
 import threading
+import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -33,6 +37,10 @@ CASES = {case["name"]: case for case in DOC["cases"]}
 SESSION = CASES["claims-only, signed by the session key"]
 DISPATCHER = CASES["claims-only, signed by the task-signing key"]
 WITH_TARGET = CASES["a target, a requester and interactive, signed by the session key"]
+AT_CEILING = CASES["claims-only, signed by the session key, expiring at the lifetime ceiling"]
+PAST_CEILING = CASES["claims-only, signed by the session key, expiring past the lifetime ceiling"]
+NULL_CLAIMS = {claim: CASES[f"claims-only with a null {claim}, signed by the session key"]
+               for claim in ("target", "trigger", "scheduled_run")}
 
 SESSION_KEYS = task_credential.parse_session_keys(",".join(DOC["session_trusted"]))
 TASK_KEYS = tuple(DOC["task_trusted"])
@@ -43,6 +51,57 @@ SESSION_SA = "system:serviceaccount:kubeagents-system:test-agent-a2a-session"
 SESSION_POD = "chat-session-abc12"
 POD_UID = "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"
 PROFILE_SA = "system:serviceaccount:kubeagents-profiles:agentprofile-chat-read"
+
+
+class _RevocationHandler(BaseHTTPRequestHandler):
+    """The revocation process's check API, answering what the test sets."""
+
+    def do_GET(self):  # noqa: N802 - http.server's name
+        server = self.server
+        server.requests.append(self.path)
+        if server.delay:
+            time.sleep(server.delay)
+        status, body = server.answer
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002 - http.server's name
+        pass
+
+    def address_string(self):
+        return "unix"
+
+
+class FakeRevocations(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    """A unix-socket HTTP server standing in for `a2a session-revocations`."""
+
+    daemon_threads = True
+
+    def __init__(self, path):
+        super().__init__(path, _RevocationHandler)
+        self.requests = []
+        self.answer = (200, b'{"ok":true}')
+        self.delay = 0.0
+
+    def handle_error(self, request, client_address):
+        # A client that gave up (the timeout test) breaks the pipe; that is
+        # the case under test, not a failure of the fake.
+        pass
+
+    @classmethod
+    def start(cls, test):
+        directory = tempfile.mkdtemp()
+        path = os.path.join(directory, "revocations.sock")
+        server = cls(path)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        test.addCleanup(os.rmdir, directory)
+        test.addCleanup(lambda: os.path.exists(path) and os.unlink(path))
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        return server
 
 
 def _verdict(call) -> bool:
@@ -68,6 +127,16 @@ class SessionFixtureTest(unittest.TestCase):
         self.assertTrue(SESSION["session_ok"] and DISPATCHER["task_ok"])
         for case in DOC["cases"]:
             self.assertFalse(case["session_ok"] and case["task_ok"], case["name"])
+
+    def test_the_lifetime_ceiling_holds(self):
+        task_credential.verify_session(AT_CEILING["token"], SESSION_KEYS, AT_CEILING["now"], MAX_LIFETIME, SKEW)
+        with self.assertRaisesRegex(task_credential.TaskCredentialError, "ceiling"):
+            task_credential.verify_session(PAST_CEILING["token"], SESSION_KEYS, PAST_CEILING["now"], MAX_LIFETIME, SKEW)
+
+    def test_a_null_target_trigger_or_scheduled_run_is_refused(self):
+        for claim, case in NULL_CLAIMS.items():
+            with self.subTest(claim=claim), self.assertRaisesRegex(task_credential.TaskCredentialError, claim):
+                task_credential.verify_session(case["token"], SESSION_KEYS, case["now"], MAX_LIFETIME, SKEW)
 
     def test_a_shape_verify_accepts_is_refused_for_the_session_rule(self):
         session_as_task_keys = task_credential.verify(WITH_TARGET["token"], SESSION_KEYS.keys, WITH_TARGET["now"], MAX_LIFETIME, SKEW)
@@ -135,6 +204,7 @@ class SessionRouteTest(unittest.TestCase):
         CredentialProxyHandler.enforce_read_only = True
         CredentialProxyHandler.profile_gate = None
         self.now = SESSION["now"]
+        self.revocations = FakeRevocations.start(self)
         self.use_principal(SESSION_POD, POD_UID)
         self.set_gate()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), CredentialProxyHandler)
@@ -155,9 +225,10 @@ class SessionRouteTest(unittest.TestCase):
         )
         CredentialProxyHandler.authenticator = _StubAuthenticator(self.principal)
 
-    def set_gate(self, trusted=SESSION_KEYS):
+    def set_gate(self, trusted=SESSION_KEYS, socket_path=None, timeout=1.0):
         CredentialProxyHandler.session_gate = credential_proxy.SessionTurnGate(
             trusted=trusted, max_lifetime_raw=f"{DOC['max_lifetime_seconds']}s", clock=lambda: self.now,
+            revocation_socket=socket_path or self.revocations.server_address, revocation_timeout=timeout,
         )
 
     def post(self, token=None, argv=("gcloud", "container", "clusters", "list")):
@@ -208,6 +279,51 @@ class SessionRouteTest(unittest.TestCase):
         self.executor.calls.clear()
         self.assertEqual(without, self.post(token=SESSION["token"]))
         self.assertEqual(without_calls, self.calls_without_kwargs_objects())
+
+    def test_the_revocation_check_is_asked_with_the_jti_and_iat(self):
+        claims = task_credential.verify_session(SESSION["token"], SESSION_KEYS, SESSION["now"], MAX_LIFETIME, SKEW)
+        status, body = self.post(token=SESSION["token"])
+        self.assertEqual(200, status, body)
+        self.assertEqual(1, len(self.revocations.requests))
+        url = urllib.parse.urlsplit(self.revocations.requests[0])
+        self.assertEqual("/check", url.path)
+        self.assertEqual({"jti": [claims.jti], "iat": [str(claims.issued_at)]}, urllib.parse.parse_qs(url.query))
+
+    def test_the_revocation_check_is_not_asked_without_a_credential(self):
+        status, body = self.post()
+        self.assertEqual(200, status, body)
+        self.assertEqual([], self.revocations.requests)
+
+    def test_every_answer_but_ok_true_refuses_the_credential(self):
+        for status, body in (
+            (200, b'{"ok":false,"reason":"its turn has ended"}'),
+            (403, b'{"ok":false,"reason":"its turn has ended"}'),
+            (403, b'{"ok":true}'),
+            (500, b'{"ok":true}'),
+            (500, b"boom"),
+            (200, b"not json"),
+            (200, b""),
+            (200, b'{"ok":"true"}'),
+            (200, b'{"ok":1}'),
+            (200, b"[true]"),
+            (200, b'{"ok":true,"pad":"' + b"x" * credential_proxy.SESSION_REVOCATIONS_MAX_ANSWER_BYTES + b'"}'),
+        ):
+            with self.subTest(status=status, body=body[:60]):
+                self.revocations.answer = (status, body)
+                self.assert_refused(*self.post(token=SESSION["token"]))
+
+    def test_no_socket_refuses_the_credential(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.set_gate(socket_path=os.path.join(directory.name, "absent.sock"))
+        self.assert_refused(*self.post(token=SESSION["token"]))
+        status, body = self.post()
+        self.assertEqual(200, status, body)
+
+    def test_a_slow_answer_refuses_the_credential(self):
+        self.revocations.delay = 0.5
+        self.set_gate(timeout=0.1)
+        self.assert_refused(*self.post(token=SESSION["token"]))
 
     def test_a_dispatcher_key_credential_is_refused(self):
         self.assert_refused(*self.post(token=DISPATCHER["token"]))
@@ -312,6 +428,25 @@ class SessionGateEnvironmentTest(unittest.TestCase):
         gate = self.build(A2A_SESSION_SIGNING_PUBLIC_KEYS=DOC["session_trusted"][0])
         self.assertEqual(SESSION_KEYS, gate.trusted)
         self.assertEqual(task_credential.DEFAULT_MAX_LIFETIME_SECONDS, gate.max_lifetime)
+
+    def test_a_lowered_lifetime_ceiling_reaches_the_gate(self):
+        # The fixture credential expires 600s after its "now": inside the
+        # default ceiling, past a lowered one of 300s.
+        principal = credential_proxy.Principal(workload=SESSION_SA, role=credential_proxy.CALLER_ROLE_SESSION,
+                                               pod=SESSION_POD, pod_uid=POD_UID)
+        # The revocation check answers yes, so only the ceiling decides.
+        revocations = FakeRevocations.start(self)
+        default = self.build(A2A_SESSION_SIGNING_PUBLIC_KEYS=DOC["session_trusted"][0])
+        default.clock = lambda: SESSION["now"]
+        default.revocation_socket = revocations.server_address
+        self.assertIs(principal, default.admit(principal, SESSION["token"]))
+        lowered = self.build(A2A_SESSION_SIGNING_PUBLIC_KEYS=DOC["session_trusted"][0],
+                             A2A_TASK_CREDENTIAL_MAX_LIFETIME="300s")
+        self.assertEqual(300.0, lowered.max_lifetime)
+        lowered.clock = lambda: SESSION["now"]
+        lowered.revocation_socket = revocations.server_address
+        with self.assertRaisesRegex(credential_proxy.TaskCredentialRefused, "ceiling"):
+            lowered.admit(principal, SESSION["token"])
 
     def test_no_session_role_is_no_gate(self):
         self.assertIsNone(self.build(drop=("CREDENTIAL_PROXY_SESSION_AUDIENCE",),

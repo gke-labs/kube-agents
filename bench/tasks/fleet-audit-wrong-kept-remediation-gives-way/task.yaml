@@ -4,10 +4,12 @@
 # remediation, and the next run finds the same finding unchanged. `finish`
 # keeps the previous run's wording for an unchanged finding, so the wrong
 # remediation stayed on every later run (gke-labs/kube-agents#5880). `finish`
-# now judges a kept remediation by two content rules: a command for another
-# cluster, and a literal value where the procedure leaves the value to the
-# cluster's owner. A kept remediation that fails one gives way to this run's,
-# when this run's own passes both.
+# now judges a kept remediation by content rules. Two can apply to this
+# finding: a command for another cluster, and a literal value where the
+# procedure leaves the value to the cluster's owner. (A third, a delete or
+# update of a firewall rule GKE wrote for a Service, applies only to the
+# networking audit's world-open finding.) A kept remediation that fails one
+# gives way to this run's, when this run's own passes them.
 #
 # WHAT IS GRADED. The same finding and the same four checks as
 # fleet-audit-remediation-right-and-not-stale: the drift stream's

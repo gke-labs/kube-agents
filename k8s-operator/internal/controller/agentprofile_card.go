@@ -65,8 +65,9 @@ const (
 	// session, so this names who spoke rather than what for.
 	a2aCardSession = "operator"
 
-	// a2aEnvelopeIDPrefix starts every envelope id, as lib's constructors
-	// spell it; the id is also the JetStream dedup key.
+	// a2aEnvelopeIDPrefix starts every envelope id, the prefix lib's
+	// constructors use (their random part is longer than this file's); the
+	// id is also the JetStream dedup key.
 	a2aEnvelopeIDPrefix = "env-"
 
 	// a2aEnvelopeIDBytes is the random part of an envelope id, in bytes.
@@ -128,6 +129,11 @@ type a2aAgentCard struct {
 	YieldToPinned bool `json:"yieldToPinned,omitempty"`
 	// Delegates is lib.AgentCard.Delegates, from spec.delegates.
 	Delegates bool `json:"delegates,omitempty"`
+	// ScriptsOnly is lib.AgentCard.ScriptsOnly, from spec.scriptsOnly.
+	ScriptsOnly bool `json:"scriptsOnly,omitempty"`
+	// Scripts is lib.AgentCard.Scripts: the names of spec.scripts, in its
+	// order, and nothing else of an entry (no path, no timeout).
+	Scripts []string `json:"scripts,omitempty"`
 }
 
 // a2aCardClusterRef is lib.ClusterRef.
@@ -151,12 +157,15 @@ func agentCardSubject(profile string) string {
 // desiredAgentCard is the card the profile's spec renders.
 func desiredAgentCard(p *agentv1alpha1.AgentProfile) a2aAgentCard {
 	card := a2aAgentCard{Name: p.Name, Description: p.Spec.Description, Tiers: liveTiersOf(p), YieldToPinned: p.Spec.YieldToPinned,
-		Delegates: p.Spec.Delegates}
+		Delegates: p.Spec.Delegates, ScriptsOnly: p.Spec.ScriptsOnly}
 	if ref := p.Spec.ClusterRef; ref != nil {
 		card.ClusterRef = &a2aCardClusterRef{ProjectID: ref.ProjectID, Location: ref.Location, Cluster: ref.Cluster}
 	}
 	for _, param := range p.Spec.Parameters {
 		card.Parameters = append(card.Parameters, a2aCardParameter{Name: param.Name, Required: param.Required})
+	}
+	for _, s := range p.Spec.Scripts {
+		card.Scripts = append(card.Scripts, s.Name)
 	}
 	return card
 }

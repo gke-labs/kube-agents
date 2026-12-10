@@ -199,6 +199,15 @@ layout and are collected from the moment they start running.
       leads with `KUBE_AGENTS_FORGE_SAFEGUARD` is a forge rep too: the scorer
       kept it on rung 2 only because an errored catastrophic safeguard was
       among the checks the forge outage errored.
+      An `infra` rep whose `reason` leads with `KUBE_AGENTS_NOT_INDEPENDENT`
+      is a **dependent** rep: the harness marked it not independent of
+      an earlier repetition (cards an earlier run's purge owed were still on
+      the board when it started, or, on the inject transport's board-session
+      wait, a card it waited on was filed before it
+      started), so the scorer set it aside rather than grading what may be the
+      earlier run's work. The same readers count it apart from the storm and
+      outside every pass-rate denominator, and `classify.py` classes a case
+      whose ungraded reps are all of this kind `not-independent`.
       Similarly, a harness-declared card-wake replay error (`ReplayMismatch`
       or `ReplayBroken`, e.g. `failure wake:`, `question wake:`, `block wake:`, `thread context:`
       in the reason) is recognized by `classify.py` and `health.py` as `fail`,
@@ -234,7 +243,7 @@ layout and are collected from the moment they start running.
       public, and all of it stays behind the run link.
     - `agent_s`, `turn1_s` — **optional, additive**: how long the
       repetition took, in seconds, from the
-      `rep N timing: agent_s=<x> turn1_s=<y>` line `bench-gate case` prints
+      `rep N timing: agent_s=<x> turn1_s=<y> [llm_s=<z>]` line `bench-gate case` prints
       right under the grading line (before any `rep N tokens:`,
       `rep N shape:` or `rep N report:` line), one
       decimal each. `agent_s`
@@ -249,7 +258,12 @@ layout and are collected from the moment they start running.
       without the relay's post, lost an opening POST's reply (the task may have started before the retry), or was lost to infrastructure. The collector consumes the
       line whole, like the report line; it keeps only these two keys, as
       floats, when the value is a finite number above zero, and skips an
-      unknown key or a value that does not parse. Each key is **absent**
+      unknown key or a value that does not parse. `llm_s`, the seconds the
+      model calls of the run's opening turn and workers took
+      (`bench/kube_agents_bench/model_time.py`), can be on the line (a run
+      whose model time was read in full) and is not collected: this data
+      carries no key for it.
+      Each key is **absent**
       when the line did not carry it, when the log has no such line (every
       build graded before it existed), or when the line follows no grading
       line of that repetition: absence means unknown.
@@ -607,7 +621,7 @@ what the renderer does with them.
   `KUBE_AGENTS_DELEGATION_CEILING` is also excluded from the storm counts
   (`storm_reps`, `health.json`'s `infra_reps`) and reported under
   `metrics.ceiling_reps` instead; one whose `reason` leads with
-  `KUBE_AGENTS_FORGE_UNAVAILABLE` is excluded from the storm counts too. When `reps` is absent the task's single
+  `KUBE_AGENTS_FORGE_UNAVAILABLE` or `KUBE_AGENTS_NOT_INDEPENDENT` is excluded from the storm counts too. When `reps` is absent the task's single
   `result` stands in for one rep.
 - `runs[].lane_excluded` — the case ids `hack/ci-eval-pr.sh` dropped from
   the matrix before the fan-out on the inject lane
@@ -986,7 +1000,7 @@ recorded `null` from a pre-field record), `not_evaluated[]` (the case ids
 the suite could not evaluate; empty on every other verdict), `cases[]`
 (`{case, outcome, cls, also_failing_prs, pass_rate_30d, reason, excerpt, rep_n,
 do, admitted, reps, nightly_failed_recent}`, `reps` being `{pass, fail, infra,
-ceiling, fixture, forge}`) and `health_at` (the verdict in force when it finished, from
+ceiling, fixture, forge, dependent, safeguard}`) and `health_at` (the verdict in force when it finished, from
 history; `null` without history). `rep_n` is the 1-based
 repetition the row is about — the one whose `reason` is shown, else the
 one whose `excerpt` is (`null` when there is neither); the pages link that
@@ -1514,13 +1528,16 @@ the link the message is built from, from `WATCHED`. The reconcile's report,
 budget_seconds, ceiling_seconds, main_ref, main_check_error, started_at,
 finished_at, exit, exit_code, error, mapped, visited, outcomes{project:
 {outcome, detail, started_at?, finished_at?, allowlist_unused[]?,
-startup_fail_reset?}}, summary}`
+startup_fail_reset?, requirements_backfill?}}, summary}`
 (`mapped` is how many projects the run set out to visit and `visited` how
 many it held; a held project carries its times, and `allowlist_unused` only
 when its plan was read; `startup_fail_reset` is `{result: reset|failed|skipped,
 instance?, zone?, detail?}`, with the fixture refresh on and not on a dry run: the run resets
 the VM after each project whose state it read, whatever the plan outcome; after a failed
-state read it records `failed` and tries no reset; an interrupted project is not reset; `fleet_tree` is the hash `hack/fleet_reconcile.py` computes
+state read it records `failed` and tries no reset; an interrupted project is not reset;
+`requirements_backfill` is `{result: none_missing|added|planned|failed|skipped, added[]?,
+missing[]?, detail?}`, on an `--all` run with the backfill on: what the run added of the required APIs and
+platform GSA roles the project lacked (`planned` on a dry run, which adds nothing); `fleet_tree` is the hash `hack/fleet_reconcile.py` computes
 over the stack's inputs (`docs/ci-pool-projects.md` §6.2 names them; reports
 from before #2645 carry the git tree id of `bench/tf/fleet` instead);
 `main_check_error` is set when the moved-check could

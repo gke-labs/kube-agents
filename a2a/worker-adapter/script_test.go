@@ -3,6 +3,7 @@ package workeradapter
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -221,6 +222,115 @@ func TestAScriptRunsOnlyWithAVerifiedCredentialNamingIt(t *testing.T) {
 	}
 }
 
+// A script child's credential names its script through the child-script
+// claim (#8282), not a trigger: the confirm's script runs only when that
+// claim names it, and a read credential naming no script runs nothing.
+func TestAScriptChildRunsOnlyTheScriptItsCredentialsClaimNames(t *testing.T) {
+	kp, pub := signingKey(t)
+	now := time.Now()
+	mint := func(script string) string {
+		t.Helper()
+		c := taskcred.Claims{Task: "t1", Profile: pwProfile, Tier: "read", Pod: pwPod,
+			PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: taskcred.AudienceCredentialProxy,
+			Expires: time.Now().Add(10 * time.Minute), ChildScript: script,
+			Target: &taskcred.Target{Project: "proj-a", Location: "us-central1", Cluster: "cluster-a"}}
+		tok, err := taskcred.Mint(kp, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	if err := verifyScriptCredential(mint("drift-record"), []string{pub}, now, "t1", pwPod, "drift-record"); err != nil {
+		t.Fatalf("a script child's credential naming its script: %v", err)
+	}
+	for name, tc := range map[string]struct{ token, script string }{
+		"another script":          {mint("drift-record"), "retro-review"},
+		"a read credential, none": {mint(""), "drift-record"},
+	} {
+		if err := verifyScriptCredential(tc.token, []string{pub}, now, "t1", pwPod, tc.script); err == nil {
+			t.Errorf("%s: verified; want a refusal", name)
+		}
+	}
+}
+
+// The script check reads the credential with taskcred.Verify and nothing of
+// its target, so it takes each target shape the verifier takes: a cluster,
+// and a project (#6667, docs/designs/profile-reads-with-no-cluster.md row 2),
+// which nothing mints yet, so the case is the shared fixture's hand-signed one.
+func TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes(t *testing.T) {
+	raw, err := os.ReadFile("../taskcred/testdata/credential_proxy_fixtures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Trusted []string `json:"trusted"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Token string `json:"token"`
+			Now   int64  `json:"now"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"a builtin schedule trigger naming a script":                   true,
+		"a project target, a builtin schedule trigger naming a script": true,
+	}
+	for _, c := range file.Cases {
+		if !want[c.Name] {
+			continue
+		}
+		delete(want, c.Name)
+		if err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit"); err != nil {
+			t.Errorf("%s: %v", c.Name, err)
+		}
+	}
+	for name := range want {
+		t.Errorf("the shared fixtures have no case %q", name)
+	}
+}
+
+// The script check's half of the state "The worker adapter is below A" of
+// docs/designs/profile-namespace-bound.md (#3009): it refuses a credential
+// whose target has the key namespace, because taskcred.Verify knows no such
+// field and refuses the whole credential. The control is the shared fixtures'
+// case "a builtin schedule trigger naming a script": it differs from this one
+// by that key alone, and
+// TestTheScriptCheckTakesEachTargetShapeTheVerifierTakes holds that it passes.
+func TestTheScriptCheckRefusesATargetWithANamespaceKey(t *testing.T) {
+	raw, err := os.ReadFile("../taskcred/testdata/credential_proxy_fixtures.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Trusted []string `json:"trusted"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Token string `json:"token"`
+			Now   int64  `json:"now"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
+	const name = "a namespace target, a builtin schedule trigger naming a script"
+	found := false
+	for _, c := range file.Cases {
+		if c.Name != name {
+			continue
+		}
+		found = true
+		err := verifyScriptCredential(c.Token, file.Trusted, time.Unix(c.Now, 0), "task-1", "auditor-read-x7k2p", "compliance-audit")
+		if err == nil || !strings.Contains(err.Error(), "doesn't verify") || !strings.Contains(err.Error(), "unknown field") {
+			t.Errorf("%s: %v; want a credential that doesn't verify, for an unknown field", name, err)
+		}
+	}
+	if !found {
+		t.Errorf("the shared fixtures have no case %q", name)
+	}
+}
+
 // A script's environment is the worker's rendered hand-off and the task's
 // parameters as KA_PARAM_<NAME>, nothing else: a parameter named for a
 // loader or search path lands under the prefix, and the worker's other
@@ -419,6 +529,14 @@ func TestAScriptRunTaskRunsItsScriptOrIsRefused(t *testing.T) {
 				}
 				if text := artifactText(got, lib.ArtifactResult); text != "watched prod-east\n" {
 					t.Errorf("result %q, want the script's stdout", text)
+				}
+				// Tool output, not a model answer: no chat layout read off it.
+				if a := got.Artifact(lib.ArtifactResult); a != nil {
+					for _, p := range a.Parts {
+						if p.Kind == "data" {
+							t.Errorf("a script's result carries a data part %s, want its stdout alone", p.Data)
+						}
+					}
 				}
 			default:
 				if err == nil {
@@ -753,7 +871,7 @@ func TestAScriptsSymlinkMustLeadStraightToItsFile(t *testing.T) {
 	}
 }
 
-// A submission whose own trigger names a script is a script task's even when the confirm carries
+// A submission whose own trigger or child script names a script is a script task's even when the confirm carries
 // no script and the task credential names none (or there is no credential at all): it is
 // rejected script-refused and never falls through to a model turn.
 func TestASubmissionNamingAScriptNeverRunsAsAModelTurn(t *testing.T) {
@@ -762,6 +880,7 @@ func TestASubmissionNamingAScriptNeverRunsAsAModelTurn(t *testing.T) {
 	ran := filepath.Join(t.TempDir(), "ran")
 	harness := stub(t, "touch "+ran+"\nexit 7\n")
 	const scriptAuthority = `{"grants":{"capability":{"key":"cap-a","revision":1}},"trigger":{"name":"schedule/stall-watch","origin":"builtin","script":"stall-watch"}}`
+	const childScriptAuthority = `{"grants":{"capability":{"key":"cap-a","revision":1}},"childScript":"stall-watch"}`
 	for name, tc := range map[string]struct {
 		token     func(task string) string
 		authority string
@@ -770,6 +889,20 @@ func TestASubmissionNamingAScriptNeverRunsAsAModelTurn(t *testing.T) {
 		"no task credential":                    {func(string) string { return "" }, scriptAuthority, "submission's trigger"},
 		"a credential whose trigger names none": {func(task string) string { return mintProxy(t, kp, task, pwPod, "", taskcred.AudienceCredentialProxy) }, scriptAuthority, "submission's trigger"},
 		"an authority block that can't be read": {func(string) string { return "" }, `[1]`, "authority block can't be read"},
+		// A script child (#8282): its own claim marks it, in the
+		// submission or in the credential.
+		"a submission naming a child script": {func(string) string { return "" }, childScriptAuthority, "submission's child script"},
+		"a credential naming a child script": {func(task string) string {
+			t.Helper()
+			tok, err := taskcred.Mint(kp, taskcred.Claims{Task: task, Profile: pwProfile, Tier: "read", Pod: pwPod,
+				PodUID: "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0", Audience: taskcred.AudienceCredentialProxy,
+				Expires: time.Now().Add(10 * time.Minute), ChildScript: "stall-watch",
+				Target: &taskcred.Target{Project: "proj-a", Location: "us-central1", Cluster: "prod-east"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tok
+		}, `{"grants":{"capability":{"key":"cap-a","revision":1}}}`, "task credential"},
 	} {
 		token := tc.token
 		t.Run(name, func(t *testing.T) {
@@ -1130,6 +1263,10 @@ func TestAScriptsKillAsInitReachesAChildInASessionOfItsOwn(t *testing.T) {
 			t.Cleanup(func() { adapterPID, killEveryoneButMe, reapKilledChildren = prevPID, prevKill, prevReap })
 			if tc.asInit {
 				adapterPID = func() int { return containerInitPID }
+			} else {
+				// The package stands in as init by default (TestMain); this
+				// leg is the adapter as an ordinary process.
+				adapterPID = os.Getpid
 			}
 			killEveryoneButMe = func() {
 				killed++

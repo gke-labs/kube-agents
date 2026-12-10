@@ -1,14 +1,18 @@
 package hermesbridge
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +53,9 @@ func newRouteStore(t *testing.T, status int) *routeStore {
 // bridge makes, counting route and origin writes.
 func (s *routeStore) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if answeredNoBoard(w, r) {
+			return
+		}
 		if r.Method == http.MethodGet {
 			// The pushed-report lookup (incident.go) reads the same store;
 			// this one holds no report and counts route writes alone.
@@ -100,7 +107,7 @@ func (s *routeStore) seenOrigins() []originPut {
 
 // submitFrom is submitIn with the gateway's audience: the conversation the
 // task came from, as the gateway's authority block names it.
-func submitFrom(t *testing.T, c *lib.Client, taskID, contextID, conversation, prompt string) {
+func submitFrom(t *testing.T, c *lib.Client, taskID, contextID, conversation, prompt string) *lib.Envelope {
 	t.Helper()
 	var auth map[string]any
 	if err := json.Unmarshal(authorityFor(t, mintFor(t, c, taskID, "platform")), &auth); err != nil {
@@ -119,6 +126,7 @@ func submitFrom(t *testing.T, c *lib.Client, taskID, contextID, conversation, pr
 	if err := c.Publish(testCtx(t), lib.TaskInSubject("platform", taskID), env); err != nil {
 		t.Fatalf("submission publish: %v", err)
 	}
+	return env
 }
 
 // Before the turn, the bridge records the conversation its session answers:
@@ -347,14 +355,50 @@ func TestAPI_SharedCredentialDoorsDoNotRecordUserRoute(t *testing.T) {
 	}
 }
 
-// A route the store refuses is said in the answer: a turn that ends
-// "completed" and then nothing, while the card's answer goes nowhere, is the
-// failure this exists to end.
+// cardFilingStub is an API server that, on each turn whose number is in
+// files (1-based), marks a card filed as a kanban_create delivery does
+// (activity.go) before it answers. A turn waits on hold when hold names it.
+func cardFilingStub(t *testing.T, b **Bridge, hold map[int]<-chan struct{}, files ...int) *apiStub {
+	t.Helper()
+	var turns atomic.Int32
+	return newAPIStub(t, func(w http.ResponseWriter, _ *http.Request, c apiCall) {
+		turn := int(turns.Add(1))
+		if ch := hold[turn]; ch != nil {
+			<-ch
+		}
+		if slices.Contains(files, turn) {
+			taskID, _, _ := strings.Cut(c.idempotency, "/")
+			(*b).mu.Lock()
+			run := (*b).tasks[taskID]
+			(*b).mu.Unlock()
+			run.act.Load().cardsFiled.Store(true)
+		}
+		writeCompletion(w, c.sessionID, "answer to "+c.prompt)
+	})
+}
+
+// startLostRouteBridge is an API bridge whose route store refuses every PUT
+// and whose activity door hears the hook (apiTraced), so a card the stub
+// marks filed is one the bridge knows of.
+func startLostRouteBridge(t *testing.T, url string, b **Bridge, hold map[int]<-chan struct{}, files ...int) *apiStub {
+	t.Helper()
+	store := newRouteStore(t, http.StatusInternalServerError)
+	stub := cardFilingStub(t, b, hold, files...)
+	*b = startAPIBridge(t, url, stub, func(c *Config) {
+		c.RouteURL, c.RouteKey = store.srv.URL, "kv-key"
+		c.ActivityListen = "127.0.0.1:0"
+		c.ActivitySecret = "pod-wide-activity-key"
+	})
+	return stub
+}
+
+// A route the store refuses is said in the answer of a task that filed a
+// card: a turn that ends "completed" and then nothing, while the card's
+// answer goes nowhere, is the failure this exists to end.
 func TestAPI_ARouteThatCannotBeRecordedIsSaidInTheAnswer(t *testing.T) {
 	_, url := startServer(t)
-	store := newRouteStore(t, http.StatusInternalServerError)
-	stub := newAPIStub(t, nil)
-	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	var b *Bridge
+	startLostRouteBridge(t, url, &b, nil, 1)
 	c := gatewayClient(t, url)
 
 	submitFrom(t, c, "task-lost", "ctx-lost", "gchat:spaces/A/threads/B", "how many pods")
@@ -364,6 +408,225 @@ func TestAPI_ARouteThatCannotBeRecordedIsSaidInTheAnswer(t *testing.T) {
 	}
 	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
 		t.Fatalf("answer = %q, want it to end with the route-lost note", got)
+	}
+}
+
+// A lost route costs a task that filed no card nothing, so its answer (a
+// greeting) carries no note about work it never started (#7441).
+func TestAPI_ALostRouteIsNotSaidWhenNoCardWasFiled(t *testing.T) {
+	_, url := startServer(t)
+	var b *Bridge
+	startLostRouteBridge(t, url, &b, nil)
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-hello", "ctx-hello", "gchat:spaces/A/threads/C", "hello")
+	task := waitTerminal(t, c, "task-hello")
+	if task.State != lib.StateCompleted {
+		t.Fatalf("state = %s, want completed", task.State)
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; got != "answer to hello" {
+		t.Fatalf("answer = %q, want %q with no route-lost note: no card was filed", got, "answer to hello")
+	}
+}
+
+// A chat task whose card was filed on an earlier turn still has that card
+// running when a follow-up turn that files none ends it, so the final answer
+// carries the note.
+func TestAPI_ALostRouteIsSaidWhenAnEarlierTurnFiledTheCard(t *testing.T) {
+	_, url := startServer(t)
+	var b *Bridge
+	release := make(chan struct{})
+	stub := startLostRouteBridge(t, url, &b, map[int]<-chan struct{}{1: release}, 1)
+	c := gatewayClient(t, url)
+
+	origin := submitFrom(t, c, "task-earlier", "ctx-earlier", "gchat:spaces/A/threads/D", "check the fleet")
+	waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+	sendSteer(t, c, origin, "thanks")
+	waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+	close(release)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+		t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; got != "answer to thanks"+routeLostNote {
+		t.Fatalf("answer = %q, want the follow-up's answer and the route-lost note", got)
+	}
+}
+
+// A bridge whose activity door cannot hear the hook never learns that a card
+// was filed, so it keeps the note on every answer of a task whose route was
+// lost rather than drop it where a card's result is lost.
+func TestAPI_AnUntracedBridgeKeepsTheRouteLostNote(t *testing.T) {
+	_, url := startServer(t)
+	store := newRouteStore(t, http.StatusInternalServerError)
+	stub := newAPIStub(t, nil)
+	startAPIBridge(t, url, stub, func(c *Config) { c.RouteURL, c.RouteKey = store.srv.URL, "kv-key" })
+	c := gatewayClient(t, url)
+
+	submitFrom(t, c, "task-untraced", "ctx-untraced", "gchat:spaces/A/threads/E", "hello")
+	task := waitTerminal(t, c, "task-untraced")
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
+		t.Fatalf("answer = %q, want the route-lost note: an untraced bridge cannot tell whether a card was filed", got)
+	}
+}
+
+// A console turn waits on its cards: the note follows its answer only when
+// the wait left a card running (here, a board the wait could not read), not
+// when the turn filed none or its card settled and was answered in turn.
+func TestAPI_AConsoleTurnSaysALostRouteOnlyForACardLeftRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		files    []int
+		board    func(poll int) ([]kanbanCardRow, error)
+		wantNote bool
+	}{
+		{"no card", nil, func(int) ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, false},
+		{"card settled in turn", []int{1}, func(int) ([]kanbanCardRow, error) {
+			return []kanbanCardRow{{ID: "t_settled", Title: "count pods", Status: "done", Result: "3 pods"}}, nil
+		}, false},
+		{"card left running", []int{1}, func(int) ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastCardPolls(t)
+			readCardsWith(t, tc.board)
+			_, url := startServer(t)
+			var b *Bridge
+			startLostRouteBridge(t, url, &b, nil, tc.files...)
+			c := gatewayClient(t, url)
+
+			submitFrom(t, c, "task-console-lost", "ctx-console-lost", "console:tab-lost", "how many pods")
+			task := waitTerminal(t, c, "task-console-lost")
+			if task.State != lib.StateCompleted {
+				t.Fatalf("state = %s, want completed", task.State)
+			}
+			got := task.Artifact(lib.ArtifactResult).Parts[0].Text
+			if strings.Contains(got, routeLostNote) != tc.wantNote {
+				t.Fatalf("answer = %q, want route-lost note %v", got, tc.wantNote)
+			}
+		})
+	}
+}
+
+// A console card carried from turn 1 is still running when the follow-up
+// turn's wait ends without settling it (here, the board is gone), so the
+// final answer carries the note though that turn filed no card itself.
+func TestAPI_AConsoleTurnSaysALostRouteForACardCarriedFromAnEarlierTurn(t *testing.T) {
+	fastCardPolls(t)
+	_, url := startServer(t)
+	var b *Bridge
+	release := make(chan struct{})
+	stub := startLostRouteBridge(t, url, &b, map[int]<-chan struct{}{1: release}, 1)
+	readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+		if len(stub.seen()) >= 2 {
+			return nil, errKanbanNoBoard
+		}
+		return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}, nil
+	})
+	c := gatewayClient(t, url)
+
+	origin := submitFrom(t, c, "task-console-carried", "ctx-console-carried", "console:tab-carried", "check the fleet")
+	waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+	sendSteer(t, c, origin, "thanks")
+	waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+	close(release)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+		t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
+		t.Fatalf("answer = %q, want the route-lost note: turn 1's card is still running", got)
+	}
+}
+
+// A console card carried from turn 1 across a turn whose board read fails is
+// still running when turn 3 ends the task: that failed read settled nothing,
+// so the final answer carries the note (#8782).
+func TestAPI_AConsoleTurnSaysALostRouteForACardCarriedAcrossAFailedRead(t *testing.T) {
+	fastCardPolls(t)
+	_, url := startServer(t)
+	var b *Bridge
+	release := make(chan struct{})
+	stub := startLostRouteBridge(t, url, &b, map[int]<-chan struct{}{1: release}, 1)
+	readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+		switch len(stub.seen()) {
+		case 1:
+			return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}, nil
+		case 2:
+			return nil, errors.New("board unreadable")
+		default:
+			return nil, errKanbanNoBoard
+		}
+	})
+	c := gatewayClient(t, url)
+
+	origin := submitFrom(t, c, "task-console-failed-read", "ctx-console-failed-read", "console:tab-failed-read", "check the fleet")
+	waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+	sendSteer(t, c, origin, "any news?")
+	sendSteer(t, c, origin, "thanks")
+	waitFor(t, 10*time.Second, "both queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 2 })
+	close(release)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCompleted || len(stub.seen()) != 3 {
+		t.Fatalf("state %s, %d requests; want completed after three turns", task.State, len(stub.seen()))
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; !strings.HasSuffix(got, routeLostNote) {
+		t.Fatalf("answer = %q, want the route-lost note: turn 1's card is still running", got)
+	}
+}
+
+// A console card carried from turn 1 that the final turn's wait sees settle
+// and answers in turn is no longer running, so the answer carries no note.
+func TestAPI_AConsoleTurnDropsTheNoteForACarriedCardItsWaitSettles(t *testing.T) {
+	fastCardPolls(t)
+	_, url := startServer(t)
+	var b *Bridge
+	release := make(chan struct{})
+	stub := startLostRouteBridge(t, url, &b, map[int]<-chan struct{}{1: release}, 1)
+	readCardsWith(t, func(int) ([]kanbanCardRow, error) {
+		if len(stub.seen()) >= 2 {
+			return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "done", Result: "3 pods"}}, nil
+		}
+		return []kanbanCardRow{{ID: "t_carried", Title: "count pods", Status: "running"}}, nil
+	})
+	c := gatewayClient(t, url)
+
+	origin := submitFrom(t, c, "task-console-settled", "ctx-console-settled", "console:tab-settled", "check the fleet")
+	waitFor(t, 10*time.Second, "turn 1 in flight", func() bool { return len(stub.seen()) == 1 })
+	sendSteer(t, c, origin, "thanks")
+	waitFor(t, 10*time.Second, "queued", func() bool { return len(steerNotices(t, url, origin.TaskID)) == 1 })
+	close(release)
+	task := waitTerminal(t, c, origin.TaskID)
+	if task.State != lib.StateCompleted || len(stub.seen()) != 2 {
+		t.Fatalf("state %s, %d requests; want completed after two turns", task.State, len(stub.seen()))
+	}
+	if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; strings.Contains(got, routeLostNote) {
+		t.Fatalf("answer = %q, want no route-lost note: the carried card settled in this turn", got)
+	}
+}
+
+// The card wait reports settled only when a board read found no card left
+// running; a wait that gave up on the board, or on a filed card it never
+// saw, leaves the session's cards as they were.
+func TestCardWaitSaysSettledOnlyWhenABoardReadFindsNoneRunning(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		filed       bool
+		board       func(poll int) ([]kanbanCardRow, error)
+		wantSettled bool
+	}{
+		{"no board", true, func(int) ([]kanbanCardRow, error) { return nil, errKanbanNoBoard }, false},
+		{"board unreadable", true, func(int) ([]kanbanCardRow, error) { return nil, errors.New("board unreadable") }, false},
+		{"filed card never on the board", true, func(int) ([]kanbanCardRow, error) { return nil, nil }, false},
+		{"no card filed or running", false, func(int) ([]kanbanCardRow, error) { return nil, nil }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fastCardPolls(t)
+			readCardsWith(t, tc.board)
+			w := runCardWait(t, cardsBridge("http://unused.invalid"), context.Background(), tc.filed)
+			if !w.ok || w.settled != tc.wantSettled {
+				t.Fatalf("wait = (ok %v, settled %v), want ok and settled %v", w.ok, w.settled, tc.wantSettled)
+			}
+		})
 	}
 }
 
@@ -647,5 +910,87 @@ func TestAPIEvalRunTag_OnlyAnInjectConversationCarriesOne(t *testing.T) {
 	}
 	if got := apiEvalRunTag(nil); got != "" {
 		t.Errorf("apiEvalRunTag(nil) = %q, want none", got)
+	}
+}
+
+// An inject door conversation's route is recorded only on a bridge armed for
+// it (Config.InjectRoute, from A2A_NOTIFY_CONVERSATIONS naming the inject
+// platform, which the operator renders only under its eval flag): with the
+// inject platform, the turn's task, and no requester principal (the door's
+// credential is shared). Unarmed, nothing is recorded, as before.
+func TestAPI_AnInjectRouteIsRecordedOnlyWhenArmed(t *testing.T) {
+	for _, armed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("armed=%v", armed), func(t *testing.T) {
+			_, url := startServer(t)
+			store := newRouteStore(t, http.StatusOK)
+			stub := newAPIStub(t, nil)
+			startAPIBridge(t, url, stub, func(c *Config) {
+				c.RouteURL, c.RouteKey = store.srv.URL, "kv-key"
+				c.InjectRoute = armed
+			})
+			c := gatewayClient(t, url)
+			submitFrom(t, c, "task-inject", "ctx-inject", "inject:eval/run-1", "hello")
+			task := waitTerminal(t, c, "task-inject")
+			if got := task.Artifact(lib.ArtifactResult).Parts[0].Text; strings.Contains(got, routeLostNote) {
+				t.Fatalf("answer = %q carries the route-lost note", got)
+			}
+			var routes []conversationRoute
+			for _, p := range store.seen() {
+				if p.body.Platform != "" {
+					routes = append(routes, p.body)
+				}
+			}
+			if !armed {
+				if len(routes) != 0 {
+					t.Fatalf("unarmed bridge recorded %+v, want no inject route", routes)
+				}
+				return
+			}
+			want := conversationRoute{Platform: lib.NotifyPlatformInject, Conversation: "inject:eval/run-1",
+				ContextID: "ctx-inject", TaskID: "task-inject", ChatType: "dm"}
+			if len(routes) != 1 {
+				t.Fatalf("routes = %+v, want one inject route", routes)
+			}
+			got := routes[0]
+			got.Ask = ""
+			if got != want {
+				t.Fatalf("route = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestRouteForWith_InjectOnlyWhenAsked(t *testing.T) {
+	env := &lib.Envelope{TaskID: "task-7", ContextID: "ctx-1",
+		Authority: json.RawMessage(`{"audience":{"conversation":"inject:eval-1"},"requester":{"principal":"hmac:0123456789abcdef0123456789abcdef","backend":"inject"}}`)}
+	if _, err := routeFor(env); !errors.Is(err, errNoChatConversation) {
+		t.Fatalf("routeFor(inject) err = %v, want errNoChatConversation", err)
+	}
+	if _, err := routeForWith(env, false); !errors.Is(err, errNoChatConversation) {
+		t.Fatalf("routeForWith(inject, false) err = %v, want errNoChatConversation", err)
+	}
+	got, err := routeForWith(env, true)
+	want := conversationRoute{Platform: lib.NotifyPlatformInject, Conversation: "inject:eval-1", ContextID: "ctx-1", TaskID: "task-7"}
+	if err != nil || got != want {
+		t.Fatalf("routeForWith(inject, true) = %+v, %v; want %+v", got, err, want)
+	}
+	// Armed, the other doors are what they were.
+	for _, conv := range []string{"a2a:ctx-1", "inject:"} {
+		e := &lib.Envelope{TaskID: "t", ContextID: "c", Authority: json.RawMessage(`{"audience":{"conversation":"` + conv + `"}}`)}
+		if _, err := routeForWith(e, true); !errors.Is(err, errNoChatConversation) {
+			t.Errorf("routeForWith(%q, true) err = %v, want errNoChatConversation", conv, err)
+		}
+	}
+}
+
+func TestInjectRouteFromEnv(t *testing.T) {
+	for value, want := range map[string]bool{
+		"": false, "google_chat,slack": false, "injected": false, "console": false,
+		"inject": true, "google_chat, inject": true,
+	} {
+		t.Setenv(NotifyConversationsEnv, value)
+		if got := InjectRouteFromEnv(); got != want {
+			t.Errorf("%s=%q: InjectRouteFromEnv() = %v, want %v", NotifyConversationsEnv, value, got, want)
+		}
 	}
 }

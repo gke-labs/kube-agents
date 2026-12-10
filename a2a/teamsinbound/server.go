@@ -38,10 +38,18 @@ const (
 	// so a scanner hammering the public endpoint cannot flood the log while
 	// a misconfigured install still names its reason within a minute.
 	refusalLogInterval = time.Minute
-	// relayTimeout bounds the hand-off to the broker. Bot Framework waits
-	// fifteen seconds for the endpoint; this leaves room for the token
-	// check and the answer.
+	// relayTimeout bounds the hand-off to the broker for every activity but
+	// a message action's click. Bot Framework waits fifteen seconds for the
+	// endpoint on those; this leaves room for the token check and the
+	// answer.
 	relayTimeout = 5 * time.Second
+	// fetchTaskRelayTimeout bounds the hand-off of a message action's click
+	// (fetchTaskInvoke). Teams gives that invoke about five seconds in all,
+	// so the hand-off stops short of it and leaves room for the token check
+	// and the dialog. A broker slower than this bound has still received
+	// the click: the member is shown Teams's error, and the install may
+	// answer the ask all the same.
+	fetchTaskRelayTimeout = 4 * time.Second
 	// bearerScheme is the Authorization scheme Microsoft uses.
 	bearerScheme = "Bearer "
 	// The challenges a refusal answers with, and the body an acceptance
@@ -49,6 +57,21 @@ const (
 	challengeNoBearer     = `Bearer realm="teams-inbound"` // #nosec G101 -- a WWW-Authenticate challenge, not a credential
 	challengeInvalidToken = `Bearer error="invalid_token"` // #nosec G101 -- a WWW-Authenticate challenge, not a credential
 	acceptedBody          = `{"status":"accepted"}`
+	// invokeActivity and fetchTaskInvoke name a message action's click, and
+	// fetchTaskBody is its answer: a small dialog holding one line, which
+	// the member closes. Teams waits five seconds for a dialog and shows
+	// "Unable to reach app" on anything else, a bare message included
+	// (seen on a live tenant), so the receiver answers once the install has
+	// taken the click. The line is a receipt and promises no answer: the
+	// receiver answers before the install has decided whether the click is
+	// an ask it serves. It names the two places the install speaks, the
+	// conversation and the member's personal chat.
+	invokeActivity  = "invoke"
+	fetchTaskInvoke = "composeExtension/fetchTask"
+	fetchTaskBody   = `{"task":{"type":"continue","value":{"title":"Ask about this message","height":"small","width":"small",` +
+		`"card":{"contentType":"application/vnd.microsoft.card.adaptive","content":{"type":"AdaptiveCard",` +
+		`"$schema":"http://adaptivecards.io/schemas/adaptive-card.json","version":"1.5",` +
+		`"body":[{"type":"TextBlock","text":"Received. If Kage can answer, it replies in this conversation. If it can't, it may message you directly. You can close this.","wrap":true}]}}}}}`
 	// metricsNamespace prefixes the receiver's metrics.
 	metricsNamespace = "kubeagents_teams_inbound"
 )
@@ -74,6 +97,10 @@ const (
 	reasonOversize = "oversize"
 )
 
+// fetchTaskRelayBound is the bound a message action's click is handed over
+// within: fetchTaskRelayTimeout, a variable so a test can shorten it.
+var fetchTaskRelayBound = fetchTaskRelayTimeout
+
 // msteamsChannel is the one channel this receiver serves; an activity from
 // another Bot Framework channel is refused.
 const msteamsChannel = "msteams"
@@ -89,6 +116,9 @@ type Server struct {
 	requests *prometheus.CounterVec
 	refusals *prometheus.CounterVec
 	now      func() time.Time
+
+	// socket is socket mode's state: nil under https delivery.
+	socket *socketMode
 
 	// refusalMu guards the per-reason log window below.
 	refusalMu   sync.Mutex
@@ -118,9 +148,8 @@ func NewServer(cfg Config, log *slog.Logger) *Server {
 	for _, r := range []string{reasonMethod, reasonBearer, reasonBody, reasonToken, reasonTenant, reasonChannel, reasonOversize} {
 		refusals.WithLabelValues(r)
 	}
-	return &Server{
+	s := &Server{
 		cfg:      cfg,
-		verifier: NewVerifier(cfg.AppID, cfg.OpenIDConfigURL),
 		relay:    &http.Client{Timeout: relayTimeout},
 		log:      log,
 		registry: reg,
@@ -131,9 +160,20 @@ func NewServer(cfg Config, log *slog.Logger) *Server {
 		refusalLast: map[string]time.Time{},
 		refusalHeld: map[string]int{},
 	}
+	if cfg.Delivery == DeliverySocket {
+		// Socket mode starts no signature verifier: nothing arrives signed.
+		for _, r := range []string{reasonBotKey, reasonProtocolVersion} {
+			refusals.WithLabelValues(r)
+		}
+		s.socket = newSocketMode(reg)
+		return s
+	}
+	s.verifier = NewVerifier(cfg.AppID, cfg.OpenIDConfigURL)
+	return s
 }
 
-// Verifier is the server's token verifier, for Warm at startup.
+// Verifier is the server's token verifier, for Warm at startup. Nil under
+// socket delivery, which has none.
 func (s *Server) Verifier() *Verifier { return s.verifier }
 
 // Handler is the public listener: EventsPath and nothing else.
@@ -148,6 +188,15 @@ func (s *Server) StatusHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc(HealthzPath, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc(ReadyzPath, func(w http.ResponseWriter, _ *http.Request) {
+		if s.socket != nil {
+			// Socket mode is ready when at least one geo is connected.
+			if s.socket.anyReady() {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.Error(w, "no socket to Microsoft is ready yet", http.StatusServiceUnavailable)
+			return
+		}
 		if s.verifier.Ready() {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -208,12 +257,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		s.refuse(w, http.StatusForbidden, reasonTenant, "the activity is not from the tenant this install serves")
 		return
 	}
-	status, err := s.forward(r.Context(), body)
+	status, err := s.forward(r.Context(), body, act.relayBound())
 	switch {
 	case err != nil:
 		s.requests.WithLabelValues(outcomeRelay).Inc()
 		s.log.Error("teams inbound: the broker did not take the activity", "err", err)
 		http.Error(w, "the activity could not be handed to the install", http.StatusBadGateway)
+	case status == http.StatusAccepted && act.fetchesTask():
+		s.requests.WithLabelValues(outcomeAccepted).Inc()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(fetchTaskBody))
 	case status == http.StatusAccepted:
 		s.requests.WithLabelValues(outcomeAccepted).Inc()
 		w.Header().Set("Content-Type", "application/json")
@@ -234,12 +288,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 // refusalLogInterval per reason, with the count held back since the last
 // line. The message never carries the token or the body.
 func (s *Server) refuse(w http.ResponseWriter, status int, reason, msg string) {
+	s.noteRefusal(status, reason, msg)
+	http.Error(w, msg, status)
+}
+
+// noteRefusal counts a refusal and logs it within the per-reason window.
+func (s *Server) noteRefusal(status int, reason, msg string) {
 	s.requests.WithLabelValues(outcomeRefused).Inc()
 	s.refusals.WithLabelValues(reason).Inc()
 	if held, ok := s.refusalLogDue(reason); ok {
 		s.log.Warn("teams inbound: request refused", "reason", reason, "status", status, "detail", msg, "held_back", held)
 	}
-	http.Error(w, msg, status)
 }
 
 // refusalLogDue reports whether a refusal under reason gets a log line now,
@@ -262,13 +321,14 @@ func (s *Server) refusalLogDue(reason string) (int, bool) {
 // forward posts the activity to the broker's Teams intake under the pod's
 // projected ServiceAccount token, read fresh because the kubelet rotates it.
 // It returns the broker's status; the broker answers 202 when queued and 503
-// when its queue is full, and anything else is a fault.
-func (s *Server) forward(ctx context.Context, body []byte) (int, error) {
+// when its queue is full, and anything else is a fault. bound is how long
+// the hand-off may take (relayBound).
+func (s *Server) forward(ctx context.Context, body []byte, bound time.Duration) (int, error) {
 	token, err := os.ReadFile(s.cfg.TokenPath)
 	if err != nil {
 		return 0, fmt.Errorf("the pod's ServiceAccount token could not be read: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, relayTimeout)
+	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.cfg.RelayURL+relayEventsPath, bytes.NewReader(body))
 	if err != nil {

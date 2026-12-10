@@ -92,7 +92,7 @@ in the conversation, because each request embeds the ones before it. Hashing nea
 per-message `timestamp` stripped), as the example proxy does, gave 5–7% token-weighted hits in a two-run measurement on a dev install on 2026-09-04.
 
 The normalizer replaces each identifier with a placeholder numbered by first appearance in the
-request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEm_1⟧`), and the mapping works both ways. A stored answer
+request (`⟦TASK_1⟧`, `⟦POD_2⟧`, `⟦AGEms_1⟧`), and the mapping works both ways. A stored answer
 is kept with placeholders; on a hit the placeholders are filled from the current request's
 values, so a replayed `kanban_show` names this run's card, not the recording's. An answer that
 names a placeholder the current request does not bind is not served.
@@ -121,20 +121,44 @@ The rules that keep this safe:
 
 - **Identifiers only, never state.** Counts, statuses, restart numbers, versions (bar the sandbox
   kernel in the system prompt, below), scores and zones stay literal; they are what the agent reasons about. A crashlooping pod's restart count
-  rises between runs, so cases with a live defect replay less, and that is correct.
-- **Only real ages are treated as ages, and they keep their unit.** `5m` and `3d` get different
-  placeholders, because a pod being minutes old instead of days old can be the whole finding. And
+  rises between runs, so cases with a live defect replay less, and that is correct. A pod name's template
+  hash gets a placeholder of its own, which a `pod-template-hash` label or plain ReplicaSet name
+  (`web-<hash>`) shares once a pod name or label has bound it: later in the request, and anywhere in
+  the same string. A hash the key already kept as written, such as a ReplicaSet named in an earlier
+  message or JSON value than any of its pods, stays as written for the whole request. Still as
+  written: a ReplicaSet named after its pods, or earlier in the same string, as a JSON object key
+  or escaped, shortened or joined by `_`; an all-digit hash, which stays one value with the pod's suffix; and a pod's
+  `generateName`, which keeps `kubectl get pod -o json/yaml` output from matching across builds
+  that change the hash.
+- **Only real ages are treated as ages, and they keep their step.** An age keys as the step of
+  `kubectl`'s own age format its length falls in (under 2m, 10m, 3h, 8h, 2d, 8d, 2y, 8y, or older),
+  with the under-10m step split once more at 5m, the kubelet's CrashLoopBackOff cap, never as its
+  number: `5m` and `9m30s` key alike, and so do `52m` and `78m`, but a pod Pending `4m` and one
+  Pending `78m`, or a last BackOff `3m` ago and one `7m` ago, key apart, because a pod being just
+  created instead of stuck, or still crash-looping instead of stopped, can be the whole finding.
+  An age in words (`2 hours ago`) also keys the unit word it is written in, so `52 minutes ago`
+  and `2 hours ago` stay apart. Which of two ages in the same step is older is not kept. And
   something only counts as an age when it clearly is one: in an `AGE` column, an `age:` or
   `lastSeen` field, or "… ago". Kubernetes writes CPU the same way (`120m` means 0.12 of a core),
   and cases get graded on CPU and memory numbers, so those are never touched. (The prototype
-  swapped any number ending in `m`; this rule replaces that.)
+  swapped any number ending in `m`; this rule replaces that.) One exception: the age after the start
+  time in a card view's prior-attempt heading (`… 2026-12-03 07:38, just now)` or `1m ago)`)
+  becomes one token with no unit, since the start time's token already says how long ago in
+  equal or coarser steps, and an answer repeating it is not saved.
+- **A table is re-padded to its placeholders.** `kubectl` pads each column to its longest value, so
+  an IP or pod name one character longer in one run moves the spacing of the whole table even after
+  both are swapped. Each table outside the model's own messages is re-padded to the cells as the key
+  writes them, and marked as re-padded so it never keys like a table left as written, but only when
+  every row has a value at each of the header's column positions; a table with a blank cell stays as
+  written, since splitting it on its gaps could move a value under the wrong column.
 - **Times and IP addresses keep what they mean.** A timestamp isn't just an ID: whether it's in the
   past or the future can be the whole finding (an expired certificate, a CronJob that hasn't run for
   a month). So timestamps, both dates and epoch seconds, become a token for roughly how far from now
   they are ("minutes ago", "days ago", "in the future", and so on), and an expired certificate never
   matches a valid one. Anything in the last hour is one token and anything in the next hour
   another, so run-to-run timing jitter (a card read 50 or 70 seconds after it was claimed) doesn't change the
-  key. A spelled-out date with no time of day, like the "Conversation started: Thursday, November
+  key. The time on an `ls -la` line for `..` is one fixed token: it is the parent directory's
+  mtime, which tracks how long the install has been up. A spelled-out date with no time of day, like the "Conversation started: Thursday, November
   05, 2026" line Hermes puts in the system prompt, becomes how many calendar days it is from the
   request's own day instead ("today", "yesterday", "days ago", ...), counted in the time zone
   written after it, so a nightly recorded on Wednesday still matches a presubmit on Thursday. A
@@ -146,14 +170,20 @@ The rules that keep this safe:
   the key keeps is read: a time inside a timestamp that is itself turned into a how-far-from-now
   token doesn't count, since that token keeps its hour, and neither does one in a value the key
   drops or replaces with a placeholder. Dotted and compact times (`10.42.01`, `1042Z`) aren't
-  read, since they look like version numbers. An answer that names one of these dates isn't
-  saved, since replayed the next day it would carry the wrong date.
+  read, since they look like version numbers. The one exception is a 14-digit UTC stamp
+  (`20261203083630`, what `date -u +%Y%m%d%H%M%S` prints for a branch name) from the hour before
+  the request: it is this run's, so it gets a numbered placeholder and is put back in answers like
+  an identifier; an older or future one stays as written. An answer that names one of these dates
+  isn't saved, since replayed the next day it would carry the wrong date.
   The answer is read for dates in any common shape (`memory/2026-11-04.md`, `20261104`,
   `11/04/2026`, "4 November", "nov-04"), and today's date also counts without the year or by its
   weekday ("findings for November 04"). In the dev-install trials that was 1 of 153 saved answers. Epoch seconds count only under a key that names a time (`created_at`, `ts`,
   `timestamp`); any other 10-digit number, like `memory: 1717986918`, isn't read as a time. IP
   addresses stay as they are whenever the request mentions a network range (like `10.0.0.0/16`),
-  because then which range an IP falls in can matter.
+  because then which range an IP falls in can matter. Special-purpose addresses always stay as they
+  are: loopback (`127.0.0.0/8`), `0.0.0.0`, link-local (`169.254.0.0/16`, which holds the metadata
+  server) and `255.255.255.255`. Each means the same thing in every run, so a placeholder would only
+  make `127.0.0.1` key like `0.0.0.0`.
 - **Opaque fields are never edited.** Fields named for signatures, `provider_specific_fields`,
   and the `id`/`tool_call_id` of tool calls: LiteLLM embeds Gemini's thought signature in
   tool-call ids (`call_…__thought__<base64>`), and rewriting a digit inside it corrupts the
@@ -205,7 +235,8 @@ The rules that keep this safe:
   key needs it. Thinking blocks are kept, since a client that sends them back keys on them.
 - **An answer that repeats a number we swapped isn't saved.** Some values are swapped in the
   request but can't safely be put back in an answer: bare numbers like a `pid`, a row `id`, a
-  kanban `comment_id`, `resourceVersion` or `generation`, and epoch timestamps, which become an unnumbered
+  kanban `comment_id`, `resourceVersion` or `generation`, the `build-id` label most bench fixtures
+  put on what they plant (the Prow build id), and epoch timestamps, which become an unnumbered
   how-far-from-now time token. If the model's answer repeats one of those values (say it answers
   `kill 4821` after reading `pid 4821`), a later run would get the old number back. So the proxy checks each answer before
   saving it, and if it repeats any of those values, it doesn't save it. That request just goes to
@@ -270,6 +301,16 @@ The rules that keep this safe:
   inventory file exists yet") is still served across runs. In the Nov 12 nightlies none of the 300
   answers that came straight after a not-found result talked about a missing file other than by
   naming it.
+- **The fleet audit's ledger probes are dropped from the key.** When `start`'s label listing for
+  the stream's ledger comes back empty, it reads the ledgers the report store remembers, highest
+  first, until one is open and labelled or a read fails, and logs one
+  `[FLEET-AUDIT] forge issue-view <repo> #<n>` line per read. Which
+  numbers, and how many, come from the install's run history. So the run of those lines straight
+  after a `forge issue-list <repo>` line for the same repository keys the same whatever it holds;
+  what the reads found (the `issue` field, the "left out" warning, a failed read) stays. The
+  comment read of a ledger the listing found, when it comes straight after the listing, is
+  dropped too; its number stays keyed through `issue`. An answer that holds a number only those
+  lines held isn't saved.
 - **The eval pool project is an identifier.** Every Prow build leases its own GCP project,
   `kube-agents-evals` or `kube-agents-evals-<n>`, and its name is in 94% of requests (Nov 7 shadow
   data): the Cluster Agent's profile name (`cluster-kube-agents-evals-31-seeded-a-…`), the front
@@ -278,22 +319,37 @@ The rules that keep this safe:
   `--project=kube-agents-evals-31` is served with this run's project. A numbered name counts
   wherever no letter or digit comes before it (`xkube-agents-evals-31` stays literal). The bare name
   also starts names that are the same in every run and belong to no project
-  (`kube-agents-evals-token-minter`, `kube-agents-evals-large-gitops`), so it counts only on its own
+  (`kube-agents-evals-large-gitops`), so it counts only on its own
   or before `-infra`, `-seeded`, `-platform` or `-us`, the parts a pool project adds to its own
   names; anything else stays literal. A name inside a URL counts after a percent-escape too
   (`project_id%3D%22kube-agents-evals-22%22`). In a run in the bare project, an answer that names
-  one of those constant names still holds the project's name inside it and isn't saved.
+  one of those constant names still holds the project's name inside it and isn't saved. The
+  GitHub App the agent writes as is a per-run name of its own: pool projects can be spread over
+  copies of it (`kube-agents-evals-token-minter`, `kube-agents-evals-token-minter-2`), so the name
+  is bound with or without its number, and an answer that names the App when the request never
+  did isn't saved.
 - **Other per-run names are identifiers too:** a repository's commit, written as
   `owner/repo@<sha>`, in a forge URL (`/blob/<sha>/`) or as a whole lowercase 40-hex value under
   any JSON `sha` key (the runbook lookup's GitOps head, and the repository commits the fleet audit,
-  `inspect-repository`, decision memory and the API deprecation scan print), since each pool
+  `inspect-repository`, decision memory and the API deprecation scan print) or `revision` key (the
+  version-control verbs' clone head, published commit and remote branch tip), since each pool
   project's repository has its own history; the fleet audit's clone directory, `declared-intent-`
-  and eight random characters; and a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
-  and status stay literal. An uppercase or shorter value under `sha` stays literal, and so does a
-  full one when the request also holds a shorter form of it (a spent revision's 12 hex): separate
-  placeholders would lose that one abbreviates the other. An answer that quotes a bound commit
+  and eight random characters; a GKE operation ID (`operation-<epoch ms>-<uuid>`), whose type
+  and status stay literal; and a Cloud Monitoring alert policy or condition id
+  (`alertPolicies/<id>/conditions/<id>`, or a Cloud Console link's `/monitoring/alerting/policies/<id>`, which binds to the same placeholder), which the monitoring fixture creates afresh every run. An uppercase or shorter value under either key stays literal. Any commit, in any of these
+  shapes, also stays literal when the request, anywhere (text the key drops and assistant words
+  included), holds a longer or shorter form of it (`repo@c4d5e6f` beside `/commit/c4d5e6f7a8b9`, a
+  spent revision's 12 hex beside the branch's 40): separate placeholders would lose that one
+  abbreviates the other. An answer that holds a commit kept literal this way, whole, shortened or lengthened, isn't saved. A node pool's instance group and its nodes
+  share a hash but get separate placeholders on purpose: nothing infers a node's group or zone from
+  the hash (zones come from node labels, which stay literal, and group-to-pool links from
+  `instanceGroupUrls`). An answer that quotes a bound commit
   anywhere is served with this run's commit. One that holds a longer or shorter form of it than
   the request does (`c99b1ab` for `c99b1ab1fee8…`) isn't saved, since nothing binds that form.
+  A container's runtime id (`containerd://<64 hex>`, or `docker://`, `cri-o://`), new at every
+  container start, is bound the same way, numbered by first appearance so whether two reads name the
+  same container stays in the key; a runtime version (`containerd://1.7.34`), an image
+  digest and the restart count stay literal.
 - **An earlier run's proposal in `submit_suggestion`'s notice is bound.** When `prepare` finds that
   a closed or merged proposal last used the branch name, it says so ("… was the source of
   `https://github.com/<owner>/<repo>/pull/1399`, which is closed. That proposal's last revision,
@@ -314,8 +370,9 @@ The rules that keep this safe:
 - **Where a warning line lands doesn't change the key.** The shell tool mixes a command's errors
   and its normal output in whatever order they arrive. So the same `gcloud` command, with the same
   output, put its `WARNING:` line before the JSON in one run and after it in the next, and that one
-  difference cost the obtainability case the rest of its conversation in the replay lane. When a text is one JSON document with `WARNING: ` lines before or after it (each with any indented lines that continue it), the key puts the warnings after the JSON. Any other text keeps its order, because there the order can mean something: `WARNING: disk pressure` then `Pod evicted` is not the same story told backwards. The text the agent sees isn't touched.
+  difference cost the obtainability case the rest of its conversation in the replay lane. When a text is one JSON document with `WARNING: ` lines before or after it (each with any indented lines that continue it), the key puts the warnings after the JSON. Any other text keeps its order, because there the order can mean something: `WARNING: disk pressure` then `Pod evicted` is not the same story told backwards. gcloud's `Fetching server config for <location>` progress line moves the same way, after the JSON documents of a chained command, when nothing else is in the text. The text the agent sees isn't touched.
 - **A skill's file listing doesn't change the key by its order.** Hermes' `skill_view` result lists the skill's `linked_files` (and, for a missing file, `available_files`) in directory order, which differs from pod to pod, so in a tool message answering a `skill_view` call the key sorts each of those lists, also when Hermes has appended a notice after the result, and leaves every other field, and every other tool's output, in its order. A result too large to send whole, which Hermes cuts to a preview, keeps its order.
+- **A file search's listing doesn't change the key by its walk order.** Hermes' `search_files` with `target="files"` (or its alias `"find"`) lists paths in ripgrep's traversal order unless asked for `order="modified"`, and that order differs from install to install, so in a tool message answering such a call left in the default order the key sorts `files`, also when Hermes has appended a notice after the result, but only when the result is `total_count` and exactly that many `files`: a truncated, timed-out or later-page result is a walk-order subset and keeps its order, as does a newest-first listing.
 - **The sandbox's kernel version in the system prompt doesn't change the key.** Hermes ends its
   system prompt with a runtime environment block whose `OS: Linux 6.12.105+` line is the kernel of
   the node the sandbox landed on. Nodes of one pool can run different patch versions: on the Nov 18
@@ -330,12 +387,15 @@ The rules that keep this safe:
   working directory) are the same on every node or already keyed.
 
 Classes the prototype maps: UUID, Hermes session id, ISO timestamp, kanban task id, A2A task id,
-inject message id, GKE node name, pod name with ReplicaSet hash, IP, `pid`/`run_id`/numeric `id`/
+inject message id, GKE node name, pod name with ReplicaSet hash (also in kubelet's `<pod>_<namespace>(<uid>)` form), IP, `pid`/`run_id`/numeric `id`/
 `resourceVersion`/`generation`, scratch file `_<epoch>_<pid>` suffixes, and ages; the eval pool
 project, repository commits, the declared-intent clone directory and GKE operation IDs came later,
 from the Nov 7 shadow data, and the kanban `comment_id` (a row id counting every comment on the
 install's board) from the Nov 10 replay-lane trial, and the spent proposal's number and revision in
-`submit_suggestion`'s notice from the Nov 12 nightlies. Epoch seconds
+`submit_suggestion`'s notice from the Nov 12 nightlies, the hashes in GKE instance group, pod range
+and Autopilot node and auto-provisioned pool names (the cluster and pool kept) from the December replay
+lane, and the compact UTC stamp, the Cloud Monitoring alert policy and condition ids and the
+`build-id` label from the Dec 3 replay lane. Epoch seconds
 become an unnumbered how-far-from-now time token rather than a numbered placeholder, because two
 events in one second would otherwise shift every later number. The measurements found two gaps,
 `ls -l` dates (`Nov  2 04:13`) and Hermes' terminal-output cache file suffixes (`…-89b0.log`); the
@@ -615,7 +675,8 @@ request would pass without anything being written to the cache. So:
 Shadow mode (rollout step 1) doesn't follow the first rule yet: CI builds its proxy from the commit
 under test. That's acceptable while it serves nothing, since a pull request that changed the proxy
 could only change what gets logged about its own run, never a verdict. Replay can't start until the
-proxy is built from the base branch.
+proxy is built from the base branch. `EVAL_REPLAY_PROXY_FROM_BASE=true` builds it that way; it is
+off by default and changes no mode. No job sets it yet, and the cache fetch and collector still run from the pull request's checkout, so both need the same pinning before replay can start.
 
 Like the scorer's pin, this still relies on review of changes to the deploy scripts that do the
 pinning, since those run from the pull request's code: a root approver's approval (self-approval on

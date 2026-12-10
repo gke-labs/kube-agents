@@ -376,6 +376,18 @@ EXIT_ERROR = 2
 # two apart: a refused kind is not asked for again, a kind unreadable this
 # time is asked for in the next namespace.
 LISTING_REFUSAL_MARKERS = ("(Forbidden)", "doesn't have a resource type", "could not find the requested resource")
+# The marker that says the identity may not list the kind.
+LISTING_FORBIDDEN_MARKER = "(Forbidden)"
+# The resource whose Forbidden listing names the setting that controls it. The
+# script runs against whichever cluster kubectl points at and cannot tell the
+# install's own cluster from a fleet cluster, so the text holds for both.
+OPT_IN_LISTING_RESOURCE = "secrets"
+OPT_IN_LISTING_REFUSED_NOTE = (
+    "Secret reads are off for this identity in {namespace}, so the dangling Secret "
+    "reference check is skipped; the check needs Secret list access. On the install's "
+    "own cluster, set spec.security.disallowSecretsRead: false on the PlatformAgent to "
+    "enable it; fleet clusters grant no Secret access"
+)
 
 
 class ListingRefused:
@@ -443,10 +455,15 @@ def kubectl_names(resource: str, namespace: str) -> set[str] | ListingRefused | 
         [KUBECTL_GET, resource, NAMESPACE_FLAG, namespace, OUTPUT_FLAG, OUTPUT_NAME]
     )
     if rc != 0:
-        sys.stderr.write(
-            f"{WARNING_PREFIX}cannot list {resource} in {namespace}; references to "
-            f"{resource} are not checked: {stderr.strip()}\n"
-        )
+        if resource == OPT_IN_LISTING_RESOURCE and LISTING_FORBIDDEN_MARKER in (stderr or ""):
+            sys.stderr.write(
+                f"{WARNING_PREFIX}{OPT_IN_LISTING_REFUSED_NOTE.format(namespace=namespace)}: {stderr.strip()}\n"
+            )
+        else:
+            sys.stderr.write(
+                f"{WARNING_PREFIX}cannot list {resource} in {namespace}; references to "
+                f"{resource} are not checked: {stderr.strip()}\n"
+            )
         return REFUSED if listing_refused(stderr) else None
     return {
         line.split(RESOURCE_NAME_SEPARATOR, 1)[-1] for line in stdout.splitlines() if line.strip()

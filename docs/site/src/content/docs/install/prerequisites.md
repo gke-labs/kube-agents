@@ -58,7 +58,7 @@ gcloud policy-intelligence troubleshoot-policy iam \
 | Creates the drift detector's Log Router sink                                                                                                                                                    | `logging.sinks.create`                                                                                                                                            | `roles/logging.configWriter`            |
 | Installs the chart's ClusterRoles, Roles and their bindings on the cluster                                                                                                                      | `container.clusterRoles.create`, `.bind` and `.escalate`, `container.clusterRoleBindings.create`, and the same for `container.roles` and `container.roleBindings` | `roles/container.admin`                 |
 
-So `Editor` plus those six roles covers what a stock install needs that Editor lacks. Options add to it. Google Chat grants its topic and subscription (`pubsub.*.setIamPolicy` again), or, with `--chat-project-id` naming another project, creates `kubeagents-chat-gsa` and its token-creator and Pub/Sub bindings there unless `--chat-manage-project=false` leaves that project's setup to its administrator. `--enable-stockout-investigator` creates its own sink, topic and subscription grants (the same permissions as the drift detector's), and the GitHub token minter grants its signing key and service account (`cloudkms.cryptoKeys.setIamPolicy`, `iam.serviceAccounts.setIamPolicy`). `--model-provider=vertex_ai` with `--vertex-project-id` naming another project grants the model gateway's service account `roles/aiplatform.user` there, which needs `resourcemanager.projects.setIamPolicy` in that project, or `--vertex-manage-serving-project=false` and the grant made by hand. `--scope-projects`, `--scope-shared-vpc-hosts` and `--scope-metrics-scopes` grant the agent read roles in every project they name or resolve to, which needs `resourcemanager.projects.setIamPolicy` in each, and nothing tests for it first. `--scope-folders` and `--scope-organizations` grant read roles on the folder or organisation, which needs `resourcemanager.folders.setIamPolicy` or `resourcemanager.organizations.setIamPolicy` there; the installer tests for those two before it applies anything.
+So `Editor` plus those six roles covers what a stock install needs that Editor lacks. Options add to it. Google Chat grants its topic and subscription (`pubsub.*.setIamPolicy` again), or, with `--chat-project-id` naming another project, creates `kubeagents-chat-gsa` and its token-creator and Pub/Sub bindings there unless `--chat-manage-project=false` leaves that project's setup to its administrator. `--enable-stockout-investigator` creates its own sink, topic and subscription grants (the same permissions as the drift detector's), and the GitHub token minter grants its signing key and service account (`cloudkms.cryptoKeys.setIamPolicy`, `iam.serviceAccounts.setIamPolicy`). `--model-provider=vertex_ai` with `--vertex-project-id` naming another project grants the model gateway's service account `roles/aiplatform.user` there, which needs `resourcemanager.projects.setIamPolicy` in that project, or `--vertex-manage-serving-project=false` and the grant made by hand. `--scope-projects`, `--scope-shared-vpc-hosts` and `--scope-metrics-scopes` grant the agent read roles in every project they name or resolve to, which needs `resourcemanager.projects.setIamPolicy` in each, and nothing tests for it first. `--scope-folders` and `--scope-organizations` grant read roles on the folder or organisation, which needs `resourcemanager.folders.setIamPolicy` or `resourcemanager.organizations.setIamPolicy` there; the installer tests for those two before it applies anything. `ENABLE_CALENDAR_MODE_ADVICE=true` in `install.env` (the composition's `enable_calendar_mode_advice`) creates a project custom role, which needs `iam.roles.create`, and `iam.roles.update` and `iam.roles.delete` to change it or turn it off later. Editor and the six roles above carry none of the three; `roles/iam.roleAdmin` carries all of them.
 
 What the install creates in your project:
 
@@ -150,14 +150,14 @@ Totals by install profile, as the chart's quota preflight sums them (the operato
 
 | Profile | Pods | CPU requests | Memory requests | CPU limits | Memory limits | Ephemeral storage requests / limits | Claims | `requests.storage` | Session quota `pods` |
 | ------- | ---- | ------------ | --------------- | ---------- | ------------- | ----------------------------------- | ------ | ------------------ | -------------------- |
-| GKE Standard | 32 | 6036m | 18448Mi | 43550m | 53792Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
-| GKE Autopilot | 32 | 8536m | 21392Mi | 43550m | 53792Mi | 26432Mi / 26432Mi | 7 | 228Gi | 40 |
-| One NATS server, GKE Standard | 30 | 5416m | 17200Mi | 40450m | 51296Mi | 26176Mi / 26176Mi | 5 | 148Gi | 38 |
-| Hindsight and the GitHub minter, GKE Standard | 36 | 6886m | 20880Mi | 49550m | 59424Mi | 27584Mi / 27584Mi | 8 | 236Gi | 46 |
+| GKE Standard | 33 | 6036m | 18640Mi | 43750m | 54816Mi | 26560Mi / 26560Mi | 7 | 228Gi | 40 |
+| GKE Autopilot | 33 | 8736m | 21904Mi | 43750m | 54816Mi | 26560Mi / 26560Mi | 7 | 228Gi | 40 |
+| One NATS server, GKE Standard | 31 | 5416m | 17392Mi | 40650m | 52320Mi | 26304Mi / 26304Mi | 5 | 148Gi | 38 |
+| Hindsight and the GitHub minter, GKE Standard | 37 | 6886m | 21072Mi | 49750m | 60448Mi | 27712Mi / 27712Mi | 8 | 236Gi | 46 |
 
-Of those totals, the session pods at the default cap of 10 are 10 pods, 1500m CPU and 3200Mi memory requested, 20 CPU and 20Gi memory in limits, and 10880Mi of ephemeral storage: one `a2a-worker` row below per session. `spec.harness.tuning.maxSessions` scales them. On GKE Autopilot without Pod bursting, Autopilot admits each pod at its per-Pod minimums where those exceed the request, with limits equal to requests: 2500m CPU and 5Gi memory at the same cap, the figures the quota preflight uses on Autopilot (the Autopilot profile's row above carries them).
+Of those totals, the session pods at the default cap of 10 are 10 pods, 1500m CPU and 3200Mi memory requested, 20 CPU and 20Gi memory in limits, and 10880Mi of ephemeral storage: one `a2a-worker` row below per session. `spec.harness.tuning.maxSessions` scales them. On GKE Autopilot without Pod bursting, Autopilot admits each pod at its per-Pod minimums where those exceed the request, with limits equal to requests: 2500m CPU and 5Gi memory at the same cap, the figures the quota preflight uses on Autopilot (the Autopilot profile's row above carries them). On an install whose `KUBEAGENTS_KUBECTL_COST_TIER` is `fleet`, each session pod's memory limit defaults to 6Gi instead, with the request unchanged, so its cluster-wide `kubectl` lists fit the kubectl admission ([What each pod needs](/kube-agents/deploy/fleet-sizing/#what-each-pod-needs)); the quota preflight counts that limit.
 
-The session quota is `spec.harness.tuning.maxSessions` (10 by default) plus the pods the operator runs for the agent, the chart's pods in the namespace with their rollout surges (5 when the operator cannot read the chart's count), and a margin of 7 for the operator's rollout surges, its Jobs and the gateway's transient overshoot at the cap.
+The session quota is `spec.harness.tuning.maxSessions` (10 by default) plus the pods the operator runs for the agent, the chart's pods in the namespace with their rollout surges (5 when the operator cannot read the chart's count), and a margin of 8 for the operator's rollout surges, its Jobs and the gateway's transient overshoot at the cap.
 
 The A2A stack, per pod:
 
@@ -167,13 +167,13 @@ The A2A stack, per pod:
 | Auth callout | 2 | 50m | 64Mi | 500m | 256Mi | — | Standing |
 | Capability verifier | 2 | 50m | 64Mi | 500m | 256Mi | — | Standing |
 | A2A gateway | 2 | 50m | 64Mi | 500m | 512Mi | — | Standing; one fewer with the operator's `A2A_GATEWAY_ELECTION=false` |
-| Console | 1 | 100m | 128Mi | 500m | 256Mi | — | Standing |
 | Profile dispatcher | 1 | 50m | 64Mi | 500m | 256Mi | 64Mi / 64Mi | Standing, unless `operator.profileDispatcher.enabled` is `false`, when the quota check still counts it |
 | MCP server | 1 | 100m | 128Mi | 500m | 256Mi | 64Mi / 64Mi | Standing, unless `operator.mcpServer.enabled` is `false`, when the quota check still counts it |
 | Bus provisioning Job | 1 | 50m | 64Mi | 200m | 256Mi | 128Mi / 128Mi | At install, again whenever its spec changes, and about daily |
-| `hermes-bridge` container | in the agent pod | 250m | 512Mi | 1 | 1Gi | — | Under the default `api` executor; `A2A_BRIDGE_EXECUTOR=cli` raises it to 1 CPU and 4Gi memory (limits 3 and 8Gi), and `A2A_BRIDGE_RESOURCES` overrides either |
+| Session-state compact Job | 1 | 50m | 128Mi | 200m | 768Mi | 128Mi / 128Mi | Hourly, for at most five minutes, once the bus is provisioned |
+| `hermes-bridge` container | in the agent pod | 250m | 512Mi | 1 | 1Gi | — | `A2A_BRIDGE_RESOURCES` overrides it |
 | OKF memory curator | 1 | 50m | 64Mi | 500m | 256Mi | 128Mi / 128Mi | With the operator's `A2A_CURATOR=true` |
-| Scope publisher Job | 1 | 50m | 192Mi | 500m | 512Mi | — | One pod at a time, every 15 minutes, where `platformAgent.scope` names a folder, organization, Shared VPC host or Metrics Scope |
+| Scope publisher Job | 1 | 50m | 192Mi | 500m | 512Mi | — | One pod at a time, every 15 minutes, wherever the gateway pod admission policy is on |
 | `a2a-worker` session pod | up to `maxSessions` | 150m | 320Mi | 2 | 2Gi | 1088Mi / 1088Mi | One per `delegate:` from chat and per conversation moved to `/session` |
 
 <!-- prettier-ignore-end -->
@@ -185,7 +185,7 @@ The A2A stack, per pod:
 without modifying it (unavailable when `--enable-web-console` / `WEB_CONSOLE_ENABLED=true` is enabled,
 because the web console requires NetworkPolicy enforcement to confine access to `kubectl port-forward`).
 The install works: every NetworkPolicy it ships is accepted by the API server
-and enforced by nothing, so nothing crashes and nothing degrades functionally. What is lost is
+and enforced by nothing, so nothing crashes, and nothing degrades functionally. What is lost is
 confinement, and it is the confinement of kube-agents' own workloads rather than yours:
 
 - The agent pod's ingress restriction and its egress confinement. Enforced, external egress is port
@@ -203,6 +203,11 @@ and the `PlatformAgent` carries the annotation
 `kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted`, stamped by the Terraform
 composition from what it read on the cluster and dropped on the next apply once the cluster
 enforces. The pre-flight summary shows the choice as `NetworkPolicy Enforcement: Absent, accepted`.
+
+A direct Helm install, or a kind cluster, runs no enforcement check and stamps no annotation: on a
+cluster that enforces no NetworkPolicy, you can set
+`platformAgent.annotations."kubeagents.x-k8s.io/network-policy-enforcement"=absent-accepted` yourself
+to record the same choice.
 
 The choice has to survive the run. `install.sh` writes `ACCEPT_NO_NETWORK_POLICY=true` into the
 `install.env` it creates; if you already had one, add the key yourself, as the installer tells you
@@ -281,7 +286,7 @@ The manifest cannot move the leader-election Leases: it writes them to `kube-sys
 ## Chat platform
 
 - **Google Chat** (opt-in, but the interactive installer pre-selects it): a GCP project with the Chat API enabled and a Chat app configured to publish events to Pub/Sub. The composition's [`chat-pubsub` module](https://github.com/gke-labs/kube-agents/tree/main/terraform/modules/chat-pubsub) creates the topic and subscription (`enable_google_chat = true`, or the installer's `--enable-google-chat`); you configure the Chat app itself in the [Chat API console](https://console.cloud.google.com/apis/api/chat.googleapis.com).
-- **Microsoft Teams** (opt-in): a Microsoft Entra tenant where you can register an app and a bot, and a public HTTPS address you can route to the install. [Microsoft Teams app setup](/kube-agents/install/teams-app/) covers both. The interactive installer does not ask about Teams; you turn it on after the install.
+- **Microsoft Teams** (opt-in): a Microsoft Entra tenant where you can register an app and a bot, and a public HTTPS address you can route to the install. [Microsoft Teams app setup](/kube-agents/install/teams-app/) covers both, and a preview that needs no public address. The interactive installer does not ask about Teams; you turn it on after the install.
 - **Slack** (opt-in): a Slack workspace where you can install a bot app and generate bot + app tokens. Many workspaces need an admin to approve a new app, so arrange that first. [Slack app setup](/kube-agents/install/slack-app/) covers the app. Slack is configured only if you enable it in the installer's chat menu or with `--enable-slack` (or set `enable_slack = true` in `terraform.tfvars`).
 
 **A GCP project holds one Chat app.** Google's rule is that "each Google Chat app that you create

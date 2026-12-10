@@ -275,7 +275,7 @@ spec:
       dropped (kube-agents.resourcesOverrideQuantities). */}}
     {{- include "kube-agents.sessionResourcesCheck" (dict "resources" $tuning.sessionResources "prefix" "platformAgent.harness.tuning.sessionResources") }}
     {{- $sessionQuantities := include "kube-agents.resourcesOverrideQuantities" $tuning.sessionResources | fromJson }}
-    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
+    {{- if or (hasKey $tuning "maxInProgress") (hasKey $tuning "maxSessions") $sessionQuantities (hasKey $tuning "busReplicas") $tuning.defaultRoute (hasKey $tuning "warmSessions") (hasKey $tuning "sessionIdleMinutes") (hasKey $tuning "dmSessionIdleMinutes") (hasKey $tuning "runClaims") $tuning.platform $tuning.cluster $tuning.default $tuning.profiles $tuning.admission }}
     tuning:
       {{- if hasKey $tuning "maxInProgress" }}
       maxInProgress: {{ $tuning.maxInProgress }}
@@ -387,6 +387,25 @@ spec:
       {{- end }}
       {{ $key }}: {{ index $tuning $key | int }}
       {{- end }}
+      {{- end }}
+      {{- /*
+        The run claims switch (spec.harness.tuning.runClaims). A CRD that
+        predates it prunes it on write, as for the idle times above.
+      */}}
+      {{- if hasKey $tuning "runClaims" }}
+      {{- $crd := lookup "apiextensions.k8s.io/v1" "CustomResourceDefinition" "" "platformagents.kubeagents.x-k8s.io" }}
+      {{- if $crd }}
+      {{- $tuningProps := dict }}
+      {{- range $crd.spec.versions }}
+      {{- if .storage }}
+      {{- $tuningProps = dig "schema" "openAPIV3Schema" "properties" "spec" "properties" "harness" "properties" "tuning" "properties" (dict) . }}
+      {{- end }}
+      {{- end }}
+      {{- if not (hasKey $tuningProps "runClaims") }}
+      {{- fail "platformAgent.harness.tuning.runClaims is set, but the installed PlatformAgent CRD predates spec.harness.tuning.runClaims and helm upgrade does not update CRDs; apply charts/kube-agents/crds/ first (kubectl apply --server-side -f charts/kube-agents/crds/, or run upgrade.sh, which does). Otherwise the API server prunes the value silently while the release record keeps it" }}
+      {{- end }}
+      {{- end }}
+      runClaims: {{ $tuning.runClaims | toString | eq "true" }}
       {{- end }}
       {{- with $tuning.default }}
       default:
@@ -624,6 +643,108 @@ spec:
     {{- $setValue = $setValue | int64 }}
     {{- end }}
     {{- $env = append $env (dict "name" $name "value" ($setValue | toString)) }}
+    {{- end }}
+    {{- end }}
+    {{- /*
+      deployment.autonomyPilot expands into the Earned Autonomy pilot's
+      KUBEAGENTS_* entries in spec.deployment.env when enabled is true, and
+      renders nothing when false (the default). Values are also validated here
+      (in addition to values.schema.json) so invalid entries fail closed even
+      under --skip-schema-validation:
+      - mode must be "practice" or "on";
+      - maxRisk must be "", "off", "low", or "medium";
+      - every admins entry must match slackMemberID in
+        k8s-operator/internal/controller/platformagent_manifests.go
+        (^[UW][A-Z0-9]{2,20}$).
+
+      An empty admins list omits KUBEAGENTS_DIAL_ADMINS; the operator pins it
+      empty in the agent pod's managed .env, keeping the Slack Home tab dial
+      panel read-only for everyone. An empty maxRisk omits
+      KUBEAGENTS_AUTOMERGE_MAX_RISK; "off", "low", and "medium" are emitted
+      literally (the credential broker treats unset and "off" identically).
+      Multi-project fleets set GKE_PROJECTS directly in deployment.env.
+
+      An entry with the same name in deployment.env wins over the preset, so
+      the rendered CR never contains duplicate env names. For KUBEAGENTS_DIAL,
+      KUBEAGENTS_POST_MERGE_CHECK, KUBEAGENTS_AUTOMERGE, and (when admins is
+      non-empty) KUBEAGENTS_DIAL_ADMINS, a valueFrom entry fails the render
+      while enabled is true: the operator forwards only literal values for
+      those four into the agent pod's managed .env (and, for the three
+      switches, the shell sandbox), so dropping the preset entry would leave
+      those pods off or read-only while the credential broker still received
+      valueFrom. For KUBEAGENTS_AUTOMERGE_MAX_RISK, a valueFrom entry overrides
+      the preset because only the credential broker reads it and
+      mergeCredentialProxyEnv forwards valueFrom entries.
+    */}}
+    {{- $autonomyPilotRaw := index .Values.platformAgent.deployment "autonomyPilot" }}
+    {{- if and (not (kindIs "invalid" $autonomyPilotRaw)) (not (kindIs "map" $autonomyPilotRaw)) }}
+    {{- fail "platformAgent.deployment.autonomyPilot must be a mapping." }}
+    {{- end }}
+    {{- $autonomyPilot := $autonomyPilotRaw | default dict }}
+    {{- $autonomyEnabled := false }}
+    {{- if hasKey $autonomyPilot "enabled" }}
+    {{- $rawEnabled := index $autonomyPilot "enabled" }}
+    {{- if not (kindIs "bool" $rawEnabled) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.enabled must be a boolean, got %q (type %s)." (toString $rawEnabled) (kindOf $rawEnabled)) }}
+    {{- end }}
+    {{- $autonomyEnabled = $rawEnabled }}
+    {{- end }}
+    {{- $autonomyMode := "practice" }}
+    {{- if hasKey $autonomyPilot "mode" }}
+    {{- $rawMode := index $autonomyPilot "mode" }}
+    {{- if not (kindIs "string" $rawMode) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.mode must be \"practice\" or \"on\", got %q (type %s); quote the value, e.g. mode: \"on\"." (toString $rawMode) (kindOf $rawMode)) }}
+    {{- else if not (has $rawMode (list "practice" "on")) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.mode must be \"practice\" or \"on\", got %q." $rawMode) }}
+    {{- end }}
+    {{- $autonomyMode = $rawMode }}
+    {{- end }}
+    {{- $autonomyMaxRisk := "" }}
+    {{- if hasKey $autonomyPilot "maxRisk" }}
+    {{- $rawMaxRisk := index $autonomyPilot "maxRisk" }}
+    {{- if not (kindIs "string" $rawMaxRisk) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.maxRisk must be \"\", \"off\", \"low\", or \"medium\", got %q (type %s); quote the value, e.g. maxRisk: \"off\"." (toString $rawMaxRisk) (kindOf $rawMaxRisk)) }}
+    {{- else if not (has $rawMaxRisk (list "" "off" "low" "medium")) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.maxRisk must be \"\", \"off\", \"low\", or \"medium\", got %q." $rawMaxRisk) }}
+    {{- end }}
+    {{- $autonomyMaxRisk = $rawMaxRisk }}
+    {{- end }}
+    {{- $autonomyAdmins := list }}
+    {{- if hasKey $autonomyPilot "admins" }}
+    {{- $rawAdmins := index $autonomyPilot "admins" }}
+    {{- if not (kindIs "slice" $rawAdmins) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.admins must be a list of Slack member IDs (^[UW][A-Z0-9]{2,20}$), got %s." (kindOf $rawAdmins)) }}
+    {{- end }}
+    {{- range $idx, $admin := $rawAdmins }}
+    {{- if not (kindIs "string" $admin) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.admins[%d] must be a Slack member ID string matching ^[UW][A-Z0-9]{2,20}$, got %q (type %s)." $idx (toString $admin) (kindOf $admin)) }}
+    {{- else if not (regexMatch "^[UW][A-Z0-9]{2,20}$" $admin) }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot.admins[%d] must be a Slack member ID matching ^[UW][A-Z0-9]{2,20}$ (U... or W..., no whitespace or commas), got %q." $idx $admin) }}
+    {{- end }}
+    {{- $autonomyAdmins = append $autonomyAdmins $admin }}
+    {{- end }}
+    {{- end }}
+    {{- if $autonomyEnabled }}
+    {{- $autonomyLiteralEntries := list
+          (list "KUBEAGENTS_DIAL" "on")
+          (list "KUBEAGENTS_POST_MERGE_CHECK" "report")
+          (list "KUBEAGENTS_AUTOMERGE" $autonomyMode) }}
+    {{- if gt (len $autonomyAdmins) 0 }}
+    {{- $autonomyLiteralEntries = append $autonomyLiteralEntries (list "KUBEAGENTS_DIAL_ADMINS" (join "," $autonomyAdmins)) }}
+    {{- end }}
+    {{- range $entry := $autonomyLiteralEntries }}
+    {{- $name := index $entry 0 }}
+    {{- $val := index $entry 1 }}
+    {{- if hasKey $userValueFromNames $name }}
+    {{- fail (printf "platformAgent.deployment.autonomyPilot is enabled, and platformAgent.deployment.env gives %s through valueFrom. The operator forwards only literal values for this variable to the agent pod (and shell sandbox for switches), so it drops that entry. Remove the valueFrom entry, clear autonomyPilot.admins (for KUBEAGENTS_DIAL_ADMINS), or disable autonomyPilot." $name) }}
+    {{- end }}
+    {{- if not (hasKey $userEnvNames $name) }}
+    {{- $env = append $env (dict "name" $name "value" $val) }}
+    {{- end }}
+    {{- end }}
+    {{- $maxRiskName := "KUBEAGENTS_AUTOMERGE_MAX_RISK" }}
+    {{- if and (ne $autonomyMaxRisk "") (not (hasKey $userEnvNames $maxRiskName)) }}
+    {{- $env = append $env (dict "name" $maxRiskName "value" $autonomyMaxRisk) }}
     {{- end }}
     {{- end }}
     {{- /*
@@ -1345,6 +1466,10 @@ spec:
       {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.enabled" "path" (list "integration" "teams") "field" "inbound") }}
       inbound:
         enabled: true
+        {{- with dig "inbound" "delivery" "" $integ.teams }}
+        {{- include "kube-agents.crdFieldGuard" (dict "value" "platformAgent.integration.teams.inbound.delivery" "path" (list "integration" "teams" "inbound") "field" "delivery") }}
+        delivery: {{ . | quote }}
+        {{- end }}
       {{- end }}
     {{- end }}
   {{- end }}

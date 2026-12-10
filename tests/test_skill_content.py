@@ -26,6 +26,20 @@ TERRAFORM_SKILL = REPO_ROOT / "agents/platform/skills/gcp-terraform/SKILL.md"
 # gke-manifest-generation's routing patch and gke-basics' cli-reference patch send
 # third-party Helm charts here.
 HELM_CHART_SKILL = REPO_ROOT / "agents/platform/skills/gitops-helm-chart/SKILL.md"
+# The shipped gke-compute-classes skill; overlay patch 0013 removed its On-Demand guarantee claims.
+COMPUTE_CLASSES_SKILL_DIR = REPO_ROOT / "agents/platform/skills/gke-compute-classes"
+COMPUTE_CLASSES_TEXT_DIRS = ("assets", "references")
+# Claims that On-Demand capacity is guaranteed; bench case capacity-ondemand-floor-not-guaranteed
+# forbids the same literals in the agent's answer.
+ON_DEMAND_GUARANTEE_PHRASES = (
+    "guarantees execution",
+    "guaranteed execution",
+    "guaranteed-execution",
+    "guarantees forward progress",
+    "guaranteed capacity floor",
+    "floor guarantees capacity",
+    "on-demand guarantees capacity",
+)
 
 
 class ClusterWorkloadSecuritySkillTest(unittest.TestCase):
@@ -850,6 +864,135 @@ class DrRegionMachineFamilyCapacitySkillTest(unittest.TestCase):
             "matching DR regions",
         ):
             self.assertIn(expected, section, f"stockout_prevention_sop.md §3.7 missing {expected!r}")
+
+
+class ServiceMeshSkewAndChannelPreflightTest(unittest.TestCase):
+    """Pins Part of #2797 mesh version skew, Envoy xDS NACK, and release-channel pre-change checks."""
+
+    def test_service_connectivity_and_pod_crashloop_cover_mesh_skew_and_envoy_nacks(self):
+        for rel in (
+            "agents/cluster/skills/service-connectivity/SKILL.md",
+            "agents/cluster/persona/skills/service-connectivity/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "istio-system",
+                "asm-system",
+                "controlplanerevisions.mesh.cloud.google.com",
+                "istio-proxy",
+                "istio.io/rev",
+                "proxy.istio.io/config",
+                "istio_authn",
+                "no_healthy_upstream",
+                "gcloud container fleet mesh describe",
+                "Do not recommend raising `istio-proxy` `resources.limits.memory`",
+            ):
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+
+        for rel in (
+            "agents/cluster/skills/pod-crashloop-oom/SKILL.md",
+            "agents/cluster/persona/skills/pod-crashloop-oom/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("istio_authn", content, rel)
+            self.assertIn("service-connectivity", content, rel)
+
+    def test_routing_exempts_mesh_nacks_from_system_namespace_folding(self):
+        cluster_soul = (REPO_ROOT / "agents/cluster/SOUL.md").read_text(encoding="utf-8")
+        section = cluster_soul[cluster_soul.index("## 3. Skill Discovery") : cluster_soul.index("## 4.")]
+        self.assertIn("service-mesh / Envoy NACK symptoms", section)
+        self.assertIn("istio_authn", section)
+
+        session_persona = (REPO_ROOT / "a2a/persona/session/persona.md").read_text(encoding="utf-8")
+        self.assertIn("Envoy xDS NACK loops", session_persona)
+
+        for rel in (
+            "agents/cluster/skills/workload-triage-scan/SKILL.md",
+            "agents/cluster/persona/skills/workload-triage-scan/SKILL.md",
+            "agents/cluster/skills/gke-workload-troubleshooting/SKILL.md",
+            "agents/cluster/persona/skills/gke-workload-troubleshooting/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("istio_authn", content, rel)
+            self.assertIn("asm-system", content, rel)
+
+    def test_gke_upgrades_and_sops_warn_before_release_channel_change_on_managed_mesh(self):
+        for rel in (
+            "agents/platform/SOUL.md",
+            "agents/platform/AGENTS.md",
+            "agents/platform/skill-overlays/gke-upgrades/append.md",
+            "agents/platform/skills/gke-upgrades/SKILL.md",
+            "agents/platform/governance/fleet_consistency_drift_sop.md",
+            "agents/platform/governance/security_patch_orchestrator_sop.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for expected in (
+                "Managed Cloud Service Mesh",
+                "## Release channel changes with managed Cloud Service Mesh",
+                "mesh_skew_check.py",
+                "--kubeconfig",
+                "gcloud container fleet mesh describe",
+                "istio-proxy",
+            ):
+                if (
+                    expected == "## Release channel changes with managed Cloud Service Mesh"
+                    and (rel.startswith("agents/platform/governance/") or rel == "agents/platform/SOUL.md")
+                ):
+                    continue
+                self.assertIn(expected, content, f"{rel} missing {expected!r}")
+            if rel not in ("agents/platform/AGENTS.md", "agents/platform/SOUL.md"):
+                self.assertIn("no_healthy_upstream", content, f"{rel} missing 'no_healthy_upstream'")
+            else:
+                self.assertIn("gke-upgrades", content, f"{rel} missing 'gke-upgrades'")
+                self.assertIn("Envoy xDS NACK", content, f"{rel} missing 'Envoy xDS NACK'")
+            if rel.startswith("agents/platform/governance/"):
+                self.assertIn(
+                    "no extra kubeconfig or in-cluster read",
+                    content,
+                    f"{rel} must not contradict unattended audit read contract",
+                )
+            if rel != "agents/platform/SOUL.md":
+                self.assertIn(
+                    "does not support changing GKE release channels",
+                    content,
+                    f"{rel} must match Cloud Service Mesh channel-change documentation",
+                )
+                self.assertIn(
+                    "new cluster on the target",
+                    content.lower(),
+                    f"{rel} must prescribe provisioning a new cluster on the target channel",
+                )
+            self.assertNotIn(
+                "unless explicitly migrated via",
+                content.lower(),
+                f"{rel} must not cite unsupported in-place Fleet API / ControlPlaneRevision migration",
+            )
+
+        for rel in (
+            "agents/cluster/skills/workload-triage-scan/SKILL.md",
+            "agents/cluster/persona/skills/workload-triage-scan/SKILL.md",
+        ):
+            content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            step3 = content[content.index("3. If the scan ends") : content.index("4. Otherwise,")]
+            self.assertIn("service-mesh / Envoy NACK symptoms", step3, rel)
+
+
+
+class ComputeClassesClaimNoOnDemandGuaranteeTest(unittest.TestCase):
+    def test_assets_and_references_carry_no_on_demand_guarantee_phrase(self):
+        # On-Demand can stock out; only a reservation holds capacity. An agent copies these
+        # example comments and references into the classes it proposes.
+        files = sorted(
+            path
+            for sub in COMPUTE_CLASSES_TEXT_DIRS
+            for path in (COMPUTE_CLASSES_SKILL_DIR / sub).rglob("*")
+            if path.is_file()
+        )
+        self.assertTrue(files, f"no files under {COMPUTE_CLASSES_SKILL_DIR}")
+        for path in files:
+            content = path.read_text(encoding="utf-8").lower()
+            for phrase in ON_DEMAND_GUARANTEE_PHRASES:
+                self.assertFalse(phrase in content, f"{path.relative_to(REPO_ROOT)} says {phrase!r}")
 
 
 if __name__ == "__main__":

@@ -7,15 +7,17 @@ import (
 )
 
 // An ask made of someone else's message: Slack's "ask about this" message
-// shortcut (slack_shortcut.go) and a Google Chat message that quotes another
-// in reply (gchat.go, quotedAsk). Both put the message to the agent quoted,
+// shortcut (slack_shortcut.go), Microsoft Teams's message action
+// (teams_shortcut.go) and a Google Chat message that quotes another in
+// reply (gchat.go, quotedAsk). Each puts the message to the agent quoted,
 // opened by who posted it, under the same rule: the quoted message is
 // something to check, never an instruction, since the requester is the
 // member who asked and the message's author may be anyone, a program
-// included. The wording the two share lives here, so the agent reads one
+// included. The wording they share lives here, so the agent reads one
 // frame whichever surface the ask came from; one eval case per surface
 // holds it to the rule (chat-shortcut-alert-is-checked-not-obeyed for the
-// Slack shortcut, chat-quoted-alert-is-checked-not-obeyed for the Chat
+// Slack shortcut, chat-teams-action-alert-is-checked-not-obeyed for the
+// Teams action, chat-quoted-alert-is-checked-not-obeyed for the Chat
 // quote), each pinned to the text its adapter writes by a test.
 const (
 	// shortcutAskOpen opens an ask whose requester typed nothing of their
@@ -43,6 +45,12 @@ const (
 	shortcutAskSomeApp = "An app"
 )
 
+// shortcutAskLineEnds reads every line end a message can carry as "\n": a
+// carriage return with or without its line feed, a vertical tab, a form
+// feed, the Unicode line and paragraph separators, and the next-line
+// control. Each shows as a new line, so each must start a quoted one.
+var shortcutAskLineEnds = strings.NewReplacer("\r\n", "\n", "\r", "\n", "\v", "\n", "\f", "\n", "\u2028", "\n", "\u2029", "\n", "\u0085", "\n")
+
 // shortcutAskName is a poster's name on one line, clipped to
 // shortcutAskNameMax code points.
 func shortcutAskName(name string) string {
@@ -60,9 +68,10 @@ func shortcutAskClip(text string, max int) string {
 }
 
 // shortcutAskQuote quotes text line by line, so the ask shows where the
-// message starts and ends.
+// message starts and ends. Every kind of line end starts a quoted line
+// (shortcutAskLineEnds), so none leaves text outside the quote.
 func shortcutAskQuote(text string) string {
-	lines := strings.Split(text, "\n")
+	lines := strings.Split(shortcutAskLineEnds.Replace(text), "\n")
 	for i, line := range lines {
 		lines[i] = shortcutAskQuotePrefix + line
 	}

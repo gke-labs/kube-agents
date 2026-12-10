@@ -54,7 +54,7 @@ What it holds:
   and `gcloud` reach the task's target instead;
 - the [`support-escalation-bundle`](skills/support-escalation-bundle/SKILL.md)
   skill: its `agents/tse/skills` source with only the two edits
-  `a2a/lib/persona/claudecode/tse_persona_test.go` lists (the bundle's
+  `a2a/lib/persona/coreagent/tse_persona_test.go` lists (the bundle's
   variables set from the task's target, and the serial-port read's
   regional-target note). The same test fails if they drift.
   The platform-agent image's skill manifest does not hash its copy under
@@ -89,7 +89,7 @@ Check it from `a2a/`:
 
 ```sh
 go run ./cmd/persona validate --in ../agents/tse/persona
-go run ./cmd/persona render --harness claude-code --in ../agents/tse/persona --out "$(mktemp -d)" \
+go run ./cmd/persona render --harness core-agent --in ../agents/tse/persona --out "$(mktemp -d)" \
   --relay-url http://credential-proxy:8765/v1/mcp \
   --relay-command 'node /opt/mcp-remote/dist/proxy.js {url} --transport http-only'
 ```

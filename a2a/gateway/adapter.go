@@ -79,7 +79,8 @@ type InboundMessage struct {
 	Parameters map[string]string
 	// ReplyTo, when set, is the task whose stored report this message
 	// answers, carried on the submission as a replyTo part
-	// (lib.ReplyToPart). The console door sets it from its frame's replyTo.
+	// (lib.ReplyToPart). The console door sets it from its frame's replyTo,
+	// the inject door from its request's.
 	ReplyTo string
 
 	// Intent, when set, is a control action the backend expressed directly
@@ -131,9 +132,16 @@ type InboundMessage struct {
 	// message shortcut on someone's message: the conversation is the thread
 	// under that message, MessageID names it, and Text quotes it. A sender
 	// the gateway cannot verify gets no refusal in that thread, which the
-	// channel reads; the adapter tells them privately. False on every other
-	// path, and on every backend but Slack.
+	// channel reads; the Slack adapter tells them privately. False on every
+	// other path, and on every backend but Slack and Microsoft Teams
+	// (teams_shortcut.go), whose message action it marks the same way.
 	Shortcut bool
+	// ShortcutID names one use of the shortcut, where MessageID names the
+	// message it was used on: two members can use it on one message, and a
+	// typed turn can carry that message's id too. The adapter sets it to
+	// anything unique to the use and gets it back with the verdict
+	// (ShortcutVerifiedObserver). Empty where the adapter does not need it.
+	ShortcutID string
 	// Viewer is the sender as the backend addresses a message to one reader
 	// alone: Google Chat's `users/<id>` resource name, which a click's event
 	// carries beside the email in AuthorID, and which a private post names
@@ -222,7 +230,8 @@ type Adapter interface {
 	// OpenDirect returns a DM conversation id for a backend user — the
 	// DM-switch primitive. The gateway ships the primitive; the classifier
 	// that decides to use it comes later. Until then everything posts to the
-	// room it came from.
+	// room it came from, but for one Microsoft Teams notice
+	// (noticeBotNotInChat).
 	OpenDirect(userID string) (conversation string, err error)
 
 	// React puts the reaction for a mark token on a message the conversation
@@ -262,9 +271,24 @@ type MarkObserver interface {
 // who answered, or titling the thread -- must not act for a sender the
 // gateway drops, and only the gateway holds the principal map. Called once
 // per message, on the conversation's inbox worker before the session lock
-// is taken: record and return.
+// is taken: record and return. A shortcut's turn is told to a
+// ShortcutVerifiedObserver instead, when the adapter is one.
 type VerifiedObserver interface {
 	InboundVerified(conversation, messageID string, verified bool)
+}
+
+// ShortcutVerifiedObserver is the optional extension an Adapter implements
+// to take the verdict on a shortcut's turn (InboundMessage.Shortcut) apart
+// from every other turn's. A shortcut's MessageID is the message it was
+// used on, which a typed turn in the same conversation, or another use of
+// the shortcut, can carry too, so that id alone does not say whose verdict
+// it is: shortcutID is the turn's InboundMessage.ShortcutID. An adapter
+// that implements it gets a shortcut's verdict here and not through
+// InboundVerified; one that does not gets it through InboundVerified as
+// before. A turn parked at the session cap gets its verdict again when it
+// is handed over. Called as InboundVerified is: record and return.
+type ShortcutVerifiedObserver interface {
+	ShortcutVerified(conversation, messageID, shortcutID string, verified bool)
 }
 
 // StatusShower is the optional extension an Adapter implements when its
@@ -860,18 +884,59 @@ type ConversationState struct {
 	// ChildAddressees: no other door or route reports a pod name.
 	Route      string
 	SessionPod *string
+	// Children is each child task the chain minted under TaskID's root, in
+	// the order delegated, as its own stream reads at the probe
+	// (chainUsage): what it returned, or the question it paused on. Read
+	// only on a read that asked for the chain's usage, which already reads
+	// every link's stream once, so the per-poll probe costs nothing more;
+	// nil otherwise, and empty when the chain delegated nothing. The text
+	// is the executor's as published (the executors scrub before they
+	// publish): what the child returned, not what anyone saw, since the
+	// relay may cut, lay out or withhold it (a fan-out child's question goes
+	// to the session alone). Carried only by the inject door's read route,
+	// like ChildAddressees, for a harness grading what a session delegated.
+	Children []ChildState
 }
 
-// chainUsageKey marks a probe's context as asking for
-// ConversationState.Usage (withChainUsage).
+// ChildState is one delegated child task at a probe (ConversationState.Children).
+// State is its stream's latest state, "" when the stream holds no events,
+// and Unread reports that the stream could not be read, so nothing past
+// the record's TaskID and Addressee is known. Result is the result
+// artifact's text, Reason the terminal message's, and Question the ask of
+// a child paused input-required. TerminalSource, set once the child is
+// final, is whose word its end is: the executor's own (its events subject)
+// or the supervisor's (its supervisor subject, where the gateway or the
+// dispatcher wrote the end: a pod that exited without one, a lease that
+// expired, a stop the supervisor completed). An executor that fails on its
+// own account (its harness crashed, it was evicted, its deadline passed)
+// publishes on its events subject, so "executor" is not "ended cleanly":
+// read it with State. The cancel the gateway sends writes no terminal, so a
+// stopped child reads as ended once its executor confirms or the
+// supervisor completes the stop.
+type ChildState struct {
+	TaskID    string
+	Addressee string
+	State     lib.TaskState
+	Final     bool
+	Unread    bool
+	Result    string
+	Reason    string
+	Question  string
+	// TerminalSource is empty until the child is final.
+	TerminalSource TerminalSource
+}
+
+// chainUsageKey marks a probe's context as asking for the chain read:
+// ConversationState.Usage, ChildUsage and Children (withChainUsage).
 type chainUsageKey struct{}
 
-// withChainUsage asks the probe run under ctx to sum the front door's usage.
+// withChainUsage asks the probe run under ctx for the chain read: the usage
+// sums and the children.
 func withChainUsage(ctx context.Context) context.Context {
 	return context.WithValue(ctx, chainUsageKey{}, true)
 }
 
-// chainUsageAsked reports whether ctx asks the probe for usage.
+// chainUsageAsked reports whether ctx asks the probe for the chain read.
 func chainUsageAsked(ctx context.Context) bool {
 	asked, _ := ctx.Value(chainUsageKey{}).(bool)
 	return asked

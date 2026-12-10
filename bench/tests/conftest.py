@@ -132,7 +132,9 @@ _REAL_AGENT_SHELL = harness._agent_shell
 def no_cluster_exec(monkeypatch) -> list[str]:
     """No test execs into an agent's pod through the harness.
     `KubeAgentsHarness.run` reads the pod's clock before each run, and after it
-    settles the cards: it reads their files and then deletes them. Each step
+    settles the cards: it reads their files and then deletes them. With
+    `KUBE_AGENTS_TIMING_FILE` set it also reads the front door's model time
+    once the run returns. Each step
     goes through `harness._agent_shell`, which starts `kubectl exec`. Each test
     gets a stand-in that answers as `_agent_shell` does when `kubectl` finds no
     cluster: with no text. Returns the scripts that would have run. A test of
@@ -206,6 +208,14 @@ def _no_grader_sha_from_the_shell(monkeypatch):
     exports; a shell that has it would add a key and a line to every suite
     output the tests compare, the store-unset golden's included."""
     monkeypatch.delenv("EVAL_GRADER_SHA", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_lease_fleet_from_the_shell(monkeypatch):
+    """`bench-gate case` and `suite` read EVAL_LEASE_FLEET_FILE, which
+    hack/ci-eval-pr.sh exports at lease; a shell that has it would add a key
+    to every document the tests compare."""
+    monkeypatch.delenv("EVAL_LEASE_FLEET_FILE", raising=False)
 
 
 @pytest.fixture(autouse=True)
