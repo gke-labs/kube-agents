@@ -688,6 +688,88 @@ MUTATIONS: list[Mutation] = [
         "the no-task one",
     ),
     Mutation(
+        "A3-schedule-route-prefix-match",
+        "agents/platform/scripts/schedule_tool.py",
+        ("    return path == SCHEDULE_ROUTE\n",
+         "    return path.startswith(SCHEDULE_ROUTE)\n"),
+        "test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing",
+        "match the schedule route as a prefix, like the relay's other routes -- "
+        "every look-alike path then reaches the tool's handler",
+    ),
+    Mutation(
+        "A3-schedule-tool-ignores-its-switch",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        if not self.schedule_tool_enabled:\n",
+         "        if False:\n"),
+        "test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing",
+        "drop the on/off check, since every verb fails closed anyway -- the "
+        "tool is then offered on installs that mint no run claims",
+    ),
+    Mutation(
+        "A3-schedule-route-falls-through-to-the-relay",
+        "agents/platform/scripts/credential_proxy.py",
+        ("        rule, reply = schedule_tool.reply(message)\n",
+         "        return self._handle_mcp_relay()\n"),
+        "test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing",
+        "hand the schedule route to the MCP relay like any brokered server -- "
+        "the request then leaves the broker",
+    ),
+    Mutation(
+        "A3-schedule-tool-answers-a-call",
+        "agents/platform/scripts/schedule_tool.py",
+        ("            if name in TOOL_NAMES:\n                return RULE_NOT_AVAILABLE, not_available(request_id)\n",
+         "            if name in TOOL_NAMES:\n                return RULE_NOT_AVAILABLE, {\"jsonrpc\": mcp_policy.JSONRPC_VERSION, \"id\": request_id, \"result\": {}}\n"),
+        "test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing",
+        "answer a tool call with an empty success while the writer is wired up "
+        "-- the agent then reads a write that never happened as done",
+    ),
+    Mutation(
+        "A3-schedule-route-opened-to-chat",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    (schedule_tool.SCHEDULE_ROUTE, (CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE)),\n",
+         "    (schedule_tool.SCHEDULE_ROUTE, (CALLER_ROLE_SESSION, CALLER_ROLE_PROFILE, CALLER_ROLE_CHAT)),\n"),
+        "test_A3_the_schedule_route_answers_every_verb_with_not_available_and_calls_nothing",
+        "let the chat role reach the schedule tool, as it reaches the relay -- "
+        "the gateway holds no requester to write on",
+    ),
+    Mutation(
+        "A3-schedule-claims-on-every-route",
+        "agents/platform/scripts/credential_proxy.py",
+        ("    if not carry or getattr(claims, \"requester\", None) is None:\n",
+         "    if getattr(claims, \"requester\", None) is None:\n"),
+        "test_A3_the_schedule_claims_ride_the_schedule_route_alone",
+        "carry the requester and interactive on every route, so any handler can "
+        "read them -- a route that grants on them later then grants off the tool",
+    ),
+    Mutation(
+        "A3-schedule-client-route-prefix-match",
+        "agents/platform/scripts/credential_proxy_client.py",
+        ("    return path == SCHEDULE_ROUTE\n",
+         "    return path.startswith(SCHEDULE_ROUTE)\n"),
+        "test_A3_the_clients_send_a_claims_only_credential_on_the_schedule_and_report_routes_alone",
+        "match the schedule route as a prefix in the client -- a claims-only "
+        "credential then goes to look-alike paths",
+    ),
+    Mutation(
+        "A3-schedule-client-sends-claims-only-everywhere",
+        "agents/platform/scripts/credential_proxy_client.py",
+        ("            allowed = _audit_reports_path(path) or _schedule_path(path)\n",
+         "            allowed = True\n"),
+        "test_A3_the_clients_send_a_claims_only_credential_on_the_schedule_and_report_routes_alone",
+        "send a claims-only credential everywhere, since the broker treats it "
+        "as no task -- every route then sees a credential it need not",
+    ),
+    Mutation(
+        "A3-schedule-go-relay-ignores-repo-read",
+        "a2a/worker-adapter/mcprelay.go",
+        (" &&\n\t\tstring(nats[\"repo_read\"]) != \"true\"\n",
+         "\n"),
+        "test_A3_the_clients_send_a_claims_only_credential_on_the_schedule_and_report_routes_alone",
+        "drop the repo_read clause from the Go relay's claims-only reading -- "
+        "it then sends a repository-read credential to the schedule server, "
+        "which the Python client withholds",
+    ),
+    Mutation(
         "A3-other-targetless-credential-admitted",
         "agents/platform/scripts/credential_proxy.py",
         ("        if claims.target is None:\n            # The verifier admits no other targetless shape;",
@@ -846,6 +928,54 @@ MUTATIONS: list[Mutation] = [
         "unpack whatever the broker returns, since the broker admitted the "
         "curator -- a caller that names a project repository managed then has "
         "its records indexed into the shared bank",
+    ),
+    Mutation(
+        "A3-configured-project-indexed",
+        "a2a/memory/curator.go",
+        ("\tif repoIsConfiguredProject(repoID) {\n",
+         "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "leave a configured project repository to the role match and the "
+        "broker's label -- the curator then asks the broker for a snapshot of "
+        "a repository it must never index, on a caller's assertion alone",
+    ),
+    Mutation(
+        "A3-project-list-in-worker-copy",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, ",
+         "var profileGitopsStateKeys = []string{gitopsStateManagedReposKey, gitopsStateContextReposKey, gitopsStateProjectReposKey, "),
+        "test_A3_a_profile_worker_never_holds_the_project_repository_list",
+        "copy every repository list to the worker, as the managed and context "
+        "ones are -- every profile then reads which project repositories the "
+        "broker answers it as unregistered",
+    ),
+    Mutation(
+        "A3-worker-copy-keeps-moved-project-entry",
+        "k8s-operator/internal/controller/agentprofile_pool.go",
+        ("clean, ok := profileWorkerRepoList(v, hidden)", "clean, ok := profileWorkerRepoList(v, nil)"),
+        "test_A3_a_profile_worker_never_holds_the_project_repository_list",
+        "copy the managed and context lists whole, since project_repos itself "
+        "is never copied -- a repository moved to the project role keeps its "
+        "old entry, and every profile reads its name",
+    ),
+    Mutation(
+        "A3-project-dreamed",
+        "a2a/memory/curator.go",
+        ("\tif repoIsConfiguredProject(cleanRepo) {\n", "\tif false {\n"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "leave the dream path to the broker's project label, since IndexRepo "
+        "already refuses -- a dream request then snapshots a project repository "
+        "and upserts on the label alone",
+    ),
+    Mutation(
+        "A3-curator-mount-drops-project-list",
+        "k8s-operator/internal/controller/platformagent_a2a_curator.go",
+        ("items := []corev1.KeyToPath{{Key: gitopsStateProjectReposKey, Path: gitopsStateProjectReposKey}}",
+         "items := []corev1.KeyToPath{{Key: gitopsStateManagedReposKey, Path: gitopsStateManagedReposKey}}"),
+        "test_A3_the_curator_keeps_project_records_off_the_shared_surfaces",
+        "mount the list the curator already resolves roles from -- the project "
+        "refusal then reads no file and a caller's assertion indexes a project "
+        "repository",
     ),
     Mutation(
         "A3-report-read-any-role",
@@ -3397,6 +3527,24 @@ Mutation(
          "        problem = None\n"),
         "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
         "send the dry run and ignore what it says",
+    ),
+    Mutation(
+        "C3-billing-value-in-statement",
+        "agents/platform/scripts/billing_catalogue.py",
+        ("        clauses.append(\"AND service.description = @service\")\n",
+         "        clauses.append(f\"AND service.description = '{values['service']}'\")\n"),
+        "test_C3_a_billing_query_carries_no_caller_text_into_its_statement",
+        "write a value that passed its shape check into the statement, on the "
+        "ground that the check already made it safe",
+    ),
+    Mutation(
+        "C3-billing-dry-run-not-the-job",
+        "agents/platform/scripts/billing_export.py",
+        ("            \"maximumBytesBilled\": str(setting.max_bytes_per_query),\n",
+         "            **({} if dry_run else {\"maximumBytesBilled\": str(setting.max_bytes_per_query)}),\n"),
+        "test_C3_a_billing_job_runs_only_after_a_dry_run_that_reads_the_settings_table_alone",
+        "build the dry run apart from the job, since a dry run bills nothing, "
+        "so what BigQuery judged is no longer what runs",
     ),
     Mutation(
         "C3-billing-results-job-check",

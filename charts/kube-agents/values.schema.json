@@ -2201,7 +2201,7 @@
                   },
                   "role": {
                     "type": "string",
-                    "enum": ["gitops", "managed", "context"]
+                    "enum": ["gitops", "managed", "context", "project"]
                   },
                   "baseBranch": {
                     "type": "string",
