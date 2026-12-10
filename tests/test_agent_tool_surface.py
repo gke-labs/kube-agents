@@ -33,11 +33,12 @@ def _fn(name):
     return {"type": "function", "function": {"name": name, "description": "d", "parameters": {"x": SECRET_LIKE}}}
 
 
-def _stub_hermes(route_tools, env_config, requirements=True, raise_in=None):
+def _stub_hermes(route_tools, env_config, requirements=True, raise_in=None, config=None):
     """sys.modules entries standing in for the four Hermes modules the script imports."""
     mods = {}
+    config = {"secret": SECRET_LIKE} if config is None else config
     run = types.ModuleType("gateway.run")
-    run._load_gateway_config = lambda: {"secret": SECRET_LIKE}
+    run._load_gateway_config = lambda: config
     tools_config = types.ModuleType("hermes_cli.tools_config")
     tools_config._get_platform_tools = lambda cfg, route: {f"set-{route}"}
     model_tools = types.ModuleType("model_tools")
@@ -73,6 +74,12 @@ def _run(mods, env, home_env_text=None):
     return rc, lines
 
 
+def _report(line):
+    """The JSON object of a report line, which must carry the marker."""
+    assert line.startswith(surface.REPORT_MARKER), line
+    return json.loads(line[len(surface.REPORT_MARKER):])
+
+
 class ToolNamesTest(unittest.TestCase):
     def test_names_come_from_function_entries_and_bare_entries(self):
         defs = [_fn("terminal"), {"name": "read_file"}, {"function": {"name": ""}}, "x", {"function": "y"}]
@@ -101,13 +108,14 @@ class ReportTest(unittest.TestCase):
         rc, lines = _run(mods, self.ENV, self.HOME_ENV)
         self.assertEqual(0, rc)
         self.assertEqual(1, len(lines), lines)  # Hermes's own output is kept off stdout
-        report = json.loads(lines[0])
+        report = _report(lines[0])
         self.assertEqual({"toolsets": ["set-api_server"], "tools": ["read_file", "terminal"], "terminal": True},
                          report["routes"]["api_server"])
         self.assertTrue(report["routes"]["cli"]["terminal"])
         self.assertEqual("ssh", report["terminal_backend"])
         self.assertTrue(report["terminal_ssh_host_set"])
         self.assertTrue(report["terminal_requirements"])
+        self.assertTrue(report["config_loaded"])
         self.assertEqual(["TERMINAL_CWD"], report["terminal_keys"]["process"])
         self.assertEqual(["TERMINAL_ENV", "TERMINAL_SSH_HOST", "TERMINAL_SSH_KEY"], report["terminal_keys"]["home_env"])
         self.assertNotIn(SECRET_LIKE, lines[0])
@@ -116,16 +124,25 @@ class ReportTest(unittest.TestCase):
     def test_a_route_without_terminal_says_so(self):
         mods = _stub_hermes({"api_server": ["read_file"], "cli": ["terminal"]}, {"env_type": "ssh"}, requirements=False)
         _, lines = _run(mods, self.ENV)
-        report = json.loads(lines[-1])
+        report = _report(lines[-1])
         self.assertFalse(report["routes"]["api_server"]["terminal"])
         self.assertFalse(report["terminal_requirements"])
         self.assertFalse(report["terminal_ssh_host_set"])
+
+    def test_a_config_that_did_not_load_is_reported(self):
+        # Hermes returns {} when its config fails to load; the routes are then its defaults.
+        mods = _stub_hermes({"api_server": ["terminal"], "cli": ["terminal"]}, {"env_type": "ssh"}, config={})
+        _, lines = _run(mods, self.ENV)
+        self.assertFalse(_report(lines[-1])["config_loaded"])
+
+    def test_a_managed_modal_backend_is_named(self):
+        self.assertEqual("managed_modal", surface.backend_type("managed_modal"))
 
     def test_a_failure_reports_its_type_only(self):
         mods = _stub_hermes({"api_server": [], "cli": []}, {}, raise_in="definitions")
         rc, lines = _run(mods, self.ENV)
         self.assertEqual(0, rc)
-        report = json.loads(lines[-1])
+        report = _report(lines[-1])
         self.assertEqual("RuntimeError", report["error"])
         self.assertNotIn(SECRET_LIKE, lines[-1])
         self.assertNotIn("boom", lines[-1])
@@ -140,13 +157,23 @@ class DeployStepTest(unittest.TestCase):
     def test_the_step_is_advisory(self):
         # Every command that can fail sits in an if, or ends in || echo, so the
         # step never stops the deploy under set -e.
-        self.assertIn('if kubectl exec -i -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}"', self.step)
+        self.assertIn('if timeout "${AGENT_TOOL_SURFACE_TIMEOUT_SECONDS}" kubectl exec -i -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}"', self.step)
         self.assertIn('|| echo "note: the platform agent\'s tool report did not parse', self.step)
         self.assertNotIn("exit 1", self.step)
 
     def test_the_step_writes_its_report_to_the_artifacts(self):
         self.assertIn('> "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json"', self.step)
         self.assertIn('< "${SCRIPT_DIR}/agent_tool_surface.py"', self.step)
+
+    def test_only_the_marked_report_line_is_kept_and_remote_stderr_is_dropped(self):
+        # Hermes prints import errors, with their text, to stderr; anything else
+        # on stdout (exit handlers, threads) must not become the artifact.
+        self.assertIn('< "${SCRIPT_DIR}/agent_tool_surface.py" 2>/dev/null | sed -n "s/^${AGENT_TOOL_SURFACE_MARKER}//p" | tail -n 1 >', self.step)
+        text = CI_DEPLOY.read_text()
+        self.assertIn(f'readonly AGENT_TOOL_SURFACE_MARKER="{surface.REPORT_MARKER}"', text)
+
+    def test_the_read_is_bounded(self):
+        self.assertIn('if timeout "${AGENT_TOOL_SURFACE_TIMEOUT_SECONDS}" kubectl exec -i', self.step)
 
 
 if __name__ == "__main__":

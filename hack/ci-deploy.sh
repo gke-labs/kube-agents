@@ -599,6 +599,8 @@ readonly SHIPPED_PLUGINS_CONTAINER="${PUBSUB_RELAY_GATEWAY_CONTAINER}"
 readonly AGENT_TOOL_SURFACE_HERMES_DIR="/opt/hermes"
 readonly AGENT_TOOL_SURFACE_PYTHON="/opt/hermes/.venv/bin/python3"
 readonly AGENT_TOOL_SURFACE_HOME="/opt/data/profiles/platform"
+readonly AGENT_TOOL_SURFACE_MARKER="AGENT_TOOL_SURFACE "
+readonly AGENT_TOOL_SURFACE_TIMEOUT_SECONDS=120
 readonly SHIPPED_PLUGINS_READ_ATTEMPTS=3
 readonly SHIPPED_PLUGINS_READ_INTERVAL_SECONDS=5
 # The maxSessions section 2b sizes for the rendered bridge's workers goes
@@ -3953,17 +3955,22 @@ echo "✓ Template dry-run finished in $((SECONDS - STEP_START))s"
 STEP_START=$SECONDS
 echo "=== [$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Reading the tools the platform agent offers the model (advisory) ==="
 # shellcheck disable=SC2016 # the script is for the pod's shell, not this one
-if kubectl exec -i -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${SHIPPED_PLUGINS_CONTAINER}" -- \
+# Bounded: the read imports the gateway's plugins in the live pod, and a hang
+# there must not hold the deploy. Its stderr (Hermes prints import errors with
+# their text) stays out of the job log; only the marked report line is kept.
+if timeout "${AGENT_TOOL_SURFACE_TIMEOUT_SECONDS}" kubectl exec -i -n "${NAMESPACE}" "deployment/${AGENT_DEPLOYMENT_NAME}" -c "${SHIPPED_PLUGINS_CONTAINER}" -- \
   sh -c 'cd "$1" && HERMES_HOME="$2" "$3" -' sh "${AGENT_TOOL_SURFACE_HERMES_DIR}" "${AGENT_TOOL_SURFACE_HOME}" "${AGENT_TOOL_SURFACE_PYTHON}" \
-  < "${SCRIPT_DIR}/agent_tool_surface.py" 2>/dev/null | tail -n 1 > "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json"; then
+  < "${SCRIPT_DIR}/agent_tool_surface.py" 2>/dev/null | sed -n "s/^${AGENT_TOOL_SURFACE_MARKER}//p" | tail -n 1 > "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json" \
+  && [ -s "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json" ]; then
   python3 -c 'import json, sys
 r = json.load(open(sys.argv[1]))
 routes = r.get("routes", {})
 print("Platform agent tools: " + "; ".join("%s terminal=%s (%d tools)" % (k, v.get("terminal"), len(v.get("tools", []))) for k, v in sorted(routes.items()))
       + "; terminal requirements=%s, backend=%s" % (r.get("terminal_requirements"), r.get("terminal_backend"))
-      + ("; error=%s" % r["error"] if "error" in r else ""))' "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json" || echo "note: the platform agent's tool report did not parse; see platform-agent-tools.json"
+      + ("" if r.get("config_loaded", True) else "; Hermes config did not load")
+      + ("; error=%s" % r["error"] if "error" in r else ""))' "${DEPLOY_ARTIFACT_DIR}/platform-agent-tools.json" 2>/dev/null || echo "note: the platform agent's tool report did not parse; see platform-agent-tools.json"
 else
-  echo "note: the platform agent's tool list could not be read; see above"
+  echo "note: the platform agent's tool list could not be read (kubectl exec failed, timed out after ${AGENT_TOOL_SURFACE_TIMEOUT_SECONDS}s, or printed no report)"
 fi
 echo "✓ Platform agent tool read finished in $((SECONDS - STEP_START))s"
 

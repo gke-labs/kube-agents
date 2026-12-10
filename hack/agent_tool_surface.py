@@ -16,7 +16,12 @@ What it prints is a diagnostic for the deploy's artifacts, so it carries names
 only: tool names, toolset names, TERMINAL_* key names with set/unset, and the
 terminal backend's type (local, ssh, ...). No tool schema, no environment
 value, no file content. Hermes's own startup output (plugins, telemetry) is
-kept off stdout, so the last line is the report, one JSON object.
+kept off stdout, and the report is the one line that starts with
+REPORT_MARKER, a JSON object after it.
+
+MCP tools are not in the lists: Hermes discovers them only when its gateway starts
+(gateway/run.py start_gateway), not when model_tools is imported. The core tools,
+terminal among them, are.
 """
 
 from __future__ import annotations
@@ -31,7 +36,10 @@ ROUTES = ("api_server", "cli")
 TERMINAL_KEY_PREFIX = "TERMINAL_"
 # The terminal backend types Hermes knows (tools/terminal_tool_backends.py);
 # anything else is reported as "other", so no free-form value leaves the pod.
-BACKEND_TYPES = frozenset({"local", "docker", "singularity", "ssh", "modal", "vercel_sandbox", "daytona"})
+BACKEND_TYPES = frozenset({"local", "docker", "singularity", "ssh", "modal", "managed_modal", "vercel_sandbox", "daytona"})
+# The report line starts with this, so the deploy step picks it out of anything
+# else the process writes to stdout.
+REPORT_MARKER = "AGENT_TOOL_SURFACE "
 
 
 def tool_names(definitions: list) -> list[str]:
@@ -85,6 +93,9 @@ def main() -> int:
             from tools.terminal_tool import _get_env_config, check_terminal_requirements
 
             config = _load_gateway_config()
+            # Hermes returns {} when the config fails to load, and the routes then
+            # fall back to its defaults: say so rather than report them as configured.
+            report["config_loaded"] = bool(config)
             for route in ROUTES:
                 toolsets = sorted(_get_platform_tools(config, route))
                 names = tool_names(get_tool_definitions(enabled_toolsets=toolsets, quiet_mode=True))
@@ -96,7 +107,7 @@ def main() -> int:
             report["terminal_requirements"] = bool(check_terminal_requirements())
     except Exception as exc:  # a diagnostic: report the failure's type, never its text
         report["error"] = type(exc).__name__
-    print(json.dumps(report, sort_keys=True))
+    print(REPORT_MARKER + json.dumps(report, sort_keys=True), flush=True)
     return 0
 
 
