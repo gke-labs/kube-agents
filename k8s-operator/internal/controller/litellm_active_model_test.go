@@ -676,3 +676,55 @@ func TestReconcileLiteLLMActiveModel_KeylessPlaceholderAndHostedVLLMAllowlist(t 
 		}
 	}
 }
+
+func TestApplyReasoningLevelToParams_Gemma4(t *testing.T) {
+	cases := []struct {
+		level      string
+		wantEffort string
+	}{
+		{"", "medium"},
+		{"dynamic", "medium"},
+		{"low", "low"},
+		{"medium", "medium"},
+		{"high", "high"},
+		{"off", "none"},
+	}
+	for _, tc := range cases {
+		params := map[string]any{
+			yamlKeyThinking: map[string]any{yamlKeyThinkingType: yamlValThinkingEnabled},
+		}
+		applyReasoningLevelToParams(params, "hosted_vllm/gemma-4-26b", tc.level)
+		if _, hasThinking := params[yamlKeyThinking]; hasThinking {
+			t.Errorf("level=%q: Gemma 4 should strip thinking map, got %v", tc.level, params[yamlKeyThinking])
+		}
+		if got, _ := params[yamlKeyReasoningEffort].(string); got != tc.wantEffort {
+			t.Errorf("level=%q: reasoning_effort = %q, want %q", tc.level, got, tc.wantEffort)
+		}
+	}
+}
+
+func TestValidCustomModelAPIBase_BlocksSystemNamespaceDNS(t *testing.T) {
+	blocked := []string{
+		"http://kube-dns.kube-system:53/v1",
+		"http://kube-dns.kube-system.svc.cluster.local:53/v1",
+		"http://pod-0.headless.kube-system.svc.cluster.local:8080/v1",
+		"http://10-0-0-5.kube-system.pod.cluster.local:8080/v1",
+		"http://istiod.istio-system.svc:15014/v1",
+		"http://metrics.gke-system.svc.cluster.local/v1",
+	}
+	for _, raw := range blocked {
+		if validCustomModelAPIBase(raw) {
+			t.Errorf("validCustomModelAPIBase(%q) = true, want false", raw)
+		}
+	}
+	allowed := []string{
+		"http://vllm.ml-serving.svc.cluster.local:8000/v1",
+		"http://vllm.ml-serving:8000/v1",
+		"https://inference.corp.example.com/v1",
+	}
+	for _, raw := range allowed {
+		if !validCustomModelAPIBase(raw) {
+			t.Errorf("validCustomModelAPIBase(%q) = false, want true", raw)
+		}
+	}
+}

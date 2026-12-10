@@ -31,6 +31,12 @@ func TestValidateEndpointURL_SSRFProtection(t *testing.T) {
 		"http://0.0.0.0:8000/v1",
 		"http://10.0.0.5:8000/v1?foo=bar",
 		"http://10.0.0.5:8000/v1#frag",
+		"http://kube-dns.kube-system.svc.cluster.local:53/v1",
+		"http://kube-dns.kube-system:53/v1",
+		"http://pod-0.headless.kube-system.svc.cluster.local:8080/v1",
+		"http://10-0-0-5.kube-system.pod.cluster.local:8080/v1",
+		"http://internal.gke-system.svc/v1",
+		"http://istiod.istio-system.svc.cluster.local:15014/v1",
 	}
 	for _, raw := range blocked {
 		if _, _, err := validateEndpointURL(raw); err == nil {
@@ -43,6 +49,7 @@ func TestValidateEndpointURL_SSRFProtection(t *testing.T) {
 		"http://192.168.1.50:11434/v1/",
 		"https://vllm.ml-serving.svc.cluster.local:8443/v1",
 		"https://inference.corp.example.com/v1",
+		"HTTPS://inference.corp.example.com/v1",
 	}
 	for _, raw := range allowed {
 		if _, norm, err := validateEndpointURL(raw); err != nil || norm == "" {

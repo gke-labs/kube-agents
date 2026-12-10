@@ -69,13 +69,16 @@ const (
 	switchStatusReconciling    = "reconciling"
 	switchStatusManual         = "manual"
 	probePingRole              = "user"
-	probePingContent           = "ping"
-	probePingMaxTokens         = 1
+	probePingContent           = "Reply with one word: ok"
+	probePingMaxTokens         = 16
 	hermesAgentModelAlias      = "hermes-agent"
 	gkeIPv6MetadataIP          = "fd20:ce::254"
 	ipv6ZoneDelimiter          = "%"
 	minCustomTargetPort        = 1
 	maxCustomTargetPort        = 65535
+	clusterServiceLabel        = "svc"
+	clusterPodLabel            = "pod"
+	clusterShortHostLabels     = 2
 )
 
 var (
@@ -86,14 +89,29 @@ var (
 		"metadata":                 true,
 	}
 
+	// blockedSystemServiceNamespaces mirrors the operator's NetworkPolicy
+	// refusal so the console never probes Kubernetes/GKE control-plane services.
+	blockedSystemServiceNamespaces = map[string]bool{
+		"kube-system":        true,
+		"kube-public":        true,
+		"kube-node-lease":    true,
+		"gke-system":         true,
+		"gke-managed-system": true,
+		"istio-system":       true,
+	}
+
 	gkeMetadataIPv6 = net.ParseIP(gkeIPv6MetadataIP)
+
+	// validEndpointURLPattern enforces strict http(s) base URL syntax with no
+	// whitespace, userinfo, query string, or fragment before outbound requests.
+	validEndpointURLPattern = regexp.MustCompile(`(?i)^https?://[A-Za-z0-9._:\[\]-]+(?:/[A-Za-z0-9._~/%:@!$&'()*+,;=-]*)?$`)
 
 	// nonDottedNumericHostPattern catches shorthand numeric IPv4 literals
 	// (e.g. 2852039166, 127.1, 0x7f000001) that net.ParseIP returns nil for
 	// but getaddrinfo still resolves to loopback or metadata IPs.
 	nonDottedNumericHostPattern = regexp.MustCompile(`^(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+)){0,3}$`)
 
-	errBlockedEndpointAddress = errors.New("endpoint address is not permitted (loopback, link-local, metadata, or multicast)")
+	errBlockedEndpointAddress = errors.New("endpoint address is not permitted (loopback, link-local, metadata, system namespace, or multicast)")
 	errRedirectNotAllowed     = errors.New("HTTP redirects are not allowed for custom model endpoints")
 )
 
@@ -161,9 +179,26 @@ func isBlockedEndpointIP(ip net.IP) bool {
 		ip.IsUnspecified()
 }
 
+// isBlockedSystemServiceHost rejects Kubernetes Service and Pod DNS names
+// targeting blocked system namespaces across 2-label short DNS
+// (<svc>.<ns>), headless-service pod DNS (<pod>.<svc>.<ns>.svc...), and pod
+// DNS (<ip>.<ns>.pod...).
+func isBlockedSystemServiceHost(host string) bool {
+	labels := strings.Split(strings.TrimSuffix(strings.ToLower(host), "."), ".")
+	if len(labels) == clusterShortHostLabels && blockedSystemServiceNamespaces[labels[1]] {
+		return true
+	}
+	for i := 1; i+1 < len(labels); i++ {
+		if blockedSystemServiceNamespaces[labels[i]] && (labels[i+1] == clusterServiceLabel || labels[i+1] == clusterPodLabel) {
+			return true
+		}
+	}
+	return false
+}
+
 // validateEndpointURL checks that rawURL is a clean http(s) base URL with no
 // embedded credentials, query/fragment, zoned IPv6, shorthand numeric IPv4,
-// trailing-dot loopback/metadata hosts, or blocked IPs.
+// trailing-dot loopback/metadata hosts, system-namespace services, or blocked IPs.
 func validateEndpointURL(rawURL string) (*url.URL, string, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/")
 	if trimmed == "" {
@@ -186,12 +221,15 @@ func validateEndpointURL(rawURL string) (*url.URL, string, error) {
 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(trimmed, "?#") {
 		return nil, "", errors.New("endpoint URL must not include a query string or fragment")
 	}
+	if !validEndpointURLPattern.MatchString(trimmed) {
+		return nil, "", errors.New("endpoint URL contains unsupported characters")
+	}
 	rawHost := strings.ToLower(u.Hostname())
 	if strings.Contains(rawHost, ipv6ZoneDelimiter) {
 		return nil, "", errBlockedEndpointAddress
 	}
 	host := strings.TrimSuffix(rawHost, ".")
-	if host == "" || blockedEndpointHosts[host] || strings.HasSuffix(host, ".localhost") {
+	if host == "" || blockedEndpointHosts[host] || strings.HasSuffix(host, ".localhost") || isBlockedSystemServiceHost(host) {
 		return nil, "", errBlockedEndpointAddress
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -371,7 +409,15 @@ func (s *server) handleModelsDiscover(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), customModelDiscoverTimeout)
 	defer cancel()
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, normalizedBase+customModelDiscoverPath, nil)
+	discoverURL := normalizedBase + customModelDiscoverPath
+	if !validEndpointURLPattern.MatchString(discoverURL) {
+		writeJSON(w, http.StatusBadRequest, CustomModelDiscoverResponse{
+			OK:     false,
+			Detail: "endpoint URL is not valid",
+		})
+		return
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, discoverURL, nil)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, CustomModelDiscoverResponse{
 			OK:     false,
@@ -447,7 +493,11 @@ func (s *server) probeCustomEndpoint(ctx context.Context, normalizedBase, modelI
 	if err != nil {
 		return 0, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, normalizedBase+customModelCompletionsPath, bytes.NewReader(b))
+	completionsURL := normalizedBase + customModelCompletionsPath
+	if !validEndpointURLPattern.MatchString(completionsURL) {
+		return 0, errors.New("endpoint URL is not valid")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, completionsURL, bytes.NewReader(b))
 	if err != nil {
 		return 0, err
 	}
@@ -672,8 +722,11 @@ func (s *server) handleModelsCustom(w http.ResponseWriter, r *http.Request) {
 			Name:     modelID,
 			Provider: chartOpenAICompatibleProvider,
 		}
-		s.model.readAt = time.Now()
+		s.model.readAt = time.Time{}
 		s.model.mu.Unlock()
+		if s.kube != nil && s.cfg.PodNamespace != "" && s.cfg.LiteLLMURL != "" {
+			s.markModelSwitchStarted(modelID)
+		}
 	}
 
 	resp := s.getModelsResponse(persistCtx)

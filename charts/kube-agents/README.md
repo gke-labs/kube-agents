@@ -727,7 +727,7 @@ section on the setting with what the ingress gateway owes. When
 `litellm.enabled`, the chart
 also renders a headless Service, `<release>-web-console-litellm-peers`, that
 selects the LiteLLM pods so the console can read each replica's token and spend
-counters. `webConsole.agentIdentity.gcpServiceAccount` and `.roles` record the
+counters and verify per-replica model rollouts. `webConsole.agentIdentity.gcpServiceAccount` and `.roles` record the
 agent's Google Cloud identity for the console's About panel; the Terraform
 composition fills them from the IAM module, and the console never reads IAM
 itself. With `webConsole.environment.enabled` (the default) the chart also

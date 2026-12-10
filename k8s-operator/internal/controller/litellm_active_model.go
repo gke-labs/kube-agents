@@ -72,8 +72,12 @@ const (
 	// from the PlatformAgent annotation.
 	maxCustomModels = 20
 
-	reasoningLevelDynamic = "dynamic"
-	reasoningLevelOff     = "off"
+	reasoningLevelDynamic       = "dynamic"
+	reasoningLevelOff           = "off"
+	reasoningEffortNone         = "none"
+	defaultGemma4ReasoningLevel = "medium"
+	gemma4ShortMarker           = "g4-"
+	gemma4FullMarker            = "gemma-4"
 
 	// YAML field keys in LiteLLM's config.yaml.
 	yamlKeyModelList             = "model_list"
@@ -120,6 +124,9 @@ const (
 	schemeHTTP                      = "http"
 	schemeHTTPS                     = "https"
 	ipv6ZoneDelimiter               = "%"
+	clusterServiceLabel             = "svc"
+	clusterPodLabel                 = "pod"
+	clusterShortHostLabels          = 2
 )
 
 var (
@@ -328,11 +335,24 @@ func isBlockedCustomEndpointIP(ip net.IP) bool {
 		ip.IsUnspecified()
 }
 
+func isBlockedCustomEndpointSystemHost(host string) bool {
+	labels := strings.Split(strings.TrimSuffix(strings.ToLower(host), "."), ".")
+	if len(labels) == clusterShortHostLabels && blockedCustomEndpointNamespaces[labels[1]] {
+		return true
+	}
+	for i := 1; i+1 < len(labels); i++ {
+		if blockedCustomEndpointNamespaces[labels[i]] && (labels[i+1] == clusterServiceLabel || labels[i+1] == clusterPodLabel) {
+			return true
+		}
+	}
+	return false
+}
+
 // validCustomModelAPIBase enforces the same SSRF and URL hygiene rules as
 // a2a/cmd/web-console/custom_models.go so a direct PlatformAgent annotation
 // patch can never point LiteLLM at loopback, link-local/metadata (IPv4 or
-// GKE IPv6 fd20:ce::254), zoned IPv6, shorthand numeric IPv4, multicast, or
-// malformed URLs.
+// GKE IPv6 fd20:ce::254), zoned IPv6, shorthand numeric IPv4, system-namespace
+// services/pods, multicast, or malformed URLs.
 func validCustomModelAPIBase(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if strings.ContainsAny(trimmed, "?#") {
@@ -354,7 +374,7 @@ func validCustomModelAPIBase(raw string) bool {
 		return false
 	}
 	host := strings.TrimSuffix(rawHost, ".")
-	if host == "" || blockedCustomEndpointHosts[host] || strings.HasSuffix(host, localhostDomainSuffix) {
+	if host == "" || blockedCustomEndpointHosts[host] || strings.HasSuffix(host, localhostDomainSuffix) || isBlockedCustomEndpointSystemHost(host) {
 		return false
 	}
 	if ip := net.ParseIP(host); ip != nil {
@@ -774,9 +794,38 @@ func reconcileClaudeCacheControl(doc map[string]any, activeTarget string) bool {
 	return true
 }
 
+func isGemma4ThinkingTarget(target string) bool {
+	baseName := target
+	if idx := strings.LastIndex(target, inferenceProviderSeparator); idx >= 0 {
+		baseName = target[idx+1:]
+	}
+	lower := strings.ToLower(baseName)
+	return strings.HasPrefix(lower, gemma4ShortMarker) || strings.Contains(lower, gemma4FullMarker)
+}
+
 func applyReasoningLevelToParams(params map[string]any, target, reasoningLevel string) bool {
 	changed := false
 	isGemini := isGeminiThinkingTarget(target)
+	isGemma4 := isGemma4ThinkingTarget(target)
+
+	if isGemma4 {
+		if _, hasThinking := params[yamlKeyThinking]; hasThinking {
+			delete(params, yamlKeyThinking)
+			changed = true
+		}
+		desiredEffort := defaultGemma4ReasoningLevel
+		switch {
+		case allowedExplicitReasoningEfforts[reasoningLevel]:
+			desiredEffort = reasoningLevel
+		case reasoningLevel == reasoningLevelOff:
+			desiredEffort = reasoningEffortNone
+		}
+		if params[yamlKeyReasoningEffort] != desiredEffort {
+			params[yamlKeyReasoningEffort] = desiredEffort
+			changed = true
+		}
+		return changed
+	}
 
 	if !isGemini {
 		if _, hasThinking := params[yamlKeyThinking]; hasThinking {

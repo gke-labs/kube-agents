@@ -515,12 +515,14 @@ type server struct {
 
 	// resolver finds the LiteLLM replicas and fetchMetrics reads one of
 	// them. Tests replace both.
-	resolver     hostResolver
-	fetchMetrics metricsFetcher
-	peerPort     string
-	usage        usageCache
-	model        modelCache
-	fetchModel   func(ctx context.Context, baseURL string) (modelInfo, error)
+	resolver           hostResolver
+	fetchMetrics       metricsFetcher
+	fetchPeerModelInfo metricsFetcher
+	peerPort           string
+	usage              usageCache
+	model              modelCache
+	modelHealth        modelHealthCache
+	fetchModel         func(ctx context.Context, baseURL string) (modelInfo, error)
 
 	summaries summaryCache
 
@@ -579,6 +581,7 @@ func newServer(cfg config) *server {
 		kube:                   loadKubeClient(),
 	}
 	s.fetchMetrics = s.fetchPeerMetrics
+	s.fetchPeerModelInfo = s.fetchPeerModelInfoHTTP
 	s.fetchModel = s.fetchLiveModel
 	return s
 }
@@ -612,6 +615,7 @@ func (s *server) routes() http.Handler {
 	mux.Handle("GET /api/models", s.requireLocalHost(http.HandlerFunc(s.handleModelsGet)))
 	mux.Handle("POST /api/models", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsPost))))
 	mux.Handle("POST /api/models/test", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsTest))))
+	mux.Handle("POST /api/models/verify", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsVerify))))
 	mux.Handle("POST /api/models/discover", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsDiscover))))
 	mux.Handle("POST /api/models/custom", s.requireLocalHost(s.requireConsoleRequest(http.HandlerFunc(s.handleModelsCustom))))
 	mux.Handle("GET /api/environment", s.requireLocalHost(http.HandlerFunc(s.handleEnvironment)))
@@ -696,12 +700,32 @@ type upstreamStatus struct {
 	Detail  string `json:"detail"`
 }
 
+type modelHealthStatus struct {
+	Model     string `json:"model,omitempty"`
+	Healthy   bool   `json:"healthy"`
+	Verified  bool   `json:"verified"`
+	Checking  bool   `json:"checking,omitempty"`
+	LatencyMS int64  `json:"latency_ms,omitempty"`
+	CheckedAt string `json:"checked_at,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+}
+
+type modelHealthCache struct {
+	mu          sync.RWMutex
+	value       modelHealthStatus
+	generation  uint64
+	completedAt time.Time
+	refresh     sync.Mutex
+}
+
 type statusResponse struct {
-	Cluster      string         `json:"cluster"`
-	Project      string         `json:"project"`
-	Location     string         `json:"location"`
-	ChatPlatform string         `json:"chat_platform,omitempty"`
-	Agent        upstreamStatus `json:"agent"`
+	Cluster      string             `json:"cluster"`
+	Project      string             `json:"project"`
+	Location     string             `json:"location"`
+	ChatPlatform string             `json:"chat_platform,omitempty"`
+	Agent        upstreamStatus     `json:"agent"`
+	Gateway      *upstreamStatus    `json:"gateway,omitempty"`
+	Model        *modelHealthStatus `json:"model,omitempty"`
 }
 
 func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -717,12 +741,22 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		agent.Healthy = resp.StatusCode == http.StatusOK
 		agent.Detail = fmt.Sprintf("agent gateway answered HTTP %d", resp.StatusCode)
 	}
+	var gateway *upstreamStatus
+	var model *modelHealthStatus
+	if s.cfg.LiteLLMURL != "" {
+		gw := s.checkLiteLLMReadiness(ctx)
+		gateway = &gw
+		mh := s.currentModelHealth()
+		model = &mh
+	}
 	writeJSON(w, http.StatusOK, statusResponse{
 		Cluster:      s.cfg.ClusterName,
 		Project:      s.cfg.ProjectID,
 		Location:     s.cfg.Location,
 		ChatPlatform: s.cfg.ChatPlatform,
 		Agent:        agent,
+		Gateway:      gateway,
+		Model:        model,
 	})
 }
 
