@@ -199,7 +199,7 @@ It also waits for the credential proxy, and for `<agent>-kube-proxy` where it ru
 
 Binding or removing a profile, or changing its tiers, restarts neither proxy. Each replica reloads the map from a mounted Secret, usually within a minute, and its open requests carry on. The PlatformAgent's `ProxyProfileMapLoaded` condition names a replica still on the older map. If one still reports the older map three minutes after the change, the operator restarts that pod, one at a time and only while the proxy's other replicas are Ready, and records a `ProxyReplicaRestarted` Warning on the PlatformAgent. A request in flight on that pod fails, as on any restart.
 
-A proxy whose replicas can't report the map, such as one on an older image, or one the operator can't reach on its metrics port, falls back to rolling on each change, as before: the operator waits for that proxy's Deployment to roll onto the map instead.
+Some proxies can't report the map: one on an older image, or one the operator can't reach on its metrics port. Such a proxy falls back to rolling on each change, as before, and the operator waits for its Deployment to roll onto the map instead.
 
 The dispatcher has a ceiling, set by whichever of two limits comes first. Its bus identity names every profile's durable and has to fit in one shard of the callout's identity map, which comes to about 650 profiles at two tiers. Its config holds an entry per profile and has to fit in one ConfigMap. Under Job mode, each profile that allows `unattended` keeps its Job template in its own `DispatchJobTemplate`, and the config carries only a reference. So the identity limit usually comes first, though profiles that declare many parameters can fill the config sooner.
 
