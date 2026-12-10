@@ -59,6 +59,8 @@ func (b *idleBody) Close() error {
 
 // watchIdle wraps a 2xx generation answer's body with the idle bound.
 func watchIdle(resp *http.Response, d time.Duration, log *slog.Logger) {
+	tm, _ := resp.Request.Context().Value(timingKey{}).(*callTiming)
+	tm.headers(resp.StatusCode)
 	if resp.StatusCode < 200 || resp.StatusCode > 299 || strings.HasSuffix(resp.Request.URL.Path, ":countTokens") {
 		return
 	}
@@ -67,8 +69,6 @@ func watchIdle(resp *http.Response, d time.Duration, log *slog.Logger) {
 		return
 	}
 	path := resp.Request.URL.Path
-	tm, _ := resp.Request.Context().Value(timingKey{}).(*callTiming)
-	tm.headers(resp.StatusCode)
 	resp.Body = &idleBody{r: resp.Body, d: d, tm: tm, t: time.AfterFunc(d, func() {
 		log.Warn("gateway proxy: the model's answer sent nothing for too long; breaking the connection", "path", path, "idle", d.String())
 		tm.cut()
@@ -126,7 +126,8 @@ func (c *callTiming) cut() {
 
 // log writes the call's one timing line. A field the call never reached is
 // -1: headersMs for a call the gateway never answered, firstByteMs for an
-// answer that sent no body.
+// answer that sent no body. firstByteMs and bytes count 2xx answers only,
+// the ones the idle bound watches; a refusal has its status and headersMs.
 func (c *callTiming) log(log *slog.Logger, path string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

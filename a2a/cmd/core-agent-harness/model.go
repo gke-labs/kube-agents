@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"os"
+	"strconv"
 	"time"
 
 	adkmodel "google.golang.org/adk/v2/model"
@@ -50,7 +52,7 @@ func buildModel(ctx context.Context, name string, webSearch bool) (adkmodel.LLM,
 	if err != nil {
 		return nil, err
 	}
-	return cutRetry{sideCallsWithoutBuiltins{m}}, nil
+	return cutRetry{LLM: sideCallsWithoutBuiltins{m}, minCut: streamIdle(os.Getenv(streamIdleEnv))}, nil
 }
 
 // sideCallsWithoutBuiltins sends each side call, a one-shot request core-agent
@@ -79,22 +81,50 @@ func (m sideCallsWithoutBuiltins) WithoutBuiltins() adkmodel.LLM {
 	return m
 }
 
+// streamIdleEnv is where the worker adapter puts its gateway proxy's idle
+// bound, in milliseconds (a2a/cmd/worker-adapter, coreAgentStreamIdleEnv).
+const streamIdleEnv = "GW_PROXY_STREAM_IDLE_MS"
+
+// defaultStreamIdle is the proxy's default bound, for a harness started
+// without streamIdleEnv.
+const defaultStreamIdle = 120 * time.Second
+
+// streamIdle is the bound streamIdleEnv states, or the default for an unset
+// or unusable value.
+func streamIdle(raw string) time.Duration {
+	if ms, err := strconv.ParseInt(raw, 10, 64); err == nil && ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return defaultStreamIdle
+}
+
 // cutRetryBackoff is the pause before a cut call is sent again; a variable so
 // tests need not wait it out.
 var cutRetryBackoff = 2 * time.Second
 
-// cutRetry sends a streamed model call once more when its stream was cut
-// before it yielded anything (#9058). The worker's gateway proxy cuts an
-// answer that sends nothing for its idle bound, and the harness reads the cut
-// as an unexpected EOF; core-agent's own retry takes only a provider's
-// rate-limit or overload answer, so the turn failed. A call that yielded
+// cutRetry sends a streamed model call once more when the worker's gateway
+// proxy cut it for silence before it yielded anything (#9058). The proxy
+// cuts an answer that sends nothing for its idle bound, and the harness reads
+// the cut as an unexpected EOF; core-agent's own retry takes only a
+// provider's rate-limit or overload status, so the turn failed.
+//
+// The proxy breaks the connection the same way for an answer that carries an
+// error or ends short (gatewayproxy_answercheck.go), and those must not be
+// sent again: a deterministic error would repeat, and an in-stream rate limit
+// would skip core-agent's retry budget. They arrive with the answer, before
+// any idle bound, so only a cut at least minCut (the proxy's bound) after the
+// call began is retried. A cut core-agent's retry already answered, a
+// RetryError, is not retried again. A call that yielded
 // nothing has handed the turn no text and no tool call, since a tool runs only
 // from a call's final response, so sending the same request again repeats
 // nothing. A call that yielded anything, or failed any other way, ends as it
 // did; and there is one retry, not a loop, so a model that is silent every
 // time still fails the turn, one idle bound later. Each retry writes one line
 // to stderr (coreagentwire.ModelCutRetryLogPrefix), which the worker logs.
-type cutRetry struct{ adkmodel.LLM }
+type cutRetry struct {
+	adkmodel.LLM
+	minCut time.Duration
+}
 
 func (m cutRetry) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest, stream bool) iter.Seq2[*adkmodel.LLMResponse, error] {
 	if !stream {
@@ -105,7 +135,7 @@ func (m cutRetry) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest,
 		yielded := false
 		var cut error
 		for resp, err := range m.LLM.GenerateContent(ctx, req, stream) {
-			if err != nil && !yielded && errors.Is(err, io.ErrUnexpectedEOF) && ctx.Err() == nil {
+			if err != nil && !yielded && m.idleCut(err, time.Since(start)) && ctx.Err() == nil {
 				cut = err
 				break
 			}
@@ -134,11 +164,19 @@ func (m cutRetry) GenerateContent(ctx context.Context, req *adkmodel.LLMRequest,
 	}
 }
 
+// idleCut reports whether err, after elapsed, is the proxy's idle cut: an
+// unexpected EOF no sooner than the idle bound, which core-agent's own retry
+// did not touch.
+func (m cutRetry) idleCut(err error, elapsed time.Duration) bool {
+	var retried *models.RetryError
+	return errors.Is(err, io.ErrUnexpectedEOF) && !errors.As(err, &retried) && elapsed >= m.minCut
+}
+
 // WithoutBuiltins keeps core-agent's model-level unwrap reachable through
 // the wrapper.
 func (m cutRetry) WithoutBuiltins() adkmodel.LLM {
 	if wb, ok := m.LLM.(interface{ WithoutBuiltins() adkmodel.LLM }); ok {
-		return cutRetry{wb.WithoutBuiltins()}
+		return cutRetry{LLM: wb.WithoutBuiltins(), minCut: m.minCut}
 	}
 	return m
 }

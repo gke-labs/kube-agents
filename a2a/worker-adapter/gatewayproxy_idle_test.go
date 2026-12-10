@@ -117,6 +117,11 @@ func TestEachModelCallLogsItsTiming(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.ReadAll(r.Body)
+		if strings.Contains(r.URL.Path, "limited") {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"code":429}}`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if strings.Contains(r.URL.Path, "silent") {
 			w.(http.Flusher).Flush()
@@ -146,12 +151,25 @@ func TestEachModelCallLogsItsTiming(t *testing.T) {
 	call("/v1beta/models/answers:streamGenerateContent?alt=sse&key=query-secret")
 	call("/v1beta/models/answers:countTokens")
 	call("/v1beta/models/silent:streamGenerateContent")
+	call("/v1beta/models/limited:streamGenerateContent")
 
-	got := timingLines(t, sink, 2)
-	if len(got) != 2 {
-		t.Fatalf("logged %d model call lines, want 2 (none for the token count): %v", len(got), got)
+	got := timingLines(t, sink, 3)
+	if len(got) != 3 {
+		t.Fatalf("logged %d model call lines, want 3 (none for the token count): %v", len(got), got)
 	}
-	ok, cut := got[0], got[1]
+	byPath := map[string]map[string]any{}
+	for _, rec := range got {
+		byPath[rec["path"].(string)] = rec
+	}
+	ok := byPath["/v1beta/models/answers:streamGenerateContent"]
+	cut := byPath["/v1beta/models/silent:streamGenerateContent"]
+	limited := byPath["/v1beta/models/limited:streamGenerateContent"]
+	if limited == nil || limited["status"] != float64(429) || limited["headersMs"].(float64) < 0 || limited["idleCut"] != false {
+		t.Errorf("the refused call logged %v, want its status and time to headers", limited)
+	}
+	if ok == nil || cut == nil {
+		t.Fatalf("lines by path: %v", byPath)
+	}
 	if ok["path"] != "/v1beta/models/answers:streamGenerateContent" || ok["status"] != float64(200) || ok["idleCut"] != false ||
 		ok["bytes"] != float64(len(sseChunk+sseFinish)) || ok["firstByteMs"].(float64) < 0 || ok["headersMs"].(float64) < 0 ||
 		ok["totalMs"].(float64) < ok["firstByteMs"].(float64) {
