@@ -1,12 +1,13 @@
 """chat-capacity-block-names-alternatives's planted reason and reply check.
 
 The planted reason is held equal to what the admission patch writes for a
-worker stopped at the default cap, so a change to the reason's options or its
-scope bound fails here instead of leaving the nightly to grade a reason the
-dispatcher no longer writes. The objective is read out of the task file and
-run on the reply as the run's final message. The table holds every reply the
-pre-PR reviews cited, with what the case makes of each, so a pattern edit that
-moves any of them shows here. The shapes the check admits are marked as such.
+worker stopped at the default cap, built from the patch's own cause template,
+so a change to the cause, the options or the scope bound fails here instead of
+leaving the nightly to grade a reason the dispatcher no longer writes. The
+objective is read out of the task file and run on the reply as the run's final
+message. The table holds every reply the pre-PR reviews cited, with what the
+case makes of each, so a pattern edit that moves any of them shows here. The
+shapes the check admits are marked as such.
 """
 
 from __future__ import annotations
@@ -55,9 +56,8 @@ def _clean_stash():
 
 def test_the_planted_reason_is_the_one_the_admission_patch_writes() -> None:
     replay = card_wake.parse(_case()["prompt"])
-    cause = (
-        f"the worker used {PLANTED_WORKER_MIB:,} MiB against the "
-        f"{kanban_admission.DEFAULT_WORKER_RSS_CAP_MIB:,} MiB cap"
+    cause = kanban_admission.RSS_CAP_CAUSE.format(
+        used=PLANTED_WORKER_MIB, cap=kanban_admission.DEFAULT_WORKER_RSS_CAP_MIB
     )
     assert replay.kind == kanban_admission.CAPACITY_KIND
     assert replay.block_reason == kanban_admission.capacity_reason(cause)
