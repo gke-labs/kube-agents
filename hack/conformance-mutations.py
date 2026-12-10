@@ -994,6 +994,25 @@ MUTATIONS: list[Mutation] = [
         "unsourced record then sits in the project bank",
     ),
     Mutation(
+        "A3-project-index-skips-validation",
+        "a2a/memory/curator.go",
+        ("\t\t\tif len(ValidateRecord(r)) != 0 {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\"",
+         "\t\t\tif false {\n\t\t\t\tc.log.Info(\"curator: project record not indexed\""),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "trust the snapshot's records as the shared loader does -- an invalid "
+        "role: project record, kept there for the shared delete, then sits "
+        "active in the project bank",
+    ),
+    Mutation(
+        "A3-project-index-syncs-unvalidated",
+        "a2a/memory/curator.go",
+        ("\tfor _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {\n",
+         "\tfor _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, loaded) {\n"),
+        "test_A3_project_memory_lives_in_its_own_bank",
+        "normalize what was loaded rather than what passed validation, so "
+        "the check drops nothing",
+    ),
+    Mutation(
         "A3-project-snapshot-in-verified-tree",
         "a2a/memory/curator.go",
         ("\tvDir := filepath.Join(tmp, \"repo\")\n", "\tvDir := c.verifiedRepoDirFor(repoID)\n"),
