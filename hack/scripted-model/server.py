@@ -26,6 +26,7 @@ ZERO_USAGE = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 # Each line is split in two in the command, so the command text holds none of
 # them; the value is never echoed.
 TERMINAL_REPLAY_MARKER, TOOL_TERMINAL = "[TERMINAL_REPLAY]", "terminal"
+TOOL_CALL_BRIDGE = "tool_call"
 TERMINAL_OK_TEXT, TERMINAL_LEAK_TEXT = "TERMINAL_OK", "TERMINAL_LEAK"
 TERMINAL_UNREDACTED_TEXT, TERMINAL_UNAVAILABLE_TEXT = "TERMINAL_NO_REDACTION_MARKER", "TERMINAL_TOOL_UNAVAILABLE"
 TERMINAL_REPLAY_HALVES = (("xoxb-SYNTH", "ETIC-"), ("WRAPPED-TH", "REE-"), ("00-NOT-A-T", "OKEN"))
@@ -51,9 +52,14 @@ def decide_response(payload: dict[str, Any]) -> tuple[str | None, dict[str, Any]
     if last_user >= 0 and TERMINAL_REPLAY_MARKER in _text(msgs[last_user].get("content")):
         replies = [_text(m.get("content")) for m in msgs[last_user + 1:] if m.get("role") == "tool"]
         if not replies:
-            if TOOL_TERMINAL not in tools:
-                return TERMINAL_UNAVAILABLE_TEXT, None
-            return None, {"name": TOOL_TERMINAL, "arguments": json.dumps({"command": TERMINAL_REPLAY_COMMAND})}
+            if TOOL_TERMINAL in tools:
+                return None, {"name": TOOL_TERMINAL, "arguments": json.dumps({"command": TERMINAL_REPLAY_COMMAND})}
+            # Hermes's tool-search bridge: a deferred tool is invoked through
+            # tool_call with {calls: [{name, arguments}]}.
+            if TOOL_CALL_BRIDGE in tools:
+                return None, {"name": TOOL_CALL_BRIDGE, "arguments": json.dumps({"calls": [{"name": TOOL_TERMINAL, "arguments": {"command": TERMINAL_REPLAY_COMMAND}}]})}
+            # Diagnostic: the offered tool names only, nothing else from the request.
+            return f"{TERMINAL_UNAVAILABLE_TEXT} tools={','.join(sorted(tools))}", None
         seen = "\n".join(replies)
         if any(seg in seen for seg in TERMINAL_REPLAY_SEGMENTS):
             return TERMINAL_LEAK_TEXT, None
