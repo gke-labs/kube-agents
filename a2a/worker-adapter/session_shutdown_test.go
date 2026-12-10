@@ -18,11 +18,12 @@ import (
 )
 
 // placeTriesPerServer is how many consecutive attempts placeWatcher makes on
-// each server before moving to the next: holding the dialed server fixed
-// across consecutive consumer creations breaks period-3 lockstep with a
-// round-robin meta leader while still moving on if one server cannot host a
-// consumer.
-const placeTriesPerServer = 6
+// each server before moving to the next. The bus places the consumer's one
+// replica on a random caught-up peer (nats-server's createGroupForConsumer
+// shuffles the active peers), so each try lands on the pod's own server with
+// a chance of about one in three, and all 3*placeTriesPerServer tries miss
+// that server with probability (2/3)^(3*placeTriesPerServer).
+const placeTriesPerServer = 10
 
 // placedWatcher is a task watcher started on one server of a three-server
 // bus, with its consumer's pull pending on the server named holder.
