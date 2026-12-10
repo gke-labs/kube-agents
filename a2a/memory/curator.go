@@ -4205,9 +4205,8 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 	}
 	rev, err := c.fetchBrokerSnapshotLocked(ctx, strings.TrimSpace(listEntry), true, func(rev string, tarBytes []byte) (string, error) {
 		// An answer with no archive (too large with no record root, or no
-		// such path) carries no label, so nothing vouches that it is the
-		// project repository's: the sync below would empty the bank on it.
-		// It indexes nothing and the bank keeps what it has.
+		// such path) has nothing to index, and the sync below would empty
+		// the bank on it. It indexes nothing and the bank keeps what it has.
 		if len(tarBytes) == 0 {
 			return "", errNotProjectSnapshot
 		}
