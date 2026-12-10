@@ -140,7 +140,7 @@ type Choice struct {
 	// arrives as the presser's own message and nothing else. The adapter
 	// claims nothing, writes no answered line, keeps the buttons and treats
 	// the message as no open question; the gateway settles the message
-	// itself, by its update key. The flag rides in the button, so a press
+	// itself, by editing it. The flag rides in the button, so a press
 	// carries it and anyone can forge one: it is never authority. It only
 	// sends the press to the gateway as text, where the gateway's own checks
 	// (who may answer, a prompt still open, a reply it recognises) decide.
@@ -236,7 +236,7 @@ var messageShape = &shape{keys: map[string]*shape{
 		"title": leaf, "text": leaf,
 		"table": {keys: map[string]*shape{"columns": leaf, "rows": leaf}},
 	}},
-	"choices": {list: true, keys: map[string]*shape{"text": leaf, "reply": leaf, "primary": leaf, "next": leaf}},
+	"choices": {list: true, keys: map[string]*shape{"text": leaf, "reply": leaf, "primary": leaf, "next": leaf, "gateway": leaf}},
 	"links":   {list: true, keys: map[string]*shape{"text": leaf, "url": leaf, "primary": leaf}},
 	"plan": {keys: map[string]*shape{
 		"title": leaf,

@@ -803,3 +803,23 @@ func TestGatewayOwnedChoices(t *testing.T) {
 		t.Errorf("an unset flag is encoded: %s", raw)
 	}
 }
+
+// TestACarriedGatewayMarkIsRefusedOnTheWire: Parse keeps a choice's
+// `gateway` key, so a carried message that sets it reaches Validate and is
+// refused, on the notify route and on a task's parts alike. The renderer
+// gets no message and posts the text.
+func TestACarriedGatewayMarkIsRefusedOnTheWire(t *testing.T) {
+	m := full()
+	m.Choices = []Choice{{Text: "Start fresh", Gateway: true}}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed, err := Parse(raw); err != nil || len(parsed.Choices) != 1 || !parsed.Choices[0].Gateway {
+		t.Fatalf("Parse dropped the gateway key: %+v, %v", parsed, err)
+	}
+	r := ReadNotify("the fallback", raw)
+	if r.Message != nil || len(r.Problems) == 0 || !strings.Contains(fmt.Sprint(r.Problems), "gateway") {
+		t.Errorf("ReadNotify = %+v, want the message refused for its gateway mark", r)
+	}
+}
