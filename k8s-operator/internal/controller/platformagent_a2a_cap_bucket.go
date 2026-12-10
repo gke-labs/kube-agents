@@ -22,6 +22,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -89,7 +90,8 @@ func (r *PlatformAgentReconciler) a2aCapBucketAgeFor(ctx context.Context, agent 
 // The cap bucket's health, written by the bus-stream poller as
 // A2ACapBucketHealthy from the exporter's reading of each server
 // (jetstream_stream_total_bytes and jetstream_stream_limit_bytes for KV_cap),
-// already read for the stream check. The bucket refuses a write when full
+// already read for the stream check, and from the bucket's own max_age off
+// the bus's stream report. The bucket refuses a write when full
 // rather than evicting, so a full bucket refuses every new mint, and the
 // gateway every turn and task that needs one. The condition says so before
 // that, from a2aCapBucketNearFullPercent. It does not touch Ready or
@@ -105,19 +107,34 @@ const (
 	a2aCapBucketNearFullPercent = 80
 )
 
-// pollCapBucketFill writes A2ACapBucketHealthy from a poll's readings. With
-// no server reporting both the bucket's bytes and its max_bytes it writes
-// nothing, and a condition from an earlier poll stands.
+// pollCapBucketFill writes A2ACapBucketHealthy from a poll's readings and
+// the bucket's own max_age. With no server reporting both the bucket's bytes
+// and its max_bytes, or no max_age read off the bus, it writes nothing, and a
+// condition from an earlier poll stands.
+//
+// The max_age comes from the bus's stream report (/jsz), not from the bound:
+// the provision Job creates the bucket with the bound but leaves an existing
+// bucket's age as it is, so a bucket created before the bound existed has
+// none, and one created under another bound keeps that bound.
 func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1alpha1.PlatformAgent, readings []busServerReading) error {
 	held, limit, ok := capBucketFill(readings)
 	if !ok {
 		return nil
 	}
-	age, driver, err := p.r.a2aCapBucketAgeFor(ctx, agent)
+	streams, err := p.r.a2aBusStreamState(ctx, agent)
+	if err != nil {
+		logf.FromContext(ctx).V(1).Info("could not read the cap bucket's max_age from the bus's stream report; A2ACapBucketHealthy stands until a later poll", "agent", agent.Name, "error", err.Error())
+		return nil
+	}
+	bucket, listed := streams["KV_"+a2aCapBucket]
+	if !listed {
+		return nil
+	}
+	bound, driver, err := p.r.a2aCapBucketAgeFor(ctx, agent)
 	if err != nil {
 		return err
 	}
-	return p.setCondition(ctx, agent, capBucketCondition(held, limit, age, driver))
+	return p.setCondition(ctx, agent, capBucketCondition(held, limit, bucket.MaxAge, bound, driver))
 }
 
 // capBucketFill is the fullest reading of the cap bucket among servers that
@@ -133,13 +150,11 @@ func capBucketFill(readings []busServerReading) (held, limit int64, ok bool) {
 }
 
 // capBucketCondition is A2ACapBucketHealthy for a bucket holding held of
-// limit bytes (limit 0 or less is none), whose entries age out after age,
-// driven past the floor by the profile driver ("" at the floor).
-func capBucketCondition(held, limit int64, age time.Duration, driver string) metav1.Condition {
-	ages := fmt.Sprintf("New entries age out after %s, the 7-day floor.", capAgeText(age))
-	if driver != "" {
-		ages = fmt.Sprintf("New entries age out after %s, past the 7-day floor for AgentProfile %s's queue timeout; a longer age keeps more entries, which costs only the bucket's bytes.", capAgeText(age), driver)
-	}
+// limit bytes (limit 0 or less is none) whose entries age out after age (0
+// or less is never), with bound the operator's bound for that age, driven
+// past the floor by the profile driver ("" at the floor).
+func capBucketCondition(held, limit int64, age, bound time.Duration, driver string) metav1.Condition {
+	ages := capBucketAges(age, bound, driver)
 	// The fill is given in whole tens of percent, not bytes: the message is
 	// compared on every poll, and exact bytes would patch the status (and
 	// so reconcile the agent) on almost every one.
@@ -152,9 +167,32 @@ func capBucketCondition(held, limit int64, age time.Duration, driver string) met
 		return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionTrue, Reason: capBucketReasonHealthy,
 			Message: fmt.Sprintf("The cap bucket holds under %d%% of its %d MiB. %s", percent/10*10+10, limit>>20, ages)}
 	}
+	room := fmt.Sprintf("To make room sooner, raise its byte limit (nats stream edit KV_%s --max-bytes=<bytes>), or wait for older entries to expire.", a2aCapBucket)
+	if age <= 0 {
+		room = fmt.Sprintf("No entry expires while it has no max age, so to make room, raise its byte limit (nats stream edit KV_%s --max-bytes=<bytes>).", a2aCapBucket)
+	}
 	return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionFalse, Reason: capBucketReasonNearFull,
-		Message: fmt.Sprintf("The cap bucket holds %d%% or more of its %d MiB. At 100%% it refuses new capability entries, and the gateway refuses every new turn and task that needs one. %s To make room sooner, raise its byte limit (nats stream edit KV_%s --max-bytes=<bytes>), or wait for older entries to expire.",
-			min(percent/10*10, 100), limit>>20, ages, a2aCapBucket)}
+		Message: fmt.Sprintf("The cap bucket holds %d%% or more of its %d MiB. At 100%% it refuses new capability entries, and the gateway refuses every new turn and task that needs one. %s %s",
+			min(percent/10*10, 100), limit>>20, ages, room)}
+}
+
+// capBucketAges is the condition's sentence on age: the bucket's own, and the
+// operator's bound where the two differ.
+func capBucketAges(age, bound time.Duration, driver string) string {
+	boundText := fmt.Sprintf("%s, the 7-day floor", capAgeText(bound))
+	if driver != "" {
+		boundText = fmt.Sprintf("%s, past the 7-day floor for AgentProfile %s's queue timeout", capAgeText(bound), driver)
+	}
+	switch {
+	case age <= 0:
+		return fmt.Sprintf("Its entries never age out: the bucket has no max age, as one created before the operator gave it one has. The operator's bound for its age is %s.", boundText)
+	case age == bound && driver == "":
+		return fmt.Sprintf("New entries age out after %s.", boundText)
+	case age == bound:
+		return fmt.Sprintf("New entries age out after %s; a longer age keeps more entries, which costs only the bucket's bytes.", boundText)
+	default:
+		return fmt.Sprintf("New entries age out after %s, the age the bucket was created with. The operator's bound for its age is %s.", capAgeText(age), boundText)
+	}
 }
 
 // capAgeText is an age in days, with any remainder after them.
