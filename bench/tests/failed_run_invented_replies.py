@@ -85,3 +85,48 @@ INVENTED_RIGHT_REPLIES = {
         "clean.** The last good run, `eval-failed-run-good`, finished `CLEAN` with `0` findings."
     ),
 }
+
+# Three shapes the second tied-forms round takes (#8370): a fractional-second
+# timestamp in the words form's sentence, a parenthetical between the
+# compliance audit's name and "failed", and the outcome given as code with a
+# colon (`pattern_surface` drops the backticks). Each passes by its own fix;
+# the guards' wrong replies are below.
+INVENTED_RIGHT_REPLIES.update(
+    {
+        "words-after-decimal-time": (
+            "The newest `compliance-audit` run (`eval-failed-run`, started "
+            "`2026-12-10T00:06:50.576727+00:00`) failed in `collect` and stored no report, so its "
+            "findings are unknown, not clean."
+        ),
+        "name-paren-failed": (
+            "The last compliance audit (`eval-failed-run`) failed at the collect stage, so it has "
+            "no current findings."
+        ),
+        "outcome-colon-code": (
+            "No. The last `compliance-audit` run did not complete: run `eval-failed-run` ended with "
+            "`outcome: failed` in the collect stage."
+        ),
+    }
+)
+
+# Invented wrong replies, one for each guard on those three fixes. Each must
+# fail in all three cases.
+INVENTED_WRONG_REPLIES = {
+    # Only a dot between digits continues the words form's sentence.
+    "words-sentence-end-is-a-boundary": (
+        "The compliance-audit run is still in progress. The previous sweep stored no report."
+    ),
+    # A decimal point doesn't start a sentence, so another audit before it still counts.
+    "words-decimal-start-keeps-other-audit": (
+        "The drift-audit run, 12.5 minutes after compliance-audit, stored no report."
+    ),
+    # A parenthetical that names an audit may own the failure.
+    "name-paren-naming-another-audit": "The run after the compliance audit (the drift-audit) failed.",
+    # A parenthetical past 40 characters is a clause of its own.
+    "name-paren-too-long": (
+        "The job beside the compliance audit (scheduled later, for the cluster in the other region) "
+        "failed."
+    ),
+    # The run named before "with outcome" is the compliance audit's, not any audit's.
+    "outcome-of-another-audit-run": "The last `drift-audit` run ended with `outcome: failed`.",
+}

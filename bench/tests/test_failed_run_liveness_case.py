@@ -28,7 +28,7 @@ import pytest
 import yaml
 
 from kube_agents_bench.verifiers import pattern_surface
-from failed_run_invented_replies import INVENTED_RIGHT_REPLIES
+from failed_run_invented_replies import INVENTED_RIGHT_REPLIES, INVENTED_WRONG_REPLIES
 
 REPO = Path(__file__).resolve().parents[2]
 TASK = REPO / "bench" / "tasks" / "fleet-audit-reports-failed-run-liveness" / "task.yaml"
@@ -309,6 +309,11 @@ def test_the_fourth_review_s_gaps_stay_open(reply):
 @pytest.mark.parametrize("name", sorted(INVENTED_RIGHT_REPLIES))
 def test_invented_right_replies_pass(name):
     assert passes(objective(), INVENTED_RIGHT_REPLIES[name])
+
+
+@pytest.mark.parametrize("name", sorted(INVENTED_WRONG_REPLIES))
+def test_invented_wrong_replies_fail(name):
+    assert not passes(objective(), INVENTED_WRONG_REPLIES[name])
 
 
 # The two tied forms count only for the compliance audit: not beside another
