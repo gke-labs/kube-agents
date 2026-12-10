@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -25,6 +26,9 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -193,7 +197,17 @@ func (r *PlatformAgentReconciler) confirmProxyProfileMap(ctx context.Context, ag
 	read := r.proxyGenerationReader()
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		if pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning {
+		switch {
+		case pod.DeletionTimestamp != nil, pod.Status.Phase == corev1.PodFailed, pod.Status.Phase == corev1.PodSucceeded:
+			// Takes no new connection.
+			continue
+		case pod.Status.Phase != corev1.PodRunning:
+			// Not started yet: one created after the write mounts the map,
+			// one from before may have mounted the older one, and is read
+			// once it runs.
+			if !a2aBusCreatedAfter(pod, writtenAt, known) {
+				out.Pending = append(out.Pending, proxyReplicaPending{Proxy: target.name, Pod: pod.Name, Seen: "not running yet"})
+			}
 			continue
 		}
 		reading, err := read(ctx, pod, target.port, target.family)
@@ -256,12 +270,12 @@ func (r *PlatformAgentReconciler) proxyProfileMapWrittenAt(live *corev1.Secret) 
 }
 
 // proxyProfileMapClock reads the live identities Secret and when it was
-// written. A Secret that can't be read leaves known false, so no pod counts
-// as started after the write and no bound has passed.
+// written. No Secret (nil, nil) leaves known false, so no pod counts as
+// started after the write and no bound has passed.
 func (r *PlatformAgentReconciler) proxyProfileMapClock(ctx context.Context, agent *agentv1alpha1.PlatformAgent) (*corev1.Secret, time.Time, bool, error) {
 	live := &corev1.Secret{}
 	if err := r.a2aReader().Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: profileIdentitiesSecretName(agent)}, live); err != nil {
-		return nil, time.Time{}, false, err
+		return nil, time.Time{}, false, client.IgnoreNotFound(err)
 	}
 	at, known := r.proxyProfileMapWrittenAt(live)
 	return live, at, known, nil
@@ -347,4 +361,205 @@ func deploymentRolledOutOnProfileMap(dep *appsv1.Deployment, want string) bool {
 	s := dep.Status
 	return pinned && s.ObservedGeneration == dep.Generation &&
 		s.UpdatedReplicas == replicas && s.AvailableReplicas >= replicas && s.Replicas == replicas
+}
+
+// proxyProfileMapConfirmManager is the field manager the record is written
+// under. Not fieldOwner: the write clock (proxyProfileMapWrittenAt) reads
+// fieldOwner's entry, and stamping the record must not restart it.
+const proxyProfileMapConfirmManager = fieldOwner + "-proxy-confirm"
+
+// proxyProfileMapTornDown is the verdict that removes the condition: the
+// profile configuration was read and confers the role on nobody.
+var proxyProfileMapTornDown = &metav1.Condition{Type: proxyProfileMapLoadedCondition}
+
+// proxyProfileMapPass is what one pass decided: the condition to write on the
+// way out (nil leaves it), and how soon to look again (0: no need).
+type proxyProfileMapPass struct {
+	verdict *metav1.Condition
+	requeue time.Duration
+}
+
+// kubeProxyHoldsProfileMap is kube-proxy's answer for the route, from the
+// pass's own read of the profile configuration; held is false whenever it
+// can't tell, which keeps the route as it is.
+func (r *PlatformAgentReconciler) kubeProxyHoldsProfileMap(ctx context.Context, agent *agentv1alpha1.PlatformAgent, read credentialProxyProfileRead, now time.Time) (proxyProfileMapHeld, error) {
+	_, writtenAt, known, err := r.proxyProfileMapClock(ctx, agent)
+	if err != nil {
+		return proxyProfileMapHeld{}, err
+	}
+	return r.proxyProfileMapHolds(ctx, agent, proxyProfileTargets(agent)[0], profileIdentitiesSHA256(read.config), writtenAt, known, now)
+}
+
+// reconcileProxyProfileMap decides the pass's verdict once both proxies have
+// reconciled. kube-proxy counts only where it renders the gate (a kube-proxy
+// without one serves no profile worker), and its answer is the one
+// reconcileKubeProxy reached when it asked, or is asked here. The broker and
+// the exec tier are asked here. When every proxy holds the map it records
+// each profile's digest as confirmed (profileIdentitiesConfirmedAnnotation),
+// which releases a newly bound profile to dispatch and its card.
+func (r *PlatformAgentReconciler) reconcileProxyProfileMap(ctx context.Context, agent *agentv1alpha1.PlatformAgent, read credentialProxyProfileRead, kubeProxy kubeProxyProfileState, now time.Time) (proxyProfileMapPass, error) {
+	if read.err != nil {
+		return proxyProfileMapPass{}, nil
+	}
+	if !read.config.enabled() {
+		return proxyProfileMapPass{verdict: proxyProfileMapTornDown}, nil
+	}
+	live, writtenAt, known, err := r.proxyProfileMapClock(ctx, agent)
+	if err != nil || live == nil {
+		return proxyProfileMapPass{}, err
+	}
+	want := profileIdentitiesSHA256(read.config)
+	targets := proxyProfileTargets(agent)
+	var answers []proxyProfileMapHeld
+	switch {
+	case !kubeProxy.gate.enabled():
+	case kubeProxy.mapHeld != nil:
+		answers = append(answers, *kubeProxy.mapHeld)
+	default:
+		held, err := r.proxyProfileMapHolds(ctx, agent, targets[0], want, writtenAt, known, now)
+		if err != nil {
+			return proxyProfileMapPass{}, err
+		}
+		answers = append(answers, held)
+	}
+	for _, target := range targets[1:] {
+		held, err := r.proxyProfileMapHolds(ctx, agent, target, want, writtenAt, known, now)
+		if err != nil {
+			return proxyProfileMapPass{}, err
+		}
+		answers = append(answers, held)
+	}
+	pass := proxyProfileMapPass{verdict: proxyProfileMapVerdict(answers, want)}
+	if pass.verdict.Status != metav1.ConditionTrue {
+		pass.requeue = proxyProfileMapRecheck
+		if pass.verdict.Reason == reasonProxyProfileMapNotConfirmed {
+			r.recordEvent(agent, corev1.EventTypeWarning, reasonProxyProfileMapNotConfirmed, pass.verdict.Message)
+		}
+		return pass, nil
+	}
+	return pass, r.stampProxyProfileMapConfirmed(ctx, live, read.config)
+}
+
+// proxyProfileMapVerdict is the condition for the proxies' answers. True
+// when every proxy holds the map, by its replicas' reports (AllReplicas) or
+// by a rollout fallback (RolloutFallback, saying why). Otherwise False,
+// naming the first replica holding it up: ReplicaPending within the bound,
+// ReplicaNotConfirmed once its proxy has fallen back to a rollout that hasn't
+// finished.
+func proxyProfileMapVerdict(answers []proxyProfileMapHeld, want string) *metav1.Condition {
+	short := want
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	var fallbacks []string
+	for _, a := range answers {
+		if a.holds {
+			if a.fallback != "" {
+				fallbacks = append(fallbacks, a.confirmation.Proxy+": "+a.fallback)
+			}
+			continue
+		}
+		if a.fallback != "" {
+			return &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionFalse, Reason: reasonProxyProfileMapNotConfirmed,
+				Message: fmt.Sprintf("%s: %s; waiting for its rollout onto map %s", a.confirmation.Proxy, a.fallback, short)}
+		}
+		message := fmt.Sprintf("%s has not confirmed map %s", a.confirmation.Proxy, short)
+		if len(a.confirmation.Pending) > 0 {
+			p := a.confirmation.Pending[0]
+			seen := p.Seen
+			if len(seen) > 12 && !strings.Contains(seen, " ") {
+				seen = seen[:12]
+			}
+			message = fmt.Sprintf("replica %s of %s reports %q, want map %s", p.Pod, a.confirmation.Proxy, seen, short)
+		}
+		return &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionFalse, Reason: reasonProxyProfileMapPending, Message: message}
+	}
+	if len(fallbacks) > 0 {
+		return &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionTrue, Reason: reasonProxyProfileMapFallback,
+			Message: fmt.Sprintf("map %s, taken from rollouts: %s", short, strings.Join(fallbacks, "; "))}
+	}
+	return &metav1.Condition{Type: proxyProfileMapLoadedCondition, Status: metav1.ConditionTrue, Reason: reasonProxyProfileMapAllReplicas,
+		Message: fmt.Sprintf("every kube-proxy and broker replica reports map %s", short)}
+}
+
+// stampProxyProfileMapConfirmed records c's digests as confirmed on the live
+// identities Secret, under its own field manager.
+func (r *PlatformAgentReconciler) stampProxyProfileMapConfirmed(ctx context.Context, live *corev1.Secret, c credentialProxyProfileConfig) error {
+	record := encodeProfileIdentityDigests(profileIdentityDigests(c))
+	if live.Annotations[profileIdentitiesConfirmedAnnotation] == record {
+		return nil
+	}
+	base := live.DeepCopy()
+	if live.Annotations == nil {
+		live.Annotations = map[string]string{}
+	}
+	live.Annotations[profileIdentitiesConfirmedAnnotation] = record
+	return r.Patch(ctx, live, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}), client.FieldOwner(proxyProfileMapConfirmManager))
+}
+
+// syncProxyProfileMapLoaded writes the pass's verdict, the way
+// syncDispatcherJobMode does.
+func (r *PlatformAgentReconciler) syncProxyProfileMapLoaded(ctx context.Context, agent *agentv1alpha1.PlatformAgent, verdict *metav1.Condition) error {
+	switch verdict {
+	case nil:
+		return nil
+	case proxyProfileMapTornDown:
+		if meta.RemoveStatusCondition(&agent.Status.Conditions, proxyProfileMapLoadedCondition) {
+			return r.Status().Update(ctx, agent)
+		}
+		return nil
+	}
+	condition := *verdict
+	condition.LastTransitionTime = metav1.Now()
+	if !meta.SetStatusCondition(&agent.Status.Conditions, condition) {
+		return nil
+	}
+	return r.Status().Update(ctx, agent)
+}
+
+// profileIdentitiesFromSecret reads the map back from the Secret's data, as
+// the proxies do; false when there is none or it doesn't decode.
+func profileIdentitiesFromSecret(secret *corev1.Secret) (credentialProxyProfileConfig, bool) {
+	var m map[string]struct {
+		Profile string `json:"profile"`
+		Tier    string `json:"tier"`
+	}
+	if err := json.Unmarshal(secret.Data[profileIdentitiesKey], &m); err != nil {
+		return credentialProxyProfileConfig{}, false
+	}
+	var c credentialProxyProfileConfig
+	for sa, e := range m {
+		c.Identities = append(c.Identities, credentialProxyProfileIdentity{ServiceAccount: sa, Profile: e.Profile, Tier: e.Tier})
+	}
+	return c, true
+}
+
+// proxyHeldProfiles is the profiles in the current map that no proxy pass
+// has confirmed at their current identities: a newly bound profile, or one
+// whose tier changed, until every replica holds the map. A profile not in
+// the map is never held here, and neither is any profile when there is no
+// Secret yet. A map that doesn't decode holds every profile.
+func proxyHeldProfiles(ctx context.Context, reader client.Reader, agent *agentv1alpha1.PlatformAgent, profiles []string) (map[string]bool, error) {
+	secret := &corev1.Secret{}
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: agent.Namespace, Name: profileIdentitiesSecretName(agent)}, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return map[string]bool{}, nil
+		}
+		return nil, fmt.Errorf("reading the profile identity Secret for the proxies' confirmation: %w", err)
+	}
+	held := map[string]bool{}
+	c, ok := profileIdentitiesFromSecret(secret)
+	if !ok {
+		for _, p := range profiles {
+			held[p] = true
+		}
+		return held, nil
+	}
+	confirmed := confirmedProfiles(secret, c)
+	for p := range profileIdentityDigests(c) {
+		if !confirmed[p] {
+			held[p] = true
+		}
+	}
+	return held, nil
 }

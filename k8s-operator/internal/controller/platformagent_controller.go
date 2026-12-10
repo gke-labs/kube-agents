@@ -1291,7 +1291,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// the dispatcher step's verdict (syncDispatcherJobMode). A pass that did
 	// not reach it leaves it as it was.
 	busCredsMapVersion := ""
-	var dispatcherJobMode, dispatcherCeiling, inferenceKeysServed *metav1.Condition
+	var dispatcherJobMode, dispatcherCeiling, inferenceKeysServed, proxyProfileMapLoaded *metav1.Condition
 	exitWrite := func(condition string, err error) {
 		if err == nil {
 			return
@@ -1317,6 +1317,7 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		exitWrite(runClaimsCondition, r.syncRunClaims(ctx, instance))
 		exitWrite(a2aConsoleCondition, r.syncA2AConsole(ctx, instance))
 		exitWrite(inferenceKeysServedCondition, r.syncInferenceKeysServed(ctx, instance, inferenceKeysServed))
+		exitWrite(proxyProfileMapLoadedCondition, r.syncProxyProfileMapLoaded(ctx, instance, proxyProfileMapLoaded))
 		// Last, so it outlives every status writer of its pass
 		// (TestDispatcherJobModeOutlivesTheStatusWritersOfItsPass).
 		exitWrite(dispatcherJobModeCondition, r.syncDispatcherJobMode(ctx, instance, dispatcherJobMode))
@@ -1608,8 +1609,19 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// 11a. Whether every kube-proxy, broker and exec-tier replica holds the
+	// map this pass wrote (proxy_profile_confirm.go). When they all do, the
+	// map's profiles are recorded as confirmed, which releases a newly bound
+	// one to dispatch and its card below; ProxyProfileMapLoaded names a
+	// replica that holds it up, and is written on the way out.
+	proxyProfileMap, err := r.reconcileProxyProfileMap(ctx, renderAgent, brokerProfiles, kubeProxyProfiles, time.Now())
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	proxyProfileMapLoaded = proxyProfileMap.verdict
 	earlyRequeue := func(base time.Duration) time.Duration {
 		d := minPositive(base, handoffRequeue)
+		d = minPositive(d, proxyProfileMap.requeue)
 		d = minPositive(d, r.sizingStepBackRequeue(instance))
 		return minPositive(d, r.sizingAutoRequeue(instance))
 	}
@@ -2002,6 +2014,10 @@ func (r *PlatformAgentReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// config: a single server's reload landing moves nothing watched.
 	if a2aState.profileHoldRequeue > 0 {
 		requeueAfter = min(requeueAfter, a2aState.profileHoldRequeue)
+	}
+	// A proxy replica not yet on the map: its reload moves nothing watched.
+	if proxyProfileMap.requeue > 0 {
+		requeueAfter = min(requeueAfter, proxyProfileMap.requeue)
 	}
 	// A tier drain ending: its teardown is the pass after its end.
 	if a2aState.drainEndRequeue > 0 {

@@ -74,6 +74,11 @@ var platformAgentConditionDocs = []conditionDoc{
 		Meaning: "Whether the dispatcher runs profile tasks as Jobs: unattended ones, and permit-carrying ones at any tier. `Reason: InPlace` (`True`), `PolicyMissing`, `NamespaceNotSelected`, `NamespaceNotReady`, `ForeignJobTemplate`, or `GrantFailed`; [What `DispatcherJobMode` reports](#what-dispatcherjobmode-reports) has each.",
 	},
 	{
+		Type:    proxyProfileMapLoadedCondition,
+		Written: "While at least one AgentProfile is bound (the profile identity map names a ServiceAccount), from each pass that reads the profile configuration; removed when none is",
+		Meaning: "Whether every kube-proxy, credential-proxy and exec-tier replica has loaded the profile identity map the operator last wrote. `True` with `Reason: AllReplicas` (each replica reports the map), or `RolloutFallback` (a replica can't report it, from an older image or with no operator access to its metrics port, or one didn't report within three minutes, and that proxy's rollout onto the map decided instead; the message says which). `False` with `ReplicaPending` (a replica, named, still reports another map, within three minutes of the write) or `ReplicaNotConfirmed` (past that, waiting on the named proxy's rollout; with a Warning event). A newly bound profile is not dispatched, and its card not published, until this has held for its identities.",
+	},
+	{
 		Type:    a2aConsoleCondition,
 		Written: "While the PlatformAgent carries kubeagents.x-k8s.io/network-policy-enforcement: absent-accepted",
 		Meaning: "`status: False`, `Reason: NetworkPolicyNotEnforced`, with a Warning event: the A2A console requires NetworkPolicy enforcement, so the operator runs no `<agent>-a2a-console`. Removed once the annotation is gone: the cluster enforces NetworkPolicy and the installer has run again, or, on a direct Helm install that set it, it is removed from `platformAgent.annotations`.",

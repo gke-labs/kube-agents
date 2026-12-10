@@ -29,6 +29,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 	"github.com/gke-labs/kube-agents/k8s-operator/internal/memlimit"
@@ -844,5 +845,18 @@ func (r *PlatformAgentReconciler) reconcileKubeProxy(ctx context.Context, agent 
 	// Read back only where the answer is used: with a gate, behind the
 	// fence, with the profile namespace's objects applied.
 	state.rolledOut = state.gate.enabled() && state.fenced && state.objects && r.kubeProxyGateRolledOut(ctx, agent)
+	// And every replica holds the map the pass wrote, by its own report or,
+	// where it can't report, by the rollout (kubeProxyHoldsProfileMap): a
+	// replica on an older map would refuse a newly bound profile's worker.
+	if state.rolledOut && state.read {
+		held, err := r.kubeProxyHoldsProfileMap(ctx, agent, profileRead, time.Now())
+		if err != nil {
+			logf.FromContext(ctx).Info("kube-proxy's loaded profile map could not be read; the workers' kube-proxy route is kept as it is",
+				"name", agent.Name, "namespace", agent.Namespace, "error", err.Error())
+		} else {
+			state.mapHeld = &held
+		}
+		state.rolledOut = err == nil && held.holds
+	}
 	return state, nil
 }

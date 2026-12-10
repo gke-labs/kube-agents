@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	agentv1alpha1 "github.com/gke-labs/kube-agents/k8s-operator/api/v1alpha1"
 )
@@ -154,21 +156,34 @@ func TestConfirmProxyProfileMap(t *testing.T) {
 	}
 }
 
-// Terminating and not-yet-running replicas take no new connections and
-// aren't read.
+// Terminating, failed and not-yet-started replicas aren't read. One not yet
+// started holds confirmation up only if it was created by the write: it may
+// have mounted the older map.
 func TestConfirmProxyProfileMapSkipsPodsThatServeNothingNew(t *testing.T) {
+	written := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	agent := a2aTestAgent()
-	terminating := confirmTestPod(agent, "kp-going", time.Now())
-	now := metav1.Now()
-	terminating.DeletionTimestamp = &now
+	terminating := confirmTestPod(agent, "kp-going", written.Add(-time.Hour))
+	gone := metav1.NewTime(written)
+	terminating.DeletionTimestamp = &gone
 	terminating.Finalizers = []string{"test/hold"}
-	pending := confirmTestPod(agent, "kp-starting", time.Now())
-	pending.Status.Phase = corev1.PodPending
-	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, terminating, pending).Build()
+	evicted := confirmTestPod(agent, "kp-evicted", written.Add(-time.Hour))
+	evicted.Status.Phase = corev1.PodFailed
+	starting := confirmTestPod(agent, "kp-starting", written.Add(time.Second))
+	starting.Status.Phase = corev1.PodPending
+	cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, terminating, evicted, starting).Build()
 	r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), proxyGeneration: answers{}.reader(t)}
-	got, err := r.confirmProxyProfileMap(context.Background(), agent, proxyProfileTargets(agent)[0], "want", time.Now(), true)
+	got, err := r.confirmProxyProfileMap(context.Background(), agent, proxyProfileTargets(agent)[0], "want", written, true)
 	if err != nil || !got.Confirmed {
 		t.Errorf("got %+v, %v; want confirmed with nothing read", got, err)
+	}
+
+	stale := confirmTestPod(agent, "kp-stale", written)
+	stale.Status.Phase = corev1.PodPending
+	cl = fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent, stale).Build()
+	r = &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), proxyGeneration: answers{}.reader(t)}
+	got, err = r.confirmProxyProfileMap(context.Background(), agent, proxyProfileTargets(agent)[0], "want", written, true)
+	if err != nil || got.Confirmed || len(got.Pending) != 1 || got.Pending[0].Pod != "kp-stale" {
+		t.Errorf("a pod not yet started from before the write: got %+v, %v; want it pending", got, err)
 	}
 }
 
@@ -321,5 +336,140 @@ func TestProxyProfileMapHoldsWithoutAWriteTime(t *testing.T) {
 	got, err := r.proxyProfileMapHolds(context.Background(), agent, proxyProfileTargets(agent)[0], "want", time.Time{}, false, time.Now())
 	if err != nil || got.holds || got.fallback != "" {
 		t.Errorf("got %+v, %v; want held, no fallback", got, err)
+	}
+}
+
+// anyPort is the script read on whichever proxy's port and gauge.
+func (a answers) anyPort(t *testing.T) proxyGenerationReader {
+	calls := map[string]int{}
+	return func(_ context.Context, pod *corev1.Pod, _ int32, _ string) (proxyGenerationReading, error) {
+		script := a[pod.Name]
+		if len(script) == 0 {
+			t.Fatalf("read %s, which the case says is never read", pod.Name)
+		}
+		i := min(calls[pod.Name], len(script)-1)
+		calls[pod.Name]++
+		return script[i]()
+	}
+}
+
+// The pass's verdict over every proxy, the record it stamps, and the
+// requeue: the planner's conditions at the level the reconcile sees them.
+func TestReconcileProxyProfileMap(t *testing.T) {
+	written := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	config := credentialProxyProfileConfig{Identities: []credentialProxyProfileIdentity{
+		{ServiceAccount: "sa-a", Profile: "a", Tier: "read"},
+	}}
+	want := profileIdentitiesSHA256(config)
+	kubeProxyHolds := kubeProxyProfileState{gate: config, mapHeld: &proxyProfileMapHeld{holds: true, confirmation: proxyProfileConfirmation{Proxy: proxyNameKubeProxy, Confirmed: true}}}
+	kubeProxyOld := kubeProxyProfileState{gate: config, mapHeld: &proxyProfileMapHeld{confirmation: proxyProfileConfirmation{Proxy: proxyNameKubeProxy,
+		Pending: []proxyReplicaPending{{Proxy: proxyNameKubeProxy, Pod: "kp-a", Seen: "old"}}}}}
+	for name, tc := range map[string]struct {
+		kubeProxy   kubeProxyProfileState
+		kubeProxyAt bool // a kube-proxy pod exists (and is never read)
+		broker      func() (proxyGenerationReading, error)
+		rolledOut   bool
+		now         time.Time
+		reason      string
+		stamped     bool
+		requeue     bool
+	}{
+		"every replica on the map": {
+			kubeProxy: kubeProxyHolds, broker: on(want), now: written.Add(time.Minute),
+			reason: reasonProxyProfileMapAllReplicas, stamped: true,
+		},
+		"a broker replica on the old map names it": {
+			kubeProxy: kubeProxyHolds, broker: on("old"), now: written.Add(time.Minute),
+			reason: reasonProxyProfileMapPending, requeue: true,
+		},
+		"a kube-proxy replica on the old map holds it too": {
+			kubeProxy: kubeProxyOld, broker: on(want), now: written.Add(time.Minute),
+			reason: reasonProxyProfileMapPending, requeue: true,
+		},
+		"past the bound, the broker's rollout not done": {
+			kubeProxy: kubeProxyHolds, broker: on("old"), now: written.Add(proxyProfileMapBound),
+			reason: reasonProxyProfileMapNotConfirmed, requeue: true,
+		},
+		"past the bound, the broker rolled out onto the map": {
+			kubeProxy: kubeProxyHolds, broker: on("old"), rolledOut: true, now: written.Add(proxyProfileMapBound),
+			reason: reasonProxyProfileMapFallback, stamped: true,
+		},
+		"an older broker image, rolled out onto the map": {
+			kubeProxy: kubeProxyHolds, broker: noGauge, rolledOut: true, now: written.Add(time.Minute),
+			reason: reasonProxyProfileMapFallback, stamped: true,
+		},
+		// kube-proxy without the gate serves no profile worker: it isn't read
+		// and doesn't count.
+		"kube-proxy without the gate doesn't count": {
+			kubeProxy: kubeProxyProfileState{}, kubeProxyAt: true, broker: on(want), now: written.Add(time.Minute),
+			reason: reasonProxyProfileMapAllReplicas, stamped: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			agent := a2aTestAgent()
+			broker := confirmTestPod(agent, "cp-a", written.Add(-time.Hour))
+			broker.Labels = credentialProxySelector(agent)
+			objs := []client.Object{agent, broker, identitiesSecretFor(agent, config, "")}
+			if tc.kubeProxyAt {
+				objs = append(objs, confirmTestPod(agent, "kp-a", written.Add(-time.Hour)))
+			}
+			if tc.rolledOut {
+				dep := confirmTestDeployment(agent, want, 1, 1)
+				dep.Name = credentialProxyName(agent)
+				objs = append(objs, dep)
+			}
+			var manager client.FieldOwner
+			cl := fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(objs...).
+				WithInterceptorFuncs(interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					for _, o := range opts {
+						if fo, ok := o.(client.FieldOwner); ok {
+							manager = fo
+						}
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				}}).Build()
+			r := &PlatformAgentReconciler{Client: cl, Scheme: setupScheme(), OperatorNamespace: "op",
+				proxyGeneration:            answers{"cp-a": {tc.broker}}.anyPort(t),
+				profileIdentitiesWrittenAt: func(*corev1.Secret) (time.Time, bool) { return written, true }}
+			pass, err := r.reconcileProxyProfileMap(context.Background(), agent, credentialProxyProfileRead{config: config}, tc.kubeProxy, tc.now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pass.verdict == nil || pass.verdict.Reason != tc.reason {
+				t.Fatalf("verdict %+v, want reason %s", pass.verdict, tc.reason)
+			}
+			if (pass.requeue > 0) != tc.requeue {
+				t.Errorf("requeue %v, want one: %v", pass.requeue, tc.requeue)
+			}
+			if tc.reason == reasonProxyProfileMapPending && !strings.Contains(pass.verdict.Message, "replica ") {
+				t.Errorf("message %q names no replica", pass.verdict.Message)
+			}
+			live := &corev1.Secret{}
+			if err := cl.Get(context.Background(), client.ObjectKey{Namespace: agent.Namespace, Name: profileIdentitiesSecretName(agent)}, live); err != nil {
+				t.Fatal(err)
+			}
+			record := live.Annotations[profileIdentitiesConfirmedAnnotation]
+			if stamped := record == encodeProfileIdentityDigests(profileIdentityDigests(config)); stamped != tc.stamped {
+				t.Errorf("record %q, want stamped: %v", record, tc.stamped)
+			}
+			// The write clock reads fieldOwner's entry: the stamp is not a write.
+			if tc.stamped && manager != client.FieldOwner(proxyProfileMapConfirmManager) {
+				t.Errorf("stamped under %q, want %q", manager, proxyProfileMapConfirmManager)
+			}
+		})
+	}
+}
+
+// No profile bound removes the condition; an unread configuration leaves it.
+func TestReconcileProxyProfileMapWithoutAMap(t *testing.T) {
+	agent := a2aTestAgent()
+	r := &PlatformAgentReconciler{Client: fake.NewClientBuilder().WithScheme(setupScheme()).WithObjects(agent).Build(), Scheme: setupScheme()}
+	pass, err := r.reconcileProxyProfileMap(context.Background(), agent, credentialProxyProfileRead{}, kubeProxyProfileState{}, time.Now())
+	if err != nil || pass.verdict != proxyProfileMapTornDown || pass.requeue != 0 {
+		t.Errorf("no profile bound: %+v, %v; want the condition removed", pass, err)
+	}
+	pass, err = r.reconcileProxyProfileMap(context.Background(), agent, credentialProxyProfileRead{err: errors.New("unread")}, kubeProxyProfileState{}, time.Now())
+	if err != nil || pass.verdict != nil {
+		t.Errorf("an unread configuration: %+v, %v; want nothing written", pass, err)
 	}
 }
