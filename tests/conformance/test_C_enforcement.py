@@ -2001,6 +2001,130 @@ class C1IsolationIsStructural(unittest.TestCase):
         handler._handle_mcp_relay()
         return sent, handler.wfile.getvalue()
 
+    def test_C1_the_api_relay_sends_a_profile_or_session_caller_no_body_of_a_type_other_than_json(self) -> None:
+        """The Cloud API relay answers 502 for an answer with a body of a type other than JSON, for these callers.
+
+        The handler is driven with an upstream that stands in. For each role
+        of REDACTED_OUTPUT_ROLES an answer with a body whose `Content-Type`
+        names another media type, or that has none, is answered 502 on the
+        relay's own account with no byte of that body, for a 200 and for an
+        error status of the upstream. A body with the JSON type is relayed,
+        and so is an answer of another type with no body, so the refusal reads
+        the type of a body. The shell role gets the type and the bytes as they
+        came. The check is ahead of the projection and of the reply redaction.
+        """
+        proxy = h.credential_proxy
+        page = b'{"timeSeries": [{"metric": {"type": "a-metric-of-the-upstream"}}]}'
+        marker = "a page of the stand-in upstream"
+        answer_for = self._api_relay_answer_for
+
+        self.assertEqual({proxy.CALLER_ROLE_PROFILE, proxy.CALLER_ROLE_SESSION}, set(proxy.REDACTED_OUTPUT_ROLES))
+        for role in sorted(proxy.REDACTED_OUTPUT_ROLES):
+            for content_type in (
+                "text/plain",
+                "text/html; charset=UTF-8",
+                "application/problem+json",
+                "application/json-seq",
+                "application/json; charset=UTF-8, text/html",
+                "application/json\xa0",
+                "",
+            ):
+                for upstream_status in (200, 403, 503):
+                    with self.subTest(role=role, content_type=content_type, upstream_status=upstream_status):
+                        sent, body = answer_for(
+                            role,
+                            proxy.ApiRelayResponse(
+                                status=upstream_status, content_type=content_type, body=marker.encode()
+                            ),
+                        )
+                        self.assertIsNotNone(sent["refused"], "a body of a type other than JSON was relayed")
+                        status, answer = sent["refused"]
+                        self.assertEqual(
+                            (502, proxy.API_RELAY_UPSTREAM_UNEXPECTED_CODE), (status, answer.get("code")), answer
+                        )
+                        self.assertEqual((None, b""), (sent["status"], body))
+                        self.assertNotIn(marker, json.dumps(answer))
+            # The same caller gets a body of the JSON type, with a parameter and
+            # in another letter case, and an answer of another type with no body.
+            for content_type in ("application/json", "application/json; charset=UTF-8", "Application/JSON"):
+                with self.subTest(role=role, relayed=content_type):
+                    sent, body = answer_for(role, proxy.ApiRelayResponse(status=200, content_type=content_type, body=page))
+                    self.assertEqual((None, 200, page), (sent["refused"], sent["status"], body))
+            with self.subTest(role=role, relayed="no body"):
+                sent, body = answer_for(role, proxy.ApiRelayResponse(status=204, content_type="text/html", body=b""))
+                self.assertEqual((None, 204, b""), (sent["refused"], sent["status"], body))
+        # Each other role gets the answer as it came: the shell is the role that the route admits.
+        for content_type in ("text/plain", ""):
+            with self.subTest(role=proxy.CALLER_ROLE_SHELL, content_type=content_type):
+                sent, body = answer_for(
+                    proxy.CALLER_ROLE_SHELL,
+                    proxy.ApiRelayResponse(status=200, content_type=content_type, body=marker.encode()),
+                )
+                self.assertEqual((None, 200, marker.encode()), (sent["refused"], sent["status"], body))
+                self.assertEqual(content_type or None, sent["headers"].get("Content-Type"))
+        # The check reads the answer ahead of the projection and of the reply
+        # redaction, so neither step reads a body of another type for these callers.
+        source = h.text("credential_proxy")
+        handler = source[source.index("def _handle_api_relay"):]
+        handler = handler[: handler.index("\n    def ", 1)]
+        check = handler.index("and not is_json_content_type(upstream.content_type)\n")
+        self.assertLess(check, handler.index("projection(upstream.body)"))
+        # The line that takes the body that is sent, whatever gives it: the A3
+        # row of the handler holds that the redaction gives it.
+        self.assertLess(check, handler.index("reply_body, redacted = "))
+
+    def _api_relay_answer_for(self, role: str, upstream_answer: object) -> tuple[dict, bytes]:
+        """What `_handle_api_relay` sends a caller of `role` for one Monitoring read, with an upstream that stands in.
+
+        The mapping holds the relay's own refusal (`refused`: its status and
+        payload) or the relayed status and headers; the bytes are the body.
+        ROUTE_ROLES admits neither role of REDACTED_OUTPUT_ROLES on the relay:
+        the handler is called as the route would call it once a role is
+        admitted.
+        """
+        import email.message
+        import types
+
+        proxy = h.credential_proxy
+        scope = proxy.scope_exclude
+        target = h.task_confinement.ClusterTarget(project="proj-a", location="us-central1", cluster="cluster-a")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        paths = {name: f"{folder.name}/{name}.json" for name in ("scope", "hold")}
+        with open(paths["scope"], "w", encoding="utf-8") as stream:
+            json.dump({scope.EXCLUDE_KEY: {scope.CLUSTERS_KEY: []}}, stream)
+        with open(paths["hold"], "w", encoding="utf-8") as stream:
+            json.dump({scope.HOLD_ALL_KEY: False, scope.CLUSTERS_KEY: []}, stream)
+
+        class Upstream:
+            def authorization_header(self) -> str:
+                return "Bearer broker-token"
+
+            def fetch(self, *args: object, **kwargs: object) -> object:
+                return upstream_answer
+
+        handler = proxy.CredentialProxyHandler.__new__(proxy.CredentialProxyHandler)
+        handler.principal = proxy.Principal(
+            workload="system:serviceaccount:ns:caller", role=role, pod="p", pod_uid="u",
+            task=types.SimpleNamespace(report_only=False), task_target=target,
+        )
+        handler.command = "GET"
+        handler.path = proxy.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries?pageSize=5"
+        handler.headers = email.message.Message()
+        handler.universe_domain = proxy.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+        handler.api_relay = Upstream()
+        handler.exclusions = scope.Exclusions(
+            path=lambda: paths["scope"], holds=scope.Holds(path=lambda: paths["hold"])
+        )
+        sent: dict = {"refused": None, "status": None, "headers": {}}
+        handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
+        handler.send_response = lambda status: sent.update(status=int(status))
+        handler.send_header = lambda name, value: sent["headers"].update({name: value})
+        handler._end_headers = lambda: None
+        handler.wfile = io.BytesIO()
+        handler._handle_api_relay()
+        return sent, handler.wfile.getvalue()
+
     def test_C1_the_mcp_relay_sends_a_profile_caller_no_reply_that_is_not_utf8_text(self) -> None:
         """The MCP relay answers 502 for a profile caller's reply whose body is not UTF-8 text.
 
