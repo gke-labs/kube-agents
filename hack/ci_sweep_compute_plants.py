@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sweep leftover GKE clusters, Compute load-balancing objects, networks, subnets, addresses and alert policies planted by killed bench runs.
+"""Sweep leftover GKE clusters, Compute instances, load-balancing objects, security policies, routers, network peerings, networks, subnets, addresses and alert policies planted by killed bench runs.
 
 A bench stack that plants project-level Compute resources (such as
 prebuilt subnet exhaustion stacks) creates a VPC network, subnet,
@@ -34,24 +34,44 @@ with unparseable or missing timestamps treated as old) are selected along with t
 child plant subnets and internal addresses, while plant subnets and addresses attached
 to non-plant networks (or orphaned) are gated on their own creation timestamp.
 
-Deletion order is strictly dependency-ordered; each link holds the next:
+Four more kinds are swept so that a stack which plants one can be applied: a
+VM, a Cloud Router (its NAT goes with it), a security policy and a network
+peering. A VM and a router go with their plant network, and a security policy
+with the plant backend service that names it, each by its mark. A VM is
+matched on the description alone, never the label: a bench cluster's node VMs
+carry the label, and they go with their cluster. A peering takes no mark: the
+peerings listed on a selected plant network go before it, and so does the
+half another network of the project holds towards it.
+
+Deletion order: a kind goes before whatever it holds, as each step says.
+Neighbouring steps that hold nothing of each other (1 to 3, 7 to 9, 11 and
+12) run in the order below, which nothing requires:
 1. Clusters (`--async`: a synchronous delete takes minutes; their firewall
    rules and secondary ranges hold the network, so a network whose cluster
    is still deleting fails this run and clears the next).
-2. Consumer forwarding rules (a PSC endpoint holds its service attachment).
-3. Service attachments (hold the producer forwarding rule).
-4. Producer forwarding rules (hold the backend service).
-5. Backend services (hold their health checks).
-6. Health checks.
-7. Addresses (releasing in-use IP reservations on the subnet).
-8. Subnets (removing the subnet from the VPC).
-9. Networks (deleting the empty VPC).
+2. Instances (a VM holds its subnet).
+3. Consumer forwarding rules (a PSC endpoint holds its service attachment).
+4. Service attachments (hold the producer forwarding rule).
+5. Producer forwarding rules (hold the backend service).
+6. Backend services (hold their health checks and their security policy).
+7. Security policies.
+8. Health checks.
+9. Routers (hold the network, and a NAT's reserved addresses).
+10. Addresses (releasing in-use IP reservations on the subnet).
+11. Subnets (removing the subnet from the VPC).
+12. Peerings (a peered network is refused its delete).
+13. Networks (deleting the empty VPC).
 
-A refused list of one of the kinds in steps 1 to 6 is recorded as that
+A refused list of one of the kinds in steps 1 to 9 is recorded as that
 kind's failure and the sweep goes on, so a project whose sweeper role lags
 the code still gets the rest of its sweep before the run fails it. Not
 swept, so named here: a forwarding rule's target proxy and URL map (no
-stack plants one; its backend service then stays), the Service
+stack plants one; its backend service then stays), four kinds the vendor's
+VPC page lists among those that reference a network (a firewall rule, a
+custom static route, a Cloud VPN gateway and a Serverless VPC Access
+connector: no stack plants one on a plant network, and a network one
+references would stay; the cluster module's IAP rule sits on the default
+network), the Service
 LoadBalancer objects a killed cluster leaves (`k8s-fw-*`, no mark), and a
 deleted cluster's node service account and bindings, which the sweeper
 role cannot touch; the sweep prints and returns the account's name.
@@ -95,13 +115,17 @@ ALERT_POLICY_CREATED_TIME_FIELD = "mutateTime"
 # The entry a refused list leaves in a kind's failed list, in place of a name.
 LIST_FAILURE_NAME = "list"
 ALERT_POLICY_LIST_FAILURE_NAME = LIST_FAILURE_NAME
-# The kinds, by their key in the deleted and failed dicts and the report, in
-# delete order. The first five came with the PSC and cluster fixtures.
+# The kinds, by their key in the deleted and failed dicts and the report.
+# KIND_SUMMARY below holds them in delete order.
 KIND_CLUSTERS = "clusters"
+KIND_INSTANCES = "instances"
 KIND_FORWARDING_RULES = "forwarding_rules"
 KIND_SERVICE_ATTACHMENTS = "service_attachments"
 KIND_BACKEND_SERVICES = "backend_services"
 KIND_HEALTH_CHECKS = "health_checks"
+KIND_SECURITY_POLICIES = "security_policies"
+KIND_ROUTERS = "routers"
+KIND_PEERINGS = "peerings"
 KIND_ADDRESSES = "addresses"
 KIND_SUBNETS = "subnets"
 KIND_NETWORKS = "networks"
@@ -114,15 +138,25 @@ COMPUTE_CHAIN_KINDS = (
     (KIND_BACKEND_SERVICES, "backend-services", "backend service"),
     (KIND_HEALTH_CHECKS, "health-checks", "health check"),
 )
+# Three more kinds of that shape, each with its own parent rule in
+# sweep_project: a VM, a security policy a backend service names, and a Cloud
+# Router (its NAT goes with it).
+INSTANCE_KIND = (KIND_INSTANCES, "instances", "instance")
+SECURITY_POLICY_KIND = (KIND_SECURITY_POLICIES, "security-policies", "security policy")
+ROUTER_KIND = (KIND_ROUTERS, "routers", "router")
 # (key, the plural the summary lines print), in delete order.
 KIND_SUMMARY = (
     (KIND_CLUSTERS, "cluster(s)"),
+    (KIND_INSTANCES, "instance(s)"),
     (KIND_FORWARDING_RULES, "forwarding rule(s)"),
     (KIND_SERVICE_ATTACHMENTS, "service attachment(s)"),
     (KIND_BACKEND_SERVICES, "backend service(s)"),
+    (KIND_SECURITY_POLICIES, "security policy(ies)"),
     (KIND_HEALTH_CHECKS, "health check(s)"),
+    (KIND_ROUTERS, "router(s)"),
     (KIND_ADDRESSES, "address(es)"),
     (KIND_SUBNETS, "subnet(s)"),
+    (KIND_PEERINGS, "peering(s)"),
     (KIND_NETWORKS, "network(s)"),
     (KIND_ALERT_POLICIES, "alert polic(y|ies)"),
 )
@@ -151,6 +185,25 @@ SERVICE_ATTACHMENT_TARGET_MARK = "/serviceAttachments/"
 # and the field of a backend service that lists its health checks.
 SERVICE_ATTACHMENT_TARGET_FIELD = "targetService"
 BACKEND_SERVICE_HEALTH_CHECKS_FIELD = "healthChecks"
+# The field of a backend service that names its Cloud Armor security policy, the
+# fields of an instance that hold its zone and list its network interfaces, the
+# field of a network that lists its peerings, of a peering its peer network, and
+# of a network interface its network.
+BACKEND_SERVICE_SECURITY_POLICY_FIELD = "securityPolicy"
+INSTANCE_ZONE_FIELD = "zone"
+INSTANCE_INTERFACES_FIELD = "networkInterfaces"
+NETWORK_PEERINGS_FIELD = "peerings"
+PEERING_NETWORK_FIELD = "network"
+INSTANCE_INTERFACE_NETWORK_FIELD = "network"
+# The name and the description every Compute object carries, and the region
+# of a regional one.
+COMPUTE_NAME_FIELD = "name"
+COMPUTE_REGION_FIELD = "region"
+COMPUTE_DESCRIPTION_FIELD = "description"
+# The path a peering's peer ends with when the peer is a network of this
+# project, once a slash stands before a partial URL; a network of the same
+# name in another project does not match.
+PROJECT_NETWORK_PATH_TEMPLATE = "/projects/{project}/global/networks/{name}"
 # datetime.fromisoformat before Python 3.11 accepts at most six fractional
 # digits; a Monitoring creationRecord.mutateTime carries up to nine.
 FRACTIONAL_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
@@ -373,27 +426,39 @@ def select_chain(
     return selected
 
 
+def _run_delete(
+    cmd: list[str], kind: str, name: str, what: str, project: str,
+    dry_run: bool, runner, deleted: dict, failed: dict,
+):
+    """Run one delete command, or only name it in a dry run, and record the outcome under kind."""
+    if dry_run:
+        print(f"  would delete {what} in {project}")
+        deleted[kind].append(name)
+        return
+    del_proc = runner(cmd, capture_output=True, text=True, check=False)
+    if del_proc.returncode == 0:
+        print(f"  deleted {what} in {project}")
+        deleted[kind].append(name)
+    else:
+        err = (del_proc.stderr or "").strip()
+        print(f"  could not delete {what} in {project}: {err}", file=sys.stderr)
+        failed[kind].append((name, err))
+
+
 def _delete_compute(
     kind: str, noun: str, label: str, item: dict, project: str,
     dry_run: bool, runner, deleted: dict, failed: dict,
 ):
-    """Delete one regional or global Compute object and record the outcome."""
-    name = item.get("name", "")
-    if dry_run:
-        print(f"  would delete {label} {name} in {project}")
-        deleted[kind].append(name)
-        return
-    region_name = resource_name(item.get("region"))
-    scope = f"--region={region_name}" if region_name else "--global"
-    cmd = ["gcloud", "compute", noun, "delete", name, f"--project={project}", scope, "--quiet"]
-    del_proc = runner(cmd, capture_output=True, text=True, check=False)
-    if del_proc.returncode == 0:
-        print(f"  deleted {label} {name} in {project}")
-        deleted[kind].append(name)
+    """Delete one zonal, regional or global Compute object and record the outcome."""
+    name = item.get(COMPUTE_NAME_FIELD, "")
+    region_name = resource_name(item.get(COMPUTE_REGION_FIELD))
+    zone_name = resource_name(item.get(INSTANCE_ZONE_FIELD))
+    if zone_name:
+        scope = f"--zone={zone_name}"
     else:
-        err = (del_proc.stderr or "").strip()
-        print(f"  could not delete {label} {name} in {project}: {err}", file=sys.stderr)
-        failed[kind].append((name, err))
+        scope = f"--region={region_name}" if region_name else "--global"
+    cmd = ["gcloud", "compute", noun, "delete", name, f"--project={project}", scope, "--quiet"]
+    _run_delete(cmd, kind, name, f"{label} {name}", project, dry_run, runner, deleted, failed)
 
 
 def _delete_cluster(cluster: dict, project: str, dry_run: bool, runner, deleted: dict, failed: dict):
@@ -449,7 +514,15 @@ def sweep_project(
     plant parent is gated on its own creationTimestamp. A refused list of one
     of these kinds is recorded as its failure and the sweep goes on.
 
-    Deletes addresses next, then subnets, then networks, then the alert
+    Instances and routers follow the same rule under their network, and a
+    security policy under the plant backend service that names it; a refused
+    list of one of them is recorded the same way. The module docstring gives
+    the place of each in the order. An instance is a plant by its description
+    alone.
+
+    Deletes addresses next, then subnets, then the peerings of the selected
+    networks (their own, and the half another network of the project holds
+    towards one), then networks, then the alert
     policies labelled managed-by=kube-agents-bench and older than
     max_age_hours (gated on their own creation time; they depend on nothing).
     The policies are listed after the Compute deletes, so a project whose
@@ -593,15 +666,74 @@ def sweep_project(
         {backend.get("name") for backend in plant_backends if backend.get("name")},
         max_age_hours, now)
 
+    # A VM and a router sit on a network; a security policy's parent is the
+    # plant backend service that names it.
+    def instance_network(item):
+        interfaces = item.get(INSTANCE_INTERFACES_FIELD) or []
+        first = interfaces[0] if interfaces and isinstance(interfaces[0], dict) else {}
+        return resource_name(first.get(INSTANCE_INTERFACE_NETWORK_FIELD))
+
+    # An instance is a plant by its description alone: a bench cluster's node
+    # VMs carry the managed-by label too, and those go with their cluster.
+    plant_instances = [
+        item for item in chain_list(INSTANCE_KIND[0], INSTANCE_KIND[1])
+        if matches_plant_description(item.get(COMPUTE_DESCRIPTION_FIELD))
+    ]
+    instances_to_delete = select_chain(
+        plant_instances, INSTANCE_KIND[2], instance_network,
+        selected_network_names, plant_network_names, max_age_hours, now)
+    routers_to_delete = select_chain(
+        chain_list(ROUTER_KIND[0], ROUTER_KIND[1]), ROUTER_KIND[2], network_of,
+        selected_network_names, plant_network_names, max_age_hours, now)
+    backend_of_policy = {
+        resource_name(backend.get(BACKEND_SERVICE_SECURITY_POLICY_FIELD)): backend.get(COMPUTE_NAME_FIELD)
+        for backend in plant_backends
+        if isinstance(backend.get(BACKEND_SERVICE_SECURITY_POLICY_FIELD), str)
+    }
+    policies_selected = select_chain(
+        chain_list(SECURITY_POLICY_KIND[0], SECURITY_POLICY_KIND[1]), SECURITY_POLICY_KIND[2],
+        lambda item: backend_of_policy.get(item.get(COMPUTE_NAME_FIELD)),
+        {backend.get(COMPUTE_NAME_FIELD) for backend in backends_to_delete if backend.get(COMPUTE_NAME_FIELD)},
+        {backend.get(COMPUTE_NAME_FIELD) for backend in plant_backends if backend.get(COMPUTE_NAME_FIELD)},
+        max_age_hours, now)
+    # A peering goes before the network that holds it: every peering a selected
+    # network lists. The half a network that stays (a standing one such as
+    # default, or a plant network still young) holds towards a selected network
+    # of this project would be left inactive, so it goes too. The peer is a
+    # full URL or a partial one (projects/<id>/global/networks/<name>, no
+    # leading slash); a peer that names this project by its number is not
+    # matched, and that half stays, inactive. An entry of any other shape is
+    # skipped.
+    selected_network_paths = tuple(
+        PROJECT_NETWORK_PATH_TEMPLATE.format(project=project, name=name) for name in selected_network_names
+    )
+    peerings_to_delete = []
+    for net in raw_networks:
+        net_name = net.get(COMPUTE_NAME_FIELD)
+        peerings = net.get(NETWORK_PEERINGS_FIELD)
+        if not net_name or not isinstance(net_name, str) or not isinstance(peerings, list):
+            continue
+        for peering in peerings:
+            peering_name = peering.get(COMPUTE_NAME_FIELD) if isinstance(peering, dict) else None
+            if not peering_name or not isinstance(peering_name, str):
+                continue
+            peer = peering.get(PEERING_NETWORK_FIELD)
+            towards_selected = isinstance(peer, str) and f"/{peer}".endswith(selected_network_paths)
+            if net_name in selected_network_names or towards_selected:
+                peerings_to_delete.append((net_name, peering_name))
+
     try:
         for cluster in clusters_to_delete:
             _delete_cluster(cluster, project, dry_run, runner, deleted, failed)
         chain = (
+            (INSTANCE_KIND, instances_to_delete),
             (RULE_KIND, consumer_rules),
             (ATTACHMENT_KIND, attachments_to_delete),
             (RULE_KIND, producer_rules),
             (BACKEND_KIND, backends_to_delete),
+            (SECURITY_POLICY_KIND, policies_selected),
             (CHECK_KIND, checks_to_delete),
+            (ROUTER_KIND, routers_to_delete),
         )
         for (kind, noun, label), items in chain:
             for item in items:
@@ -655,6 +787,14 @@ def sweep_project(
                 err = (del_proc.stderr or "").strip()
                 print(f"  could not delete subnet {name} in {project}: {err}", file=sys.stderr)
                 failed["subnets"].append((name, err))
+
+        # Peerings of the networks about to go: a peered network is refused its delete.
+        for net_name, name in peerings_to_delete:
+            cmd = ["gcloud", "compute", "networks", "peerings", "delete", name,
+                   f"--network={net_name}", f"--project={project}", "--quiet"]
+            _run_delete(
+                cmd, KIND_PEERINGS, name, f"peering {name} on network {net_name}",
+                project, dry_run, runner, deleted, failed)
 
         # Step 3: Delete networks
         for net in networks_to_delete:

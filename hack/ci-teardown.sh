@@ -34,9 +34,9 @@
 # script's to close: that takes a write credential, and a presubmit runs the
 # pull request's own code, so the sweep runs from a periodic that executes only
 # main (hack/ci_sweep_agent_pulls.py, #1755). Project-level plants of killed
-# bench runs (clusters, load-balancing objects, networks, subnets, addresses,
-# alert policies) are swept out-of-band by hack/ci_sweep_compute_plants.py
-# (#2552, #3797).
+# bench runs (clusters, instances, load-balancing objects, security policies,
+# routers, network peerings, networks, subnets, addresses, alert policies) are swept
+# out-of-band by hack/ci_sweep_compute_plants.py (#2552, #3797).
 # ==============================================================================
 
 set -uo pipefail

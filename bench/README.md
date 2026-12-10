@@ -274,14 +274,18 @@ validator check lands with the first stack that needs it:
    on an autoscaled Deployment.
 8. Every object a fixture plants carries `managed-by=kube-agents-bench` where the kind takes
    labels: every Kubernetes object, a GKE cluster's or node pool's GCE resource labels (`--labels`
-   at create, not only `--node-labels`), a GCE address or forwarding rule, an alert policy. A GCP kind without
-   labels (a network, a subnetwork, a backend service, a health check, a service attachment)
-   carries the description prefix `kube-agents-bench plant`. The sweeps key on these marks and
+   at create, not only `--node-labels`), a GCE address, forwarding rule, instance or security
+   policy, an alert policy. A GCP kind without
+   labels (a network, a subnetwork, a backend service, a health check, a service attachment, a
+   router) carries the description prefix `kube-agents-bench plant`. A GCE address and a GCE
+   instance carry the prefix as well as the label: the Compute sweep matches those two on the
+   description alone (a bench cluster's node VMs carry the label). A network peering takes
+   neither mark and goes with its plant network. The sweeps key on these marks and
    on nothing else: `hack/ci-teardown.sh` runs `hack/ci_sweep_bench_plants.sh` at every lease
    start and end against the host cluster's webhook configurations, node readiness rules,
-   compute classes, custom resource definitions and node pools, and `hack/ci_sweep_compute_plants.py` takes clusters, forwarding
-   rules, service attachments, backend services, health checks, addresses, subnets, networks and
-   alert policies every hour.
+   compute classes, custom resource definitions and node pools, and `hack/ci_sweep_compute_plants.py` takes clusters, instances,
+   forwarding rules, service attachments, backend services, security policies, health checks,
+   routers, addresses, subnets, network peerings, networks and alert policies every hour.
    `created-by-stack=<stack>` stays the stack's own key for adopting its leftover by name;
    the sweeps never read it. A plant without its mark survives a killed run until someone
    deletes it by hand.

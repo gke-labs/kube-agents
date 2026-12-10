@@ -5574,6 +5574,78 @@ class PlatformGsaRolesMatchTerraformTest(unittest.TestCase):
         self.assertEqual(declared, checker.PLATFORM_GSA_ROLES)
 
 
+class ComputeSweepRoleCoversTheSweepTest(unittest.TestCase):
+    """The role must let the sweep list and delete every kind it sweeps."""
+
+    # The permissions each list the sweep issues is checked under, by the words
+    # of the gcloud command between `gcloud` and `list`. `gcloud compute <kind>
+    # list` aggregates both scopes of a kind that has a regional or global
+    # twin, and the delete of an object is checked under its own scope.
+    _LIST_PERMISSION_STEMS = {
+        ("container", "clusters"): ("container.clusters",),
+        ("compute", "networks"): ("compute.networks",),
+        ("compute", "networks", "subnets"): ("compute.subnetworks",),
+        ("compute", "addresses"): ("compute.addresses", "compute.globalAddresses"),
+        ("compute", "forwarding-rules"): ("compute.forwardingRules", "compute.globalForwardingRules"),
+        ("compute", "service-attachments"): ("compute.serviceAttachments",),
+        ("compute", "backend-services"): ("compute.backendServices", "compute.regionBackendServices"),
+        ("compute", "health-checks"): ("compute.healthChecks", "compute.regionHealthChecks"),
+        ("compute", "instances"): ("compute.instances",),
+        ("compute", "routers"): ("compute.routers",),
+        ("compute", "security-policies"): ("compute.securityPolicies", "compute.regionSecurityPolicies"),
+        ("monitoring", "policies"): ("monitoring.alertPolicies",),
+    }
+    # The deletes that are checked under a verb of their own beside `delete`:
+    # an internal address, and a forwarding rule that is a PSC endpoint.
+    _OWN_DELETE_VERBS = {
+        ("compute", "addresses"): ("deleteInternal",),
+        ("compute", "forwarding-rules"): ("pscDelete",),
+    }
+
+    def _lists_the_sweep_issues(self):
+        """The words of every list command a sweep of an empty project runs."""
+        spec = importlib.util.spec_from_file_location(
+            "ci_sweep_compute_plants", checker._ROOT / "hack" / "ci_sweep_compute_plants.py")
+        sweep = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sweep)
+        commands_run = []
+
+        def runner(cmd, capture_output=True, text=True, check=False):
+            commands_run.append(cmd)
+            return mock.Mock(returncode=0, stdout="[]", stderr="")
+
+        with mock.patch("sys.stdout", io.StringIO()):
+            sweep.sweep_project("p", runner=runner, now=datetime(2026, 11, 10, tzinfo=timezone.utc))
+        self.assertTrue(all("list" in cmd for cmd in commands_run), commands_run)
+        return {tuple(cmd[1:cmd.index("list")]) for cmd in commands_run}
+
+    def test_the_role_lists_and_deletes_every_kind_the_sweep_lists(self):
+        # A kind the sweep lists is listed on every project from the first run,
+        # so it fails here until it has a row and the role its permissions. A
+        # kind deleted off another kind's list (a peering, off the networks)
+        # issues no list: its permission is held by name in the test below.
+        issued = self._lists_the_sweep_issues()
+        self.assertEqual(issued, set(self._LIST_PERMISSION_STEMS))
+        held = checker.COMPUTE_SWEEP_PERMISSIONS
+        for words in sorted(issued):
+            for stem in self._LIST_PERMISSION_STEMS[words]:
+                for verb in ("list", "delete", *self._OWN_DELETE_VERBS.get(words, ())):
+                    with self.subTest(command=" ".join(words), permission=f"{stem}.{verb}"):
+                        self.assertIn(f"{stem}.{verb}", held)
+
+    def test_the_role_removes_a_peering_and_reads_the_zonal_delete_operation(self):
+        self.assertIn("compute.networks.removePeering", checker.COMPUTE_SWEEP_PERMISSIONS)
+        self.assertIn("compute.zoneOperations.get", checker.COMPUTE_SWEEP_PERMISSIONS)
+
+    def test_the_role_holds_only_list_delete_and_operation_reads(self):
+        # An allowlist, so a later create, update, patch, set or add fails here.
+        verbs = {permission.rsplit(".", 1)[1] for permission in checker.COMPUTE_SWEEP_PERMISSIONS}
+        self.assertEqual(verbs, {"list", "delete", "deleteInternal", "pscDelete", "removePeering", "get"})
+        reads = {p for p in checker.COMPUTE_SWEEP_PERMISSIONS if p.endswith(".get")}
+        self.assertEqual(
+            reads, {"compute.globalOperations.get", "compute.regionOperations.get", "compute.zoneOperations.get"})
+
+
 class ProwRunnerRolesMatchGrantersTest(unittest.TestCase):
     """PROW_RUNNER_ROLES and RUNNERS must equal what the two granting sites grant.
 
