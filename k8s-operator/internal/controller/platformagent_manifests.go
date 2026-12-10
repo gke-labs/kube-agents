@@ -4468,6 +4468,9 @@ func buildCredentialProxyPolicyConfigMap(agent *agentv1alpha1.PlatformAgent) *co
 	if forges := vcsForgesJSON(agent); forges != "" {
 		data[vcsForgesKey] = forges
 	}
+	if billing := billingExportJSON(agent); billing != "" {
+		data[billingExportKey] = billing
+	}
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -5129,6 +5132,9 @@ func buildCredentialProxyEnvForPlugins(agent *agentv1alpha1.PlatformAgent, agent
 	// the name: a CR env entry must not point the broker at a configuration
 	// the operator did not render.
 	envVars = append(envVars, buildVCSForgesEnv(agent)...)
+	// Reserved for the same reason: a CR env entry must not point the broker
+	// at a billing setting the operator did not render.
+	envVars = append(envVars, buildBillingExportEnv(agent)...)
 	// What the broker's own Pod changes about its configuration. The agent-API
 	// front door is gone — it stayed in the agent Pod, so none of its three
 	// variables are set here — Envoy listens on the Pod IP rather than loopback,
@@ -5532,6 +5538,9 @@ func mergeCredentialProxyEnv(managed, custom []corev1.EnvVar) []corev1.EnvVar {
 		// the operator sets nothing, point it at a file that is not there and
 		// keep it from starting.
 		vcsForgesEnv,
+		// The same for the billing setting: set by the operator alone, so a CR
+		// entry cannot turn billing queries on against tables of its choosing.
+		billingExportEnv,
 		// The listen address is reserved for the placements as well as for the
 		// authentication: it is appended after this merge in every container
 		// the sidecar split into, and an operator who set it to 127.0.0.1

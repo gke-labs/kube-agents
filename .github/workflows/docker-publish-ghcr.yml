@@ -387,6 +387,19 @@ jobs:
           tags: |
             ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-project-planner:${{ github.sha }}
 
+      # The helpers-cluster profile's persona (#5622): the same, with the
+      # cluster target as its parameters.
+      - name: Build and Push Helpers Cluster Persona
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build-persona-helpers-cluster
+        with:
+          context: agents/helpers-cluster/persona
+          file: a2a/Dockerfile.persona-helpers-cluster
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.CANDIDATE_REGISTRY_PREFIX }}/persona-helpers-cluster:${{ github.sha }}
+
       - name: Build and Push A2A Auth Callout
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build-a2a-authcallout
@@ -483,6 +496,7 @@ jobs:
           PERSONA_TSE_DIGEST: ${{ steps.build-persona-tse.outputs.digest }}
           PERSONA_FLEET_AUDIT_DIGEST: ${{ steps.build-persona-fleet-audit.outputs.digest }}
           PERSONA_HELPERS_DIGEST: ${{ steps.build-persona-helpers.outputs.digest }}
+          PERSONA_HELPERS_CLUSTER_DIGEST: ${{ steps.build-persona-helpers-cluster.outputs.digest }}
           PERSONA_PROJECT_PLANNER_DIGEST: ${{ steps.build-persona-project-planner.outputs.digest }}
           A2A_AUTHCALLOUT_DIGEST: ${{ steps.build-a2a-authcallout.outputs.digest }}
           A2A_TOOLS_DIGEST: ${{ steps.build-a2a-tools.outputs.digest }}
@@ -506,6 +520,7 @@ jobs:
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-tse@$PERSONA_TSE_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-fleet-audit@$PERSONA_FLEET_AUDIT_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers@$PERSONA_HELPERS_DIGEST"
+          cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-helpers-cluster@$PERSONA_HELPERS_CLUSTER_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/persona-project-planner@$PERSONA_PROJECT_PLANNER_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-authcallout@$A2A_AUTHCALLOUT_DIGEST"
           cosign sign --yes "$CANDIDATE_REGISTRY_PREFIX/a2a-tools@$A2A_TOOLS_DIGEST"

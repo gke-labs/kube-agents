@@ -118,7 +118,15 @@ type Authority struct {
 	// it was handed carried, and Attribution leaves it out, so no later task
 	// inherits it. Nil, rendered as no key at all, names none.
 	RunClaims *AuthorityRunClaims `json:"runClaims,omitempty"`
-	Grants    json.RawMessage     `json:"grants"`
+	// ChildScript is the child script a script child's submission claims
+	// (#8282), which the dispatcher reads back
+	// (capability.ChildScriptFromAuthority) and the verifier holds equal to
+	// the grant's. Only startTaskWith sets it, from the task's route, the one
+	// value mintTaskCapability mints into the grant; it overwrites whatever
+	// the block it was handed carried, and Attribution leaves it out, so no
+	// later task, a script child's own child among them, inherits it.
+	ChildScript string          `json:"childScript,omitempty"`
+	Grants      json.RawMessage `json:"grants"`
 }
 
 // AuthorityRunClaims is the authority block's runClaims object: the claims

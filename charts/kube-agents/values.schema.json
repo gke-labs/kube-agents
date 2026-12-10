@@ -2419,6 +2419,103 @@
                   "type": "boolean"
                 }
               }
+            },
+            "billingExport": {
+              "type": "object",
+              "additionalProperties": false,
+              "anyOf": [
+                {
+                  "maxProperties": 0
+                },
+                {
+                  "required": [
+                    "jobProject",
+                    "location",
+                    "standardTable",
+                    "maxBytesBilledPerQuery",
+                    "maxBytesBilledPerDay"
+                  ]
+                }
+              ],
+              "properties": {
+                "jobProject": {
+                  "type": "string",
+                  "maxLength": 94,
+                  "pattern": "^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]$"
+                },
+                "location": {
+                  "type": "string",
+                  "maxLength": 32,
+                  "pattern": "^[A-Za-z][A-Za-z0-9-]{1,31}$"
+                },
+                "standardTable": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["table"],
+                  "properties": {
+                    "table": {
+                      "type": "string",
+                      "maxLength": 352,
+                      "pattern": "^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\\.[A-Za-z0-9_]{1,128}\\.[A-Za-z0-9_]{1,128}$"
+                    },
+                    "viewSources": {
+                      "type": "array",
+                      "maxItems": 16,
+                      "uniqueItems": true,
+                      "items": {
+                        "type": "string",
+                        "maxLength": 352,
+                        "pattern": "^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\\.[A-Za-z0-9_]{1,128}\\.[A-Za-z0-9_]{1,128}$"
+                      }
+                    },
+                    "partitionColumn": {
+                      "type": "string",
+                      "maxLength": 128,
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+                    }
+                  }
+                },
+                "detailedTable": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["table"],
+                  "properties": {
+                    "table": {
+                      "type": "string",
+                      "maxLength": 352,
+                      "pattern": "^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\\.[A-Za-z0-9_]{1,128}\\.[A-Za-z0-9_]{1,128}$"
+                    },
+                    "viewSources": {
+                      "type": "array",
+                      "maxItems": 16,
+                      "uniqueItems": true,
+                      "items": {
+                        "type": "string",
+                        "maxLength": 352,
+                        "pattern": "^([a-z0-9][a-z0-9.-]{0,61}[a-z0-9]:)?[a-z][a-z0-9-]{4,28}[a-z0-9]\\.[A-Za-z0-9_]{1,128}\\.[A-Za-z0-9_]{1,128}$"
+                      }
+                    },
+                    "partitionColumn": {
+                      "type": "string",
+                      "maxLength": 128,
+                      "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+                    }
+                  }
+                },
+                "maxBytesBilledPerQuery": {
+                  "type": "string",
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]{0,17}(Ki|Mi|Gi|Ti)?$"
+                },
+                "maxBytesBilledPerDay": {
+                  "type": "string",
+                  "maxLength": 20,
+                  "pattern": "^[1-9][0-9]{0,17}(Ki|Mi|Gi|Ti)?$"
+                },
+                "acknowledgeWholeAccount": {
+                  "type": "boolean"
+                }
+              }
             }
           }
         }
@@ -3279,6 +3376,33 @@
                   }
                 }
               }
+            }
+          }
+        },
+        "helpersCluster": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "description": {
+              "type": "string"
+            },
+            "persona": {
+              "$ref": "#/properties/profiles/properties/helpers/properties/persona"
+            },
+            "harness": {
+              "$ref": "#/properties/profiles/properties/helpers/properties/harness"
+            },
+            "lifecycle": {
+              "$ref": "#/properties/profiles/properties/helpers/properties/lifecycle"
+            },
+            "concurrency": {
+              "type": "integer"
+            },
+            "resources": {
+              "$ref": "#/properties/profiles/properties/helpers/properties/resources"
             }
           }
         },
