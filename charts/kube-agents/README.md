@@ -1883,7 +1883,7 @@ set of non-target inputs helper schedules pass (`dry_run`, `namespace`,
 optional. `profiles.helpers.{description,persona.image,harness,allowedTiers,lifecycle,concurrency,resources}`
 control its spec. Its one tier is `unattended`, the tier a helper schedule runs
 at. It always sets `scriptsOnly`, which isn't a value: the gateway refuses a
-prompt task on it (a chat turn, a delegation, a schedule's prompt run).
+prompt task on it (a chat turn, a model child, a schedule's prompt run).
 Enabling it needs this chart's `AgentProfile` CRD. `helm upgrade` doesn't apply
 `crds/`, so on an install whose CRD predates `scriptsOnly`, `helm upgrade` and
 `helm install` fail at render until you apply them (`upgrade.sh` does).
@@ -1960,42 +1960,48 @@ twice, so a scale-down of the node the agent just left does not abort the
 uninstall; the retries run inside the same `activeDeadlineSeconds`, and a retry
 that cannot finish by then still fails the hook.
 
-The hook runs `kubectl` from `alpine/k8s`, because the operator image is
-distroless and carries no client — and because the hook needs a shell: it is
-best-effort on purpose, exiting 0 (`|| true`) even when the wait times out,
-since a failed `pre-delete` hook aborts the entire uninstall — worse than the
-stranded CR it prevents. It follows `global.thirdPartyImageRegistry` like the
-other third-party images, so a mirrored install needs nothing extra; set
-`platformAgent.cleanupHook.image.repository` and `.tag` to point somewhere else
-entirely — any image with `kubectl` and `/bin/sh` works.
+The hook runs `kubectl` from this release's own `a2a-worker` image, which has
+`kubectl` and a shell. The operator image is distroless and carries no client,
+and the hook needs a shell: it is best-effort on purpose, exiting 0 (`|| true`)
+even when the wait times out, since a failed `pre-delete` hook aborts the entire
+uninstall — worse than the stranded CR it prevents. The image is the
+`a2a-worker` the operator resolves for session pods. In the common case that is
+the operator image's reference with the trailing name swapped for `a2a-worker`:
+under `global.imageRegistry`, or beside `operator.image.repository`, at
+`operator.image.tag`, else the chart's `appVersion`. A mirrored install already
+holds it, and the hook's `kubectl` moves with the release. Like the other
+first-party images it is built for `linux/amd64` only, where the earlier image
+also had an `arm64` build; the hook pod needs an `amd64` node.
+
+`A2A_WORKER_IMAGE`, `OPERATOR_IMAGE` and `PLATFORM_AGENT_IMAGE` in
+`operator.extraEnv` change the hook's image as they change the operator's
+answer; [the helper's notes](docs/helpers.md#kube-agentscleanuphookimage) give
+the order. An entry that takes `A2A_WORKER_IMAGE`, `OPERATOR_IMAGE` or
+`PLATFORM_AGENT_IMAGE` from `valueFrom` has no value the chart can read: set
+`platformAgent.cleanupHook.image` on such an install.
+
+Set `platformAgent.cleanupHook.image.repository` and `.tag`, both, to run the
+hook on another image; any image with `kubectl` and `/bin/sh` works. That image
+is third-party: it follows `global.thirdPartyImageRegistry`, and a mirrored
+install has to copy it to `<prefix>/<trailing name>:<tag>` itself. A values file
+that still names `docker.io/alpine/k8s` and its tag, the default of earlier
+releases, keeps that image, and so does a `helm upgrade --reuse-values` from one
+of them: drop both keys to take the release image. One key without the other
+fails the render, because a tag alone was a tag of the earlier default image.
 
 > **Breaking:** `platformAgent.cleanupHook.image` was a single string
-> (`alpine/k8s:<tag>`) and is now a `{repository, tag}` map, because the
+> (`<repository>:<tag>`) and is now a `{repository, tag}` map, because the
 > registry rewrite needs the two halves separately. A values file that still
-> sets the string form fails the render rather than installing something wrong:
->
-> ```
-> coalesce.go:286: warning: cannot overwrite table with non table for
->   kube-agents.platformAgent.cleanupHook.image
-> Error: template: kube-agents/templates/platform-agent-cr-cleanup.yaml:94:85:
->   can't evaluate field repository in type interface {}
-> ```
->
-> Split it:
+> sets the string form fails the schema check rather than installing something
+> wrong. Split it, or drop the key to take the chart default:
 >
 > ```yaml
 > platformAgent:
 >   cleanupHook:
 >     image:
->       repository: docker.io/alpine/k8s # was: image: alpine/k8s:<tag>
->       tag: "<tag>" # or drop both lines to take the chart default
+>       repository: <repository> # was: image: <repository>:<tag>
+>       tag: "<tag>"
 > ```
->
-> The default reference also gained its registry — the implied `alpine/k8s` is
-> now spelled `docker.io/alpine/k8s`. That resolves to the same image on a
-> default install; it is written out because a prefix cannot be prepended to a
-> reference whose registry is implied. The default tag itself is in
-> `values.yaml`, mirrored from `images.json`.
 
 With `platformAgent.cleanupHook.enabled=false`, the ordering is yours to keep:
 

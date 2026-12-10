@@ -198,12 +198,14 @@ func TestAScriptParentsDelegationMeetsTheChecksAPromptParentsDoes(t *testing.T) 
 			width:      2,
 			artifacts:  one(scriptChildTask("p1", "us-east1", "a"), scriptChildTask("p1", "us-east1", "b"), scriptChildTask("p1", "us-east1", "c")),
 			wantNotice: "at most 2"},
-		{name: "a tier asked for on the request is dropped and the child runs at read",
+		// The request is decoded strictly, so a key its shape doesn't name,
+		// such as a tier, makes it malformed: nothing it adds is read.
+		{name: "a tier asked for on the request is malformed and mints nothing",
 			artifacts: func(t *testing.T) []lib.Artifact {
 				return []lib.Artifact{rawDelegateArtifact(t, map[string]any{"addressee": "cluster", "text": "fix it", "tier": "oncall",
 					"parameters": targetParams("p1", "us-east1", "prod")})}
 			},
-			wantChildren: 1},
+			wantNotice: whyRequestMalformed},
 		{name: "a second round while the first child runs is refused",
 			artifacts: func(t *testing.T) []lib.Artifact {
 				return []lib.Artifact{

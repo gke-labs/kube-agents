@@ -57,10 +57,10 @@ jobs:
         with:
           python-version-file: ".agent-python-version"
 
-      # PyYAML; cryptography from the hashed lock
-      # tests/conformance/requirements.txt, because the harness imports the task
-      # credential verifier, which needs it, so each module of the suite needs
-      # it; and helm for the one test that renders the chart (C5's operator
+      # PyYAML and cryptography from the hashed lock
+      # tests/conformance/requirements.txt (the harness imports the task
+      # credential verifier, which needs cryptography, so each module needs
+      # it); and helm for the one test that renders the chart (C5's operator
       # grant reads `helm template`, because a text read of the template drops
       # the lines that render the Role once per namespace). The suite reads
       # rendered manifests and chart templates as object sets rather than
@@ -72,7 +72,6 @@ jobs:
           version: v4.2.3
       - name: Install dependencies
         run: |
-          python -m pip install --disable-pip-version-check pyyaml
           python -m pip install --disable-pip-version-check --require-hashes --only-binary :all: \
             -r tests/conformance/requirements.txt
 

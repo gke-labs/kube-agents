@@ -23,6 +23,15 @@ capacity-obtainability skill's future-window probe, which no viewer role carries
 predefined role that carries it pairs with reservation writes. Off by default; the composition's
 `enable_calendar_mode_advice` and the installer's `ENABLE_CALENDAR_MODE_ADVICE` set it.
 
+`billing_export` adds the two custom roles the billing export queries need, also beside
+`project_roles`: `kubeAgentsBillingExportRead` (four BigQuery read permissions), created in each
+project that holds a named table and bound on that table's dataset, and
+`kubeAgentsBillingExportJobs` (`bigquery.jobs.create`), created and bound in `job_project`, where the
+BigQuery API is also enabled. `manage_iam_in_projects` limits the apply to the projects it
+administers; the `billing_export_grants_to_make` output lists what the owners of the other projects
+must create and bind. Null by default; the composition's `billing_export` input sets it. See
+[Billing export queries](../../../docs/site/src/content/docs/deploy/billing-queries.md).
+
 There is no admin preset to mirror: the `gke-admin` bundle was removed (see
 [Security & IAM](../../../docs/site/src/content/docs/reference/security-and-iam.md)),
 and this module has never had one. Passing admin roles through `project_roles` is
@@ -120,7 +129,8 @@ declaration plans (the intersected allowlist per project, the scoping project an
 included, nothing in the management project) and which declarations the preconditions refuse,
 the whole-set cap's counting among them; that `calendar_mode_advice_enabled` off plans no role and on
 plans the one-permission role and its binding with `project_roles` untouched
-(`tftests/calendar_mode_advice.tftest.hcl`); which accounts the scoped service account pool derives
+(`tftests/calendar_mode_advice.tftest.hcl`); the roles, bindings and outputs a `billing_export`
+input plans, with and without `manage_iam_in_projects` (`tftests/billing_export.tftest.hcl`); which accounts the scoped service account pool derives
 from a declaration, keyed on the project, a container's listed members among them and bound
 nowhere else, the `scoped_pool_max_accounts` refusal and the refusal of an armed pool beside a
 container `scope_container_members` has no entry for

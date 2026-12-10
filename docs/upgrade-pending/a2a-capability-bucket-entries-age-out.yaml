@@ -1,0 +1,2 @@
+change: "new A2A capability buckets age their entries out"
+meets: "Every A2A install: the provisioning Job runs once after the upgrade. A new install's `cap` bucket is created with a max age of 7 days, or longer when a bound AgentProfile's queue timeout needs it. An existing bucket keeps its config, with no age, and is unchanged by this release. The new `A2ACapBucketHealthy` condition reports the bucket's fill and turns `False` at 80%. Each run of the Job also checks the bucket's fixed limits and fails if one is gone. Rolling back the operator leaves the bucket as it is."
