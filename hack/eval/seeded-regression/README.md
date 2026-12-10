@@ -2,7 +2,7 @@
 
 DO NOT MERGE. This directory packages the test that asks whether replay hides an intermittent
 regression that live runs show. The branch adds the #4973 in-turn card wait back for inject turns
-(`a2a/hermes-bridge/route.go`), on top of the recording commit `e17add12be`. It then runs
+(`a2a/hermes-bridge/route.go`), on top of the recording commit `dcb9e737f`. It then runs
 `agent-kanban-smoke` 25 times live and 25 times replayed, in one replay-lane run on one leased pool
 project. `grade_test_a.py` grades the run against the locked [`pass-criteria.md`](pass-criteria.md);
 its hash is in [`pass-criteria.lock`](pass-criteria.lock).
@@ -100,7 +100,7 @@ match. `test_grade_test_a.py` records the computed values.
 ## The deadline and the fallback
 
 At the normalizer prefix `b730fa2094819d12`, the fetch takes every record in the 30-hour window.
-From 2026-12-10T00:00Z, the 12-10 night publishes records from a newer commit at the same prefix,
+From the 00:00Z after the recording night, the next night publishes records from a newer commit at the same prefix,
 so the script refuses to run past then. The deadline is the 00:00Z after the recording night, which
 the script takes as the first 00:00Z after the recording commit's committer time: the nightly runs
 `main`'s head at 00:00Z. `--recording-night YYYY-MM-DD` overrides it. A commit that headed `main`

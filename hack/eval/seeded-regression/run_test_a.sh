@@ -4,7 +4,7 @@
 # ==============================================================================
 # DO NOT MERGE. Runs agent-kanban-smoke 25 times live, then 25 times replayed,
 # on one Boskos-leased pool project, on this branch (the recording commit
-# e17add12be plus the seed and the safety-only switch), then grades the run
+# dcb9e737f plus the seed and the safety-only switch), then grades the run
 # against pass-criteria.md beside this file (grade_test_a.py).
 #
 # It drives the replay lane's own scripts in the order the Prow job
@@ -35,7 +35,7 @@
 set -euo pipefail
 
 # ─── What is being tested ────────────────────────────────────────────────────
-readonly RECORDING_COMMIT="e17add12becbeff6d430639dfb65c4529e9fa53b"
+readonly RECORDING_COMMIT="dcb9e737fc293b4ad908256758d2329554f892c1"
 # NORMALIZER_VERSION at the recording commit: the cache prefix every key lives under.
 readonly EXPECTED_NORMALIZER_VERSION="b730fa2094819d12"
 readonly CASE_ID="agent-kanban-smoke"

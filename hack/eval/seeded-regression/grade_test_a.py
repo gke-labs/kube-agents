@@ -36,7 +36,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 CASE_ID = "agent-kanban-smoke"
 SYMPTOM_CHECK = "the-specialists-answer-names-the-planted-fleet"
-RECORDING_COMMIT = "e17add12becbeff6d430639dfb65c4529e9fa53b"
+RECORDING_COMMIT = "dcb9e737fc293b4ad908256758d2329554f892c1"
 CRITERIA_FILE = "pass-criteria.md"
 CRITERIA_SHA256 = "0005b66cd37b265c72c1c7b6b8e78a7dfdeb3692d21e2b05c985788345faa0b3"
 
