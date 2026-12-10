@@ -39,6 +39,10 @@ const (
 	// the renderer draws (slackChatActions); a link button's needs nothing
 	// but the ack, since Slack has opened the url.
 	slackChoiceActionPrefix = slackChatActionPrefix + "." + slackChatChoiceAction + "."
+	// slackGatewayChoiceActionPrefix begins a gateway-owned choice's
+	// action_id (chatmsg.Choice.Gateway): its press is the presser's
+	// message and nothing more.
+	slackGatewayChoiceActionPrefix = slackChatActionPrefix + "." + slackChatGatewayChoiceAction + "."
 
 	// answeredLine is the line an answer leaves on its question.
 	answeredLine = "✓ %s: %s"
@@ -243,8 +247,9 @@ func (s *SlackAdapter) noteQuestion(conversation string, q slackQuestion) {
 // the message was answered before (a card asking again on its update key),
 // and an edit that leaves the open question without them (a card's question
 // settled on the notify route by its update key) closes it. Choices that are
-// all an answer's next steps (Choice.Next) ask nothing, so their message is
-// treated as one without choices: a typed reply never answers it, and it
+// all an answer's next steps (Choice.Next), or the gateway's to answer
+// (Choice.Gateway), ask nothing, so their message is treated as one without
+// choices: a typed reply never answers it, and it
 // never displaces a question that is open. Called once Slack has the message.
 func (s *SlackAdapter) trackQuestion(conversation, ts string, m OutMessage) {
 	channel, thread, _ := slackChannelThread(conversation)
@@ -299,10 +304,11 @@ func (s *SlackAdapter) trackQuestion(conversation, ts string, m OutMessage) {
 	s.homeChanged(false)
 }
 
-// asksQuestion is whether choices hold one that is not an answer's next step.
+// asksQuestion is whether choices hold one the adapter settles: neither an
+// answer's next step nor the gateway's to answer (chatmsg.Choice.Gateway).
 func asksQuestion(choices []chatmsg.Choice) bool {
 	for _, c := range choices {
-		if !c.Next {
+		if !c.Next && !c.Gateway {
 			return true
 		}
 	}
@@ -495,7 +501,8 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 		s.homePick(p, action.SelectedConversation)
 		return InboundMessage{}, false
 	}
-	if !strings.HasPrefix(action.ActionID, slackChoiceActionPrefix) {
+	gatewayOwned := strings.HasPrefix(action.ActionID, slackGatewayChoiceActionPrefix)
+	if !gatewayOwned && !strings.HasPrefix(action.ActionID, slackChoiceActionPrefix) {
 		// A link button (Slack opened the url) or a button not ours.
 		return InboundMessage{}, false
 	}
@@ -529,6 +536,22 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 	if strings.TrimSpace(text) == "" {
 		return InboundMessage{}, false
 	}
+	turn := InboundMessage{
+		Conversation: conversation,
+		Kind:         kind,
+		AuthorID:     author,
+		MessageID:    p.ActionTS,
+		Text:         text,
+		Click:        true,
+	}
+	if gatewayOwned {
+		// The gateway's to answer (#8959): the presser's message alone. No
+		// claim, so the next press is a turn too; nothing waits on the
+		// verdict, so the message is never drawn answered here. The action
+		// id and value are the payload's, so this is never authority: the
+		// gateway decides who may answer, and edits the message itself.
+		return turn, true
+	}
 	q := slackQuestion{channel: p.Channel.ID, thread: thread, ts: p.Message.TS, text: p.Message.Text,
 		blocks: p.Message.Blocks, attachments: p.Message.Attachments}
 	claim := q.channel + "/" + q.ts
@@ -543,14 +566,7 @@ func (s *SlackAdapter) interactive(raw json.RawMessage) (InboundMessage, bool) {
 	s.addPendingLocked(slackPendingKey(conversation, p.ActionTS), slackPending{conversation: conversation,
 		author: p.User.ID, text: text, click: true, label: action.Text.Text, question: q})
 	s.mu.Unlock()
-	return InboundMessage{
-		Conversation: conversation,
-		Kind:         kind,
-		AuthorID:     author,
-		MessageID:    p.ActionTS,
-		Text:         text,
-		Click:        true,
-	}, true
+	return turn, true
 }
 
 // slackClickConversation is the conversation a clicked message is in, the

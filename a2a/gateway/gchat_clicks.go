@@ -394,6 +394,24 @@ func (a *GoogleChatAdapter) classifyClick(ev *gchatEvent) (InboundMessage, strin
 		a.mu.Unlock()
 		return InboundMessage{}, "duplicate delivery of click " + id
 	}
+	if click.Parameters[gchatChatParamGateway] == gchatChatParamGatewayValue {
+		// The gateway's to answer (#8959): the clicker's message alone. No
+		// claim, so the next click is a turn too; nothing waits on the
+		// verdict, so the message is never drawn answered here. The
+		// parameters are the event's, so this is never authority: the
+		// gateway decides who may answer, and edits the message itself.
+		bound := a.clickConversationLocked(ev)
+		a.rememberUserLocked(click.User)
+		a.mu.Unlock()
+		return InboundMessage{
+			Conversation: bound,
+			Kind:         kind,
+			AuthorID:     click.User.Email,
+			MessageID:    id,
+			Text:         reply,
+			Click:        true,
+		}, ""
+	}
 	if ux.answered[ev.Message.Name] {
 		a.mu.Unlock()
 		return InboundMessage{}, "the question is already answered (" + ev.Message.Name + ")"

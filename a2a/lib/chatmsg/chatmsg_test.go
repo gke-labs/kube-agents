@@ -766,3 +766,40 @@ func TestButtonTextHoldsNoFormatCharacter(t *testing.T) {
 		}
 	}
 }
+
+// TestGatewayOwnedChoices: a gateway-owned choice (#8959) is set by the
+// gateway alone, so a carried message on any carrier that sets it is
+// refused. A message's choices are all the gateway's or none.
+func TestGatewayOwnedChoices(t *testing.T) {
+	for _, c := range []Carrier{Result, Turn, Progress, Notice, Question, Notify} {
+		m := full()
+		m.Choices = []Choice{{Text: "Start fresh", Gateway: true}}
+		if layout, _ := Validate(m, c); ruleField(layout) != "choices[0].gateway" {
+			t.Errorf("%s: Validate = %v, want a choices[0].gateway refusal", c, layout)
+		}
+	}
+	for name, tc := range map[string]struct {
+		choices []Choice
+		owned   bool
+		mixed   bool
+	}{
+		"none":     {choices: nil},
+		"adapter":  {choices: []Choice{{Text: "A"}, {Text: "B", Next: true}}},
+		"gateway":  {choices: []Choice{{Text: "A", Gateway: true}, {Text: "B", Gateway: true}}, owned: true},
+		"mixed":    {choices: []Choice{{Text: "A", Gateway: true}, {Text: "B"}}, mixed: true},
+		"mixed-up": {choices: []Choice{{Text: "A"}, {Text: "B", Gateway: true}}, mixed: true},
+	} {
+		owned, err := GatewayOwned(tc.choices)
+		if (err != nil) != tc.mixed || owned != tc.owned {
+			t.Errorf("%s: GatewayOwned = %v, %v; want owned %v, mixed %v", name, owned, err, tc.owned, tc.mixed)
+		}
+	}
+	// The flag round-trips under its own key and is left out when unset.
+	raw, err := json.Marshal(Choice{Text: "A", Gateway: true})
+	if err != nil || !strings.Contains(string(raw), `"gateway":true`) {
+		t.Errorf("encoded = %s, %v", raw, err)
+	}
+	if raw, _ := json.Marshal(Choice{Text: "A"}); strings.Contains(string(raw), "gateway") {
+		t.Errorf("an unset flag is encoded: %s", raw)
+	}
+}

@@ -136,6 +136,33 @@ type Choice struct {
 	// arrives as the clicker's text, but nothing waits on it, so a renderer
 	// never reads a typed reply as its answer.
 	Next bool `json:"next,omitempty"`
+	// Gateway marks a choice whose answer the gateway owns (#8959): a press
+	// arrives as the presser's own message and nothing else. The adapter
+	// claims nothing, writes no answered line, keeps the buttons and treats
+	// the message as no open question; the gateway settles the message
+	// itself, by its update key. The flag rides in the button, so a press
+	// carries it and anyone can forge one: it is never authority. It only
+	// sends the press to the gateway as text, where the gateway's own checks
+	// (who may answer, a prompt still open, a reply it recognises) decide.
+	// Set by the gateway alone (Validate refuses it on a carried message),
+	// and on every choice of a message or none (GatewayOwned).
+	Gateway bool `json:"gateway,omitempty"`
+}
+
+// GatewayOwned reports whether choices are the gateway's to answer
+// (Choice.Gateway on each), and refuses a mix: a message has one owner, so
+// the adapter either settles it or leaves it to the gateway.
+func GatewayOwned(choices []Choice) (bool, error) {
+	owned := 0
+	for _, c := range choices {
+		if c.Gateway {
+			owned++
+		}
+	}
+	if owned > 0 && owned < len(choices) {
+		return false, broke("choices", "%d of %d choices are the gateway's: a message's choices are all the gateway's or none", owned, len(choices))
+	}
+	return owned > 0, nil
 }
 
 // Link is a button that opens a url.

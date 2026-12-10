@@ -773,3 +773,68 @@ func TestSlackSessionsClientCallsTheJSONAPI(t *testing.T) {
 		t.Errorf("requests = %q, want first %q", seen, want)
 	}
 }
+
+// A gateway-owned choice (chatmsg.Choice.Gateway, #8959) draws a
+// <prefix>.gchoice.<n> button, and a press on it is the presser's message
+// and nothing more. Nothing is claimed, so a bystander's press and then the
+// asker's both reach the gateway. Nothing is redrawn whatever the verdict,
+// so the adapter can neither settle the prompt on a bystander's press nor
+// overwrite the gateway's own edit. A typed reply isn't read as its answer.
+// The action id rides in the payload, so it is no authority: a forged one
+// only sends the press to the gateway as text.
+func TestSlackGatewayOwnedPressPassesThroughUnclaimed(t *testing.T) {
+	api := &fakeSlackAPI{}
+	a, _ := newUXSlackAdapter(api)
+	conv := "slack:C1/40.0"
+	prompt := OutMessage{Text: "Start a fresh conversation?", Chat: &chatmsg.Message{Schema: chatmsg.Schema,
+		Headline: "Start a fresh conversation?",
+		Choices:  []chatmsg.Choice{{Text: "Start fresh", Primary: true, Gateway: true}, {Text: "Keep this conversation", Gateway: true}}}}
+	layout, err := renderSlackChat(prompt.Chat, prompt.Text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drawn, _ := json.Marshal(layout.Blocks)
+	for _, id := range []string{`"kage.gchoice.0"`, `"kage.gchoice.1"`} {
+		if !strings.Contains(string(drawn), id) {
+			t.Errorf("gateway-owned button %s not drawn: %s", id, drawn)
+		}
+	}
+	if strings.Contains(string(drawn), "kage.choice.") {
+		t.Errorf("a gateway-owned choice drew an adapter-settled button: %s", drawn)
+	}
+	a.trackQuestion(conv, "50.0", prompt)
+	if a.answersOpenQuestion(InboundMessage{Conversation: conv, Text: "yes"}) {
+		t.Error("a gateway-owned prompt is no question a typed reply answers")
+	}
+
+	bystander, ok := a.interactive(clickPayload(t, "U2", "T1", "C1", "40.0", "kage.gchoice.0", "Start fresh", "Start fresh", "60.1"))
+	if !ok {
+		t.Fatal("a gateway-owned press must reach the gateway")
+	}
+	want := InboundMessage{Conversation: conv, Kind: "group", AuthorID: "U2", MessageID: "60.1", Text: "Start fresh", Click: true}
+	if !reflect.DeepEqual(bystander, want) {
+		t.Errorf("bystander's turn = %+v, want %+v", bystander, want)
+	}
+	// The gateway refuses the bystander's answer; the adapter draws nothing.
+	a.InboundVerified(bystander.Conversation, bystander.MessageID, true)
+	asker, ok := a.interactive(clickPayload(t, "U1", "T1", "C1", "40.0", "kage.gchoice.1", "Keep this conversation", "Keep this conversation", "60.2"))
+	if !ok || asker.AuthorID != "U1" {
+		t.Fatalf("the asker's press after a bystander's must still reach the gateway: %+v ok=%v", asker, ok)
+	}
+	a.InboundVerified(asker.Conversation, asker.MessageID, false)
+	a.InboundVerified(asker.Conversation, asker.MessageID, true)
+	if len(api.updated) != 0 {
+		t.Errorf("the adapter redrew a gateway-owned message: %+v", api.updated)
+	}
+	// A redelivered press is still one turn.
+	if _, ok := a.interactive(clickPayload(t, "U1", "T1", "C1", "40.0", "kage.gchoice.1", "Keep this conversation", "Keep this conversation", "60.2")); ok {
+		t.Error("a redelivered gateway-owned press was a second turn")
+	}
+
+	// A message whose choices are partly the gateway's has two owners: not drawn.
+	mixed := &chatmsg.Message{Schema: chatmsg.Schema, Headline: "h",
+		Choices: []chatmsg.Choice{{Text: "Yes", Gateway: true}, {Text: "No"}}}
+	if _, err := renderSlackChat(mixed, "h"); err == nil {
+		t.Error("mixed gateway-owned and adapter-settled choices must not render")
+	}
+}

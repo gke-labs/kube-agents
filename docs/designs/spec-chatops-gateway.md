@@ -2973,6 +2973,20 @@ question, sanitised. That state is process
 memory too, so after a restart the next verified ask in a thread may title it again. `assistant_thread_started`, and `app_home_opened` on the Messages tab, get today's
 three suggested prompts. `agent_session_stopped` is the Stop button, above.
 
+**A choice the gateway answers (#8959).** A choice marked `gateway` (`chatmsg.Choice.Gateway`)
+is one whose answer the gateway owns, such as a confirm only the asker may give. On every
+adapter its button says so: Slack's action id is `kage.gchoice.<n>`, Google Chat's click carries
+the parameter `gateway=1`, and Teams' press data carries `gateway: true`. A press on it is the
+presser's message and nothing more. The adapter admits and deduplicates it as any press, and
+then claims nothing, so the next press is a turn too. Whatever the verdict, it writes no
+answered line and keeps the buttons. The message is no open question, so a typed reply doesn't
+answer it. The gateway settles the message itself, by its update key, which also leaves Slack
+no redraw to race the gateway's edit. The mark rides in the button, so any press can carry it,
+and it is never authority. It only sends the press to the gateway as the presser's text, where
+the gateway's own checks decide: who may answer, a prompt still open, a reply it recognises.
+A message's choices are all the gateway's or none (`chatmsg.GatewayOwned`), so a mixed one
+isn't drawn. Only the gateway's own messages set it: `Validate` refuses it on a carried message.
+
 **Every armed backend in one gateway process.** Config lists the armed backends
 (`Backends()`: gchat, slack, teams and discord, in that order) and refuses only half a Slack
 pair or no ingress at all. Several backends in one process split nothing. Each backend is

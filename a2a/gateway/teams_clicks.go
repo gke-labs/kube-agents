@@ -305,6 +305,21 @@ func (a *TeamsAdapter) choicePress(act *teamsActivity, press teamsPress, convers
 		return InboundMessage{}, "duplicate delivery of " + act.ID
 	}
 	turn := gchatClickID(pressed, act.ID)
+	if press.Gateway {
+		// The gateway's to answer (#8959): the presser's message alone. No
+		// claim, so the next press is a turn too; nothing waits on the
+		// verdict, so the card is never drawn answered here. The data is the
+		// press's, so this is never authority: the gateway decides who may
+		// answer, and edits the message itself.
+		return InboundMessage{
+			Conversation: teamsConversationID(conversation),
+			Kind:         kind,
+			AuthorID:     author,
+			MessageID:    turn,
+			Text:         reply,
+			Click:        true,
+		}, ""
+	}
 	a.mu.Lock()
 	ux := a.uxLocked()
 	if ux.answered[pressed] {
