@@ -10745,6 +10745,12 @@ TEAMS_SOCKET_ANSWER_MAX_BYTES = 65536
 TEAMS_SOCKET_URL_SCHEME = "https"
 TEAMS_SOCKET_SIGNALR_HOST = "service.signalr.net"
 TEAMS_SOCKET_URL_REFUSED_CHARS_RE = re.compile(r"[^\x21-\x7e]|\\")
+# An IP literal is not a name under TEAMS_SOCKET_SIGNALR_HOST, even when its
+# zone or its text ends with it, so a host that opens with the bracket or
+# holds one of these characters is refused. The receiver refuses the same
+# (socketHostIPLiteralPrefix, socketHostRefusedChars).
+TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX = "["
+TEAMS_SOCKET_HOST_REFUSED_CHARS = ":%["
 TEAMS_SOCKET_PROTOCOL_VERSION_MAX_CHARS = 32
 # Microsoft's statuses the route answers as themselves, so the receiver can
 # act on each: a refusal (socket mode off for the bot, the token refused), a
@@ -11063,7 +11069,7 @@ def is_teams_socket_url(url: Any) -> bool:
 
     The host is TEAMS_SOCKET_SIGNALR_HOST or a name under it, compared on the
     whole label, so ``xservice.signalr.net`` and
-    ``service.signalr.net.example.com`` are refused.
+    ``service.signalr.net.example.com`` are refused, and so is an IP literal.
     """
     if not isinstance(url, str) or not url or TEAMS_SOCKET_URL_REFUSED_CHARS_RE.search(url):
         return False
@@ -11076,6 +11082,10 @@ def is_teams_socket_url(url: Any) -> bool:
     if parsed.scheme != TEAMS_SOCKET_URL_SCHEME or parsed.username is not None or parsed.password is not None:
         return False
     host = (parsed.hostname or "").lower()
+    if parsed.netloc.startswith(TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX):
+        return False
+    if any(char in host for char in TEAMS_SOCKET_HOST_REFUSED_CHARS):
+        return False
     return host == TEAMS_SOCKET_SIGNALR_HOST or host.endswith("." + TEAMS_SOCKET_SIGNALR_HOST)
 
 

@@ -13844,6 +13844,10 @@ class TeamsSocketConnectTest(unittest.TestCase):
             self._answer(url="https://kube.service.signalr.net/client/ x"),
             self._answer(url="https://kube.service.signalr.net/\nclient/"),
             self._answer(url=" https://kube.service.signalr.net/client/"),
+            self._answer(url="https://[::1%25.service.signalr.net]:8443/"),
+            self._answer(url="https://[fe80::1%25x.service.signalr.net]/client/"),
+            self._answer(url="https://[::1]/client/"),
+            self._answer(url="https://[v1.service.signalr.net]/client/"),
             # accessToken
             no_token,
             self._answer(accessToken=""),
@@ -13905,6 +13909,14 @@ class TeamsSocketConnectTest(unittest.TestCase):
         self.assertRegex(
             signalr_go,
             rf'\bsocketHostSuffix\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_SIGNALR_HOST)}"',
+        )
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostRefusedChars\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_HOST_REFUSED_CHARS)}"',
+        )
+        self.assertRegex(
+            signalr_go,
+            rf'\bsocketHostIPLiteralPrefix\s*=\s*"{re.escape(credential_proxy.TEAMS_SOCKET_HOST_IP_LITERAL_PREFIX)}"',
         )
         geos = re.search(r"\bsocketGeos\s*=\s*\[\]string\{([^}]*)\}", socket_go)
         self.assertIsNotNone(geos, "socket.go no longer declares socketGeos as a string slice literal")
