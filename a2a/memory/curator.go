@@ -4224,11 +4224,14 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 		c.log.Warn("curator: project snapshot failed", "repo", cleanRepo)
 		return refuse("the project snapshot could not be fetched")
 	}
-	// Each knowledge record must pass ValidateRecord, as the shared path's
-	// must. The shared loader also keeps an invalid project record so the
-	// shared sync can delete its old shared copy; nothing here needs that,
-	// so the project path loads on its own and drops it, logged by id like
-	// every other record it refuses.
+	// Every record must pass ValidateRecord, as the shared path's knowledge
+	// records must. The shared loader also keeps an invalid project record
+	// so the shared sync can delete its old shared copy; nothing here needs
+	// that, so the project path loads on its own. An external doc counts the
+	// same: one parsed as a full record keeps its sources and is checked
+	// like any other, and one that isn't (an ADR, a runbook, a record
+	// missing a field) is not a valid record, so it is dropped too. Each
+	// refusal is logged by id.
 	var loaded, valid []Record
 	if st, sErr := os.Stat(vDir); sErr == nil && st.IsDir() {
 		loaded, err = LoadRecords(vDir)
@@ -4237,16 +4240,15 @@ func (c *Curator) indexProjectRepo(ctx context.Context, repoID, listEntry string
 			resp.Revision = rev
 			return resp
 		}
+		if ext, eErr := LoadSingleRepoExternalDocRecords(vDir); eErr == nil {
+			loaded = append(loaded, ext...)
+		}
 		for _, r := range loaded {
 			if len(ValidateRecord(r)) != 0 {
 				c.log.Info("curator: project record not indexed", "repo", cleanRepo, "id", loggableRecordID(r), "refusal", "the record is not valid")
 				continue
 			}
 			valid = append(valid, r)
-		}
-		if ext, eErr := LoadSingleRepoExternalDocRecords(vDir); eErr == nil {
-			loaded = append(loaded, ext...)
-			valid = append(valid, ext...)
 		}
 	}
 	kept := make([]Record, 0, len(valid))

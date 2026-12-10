@@ -5689,6 +5689,13 @@ class A3AProjectRepositoryAnswersOnlyTheNamedPlanner(unittest.TestCase):
         self.assertIn("if len(ValidateRecord(r)) != 0 {", project)
         self.assertIn("for _, r := range NormalizeRepoRecords(cleanRepo, RoleProject, valid) {", project)
         self.assertLess(project.index("if len(ValidateRecord(r)) != 0 {"), project.index("SyncProjectRecordsToHindsight("))
+        # External docs join what was loaded before the check, so one that
+        # took the frontmatter fallback is refused as invalid too, and a
+        # refused file's id is logged only when it is a well-formed record id.
+        self.assertLess(project.index("loaded = append(loaded, ext...)"), project.index("if len(ValidateRecord(r)) != 0 {"))
+        self.assertIn('"id", loggableRecordID(r), "refusal", "the record is not valid"', project)
+        self.assertIn('\tif reRecordID.MatchString(r.Meta.ID) {\n\t\treturn r.Meta.ID\n\t}\n\treturn ""',
+                      body(curator, "func loggableRecordID("))
         self.assertNotIn("indexedRepoRecords", project)
         self.assertNotIn("contextRepoRecords", project)
         # Only that path asks the broker for a project snapshot: every other
