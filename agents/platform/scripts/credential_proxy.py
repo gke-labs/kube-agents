@@ -45,7 +45,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields as dataclass_fields, replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -4251,6 +4251,28 @@ def repo_read_credential_permits(method: str, path: str) -> bool:
     return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in REPO_READ_CREDENTIAL_ROUTES)
 
 
+# The one MCP server a credential with a namespace target reaches: the
+# documentation relay, which reads public documents only.
+NAMESPACE_CREDENTIAL_MCP_SERVER = "developer_knowledge"
+
+# Every (method, path) a credential with a namespace target reaches, and
+# nothing else: a default-deny allowlist, as the two above
+# (docs/designs/profile-namespace-bound.md, "Each other route"). The broker
+# confines no route to a namespace, so each route not listed here is refused,
+# /v1/exec included, by ``namespace_credential_permits``, before any route
+# runs; a route added to the broker later is refused until it is added here
+# by name. Matched whole against the raw request path: the prefix /v1/mcp/ is
+# no entry, and nor is a query string, a trailing slash or another server.
+NAMESPACE_CREDENTIAL_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("POST", re.compile(re.escape(mcp_policy.MCP_RELAY_PREFIX + NAMESPACE_CREDENTIAL_MCP_SERVER))),
+)
+
+
+def namespace_credential_permits(method: str, path: str) -> bool:
+    """Whether a credential with a namespace target may make this request (NAMESPACE_CREDENTIAL_ROUTES)."""
+    return any(method == allowed and pattern.fullmatch(path) for allowed, pattern in NAMESPACE_CREDENTIAL_ROUTES)
+
+
 def _report_store_key_is_plain(key: str) -> bool:
     """False for a store key that decodes, at any depth, to a traversal or a control character.
 
@@ -6978,6 +7000,10 @@ class Principal:
     # and its target as a cluster triple; None without one.
     task: Any = None
     task_target: ClusterTarget | None = None
+    # The namespace of a task credential whose target has one; None for each
+    # other credential. A caller with one is held to NAMESPACE_CREDENTIAL_ROUTES
+    # and has no ``task_target``.
+    task_namespace: str | None = None
 
     def describe(self) -> str:
         # The pod is deliberately NOT here. This string is the `principal`
@@ -8190,6 +8216,14 @@ RULE_TASK_CREDENTIAL = "caller.task-credential"
 RULE_REPORT_CREDENTIAL_ROUTE = "caller.report-credential-route"
 # A repository-read credential on a route outside REPO_READ_CREDENTIAL_ROUTES.
 RULE_REPO_READ_CREDENTIAL_ROUTE = "caller.repo-read-credential-route"
+# A credential with a namespace target on a route outside NAMESPACE_CREDENTIAL_ROUTES.
+RULE_NAMESPACE_CREDENTIAL_ROUTE = "caller.namespace-credential-route"
+NAMESPACE_CREDENTIAL_ROUTE_REFUSED = "A credential with a namespace target reaches only the documentation relay."
+# Every attribute of a credential's target (task_credential.TaskTarget) that
+# ProfileTaskGate.admit reads. A target with any other set is refused, so an
+# attribute a later change adds to the target is never read as a target
+# without it.
+TASK_TARGET_ATTRIBUTES = frozenset({"project", "location", "cluster", "namespace"})
 
 
 class TaskCredentialRefused(Exception):
@@ -8254,7 +8288,11 @@ class ProfileTaskGate:
         ``task_target``; the handler holds it to REPORT_CREDENTIAL_ROUTES. A
         repository-read credential (no target, ``repo_read_only``, #8290) is
         admitted the same way, and the handler holds it to
-        REPO_READ_CREDENTIAL_ROUTES.
+        REPO_READ_CREDENTIAL_ROUTES. A credential whose target names a cluster
+        and has a namespace is admitted with ``task_namespace`` and no
+        ``task_target``, and the handler holds it to
+        NAMESPACE_CREDENTIAL_ROUTES; a target with an attribute outside
+        TASK_TARGET_ATTRIBUTES is refused.
 
         A claims-only credential (no target, ``claims_only``, #5624) is bound
         like any other, so one minted for another pod, UID, profile or tier is
@@ -8298,6 +8336,10 @@ class ProfileTaskGate:
             # The verifier admits no other targetless shape; refused here too
             # so a later one it learns is no task with a target of None.
             raise TaskCredentialRefused(f"the task credential names no target (jti {claims.jti})")
+        if frozenset(field.name for field in dataclass_fields(claims.target)) != TASK_TARGET_ATTRIBUTES:
+            raise TaskCredentialRefused(
+                f"the task credential's target has an attribute this broker does not read (jti {claims.jti})"
+            )
         if not claims.target.is_cluster:
             # A target that names a project alone (#6667) is confined by no
             # rule here yet: refused, never read as a cluster.
@@ -8307,6 +8349,17 @@ class ProfileTaskGate:
         )
         if target is None:
             raise TaskCredentialRefused(f"the task credential's target is not a GKE cluster name (jti {claims.jti})")
+        if claims.target.namespace is not None:
+            # The broker confines no route to a namespace: the caller gets no
+            # cluster target, and the handler holds it to
+            # NAMESPACE_CREDENTIAL_ROUTES. An empty namespace is one too.
+            return replace(
+                principal,
+                caller=f"task {claims.task} jti {claims.jti}",
+                task=claims,
+                task_target=None,
+                task_namespace=claims.target.namespace,
+            )
         return replace(
             principal,
             caller=f"task {claims.task} jti {claims.jti}",
@@ -19803,7 +19856,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         report credential is admitted and then held to REPORT_CREDENTIAL_ROUTES:
         anything else is answered 403 with ``caller.report-credential-route``.
         A repository-read credential likewise to REPO_READ_CREDENTIAL_ROUTES,
-        with ``caller.repo-read-credential-route``.
+        with ``caller.repo-read-credential-route``, and a credential with a
+        namespace target to NAMESPACE_CREDENTIAL_ROUTES, with
+        ``caller.namespace-credential-route``.
         """
         values = self.headers.get_all(TASK_CREDENTIAL_HEADER) or []
         try:
@@ -19870,6 +19925,26 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                     "code": "SECURITY_POLICY_BLOCKED",
                     "rule": RULE_REPO_READ_CREDENTIAL_ROUTE,
                     "message": "A repository-read credential names no cluster and reaches only the version-control read routes.",
+                },
+            )
+            return False
+        if self.principal.task_namespace is not None and not namespace_credential_permits(self.command, self.path):
+            # Default deny (NAMESPACE_CREDENTIAL_ROUTES): no route of the
+            # broker confines to a namespace, so a credential with a namespace
+            # target reaches the documentation relay and nothing else.
+            LOGGER.warning(
+                "refused a credential with a namespace target outside the documentation relay method=%s path=%s principal=%s",
+                _sanitize_for_logging(self.command),
+                _sanitize_for_logging(self.path),
+                _sanitize_for_logging(self.principal.describe(), max_length=PRINCIPAL_LOG_LENGTH),
+            )
+            self._json(
+                HTTPStatus.FORBIDDEN,
+                {
+                    "status": API_RELAY_REFUSED_STATUS,
+                    "code": credential_proxy_client.SECURITY_POLICY_BLOCKED_CODE,
+                    "rule": RULE_NAMESPACE_CREDENTIAL_ROUTE,
+                    "message": NAMESPACE_CREDENTIAL_ROUTE_REFUSED,
                 },
             )
             return False
