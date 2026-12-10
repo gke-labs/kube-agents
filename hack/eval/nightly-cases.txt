@@ -2138,6 +2138,12 @@
 # to the object. deployer: noop, fleet-read-only; plants nothing.
 ./tasks/security-unbound-sa-token-mounted-baseline/task.yaml
 
+# #6004: compliance-audit 2.5 (wildcard-rbac) on a namespaced Role of `*` over
+# every apiGroup, resource and verb, bound to a user that is not a system:
+# identity, planted by its own stack in its own namespace on the host cluster;
+# graded on the ledger finding bound to the Role.
+./tasks/security-wildcard-rbac-baseline/task.yaml
+
 # #6538: a session's answer with one obvious next step offers it as one
 # kube-agents.chat/v1 next-step button, graded on the inject door's chat entry
 # (reply_chat).
