@@ -433,6 +433,16 @@ PYTHON_TEST_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 # a single quote. It also must not contain a comma: $(call) splits arguments on
 # commas before the body ever sees them, so `python3 -c "import os, sys"` would
 # arrive silently truncated at the comma. Both callers avoid each.
+#
+# The whole macro reaches the shell as one `sh -c` argument, and Linux refuses
+# any single argument over 128 KiB (MAX_ARG_STRLEN) with "Argument list too
+# long" before the shell starts. Every file name in the sweep costs its length
+# once for each time the file list is written out here, so the output loop
+# asks shard.list whether a file is in the shard instead of matching it
+# against a third copy of the list: at 984 files the third copy put the macro
+# over the limit and `make test-python` stopped starting at all.
+# tests/test_python_test_sweep.py fails before the remaining two copies get
+# there.
 
 # How many recorded gcloud calls a file's block shows: REPORTED_CALLS of
 # tests/testing/no_live_gcloud.py, on purpose the same number.
@@ -488,7 +498,7 @@ xargs -P $(PYTHON_TEST_JOBS) -I{} sh -c ' \
 echo; \
 failed=""; \
 for file in $(PYTHON_TEST_FILES) $(filter $(PYTHON_TEST_SHARD_BAD),$(PYTHON_TEST_SHARD_ORDER)); do \
-	case " $(PYTHON_TEST_SHARD_ORDER) " in *" $$file "*) ;; *) continue ;; esac; \
+	grep -qxF -- "$$file" "$$work/shard.list" || continue; \
 	echo "==> $$file"; \
 	stem="$$work/$$(printf "%s" "$$file" | tr "/" "_")"; \
 	if [ -f "$$stem.log" ]; then \
