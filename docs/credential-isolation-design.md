@@ -274,7 +274,7 @@ alone (the event watcher and drift detector, whose fleet and Pub/Sub calls go th
 broker's watcher routes), `kubeagents-credential-proxy-a2a-reports` for the A2A gateway's
 audit-report reader on every install, when the A2A gateway serves Google Chat or Microsoft Teams, `kubeagents-credential-proxy-a2a-chat`
 for the A2A gateway, and, when the Teams inbound receiver is enabled, `kubeagents-credential-proxy-teams-inbound`
-for that receiver, which reaches one route by one method) as a bearer header, and the
+for that receiver, which reaches two routes, both by POST) as a bearer header, and the
 runtime verifies it with a `TokenReview` against `CREDENTIAL_PROXY_ALLOWED_CALLERS`, or, for the profile audience, against the profile identity map's keys.
 That list names the gateway's ServiceAccount and the sandbox's, the A2A gateway's on every
 install (bound to the `kubeagents-credential-proxy-a2a-reports` and `-a2a-chat` audiences), the Teams inbound receiver's while it runs (bound to `kubeagents-credential-proxy-teams-inbound` through `CREDENTIAL_PROXY_TEAMS_INBOUND_CALLERS`), and, under the session pods' cluster view (on by default on the session route; the operator's `A2A_SESSION_CLUSTER_VIEW` overrides it), the session pods' (bound to the audience `kubeagents-credential-proxy-session`; see
@@ -1080,7 +1080,10 @@ Consequences:
   across three or more lines can still keep its last line (#8321). On a line
   where a `ya29.` token runs straight into `=` or `:`, Hermes's assignment
   pass runs before its masking too, so the token's mask can't take the
-  credential key and leave its value (#8561).
+  credential key and leave its value (#8561). There each glued token is
+  first masked up to its key with Hermes's own token mask, and the pass runs
+  on the text from each key on, so the value is masked whatever the token's
+  body (#8828).
   The same redaction, on every string value and object key of the JSON
   answer, applies to the MCP relay replies of these roles and of the
   gateway's `chat` role (`REDACTED_MCP_RELAY_ROLES`): Hermes's patch masks
