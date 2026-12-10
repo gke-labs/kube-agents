@@ -2721,8 +2721,8 @@ profiles:
   # Its tier is read and it is always scriptsOnly, neither a value: the
   # gateway refuses a prompt task on it, and no chat session sees it as a
   # delegate target. It can't run anything yet: it ships with an empty
-  # allowlist, and the dispatcher runs a script only at an unattended-mode
-  # tier, so a script run at read waits on later work.
+  # allowlist. At read the dispatcher runs only a script child, in Job mode,
+  # on a cluster target (#8282), and nothing sends this profile one yet.
   # Tool images mounted on this profile alone (leeway, #5622) assume every
   # task here is a helper script run; revisit that before it takes any other
   # task. Off until the first helper runs on it.

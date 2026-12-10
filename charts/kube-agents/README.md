@@ -1899,9 +1899,9 @@ those tasks yet. Its parameters are that
 target, `project`, `cluster` and `location`, all required. Its one tier is
 `read`, and `spec.scriptsOnly` is always set; neither is a value. So the gateway
 refuses a prompt task sent to it, and no chat session sees it as a delegate
-target. It can't run anything yet: it ships with an empty allowlist, and the
-dispatcher runs a script only at an unattended-mode tier, so a script run at
-`read` waits on later work. As a `scriptsOnly` profile it gets no warm pool. Its
+target. It can't run anything yet: it ships with an empty allowlist. At `read`
+the dispatcher runs only a script child, in Job mode, on a cluster target
+(#8282), and nothing sends this profile one yet. As a `scriptsOnly` profile it gets no warm pool. Its
 persona is the `persona-helpers-cluster` image, built from
 `agents/helpers-cluster/persona`, which grants no tools and has no skills.
 `profiles.helpersCluster.{description,persona.image,harness,lifecycle,concurrency,resources}`
