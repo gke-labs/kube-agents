@@ -124,13 +124,18 @@ Ready.
 **Amended 12/10 (#8688):** a hold leaves the bus StatefulSet as it stands, so an image in its spec
 that would move a server against the hold rule kept rolling: a newer image set by hand, which can
 restart a server before the operator replaces it, or the operator's own image over servers more
-than a released line behind it. While the guard holds over such an image, the operator sets the
-StatefulSet's `rollingUpdate.partition` to its replicas, so no further server rolls and a pod
-recreated below the partition comes back at the current revision. It sets the partition back to 0
-once the image would move no server unsafely, and leaves a partition a person has lowered to move
-servers forward one at a time. The partition is written with its own field manager, never the
-operator's apply, so an operator from before this change, which applies the StatefulSet without an
-update strategy, leaves it as it stands after a rollback, and doesn't release it either.
+than a released line behind it. The operator now judges the image the StatefulSet carries after
+each pass, applied or held in place. While it would move a server that answered below what has run,
+or more than a released line in one step, the operator sets `rollingUpdate.partition` to the
+replicas and annotates the StatefulSet `kubeagents.x-k8s.io/a2a-bus-roll-frozen`. No further server
+rolls, and a pod recreated below the partition comes back at the current revision. A frozen bus is
+read on every reconcile. The partition goes back to 0 only once every server answers and the image
+is safe for each, and only a partition the operator set is released. One a person lowers meanwhile
+isn't raised again, but lowering it rolls the next server onto the image as it stands, so a safe
+image comes first. An OnDelete StatefulSet isn't touched. The partition is written with its own field
+manager, never the operator's apply, so an operator from before this change, which applies the
+StatefulSet without an update strategy, leaves it as it stands after a rollback and doesn't release
+it either.
 
 **Amended 11/13 (#5708):** with `A2A_NATS_DEBUG=true` in the operator's own environment, the
 bus config carries `debug: true`. CI sets it through `operator.extraEnv`, so a failing run's

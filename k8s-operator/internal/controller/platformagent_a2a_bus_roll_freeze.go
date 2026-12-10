@@ -56,9 +56,17 @@ func a2aBusSpecImageMovesUnsafely(spec string, floor a2aBusServerVersion, hasFlo
 	return false
 }
 
+// a2aBusRollFrozenAnnotation marks, on the bus StatefulSet's own metadata
+// (not its pod template, so it rolls nothing), a partition this operator set
+// to freeze the roll. Only a freeze so marked is released, so a partition a
+// person set for their own reasons is never undone; and a marked freeze
+// isn't raised again, so a person lowering it to move servers forward keeps
+// their value.
+const a2aBusRollFrozenAnnotation = "kubeagents.x-k8s.io/a2a-bus-roll-frozen"
+
 // a2aBusRollFreezeNote is what the hold adds while the roll is frozen: the
 // StatefulSet's name.
-const a2aBusRollFreezeNote = "Meanwhile the operator has paused the roll of StatefulSet %s (its rollingUpdate partition is set to its replicas), so no further server moves onto that image; it releases the partition once the image is safe for every server. To move servers by hand one released line at a time, lower the partition one step at a time."
+const a2aBusRollFreezeNote = "Meanwhile the operator has paused the roll of StatefulSet %s (its rollingUpdate partition is set to its replicas, and the StatefulSet is annotated " + a2aBusRollFrozenAnnotation + "), so no further server moves onto an image that would move it unsafely. It releases the partition once every server answers and the image is safe for each. Lowering the partition rolls the next server onto the StatefulSet's image as it stands, so set an image that is safe for that server first."
 
 // a2aBusRollPartition is the bus StatefulSet's rollingUpdate partition, 0
 // when unset.
@@ -69,35 +77,58 @@ func a2aBusRollPartition(sts *appsv1.StatefulSet) int32 {
 	return 0
 }
 
-// setA2ABusRollFreeze sets the bus StatefulSet's partition to its replicas
-// (frozen) or 0, with a2aBusRollFreezeOwner, when it isn't already. A freeze
-// only raises a partition of 0: one above 0 is already frozen, or lowered by
-// a person moving servers forward by hand, and is left.
-func (r *PlatformAgentReconciler) setA2ABusRollFreeze(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, frozen bool) error {
-	want := int32(0)
-	if frozen {
-		want = 1
-		if sts.Spec.Replicas != nil {
-			want = *sts.Spec.Replicas
+// a2aBusRollFrozen reports whether this operator froze the bus roll.
+func a2aBusRollFrozen(sts *appsv1.StatefulSet) bool {
+	return sts != nil && sts.Annotations[a2aBusRollFrozenAnnotation] != ""
+}
+
+// a2aBusRollFreezeAction is what one pass does to the freeze.
+type a2aBusRollFreezeAction int
+
+const (
+	a2aBusRollLeave a2aBusRollFreezeAction = iota
+	a2aBusRollFreeze
+	a2aBusRollRelease
+)
+
+// setA2ABusRollFreeze applies action to the bus StatefulSet with
+// a2aBusRollFreezeOwner. A freeze sets the partition to the replicas and
+// marks the StatefulSet, unless it is already marked (a partition a person
+// lowered is left) or its strategy is OnDelete (nothing rolls by itself). A
+// release sets the partition to 0 and drops the mark, only on a marked
+// StatefulSet; it takes the field back (ForceOwnership) from a person who
+// edited it meanwhile.
+func (r *PlatformAgentReconciler) setA2ABusRollFreeze(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, action a2aBusRollFreezeAction) error {
+	var partition int32
+	metadata := map[string]any{"name": sts.Name, "namespace": sts.Namespace}
+	switch action {
+	case a2aBusRollFreeze:
+		if a2aBusRollFrozen(sts) || sts.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType {
+			return nil
 		}
-	}
-	current := a2aBusRollPartition(sts)
-	if current == want || (frozen && current > 0) {
-		// Already as wanted; or frozen at a partition a person has lowered
-		// to move servers forward one at a time, which the freeze leaves.
+		partition = 1
+		if sts.Spec.Replicas != nil {
+			partition = *sts.Spec.Replicas
+		}
+		metadata["annotations"] = map[string]any{a2aBusRollFrozenAnnotation: "true"}
+	case a2aBusRollRelease:
+		if !a2aBusRollFrozen(sts) {
+			return nil
+		}
+	default:
 		return nil
 	}
 	patch := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "apps/v1",
 		"kind":       "StatefulSet",
-		"metadata":   map[string]any{"name": sts.Name, "namespace": sts.Namespace},
+		"metadata":   metadata,
 		"spec": map[string]any{"updateStrategy": map[string]any{
 			"type":          string(appsv1.RollingUpdateStatefulSetStrategyType),
-			"rollingUpdate": map[string]any{"partition": int64(want)},
+			"rollingUpdate": map[string]any{"partition": int64(partition)},
 		}},
 	}}
 	if err := r.Patch(ctx, patch, client.Apply, client.ForceOwnership, client.FieldOwner(a2aBusRollFreezeOwner)); err != nil {
-		return fmt.Errorf("setting the A2A bus StatefulSet's roll partition to %d: %w", want, err)
+		return fmt.Errorf("setting the A2A bus StatefulSet's roll partition to %d: %w", partition, err)
 	}
 	return nil
 }

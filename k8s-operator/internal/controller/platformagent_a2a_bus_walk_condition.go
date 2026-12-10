@@ -398,6 +398,11 @@ func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent 
 		// completes the roll only once each is Ready.
 		msg += " (it completes once every server on the new revision is Ready)"
 	}
+	if a2aBusRollFrozen(sts) {
+		// The operator paused this roll itself while the version guard holds
+		// (#8688); A2ABusImageHeld says why.
+		msg += "; the operator has paused that roll while the bus version guard holds (A2ABusImageHeld)"
+	}
 	return msg, fmt.Sprintf("%d/%s", sts.Generation, st.UpdateRevision)
 }
 

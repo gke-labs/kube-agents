@@ -41,7 +41,7 @@ func TestTheRollFreezeSurvivesTheOperatorsOwnApplyEnvtest(t *testing.T) {
 	apply()
 	sts := read()
 	replicas := *sts.Spec.Replicas
-	if err := r.setA2ABusRollFreeze(ctx, agent, sts, true); err != nil {
+	if err := r.setA2ABusRollFreeze(ctx, agent, sts, a2aBusRollFreeze); err != nil {
 		t.Fatal(err)
 	}
 	if p := a2aBusRollPartition(read()); p != replicas {
@@ -58,8 +58,22 @@ func TestTheRollFreezeSurvivesTheOperatorsOwnApplyEnvtest(t *testing.T) {
 			t.Errorf("%s owns the partition: %s", fieldOwner, mf.FieldsV1.Raw)
 		}
 	}
-	if err := r.setA2ABusRollFreeze(ctx, agent, sts, false); err != nil {
+	if !a2aBusRollFrozen(sts) {
+		t.Fatalf("the operator's apply dropped the freeze's mark: %v", sts.Annotations)
+	}
+	// A person lowers the partition with a plain update (kubectl edit), which
+	// takes the field's ownership; the release takes it back.
+	one := int32(1)
+	sts.Spec.UpdateStrategy.RollingUpdate.Partition = &one
+	if err := cl.Update(ctx, sts); err != nil {
 		t.Fatal(err)
+	}
+	sts = read()
+	if err := r.setA2ABusRollFreeze(ctx, agent, sts, a2aBusRollRelease); err != nil {
+		t.Fatalf("release after a person edited the partition: %v", err)
+	}
+	if a2aBusRollFrozen(read()) {
+		t.Error("the release left the freeze's mark")
 	}
 	if p := a2aBusRollPartition(read()); p != 0 {
 		t.Fatalf("partition %d after the release, want 0", p)

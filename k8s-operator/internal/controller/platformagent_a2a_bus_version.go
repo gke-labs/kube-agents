@@ -367,7 +367,7 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	// not walking, every server that answered the last read at the record,
 	// its pods unchanged since) isn't read.
 	var srv a2aBusServers
-	steady := recErr == nil && rec != nil && wantVersioned && rec.Version == wantV && live == want && r.a2aBusWalkDone(agent, wantV) && r.a2aBusServersSettled(agent)
+	steady := recErr == nil && rec != nil && wantVersioned && rec.Version == wantV && live == want && r.a2aBusWalkDone(agent, wantV) && !a2aBusRollFrozen(stsRead) && r.a2aBusServersSettled(agent)
 	if podsChanged := stsRead != nil && r.a2aBusPodsChanged(ctx, agent); stsRead != nil && (!steady || podsChanged) {
 		srv = r.readA2ABusServers(ctx, agent, stsRead)
 	}
@@ -515,6 +515,10 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 	// would move a server against the hold rule, the StatefulSet controller
 	// is kept from rolling it; it is released once the image is safe. Only on
 	// a pass that read the servers: without a read it stays as it stands.
+	// The roll freeze (#8688), on the image the StatefulSet carries after this
+	// pass (the one applied, or the one held in place): frozen while it would
+	// move a server that answered against the hold rule; released only when
+	// every server answered and it is safe for each; otherwise left as it is.
 	frozen := false
 	if stsRead != nil && srv.read && srv.anyRead {
 		spec := live
@@ -522,8 +526,14 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 			spec = d.Image
 		}
 		floor, hasFloor := a2aBusFloor(rec, srv)
-		frozen = d.Refused != "" && d.Image == "" && a2aBusSpecImageMovesUnsafely(spec, floor, hasFloor, srv)
-		if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, frozen); err != nil {
+		action := a2aBusRollLeave
+		switch {
+		case a2aBusSpecImageMovesUnsafely(spec, floor, hasFloor, srv):
+			action, frozen = a2aBusRollFreeze, true
+		case srv.known:
+			action = a2aBusRollRelease
+		}
+		if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, action); err != nil {
 			return a2aBusGuard{}, err
 		}
 	}
