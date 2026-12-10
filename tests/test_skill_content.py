@@ -146,9 +146,15 @@ class SessionShippedWorkloadSkillsTest(unittest.TestCase):
         for consumer in ("gke-load-bearing-change", "gke-stall-detection", "topology-drift"):
             body = (cluster_skills / consumer / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("workload-triage-scan/references/reporting.md", body, consumer)
+        # The persona's copies name the reference for load_skill_resource,
+        # since a profile worker can't follow a relative link (#9029).
         for consumer in ("gke-load-bearing-change", "gke-stall-detection"):
             body = (persona_skills / consumer / "SKILL.md").read_text(encoding="utf-8")
-            self.assertIn("workload-triage-scan/references/reporting.md", body, f"persona/{consumer}")
+            self.assertIn(
+                "`skill_name` `workload-triage-scan`, `resource_path` `references/reporting.md`",
+                body,
+                f"persona/{consumer}",
+            )
 
     def test_service_connectivity_blocks_on_failed_live_reads(self):
         connectivity = (
