@@ -153,9 +153,15 @@ func TestTheFreezeFollowsTheLivePods(t *testing.T) {
 func TestNoRollPendingIsNotFrozen(t *testing.T) {
 	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
 	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	setBusRollState(t, rig, "test-agent-a2a-nats-0", "test-agent-a2a-nats-1", "test-agent-a2a-nats-2")
+	sts := rig.sts()
+	sts.Status.CurrentRevision = sts.Status.UpdateRevision
+	if err := rig.cl.Status().Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
 	rig.reconcile()
-	if p := busRollPartition(t, rig); p != 0 {
-		t.Fatalf("partition %d with no roll pending, want 0", p)
+	if p, frozen := busRollPartition(t, rig), a2aBusRollFrozen(rig.sts()); p != 0 || frozen {
+		t.Fatalf("partition %d, frozen %v with no roll pending; want neither", p, frozen)
 	}
 }
 
@@ -185,25 +191,24 @@ func TestTheFreezeIsReleasedOnceTheLiveImageIsSafe(t *testing.T) {
 	}
 }
 
-// Review H1: the release is judged on the live image, not on the image this
-// pass would apply: here pod-2 is back on 2.12.15 and answers, the guard
-// would repair to the record, but the StatefulSet still names 2.15.0, which
-// would move pods 0 and 1 two lines; the freeze stands on that pass.
-func TestTheReleaseIsJudgedOnTheLiveImage(t *testing.T) {
-	rig := newWalkRig(t, 3, "2.12.15", "nats:2.15.0-alpine", recJSON("2.12.15"))
-	rig.version["test-agent-a2a-nats-2"] = "2.15.0"
-	setBusRollState(t, rig, "test-agent-a2a-nats-2")
-	rig.reconcile()
+// Review H1 (second): the freeze is judged on the live image, not on the
+// image this pass would apply. The guard repairs a hand downgrade to the
+// record (2.14.10) in this same pass, but the StatefulSet still names the
+// 2.12.15 image, below what has run, with a roll of it pending: the freeze
+// stands on that pass, so nothing rolls onto 2.12.15 before the repair lands.
+func TestTheFreezeIsJudgedOnTheLiveImageOnARepairPass(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.14.10", busWalkImage21215, recJSON("2.14.10"))
 	rig.version["test-agent-a2a-nats-2"] = "2.12.15"
-	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-2")
-	sts := rig.sts()
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
 	g, err := rig.poller.r.guardA2ABusVersion(context.Background(), rig.agent(), rig.confHash)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = g
-	if !a2aBusRollFrozen(rig.sts()) || a2aBusRollPartition(rig.sts()) == 0 {
-		t.Fatalf("released over a live %v image that still moves servers two lines (partition %d)", a2aBusServerImageOf(sts), a2aBusRollPartition(rig.sts()))
+	if g.image == "" {
+		t.Fatalf("guard = %+v; this test wants a pass that applies a repair", g)
+	}
+	if !a2aBusRollFrozen(rig.sts()) {
+		t.Fatalf("not frozen on a pass whose live image (2.12.15, below the record) would still roll; guard image %s", g.image)
 	}
 }
 
@@ -349,8 +354,8 @@ func TestAStandingFreezeIsReported(t *testing.T) {
 	unreadBusServers(rig, "test-agent-a2a-nats-0")
 	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
 	g := rig.reconcile()
-	if g.message == "" && (g.version.reason != a2aBusVersionReasonRollPaused || !strings.Contains(g.version.message, "test-agent-a2a-nats")) {
-		t.Fatalf("guard = %+v; want the standing freeze reported (RollPaused, naming the StatefulSet)", g)
+	if g.message != "" || g.version.reason != a2aBusVersionReasonRollPaused || !strings.Contains(g.version.message, "test-agent-a2a-nats") {
+		t.Fatalf("guard = %+v; want no hold and the standing freeze reported (RollPaused, naming the StatefulSet)", g)
 	}
 }
 
@@ -374,5 +379,83 @@ func TestASettledBusWithAServerDownIsNotFrozen(t *testing.T) {
 	}
 	if p := busRollPartition(t, rig); p != 0 {
 		t.Fatalf("partition %d with one server down on a settled bus, want 0", p)
+	}
+}
+
+// Third review H1: a moved pod that is terminating or missing keeps its place
+// above the partition on a standing freeze; the partition isn't raised over
+// it, so it comes back on the revision it ran.
+func TestAMovedPodGoneOrTerminatingKeepsThePartition(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		terminate bool
+	}{{"deleted", false}, {"terminating", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
+			rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+			setBusRollState(t, rig, "test-agent-a2a-nats-2")
+			rig.reconcile()
+			if p := busRollPartition(t, rig); p != 2 {
+				t.Fatalf("setup: partition %d, want 2", p)
+			}
+			pod := &corev1.Pod{}
+			if err := rig.cl.Get(context.Background(), types.NamespacedName{Namespace: "test-ns", Name: "test-agent-a2a-nats-2"}, pod); err != nil {
+				t.Fatal(err)
+			}
+			if c.terminate {
+				pod.Finalizers = append(pod.Finalizers, "test/hold")
+				if err := rig.cl.Update(context.Background(), pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := rig.cl.Delete(context.Background(), pod); err != nil {
+				t.Fatal(err)
+			}
+			restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
+			rig.reconcile()
+			if p := busRollPartition(t, rig); p != 2 {
+				t.Fatalf("partition %d with the moved pod-2 %s, want 2 kept: raising it brings pod-2 back on the older revision", p, c.name)
+			}
+		})
+	}
+}
+
+// Third review H2: an image set back by hand while frozen makes the update
+// revision the current one again, so no roll reads as pending by revision;
+// pod-2, still on the abandoned revision, would be rolled down. A pod off the
+// update revision counts as a roll pending, and the freeze holds every pod.
+func TestAnImageSetBackWhileFrozenStillHoldsTheMovedPod(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.12.15", "nats:2.15.0-alpine", recJSON("2.12.15"))
+	rig.version["test-agent-a2a-nats-2"] = "2.15.0"
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
+	rig.reconcile()
+	// The image set back: the StatefulSet's update revision is rev-old again,
+	// the current one; pod-2 is still on rev-new.
+	rig.setLiveImage(busWalkImage21215)
+	sts := rig.sts()
+	sts.Status.UpdateRevision, sts.Status.CurrentRevision, sts.Status.UpdatedReplicas = "rev-old", "rev-old", 2
+	if err := rig.cl.Status().Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
+	rig.reconcile()
+	if p := busRollPartition(t, rig); p != 3 {
+		t.Fatalf("partition %d after the image was set back, want 3 so pod-2 isn't rolled down", p)
+	}
+}
+
+// Third review M1: a standing freeze with no server answering is still
+// reported, not Current.
+func TestAStandingFreezeWithNoServerAnsweringIsReported(t *testing.T) {
+	rig := newWalkRig(t, 3, "2.11.17", defaultA2ANATSImage, recJSON("2.11.17"))
+	rig.version["test-agent-a2a-nats-2"] = "2.14.10"
+	setBusRollState(t, rig, "test-agent-a2a-nats-2")
+	rig.reconcile()
+	rig.rolled("2.14.10")
+	unreadBusServers(rig, "test-agent-a2a-nats-0", "test-agent-a2a-nats-1", "test-agent-a2a-nats-2")
+	restartFrozenBusPod(t, rig, "test-agent-a2a-nats-0")
+	g := rig.reconcile()
+	if g.version.reason == a2aBusVersionReasonCurrent {
+		t.Fatalf("guard = %+v; want the standing freeze reported, not Current", g)
 	}
 }

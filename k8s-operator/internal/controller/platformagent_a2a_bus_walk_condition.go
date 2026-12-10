@@ -402,7 +402,7 @@ func (r *PlatformAgentReconciler) a2aBusRollInFlight(ctx context.Context, agent 
 	if a2aBusRollFrozen(sts) {
 		// The operator paused this roll itself while the version guard holds
 		// (#8688); A2ABusImageHeld says why.
-		msg += "; the operator has paused that roll while the bus version guard holds (A2ABusImageHeld)"
+		msg += "; the operator has paused that roll over an image that would move a server unsafely (A2ABusImageHeld, or A2ABusServerVersion RollPaused, says why)"
 	}
 	return msg, fmt.Sprintf("%d/%s", sts.Generation, st.UpdateRevision)
 }

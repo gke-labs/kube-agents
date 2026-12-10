@@ -523,17 +523,25 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		switch {
 		case unsafeLive && stsRead.Spec.UpdateStrategy.Type == appsv1.OnDeleteStatefulSetStrategyType:
 			freezeNote = fmt.Sprintf(a2aBusRollOnDeleteNote, stsRead.Name)
-		case unsafeLive && a2aBusRollPending(stsRead):
-			partition, whole, err := r.a2aBusFreezePartition(ctx, agent, stsRead)
+		case unsafeLive:
+			frozenAt := int32(-1)
+			if a2aBusRollFrozen(stsRead) {
+				frozenAt = a2aBusRollPartition(stsRead)
+			}
+			partition, whole, pending, err := r.a2aBusFreezePartition(ctx, agent, stsRead, frozenAt)
 			if err != nil {
 				return a2aBusGuard{}, err
 			}
-			if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, a2aBusRollFreeze, partition); err != nil {
-				return a2aBusGuard{}, err
-			}
-			freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, partition)
-			if whole {
-				freezeNote += a2aBusRollFreezeWholeNote
+			if pending {
+				if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, a2aBusRollFreeze, partition); err != nil {
+					return a2aBusGuard{}, err
+				}
+				freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, partition)
+				if whole {
+					freezeNote += a2aBusRollFreezeWholeNote
+				}
+			} else if frozenAt >= 0 {
+				freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, frozenAt)
 			}
 		case !unsafeLive && srv.known:
 			if err := r.setA2ABusRollFreeze(ctx, agent, stsRead, a2aBusRollRelease, 0); err != nil {
@@ -542,6 +550,11 @@ func (r *PlatformAgentReconciler) guardA2ABusVersion(ctx context.Context, agent 
 		case a2aBusRollFrozen(stsRead):
 			freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, a2aBusRollPartition(stsRead))
 		}
+	}
+	// A freeze stands on a pass that couldn't judge it (no server answered):
+	// still reported.
+	if freezeNote == "" && a2aBusRollFrozen(stsRead) && !(srv.read && srv.anyRead && srv.known) {
+		freezeNote = fmt.Sprintf(a2aBusRollFreezeNote, stsRead.Name, a2aBusRollPartition(stsRead))
 	}
 	// A freeze that stands with no hold to report it (a server that doesn't
 	// answer keeps it from being released) is reported here.

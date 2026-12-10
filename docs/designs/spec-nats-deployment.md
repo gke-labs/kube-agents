@@ -135,7 +135,11 @@ had moved back on the older image, over stores the newer one wrote. When the pod
 revision aren't the top ordinals, no partition keeps every pod where it is; the operator holds them
 all and says so. A frozen bus is read on every reconcile. The partition goes back to 0 only once
 every server answers and the image is safe for each, and only a partition the operator set is
-released. The freeze can't hold an OnDelete StatefulSet, and the operator says so. The partition is
+released. The freeze can't hold an OnDelete StatefulSet, and the operator says so.
+Known limits: after an image is set back by hand while frozen, a pod that had moved sits on a
+revision that is neither the current nor the update one, so the operator holds every pod but a
+recreated moved pod comes back on the image set back; servers added by a scale-up while frozen start
+on the new revision; and a freeze that takes over a partition a person set releases it to 0. The partition is
 written with its own field manager, never the operator's apply, so an operator from before this
 change, which applies the StatefulSet without an update strategy, leaves it as it stands after a
 rollback and doesn't release it either.

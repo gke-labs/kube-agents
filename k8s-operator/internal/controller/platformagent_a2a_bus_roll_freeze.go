@@ -21,11 +21,12 @@ import (
 // has run, or more than one released line in one step), the StatefulSet
 // controller keeps rolling pods onto it all the same: a hand-set image two
 // lines up, or the operator's own image over servers two lines behind it.
-// While the guard holds over such an image, the operator sets the
-// StatefulSet's rollingUpdate partition to its replicas, so no further pod
-// rolls, and a pod recreated below the partition comes back at the current
-// revision. Once the image would move no server unsafely, the partition goes
-// back to 0.
+// While such an image is in the spec and a roll of it is pending, the
+// operator sets the StatefulSet's rollingUpdate partition at the lowest
+// ordinal already on the new revision (a2aBusFreezePartition), so no further
+// pod rolls and a recreated pod comes back on the revision it ran. Once every
+// server answers and the image is safe for each, the partition goes back to
+// 0.
 //
 // The partition is written with its own field manager, a2aBusRollFreezeOwner,
 // never the operator's apply (fieldOwner). An operator from before this change
@@ -68,7 +69,7 @@ const a2aBusRollFrozenAnnotation = "kubeagents.x-k8s.io/a2a-bus-roll-frozen"
 // The notes the hold carries about the freeze: the StatefulSet's name, then
 // the partition.
 const (
-	a2aBusRollFreezeNote      = "Meanwhile the operator has paused the roll of StatefulSet %s at partition %d (annotated " + a2aBusRollFrozenAnnotation + "): no further server moves onto that image, and a recreated pod comes back on the revision it ran. It releases the partition once every server answers and the StatefulSet's image is safe for each; until then it sets the partition again on every reconcile."
+	a2aBusRollFreezeNote      = "Meanwhile the operator has paused the roll of StatefulSet %s at partition %d (annotated " + a2aBusRollFrozenAnnotation + "): no further server moves onto that image, and a recreated pod comes back on the revision it ran. It releases the partition once every server answers and the StatefulSet's image is safe for each; until then it reads the pods again on every reconcile."
 	a2aBusRollFreezeWholeNote = " The pods on the new revision aren't the top ordinals, so no partition keeps every pod where it is: it holds them all, and a pod on the new revision below it that is recreated comes back on the older one."
 	a2aBusRollOnDeleteNote    = "The operator can't pause the roll of StatefulSet %s: its update strategy is OnDelete, so any pod deleted comes back on the StatefulSet's image."
 )
@@ -87,8 +88,9 @@ func a2aBusRollFrozen(sts *appsv1.StatefulSet) bool {
 	return sts != nil && sts.Annotations[a2aBusRollFrozenAnnotation] != ""
 }
 
-// a2aBusRollPending reports whether the StatefulSet has a roll its
-// controller would carry on: an update revision other than the current one.
+// a2aBusRollPending reports whether the StatefulSet's revisions say a roll is
+// under way: an update revision other than the current one. The pods can say
+// so too (a2aBusFreezePartition).
 func a2aBusRollPending(sts *appsv1.StatefulSet) bool {
 	st := sts.Status
 	return st.UpdateRevision != "" && st.UpdateRevision != st.CurrentRevision
@@ -101,23 +103,49 @@ func a2aBusRollPending(sts *appsv1.StatefulSet) bool {
 // first). With none on it, the replicas. When the pods on it aren't the top
 // ordinals (deleted by hand, or an earlier partition), no partition keeps
 // them all, and it is the replicas with whole set.
-func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet) (partition int32, whole bool, err error) {
+//
+// On a freeze that already stands (frozenAt >= 0, the partition it set), a
+// pod at or above frozenAt that is missing or terminating counts as moved:
+// it was on the new revision when frozen, and raising the partition over it
+// would bring it back on the older one.
+//
+// pending reports a roll the StatefulSet controller would carry on: an
+// update revision other than the current one, or a pod (not terminating) on
+// a revision other than the update revision, as after an image set back by
+// hand while frozen, which makes the update revision the current one again.
+func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, agent *agentv1alpha1.PlatformAgent, sts *appsv1.StatefulSet, frozenAt int32) (partition int32, whole, pending bool, err error) {
 	replicas := int32(1)
 	if sts.Spec.Replicas != nil {
 		replicas = *sts.Spec.Replicas
 	}
 	pods := &corev1.PodList{}
 	if err := r.podReader().List(ctx, pods, client.InNamespace(agent.Namespace), client.MatchingLabels{"app": sts.Name}); err != nil {
-		return 0, false, fmt.Errorf("listing the A2A bus pods for the roll freeze: %w", err)
+		return 0, false, false, fmt.Errorf("listing the A2A bus pods for the roll freeze: %w", err)
 	}
-	updated := map[int32]bool{}
+	update := sts.Status.UpdateRevision
+	pending = a2aBusRollPending(sts)
+	updated, live := map[int32]bool{}, map[int32]bool{}
 	for _, p := range pods.Items {
 		ord, ok := a2aBusPodOrdinal(sts.Name, p.Name)
-		if !ok || ord >= replicas || p.DeletionTimestamp != nil {
+		if !ok || ord >= replicas {
 			continue
 		}
-		if p.Labels[appsv1.ControllerRevisionHashLabelKey] == sts.Status.UpdateRevision {
+		onUpdate := p.Labels[appsv1.ControllerRevisionHashLabelKey] == update
+		if onUpdate {
 			updated[ord] = true
+		}
+		if p.DeletionTimestamp == nil {
+			live[ord] = true
+			if !onUpdate {
+				pending = true
+			}
+		}
+	}
+	if frozenAt >= 0 {
+		for ord := frozenAt; ord < replicas; ord++ {
+			if !live[ord] {
+				updated[ord] = true
+			}
 		}
 	}
 	lowest := replicas
@@ -125,11 +153,11 @@ func (r *PlatformAgentReconciler) a2aBusFreezePartition(ctx context.Context, age
 		lowest = min(lowest, ord)
 	}
 	for ord := lowest; ord < replicas; ord++ {
-		if !updated[ord] && podExists(pods, sts.Name, ord) {
-			return replicas, true, nil
+		if !updated[ord] && live[ord] {
+			return replicas, true, pending, nil
 		}
 	}
-	return lowest, false, nil
+	return lowest, false, pending, nil
 }
 
 // a2aBusPodOrdinal is the ordinal of a pod of StatefulSet name.
@@ -143,15 +171,6 @@ func a2aBusPodOrdinal(name, pod string) (int32, bool) {
 		return 0, false
 	}
 	return int32(n), true // #nosec G115 -- a StatefulSet ordinal
-}
-
-func podExists(pods *corev1.PodList, name string, ord int32) bool {
-	for _, p := range pods.Items {
-		if o, ok := a2aBusPodOrdinal(name, p.Name); ok && o == ord && p.DeletionTimestamp == nil {
-			return true
-		}
-	}
-	return false
 }
 
 // a2aBusRollFreezeAction is what one pass does to the freeze.
