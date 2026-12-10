@@ -4614,8 +4614,9 @@ def project_read_refusal(role: Any, profile: Any, planner: str, verb: Any) -> st
 
     - Only reads are served: a project repository is never written.
     - Nobody reads one while ``planner`` (PLANNER_PROFILE_ENV) is empty.
-    - The curator's `snapshot` reads one, to index its records under the
-      repository's project tag.
+    - The curator's `snapshot` is admitted, for the project store; until that
+      store exists the curator refuses to index a project repository
+      (a2a/memory/curator.go repoIsConfiguredProject).
     - A profile caller reads one with `clone`, only with a task credential
       whose profile is ``planner`` exactly, after the same strip on both
       sides. It presents the read-only credential. The profile role reaches
