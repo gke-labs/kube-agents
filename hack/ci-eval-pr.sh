@@ -21,6 +21,7 @@
 # ==============================================================================
 
 set -euo pipefail
+export EVAL_FRONT_DOOR=session # DO-NOT-MERGE twin for #8908
 
 # The eval rosters, four files beside this script under hack/eval/ (#1546):
 # what every pull request runs, what can red one on a graded failure, what

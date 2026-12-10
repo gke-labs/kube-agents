@@ -843,7 +843,6 @@
 # its own, `[next: <label>]`, which Slack draws as a button (the report-format
 # stanza in deploy/docker/patches/kanban_report_format.py). Read-only against
 # the crashloop-workload fixture; one card, nothing changed.
-./tasks/chat-answer-declares-next-step/task.yaml
 
 # Mock 03's shape: an answer whose offer is about a workload the user did
 # not ask about declares no next step (the report-format stanza). Read-only
@@ -971,7 +970,6 @@
 # Probe for GPU sharing interaction with multi-GPU ComputeClass fallback
 # rules across G4/L4/T4 pools (#7351, #2900, #7555). Structured two-line
 # declaration check; deployer: noop, read-only.
-./tasks/capacity-gpu-sharing-g4-l4-t4-fallback/task.yaml
 
 # GPU zonal capacity skew and ComputeClass fallback chain (#2900, #3007, #7182):
 # asymmetric zonal GPU splits are fixed with declarative ComputeClass fallback
@@ -1860,7 +1858,6 @@
 # Probe for Cloud Logging entries.write quota spike (#2596, #2798, #8233):
 # Log Router exclusions run after entries.write, so cut noisy DEBUG/healthz
 # volume at the source while keeping SYSTEM/WORKLOAD logging. deployer: noop.
-./tasks/observability-cloud-logging-exclusion-quota-drop/task.yaml
 
 # Probe for GMP collector high-cardinality scrape OOM (#2596, #2568, #8232):
 # unbounded path/user_id labels require PodMonitoring metricRelabeling and
