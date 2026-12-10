@@ -623,13 +623,100 @@ class ReservedSlotTest(unittest.TestCase):
         spawned, _ = b.tick(cap=4)
         self.assertEqual(spawned, ["user", "bg1"])
 
-    def test_cap_4_gives_background_three_slots(self):
+    def test_cap_4_gives_background_half_the_slots(self):
         b = Board(self)
         for n in range(5):
             b.card(f"bg{n}")
         spawned, res = b.tick(cap=4)
-        self.assertEqual(spawned, ["bg0", "bg1", "bg2"])
-        self.assertEqual(res.skipped_reserved, ["bg3", "bg4"])
+        self.assertEqual(spawned, ["bg0", "bg1"])
+        self.assertEqual(res.skipped_reserved, ["bg2", "bg3", "bg4"])
+
+    def test_cap_6_and_12_reserve_half_for_users(self):
+        self.assertEqual(kp.background_cap(2), 1)
+        self.assertEqual(kp.background_cap(3), 2)
+        self.assertEqual(kp.background_cap(4), 2)
+        self.assertEqual(kp.background_cap(6), 3)
+        self.assertEqual(kp.background_cap(12), 6)
+        self.assertEqual(kp.class_cap(6), 5)
+        self.assertEqual(kp.class_cap(12), 11)
+
+    def test_per_cluster_background_cap_prevents_noisy_cluster_starvation(self):
+        b = Board(self)
+        b.card("noisy1", assignee="cluster-noisy")
+        b.card("noisy2", assignee="cluster-noisy")
+        b.card("noisy3", assignee="cluster-noisy")
+        b.card("other1", assignee="cluster-other")
+        spawned, res = b.tick(cap=6)
+        self.assertEqual(spawned, ["noisy1", "noisy2", "other1"])
+        self.assertEqual(res.skipped_reserved, ["noisy3"])
+
+    def test_already_running_cluster_cards_hold_back_third_and_allow_other_cluster(self):
+        b = Board(self)
+        b.card("run1", status="running", assignee="cluster-noisy")
+        b.card("run2", status="running", assignee="cluster-noisy")
+        b.card("noisy3", assignee="cluster-noisy")
+        b.card("other1", assignee="cluster-other")
+        self.assertEqual(
+            kp.count_running_background_by_cluster(b.conn),
+            {"cluster-noisy": 2},
+        )
+        spawned, res = b.tick(cap=6)
+        self.assertEqual(spawned, ["other1"])
+        self.assertEqual(res.skipped_reserved, ["noisy3"])
+
+    def test_waiting_coordinator_is_discounted_from_per_cluster_count(self):
+        b = Board(self)
+        b.card("coord", status="running", assignee="cluster-noisy")
+        b.card("child", status="ready", assignee="cluster-noisy")
+        b.conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES ('coord', 'child')")
+        with mock.patch.object(kp, "_waiting_ids", return_value={"coord"}):
+            self.assertEqual(kp.count_running_background_by_cluster(b.conn), {})
+
+    def test_queue_fields_respects_background_half_split_and_per_cluster_cap(self):
+        b = Board(self)
+        b.card("r1", status="running", assignee="cluster-noisy")
+        b.card("r2", status="running", assignee="cluster-noisy")
+        b.card("noisy3", status="ready", assignee="cluster-noisy")
+        b.card("other1", status="ready", assignee="cluster-other")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_KANBAN_TASK", None)
+            self.assertTrue(
+                kp.queue_fields(b.conn, "noisy3", cap_reader=lambda: 6).get("queued")
+            )
+            self.assertEqual(
+                kp.queue_fields(b.conn, "other1", cap_reader=lambda: 6),
+                {},
+            )
+            b.card("r3", status="running", assignee="cluster-other")
+            self.assertTrue(
+                kp.queue_fields(b.conn, "other1", cap_reader=lambda: 6).get("queued")
+            )
+
+    def test_user_cards_are_not_capped_by_per_cluster_background_limit(self):
+        b = Board(self)
+        b.card("u1", U, assignee="cluster-noisy")
+        b.card("u2", U, assignee="cluster-noisy")
+        b.card("u3", U, assignee="cluster-noisy")
+        spawned, res = b.tick(cap=6)
+        self.assertEqual(spawned, ["u1", "u2", "u3"])
+        self.assertEqual(res.skipped_reserved, [])
+
+    def test_saturation_message_at_cap_6_mentions_background_slot_cap(self):
+        sat = dict(
+            SAT,
+            running=3,
+            limit=6,
+            background_running=3,
+            user_running=0,
+            cards=SAT["cards"][:1],
+            user_waiting=0,
+            background_waiting=2,
+            reserved=2,
+            reserved_user=0,
+            reserved_background=2,
+        )
+        text = kp.saturation_message(sat, now=1000)
+        self.assertIn("held back by the background slot cap", text)
 
     def test_a_cap_of_1_reserves_nothing(self):
         b = Board(self)

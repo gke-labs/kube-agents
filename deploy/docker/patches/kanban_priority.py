@@ -48,16 +48,18 @@ What
    card (upstream's ``_insert_decomposed_child`` writes no priority, so a
    user card filed with ``triage: true`` runs its decomposed graph as
    background).
-2. **One slot guaranteed to each class** (:class:`ReservedSlot`). At a cap of
-   2 or more, each class may hold at most ``max_in_progress - 1`` slots
-   host-wide: background cannot take the user's last slot, and user cards
-   (including a door's fan-out) cannot take triage's last slot, so alerts are
-   never silenced. The slots between go to whoever is first, and user cards
-   sort first. The ready loop skips a held row into
-   ``DispatchResult.skipped_reserved``. Waiting coordinators are discounted
-   the same way ``count_running_tasks`` discounts them
-   (``kanban_scheduling`` part 4). At a cap of 1 nothing is held; user cards
-   still sort first.
+2. **Class shares and per-cluster background cap** (:class:`ReservedSlot`). At
+   a cap of 2 or more, user cards may hold at most ``max_in_progress - 1``
+   slots host-wide so triage always keeps at least one slot. Background cards
+   may hold ``max_in_progress - 1`` at cap 2–3, and ``max_in_progress // 2`` at
+   cap 4 or more so half the pool stays open for interactive users during alert
+   storms. In addition, background cards assigned to any single ``cluster-*``
+   profile are capped at :data:`MAX_BACKGROUND_PER_CLUSTER` concurrent workers
+   so one noisy cluster cannot starve triage for other clusters. The ready loop
+   skips a held row into ``DispatchResult.skipped_reserved``. Waiting
+   coordinators are discounted the same way ``count_running_tasks`` discounts
+   them (``kanban_scheduling`` part 4). At a cap of 1 nothing is held; user
+   cards still sort first.
 3. **An honest warning** (:func:`saturation_tick`). The dispatcher records
    what filled the slots on ``DispatchResult.saturation`` and the watcher logs
    ``kanban dispatcher saturated: ...`` instead of "stuck" when every board is
@@ -118,6 +120,24 @@ TURN_CONTEXT_MODULE = "kube_agents_turn_context"
 SESSION_CONTEXT_MODULE = "gateway.session_context"
 SESSION_ID_VAR_ATTR = "_SESSION_ID"
 SESSION_UNSET_ATTR = "_UNSET"
+
+
+#: Minimum host-wide ``max_in_progress`` cap at which each class gets a reserved
+#: slot. At 1, reserving a slot would stop the other class completely.
+MIN_CAP_FOR_RESERVATION = 2
+
+#: Host-wide ``max_in_progress`` cap at or above which background triage is
+#: capped at half of the worker pool so interactive user turns keep half the
+#: slots available during alert storms.
+MIN_CAP_FOR_HALF_SPLIT = 4
+HALF_SPLIT_DIVISOR = 2
+
+#: Assignee prefix identifying per-cluster specialist profiles. Background
+#: triage cards targeting a single cluster are bounded to
+#: :data:`MAX_BACKGROUND_PER_CLUSTER` concurrent workers so one noisy cluster
+#: cannot starve alerts from other clusters.
+CLUSTER_ASSIGNEE_PREFIX = "cluster-"
+MAX_BACKGROUND_PER_CLUSTER = 2
 
 
 def is_background_session(session_id: object) -> bool:
@@ -397,6 +417,63 @@ def count_running_background_host(conn, board: Optional[str]) -> int:
     return total
 
 
+def _count_running_background_stats(conn) -> tuple[int, dict[str, int]]:
+    """Return ``(total_background, by_cluster)`` on one board in a single pass."""
+    waiting = _waiting_ids(conn)
+    total = 0
+    counts: dict[str, int] = {}
+    for row in conn.execute(
+        "SELECT id, assignee FROM tasks WHERE status = 'running' AND priority < ?",
+        (USER_PRIORITY,),
+    ).fetchall():
+        task_id = _cell(row, "id", 0)
+        if task_id in waiting:
+            continue
+        total += 1
+        assignee = _cell(row, "assignee", 1)
+        if isinstance(assignee, str) and assignee.startswith(CLUSTER_ASSIGNEE_PREFIX):
+            counts[assignee] = counts.get(assignee, 0) + 1
+    return total, counts
+
+
+def _count_running_background_stats_host(
+    conn, board: Optional[str]
+) -> tuple[int, dict[str, int]]:
+    """Return ``(total_background, by_cluster)`` across every board in one pass."""
+    total, totals = _count_running_background_stats(conn)
+    for other in _other_board_conns(board):
+        try:
+            other_total, other_counts = _count_running_background_stats(other)
+            total += other_total
+            for assignee, count in other_counts.items():
+                totals[assignee] = totals.get(assignee, 0) + count
+        except Exception:
+            continue
+    return total, totals
+
+
+def count_running_background_by_cluster(conn) -> dict[str, int]:
+    """Running background cards per ``cluster-*`` assignee on one board."""
+    return _count_running_background_stats(conn)[1]
+
+
+def count_running_background_by_cluster_host(conn, board: Optional[str]) -> dict[str, int]:
+    """Running background cards per ``cluster-*`` assignee across every board."""
+    return _count_running_background_stats_host(conn, board)[1]
+
+
+_DEFAULT_COUNT_RUNNING_BACKGROUND_HOST = count_running_background_host
+
+
+def _background_stats_host(conn, board: Optional[str]) -> tuple[int, dict[str, int]]:
+    """Single-pass background stats, honouring monkeypatches on count_running_background_host."""
+    if count_running_background_host is not _DEFAULT_COUNT_RUNNING_BACKGROUND_HOST:
+        return count_running_background_host(conn, board), count_running_background_by_cluster_host(
+            conn, board
+        )
+    return _count_running_background_stats_host(conn, board)
+
+
 def count_running_host(conn, board: Optional[str]) -> int:
     """What ``_tick_spawn_budget`` compares with the cap, recounted now."""
     kbd = _kbd()
@@ -406,14 +483,12 @@ def count_running_host(conn, board: Optional[str]) -> int:
 
 
 def class_cap(max_in_progress: Optional[int]) -> Optional[int]:
-    """How many slots either class may hold, or None for no limit.
+    """How many slots user cards may hold, or None for no limit.
 
-    The same number for both: at a cap of 2 or more, background cards may hold
-    every slot but the one guaranteed to user cards, and user cards every slot
-    but the one guaranteed to background triage. The slots between go to
-    whoever is first, and user cards sort first. A cap of 1 cannot guarantee
-    either class a slot without stopping the other, so nothing is held there
-    and user cards only sort first. No cap at all needs no floor.
+    At a cap of 2 or more, user cards may hold every slot except the one
+    guaranteed to background triage so alerts are never silenced. A cap of 1
+    cannot guarantee either class a slot without stopping the other, so
+    nothing is held there and user cards only sort first.
     """
     if max_in_progress is None:
         return None
@@ -421,16 +496,35 @@ def class_cap(max_in_progress: Optional[int]) -> Optional[int]:
         cap = int(max_in_progress)
     except (TypeError, ValueError):
         return None
-    return cap - 1 if cap >= 2 else None
+    return cap - 1 if cap >= MIN_CAP_FOR_RESERVATION else None
 
 
-#: The background share is the original name for the class cap.
-background_cap = class_cap
+def background_cap(max_in_progress: Optional[int]) -> Optional[int]:
+    """How many slots background triage may hold, or None for no limit.
+
+    * At a cap below 2, nothing is held.
+    * At a cap of 2 or 3, background may hold ``cap - 1`` slots (leaving one
+      slot reserved for user cards).
+    * At a cap of 4 or more, background is capped at ``cap // 2`` slots so
+      half the worker pool stays available for interactive user requests during
+      alert storms.
+    """
+    if max_in_progress is None:
+        return None
+    try:
+        cap = int(max_in_progress)
+    except (TypeError, ValueError):
+        return None
+    if cap < MIN_CAP_FOR_RESERVATION:
+        return None
+    if cap >= MIN_CAP_FOR_HALF_SPLIT:
+        return cap // HALF_SPLIT_DIVISOR
+    return cap - 1
 
 
 def _ready_rows(conn) -> list:
     return conn.execute(
-        "SELECT id, priority, created_at FROM tasks "
+        "SELECT id, priority, created_at, assignee FROM tasks "
         "WHERE status = 'ready' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -457,26 +551,35 @@ class ReservedSlot:
         self.board = board
         self.max_in_progress = max_in_progress
         self.cap = class_cap(max_in_progress)
+        self.bg_cap = background_cap(max_in_progress)
         self.background_running = 0
         self.user_running = 0
         self.priorities: dict = {}
+        self.assignees: dict[str, Optional[str]] = {}
+        self.cluster_bg_running: dict[str, int] = {}
         if self.cap is None:
             return
         try:
-            self.background_running = count_running_background_host(conn, board)
+            self.background_running, self.cluster_bg_running = _background_stats_host(
+                conn, board
+            )
             self.user_running = max(
                 0, count_running_host(conn, board) - self.background_running
             )
-            self.priorities = {
-                _cell(row, "id", 0): _cell(row, "priority", 1)
-                for row in _ready_rows(conn)
-            }
+            for row in _ready_rows(conn):
+                tid = _cell(row, "id", 0)
+                self.priorities[tid] = _cell(row, "priority", 1)
+                try:
+                    self.assignees[tid] = _cell(row, "assignee", 3)
+                except (IndexError, KeyError, TypeError):
+                    self.assignees[tid] = None
         except Exception as exc:  # noqa: BLE001 — never break the dispatch tick
             logger.warning(
                 "kanban priority: reading the class shares failed, no slot "
                 "reserved this tick: %r", exc,
             )
             self.cap = None
+            self.bg_cap = None
 
     def _priority(self, task_id: str) -> int:
         if task_id not in self.priorities:
@@ -486,15 +589,41 @@ class ReservedSlot:
             self.priorities[task_id] = int(row[0] or 0) if row else 0
         return int(self.priorities[task_id] or 0)
 
+    def _assignee(self, task_id: str, row: Any) -> Optional[str]:
+        if task_id in self.assignees:
+            return self.assignees[task_id]
+        try:
+            assignee = row["assignee"]
+        except (IndexError, KeyError, TypeError):
+            db_row = self.conn.execute(
+                "SELECT assignee FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            assignee = db_row[0] if db_row else None
+        self.assignees[task_id] = assignee
+        return assignee
+
     def holds_back(self, row: Any, result: Any) -> bool:
-        """True when ``row``'s class already holds every slot but the other's one."""
+        """True when ``row``'s class (or cluster background quota) is full."""
         if self.cap is None:
             return False
         try:
             task_id = _cell(row, "id", 0)
             user = is_user_priority(self._priority(task_id))
-            running = self.user_running if user else self.background_running
-            if running >= self.cap:
+            if user:
+                if self.user_running >= self.cap:
+                    result.skipped_reserved.append(task_id)
+                    return True
+                return False
+            bg_limit = self.bg_cap if self.bg_cap is not None else self.cap
+            if self.background_running >= bg_limit:
+                result.skipped_reserved.append(task_id)
+                return True
+            assignee = self._assignee(task_id, row)
+            if (
+                isinstance(assignee, str)
+                and assignee.startswith(CLUSTER_ASSIGNEE_PREFIX)
+                and self.cluster_bg_running.get(assignee, 0) >= MAX_BACKGROUND_PER_CLUSTER
+            ):
                 result.skipped_reserved.append(task_id)
                 return True
         except Exception as exc:  # noqa: BLE001
@@ -502,14 +631,20 @@ class ReservedSlot:
         return False
 
     def took(self, row: Any) -> None:
-        """Count a spawn against its class's share."""
+        """Count a spawn against its class's share and per-cluster background count."""
         if self.cap is None:
             return
         try:
-            if is_user_priority(self._priority(_cell(row, "id", 0))):
+            task_id = _cell(row, "id", 0)
+            if is_user_priority(self._priority(task_id)):
                 self.user_running += 1
             else:
                 self.background_running += 1
+                assignee = self._assignee(task_id, row)
+                if isinstance(assignee, str) and assignee.startswith(CLUSTER_ASSIGNEE_PREFIX):
+                    self.cluster_bg_running[assignee] = (
+                        self.cluster_bg_running.get(assignee, 0) + 1
+                    )
         except Exception:  # noqa: BLE001
             pass
 
@@ -732,8 +867,9 @@ def queue_fields(
     free slot now.
 
     The test is the slot count alone: the cap less every running card, and,
-    at a cap of 2 or more, the card's class share (:func:`class_cap`) less the
-    cards of its class already running. Ready rows ahead of the card are not
+    at a cap of 2 or more, the card's class share (:func:`class_cap` for user
+    cards, :func:`background_cap` and :data:`MAX_BACKGROUND_PER_CLUSTER` for
+    background cards) less the cards of its class already running. Ready rows ahead of the card are not
     counted, because the dispatcher may hold them for the other class's slot or
     skip them for reasons of their own (no assignee, the per-profile cap), and
     a row it will not spawn is no wait. So ``queued`` never reports a wait that
@@ -751,7 +887,7 @@ def queue_fields(
         return {}
     try:
         row = conn.execute(
-            "SELECT status, priority, created_at, claim_lock FROM tasks WHERE id = ?",
+            "SELECT status, priority, created_at, claim_lock, assignee FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         if row is None or _cell(row, "status", 0) != "ready" or _cell(row, "claim_lock", 3):
@@ -763,11 +899,18 @@ def queue_fields(
         running = count_running_host(conn, board)
         free = limit - running
         user = is_user_priority(_cell(row, "priority", 1))
-        cap = class_cap(limit)
+        cap = class_cap(limit) if user else background_cap(limit)
         if cap is not None:
-            background = count_running_background_host(conn, board)
+            background, by_cluster = _background_stats_host(conn, board)
             held_by_class = background if not user else max(0, running - background)
             free = min(free, cap - held_by_class)
+            assignee = _cell(row, "assignee", 4)
+            if (
+                not user
+                and isinstance(assignee, str)
+                and assignee.startswith(CLUSTER_ASSIGNEE_PREFIX)
+            ):
+                free = min(free, MAX_BACKGROUND_PER_CLUSTER - by_cluster.get(assignee, 0))
         if free > 0:
             return {}
         return {"queued": True, "queue": {"running": running, "limit": limit}}
@@ -892,10 +1035,23 @@ def _held_back_text(sat: dict) -> str:
     held_user, held_background = _held_back(sat)
     text = ""
     if held_background:
-        text += (
-            f"; {held_background} background card(s) held back because one slot "
-            "is reserved for user cards"
+        limit = sat.get("limit")
+        bg_cap = background_cap(limit)
+        reserved_for_users = (
+            int(limit) - bg_cap
+            if isinstance(limit, int) and bg_cap is not None
+            else 1
         )
+        if reserved_for_users > 1:
+            text += (
+                f"; {held_background} background card(s) held back by the "
+                "background slot cap"
+            )
+        else:
+            text += (
+                f"; {held_background} background card(s) held back because one slot "
+                "is reserved for user cards"
+            )
     if held_user:
         text += (
             f"; {held_user} user card(s) held back because one slot is reserved "
