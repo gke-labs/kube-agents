@@ -509,7 +509,7 @@ SOURCES: dict[str, Source] = {
     # The grant a profile task's claims are minted into.
     "a2a_task_grant": Source(
         "a2a/gateway/profiles.go",
-        ("func (g *Gateway) mintTaskCapability(",),
+        ("func (g *Gateway) mintTaskCapability(", "func routeChildScript(", "func (g *Gateway) profileRouteRunning("),
     ),
     # The capability chain's own rules for the child-script claim (#8282): a
     # hop carries it unchanged, and profile.run requires the request's to
@@ -525,11 +525,12 @@ SOURCES: dict[str, Source] = {
     # The gateway's other two mints, which name no run claims.
     "a2a_trigger_grant": Source(
         "a2a/gateway/trigger_ingress.go",
-        ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant("),
+        ("func (g *Gateway) handleTriggerSubmit(", "func (g *Gateway) mintTriggerGrant(", "func triggerScript(",
+         "func (g *Gateway) publishTriggerRun("),
     ),
     "a2a_plain_root": Source(
         "a2a/gateway/authority.go",
-        ("func (g *Gateway) mintCapability(",),
+        ("func (g *Gateway) mintCapability(", "func (a Authority) Attribution("),
     ),
     # The dispatcher's admission, which refuses an interactive child
     # submission: the backstop to isTurnRoot.
@@ -661,11 +662,18 @@ SOURCES: dict[str, Source] = {
     ),
     # The credentials that the two verifiers share: signed with fixed test
     # keys, each with the clock that it was signed for. The A3 row of the
-    # task gate reads the valid one and two refused ones; the row of the
+    # task gate reads the valid one and five refused ones; the row of the
     # exec handler reads the valid one.
     "task_credential_fixtures": Source(
         "a2a/taskcred/testdata/credential_proxy_fixtures.json",
-        ('"name": "valid"', '"name": "tampered after signing"', '"name": "signed by an untrusted key, naming it"'),
+        (
+            '"name": "valid"',
+            '"name": "tampered after signing"',
+            '"name": "signed by an untrusted key, naming it"',
+            '"name": "the nats audience"',
+            '"name": "expiry past the ceiling plus skew from now"',
+            '"name": "a span past the ceiling, with exp-now inside it"',
+        ),
     ),
     "operator_metrics_peer": Source(
         "k8s-operator/internal/controller/platformagent_manifests.go",
@@ -910,7 +918,8 @@ SOURCES: dict[str, Source] = {
     # "the delegate artifact is spelled once").
     "a2a_payload": Source(
         "a2a/lib/payload.go",
-        ('ArtifactDelegate = "delegate"', "type DelegateRequest struct {", "DelegateTextCap = "),
+        ('ArtifactDelegate = "delegate"', "type DelegateRequest struct {", "DelegateTextCap = ",
+         "func validateDelegateEntry(", "func (r DelegateRequest) Entries("),
     ),
     # The worker-adapter's publish site: the one place a session's delegate
     # ask becomes the reserved artifact on the bus.
@@ -924,6 +933,13 @@ SOURCES: dict[str, Source] = {
     "a2a_worker_adapter_verbatim": Source(
         "a2a/worker-adapter/verbatimresult.go",
         ("func (c *verbatimCapture) compose(", "func (c *verbatimCapture) ended("),
+    ),
+    # The worker-adapter's MCP relay: which task credential it sends to which
+    # brokered server. The A3 schedule-tool rows hold its claims-only rule to
+    # the Python client's (credential_proxy_client.task_credential_headers).
+    "a2a_worker_adapter_mcprelay": Source(
+        "a2a/worker-adapter/mcprelay.go",
+        ("func relayCredentials(", "func isReportCredential(", "func isClaimsOnlyCredential("),
     ),
     "a2a_worker_adapter_delegationfiles": Source(
         "a2a/worker-adapter/delegationfiles.go",
@@ -958,7 +974,8 @@ SOURCES: dict[str, Source] = {
     ),
     "a2a_gateway_delegation": Source(
         "a2a/gateway/delegation.go",
-        ("func (g *Gateway) handleDelegateRequest(", "lib.DelegateTextCap"),
+        ("func (g *Gateway) handleDelegateRequest(", "lib.DelegateTextCap", "func (g *Gateway) delegateEntryCheck(",
+         "func cardListsScript("),
     ),
     # The profile-parent rules a delegated child meets: no profile twice on a
     # chain, and no child outside its parent's scope (#6744). A script run's

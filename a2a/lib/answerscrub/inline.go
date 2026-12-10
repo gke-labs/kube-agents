@@ -267,6 +267,43 @@ func trimValueEdges(v string) string {
 	return strings.Trim(v, "`\"'")
 }
 
+// markerPrefix says whether s starts with a redaction marker in any letter
+// case: this package's Redacted, or the "[REDACTED]" the credential broker
+// writes into a tool result an answer may quote. A value rule's character
+// class stops before "]", so without this check it would read "[REDACTED" as
+// a value and leave the marker's "]" behind (#8920).
+func markerPrefix(s string) bool {
+	return len(s) >= len(Redacted) && strings.EqualFold(s[:len(Redacted)], Redacted)
+}
+
+// markerIsWholeValue says whether rest, the text after a key and its
+// separator, starts with a marker that is the whole value: after it the line
+// holds nothing but closing quotes, brackets or sentence punctuation, or,
+// when laterPair is set, another key and its separator. Text after the marker
+// that is not a pair may be a value glued on or written after it, so the
+// rule's own value handling reads it as before. laterPair is unset for a
+// line-leading "key: value", whose rule reads the rest of the line as the
+// value, so a pair after the marker gives it no bound there.
+func markerIsWholeValue(rest string, laterPair bool) bool {
+	if !markerPrefix(rest) {
+		return false
+	}
+	tail := rest[len(Redacted):]
+	if nl := strings.IndexAny(tail, "\r\n"); nl >= 0 {
+		tail = tail[:nl]
+	}
+	tail = strings.TrimLeft(tail, "\"'`)]}.,;!?")
+	next := strings.TrimLeft(tail, " \t")
+	if next == "" {
+		return true
+	}
+	if !laterPair || len(next) == len(tail) {
+		return false
+	}
+	loc := inlineKVLaterKeyPattern.FindStringIndex(next)
+	return loc != nil && loc[0] == 0
+}
+
 // valueNotASecret says a value after an explicit credential word is plainly
 // not a value: no letter or digit in it (a line continuation, "{",
 // markdown), a marker already placed, a placeholder, a state word, a plain
@@ -439,9 +476,11 @@ func isAllDigits(s string) bool {
 // credential's (a token prefix, a URL's password, a password flag, an
 // Authorization header pair; a wrapped token, as its head, as the token
 // joined without its line breaks, and as each of its lines that is a whole
-// token by its own shape), so the seen-values set can track what a
-// tool's result held; nil drops them. The other rules hand it nothing: a
-// value caught after an auth scheme word, a pgpass line, a YAML data block
+// token by its own shape; a credential after an auth scheme word wrapped
+// past its line, joined when token-shaped, and each prefixed token in it),
+// so the seen-values set can track what a tool's result held; nil drops
+// them. The other rules hand it nothing: a value caught after an auth
+// scheme word on one line, a pgpass line, a YAML data block
 // or a weak or ambiguous key may be an ordinary word, which the set would
 // redact everywhere in the answer.
 type secretSink func(value string)
@@ -494,6 +533,7 @@ var inlineScrubRules = []inlineScrubRule{
 	// Before every rule that reads a value within one line, so none of them
 	// redacts a wrapped value's head and leaves its rest behind.
 	{"token-wrapped", scrubWrappedTokens},
+	{"auth-scheme-wrapped", scrubWrappedAuthSchemeCredentials},
 	{"yaml-secret-block", func(s string, _ secretSink) string { return scrubYAMLSecretBlocks(s) }},
 	{"token-prefix", func(s string, sink secretSink) string {
 		return redactSubmatchTo(inlineTokenValuePattern, s, 0, nil, sink)
@@ -836,6 +876,81 @@ func backtickRuns(s string) int {
 	return runs
 }
 
+// scrubWrappedAuthSchemeCredentials redacts a credential after an auth
+// scheme word that was wrapped past its line (#8409), whole, under the
+// wrapped-value rule: it ends in a joiner alone on its line, and each line
+// after it is a rest (wrappedTokenNextLine) until one doesn't end in a
+// joiner, with no cap on the lines. It runs before the rules that read a
+// value within one line (a key's, the scheme word's own), which would take
+// the first line and leave the rest; they then find the marker and pass
+// over it. A credential after a scheme word needn't be token-shaped, so the
+// token-wrapped rule doesn't take it. After an authorization key (the
+// key/value rule redacts what follows the scheme word whatever its shape)
+// the joined credential is taken as it is; elsewhere it is judged as the
+// scheme word's rule judges one (authSchemeCredentialLooksReal), and after
+// Bearer or Basic, pieces that are each a plain word are prose ("Basic
+// auth-" then "entication"). One that isn't wrapped is left to the other
+// rules. A joined credential that is token-shaped goes to sink, as the
+// token-wrapped rule hands over the values it joins, and so does each
+// prefixed token in any of its pieces.
+func scrubWrappedAuthSchemeCredentials(s string, sink secretSink) string {
+	ms := authSchemeCredentialPattern.FindAllStringSubmatchIndex(s, -1)
+	if ms == nil {
+		return s
+	}
+	var sb strings.Builder
+	last := 0
+	for _, m := range ms {
+		lo, hi := m[4], m[5]
+		if lo < last || hi <= lo {
+			continue
+		}
+		var joined strings.Builder
+		joined.WriteString(s[lo:hi])
+		plain := isPlainWord(strings.TrimRight(s[lo:hi], wrappedTokenJoiners))
+		end := hi
+		for {
+			start, stop := wrappedTokenNextLine(s, end)
+			if start < 0 {
+				break
+			}
+			joined.WriteString(s[start:stop])
+			plain = plain && isPlainWord(strings.TrimRight(s[start:stop], wrappedTokenJoiners))
+			end = stop
+		}
+		if end == hi {
+			continue
+		}
+		cred := joined.String()
+		if !afterAuthorizationKeyMarked(s, m[0]) {
+			scheme := strings.ToLower(s[m[2]:m[3]])
+			if (scheme == "bearer" || scheme == "basic") && plain {
+				continue
+			}
+			if !authSchemeCredentialLooksReal(scheme, cred) {
+				continue
+			}
+		}
+		sb.WriteString(s[last:lo])
+		sb.WriteString(Redacted)
+		if valueTokenShaped(trimValueEdges(cred)) {
+			sink.emit(cred)
+		}
+		// A prefixed token in any piece goes to sink on its own, as the
+		// token-prefix rule, which no longer sees the span, would hand it
+		// over (the pattern matches within a line only).
+		for _, tok := range inlineTokenValuePattern.FindAllString(s[lo:end], -1) {
+			sink.emit(tok)
+		}
+		last = end
+	}
+	if last == 0 {
+		return s
+	}
+	sb.WriteString(s[last:])
+	return sb.String()
+}
+
 // authSchemeCredentialRedacted says whether a credential after a scheme
 // word is redacted here: not where an Authorization key leads it on its
 // line (the key=value rule takes the whole value there, a Digest's
@@ -847,24 +962,58 @@ func backtickRuns(s string) int {
 // other scheme words, which are ordinary English too (a token, a digest),
 // only a token-shaped one.
 func authSchemeCredentialRedacted(s string, m []int) bool {
-	// The lead pattern ends at the match and is short ("authorization", an
-	// optional quote, a separator, spaces), so only a bounded tail of the
-	// line is read: reading back to the line's start for every match made a
-	// long single line (minified JSON) cost the square of its length.
-	tail := s[max(0, m[0]-authHeaderLeadWindow):m[0]]
+	if afterAuthorizationKey(s, m[0]) {
+		return false
+	}
+	// A rule that ran first (a wrapped token) left its placeholder here, or
+	// the answer quotes the broker's marker; the value stops before its "]",
+	// so taking it would leave a stray one. Text glued after the marker is
+	// not read by this rule either way: its value class ends at the "]".
+	if markerPrefix(s[m[4]:]) {
+		return false
+	}
+	return authSchemeCredentialLooksReal(s[m[2]:m[3]], s[m[4]:m[5]])
+}
+
+// afterAuthorizationKey says whether an authorization key and its separator
+// lead the scheme word at s[at:] on its line (authHeaderKVLeadPattern). Only
+// a bounded tail of the line is read: reading back to the line's start for
+// every match made a long single line (minified JSON) cost the square of its
+// length.
+func afterAuthorizationKey(s string, at int) bool {
+	tail := s[max(0, at-authHeaderLeadWindow):at]
 	if i := strings.LastIndexByte(tail, '\n'); i >= 0 {
 		tail = tail[i+1:]
 	}
-	if authHeaderKVLeadPattern.MatchString(tail) {
-		return false
+	return authHeaderKVLeadPattern.MatchString(tail)
+}
+
+// authHeaderKVLeadNormalizedPattern is authHeaderKVLeadPattern for a tail
+// that normalizeMarkdown has read: a lone emphasis or code mark may still
+// stand before the separator, as round 2's raw check allowed, and a mark that
+// opens after the separator stays lone too, since its pair lies past the
+// tail ("Authorization: *Bearer ...").
+var authHeaderKVLeadNormalizedPattern = regexp.MustCompile("(?i)authorization[*_`]*\\\\?[\"']?[ \t*_`]*[:=][ \t*_`]*\\\\?[\"']?[ \t*_`]*$")
+
+// afterAuthorizationKeyMarked is afterAuthorizationKey read through the
+// markdown the key/value rule reads through (normalizeMarkdown: paired
+// emphasis and code marks, a short parenthetical before the colon, an arrow
+// for a separator): the wrapped rule stands in for that rule after such a
+// key, so it reads the same text that rule reads.
+func afterAuthorizationKeyMarked(s string, at int) bool {
+	tail := s[max(0, at-authHeaderLeadWindow):at]
+	if i := strings.LastIndexByte(tail, '\n'); i >= 0 {
+		tail = tail[i+1:]
 	}
-	// A rule that ran first (a wrapped token) left its placeholder here;
-	// the value stops before its "]", so taking it would leave a stray one.
-	if s[m[4]:m[5]] == Redacted[:len(Redacted)-1] && strings.HasPrefix(s[m[5]:], "]") {
-		return false
-	}
-	cred := trimValueEdges(s[m[4]:m[5]])
-	switch strings.ToLower(s[m[2]:m[3]]) {
+	n, _ := normalizeMarkdown(tail)
+	return authHeaderKVLeadNormalizedPattern.MatchString(n)
+}
+
+// authSchemeCredentialLooksReal is authSchemeCredentialRedacted's judgement
+// of the credential itself, after the scheme word scheme.
+func authSchemeCredentialLooksReal(scheme, credential string) bool {
+	cred := trimValueEdges(credential)
+	switch strings.ToLower(scheme) {
 	case "bearer", "basic":
 		return len(cred) >= 8 && !(isPlainWord(cred) && authSchemeProseWords[strings.ToLower(cred)])
 	}
@@ -1044,6 +1193,14 @@ func scrubProseSecrets(s string, sink secretSink) string {
 				// "]", so it would read "[redacted" as a value (#8092).
 				continue
 			}
+			if markerPrefix(n[lo:]) {
+				// A marker in another letter case, such as the broker's, is
+				// skipped the same way, unless a code span holds it with more
+				// text: that span is the value, and is read as one (#8920).
+				if end, ok := codeSpanEnd(code, lo); !ok || strings.EqualFold(n[lo:end], Redacted) {
+					continue
+				}
+			}
 			if end, ok := codeSpanEnd(code, lo); ok && n[lo:end] != Redacted && proseValueRedacted(n[lo:end]) {
 				hi = end // a code-spanned value ends at its closing backtick
 			}
@@ -1184,7 +1341,9 @@ func kvSecretSpans(s string, code [][2]int, rec func(lo, hi int, named bool)) {
 			if closeIdx >= 0 {
 				pos++
 			}
-		case strings.HasPrefix(rest, Redacted):
+		case strings.HasPrefix(rest, Redacted), markerIsWholeValue(rest, !(sep == ':' && openQuote == "" && closeQuote == "" && lineLeading)):
+			// This package's own marker is an earlier rule's, so it is skipped
+			// as it stands; another letter case is one the answer quotes.
 			pos = matchEnd + len(Redacted)
 		default:
 			if sep == ':' && openQuote == "" && closeQuote == "" && lineLeading {

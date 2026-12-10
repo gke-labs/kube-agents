@@ -1906,9 +1906,12 @@ class ProfileRouteTableTest(unittest.TestCase):
         # The MCP relay narrows a profile caller to PROFILE_SERVER_TOOLS inside
         # its handler (#3658), the version-control routes to the reads and the
         # permit-gated writes (#3993), and the audit-report routes to the
-        # report rules (#5619); every other route stays closed to the role.
+        # report rules (#5619), and the schedule tool's route to its
+        # fail-closed answer (schedule_tool); every other route stays closed
+        # to the role.
         reached = {
             "/v1/exec",
+            credential_proxy.schedule_tool.SCHEDULE_ROUTE,
             credential_proxy.mcp_policy.MCP_RELAY_PREFIX,
             "/v1/vcs/",
             credential_proxy.AUDIT_REPORTS_PREFIX,
@@ -4053,7 +4056,16 @@ class ClaimsOnlyCredentialTest(unittest.TestCase):
                 self.assertEqual(want, admitted.task_target)
                 self.assertNotIsInstance(admitted.task_target, ClusterTarget)
                 self.assertIs(claims, admitted.task)
+                self.assertIsNone(admitted.schedule_claims)
                 stub.bind.assert_called()
+                # On the schedule tool's route a project target carries its
+                # requester's claims, as a cluster target does (#8970).
+                self.assertIsNotNone(claims.requester)
+                carried = gate.admit(self.principal, CLAIMS_ONLY["token"], carry_schedule_claims=True)
+                self.assertEqual(want, carried.task_target)
+                self.assertEqual(
+                    credential_proxy.ScheduleClaims(claims.requester, bool(claims.interactive)), carried.schedule_claims
+                )
         # A namespace is held only on a cluster target: a project target with
         # one, empty included, is refused rather than admitted as a project.
         for namespace in ("ns", ""):
