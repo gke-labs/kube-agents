@@ -7,9 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
-
 	"github.com/gke-labs/kube-agents/a2a/lib"
 )
 
@@ -433,7 +430,7 @@ func TestAProfileTurnThatNeverReachedTheBusIsNotCounted(t *testing.T) {
 	r := startProfileRigWithLogs(t)
 	ctx := context.Background()
 	r.g.profiles.put("chat", &lib.AgentCard{Name: "chat", Concurrency: 1})
-	narrowProfileSubmits(t, r.url)
+	closeProfileSubmissions(t, r.url)
 	conv := "console:tab-nobus"
 	turn := profileTurn(conv, "chat", nil)
 	turn.Backend, turn.AuthorID = consoleBackend, consoleAuthor
@@ -447,31 +444,5 @@ func TestAProfileTurnThatNeverReachedTheBusIsNotCounted(t *testing.T) {
 	}
 	if n, err := r.g.profileOutstanding(ctx, "chat", "task-next", false, 1); err != nil || n != 0 {
 		t.Fatalf("outstanding = %d, %v; want 0", n, err)
-	}
-}
-
-// narrowProfileSubmits makes PROFILE_SUBMITS take no submission, so a
-// profile task's publish fails.
-func narrowProfileSubmits(t *testing.T, url string) {
-	t.Helper()
-	nc, err := nats.Connect(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer nc.Close()
-	js, err := jetstream.New(nc)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	stream, err := js.Stream(ctx, lib.ProfileSubmitStream)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg := stream.CachedInfo().Config
-	cfg.Subjects = []string{"a2a.submit.nobody.>"}
-	if _, err := js.UpdateStream(ctx, cfg); err != nil {
-		t.Fatal(err)
 	}
 }
