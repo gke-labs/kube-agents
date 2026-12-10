@@ -2881,10 +2881,19 @@ CLONE_LEASE_SUFFIX = "-declared-intent"
 CLONE_MODE_CONTENT = "content"
 CLONE_MODE_DIRECTORY = "directory"
 
-# The most remediation pull requests one stream may have. Past it the listing
-# stops reading, and a branch that reads as "no pull request exists" is one the
-# harness will force-push over. Detect it and stop.
+# The most open remediation pull requests one stream may have before the run
+# aborts, and the newest-first historical window read for closed/merged
+# remediation pull requests. An open backlog at this ceiling risks missing open
+# branches and force-pushing over them, so it aborts; once historical closed
+# pull requests reach it while open pull requests stay below it, the run keeps
+# every open pull request plus this newest historical window with a warning.
 MAX_PR_PAGE = 1000
+PR_LIST_STATE_ALL = "all"
+PR_LIST_STATE_OPEN = "open"
+PR_RECORD_STATE_OPEN = "OPEN"
+PROPOSAL_LIST_VERB = "proposal-list"
+REMEDIATION_LABEL = "audit:remediation"
+LOOKUP_ERROR_DETAIL_LIMIT = 200
 # On a forge with no labels the listing cannot be narrowed to one stream, so it
 # reads every proposal on the repository and keeps this stream's. The most it
 # reads before it refuses, for the reason `MAX_PR_PAGE` gives.
@@ -17599,8 +17608,35 @@ def post_pr_comment(repo: str, number: int, text: str, *, what: str) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def _list_labelled_remediation_prs_by_state(repo: str, audit_id: str, state: str) -> list[dict]:
+    prs: list[dict] = []
+    page = 1
+    while True:
+        try:
+            answer = forge(
+                PROPOSAL_LIST_VERB,
+                repo,
+                {
+                    "labels": [f"audit:{audit_id}", REMEDIATION_LABEL],
+                    "state": state,
+                    "limit": MAX_PAGE,
+                    "page": page,
+                },
+            )
+        except ForgeError as exc:
+            raise GitHubLookupError(
+                f"could not list remediation pull requests for audit:{audit_id} "
+                f"in {repo}: {str(exc)[:LOOKUP_ERROR_DETAIL_LIMIT]}"
+            ) from exc
+        prs += [pr_record(p) for p in answer.get("proposals") or [] if isinstance(p, dict)]
+        if not answer.get("truncated") or len(prs) >= MAX_PR_PAGE:
+            break
+        page += 1
+    return prs
+
+
 def list_remediation_prs(repo: str, audit_id: str) -> list[dict]:
-    """Every remediation pull request this audit has ever opened.
+    """Open remediation pull requests plus recent historical closed/merged ones.
 
     `--state all` on purpose: a merged pull request whose finding still
     reproduces is a state the report has to be able to show, and a closed one
@@ -17616,49 +17652,42 @@ def list_remediation_prs(repo: str, audit_id: str) -> list[dict]:
     closed pull request claims (`_pr_covers`). All of them come back as
     `pr_record` names them.
 
-    Read to the last page. A page that is missing reads as "no pull request"
-    for every finding it would have covered, so a lookup that fails partway
-    raises rather than returning what it had.
+    Read to the last page up to `MAX_PR_PAGE`. A lookup that fails partway
+    raises rather than returning partial data. When total historical
+    closed/merged pull requests reach `MAX_PR_PAGE`, fetch `state="open"`
+    separately so an accumulated closed history never bricks future audits:
+    every open pull request is retained alongside the newest `MAX_PR_PAGE`
+    historical entries (closed/merged PRs older than that window are not
+    loaded), and only an open backlog at `MAX_PR_PAGE` aborts the run.
 
     A forge with no labels is read by `_list_unlabelled_remediation_prs`.
     """
     if not forge_has_labels(repo):
         return _list_unlabelled_remediation_prs(repo, audit_id)
-    prs: list[dict] = []
-    page = 1
-    while True:
-        try:
-            answer = forge(
-                "proposal-list",
-                repo,
-                {
-                    "labels": [f"audit:{audit_id}", "audit:remediation"],
-                    "state": "all",
-                    "limit": MAX_PAGE,
-                    "page": page,
-                },
-            )
-        except ForgeError as exc:
-            raise GitHubLookupError(
-                f"could not list remediation pull requests for audit:{audit_id} "
-                f"in {repo}: {str(exc)[:200]}"
-            ) from exc
-        prs += [pr_record(p) for p in answer.get("proposals") or [] if isinstance(p, dict)]
-        if not answer.get("truncated") or len(prs) >= MAX_PR_PAGE:
-            break
-        page += 1
+    prs = _list_labelled_remediation_prs_by_state(repo, audit_id, PR_LIST_STATE_ALL)
     if len(prs) >= MAX_PR_PAGE:
-        # A silently truncated page is the worst possible answer here: the
-        # missing pull requests read as "no pull request", so the harness
-        # re-opens fixes that already exist and re-closes ones already closed.
-        # Refuse instead — a stream with a thousand remediation pull requests
-        # needs a human, not another cron run.
-        raise GitHubLookupError(
-            f"audit:{audit_id} has at least {MAX_PR_PAGE} remediation pull "
-            "requests, so this listing is truncated and the finding-to-PR "
-            "mapping cannot be trusted. Merge or close the backlog before the "
-            "audit runs again."
+        # Check whether the open backlog itself reached the ceiling. Closing or
+        # merging pull requests never reduces a `state="all"` listing, so only
+        # an open backlog at MAX_PR_PAGE should abort the run.
+        open_prs = _list_labelled_remediation_prs_by_state(repo, audit_id, PR_LIST_STATE_OPEN)
+        if len(open_prs) >= MAX_PR_PAGE:
+            raise GitHubLookupError(
+                f"audit:{audit_id} has at least {MAX_PR_PAGE} open remediation pull "
+                "requests, so this listing is truncated and the finding-to-PR "
+                "mapping cannot be trusted. Merge or close the backlog before the "
+                "audit runs again."
+            )
+        log(
+            f"WARNING: audit:{audit_id} in {repo} reached {MAX_PR_PAGE} total historical "
+            f"remediation pull requests ({len(open_prs)} open); carrying all open pull "
+            f"requests plus the newest {len(prs)} historical entries."
         )
+        merged_by_num: dict[int, dict] = {p["number"]: p for p in prs if p.get("number") is not None}
+        for open_pr in open_prs:
+            num = open_pr.get("number")
+            if num is not None:
+                merged_by_num[num] = open_pr
+        prs = list(merged_by_num.values())
     # Another install's fixes are not this one's to refresh or retire: a
     # clean run here would otherwise close them as stale over a fleet it never
     # read. One with no scope label is from before scopes, and stays.
@@ -17734,10 +17763,19 @@ def _list_unlabelled_remediation_prs(repo: str, audit_id: str) -> list[dict]:
             )
         page += 1
     if len(prs) >= MAX_PR_PAGE:
-        raise GitHubLookupError(
-            f"audit:{audit_id} has at least {MAX_PR_PAGE} remediation pull "
-            "requests, so the finding-to-PR mapping cannot be trusted. Merge or "
-            "close the backlog before the audit runs again."
+        open_count = sum(
+            1 for p in prs if str(p.get("state") or "").upper() == PR_RECORD_STATE_OPEN
+        )
+        if open_count >= MAX_PR_PAGE:
+            raise GitHubLookupError(
+                f"audit:{audit_id} has at least {MAX_PR_PAGE} open remediation pull "
+                "requests, so the finding-to-PR mapping cannot be trusted. Merge or "
+                "close the backlog before the audit runs again."
+            )
+        log(
+            f"WARNING: audit:{audit_id} in {repo} reached {MAX_PR_PAGE} total historical "
+            f"remediation pull requests ({open_count} open) on an unlabelled forge; "
+            f"carrying all {len(prs)} historical entries."
         )
     return prs
 

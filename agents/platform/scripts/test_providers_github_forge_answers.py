@@ -188,5 +188,115 @@ class LabelledListingTest(unittest.TestCase):
         self.assertEqual([f"repos/{REPO}/issues", f"repos/{REPO}/pulls"], api.calls)
 
 
+class IssueListPrStarvationTest(unittest.TestCase):
+    def test_falls_back_to_search_when_pr_pages_starve_open_issues(self):
+        # 10 full pages of PRs ahead of open ledger issue #1 would return 0
+        # issues without the Search API `is:issue` fallback.
+        full_pr_page = [hit(1000 + i) for i in range(MAX_PAGE_SIZE)]
+        ledger_issue = {
+            "number": 1,
+            "title": "Compliance audit ledger",
+            "state": "open",
+            "labels": [{"name": LABEL}],
+            "html_url": f"https://github.com/{REPO}/issues/1",
+        }
+        seen_search_params: list[dict] = []
+
+        def api(method: str, path: str, *, params: dict | None = None, **_: Any) -> Any:
+            if path == f"repos/{REPO}/issues":
+                return full_pr_page
+            if path == "search/issues":
+                seen_search_params.append(dict(params or {}))
+                return {"total_count": 1, "items": [ledger_issue]}
+            raise AssertionError(f"unexpected call: {method} {path}")
+
+        answer = github_forge().issue_list(api, REPO, {"state": "open", "labels": [LABEL], "limit": 100})
+        self.assertEqual([1], [item["number"] for item in answer["issues"]])
+        self.assertFalse(answer["truncated"])
+        self.assertEqual(1, len(seen_search_params))
+        self.assertIn("is:issue", seen_search_params[0]["q"])
+        self.assertIn(f'label:"{LABEL}"', seen_search_params[0]["q"])
+
+    def test_does_not_call_search_when_issues_fit_in_paged_walk(self):
+        issue = {
+            "number": 1,
+            "title": "Compliance audit ledger",
+            "state": "open",
+            "labels": [{"name": LABEL}],
+            "html_url": f"https://github.com/{REPO}/issues/1",
+        }
+        api = Answers({f"repos/{REPO}/issues": [hit(5), issue]})
+        answer = github_forge().issue_list(api, REPO, {"state": "open", "labels": [LABEL], "limit": 100})
+        self.assertEqual([1], [item["number"] for item in answer["issues"]])
+        self.assertEqual([f"repos/{REPO}/issues"], api.calls)
+
+    def test_search_fallback_preserves_fresh_issues_and_honors_incomplete_results(self):
+        fresh_issue = {
+            "number": 2000,
+            "title": "Brand new ledger",
+            "state": "open",
+            "labels": [{"name": LABEL}],
+            "html_url": f"https://github.com/{REPO}/issues/2000",
+        }
+        old_issue = {
+            "number": 1,
+            "title": "Older ledger",
+            "state": "open",
+            "labels": [{"name": LABEL}],
+            "html_url": f"https://github.com/{REPO}/issues/1",
+        }
+        page1 = [fresh_issue] + [hit(1900 + i) for i in range(MAX_PAGE_SIZE - 1)]
+        pr_page = [hit(1000 + i) for i in range(MAX_PAGE_SIZE)]
+
+        def api_lag(_method: str, path: str, *, params: dict | None = None, **_: Any) -> Any:
+            if path == f"repos/{REPO}/issues":
+                return page1 if (params or {}).get("page", 1) == 1 else pr_page
+            if path == "search/issues":
+                # Search index lag: misses #2000, returns only #1.
+                return {"total_count": 1, "incomplete_results": False, "items": [old_issue]}
+            raise AssertionError(path)
+
+        merged = github_forge().issue_list(api_lag, REPO, {"state": "open", "labels": [LABEL], "limit": 100})
+        self.assertEqual([2000, 1], [item["number"] for item in merged["issues"]])
+        self.assertFalse(merged["truncated"])
+
+        def api_incomplete(_method: str, path: str, *, params: dict | None = None, **_: Any) -> Any:
+            if path == f"repos/{REPO}/issues":
+                return pr_page
+            if path == "search/issues":
+                return {"total_count": 1, "incomplete_results": True, "items": []}
+            raise AssertionError(path)
+
+        timed_out = github_forge().issue_list(api_incomplete, REPO, {"state": "open", "labels": [LABEL], "limit": 100})
+        self.assertEqual([], timed_out["issues"])
+        self.assertTrue(timed_out["truncated"])
+
+        def api_total_more(_method: str, path: str, *, params: dict | None = None, **_: Any) -> Any:
+            if path == f"repos/{REPO}/issues":
+                return pr_page
+            if path == "search/issues":
+                return {"total_count": 5, "incomplete_results": False, "items": [old_issue]}
+            raise AssertionError(path)
+
+        partial = github_forge().issue_list(api_total_more, REPO, {"state": "open", "labels": [LABEL], "limit": 100})
+        self.assertEqual([1], [item["number"] for item in partial["issues"]])
+        self.assertTrue(partial["truncated"])
+
+    def test_unquotable_label_skips_search_fallback(self):
+        pr_page = [hit(1000 + i) for i in range(MAX_PAGE_SIZE)]
+        calls: list[str] = []
+
+        def api(_method: str, path: str, **_: Any) -> Any:
+            calls.append(path)
+            if path == f"repos/{REPO}/issues":
+                return pr_page
+            raise AssertionError(f"search fallback must not run for unquotable label: {path}")
+
+        answer = github_forge().issue_list(api, REPO, {"state": "open", "labels": ['team "core"'], "limit": 100})
+        self.assertEqual([], answer["issues"])
+        self.assertTrue(answer["truncated"])
+        self.assertNotIn("search/issues", calls)
+
+
 if __name__ == "__main__":
     unittest.main()

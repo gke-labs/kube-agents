@@ -18048,6 +18048,77 @@ class TestRemediationPrPaging(HarnessTestCase):
         self.assertEqual(len(listed), len(prs))
         self.assertEqual(len({p["number"] for p in listed}), len(prs))
 
+    def test_closed_historical_prs_at_cap_do_not_brick_audit_when_open_backlog_is_small(self):
+        shared_open = pr(10, f"platform-agent/fix-{AUDIT}-shared", state="OPEN")
+        closed_prs = [shared_open] + [
+            pr(i + 11, f"platform-agent/fix-{AUDIT}-{i}", state="CLOSED")
+            for i in range(audit_report.MAX_PR_PAGE - 1)
+        ]
+        older_open = pr(1, f"platform-agent/fix-{AUDIT}-open-1", state="OPEN")
+        self.harness.replies = {
+            "proposal-list state=all": proposals_view(closed_prs),
+            "proposal-list state=open": proposals_view([shared_open, older_open]),
+        }
+        listed = audit_report.list_remediation_prs("acme/fleet", AUDIT)
+        nums = [p["number"] for p in listed]
+        self.assertEqual(len(nums), len(set(nums)))
+        self.assertIn(1, nums)
+        self.assertIn(10, nums)
+        self.assertEqual(len(nums), audit_report.MAX_PR_PAGE + 1)
+
+    def test_unlabelled_forge_historical_closed_prs_warn_and_open_backlog_raises(self):
+        audit_report._CAPABILITIES.clear()
+        audit_report._LABELS.clear()
+        audit_report._VIEWER_LOGINS.clear()
+        marker = audit_report.remediation_stream_marker(AUDIT)
+        author = Recorder.VIEWER.removesuffix("[bot]")
+        closed_proposals = [
+            {
+                "number": i + 1,
+                "source": f"platform-agent/fix-{AUDIT}-{i}",
+                "target": "main",
+                "state": "closed",
+                "url": f"https://example.invalid/pull/{i + 1}",
+                "body": f"fix\n{marker}",
+                "author": author,
+                "sourceRepo": "acme/fleet",
+                "labels": [],
+            }
+            for i in range(audit_report.MAX_PR_PAGE)
+        ]
+        self.harness.replies = {
+            "capabilities": NO_ISSUES_NO_LABELS,
+            "proposal-list": {
+                "proposals": closed_proposals,
+                "count": len(closed_proposals),
+                "truncated": False,
+            },
+        }
+        listed = audit_report.list_remediation_prs("acme/fleet", AUDIT)
+        self.assertEqual(len(listed), audit_report.MAX_PR_PAGE)
+
+        open_proposals = [
+            {
+                "number": i + 1,
+                "source": f"platform-agent/fix-{AUDIT}-{i}",
+                "target": "main",
+                "state": "open",
+                "url": f"https://example.invalid/pull/{i + 1}",
+                "body": f"fix\n{marker}",
+                "author": author,
+                "sourceRepo": "acme/fleet",
+                "labels": [],
+            }
+            for i in range(audit_report.MAX_PR_PAGE)
+        ]
+        self.harness.replies["proposal-list"] = {
+            "proposals": open_proposals,
+            "count": len(open_proposals),
+            "truncated": False,
+        }
+        with self.assertRaises(audit_report.GitHubLookupError):
+            audit_report.list_remediation_prs("acme/fleet", AUDIT)
+
 
 # --------------------------------------------------------------------------- #
 # Acknowledging a /remediate that worked
