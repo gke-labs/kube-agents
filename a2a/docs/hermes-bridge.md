@@ -463,20 +463,23 @@ without `API_SERVER_KEY`, so the executor needs it. The rendered bridge sets it 
 trace. With no key the bridge is refused at start, whether `BRIDGE_EXECUTOR` is `api` or
 unset.
 
-Two answers refuse a request before the agent runs anything, and neither names a failure reason
-(`X-Hermes-Failure-Reason`): a 429 is the API server's refusal at its concurrent-run cap,
-`gateway.api_server.max_concurrent_runs`, and a 503 is its refusal while the gateway drains its
-work before it stops. The bridge sends the request again for up to five minutes
-(`DefaultAPIRunCapRetry` in `api.go`): the first wait is a second, each wait doubles up to ten
-seconds, and no wait is shorter than the `Retry-After` the server sends. Every attempt carries the
+A 429 at the API server's concurrent-run cap, `gateway.api_server.max_concurrent_runs`, and a 503
+while the gateway drains its work refuse a request before the agent runs anything and ask the
+client to send it again. Neither names a failure reason (`X-Hermes-Failure-Reason`), and each
+names its own error code: `rate_limit_exceeded` and `gateway_draining`. The bridge sends such a
+request again for up to five minutes (`DefaultAPIRunCapRetry` in `api.go`): the first wait is a
+second, each wait doubles up to ten seconds, and no wait is shorter than the `Retry-After` the
+server sends. The waits also end inside the first half of the time the task's deadline leaves at
+the first refusal, so a turn the server admits late keeps the other half. Every attempt carries the
 request's `Idempotency-Key`; at the Hermes release `tags.env` pins, the server answers both
 refusals before it reads the key, so a refused attempt leaves nothing stored under it. While it
 waits, the task is `working` and holds its worker, and the heartbeat counts the wait as running
-time. A cancel or a shutdown ends the wait. A wait that would pass the window or the task's
-deadline is not started, and the last refusal ends the task: a 429 as `hermes-rate-limited`, a 503
-as `hermes-api-failed`. The card synthesis turn ("Activity" below) retries the same way inside its
-own four-minute limit (`cardSynthesisTimeout` in `kanban.go`), and falls back to the cards' joined
-reports when that runs out. A 429 or a 503 that names a failure reason is not retried.
+time. A cancel or a shutdown ends the wait. A wait that would end past either limit is not
+started, and the last refusal ends the task: a 429 as `hermes-rate-limited`, a 503 as
+`hermes-api-refused`. The card synthesis turn ("Activity" below) retries the same way, so it waits
+at most two minutes of its own four-minute limit (`cardSynthesisTimeout` in `kanban.go`), and
+falls back to the cards' joined reports when the wait runs out. A 429 or a 503 that names a
+failure reason or another error code is not retried.
 
 A kanban card the persona creates completes after the turn has answered, and the API server
 has no channel to push that completion back. So before a task's first turn the bridge records the
@@ -840,7 +843,9 @@ route gives every turn running in that session upstream's hard interrupt and pro
 pair `/v1/runs/{run_id}/stop` uses, interrupts a turn whose agent did not exist yet as soon as it
 does, and answers once they have ended or after 10 s; the bridge waits up to 15 s and holds the
 session's turn meanwhile. A stopped turn's `kanban_create` is refused. A server without the
-route answers 404, logged, and the turn runs on. A shutdown and the deadline send no stop.
+route answers 404, logged, and the turn runs on. A shutdown and the deadline send no stop, and
+neither does a cancel that ends the wait between two refused attempts ("Executors" above), since
+no turn started.
 Turns on one session run one at a time; a task still waiting for the previous turn
 when its deadline passes ends `reason: session-busy - waited <d> for the session's previous
 turn; no request was sent`, and one cancelled while waiting ends `canceled-before-start`. The
@@ -848,11 +853,11 @@ failures name themselves in the status message:
 
 | Reason                          | When                                                                                                                                                                                                 | Eval harness class |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
-| `hermes-rate-limited`           | a 429 that outlasted its retry or names a failure reason, or `X-Hermes-Failure-Reason` names the provider's rate limit or billing                                                                    | infrastructure     |
+| `hermes-rate-limited`           | the run cap's 429 once its retry runs out, any other 429, or `X-Hermes-Failure-Reason` naming the provider's rate limit or billing                                                                   | infrastructure     |
 | `hermes-api-unreachable`        | no response: still refused after the two-minute retry, the task's deadline passed before any connection, or the connection failed                                                                    | infrastructure     |
-| `hermes-api-refused`            | any other 4xx answer: the server refused the request before running a turn                                                                                                                           | infrastructure     |
+| `hermes-api-refused`            | the drain's 503 once its retry runs out, or any other 4xx answer: the server refused the request before running a turn                                                                               | infrastructure     |
 | `session-busy`                  | the deadline passed while the task waited for the session's previous turn; no request was sent                                                                                                       | infrastructure     |
-| `hermes-api-failed`             | a 5xx answer, or a 200 whose turn Hermes marks failed; the message carries the status, session and the error or a body tail                                                                          | persona            |
+| `hermes-api-failed`             | any other 5xx answer, or a 200 whose turn Hermes marks failed; the message carries the status, session and the error or a body tail                                                                  | persona            |
 | `hermes-api-unreadable`         | a 2xx answer that is not a chat completion with at least one choice                                                                                                                                  | persona            |
 | `hermes-api-read-failed`        | the response body broke off mid-read                                                                                                                                                                 | persona            |
 | `hermes-api-oversize`           | a 2xx body over the 8 MiB read cap (`apiResponseCap` in `api.go`); refused rather than truncated, with the limit named                                                                               | persona            |

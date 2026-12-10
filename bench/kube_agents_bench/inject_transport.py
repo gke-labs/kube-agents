@@ -510,8 +510,9 @@ REASON_HERMES_RATE_LIMITED = "hermes-rate-limited"
 # nothing to grade.
 REASON_HERMES_API_UNREACHABLE = "hermes-api-unreachable"
 # The API server refused the request with a 4xx other than 429 (a wrong key, a
-# missing route, a malformed body): it answers before any agent runs, so the
-# prompt never reached the persona.
+# missing route, a malformed body), or with its gateway drain's 503 once the
+# bridge's retry ran out: it answers before any agent runs, so the prompt
+# never reached the persona.
 REASON_HERMES_API_REFUSED = "hermes-api-refused"
 # The task waited out its deadline behind an earlier turn in the same session
 # and was never sent: the persona never saw the prompt.
@@ -537,7 +538,8 @@ INFRASTRUCTURE_REASONS = frozenset(
 )
 # The persona's reasons, graded: the hermes turn exited non-zero, or ran past
 # the bridge's own deadline; under the api executor, the API server answered
-# with a 5xx or a failed 200, an unparseable completion, a body that broke
+# with a 5xx other than its drain's refusal or a failed 200, an unparseable
+# completion, a body that broke
 # off mid-read, or a body over the bridge's read cap -- the turn's own failure, as a non-zero exit is for the subprocess, and
 # under the cli executor a child's stdout over the same cap. On
 # either executor, an answer the bridge withheld because it was the model's own

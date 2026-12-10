@@ -322,14 +322,15 @@ up on the provider's rate limit or billing, Hermes's exit 75 or the API server's
 `X-Hermes-Failure-Reason` header, or the API server's concurrent-run cap still answering 429
 once the bridge's retry runs out) and
 `hermes-api-unreachable` (the bridge never got a response from the pod's API server),
-`hermes-api-refused` (the API server answered a 4xx other than 429, before any turn ran) and
+`hermes-api-refused` (the API server refused the request before any turn ran: a 4xx other than
+429, or the gateway drain's 503 still answered once the bridge's retry runs out) and
 `session-busy` (the task's deadline passed while it waited for its session's previous turn, so
 no request was sent) and `internal-panic` (the bridge or the worker adapter recovered a panic
 while handling the task and ended it with no answer), and the worker adapter's `worker-evicted`
 and `bus-subscribe-failed` (`spawn-failed` is both), are infrastructure, the class the api
 transport gives an exhausted transport retry, because they say the executor lost the task rather
 than the persona failing it, the same line the profiles spec draws with `worker-evicted`; the
-persona's reasons, `hermes-exited-nonzero` and `deadline-exceeded`, the API server's 5xx or failed turn,
+persona's reasons, `hermes-exited-nonzero` and `deadline-exceeded`, the API server's other 5xx or failed turn,
 unparseable, broken-off or oversize answers (`hermes-api-failed`, `hermes-api-unreadable`,
 `hermes-api-read-failed`, `hermes-api-oversize`), a `cli` child's stdout over the same cap
 (`hermes-cli-oversize`), an answer the bridge withheld as the model's own

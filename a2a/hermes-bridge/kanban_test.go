@@ -454,6 +454,8 @@ func TestSynthesizeCardAnswer_RunCapRefusalIsRetried(t *testing.T) {
 			APIRunCapRetry: time.Minute,
 		},
 		apiClient: stub.srv.Client(),
+		// New's cap, which sendTurn's read of the refusal takes.
+		responseCap: apiResponseCap,
 	}
 	run := &taskRun{
 		origin: &lib.Envelope{TaskID: "task-synth-runcap", ContextID: "ctx-synth-runcap"},
