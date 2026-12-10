@@ -478,7 +478,8 @@ without one predates the Terraform and Helm engine, and has to be re-installed t
 
 A `helm upgrade` run by hand, for example with the
 [fleet example values file](/kube-agents/deploy/fleet-sizing/#applying-it), applies no CRDs
-either: apply `crds/` with `kubectl` first, as the operator mode does.
+either: apply `crds/` with `kubectl` first, as the operator mode does. On an install from before
+0.32.0, set `spec.mode` before that, as [Moving to the A2A stack](#moving-to-the-a2a-stack) says.
 
 ## Choosing what the run targets
 
@@ -684,8 +685,10 @@ is no switch back: the way back is the previous release
 
 The operator of an install from before 0.32.0 reads an absent `spec.mode` as `today`. Before the
 upgrade applies the new CRDs, it sets `spec.mode` to `today` where the field is absent, so the CRD
-default does not reach that operator. An upgrade that stops after the CRDs leaves the install on the
-stack it ran. Before you apply the CRDs by hand, set the field the same way:
+default does not reach that operator. An upgrade that stops after the CRDs and before the new
+operator runs leaves the install on the stack it ran. Before you apply the CRDs by hand, set the
+field the same way on each `PlatformAgent` whose `spec.mode` prints empty (the third command in
+[Before you start](#before-you-start)):
 `kubectl patch platformagent <name> -n <namespace> --type=merge -p '{"spec":{"mode":"today"}}'`.
 
 [`docs/designs/spec-mode-switch.md`](https://github.com/gke-labs/kube-agents/blob/main/docs/designs/spec-mode-switch.md)

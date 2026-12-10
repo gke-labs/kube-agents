@@ -2091,9 +2091,11 @@ helm uninstall kube-agents -n kubeagents-system
 
 - **CRDs** live in `crds/` and are installed by Helm on first install but never
   upgraded (a Helm limitation) — apply `k8s-operator/config/crd/bases/`
-  manually when upgrading across CRD changes. Automating this (pre-upgrade
-  hook) is deliberate follow-up scope; it first matters when upgrading between
-  two published releases.
+  manually when upgrading across CRD changes. From a release before 0.32.0, set
+  `spec.mode` first, as
+  [Moving to the A2A stack](https://gke-labs.github.io/kube-agents/install/upgrade/#moving-to-the-a2a-stack)
+  says. Automating this (pre-upgrade hook) is deliberate follow-up scope; it
+  first matters when upgrading between two published releases.
 - The CRD, RBAC and admission-policy manifests under this chart are generated
   copies of `k8s-operator/config/` — edit the source and run `make chart-sync`
   (CI enforces this via `make chart-check`). `make chart-check` also renders
