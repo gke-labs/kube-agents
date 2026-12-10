@@ -658,15 +658,24 @@ func TestAProjectIndexFailureEchoesNothing(t *testing.T) {
 	}
 }
 
-// An answer with no archive carries no project label, so it never empties
-// the project bank: the index is refused and nothing is deleted.
-func TestAnUnlabelledEmptyAnswerNeverEmptiesTheProjectBank(t *testing.T) {
+// An answer with no archive never empties the project bank, labelled
+// project or not: it has nothing to index, so the index is refused and
+// nothing is deleted.
+func TestAnEmptyAnswerNeverEmptiesTheProjectBank(t *testing.T) {
 	const repo = "acme/plans"
 	listProject(t, repo)
 	for name, answer := range map[string]func(w http.ResponseWriter){
 		"too large with no record root": func(w http.ResponseWriter) {
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": "SNAPSHOT_TOO_LARGE", "entries": []map[string]any{{"path": "src", "type": "tree"}}})
+		},
+		"labelled project, too large with no record root": func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "SNAPSHOT_TOO_LARGE", "role": "project", "entries": []map[string]any{{"path": "src", "type": "tree"}}})
+		},
+		"labelled project, no such path": func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": "PATH_NOT_FOUND", "role": "project"})
 		},
 		"labelled managed, too large": func(w http.ResponseWriter) {
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
