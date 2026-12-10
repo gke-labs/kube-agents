@@ -198,14 +198,16 @@ var (
 // type from the closed set and a ref its grammar parses; it is the only form
 // a project record's sources are read in. Any other entry OKF v0.2 allows (a
 // string, or a mapping without a closed-set type) is free-form: kept and
-// written back as it came, never checked and never tagged.
+// written back as it came, never checked and never tagged. A project record
+// refuses one (SourcesRefusal).
 type RecordSource struct {
 	Type string `json:"type" yaml:"type"`
 	Ref  string `json:"ref" yaml:"ref"`
 	// raw is the entry as written when it isn't exactly {type, ref} strings.
 	raw string
 	// bare marks a sources value written as one item, not a list
-	// (RecordSources); it is kept as raw, with no type, so nothing checks it.
+	// (RecordSources); it is kept as raw, with no type, so nothing checks it,
+	// and a project record counts it as no sources.
 	bare bool
 }
 
@@ -378,32 +380,27 @@ func SourceRefusal(src RecordSource) string {
 	return ""
 }
 
-// SourcesRefusal is why a project record's sources can't stand, or "". Every
-// typed entry must parse and at least one must be there; free-form entries
-// are skipped. With no typed entry, a mapping naming another type is
-// unknown-source-type and anything else is no-source. A shared record's
-// sources are never refused.
+// SourcesRefusal is why a project record's sources can't stand, or "". A
+// project record lists typed entries alone, at least one, and each must
+// parse: the first entry that is free-form (a string, or a mapping without a
+// closed-set type) is unknown-source-type, and the first typed entry that
+// fails is its own refusal. A sources value that isn't a list counts as none,
+// so it is no-source. A shared record's sources are never refused.
 func SourcesRefusal(sources []RecordSource) string {
-	typed, otherType := false, false
+	listed := false
 	for _, src := range sources {
-		if !sourceIsTyped(src) {
-			if strings.TrimSpace(src.Type) != "" {
-				otherType = true
-			}
+		if src.bare {
 			continue
 		}
+		listed = true
 		if why := SourceRefusal(src); why != "" {
 			return why
 		}
-		typed = true
 	}
-	switch {
-	case typed:
-		return ""
-	case otherType:
-		return SourceRefusalUnknownType
+	if !listed {
+		return SourceRefusalNone
 	}
-	return SourceRefusalNone
+	return ""
 }
 
 // OutcomeEvent is the structured payload carried inside the DataPart of an
@@ -518,7 +515,7 @@ type RecordMeta struct {
 	Supersedes   []string       `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	SupersededBy string         `json:"superseded_by,omitempty" yaml:"superseded_by,omitempty"`
 	// Sources are the items the record's claim rests on. A project record
-	// needs a typed one (SourcesRefusal); on a shared record they're never
+	// takes typed ones alone (SourcesRefusal); on a shared record they're never
 	// refused, and only passing typed entries are tagged.
 	Sources RecordSources `json:"sources,omitempty" yaml:"sources,omitempty"`
 }
