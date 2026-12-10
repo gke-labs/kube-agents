@@ -22,7 +22,8 @@ thread, off the proxy's event loop, so records never contend for the file.
 
 Designed to be registered in `litellm_settings.callbacks` alongside the
 always-on hooks (`litellm_thinking_replay_callback.proxy_handler_instance`,
-`litellm_cache_control_strip_callback.proxy_handler_instance`). Never mutates the
+`litellm_cache_control_strip_callback.proxy_handler_instance`,
+`litellm_gemma_batch_hint_callback.proxy_handler_instance`). Never mutates the
 live request or response payload in place, and logs a once-per-path warning to
 stderr if a write fails rather than breaking inference.
 """
