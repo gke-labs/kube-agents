@@ -805,6 +805,13 @@ type PlatformAgentReconciler struct {
 	// answers a fixed start, and for the version read
 	// (a2aBusRunningVersionOf), which busConfigLoadTime doesn't serve.
 	busVarz func(ctx context.Context, agent *agentv1alpha1.PlatformAgent, pod *corev1.Pod) (a2aBusVarz, error)
+	// proxyGeneration stands in for reading a proxy replica's loaded profile
+	// map generation from its metrics port (readProxyGeneration), in tests.
+	proxyGeneration proxyGenerationReader
+	// profileIdentitiesWrittenAt stands in for reading when the identities
+	// Secret was written (a2aBusConfigWrittenAt), in tests: the fake client
+	// keeps no managedFields.
+	profileIdentitiesWrittenAt func(live *corev1.Secret) (time.Time, bool)
 	// busConfigWrittenAt stands in for reading when the live bus config
 	// Secret was written (a2aBusConfigWrittenAt), in tests: the fake client
 	// keeps no managedFields.
