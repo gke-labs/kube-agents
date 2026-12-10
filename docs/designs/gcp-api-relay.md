@@ -133,8 +133,11 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    returns the upstream status code, `Content-Type` and body unchanged, except on a route
    that carries a projection (the two GKE cluster reads below): its 2xx body is cut down to
    the fields the route names, and a 2xx body the projection cannot read is a 502
-   `UPSTREAM_UNEXPECTED` rather than relayed. What the broker
-   answers on its own account, each with a `code` the caller can branch on:
+   `UPSTREAM_UNEXPECTED` rather than relayed. For a caller of `REDACTED_OUTPUT_ROLES` (the
+   profile and session roles, which the route table does not admit on this route) the body
+   then goes through `redact_reply_body`, as an MCP relay reply does, and a body that the
+   function cannot process is a 502 `UPSTREAM_UNEXPECTED` rather than relayed. What the
+   broker answers on its own account, each with a `code` the caller can branch on:
 
    | Condition                                                                         | Status | `code`                         |
    | --------------------------------------------------------------------------------- | ------ | ------------------------------ |
@@ -147,6 +150,7 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    | The broker could not obtain its own credential                                    | 503    | `RELAY_CREDENTIAL_UNAVAILABLE` |
    | No relay armed on the handler (only a test reaches this)                          | 503    | `API_RELAY_DISABLED`           |
    | A projected route's 2xx body the projection cannot read                           | 502    | `UPSTREAM_UNEXPECTED`          |
+   | A body that `redact_reply_body` cannot process                                    | 502    | `UPSTREAM_UNEXPECTED`          |
 
    The over-cap remedy is a smaller `pageSize`, which every listed endpoint supports; the
    message says so.
@@ -155,13 +159,16 @@ it saw must be what is forwarded; the query check is also what keeps a byte`http
    decision and exactly one verdict after it. The request id is minted by the broker, so the
    lines of one request share it. A read with a body that names one resource (today
    `entries:list`) writes one more line between the two, when its body passes the route's
-   check:
+   check. An answer that `redact_reply_body` changed writes one more line ahead of the
+   forwarded line, with the count of the replaced shapes alone. Neither of these two lines
+   is an audit line:
 
    ```
    api request_id=%s principal=%s host=%s path=%s
    api rejected request_id=%s code=%s reason=%s
    api blocked request_id=%s rule=%s
    api body checked request_id=%s rule=%s resource=%s
+   api reply redacted request_id=%s shapes=%d
    api forwarded request_id=%s host=%s status=%d bytes=%d duration_ms=%d[ resource=%s]
    ```
 

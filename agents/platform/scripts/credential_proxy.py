@@ -1151,6 +1151,16 @@ API_RELAY_REFUSED_STATUS = "blocked"
 # rule of a profile caller (_api_relay_body): the text of the policy's own
 # refusal line.
 API_RELAY_BLOCKED_LOG = "api blocked request_id=%s rule=%s"
+# The line of an answer that `redact_reply_body` changed for a caller of
+# REDACTED_OUTPUT_ROLES, on the MCP relay's pattern: the count alone, and no
+# audit mapping.
+API_RELAY_REPLY_REDACTED_LOG = "api reply redacted request_id=%s shapes=%d"
+# The verdict line and the answer for a body that `redact_reply_body` cannot
+# process: a 502 with the code of a body that a projection cannot read, and
+# the exception type, never its message.
+API_RELAY_REPLY_UNREDACTABLE_LOG = "api reply unredactable request_id=%s host=%s rule=%s status=%d type=%s"
+API_RELAY_REPLY_UNREDACTABLE_MESSAGE = "the upstream answer could not pass the reply redaction of this route"
+API_RELAY_UPSTREAM_UNEXPECTED_CODE = "UPSTREAM_UNEXPECTED"
 # The width a principal is logged at, on the exec route's audit records and
 # the relay's lines alike. The value comes from the TokenReview, not from the
 # request, and a ServiceAccount username truncated at the default 64 loses
@@ -3029,7 +3039,9 @@ CALLER_ROLES = (
 
 # The roles whose `/v1/exec` output the broker passes through
 # `redact_tool_output` before answering: the callers whose model reads the
-# answer with nothing between it and the broker. The shell is not one: its
+# answer with nothing between it and the broker. The Cloud API relay's
+# handler has the same step for them (`_handle_api_relay`); the route table
+# admits neither role on that relay (ROUTE_ROLES). The shell is not one: its
 # commands run for the gateway's Hermes runtime, whose terminal-output
 # redaction, with the patterns deploy/docker/patches/credential_redaction.py
 # adds, masks them before the model reads them. The scope Job's answers feed
@@ -11943,7 +11955,7 @@ class ReplyBodyNotUtf8Text(ValueError):
 def redact_reply_body(
     body: bytes, role: str | None, roles: frozenset[str] = REDACTED_OUTPUT_ROLES
 ) -> tuple[bytes, int]:
-    """A JSON reply body (the MCP relay's, an audit report read) as the caller receives it, and the count.
+    """A reply body (the MCP relay's, an audit report read, the Cloud API relay's answer) as the caller receives it, and the count.
 
     For a role in ``roles`` (REDACTED_OUTPUT_ROLES unless the caller names
     another set) the reply is parsed and every string value redacted, so a token inside a tool result's text is matched on the
@@ -11955,7 +11967,7 @@ def redact_reply_body(
     while the upstream's bytes carry it. A reply that does not parse is
     redacted as UTF-8 text too. The
     tool-output form keeps a JSON escape whole, so the text pass leaves JSON
-    that parses. The MCP relay refuses an over-cap reply whole
+    that parses. The MCP relay and the Cloud API relay refuse an over-cap reply whole
     rather than cutting it, and the report store answers whole reports, so
     there is no cut to carry the redaction across.
 
@@ -21642,12 +21654,16 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         a profile caller `profile_api_relay_refusal`, the upstream request with exactly the broker's two headers (and its own
         `Content-Type` on a read with a body), and the
         passthrough of the upstream's status, `Content-Type` and body (a 2xx body
-        cut down by the route's projection, when it has one). Two
+        cut down by the route's projection, when it has one; for a caller of
+        REDACTED_OUTPUT_ROLES the body goes through `redact_reply_body`, and a
+        body that the function cannot process is answered 502). Two
         audit lines per request, on the exec route's pattern: one before the
         decision and exactly one verdict -- rejected, blocked, forwarded, or
         one of the upstream failures. A read with a body that names one
         resource writes a third line between them, API_RELAY_BODY_CHECKED_LOG,
-        which is no audit line. Each audit line carries the exec route's
+        which is no audit line; an answer that `redact_reply_body` changed
+        writes API_RELAY_REPLY_REDACTED_LOG ahead of the verdict, which is no
+        audit line either. Each audit line carries the exec route's
         tool-execution audit mapping, under API_RELAY_AUDIT_TOOL and the host's
         service word: started, then rejected, blocked, completed (a forwarded
         answer, whatever its status) or failed. `host` and `path` are caller text and go through
@@ -21903,6 +21919,33 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
                 except scope_exclude.ExcludedCluster as exc:
                     self._refuse_excluded_cluster(exc, request_id, audit, lambda _status: None)
                     return
+        # For a caller of REDACTED_OUTPUT_ROLES the answer goes through
+        # `redact_reply_body`, as the MCP relay's reply does; each other role
+        # gets the bytes as they came. After the projection and the listing
+        # filter, so it reads the body that is sent, and before the forwarded
+        # line and the Content-Length, which carry that body's length. The body
+        # is whole: an answer over the cap was refused above. A body that the
+        # function cannot process is answered 502 rather than relayed, as a
+        # body that a projection cannot read is.
+        try:
+            reply_body, redacted = redact_reply_body(upstream.body, principal.role if principal else None)
+        except Exception as exc:  # noqa: BLE001 - every failure is the one answer
+            LOGGER.warning(
+                API_RELAY_REPLY_UNREDACTABLE_LOG,
+                request_id,
+                host,
+                decision.rule_id,
+                upstream.status,
+                type(exc).__name__,
+                extra=audit(AUDIT_STATUS_FAILED, duration_ms=duration_ms),
+            )
+            self._json(
+                HTTPStatus.BAD_GATEWAY,
+                {"error": API_RELAY_REPLY_UNREDACTABLE_MESSAGE, "code": API_RELAY_UPSTREAM_UNEXPECTED_CODE},
+            )
+            return
+        if redacted:
+            LOGGER.info(API_RELAY_REPLY_REDACTED_LOG, request_id, redacted)
         # `resource` has passed the route's body check, so it is logged as it is. The
         # audit mapping stays identifiers and outcomes.
         LOGGER.info(
@@ -21910,7 +21953,7 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
             request_id,
             host,
             upstream.status,
-            len(upstream.body),
+            len(reply_body),
             duration_ms,
             API_RELAY_RESOURCE_LOG_SUFFIX.format(resource) if resource else "",
             extra=audit(AUDIT_STATUS_COMPLETED, duration_ms=duration_ms, upstream_status=upstream.status),
@@ -21918,9 +21961,9 @@ class CredentialProxyHandler(_RequestReadDeadline, BaseHTTPRequestHandler):
         self.send_response(upstream.status)
         if upstream.content_type:
             self.send_header("Content-Type", sanitize_header(upstream.content_type))
-        self.send_header("Content-Length", str(len(upstream.body)))
+        self.send_header("Content-Length", str(len(reply_body)))
         self._end_headers()
-        self.wfile.write(upstream.body)
+        self.wfile.write(reply_body)
 
     def _api_relay_body(
         self, request_id: str, rule_id: str, audit: Callable[..., dict[str, Any]]

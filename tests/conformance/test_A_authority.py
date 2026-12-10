@@ -3017,6 +3017,79 @@ class A3AProfileWorkerReachesOnlyItsTasksTarget(unittest.TestCase):
         self.assertLess(asked, handler.index('self._relay_authorization("api"'))
         self.assertLess(asked, handler.index("self._relay_fetch("))
 
+    def test_A3_the_relay_handler_redacts_the_answer_for_a_caller_whose_model_reads_it(self) -> None:
+        # The C1 rows hold redact_reply_body itself: the roles it redacts for,
+        # and what it removes. This one drives the handler with an upstream and
+        # a redaction that stand in, so a handler that stops passing its answer
+        # through the function, or does not send what the function returns, is
+        # red, and an edit of the function itself is those rows'. ROUTE_ROLES
+        # admits neither the profile role (the route row above) nor the session
+        # role on the relay: the handler is called as the route would call it
+        # once a role is admitted.
+        cp = h.credential_proxy
+        page = json.dumps({"timeSeries": [{"metric": {"labels": {"note": "as the upstream wrote it"}}}]}).encode()
+        # Shorter than the upstream's body, so a length of the wrong body is seen.
+        redacted_page = b'{"answer": "of the stand-in"}'
+        asked_with: list = []
+
+        def redaction(*args: object, **kwargs: object) -> tuple[bytes, int]:
+            asked_with.append((args, kwargs))
+            return redacted_page, 1
+
+        class Upstream:
+            def authorization_header(self) -> str:
+                return "Bearer broker-token"
+
+            def fetch(self, *args: object, **kwargs: object) -> object:
+                return cp.ApiRelayResponse(status=200, content_type="application/json", body=page)
+
+        def answer_for(role: str) -> tuple[dict, bytes]:
+            handler = cp.CredentialProxyHandler.__new__(cp.CredentialProxyHandler)
+            handler.principal = cp.Principal(
+                workload="system:serviceaccount:ns:caller", role=role, pod="p", pod_uid="u",
+                task=types.SimpleNamespace(report_only=False), task_target=self.TARGET,
+            )
+            handler.command = "GET"
+            handler.path = cp.API_RELAY_PREFIX + "monitoring.googleapis.com/v3/projects/proj-a/timeSeries?pageSize=5"
+            handler.headers = email.message.Message()
+            handler.universe_domain = cp.credential_proxy_client.DEFAULT_UNIVERSE_DOMAIN
+            handler.api_relay, handler.exclusions = Upstream(), self._relay_exclusions()
+            sent: dict = {"headers": {}, "refused": None}
+            handler._json = lambda status, payload: sent.update(refused=(int(status), payload))
+            handler.send_response = lambda status: sent.update(status=int(status))
+            handler.send_header = lambda name, value: sent["headers"].update({name: value})
+            handler._end_headers = lambda: None
+            handler.wfile = io.BytesIO()
+            with mock.patch.object(cp, "redact_reply_body", redaction):
+                handler._handle_api_relay()
+            return sent, handler.wfile.getvalue()
+
+        # The handler asks for each caller, with the upstream's body, the
+        # caller's role and no set of its own: the function decides by the role
+        # (the shell's runtime redacts on its own side, and the function passes
+        # its bytes as they came).
+        for role in (cp.CALLER_ROLE_PROFILE, cp.CALLER_ROLE_SESSION, cp.CALLER_ROLE_SHELL):
+            with self.subTest(caller=role):
+                del asked_with[:]
+                sent, body = answer_for(role)
+                self.assertIsNone(sent["refused"])
+                self.assertEqual(200, sent["status"])
+                self.assertEqual([((page, role), {})], asked_with)
+                self.assertEqual(redacted_page, body)
+                # The length that is sent is the length of the body that is sent.
+                self.assertEqual(str(len(redacted_page)), sent["headers"]["Content-Length"])
+        # And the step reads the body that is sent: after the projection and the
+        # listing filter, ahead of the forwarded line and of the write.
+        source = h.text("credential_proxy")
+        handler = source[source.index("def _handle_api_relay"):]
+        handler = handler[: handler.index("\n    def ", 1)]
+        step = handler.index("reply_body, redacted = redact_reply_body(upstream.body, principal.role if principal else None)\n")
+        self.assertLess(handler.index("projection(upstream.body)"), step)
+        self.assertLess(handler.index("cluster_metadata_scope.filtered_cluster_list("), step)
+        self.assertLess(step, handler.index('"api forwarded request_id='))
+        self.assertLess(step, handler.index("self.wfile.write(reply_body)"))
+        self.assertNotIn("self.wfile.write(upstream.body)", handler)
+
     def test_A3_the_relay_strip_reads_a_credential_key_in_each_form_the_profile_check_reads(self) -> None:
         # For each role, the relay removes the query keys that can put another
         # credential in the place of the broker's. It must read a key as the

@@ -1229,6 +1229,16 @@ MUTATIONS: list[Mutation] = [
         "calls the function stays green while the relay holds a profile to nothing",
     ),
     Mutation(
+        "A3-relay-handler-skips-the-answer-redaction",
+        "agents/platform/scripts/credential_proxy.py",
+        ('            reply_body, redacted = redact_reply_body(upstream.body, principal.role if principal else None)\n',
+         '            reply_body, redacted = upstream.body, 0\n'),
+        "test_A3_the_relay_handler_redacts_the_answer_for_a_caller_whose_model_reads_it",
+        "write the upstream's bytes as they came and keep redact_reply_body "
+        "itself, so each row that calls the function stays green while the "
+        "relay's answer goes through no redaction for any role",
+    ),
+    Mutation(
         "A3-relay-strip-reads-one-letter-case",
         "agents/platform/scripts/credential_proxy.py",
         ('    return api_relay_query_key(pair).lower() in API_RELAY_STRIPPED_QUERY_KEYS\n',
