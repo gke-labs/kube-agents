@@ -13,7 +13,7 @@ import (
 
 const (
 	// capBucketMinBytes is the byte limit the provision Job creates the
-	// bucket with (`--max-bytes=256MiB`).
+	// bucket with (`--max-bucket-size=268435456`, 256 MiB).
 	capBucketMinBytes = 256 << 20
 
 	// capBucketCheckInterval paces the config check. A subject transform on
@@ -79,9 +79,12 @@ func capBucketDrift(cfg jetstream.StreamConfig) []string {
 // verifier that restarts, or was not running across the drift, does not
 // have it.
 //
-// A check that cannot read the config leaves everything as it stands.
+// A check that cannot read the config leaves everything as it stands. Until
+// one check has read it, the guard refuses every read and readiness is
+// false, as while drifted.
 type driftGuard struct {
 	mu        sync.Mutex
+	checked   bool
 	drifted   bool
 	lastClean uint64
 	openFrom  uint64
@@ -95,12 +98,20 @@ func (g *driftGuard) isDrifted() bool {
 	return g.drifted
 }
 
-// refuses reports whether a read at revision is refused: every read while
-// drifted, and afterwards each revision inside a window drift covered.
+// isChecked reports whether any check has read the bucket's config.
+func (g *driftGuard) isChecked() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.checked
+}
+
+// refuses reports whether a read at revision is refused: every read before
+// the first check and while drifted, and afterwards each revision inside a
+// window drift covered.
 func (g *driftGuard) refuses(revision uint64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.drifted {
+	if !g.checked || g.drifted {
 		return true
 	}
 	for _, w := range g.windows {
@@ -116,6 +127,7 @@ func (g *driftGuard) refuses(revision uint64) bool {
 func (g *driftGuard) observe(drifted bool, lastSeq uint64) (changed bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.checked = true
 	switch {
 	case drifted && !g.drifted:
 		g.drifted, g.openFrom = true, g.lastClean+1
@@ -169,6 +181,26 @@ func (g *driftGuard) check(ctx context.Context, log *slog.Logger, js jetstream.J
 	log.Info("the cap bucket's provisioned settings are back; verifying again, "+
 		"except entries written while they were not",
 		"stream", capability.Stream, "last_sequence", info.State.LastSeq)
+}
+
+// checkFirst runs check every interval until one has read the bucket's
+// config, so the verifier subscribes only once it has a verdict. It returns
+// ctx's error if ctx ends first, and errBusClosed if the bus connection ends
+// for good.
+func (g *driftGuard) checkFirst(ctx context.Context, log *slog.Logger, js jetstream.JetStream, busClosed <-chan struct{}, interval time.Duration) error {
+	for {
+		g.check(ctx, log, js)
+		if g.isChecked() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-busClosed:
+			return errBusClosed
+		case <-time.After(interval):
+		}
+	}
 }
 
 // watch runs check every interval until ctx ends.

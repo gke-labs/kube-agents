@@ -1977,6 +1977,8 @@ type a2aBusStream struct {
 	// SubjectTransform is true when the stream rewrites the subjects of the
 	// messages it stores.
 	SubjectTransform bool
+	// Origins names the streams it mirrors or sources from.
+	Origins []string
 }
 
 // busMigrationStreamsOverCap says why a one to three migration can't start,
@@ -2105,6 +2107,7 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 			if stream.Config.RePublish != nil {
 				st.RePublishDest = stream.Config.RePublish.Dest
 			}
+			st.Origins = jszOriginNames(stream.Config.Mirror, stream.Config.Sources)
 			streams[stream.Name] = st
 		}
 	}
@@ -2114,6 +2117,21 @@ func decodeA2AJsz(url string, body io.Reader) (map[string]a2aBusStream, error) {
 // jszObjectSet is true when a /jsz config field holds an object rather than
 // being absent or null.
 func jszObjectSet(raw json.RawMessage) bool { return len(raw) != 0 && string(raw) != "null" }
+
+// jszOriginNames is the names of the streams a /jsz stream config's mirror and
+// sources name, mirror first; one it can't decode is left out.
+func jszOriginNames(mirror json.RawMessage, sources []json.RawMessage) []string {
+	var names []string
+	for _, raw := range append([]json.RawMessage{mirror}, sources...) {
+		var origin struct {
+			Name string `json:"name"`
+		}
+		if jszObjectSet(raw) && json.Unmarshal(raw, &origin) == nil && origin.Name != "" {
+			names = append(names, origin.Name)
+		}
+	}
+	return names
+}
 
 // reasonA2ABusMigrationLegUnknown is the Warning for a run whose leg this
 // operator does not run.

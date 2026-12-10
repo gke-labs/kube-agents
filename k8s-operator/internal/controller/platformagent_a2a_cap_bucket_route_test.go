@@ -65,13 +65,17 @@ func TestTheCapBucketsRoutes(t *testing.T) {
 		capStream:      {Sources: 1, Mirror: true, SubjectTransform: true, RePublishDest: "x.>"},
 		a2aTasksStream: {RePublishDest: "$KV.cap.>"},
 		"TOPICS-STATE": {RePublishDest: ">"},
-		"DIRECTORY":    {RePublishDest: "a2a.agents.>"},
+		"DIRECTORY":    {RePublishDest: "a2a.agents.>", Origins: []string{a2aTasksStream}},
+		"BACKUP":       {Origins: []string{capStream}},
+		"SOURCER":      {Origins: []string{"OTHER", capStream}},
 	})
 	want := []string{
 		`KV_cap sources from 1 other stream(s)`,
 		`KV_cap mirrors another stream`,
 		`KV_cap rewrites the subjects it stores`,
 		`KV_cap republishes onto "x.>"`,
+		`stream "BACKUP" copies KV_cap`,
+		`stream "SOURCER" copies KV_cap`,
 		`stream "TASKS" republishes onto "$KV.cap.>"`,
 		`stream "TOPICS-STATE" republishes onto ">"`,
 	}
@@ -111,6 +115,7 @@ func TestTheJszReportDecodesEachStreamsRoutes(t *testing.T) {
 		{Name: "KV_" + a2aCapBucket, Subjects: []string{"$KV.cap.>"}, Sources: []*nats.StreamSource{{Name: "OTHER"}},
 			SubjectTransform: &nats.SubjectTransformConfig{Source: "$KV.cap.hop.*.*", Destination: "$KV.cap.root.{{wildcard(2)}}"}},
 		{Name: "MIRRORED", Mirror: &nats.StreamSource{Name: a2aTasksStream}},
+		{Name: "CAP-BACKUP", Mirror: &nats.StreamSource{Name: "KV_" + a2aCapBucket}},
 	} {
 		if _, err := js.AddStream(cfg); err != nil {
 			t.Fatalf("add %s: %v", cfg.Name, err)
@@ -136,6 +141,14 @@ func TestTheJszReportDecodesEachStreamsRoutes(t *testing.T) {
 	}
 	if !got["MIRRORED"].Mirror || got[a2aTasksStream].Mirror || got["KV_"+a2aCapBucket].Mirror {
 		t.Errorf("mirror flags: MIRRORED %v, TASKS %v, KV_cap %v", got["MIRRORED"].Mirror, got[a2aTasksStream].Mirror, got["KV_"+a2aCapBucket].Mirror)
+	}
+	for name, want := range map[string][]string{"MIRRORED": {a2aTasksStream}, "CAP-BACKUP": {"KV_" + a2aCapBucket}, "KV_" + a2aCapBucket: {"OTHER"}, a2aTasksStream: nil} {
+		if o := got[name].Origins; !slices.Equal(o, want) {
+			t.Errorf("%s origins = %q, want %q", name, o, want)
+		}
+	}
+	if r := capBucketRoutes(got); !slices.Contains(r, `stream "CAP-BACKUP" copies KV_cap`) {
+		t.Errorf("routes from a real report %q lack the bucket's copy", r)
 	}
 }
 

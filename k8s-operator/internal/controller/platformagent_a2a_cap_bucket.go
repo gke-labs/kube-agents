@@ -105,8 +105,9 @@ const (
 	capBucketReasonHealthy = "Healthy"
 	// capBucketReasonNearFull: it holds a2aCapBucketNearFullPercent or more.
 	capBucketReasonNearFull = "NearFull"
-	// capBucketReasonUnprovisionedRoute: the bucket sources, mirrors or
-	// republishes, or another stream republishes into its subjects. The
+	// capBucketReasonUnprovisionedRoute: the bucket sources, mirrors,
+	// republishes or rewrites the subjects it stores, or another stream
+	// republishes into its subjects or mirrors or sources from it. The
 	// provision Job gives no stream any of these, and the capability
 	// verifier refuses every entry they put in the bucket (and every read
 	// while the bucket itself has one), so the condition says which.
@@ -152,8 +153,9 @@ func (p *BusStreamPoller) pollCapBucketFill(ctx context.Context, agent *agentv1a
 
 // capBucketRoutes describes each route into or out of the cap bucket the
 // bus's stream report shows, in a stable order: the bucket's own sources,
-// mirror, subject transform and republish, then each other stream whose republish destination
-// overlaps the bucket's subjects.
+// mirror, subject transform and republish, then each other stream whose
+// republish destination overlaps the bucket's subjects or that mirrors or
+// sources from the bucket.
 func capBucketRoutes(streams map[string]a2aBusStream) []string {
 	capStream := "KV_" + a2aCapBucket
 	var routes []string
@@ -177,9 +179,15 @@ func capBucketRoutes(streams map[string]a2aBusStream) []string {
 	}
 	slices.Sort(names)
 	for _, name := range names {
+		if name == capStream {
+			continue
+		}
 		dest := streams[name].RePublishDest
-		if name != capStream && dest != "" && subjectsOverlap(dest, "$KV."+a2aCapBucket+".>") {
+		if dest != "" && subjectsOverlap(dest, "$KV."+a2aCapBucket+".>") {
 			routes = append(routes, fmt.Sprintf("stream %q republishes onto %q", capBucketRouteText(name), capBucketRouteText(dest)))
+		}
+		if slices.Contains(streams[name].Origins, capStream) {
+			routes = append(routes, fmt.Sprintf("stream %q copies %s", capBucketRouteText(name), capStream))
 		}
 	}
 	return routes
@@ -218,7 +226,8 @@ func subjectsOverlap(a, b string) bool {
 func capBucketRouteCondition(routes []string, ages string) metav1.Condition {
 	return metav1.Condition{Type: capBucketConditionType, Status: metav1.ConditionFalse, Reason: capBucketReasonUnprovisionedRoute,
 		Message: fmt.Sprintf("The cap bucket has a route the provision Job does not give it: %s. "+
-			"The capability verifier refuses every entry such a route puts in the bucket, and refuses every capability while the bucket itself sources, mirrors or republishes. "+
+			"The capability verifier refuses every entry such a route puts in the bucket, and refuses every capability while the bucket's own config has such a route. "+
+			"A stream that copies the bucket answers some of its reads, and the verifier refuses each of those. "+
 			"Remove the route from the named stream's config. %s", strings.Join(routes, "; "), ages)}
 }
 

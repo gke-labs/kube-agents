@@ -174,3 +174,108 @@ func TestDriftAtTheFirstCheckCoversEveryEarlierRevision(t *testing.T) {
 		t.Error("revision 51, written after the recovery, was refused")
 	}
 }
+
+// Until a check has read the bucket's config, every read is refused and
+// readiness is false, however many checks fail to read it first.
+func TestTheGuardRefusesUntilAConfigCheckHasReadTheBucket(t *testing.T) {
+	srv := startVerifierTestServer(t, &natsserver.Options{
+		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
+	})
+	nc, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	guard := &driftGuard{}
+	store := guardedStore{Store: okStore{}, guard: guard}
+	var serving atomic.Bool
+	serving.Store(true)
+	mux := readyMux(nc, &serving, guard)
+	refused := func(when string) {
+		t.Helper()
+		if _, err := store.GetRevision(ctx, "root.k", 1); !errors.Is(err, capability.ErrBucketDrifted) {
+			t.Errorf("%s: a read returned %v, want ErrBucketDrifted", when, err)
+		}
+		if code := probe(mux, "/readyz"); code != http.StatusServiceUnavailable {
+			t.Errorf("%s: /readyz = %d, want 503", when, code)
+		}
+	}
+
+	refused("before any check")
+	// No bucket yet: the check can't read its config.
+	guard.check(ctx, log, js)
+	refused("after a check that could not read the config")
+
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: capability.Bucket, History: 1, MaxBytes: capBucketMinBytes}); err != nil {
+		t.Fatal(err)
+	}
+	guard.check(ctx, log, js)
+	if _, err := store.GetRevision(ctx, "root.k", 1); err != nil {
+		t.Errorf("after a clean check, a read returned %v", err)
+	}
+	if code := probe(mux, "/readyz"); code != http.StatusOK {
+		t.Errorf("after a clean check, /readyz = %d", code)
+	}
+}
+
+// The verifier subscribes only once a check has read the bucket's config:
+// checkFirst keeps checking until one does, and gives up only when the bus
+// connection ends for good or the verifier is stopped.
+func TestTheFirstConfigCheckIsRetriedUntilItReadsTheBucket(t *testing.T) {
+	srv := startVerifierTestServer(t, &natsserver.Options{
+		Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true, NoSigs: true,
+	})
+	nc, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	const interval = 50 * time.Millisecond
+
+	// Stopped, or the bus gone for good, while the config can't be read.
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	if err := (&driftGuard{}).checkFirst(stopped, log, js, nil, interval); !errors.Is(err, context.Canceled) {
+		t.Errorf("checkFirst on a stopped verifier returned %v, want context.Canceled", err)
+	}
+	closed := make(chan struct{})
+	close(closed)
+	if err := (&driftGuard{}).checkFirst(ctx, log, js, closed, interval); !errors.Is(err, errBusClosed) {
+		t.Errorf("checkFirst on a closed bus returned %v, want errBusClosed", err)
+	}
+
+	// No bucket yet: it keeps checking, and returns once one reads it.
+	guard := &driftGuard{}
+	done := make(chan error, 1)
+	go func() { done <- guard.checkFirst(ctx, log, js, nil, interval) }()
+	select {
+	case err := <-done:
+		t.Fatalf("checkFirst returned %v before the bucket existed", err)
+	case <-time.After(5 * interval):
+	}
+	if _, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: capability.Bucket, History: 1, MaxBytes: capBucketMinBytes}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil || !guard.isChecked() {
+			t.Fatalf("checkFirst returned %v with checked=%v once the bucket existed", err, guard.isChecked())
+		}
+	case <-ctx.Done():
+		t.Fatal("checkFirst never returned once the bucket existed")
+	}
+}

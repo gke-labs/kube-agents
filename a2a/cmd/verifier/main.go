@@ -134,11 +134,22 @@ func run() int {
 		return 0
 	}
 
-	// The bucket's config is checked once before the first answer and then
-	// every capBucketCheckInterval; while it has drifted every read is
-	// refused and readiness is false, and afterwards so is every entry
-	// written meanwhile (capbucket.go).
-	guard.check(ctx, log, js)
+	// The bucket's config is checked before the first answer, retried until
+	// a check has read it, and then every capBucketCheckInterval; while it
+	// has drifted every read is refused and readiness is false, and
+	// afterwards so is every entry written meanwhile (capbucket.go).
+	if err := guard.checkFirst(ctx, log, js, busClosed, capBucketCheckInterval); err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), readyTimeout)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+		if errors.Is(err, errBusClosed) {
+			log.Error("the bus connection ended while reading the capability bucket's config; " +
+				"exiting so the pod restarts")
+			return 1
+		}
+		log.Info("stopped before the capability bucket's config could be read")
+		return 0
+	}
 	go guard.watch(ctx, log, js, capBucketCheckInterval)
 
 	svc := &capability.Service{
@@ -265,6 +276,10 @@ func readyMux(nc *nats.Conn, serving *atomic.Bool, guard *driftGuard) *http.Serv
 	mux.HandleFunc("/readyz", func(w http.ResponseWriter, _ *http.Request) {
 		if !serving.Load() {
 			http.Error(w, "the capability bucket is not bound yet", http.StatusServiceUnavailable)
+			return
+		}
+		if !guard.isChecked() {
+			http.Error(w, "the capability bucket's config is not checked yet", http.StatusServiceUnavailable)
 			return
 		}
 		if guard.isDrifted() {

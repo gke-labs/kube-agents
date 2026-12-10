@@ -438,9 +438,10 @@ One consequence for anyone reading the store afterwards. A pin protects the _ver
 for a specific revision and gets what the referrer intended or nothing. It does not protect a reader
 who asks for a key and takes the latest value, and that is how an audit tool would naturally be
 written. At the bucket's default of one revision per key the two agree, because an overwrite
-discards what it replaced and the pin then dangles. Raise history above one and they diverge: the
-pin still resolves to the intended content while the latest value at that key is whatever was
-written last. **So audit reads follow the pins, by revision, rather than reading keys** -- which is
+discards what it replaced and the pin then dangles. Raise history above one and they would diverge
+-- the pin resolving to the intended content while the latest value at that key is whatever was
+written last -- except that the verifier refuses every capability while the bucket keeps more than
+one value per key (see "Only a minter's write is an entry" below). **So audit reads follow the pins, by revision, rather than reading keys** -- which is
 also the only reading that reconstructs the chain as it was resolved.
 
 The cost is that a broker can still break its own descendants by deleting a link it wrote. That is
@@ -468,7 +469,8 @@ So the verifier accepts only a minter's write, and reports any such route:
   only one whose headers are those `Minter.Write` stores (`capability.MintedHeaders`). The server
   stamps a sourced message with `Nats-Stream-Source`, and a republished one with `Nats-Stream`,
   `Nats-Subject`, `Nats-Sequence` and `Nats-Last-Sequence`, so neither passes. A refused entry is a
-  refusal, as a missing one is.
+  refusal, as a missing one is. A stream that mirrors the bucket answers some of its direct gets
+  under its own name in `Nats-Stream`, and each of those is refused too.
 - **Per config.** Every 5 seconds it reads the bucket's config, and while a setting the
   provisioning Job gives it is gone (deletes denied, new entries refused when full, its one subject,
   one value per key, the byte floor, no subject transform, source, mirror or republish, not sealed) it refuses every
@@ -477,7 +479,7 @@ So the verifier accepts only a minter's write, and reports any such route:
   leaves no mark on them. That record is in memory, so a verifier that restarts loses it.
 - **Reported.** `A2ACapBucketHealthy` turns `False` with `UnprovisionedRoute` when the bus's stream
   report shows the bucket sourcing, mirroring, rewriting subjects or republishing, or another stream republishing onto
-  its subjects.
+  its subjects or mirroring or sourcing from the bucket.
 
 An entry such a route writes over a minted one at the same key (the bucket keeps one value per key)
 is refused, and so are references to the minted one: that fails closed.
