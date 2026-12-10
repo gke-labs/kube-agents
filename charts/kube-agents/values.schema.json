@@ -11,6 +11,13 @@
       "properties": {
         "enabled": {
           "type": ["boolean", "null"]
+        },
+        "teamBindingPrincipals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       }
     },

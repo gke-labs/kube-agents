@@ -1213,6 +1213,11 @@ kubectl apply -f config/admission/a2a-dispatcher-job-policy.yaml
 kubectl apply -f config/admission/agentschedule-builtin-policy.yaml
 kubectl apply -f config/admission/agentschedule-creator-policy.yaml
 kubectl apply -f config/admission/operator-rbac-policy.yaml
+# Names no principal as shipped, so it refuses each create and each change of a TeamBinding.
+# First put the user names that may write one into the `principals` variable, as a CEL list in
+# the quoted YAML value: expression: "['ana@example.com']". A later apply of the unchanged file
+# puts the empty list back.
+kubectl apply -f config/admission/teambinding-policy.yaml
 ```
 
 The operator admits no user `AgentSchedule` until the creator policy is in place and its Deployment sets `A2A_AGENTSCHEDULE_CREATOR_POLICY=true`. On this path nothing sets that variable: add it to the operator Deployment yourself, or every user schedule reads `Accepted=False` (`CreatorPolicyMissing`). The chart sets it for you.
