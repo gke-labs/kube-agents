@@ -140,6 +140,34 @@ func TestARestartedServerKeepsItsAddressAndItsStreams(t *testing.T) {
 	}
 }
 
+// With the environment naming a binary, the server a test reaches is that
+// binary at that version: the client's own view of the server, not this
+// package's, so a Start that quietly fell back to the embedded server fails
+// here (#8660). The version workflow runs this in each module's step; with
+// the environment unset there is nothing to check.
+func TestTheNamedBinaryIsTheServerTheTestsReach(t *testing.T) {
+	// A leading v is accepted, as resolveBinary accepts it; the server's own
+	// INFO carries none.
+	want := strings.TrimPrefix(os.Getenv(VersionEnv), "v")
+	if Binary(t) == "" {
+		t.Skip("no binary named; the tests run embedded")
+	}
+	s := Start(t, Options{Name: "v", StoreDir: t.TempDir()})
+	// The type guards a future fallback; the version is what tells a real
+	// binary from the embedded server today, as long as the two differ.
+	if _, ok := s.(*Process); !ok {
+		t.Fatalf("%s names a binary, but Start returned a %T", BinEnv, s)
+	}
+	nc, err := nats.Connect(s.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	if got := nc.ConnectedServerVersion(); got != want {
+		t.Fatalf("the server the client reached reports %q, want %q (%s)", got, want, VersionEnv)
+	}
+}
+
 func TestTheEnvironmentIsSetTogetherOrNotAtAll(t *testing.T) {
 	if bin, err := resolveBinary("", ""); bin != "" || err != nil {
 		t.Errorf("nothing set: %q, %v; want embedded", bin, err)

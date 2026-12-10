@@ -64,7 +64,7 @@ _CONTROLLER = _REPO_ROOT / "k8s-operator" / "internal" / "controller"
 _A2A_MANIFESTS = _CONTROLLER / "platformagent_a2a_manifests.go"
 _A2A_CALLOUT = _CONTROLLER / "platformagent_a2a_callout.go"
 _A2A_VERIFIER = _CONTROLLER / "platformagent_a2a_verifier.go"
-_A2A_CONSOLE = _CONTROLLER / "platformagent_a2a_console.go"
+_A2A_MCP = _CONTROLLER / "platformagent_a2a_mcp.go"
 _A2A_BRIDGE = _CONTROLLER / "platformagent_a2a_bridge.go"
 _A2A_GATEWAY_LEASE = _CONTROLLER / "platformagent_a2a_gateway_lease.go"
 _A2A_DISPATCHER = _CONTROLLER / "platformagent_a2a_dispatcher.go"
@@ -83,7 +83,7 @@ _A2A_SUBSTITUTIONS = (
     "_A2A_CALLOUT_URI",
     "_A2A_WORKER_URI",
     "_A2A_VERIFIER_URI",
-    "_A2A_CONSOLE_URI",
+    "_A2A_TOOLS_URI",
     "_A2A_BRIDGE_URI",
     "_A2A_DISPATCHER_URI",
     "_A2A_TEAMS_INBOUND_URI",
@@ -91,9 +91,10 @@ _A2A_SUBSTITUTIONS = (
     "_PERSONA_TSE_URI",
     "_PERSONA_FLEET_AUDIT_URI",
     "_PERSONA_HELPERS_URI",
+    "_PERSONA_PROJECT_PLANNER_URI",
 )
-_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-console", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-helpers")
-_A2A_DOCKERFILE_SUFFIXES = ("gateway", "authcallout", "worker", "verifier", "console", "dispatcher", "teams-inbound")
+_A2A_IMAGES = ("a2a-gateway", "a2a-authcallout", "a2a-worker", "a2a-verifier", "a2a-tools", "hermes-bridge", "a2a-dispatcher", "a2a-teams-inbound", "persona-cluster", "persona-tse", "persona-fleet-audit", "persona-helpers", "persona-project-planner")
+_A2A_DOCKERFILE_SUFFIXES = ("gateway", "authcallout", "worker", "verifier", "tools", "dispatcher", "teams-inbound")
 _PLATFORM_URI = f"{_AR_REPO}/platform-agent:{_TAG}"
 # The retired flag, in the spellings a job environment could still carry.
 _FLAG_SPELLINGS = (None, "", "0", "1", "true", "yes")
@@ -352,7 +353,8 @@ class A2AStackTest(unittest.TestCase):
             # not override it leaves the Deployment on a private dev registry
             # it cannot pull, and every executor refuses every task.
             go_constant(_A2A_VERIFIER, "a2aVerifierImageEnvVar"),
-            go_constant(_A2A_CONSOLE, "a2aConsoleImageEnvVar"),
+            # The tools image the MCP server and the curator run from.
+            go_constant(_A2A_MCP, "a2aToolsImageEnvVar"),
         )
         expected = []
         for index, (env_var, image) in enumerate(zip(env_vars, _A2A_IMAGES[:5], strict=True)):
@@ -1938,7 +1940,7 @@ class BridgeImageBuildTest(unittest.TestCase):
             ("a2a-worker", "A2A_WORKER_IMAGE"),
             ("a2a-authcallout", "A2A_CALLOUT_IMAGE"),
             ("a2a-verifier", "A2A_VERIFIER_IMAGE"),
-            ("a2a-console", "A2A_CONSOLE_IMAGE"),
+            ("a2a-tools", "A2A_TOOLS_IMAGE"),
             ("a2a-dispatcher", "A2A_DISPATCHER_IMAGE"),
             ("hermes-bridge", "A2A_BRIDGE_IMAGE"),
         ):
@@ -1960,23 +1962,27 @@ class BridgeImageBuildTest(unittest.TestCase):
             # gateway and the callout stay on the a2a/ module root.
             context = "." if suffix == "worker" else "a2a"
             extra = f" --build-arg KUBE_AGENTS_VERSION={_KUBE_AGENTS_VERSION}" if suffix == "worker" else ""
-            expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.{suffix} --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian{extra} {context}")
+            expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.{suffix} --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian{extra} {context}")
             expected.append(f"docker push {uri}")
         # The cluster persona, from its own directory, as the ghcr workflow builds it.
         uri = f"{_AR_REPO}/persona-cluster:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-cluster --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/cluster/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-cluster --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/cluster/persona")
         expected.append(f"docker push {uri}")
         # The tse persona, the same way (#3842).
         uri = f"{_AR_REPO}/persona-tse:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-tse --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/tse/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-tse --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/tse/persona")
         expected.append(f"docker push {uri}")
         # The fleet-audit persona, the same way (#5623).
         uri = f"{_AR_REPO}/persona-fleet-audit:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-fleet-audit --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/fleet-audit/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-fleet-audit --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/fleet-audit/persona")
         expected.append(f"docker push {uri}")
         # The helpers persona, the same way (#5622).
         uri = f"{_AR_REPO}/persona-helpers:{_TAG}"
-        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-helpers --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg NODE_IMAGE={_DOCKER_HUB_MIRROR}/library/node --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers/persona")
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-helpers --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/helpers/persona")
+        expected.append(f"docker push {uri}")
+        # The project planner persona, the same way (#8279).
+        uri = f"{_AR_REPO}/persona-project-planner:{_TAG}"
+        expected.append(f"docker build --platform linux/amd64 -t {uri} -f a2a/Dockerfile.persona-project-planner --build-arg GOLANG_IMAGE={_DOCKER_HUB_MIRROR}/library/golang --build-arg DEBIAN_IMAGE={_DOCKER_HUB_MIRROR}/library/debian agents/project-planner/persona")
         expected.append(f"docker push {uri}")
         self.assertEqual(result.stdout.splitlines(), expected)
 

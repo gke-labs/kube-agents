@@ -1,11 +1,14 @@
 # The Microsoft Teams inbound receiver image.
 #
-# The one component of an install that accepts connections from the internet:
-# Bot Framework delivers each Teams message as an HTTPS request to the address
-# registered for the bot, and this is that address, behind the install's own
-# ingress. It verifies Microsoft's signed token on every request, pins the
-# tenant, and hands the activity to the credential broker's Teams queue. It
-# holds no credential of the install's own.
+# Under https delivery, the default, the one component of an install that
+# accepts connections from the internet: Bot Framework delivers each Teams
+# message as an HTTPS request to the address registered for the bot, and this
+# is that address, behind the install's own ingress. It verifies Microsoft's
+# signed token on every request, pins the tenant, and hands the activity to
+# the credential broker's Teams queue. Under socket delivery (Microsoft's
+# socket mode, a preview) it listens on no public port and reads the
+# activities from connections it opens to Microsoft. It holds no credential
+# of the install's own.
 #
 # Build from the a2a/ module root:
 #   docker build -f Dockerfile.teams-inbound -t <registry>/a2a-teams-inbound:<tag> .
@@ -52,6 +55,8 @@ RUN CGO_ENABLED=0 GOOS=linux go-licenses check ./cmd/teams-inbound \
       "third_party/: the license of each Go module compiled into teams-inbound" \
       "(by module path), with its NOTICE file where it has one; third_party/go/ is the Go" \
       "standard library and runtime, linked into each of them." \
+      "" \
+      "Operating system packages, their licenses and their source: https://gke-labs.github.io/kube-agents/reference/third-party-software/" \
       > /out/licenses/README
 
 # The binary writes nothing to disk, so a static distroless base with no shell

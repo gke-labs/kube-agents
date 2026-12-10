@@ -22,11 +22,14 @@ limitations under the License.
 // the browser. The console has no login of its own. Its access boundary is the
 // one the chart builds around it: a ClusterIP Service, a deny-all ingress
 // NetworkPolicy, and therefore `kubectl port-forward`, which needs
-// pods/portforward on the namespace. Three checks in this file keep that
+// pods/portforward on the namespace. With webConsole.gateway set, the policy
+// also admits the install's ingress gateway and the console answers the hosts
+// that setting lists (gateway.go). Three checks in this file keep that
 // boundary from being bypassed through the operator's own browser:
 //
-//   - every route but /healthz refuses a Host header that is not loopback,
-//     which defeats DNS rebinding against the forwarded port;
+//   - every route but the two /healthz ones refuses a Host header that is
+//     not loopback or, with hosts listed, a listed host, which defeats DNS
+//     rebinding against the forwarded port;
 //   - POST /api/chat and /api/chat/stream require a custom header and a
 //     JSON body, so a page on another origin cannot send a turn without a
 //     CORS preflight this server never answers;
@@ -66,7 +69,7 @@ limitations under the License.
 // GET /api/release (assist.go) read the cluster and the published releases;
 // POST /api/assist sends a feedback draft to the inference gateway; and
 // /api/repositories, /api/patches and /api/models each have a POST form as
-// well. Every POST route takes the loopback Host check and the console request
+// well. Every POST route takes the Host check and the console request
 // header.
 package main
 
@@ -232,9 +235,10 @@ var (
 
 	sessionIDPattern = regexp.MustCompile(`^` + regexp.QuoteMeta(sessionIDPrefix) + `[0-9a-f]{32}$`)
 
-	// loopbackHosts are the Host values `kubectl port-forward` produces. No
-	// other Host is accepted: the Service is ClusterIP behind a deny-all
-	// NetworkPolicy, so a port-forward is the only way in.
+	// loopbackHosts are the Host values `kubectl port-forward` produces. With
+	// no ingress gateway host listed no other Host is accepted: the Service
+	// is ClusterIP behind a deny-all NetworkPolicy, so a port-forward is the
+	// only way in. With hosts listed, see gateway.go.
 	loopbackHosts = map[string]bool{"localhost": true, "127.0.0.1": true, "::1": true}
 
 	errSessionNotFound = errors.New("hermes session not found")
@@ -284,6 +288,11 @@ type config struct {
 	ReleaseCheck  bool
 	ReleaseRepo   string
 	GitHubAPIBase string
+
+	// GatewayHosts are the ingress gateway hosts the install lists
+	// (webConsole.gateway.hosts); empty leaves the console port-forward
+	// only. See gateway.go.
+	GatewayHosts map[string]bool
 }
 
 func loadConfig() config {
@@ -493,7 +502,10 @@ func envOr(key, fallback string) string {
 // sessions have a turn in flight, the last LiteLLM usage read, and the
 // session summaries already computed.
 type server struct {
-	cfg           config
+	cfg config
+	// identity checks the ingress gateway's login token on a listed host;
+	// nil without webConsole.gateway.identityToken. See identitytoken.go.
+	identity      *tokenVerifier
 	client        *http.Client
 	createTimeout time.Duration
 
@@ -576,6 +588,10 @@ func (s *server) routes() http.Handler {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	// The readiness probe's path when ingress gateway hosts are listed. A
+	// binary from before that setting answers it 403 (the probe's Host is the
+	// pod IP), so an older image behind the setting never becomes ready.
+	mux.HandleFunc("GET /healthz/gateway", s.handleHealthz)
 	mux.Handle("GET /", s.requireLocalHost(http.FileServer(http.FS(static))))
 	mux.Handle("GET /api/status", s.requireLocalHost(http.HandlerFunc(s.handleStatus)))
 	mux.Handle("GET /api/sessions/recent", s.requireLocalHost(http.HandlerFunc(s.handleRecentSessions)))
@@ -614,9 +630,14 @@ func denyFraming(next http.Handler) http.Handler {
 
 // requireLocalHost refuses a request whose Host is not one the operator's own
 // port-forward would send. A rebinding DNS name resolving to 127.0.0.1 still
-// carries its own name in Host, so it is refused here.
+// carries its own name in Host, so it is refused here. With ingress gateway
+// hosts listed, serveGateway (gateway.go) makes the decision instead.
 func (s *server) requireLocalHost(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if len(s.cfg.GatewayHosts) > 0 {
+			s.serveGateway(w, r, next)
+			return
+		}
 		if !loopbackHosts[hostOnly(r.Host)] {
 			writeError(w, http.StatusForbidden, "host_not_allowed",
 				"The web console only answers on localhost. Reach it with kubectl port-forward.")
@@ -638,7 +659,12 @@ func (s *server) requireConsoleRequest(next http.Handler) http.Handler {
 			writeError(w, http.StatusUnsupportedMediaType, "json_required", "Request body must be JSON.")
 			return
 		}
-		if origin := r.Header.Get("Origin"); origin != "" {
+		if s.listedHost(r.Host) {
+			if err := checkGatewayOrigin(r.Header.Get("Origin"), r.Host); err != nil {
+				s.refuseGateway(w, r, "cross_origin", "origin", r.Header.Get("Origin"), "Cross-origin requests are refused.")
+				return
+			}
+		} else if origin := r.Header.Get("Origin"); origin != "" {
 			u, err := url.Parse(origin)
 			if err != nil || !strings.EqualFold(u.Host, r.Host) {
 				writeError(w, http.StatusForbidden, "cross_origin", "Cross-origin requests are refused.")
@@ -1553,10 +1579,28 @@ func main() {
 		log.Printf(logPrefix+"Go soft memory limit not derived; the runtime default applies: %s", reason)
 	}
 	cfg := loadConfig()
+	gatewayHosts, err := parseGatewayHosts(os.Getenv(envGatewayHosts))
+	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	cfg.GatewayHosts = gatewayHosts
 	if cfg.APIServerKey == "" {
 		log.Printf(logPrefix + "API_SERVER_KEY is empty; the agent gateway will refuse every turn")
 	}
 	s := newServer(cfg)
+	identityCfg, err := parseIdentityToken(os.Getenv(envGatewayIdentityToken))
+	if err != nil {
+		log.Fatalf(logPrefix+"refusing to start: %v", err)
+	}
+	if identityCfg != nil {
+		if len(cfg.GatewayHosts) == 0 {
+			log.Fatalf(logPrefix+"refusing to start: %s is set and %s lists no host", envGatewayIdentityToken, envGatewayHosts)
+		}
+		if s.identity, err = newTokenVerifier(identityCfg); err != nil {
+			log.Fatalf(logPrefix+"refusing to start: %v", err)
+		}
+		go s.identity.warm(context.Background())
+	}
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.ListenPort,

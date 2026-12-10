@@ -169,7 +169,9 @@ gcloud compute regions describe "<region>" --project="<project_id>" --format="js
 gcloud compute regions describe "<region>" --project="<project_id>" --format="json(quotas.filter(metric=NVIDIA_L4_GPUS))"
 ```
 
-_Note: Filter by other metric names (e.g., `N4_CPUS`, `C4_CPUS`, `NVIDIA_T4_GPUS`, `NVIDIA_A100_GPUS`) to inspect specific hardware._
+_Note: Filter by other metric names (e.g., `N2_CPUS`, `C3_CPUS`, `NVIDIA_T4_GPUS`, `NVIDIA_A100_GPUS`) to inspect specific hardware._
+
+N4, C4 and other newer families have no metric there (a missing `N4_CPUS` is not a limit of 0): read their limit from `gcloud alpha services quota list --service=compute.googleapis.com --consumer=projects/<project_id>`, metric `cpus_per_vm_family`, by region and `vm_family`. It has no usage.
 
 #### B. Reservations Check
 

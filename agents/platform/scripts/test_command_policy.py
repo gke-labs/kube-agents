@@ -1869,6 +1869,96 @@ class GcloudReadOnlyTest(unittest.TestCase):
                 with self.subTest(argv=argv):
                     self.assertTrue(evaluate(argv).allowed, argv)
 
+    def test_per_family_cpu_quota_read_is_allowed_on_the_alpha_track(self):
+        # The spellings capacity-obtainability and the stockout SOP give for
+        # the per-family CPU quota of N4, C4 and the other families `compute
+        # regions describe` does not list.
+        for argv in (
+            ["gcloud", "alpha", "services", "quota", "list", "--service=compute.googleapis.com",
+             "--consumer=projects/p", "--flatten=consumerQuotaLimits[].quotaBuckets[]",
+             "--filter=metric=compute.googleapis.com/cpus_per_vm_family"
+             " AND consumerQuotaLimits.quotaBuckets.dimensions.region=us-central1"
+             " AND consumerQuotaLimits.quotaBuckets.dimensions.vm_family=N4",
+             "--format=value(consumerQuotaLimits.quotaBuckets.effectiveLimit)"],
+            ["gcloud", "alpha", "services", "quota", "list", "--service", "compute.googleapis.com",
+             "--consumer", "projects/p", "--format=json"],
+            ["gcloud", "--project", "p", "alpha", "services", "quota", "list",
+             "--service=compute.googleapis.com", "--consumer=projects/p"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertTrue(evaluate(argv).allowed, argv)
+
+    def test_the_quota_read_is_held_to_a_project_consumer_and_the_compute_service(self):
+        # The read the capacity skills and the stockout SOP give is one
+        # project's compute quotas. --consumer also takes folders/ and
+        # organizations/, scopes above a project, and --service any API.
+        base = ["gcloud", "alpha", "services", "quota", "list"]
+        cases = (
+            ("a folder consumer", [*base, "--service=compute.googleapis.com", "--consumer=folders/123"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("an organization consumer", [*base, "--service=compute.googleapis.com",
+                                          "--consumer=organizations/456"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("no consumer", [*base, "--service=compute.googleapis.com"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("a consumer with a path under the project", [*base, "--service=compute.googleapis.com",
+                                                          "--consumer=projects/p/services/x"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("a second consumer behind the project one", [*base, "--service=compute.googleapis.com",
+                                                          "--consumer=projects/p", "--consumer", "folders/123"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("a dot segment", [*base, "--service=compute.googleapis.com", "--consumer=projects/.."],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("an escaped slash", [*base, "--service=compute.googleapis.com", "--consumer=projects/p%2Ffolders%2F1"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("the flag ahead of the command", ["gcloud", "--consumer=folders/1", *base[1:],
+                                               "--service=compute.googleapis.com"],
+             "gcp.quota-consumer-project", "--consumer"),
+            ("another service", [*base, "--service=storage.googleapis.com", "--consumer=projects/p"],
+             "gcp.quota-service-required", "--service"),
+            ("no service", [*base, "--consumer=projects/p"],
+             "gcp.quota-service-required", "--service"),
+            ("--consumer on another read", ["gcloud", "container", "clusters", "list", "--consumer=projects/p"],
+             "gcp.quota-consumer-project", "--consumer"),
+        )
+        for name, argv, rule, flag in cases:
+            with self.subTest(name):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual(decision.rule_id, rule, argv)
+                self.assertEqual(decision.offending_flag, flag, argv)
+        for consumer in ("projects/my-project-123", "projects/example.com:my-project", "projects/123456789012",
+                         "projects/<project>"):
+            with self.subTest(consumer=consumer):
+                self.assertTrue(evaluate([*base, "--service=compute.googleapis.com", f"--consumer={consumer}"]).allowed)
+
+    def test_quota_writes_and_other_quota_spellings_are_refused(self):
+        # `quota update` and `delete` set and remove a consumer override; the
+        # allowlist matches the track word as typed, so the GA and beta
+        # spellings of the read grant nothing. Cloud Quotas reads stay out:
+        # their permission is in no default role. Every argv carries only
+        # flags the table knows, so the refusal is the allowlist's and not the
+        # unknown-flag gate's.
+        for argv in (
+            ["gcloud", "alpha", "services", "quota", "update", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "alpha", "services", "quota", "delete", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "beta", "services", "quota", "list", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "services", "quota", "list", "--service=compute.googleapis.com",
+             "--consumer=projects/p"],
+            ["gcloud", "beta", "quotas", "info", "describe", "CPUS-PER-VM-FAMILY-per-project-region",
+             "--service=compute.googleapis.com", "--project=p"],
+            ["gcloud", "beta", "quotas", "info", "list", "--service=compute.googleapis.com", "--project=p"],
+            ["gcloud", "beta", "quotas", "preferences", "create", "--service=compute.googleapis.com",
+             "--project=p"],
+        ):
+            with self.subTest(argv=argv):
+                decision = evaluate(argv)
+                self.assertFalse(decision.allowed, argv)
+                self.assertEqual("gcp.read-only", decision.rule_id, argv)
+
     def test_monitoring_alert_policy_writes_and_channel_reads_are_refused(self):
         # The writes one word away change or remove alerting. Channel reads are
         # refused too, because a channel label can hold a webhook URL with a
@@ -2315,6 +2405,7 @@ class GcloudBillingAccountFlagTest(unittest.TestCase):
         ("asset", "search-all-resources"): ["--scope=projects/p", "--asset-types=container.googleapis.com/Cluster"],
         ("recommender", "recommendations", "list"): ["--recommender=google.container.DiagnosisRecommender"],
         ("recommender", "insights", "list"): ["--insight-type=google.container.DiagnosisInsight"],
+        ("alpha", "services", "quota", "list"): ["--service=compute.googleapis.com", "--consumer=projects/p"],
     }
 
     def test_logging_read_refuses_a_billing_account_in_every_spelling(self):

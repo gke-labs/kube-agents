@@ -43,11 +43,13 @@ def _package(target: str) -> str:
 _BUILT = re.compile(r"go build\b[^\n]*?\s(\.?/?cmd/[^\s;]+)")
 _CHECKED = re.compile(r"go-licenses check((?:\s+\./cmd(?:/\S+)?)+)")
 _SAVED = re.compile(r"go-licenses save((?:\s+\./cmd(?:/\S+)?)+)")
+#: The docs page each image's licenses README points at for its OS packages.
+_SOURCE_PAGE = "https://gke-labs.github.io/kube-agents/reference/third-party-software/"
 _LICENSES_COPY = re.compile(r"COPY --from=\w+ /out/licenses/ /usr/share/licenses/kube-agents/")
 #: A Go build stage, with or without FROM's flags (`--platform=$BUILDPLATFORM`).
 _GO_BUILDER = re.compile(r"^FROM\s+(?:--\S+\s+)*\$\{GOLANG_IMAGE\}", re.MULTILINE)
 #: The images built from a2a/ today, each of which the glob must find.
-_KNOWN_A2A_IMAGES = ("authcallout", "console", "dispatcher", "gateway", "hermes-bridge", "teams-inbound", "verifier", "web-console")
+_KNOWN_A2A_IMAGES = ("authcallout", "dispatcher", "gateway", "hermes-bridge", "teams-inbound", "tools", "verifier", "web-console")
 #: Built from the repository root, so it runs hack/licenses/notices.sh instead.
 _ROOT_CONTEXT = ("a2a/Dockerfile.worker",)
 #: Copies of the root LICENSE that a build context without the root needs.
@@ -107,11 +109,17 @@ class LicenseNoticesTest(unittest.TestCase):
                 self.assertIn('--allowed_licenses="$GO_LICENSES_ALLOWED"', text)
                 self.assertIn("go-licenses save", text)
                 self.assertRegex(text, _LICENSES_COPY)
+                self.assertRegex(text, r'"[^"\n]*' + re.escape(_SOURCE_PAGE) + r'"', "the image's README lines don't point at the third-party software page")
                 built = {_package(target) for target in _BUILT.findall(text)}
                 self.assertTrue(built, "no ./cmd/... package in a go build line")
                 for name, pattern in (("check", _CHECKED), ("save", _SAVED)):
                     named = {pkg for match in pattern.findall(text) for pkg in match.split()}
                     self.assertEqual(named, built, f"go-licenses {name} names other packages than the image builds")
+
+    def test_the_shared_script_points_at_the_source_page(self):
+        text = (_TOOL_DIR / "notices.sh").read_text()
+        self.assertIn(_SOURCE_PAGE, text)
+        self.assertIn("$SOURCE_PAGE", text)
 
     def test_the_tool_module_stays_at_or_above_the_fixed_versions(self):
         required = _required_versions((_TOOL_DIR / "go.mod").read_text())

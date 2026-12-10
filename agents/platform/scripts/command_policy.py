@@ -460,6 +460,22 @@ GCLOUD_READ_COMMANDS: frozenset[tuple[str, ...]] = frozenset(
         ("beta", "monitoring", "policies", "list"),
         ("monitoring", "policies", "describe"),
         ("monitoring", "policies", "list"),
+        # Per-family CPU quota limits for the machine families `compute
+        # regions describe` does not list (N4, C4, N4D, C4D and the other
+        # newer ones report no `<FAMILY>_CPUS` metric there): the Service
+        # Usage consumer quota read of `compute.googleapis.com/cpus_per_vm_family`,
+        # one limit per region and `vm_family`. Limits only, no usage. Service
+        # Usage rather than Cloud Quotas (`beta quotas info describe`, the same
+        # limits): this read runs on serviceusage.quotas.get, which
+        # roles/compute.viewer and roles/serviceusage.serviceUsageConsumer in
+        # the default role list already carry, on an API every project has on;
+        # Cloud Quotas needs cloudquotas.quotas.get, which no default role
+        # carries, and cloudquotas.googleapis.com enabled in the calling
+        # project. gcloud has the verb on the alpha track only. The writes one
+        # word away (`alpha services quota update` and `delete`, which set a
+        # consumer override, and `quotas preferences create`) stay refused, and
+        # the tests hold that door.
+        ("alpha", "services", "quota", "list"),
         # Budget reads for the cost skills. list only: budgets are written
         # by humans, and `billing accounts list` is deliberately absent --
         # the skills take the account id from configuration, not discovery.
@@ -727,6 +743,9 @@ _GCLOUD_FLAGS_WITH_VALUE = frozenset(
         "--target-ttft-milliseconds", "--use-case", "--namespace", "--output",
         # `recommender recommendations list` and `recommender insights list` selectors.
         "--recommender", "--insight-type",
+        # `alpha services quota list` requires both: the service whose quotas
+        # are read and the consumer (`projects/<id>`) they belong to.
+        "--service", "--consumer",
     }
 )
 
@@ -773,6 +792,23 @@ RECOMMENDER_ALLOWED_INSIGHT_TYPES: frozenset[str] = frozenset(
         "google.container.DiagnosisInsight",
     }
 )
+
+# `alpha services quota list` is held to the read the capacity skills and the stockout SOP give:
+# the compute service's quotas, for one project. `--consumer` also takes `folders/<id>` and
+# `organizations/<id>`, scopes above a project, and `--service` any API, so the verb without
+# these constraints would read further than any shipped caller asks. `--consumer` is a scope
+# selector, so it is refused on every other command too, as `--billing-account` is.
+_QUOTA_LIST_VERB = ("alpha", "services", "quota", "list")
+_QUOTA_SERVICE_FLAG = "--service"
+_QUOTA_CONSUMER_FLAG = "--consumer"
+QUOTA_LIST_ALLOWED_SERVICES: frozenset[str] = frozenset({"compute.googleapis.com"})
+# A project consumer: `projects/` and one project id, in the characters a project id takes
+# (plain, domain-scoped `example.com:p`, or numeric), or the `<project>` placeholder the
+# proxy's quota hint gives when it has no id to fill in (gcloud refuses it as an id). A
+# folder, an organization, a longer path, a dot segment or an escaped character is refused.
+QUOTA_PROJECT_CONSUMER_RE = re.compile(r"projects/(?:<project>|[a-z0-9](?:[a-z0-9.:-]*[a-z0-9])?)\Z")
+_QUOTA_SERVICE_RULE = "gcp.quota-service-required"
+_QUOTA_CONSUMER_RULE = "gcp.quota-consumer-project"
 
 # `--billing-account` names a scope above a project. _GCLOUD_FLAGS_WITH_VALUE is one list for every
 # command, so the flag `billing budgets list` requires was also read on every other allowlisted
@@ -2415,6 +2451,31 @@ def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) 
                 offending_flag=_INSIGHT_TYPE_FLAG,
             )
 
+        if tuple(words[: len(_QUOTA_LIST_VERB)]) == _QUOTA_LIST_VERB:
+            if _gcloud_single_flag_value(argv, _QUOTA_SERVICE_FLAG) not in QUOTA_LIST_ALLOWED_SERVICES:
+                allowed = ", ".join(sorted(QUOTA_LIST_ALLOWED_SERVICES))
+                return Decision(
+                    allowed=False,
+                    rule_id=_QUOTA_SERVICE_RULE,
+                    message=(
+                        "alpha services quota list is restricted to the capacity reads: pass one "
+                        f"{_QUOTA_SERVICE_FLAG} value from {{{allowed}}}."
+                    ),
+                    offending_flag=_QUOTA_SERVICE_FLAG,
+                )
+            consumer = _gcloud_single_flag_value(argv, _QUOTA_CONSUMER_FLAG)
+            if consumer is None or not QUOTA_PROJECT_CONSUMER_RE.match(consumer):
+                return Decision(
+                    allowed=False,
+                    rule_id=_QUOTA_CONSUMER_RULE,
+                    message=(
+                        "alpha services quota list reads one project's quotas: pass one "
+                        f"{_QUOTA_CONSUMER_FLAG}=projects/<project-id>. A folder or organization "
+                        "consumer is a scope above a project and stays closed to the sandbox."
+                    ),
+                    offending_flag=_QUOTA_CONSUMER_FLAG,
+                )
+
         if not _gcloud_is_read_only(words):
             nearest = _nearest_gcloud_read(words)
             return Decision(
@@ -2427,6 +2488,16 @@ def _evaluate(argv: list[str], readings: bool = True, as_written: bool = False) 
 
         # Only on a command the lines above found to be an allowed read, so a write keeps its own
         # refusal.
+        if (
+            _gcloud_names_flag(argv, _QUOTA_CONSUMER_FLAG)
+            and tuple(words[: len(_QUOTA_LIST_VERB)]) != _QUOTA_LIST_VERB
+        ):
+            return Decision(
+                allowed=False,
+                rule_id=_QUOTA_CONSUMER_RULE,
+                message=f"{_QUOTA_CONSUMER_FLAG} selects a quota consumer and is allowed on `gcloud alpha services quota list` only.",
+                offending_flag=_QUOTA_CONSUMER_FLAG,
+            )
         if (
             _gcloud_names_flag(argv, _BILLING_ACCOUNT_FLAG)
             and tuple(words[: len(_BILLING_ACCOUNT_VERB)]) != _BILLING_ACCOUNT_VERB
