@@ -7,11 +7,12 @@ name: Chart Release Size Encoder Tests
 # build and no credential.
 #
 # Not a required check, so the `paths:` filters on the triggers decide whether
-# it runs: a change that does not touch the proxy starts no run. The gosec
+# it runs: a change that does not touch the encoder starts no run. The gosec
 # step builds the scanner from k8s-operator/go.mod's pin (the module declares
 # none), so that module's go.mod and go.sum are inputs of this check too.
 # Because the check is not required, a gosec finding here reds the check but
-# holds no merge until an owner adds `Run Chart Release Size Encoder Tests` to the ruleset.
+# holds no merge until an owner adds `Run Chart Release Size Encoder Tests` to
+# the ruleset.
 # That also means giving this workflow the required-check shape
 # a2a-test.yml's header describes: start on every pull request and filter in
 # a step, since a required check that a trigger `paths:` list skips never

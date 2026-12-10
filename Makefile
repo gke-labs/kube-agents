@@ -118,7 +118,7 @@ dev-rebuild-agent: ## Fast local iteration: rebuild and redeploy an agent image 
 mirror-images: ## Mirror the images in images.json into MIRROR_PREFIX (e.g. make mirror-images MIRROR_PREFIX=registry.example.com/kube-agents).
 	@./scripts/mirror_images.sh $(ARGS)
 
-chart-release-size: ## Fail when the Helm release record of the chart with its two largest default-off renders on, computed offline as Helm stores it, is over the threshold scripts/chart_release_size.py states (the Secret Helm keeps it in is capped at 1 MiB, #8800; CI runs this).
+chart-release-size: ## Fail when the Helm release record of the chart with its two largest default-off renders on, computed offline as Helm stores it (needs helm and go), is over the threshold scripts/chart_release_size.py states (the Secret Helm keeps it in is capped at 1 MiB, #8800; CI runs this).
 	@python3 -I scripts/chart_release_size.py --check
 
 images-check: ## Verify images.json still matches every pin it mirrors, that the Go builder pin matches k8s-operator/go.mod, that the chart renders nothing off a public registry when mirrored, that cert_manager_version matches the cert-manager pins, and that each Dockerfile takes its base images from images.json and checks each curl -o or wget -O download with sha256sum, but for the lines and files that the script names (CI runs this).

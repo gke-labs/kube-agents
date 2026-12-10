@@ -33,8 +33,8 @@ The margin, 92 KiB, covers what this doesn't measure:
   release's config and once through everything they render. The dev install
   in #8800 bounds that between about 10 KB and 55 KB: on 15908ccc0, with this
   README still packaged, its upgrade crossed 1 MiB with redaction on, which
-  this script put about 9 KB under, and fit with redaction off, which it put
-  about 55 KB under;
+  the earlier estimate (about 1 KB low) put about 9 KB under, and fit with
+  redaction off, which it put about 55 KB under;
 - the other default-off switches, about 16 KB;
 - the capabilities an offline render lacks (the Tier CRD, managed
   Prometheus), under 1 KB.
@@ -113,24 +113,35 @@ def set_flags(values: dict[str, str]) -> list[str]:
     return flags
 
 
+def run(args: list[str], what: str, **kw) -> bytes:
+    """args' stdout; on failure, exits with the tool's own stderr, so a CI log
+    shows helm's template error or the compiler's message, not only a status."""
+    try:
+        return subprocess.run(args, check=True, capture_output=True, **kw).stdout
+    except FileNotFoundError:
+        sys.exit(f"{what}: {args[0]} is not on PATH (make chart-release-size needs helm and go)")
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"{what} failed (exit {e.returncode}):\n{e.stderr.decode(errors='replace')}")
+
+
 def release_json(tgz: Path, values: dict[str, str]) -> bytes:
     """The release as Helm marshals it, from a client-only dry-run install:
     no cluster is read (KUBECONFIG points nowhere)."""
-    return subprocess.run(["helm", "install", "kube-agents", str(tgz), "--dry-run=client", "-o", "json",
-                           "--namespace", "kubeagents-system", *set_flags(values)],
-                          check=True, capture_output=True, env={**os.environ, "KUBECONFIG": os.devnull}).stdout
+    return run(["helm", "install", "kube-agents", str(tgz), "--dry-run=client", "-o", "json",
+                "--namespace", "kubeagents-system", *set_flags(values)],
+               "rendering the release", env={**os.environ, "KUBECONFIG": os.devnull})
 
 
 def encoder(out: Path) -> Path:
     """The Go encoder, built once into out."""
     binary = out / "chart-release-size"
-    subprocess.run(["go", "build", "-o", str(binary), "."], cwd=ENCODER, check=True, capture_output=True, text=True)
+    run(["go", "build", "-o", str(binary), "."], "building the encoder", cwd=ENCODER)
     return binary
 
 
 def stored_size(binary: Path, release: bytes) -> int:
     """The Secret data Helm stores for release."""
-    return int(subprocess.run([str(binary)], input=release, check=True, capture_output=True).stdout)
+    return int(run([str(binary)], "encoding the release", input=release))
 
 
 def measure(chart: Path = CHART) -> tuple[dict[str, int], list[tuple[str, int]]]:
